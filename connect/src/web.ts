@@ -7,6 +7,7 @@ import Ad4mConnect from "./core";
 import { Ad4mLogo, ArrowLeftIcon, CreditIcon } from "./components/icons";
 import { fetchHosts } from "./services/hostIndex";
 import type { RemoteHost, UserInfo } from "./types";
+import type { BrowserStorage } from "./browserExecutor";
 
 import "./components/views/ConnectionOptions";
 import "./components/views/LocalAuthentication";
@@ -15,6 +16,7 @@ import "./components/views/CurrentState";
 import "./components/views/HostBrowser";
 import "./components/views/HostDetail";
 import "./components/views/LoggedInDashboard";
+import "./components/views/BrowserAgent";
 
 type Views =
   | 'connection-options'
@@ -23,7 +25,8 @@ type Views =
   | 'current-state'
   | 'host-browser'
   | 'host-detail'
-  | 'logged-in-dashboard';
+  | 'logged-in-dashboard'
+  | 'browser-agent';
 
 const styles = css`
   @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&display=swap');
@@ -213,6 +216,11 @@ export class Ad4mConnectElement extends LitElement {
   @state() private requestingPayment = false;
   @state() private paymentError: string | null = null;
   private openedDueToCreditDepletion = false;
+
+  // "Run ADAM in this browser" state
+  @state() private browserError = "";
+  @state() private browserBusy = false;
+  @state() private browserStorage: BrowserStorage | null = null;
   /** Aborts the background retry of the stored session (see `connectWhenReachable`). */
   private storedSessionRetry: AbortController | null = null;
 
@@ -235,7 +243,11 @@ export class Ad4mConnectElement extends LitElement {
     // Set up auth listener before attempting connection
     this.core.addEventListener('authstatechange', (e: any) => {
       if (e.detail !== 'locked') this.stopStoredSessionRetry();
-      if (e.detail === 'unauthenticated') {
+      if (e.detail === 'locked' && this.core.browserTab) {
+        // In-tab executor: create or unlock its agent.
+        this.currentView = "browser-agent";
+        this.modalOpen = true;
+      } else if (e.detail === 'unauthenticated') {
         // Token expired or invalid - show connection options
         this.currentView = "connection-options";
         this.modalOpen = true;
@@ -247,6 +259,15 @@ export class Ad4mConnectElement extends LitElement {
       // Trigger re-render to update UI based on new auth state
       this.requestUpdate();
     });
+
+    // In-browser executor: a Worker that did not boot, a leader change, an agent not saved.
+    this.core.addEventListener('browserfailed', (e: any) => {
+      this.browserError = `The in-browser executor did not start: ${e.detail}`;
+      this.currentView = "browser-agent";
+      this.modalOpen = true;
+    });
+    this.core.addEventListener('browserrolechange', () => this.refreshBrowserStorage());
+    this.core.addEventListener('browsersaveerror', () => this.requestUpdate());
 
     // Hosting events
     this.core.addEventListener('userinfochange', (e: any) => {
@@ -275,7 +296,10 @@ export class Ad4mConnectElement extends LitElement {
       this.requestUpdate();
     });
 
-    if (this.core.token) {
+    if (this.core.mode === 'browser' && this.core.options.webExecutor !== false) {
+      // The user chose this browser before: start the executor again; it asks only for unlock.
+      this.startInBrowser();
+    } else if (this.core.token) {
       // Try to auto-connect with stored token
       this.core.connect().then(() => this.storedSessionConnected()).catch((error) => {
         // Connection failed - show connection options
@@ -311,6 +335,7 @@ export class Ad4mConnectElement extends LitElement {
 
   private async connectLocalNode() {
     this.stopStoredSessionRetry();
+    this.core.leaveBrowser();
     // First, try same-origin (works when Vite dev server proxies /health to executor)
     try {
       const probeRes = await fetch(window.location.origin + '/health', { signal: AbortSignal.timeout(2000) });
@@ -336,6 +361,49 @@ export class Ad4mConnectElement extends LitElement {
     }
   }
 
+  private async startInBrowser() {
+    this.stopStoredSessionRetry();
+    this.browserError = "";
+    this.currentView = "browser-agent";
+    this.modalOpen = true;
+    try {
+      await this.core.connectInBrowser();
+    } catch (error) {
+      console.error('[Ad4m Connect UI] In-browser executor failed:', error);
+      this.browserError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  private async browserPassphrase(create: boolean, passphrase: string) {
+    this.browserBusy = true;
+    this.browserError = "";
+    try {
+      const ok = create
+        ? await this.core.createBrowserAgent(passphrase)
+        : await this.core.unlockBrowserAgent(passphrase);
+      if (!ok) this.browserError = create ? "Could not create the agent" : "Wrong passphrase";
+      // Created but not saved: keep the agent, and show why in the settings view.
+      else if (create && this.core.browserSaveError) await this.openSettings();
+    } catch (error) {
+      this.browserError = error instanceof Error ? error.message : String(error);
+    } finally {
+      this.browserBusy = false;
+    }
+  }
+
+  private async openSettings() {
+    this.currentView = this.core.connectedHost ? "logged-in-dashboard" : "current-state";
+    this.modalOpen = true;
+    this.browserStorage = null;
+    await this.refreshBrowserStorage();
+  }
+
+  private async refreshBrowserStorage() {
+    if (!this.core.browserTab) return;
+    try { this.browserStorage = await this.core.browserStorage(); }
+    catch (error) { console.error('[Ad4m Connect UI] storage.status failed:', error); }
+  }
+
   private async verifyLocalAd4mCode(event: CustomEvent) {
     const success = await this.core.verifyLocalAd4mCode(event.detail.code);
     this.verificationError = !success;
@@ -345,6 +413,7 @@ export class Ad4mConnectElement extends LitElement {
   // --- Hosting handlers ---
 
   private async browseHosts() {
+    this.core.leaveBrowser();
     this.hostsLoading = true;
     this.hostsError = null;
     this.currentView = "host-browser";
@@ -454,6 +523,7 @@ export class Ad4mConnectElement extends LitElement {
   private async connectRemoteNode(e: CustomEvent) {
     // Legacy direct-URL connection (kept for backward compat if needed)
     this.stopStoredSessionRetry();
+    this.core.leaveBrowser();
     this.core.url = e.detail.remoteUrl;
 
     try {
@@ -525,6 +595,9 @@ export class Ad4mConnectElement extends LitElement {
     switch (this.currentView) {
       case "local-authentication": return "connection-options";
       case "host-browser": return "connection-options";
+      // Always: while it starts, to create, and to unlock (a forgotten passphrase). Back keeps
+      // the agent in the browser's storage; it only stops this tab's executor.
+      case "browser-agent": return "connection-options";
       case "host-detail": return "host-browser";
       case "remote-authentication": return this.selectedHost ? "host-detail" : "connection-options";
       default: return null;
@@ -536,6 +609,10 @@ export class Ad4mConnectElement extends LitElement {
     if (target) {
       if (this.currentView === "remote-authentication") {
         this.resetRemoteAuthState();
+      }
+      if (this.currentView === "browser-agent") {
+        this.core.leaveBrowser();
+        this.browserError = "";
       }
       this.currentView = target;
     }
@@ -557,8 +634,25 @@ export class Ad4mConnectElement extends LitElement {
           .showHosting=${!!this.core.options.hosting}
           @change-port=${this.changePort}
           @connect-local-node=${this.connectLocalNode}
+          .showBrowser=${this.core.options.webExecutor !== false}
+          @run-in-browser=${this.startInBrowser}
           @browse-hosts=${this.browseHosts}
         ></connection-options>
+      `;
+    }
+
+    if (this.currentView === "browser-agent") {
+      const agent = this.core.browserAgent;
+      const phase = !agent ? "starting" : agent.initialized ? "unlock" : "create";
+      return html`
+        <browser-agent
+          .phase=${phase}
+          .did=${agent?.did ?? ''}
+          .error=${this.browserError}
+          .busy=${this.browserBusy}
+          @create-agent=${(e: CustomEvent) => this.browserPassphrase(true, e.detail.passphrase)}
+          @unlock-agent=${(e: CustomEvent) => this.browserPassphrase(false, e.detail.passphrase)}
+        ></browser-agent>
       `;
     }
 
@@ -659,6 +753,10 @@ export class Ad4mConnectElement extends LitElement {
           .url=${this.core.url}
           .port=${this.core.port}
           .authState=${this.core.authState}
+          .inBrowser=${!!this.core.browserTab}
+          .browserStorage=${this.browserStorage}
+          .did=${this.core.browserAgent?.did ?? ''}
+          .saveError=${this.core.browserSaveError ?? ''}
           @close=${() => { this.modalOpen = false; }}
           @disconnect=${this.disconnect}
         ></current-state>
@@ -702,10 +800,7 @@ export class Ad4mConnectElement extends LitElement {
             type="button"
             class="settings-button ${this.lowCredit ? 'low-credit' : ''}"
             aria-label="Open settings"
-            @click=${() => {
-              this.currentView = this.core.connectedHost ? "logged-in-dashboard" : "current-state";
-              this.modalOpen = true;
-            }}
+            @click=${this.openSettings}
           >
             ${Ad4mLogo()}
           </button>
