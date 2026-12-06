@@ -33,8 +33,8 @@ use crate::flows::master::{self, Sent};
 use crate::flows::revoke::{finish_revoke, revoke_and_rotate, revoke_with, PendingRevoke, Revoked};
 use crate::flows::rotate::{master_of, Rotated};
 use crate::request::{
-    body_bytes, chain_of, check_used, master_at_head, master_log_ending, master_log_of,
-    master_request, scid_of, store_of, Ending, MasterLog, MasterPosition,
+    body_bytes, chain_of, check_used, master_at_head, master_log_ending, master_request, scid_of,
+    store_of, Ending, MasterLog, MasterPosition,
 };
 use crate::vault::{MasterSigner, MasterUse, Vault};
 use crate::{ClientError, Clock, Random};
@@ -262,11 +262,13 @@ pub async fn answer_with_words<R: ExecutorRpc>(
         let signer = master_of(&ad4m_identity_core::words::seed(words), rotated.index)?;
         let store = store_of(executor, did).await?;
         // The last await before the deletion is signed, so this read's check covers it.
-        let (_, chain) = master_log_of(executor, vault, did).await?;
+        // The same narrowing read as a confirm-revoke without the words: a vault that cannot
+        // be read does not keep an answered request, and a served or forked log still refuses.
+        let log = master_log_ending(executor, vault, did, key_ids, Ending::revoking(since)).await?;
         delete(
             executor,
             &store,
-            &chain,
+            &log.chain,
             &signer,
             &request.id,
             clock,
@@ -298,11 +300,20 @@ pub async fn finish_answer<R: ExecutorRpc>(
         let signer = master_of(&ad4m_identity_core::words::seed(words), pending.index)?;
         let store = store_of(executor, did).await?;
         // The last await before the deletion is signed, so this read's check covers it.
-        let (_, chain) = master_log_of(executor, vault, did).await?;
+        // The same narrowing read as a confirm-revoke without the words: a vault that cannot
+        // be read does not keep an answered request, and a served or forked log still refuses.
+        let log = master_log_ending(
+            executor,
+            vault,
+            did,
+            &pending.key_ids,
+            Ending::revoking(since),
+        )
+        .await?;
         delete(
             executor,
             &store,
-            &chain,
+            &log.chain,
             &signer,
             &request.id,
             clock,
