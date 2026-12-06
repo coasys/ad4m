@@ -132,11 +132,32 @@ pub struct RestoreFlow<'a, R: ExecutorRpc> {
     record_error: Option<ClientError>,
     /// The index of the master this flow's rotation made current, once it is published.
     rotated: Option<u32>,
+    /// The custody epoch [`RestoreFlow::finish`] read before it published the rotation, which
+    /// every enrolment of this flow passes to [`keep`]: a retry reads none of its own, as one
+    /// read after a removal would take the removal's epoch for the flow's.
+    custody_before: Option<u64>,
     /// The lock-out whose revoke is not published yet, after a published rotation.
     pending: Option<LockOut>,
     /// The offer of this computer's link whose claim was accepted here and whose confirm did
     /// not get through: a first-run executor accepts no other claim while its offer runs.
     accepted: Mutex<Option<(LinkFlow<'a, R>, Claimed)>>,
+}
+
+/// The accepted offer a confirmation is using. Dropped, it goes back to the flow's slot while
+/// `keep` is set, so a cancelled `enrol` leaves the offer for the next one: the executor
+/// accepts no other claim while it runs.
+struct HeldOffer<'s, 'a, R: ExecutorRpc> {
+    slot: &'s Mutex<Option<(LinkFlow<'a, R>, Claimed)>>,
+    pair: Option<(LinkFlow<'a, R>, Claimed)>,
+    keep: bool,
+}
+
+impl<R: ExecutorRpc> Drop for HeldOffer<'_, '_, R> {
+    fn drop(&mut self) {
+        if let Some(pair) = self.pair.take().filter(|_| self.keep) {
+            *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(pair);
+        }
+    }
 }
 
 /// A lock-out waiting for its revoke.
@@ -254,6 +275,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             devices,
             record_error,
             rotated: None,
+            custody_before: None,
             pending: None,
             accepted: Mutex::new(None),
         })
@@ -324,7 +346,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         // The rotation unlinks the lock-out (those still valid at the head), so the log shows
         // them ended at the rotation and never sent the new master; the revoke follows.
         // The custody the enrolment below may fill: a removal during the publish moves it on.
-        let before = self.vault.custody_epoch(&scid).ok();
+        self.custody_before = self.vault.custody_epoch(&scid).ok();
         // Each build is on a log that still lets this executor's key join.
         let admit = |chain: &KelChain| own_key(chain, &status.device_key, &self.did).map(drop);
         let published = publish_rotation(
@@ -351,7 +373,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             revoke: revoke.clone(),
             tries: published.tries,
         });
-        self.lock_out_and_enrol(published.head, since, this_device, before)
+        self.lock_out_and_enrol(published.head, since, this_device)
             .await
             .map_err(|e| unfinished(&revoke, e))
     }
@@ -371,12 +393,10 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                 "this restore has no lock-out waiting for its revoke".into(),
             ));
         };
-        let before = self.vault.custody_epoch(&scid_of(&self.did)?).ok();
         let head = chain_head(self.executor, &self.did)
             .await
             .map_err(|e| unfinished(&revoke, e))?;
-        self.lock_out_and_enrol(head, since, this_device, before)
-            .await
+        self.lock_out_and_enrol(head, since, this_device).await
     }
 
     /// Publishes the pending revoke (the new master, from the words, signs it), then enrols.
@@ -385,7 +405,6 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         head: SignedHead,
         since: Option<u64>,
         this_device: DeviceEntry,
-        before: Option<u64>,
     ) -> Result<Restored, ClientError> {
         let index = self.rotated.ok_or_else(|| {
             ClientError::Protocol("this restore has published no rotation yet".into())
@@ -414,7 +433,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         // The rotation and the revoke are public from here: what fails after them is reported,
         // not returned. The record write of the enrolment drops the revoked devices, and the
         // hand-over sends the new master to none of them.
-        let enrolled = self.enrol_excluding(this_device, &lock_out, before).await;
+        let enrolled = self.enrol_excluding(this_device, &lock_out).await;
         let revoked = lock_out
             .into_iter()
             .filter(|id| !revoked_before.iter().any(|(before, _)| before == id))
@@ -443,8 +462,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         if self.pending.is_some() {
             return Err(pending_revoke());
         }
-        let before = self.vault.custody_epoch(&scid_of(&self.did)?).ok();
-        self.enrol_excluding(this_device, &[], before).await
+        self.enrol_excluding(this_device, &[]).await
     }
 
     /// [`RestoreFlow::enrol`] that sends the new master to none of `exclude` (the lock-out).
@@ -452,7 +470,6 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         &self,
         this_device: DeviceEntry,
         exclude: &[KeyId],
-        before: Option<u64>,
     ) -> Result<Enrolled, ClientError> {
         let index = self.rotated.ok_or_else(|| {
             ClientError::Protocol("this restore has published no rotation yet".into())
@@ -465,7 +482,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             )));
         }
         // The new master is current in the log: the vault keeps it, or a later one ([`keep`]).
-        let (_, installed) = keep(self.vault, &scid, &self.seed, index, before)?;
+        let (_, installed) = keep(self.vault, &scid, &self.seed, index, self.custody_before)?;
         let key_id = self
             .link_this(&this_device, master_of(&self.seed, index)?)
             .await?;
@@ -530,7 +547,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         // An accepted offer an earlier enrol could not confirm is confirmed, while it runs:
         // another one could not be accepted.
         let held = self.accepted_offer().take();
-        let (flow, claimed, accepted) = match held.filter(|(flow, _)| !flow.expired()) {
+        let (flow, claimed, accepted) = match held.filter(|(flow, _)| flow.confirmable()) {
             Some((flow, claimed)) => (flow, claimed, true),
             None => {
                 let store_url = status.store.map(|s| s.url).ok_or_else(|| {
@@ -575,12 +592,24 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         };
         // The link's own record write cannot open the record yet (the newest version is not
         // wrapped to this device); the restore writes it next with the recovery key.
-        match flow.confirm(&claimed, this_device.clone(), false).await {
-            Ok(linked) => Ok(linked.key_id),
+        // Back in the slot when this future is dropped or the confirmation may be tried again.
+        let mut held = HeldOffer {
+            slot: &self.accepted,
+            pair: Some((flow, claimed)),
+            keep: accepted,
+        };
+        let confirmed = {
+            let (flow, claimed) = held.pair.as_ref().expect("set above");
+            flow.confirm(claimed, this_device.clone(), false).await
+        };
+        match confirmed {
+            Ok(linked) => {
+                held.keep = false;
+                Ok(linked.key_id)
+            }
             Err(e) => {
-                if accepted && unanswered(&e) {
-                    *self.accepted_offer() = Some((flow, claimed));
-                }
+                held.keep = accepted
+                    && (unanswered(&e) || matches!(e, ClientError::SignedMeanwhile { .. }));
                 Err(e)
             }
         }

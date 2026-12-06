@@ -106,6 +106,12 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         self.clock.now() >= self.offer.expires
     }
 
+    /// The store still takes this offer's confirmation: its claim stays live until the grace
+    /// after the expiry ([`link::CONFIRM_GRACE_S`]), as the `add` check does.
+    pub(crate) fn confirmable(&self) -> bool {
+        self.clock.now() < self.offer.expires.saturating_add(link::CONFIRM_GRACE_S)
+    }
+
     /// Opens an offer of `kind` (`Node` for an executor) for the identity `did`, whose store
     /// is at `store_url`, and makes its link. With `device` (a device string the holder scanned)
     /// the offer is bound to its signing key: only that key may claim it, its
