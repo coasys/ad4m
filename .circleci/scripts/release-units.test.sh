@@ -174,6 +174,10 @@ echo oldsrc > src.rs
 touch -d '2020-01-01' src.rs
 bash "$SCRIPT" restore "$tar"
 [ ! -e release-units.root ] || { echo "restore left release-units.root in the workdir" >&2; exit 1; }
+[ "$(tr -d '\n' < target/release/.release-units-root)" = "$(pwd -P)" ] || {
+  echo "restore did not record the build root" >&2
+  exit 1
+}
 [ "$(cat target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib)" = NEWRLIB ]
 [ "$(cat target/release/deps/libad4m_ldk.rlib)" = LDK ]
 [ "$(cat target/release/deps/libad4m_ldk.so)" = SO ]
@@ -200,8 +204,9 @@ if bash "$SCRIPT" restore "$TMP/no-such-units.tar" >/dev/null 2>&1; then
   exit 1
 fi
 
-# Same-length workdir prefix: sidecars are rewritten, the rlib is not.
-# `wd-src-01` and `wd-dst-02` are the same length, as the CI workdirs are.
+# Restoring onto another directory keeps the build's absolute paths. Rewriting
+# them changes Cargo's fingerprint hash. `wd-src-01` and `wd-dst-02` are the
+# same length, as the CI workdirs are. The recorded root is the build's.
 s1=$TMP/wd-src-01
 s2=$TMP/wd-dst-02
 mkdir -p "$s1/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
@@ -235,12 +240,16 @@ PY
 mkdir -p "$s2"
 ( cd "$s2" && bash "$SCRIPT" restore "$TMP/re.tar" )
 root_out=$(cat "$s2/target/release/build/ad4m-executor-cccccccccccccccc/root-output")
-[ "$root_out" = "$s2p/out" ] || { echo "root-output is '$root_out', want $s2p/out" >&2; exit 1; }
-grep -q "$s2p/dapp/dist/index.html" \
+[ "$root_out" = "$s1p/out" ] || { echo "root-output is '$root_out', want $s1p/out" >&2; exit 1; }
+[ "$(tr -d '\n' < "$s2/target/release/.release-units-root")" = "$s1p" ] || {
+  echo "recorded root is not the build workdir" >&2
+  exit 1
+}
+grep -q "$s1p/dapp/dist/index.html" \
   "$s2/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor.json"
 rlib=$(cat "$s2/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib")
 [ "$rlib" = "rlib $s1p" ] || { echo "rlib was rewritten: $rlib" >&2; exit 1; }
-python3 - "$s2p" "$s2/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+python3 - "$s1p" "$s2/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
 import struct, sys
 root, path = sys.argv[1:]
 data = open(path, "rb").read()
@@ -253,7 +262,8 @@ if got != want:
     raise SystemExit(f"dep-info path {got!r}, want {want!r}")
 PY
 
-# A longer restore root updates the dep-info length prefix and the text sidecar.
+# A different-length restore root also leaves the dep-info and the text sidecar
+# as saved. The mount, not a rewrite, makes the build's path resolve.
 short=$TMP/aa
 long=$TMP/bbbb
 mkdir -p "$short/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
@@ -283,8 +293,9 @@ open(dest, "wb").write(out)
 PY
 ( cd "$short" && bash "$SCRIPT" save "$TMP/re2.tar" )
 ( cd "$long" && bash "$SCRIPT" restore "$TMP/re2.tar" )
-[ "$(cat "$long/target/release/build/ad4m-executor-cccccccccccccccc/root-output")" = "$lp/out" ]
-python3 - "$lp" "$long/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+[ "$(cat "$long/target/release/build/ad4m-executor-cccccccccccccccc/root-output")" = "$sp/out" ]
+[ "$(tr -d '\n' < "$long/target/release/.release-units-root")" = "$sp" ]
+python3 - "$sp" "$long/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
 import struct, sys
 root, path = sys.argv[1:]
 data = open(path, "rb").read()

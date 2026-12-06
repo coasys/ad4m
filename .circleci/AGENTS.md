@@ -70,14 +70,17 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   (`cd ad4m-ldk/rust && cargo test`), not `--release`. The job restores the
   non-test release units `build` saved (`.circleci/scripts/release-units.sh`),
   including the registry crates those rlibs link and the host-profile crates
-  their build scripts and proc-macros link, and links them. A path crate whose
-  recorded metadata hash is not the file on disk is deleted first
-  (`.circleci/scripts/drop-mismatched-rlibs.sh`), so cargo rebuilds that unit
-  instead of failing the link. The same delete runs in `build` before it
-  compiles. It is not
-  part of `rust-tests`: nextest compiles rust-executor only as a cfg(test)
-  harness, which these tests do not link, and that job is already the long
-  one. `draft_gate`, so a PR whose base is not dev still runs them.
+  their build scripts and proc-macros link, and links them. Restore does not
+  rewrite the build workdir's path in those files: Cargo hashes it. Each
+  cargo command runs under `.circleci/scripts/with-release-root.sh`, which
+  bind-mounts this workdir onto that path in a private mount namespace.
+  `cargo test -p ad4m` is a separate invocation from the identity-client
+  tests, so identity-core stays on the `build` feature the executor was
+  compiled with. `drop-mismatched-rlibs.sh` runs in `build` before it
+  compiles, not after this restore. It is not part of `rust-tests`: nextest
+  compiles rust-executor only as a cfg(test) harness, which these tests do
+  not link, and that job is already the long one. `draft_gate`, so a PR
+  whose base is not dev still runs them.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.

@@ -759,6 +759,11 @@ jobs:
           name: Test drop-mismatched-rlibs.sh
           command: bash .circleci/scripts/drop-mismatched-rlibs.test.sh
       - run:
+          # No Rust compile. The recorded build path is bind-mounted only for
+          # the command, and only when it is one of this host's workdirs.
+          name: Test with-release-root.sh
+          command: bash .circleci/scripts/with-release-root.test.sh
+      - run:
           # Fake snapshot script, then rustc on the stubs. No snapshot compile.
           name: Test clippy-snapshot.sh
           command: bash .circleci/scripts/clippy-snapshot.test.sh
@@ -861,8 +866,9 @@ jobs:
           # The non-test release rlib and bins, plus the registry crates those
           # rmetas link (their hashes are not in another runner's warm target/),
           # so rust-crate-tests can link them instead of compiling ad4m-executor
-          # again. The script also records this workdir's path and the restore
-          # rebases it: fingerprints store absolute paths Cargo does not rebase.
+          # again. The script records this workdir's path. rust-crate-tests
+          # bind-mounts itself there: the path is part of Cargo's fingerprint
+          # hash, so rewriting it would recompile the executor.
           # Not for rust-tests: nextest compiles that crate only as a cfg(test)
           # harness, and there is no rust-executor/tests/ crate that links the
           # rlib. Putting these tests into rust-tests would add that compile to
@@ -1027,13 +1033,19 @@ jobs:
   # because a miss still compiles.
   #
   # The units restored are the ones `build`'s `cargo build --release` produced
-  # (default features on ad4m-executor; the following identity-store invocation
-  # uses the same `--features` as the cli test below and does not rebuild the
-  # executor), plus the registry crates those rlibs link. `cargo test --release`
-  # with those features should link that rlib. A miss still compiles; the tests
-  # are unchanged either way. Each test step runs even if an earlier one failed.
-  # ad4m-ldk below is `cargo test` without `--release`: that directory is its
-  # own workspace.
+  # (default features on ad4m-executor: identity-core with `build` only), plus
+  # the registry crates those rlibs link and the host crates their build
+  # scripts link. `cargo test -p ad4m --release` links that rlib. It is not
+  # the same cargo invocation as the identity-client tests: those enable
+  # `words` and, through identity-store, `stored-fold` on identity-core, and
+  # Cargo would then rebuild the executor against that unit.
+  #
+  # Each cargo command runs under `with-release-root.sh`. The fingerprints
+  # name the build workdir, and that path is part of the hash. The script
+  # bind-mounts this workdir there instead of rewriting the path.
+  # A miss still compiles; the tests are unchanged either way. Each test step
+  # runs even if an earlier one failed. ad4m-ldk below is `cargo test` without
+  # `--release`: that directory is its own workspace.
   rust-crate-tests:
     machine: true
     resource_class: coasys/marvin
@@ -1045,36 +1057,47 @@ jobs:
       - restore_rust_compile_inputs
       - run:
           # After the compile inputs, so their mtimes are older than the units.
-          # Restore rebases the build workdir's path in the sidecars, then
-          # stamps every restored file to the same instant, now. A missing
-          # archive fails this step. Compiling here instead would build the
-          # release executor a second time and hide a build that never stashed.
+          # Restore stamps every restored file to the same instant, now, and
+          # records the build workdir. It does not rewrite paths: that changes
+          # the fingerprint hash. A missing archive fails this step. Compiling
+          # here instead would build the release executor a second time and
+          # hide a build that never stashed. The mismatched-rlib delete stays
+          # in `build`, before it compiles. Running it again here deletes
+          # rlibs the restored fingerprints still name.
           name: Restore release units built by build
           command: |
             set -euo pipefail
             CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
             bash .circleci/scripts/release-units.sh restore \
               "$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/release-units.tar"
-            bash .circleci/scripts/drop-mismatched-rlibs.sh
           no_output_timeout: 30m
       - run:
-          # The cli and the identity client in one cargo run: the client's ws feature needs
-          # OpenSSL, which only `ad4m`'s graph vendors, and one run builds `ad4m` once, with
-          # one feature set. Testing them apart builds `ad4m` twice.
+          # Two cargo runs. `-p ad4m` links the restored executor (identity-core
+          # feature `build` only). The identity client enables `words`, and its
+          # dev-dependency identity-store enables `stored-fold`; one invocation
+          # with `-p ad4m` would rebuild the executor against that unit.
+          # `ad4m-client/vendored` builds OpenSSL in, which the joint run used
+          # to pick up from `ad4m`'s graph. There is no system OpenSSL here.
           name: cli and identity client tests
           when: always
           command: |
-            cargo test --release -p ad4m -p ad4m-identity-client \
-              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m-identity-client \
+              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-client/vendored
           no_output_timeout: 30m
       - run:
           # The other identity crates: one run per crate, because each tests its own feature set.
           name: identity crates tests
           when: always
           command: |
-            cargo test --release -p ad4m-hash-chain --all-features
-            cargo test --release -p ad4m-identity-core --all-features
-            cargo test --release -p identity-store
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m-hash-chain --all-features
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m-identity-core --all-features
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p identity-store
           no_output_timeout: 30m
       - run:
           # ad4m-hash-chain on wasm32 under Node: the shared vectors, the RFC 8785 data, the
@@ -1089,6 +1112,7 @@ jobs:
               cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked --root target/wasm-tools
             fi
             CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
+              bash .circleci/scripts/with-release-root.sh \
               cargo test -p ad4m-hash-chain --target wasm32-unknown-unknown --features wasm
           no_output_timeout: 30m
       - run:
@@ -1097,14 +1121,16 @@ jobs:
           name: ad4m-literal tests and wasm32 check
           when: always
           command: |
-            cargo test --release -p ad4m-literal
-            cargo check -p ad4m-literal --target wasm32-unknown-unknown
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m-literal
+            bash .circleci/scripts/with-release-root.sh \
+              cargo check -p ad4m-literal --target wasm32-unknown-unknown
           no_output_timeout: 30m
       - run:
           # ad4m-ldk/rust is its own workspace, so the commands above skip it.
           name: ad4m-ldk (Rust) tests
           when: always
-          command: cd ad4m-ldk/rust && cargo test
+          command: bash .circleci/scripts/with-release-root.sh bash -c 'cd ad4m-ldk/rust && cargo test'
           no_output_timeout: 30m
 
   fmt:

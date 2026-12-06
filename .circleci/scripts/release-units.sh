@@ -37,17 +37,16 @@
 # packs the unit, its `deps/` artifacts and its `build/` directory.
 #
 # Fingerprints and build-script sidecars record this workdir's absolute path
-# (dep-info for `dapp/dist` and `ai-wind-tunnel`, `root-output`, `rerun-if-changed`).
-# Cargo does not rebase a path that is already absolute, so a unit restored on
-# another runner would stat the build runner's tree and rebuild. `save` stores
-# `pwd -P` in the archive as `release-units.root` (one publication: the tar
-# and the root cannot come from different builds). `restore` reads that, deletes
-# it, and rewrites the prefix in the sidecars only (not in `.rlib`/`.rmeta`/
-# `.so`/`.dylib`/`.a`, and not in the release binaries), then stamps mtimes.
-# The CI workdirs differ by one digit, so
-# the prefix length stays the same and dep-info's length prefixes stay valid.
-# A different length is rewritten in a dep-info file (version byte 1); other
-# sidecars are text and are replaced as text.
+# (dep-info for `dapp/dist`, `root-output`, `rerun-if-changed`). Cargo hashes
+# that path into the build script's fingerprint. Rewriting it makes the
+# recomputed hash miss the 16-byte unit file, so Cargo reruns the script and
+# then recompiles every crate that links it, including ad4m-executor.
+# `save` stores `pwd -P` in the archive as `release-units.root` (one
+# publication: the tar and the root cannot come from different builds).
+# `restore` copies that path to `target/release/.release-units-root` and does
+# not rewrite sidecars. `with-release-root.sh` bind-mounts this workdir onto
+# that path in a private mount namespace, so the recorded path resolves here
+# and the hash still matches. The mount is not visible to other jobs.
 #
 # A missing archive fails the job. Building from scratch here would compile
 # the release executor a second time, which is what this split exists to stop,
@@ -468,159 +467,36 @@ save() {
   rm -f "$list"
 }
 
-# Rewrite $1 into $2 inside sidecars listed in the archive $3. See the header.
-rebase_workdir_prefix() {
-  local old=$1 new=$2 src=$3
-  python3 - "$old" "$new" "$src" << 'PY'
-import os, struct, subprocess, sys
-
-old_s, new_s, tar = sys.argv[1:]
-old, new = old_s.encode(), new_s.encode()
-skip_ext = {".rlib", ".rmeta", ".so", ".dylib", ".a"}
-skip_exact = {
-    "release-units.root",
-    "target/release/ad4m",
-    "target/release/ad4m-executor",
-    "target/release/identity-store",
-    "target/release/examples/holder",
-}
-
-def read_u32(buf, i):
-    if i + 4 > len(buf):
-        raise ValueError("truncated u32")
-    return struct.unpack_from("<I", buf, i)[0], i + 4
-
-def rewrite_depinfo(data):
-    """Cargo EncodedDepInfo version 1. Length prefixes follow a replaced path."""
-    if len(data) < 6 or data[:5] != b"\x01\x00\x00\x00\xff":
-        raise ValueError("not a dep-info")
-    i = 5
-    version = data[i]
-    i += 1
-    if version != 1:
-        raise ValueError(f"dep-info version {version}")
-    nfiles, i = read_u32(data, i)
-    out = bytearray(b"\x01\x00\x00\x00\xff")
-    out.append(1)
-    out += struct.pack("<I", nfiles)
-    for _ in range(nfiles):
-        ty = data[i]
-        i += 1
-        if ty > 2:
-            raise ValueError(f"path type {ty}")
-        n, i = read_u32(data, i)
-        path = data[i:i + n]
-        i += n
-        if len(path) != n:
-            raise ValueError("short path")
-        path = path.replace(old, new)
-        has = data[i]
-        i += 1
-        out.append(ty)
-        out += struct.pack("<I", len(path))
-        out += path
-        out.append(has)
-        if has:
-            if i + 8 > len(data):
-                raise ValueError("short checksum size")
-            size = data[i:i + 8]
-            i += 8
-            cn, i = read_u32(data, i)
-            csum = data[i:i + cn]
-            i += cn
-            if len(csum) != cn:
-                raise ValueError("short checksum")
-            out += size
-            out += struct.pack("<I", cn)
-            out += csum
-    nenv, i = read_u32(data, i)
-    out += struct.pack("<I", nenv)
-    for _ in range(nenv):
-        n, i = read_u32(data, i)
-        key = data[i:i + n]
-        i += n
-        if len(key) != n:
-            raise ValueError("short env key")
-        flag = data[i]
-        i += 1
-        key = key.replace(old, new)
-        out += struct.pack("<I", len(key))
-        out += key
-        out.append(flag)
-        if flag == 1:
-            n, i = read_u32(data, i)
-            val = data[i:i + n]
-            i += n
-            if len(val) != n:
-                raise ValueError("short env value")
-            val = val.replace(old, new)
-            out += struct.pack("<I", len(val))
-            out += val
-        elif flag != 0:
-            raise ValueError(f"env flag {flag}")
-    if i != len(data):
-        raise ValueError(f"{len(data) - i} trailing bytes")
-    return bytes(out)
-
-listing = subprocess.check_output(["tar", "-tf", tar], text=True)
-changed = 0
-for rel in listing.splitlines():
-    if not rel or rel.endswith("/") or rel in skip_exact:
-        continue
-    _base, ext = os.path.splitext(rel)
-    if ext in skip_ext or not os.path.isfile(rel):
-        continue
-    with open(rel, "rb") as fh:
-        data = fh.read()
-    if old not in data:
-        continue
-    if len(old) == len(new):
-        updated = data.replace(old, new)
-    elif data.startswith(b"\x01\x00\x00\x00\xff"):
-        try:
-            updated = rewrite_depinfo(data)
-        except ValueError as exc:
-            print(f"release-units: leave {rel} ({exc})", file=sys.stderr)
-            continue
-    elif b"\x00" in data:
-        print(f"release-units: leave binary {rel}", file=sys.stderr)
-        continue
-    else:
-        updated = data.replace(old, new)
-    if updated != data:
-        with open(rel, "wb") as fh:
-            fh.write(updated)
-        changed += 1
-print(f"release-units: rebased {changed} files ({old_s} -> {new_s})", file=sys.stderr)
-PY
-}
-
 restore() {
-  local src=$1 f stamp old new
+  local src=$1 f stamp old
   [ -s "$src" ] || { echo "release-units: missing $src" >&2; exit 1; }
   tar -xf "$src"
   # The root travels in the archive, so it is the root of these bytes. A
-  # sidecar is only read for an archive written before that.
+  # sidecar is only read for an archive written before that. Paths inside the
+  # units stay as they were saved: rewriting them changes Cargo's fingerprint
+  # hash. with-release-root.sh makes this path resolve here.
   old=
   if [ -f release-units.root ]; then
-    old=$(cat release-units.root)
+    old=$(tr -d '\n' < release-units.root)
     rm -f release-units.root
   elif [ -f "$src.root" ]; then
-    old=$(cat "$src.root")
+    old=$(tr -d '\n' < "$src.root")
   fi
-  new=$(pwd -P)
-  if [ -n "$old" ] && [ "$old" != "$new" ]; then
-    rebase_workdir_prefix "$old" "$new" "$src"
+  if [ -z "$old" ]; then
+    echo "release-units: archive has no release-units.root" >&2
+    exit 1
   fi
-  # One stamp for every file, after the rebase so a rewritten sidecar is not
-  # newer than the rlib it describes. See the header.
+  mkdir -p target/release
+  printf '%s\n' "$old" > target/release/.release-units-root
+  # One stamp for every restored file, so a dependency is not newer than the
+  # unit that links it. See the header.
   stamp=$(date +%Y-%m-%dT%H:%M:%S)
   while IFS= read -r f; do
     if [ -f "$f" ]; then
       touch -d "$stamp" "$f"
     fi
   done < <(tar -tf "$src")
-  echo "release-units: restored $(tar -tf "$src" | wc -l | tr -d ' ') entries from $src"
+  echo "release-units: restored $(tar -tf "$src" | wc -l | tr -d ' ') entries from $src (build root $old)"
 }
 
 case "${1:-}" in
