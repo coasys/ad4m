@@ -64,6 +64,10 @@ echo FROM_SRC > "$src/marker"
 old=$(cd "$dst" && pwd -P)
 printf '%s\n' "$old" > "$src/target/release/.release-units-root"
 [ ! -e "$dst/marker" ]
+if ( cd "$src" && RELEASE_ROOT_ALLOW="^${old}$" bash "$SCRIPT" false ); then
+  echo "a failing command reported success" >&2
+  exit 1
+fi
 got=$(cd "$src" && RELEASE_ROOT_ALLOW="^${old}$" bash "$SCRIPT" cat "$old/marker")
 [ "$got" = FROM_SRC ] || { echo "mounted marker is '$got'" >&2; exit 1; }
 [ ! -e "$dst/marker" ] || { echo "the mount leaked onto the host" >&2; exit 1; }

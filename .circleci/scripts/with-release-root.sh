@@ -75,4 +75,6 @@ envfile=$(mktemp)
 trap 'rm -f "$envfile"' EXIT
 export -p > "$envfile"
 chmod 600 "$envfile"
-exec sudo -n unshare --mount bash "$self" --inside "$new" "$old" "$user" "$envfile" "$@"
+# No exec: the EXIT trap has to delete the environment file when sudo,
+# unshare, or the mount fails before the inner shell removes it.
+sudo -n unshare --mount bash "$self" --inside "$new" "$old" "$user" "$envfile" "$@"
