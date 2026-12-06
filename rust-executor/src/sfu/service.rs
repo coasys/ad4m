@@ -18,6 +18,7 @@ use tokio::sync::RwLock;
 use super::cascade::{CascadeManager, CascadeSignal};
 use super::config_store;
 use super::gossip::{CascadeGossip, GossipTarget};
+use super::ice_servers::IceServerSetting;
 use super::reachability::SfuReachability;
 use super::room::{ParticipantId, RoomError, RoomId, RoomManager, SessionAccess, SfuRoom};
 use super::server::{SfuCommand, SfuPeer, SfuServer, SfuServerConfig};
@@ -59,7 +60,7 @@ pub fn get_sfu_service() -> Option<Arc<SfuService>> {
 
 // Public types live in `super::types`.  Re-exported from the SFU module
 // root so external callers can `use crate::sfu::SfuConfig` etc.
-use super::types::{CallSessionInfo, IceServer, SfuConfig, SfuParticipantInfo, SfuRoomInfo};
+use super::types::{CallSessionInfo, SfuConfig, SfuParticipantInfo, SfuRoomInfo};
 
 /// Compute the max quality preference across a set of values.
 ///
@@ -285,7 +286,7 @@ pub struct SfuService {
     /// (`--sfu-cascade-peers`).
     cascade_peer_dids: Vec<String>,
     /// The ICE servers (STUN and TURN) this executor gives its callers.
-    ice_servers: Vec<IceServer>,
+    ice_servers: Vec<IceServerSetting>,
     /// Serialises [`Self::publish_roster`]: a roster read before another
     /// join must not be published after that join's roster. Held across
     /// the rooms lock that takes the next revision.
@@ -2167,17 +2168,28 @@ impl SfuService {
 
     // ---- SFU configuration ----
 
-    /// The neighbourhood's call config: its policy (`mode`,
-    /// `maxMeshParticipants`) from its links, the rest from this executor.
+    /// The neighbourhood's call config for `member`: its policy (`mode`,
+    /// `maxMeshParticipants`) from its links, the rest from this executor,
+    /// with TURN credentials of `member`'s own where an ICE server entry has a
+    /// shared secret.
     /// Errors when the policy cannot be read and there is no earlier one to
     /// answer (a failed membership check with nothing cached): an "unknown"
     /// never becomes a silent "mesh".
-    pub async fn get_config(&self, neighbourhood_url: &str) -> Result<SfuConfig, String> {
+    pub async fn get_config(
+        &self,
+        neighbourhood_url: &str,
+        member: &str,
+    ) -> Result<SfuConfig, String> {
+        let now = std::time::SystemTime::now();
         Ok(SfuConfig {
             max_participants_per_node: Some(self.gossip.max_participants_per_node()),
             sfu_peers: self.cascade_peer_dids.clone(),
             preferred_sfu_did: self.preferred_node.clone(),
-            ice_servers: self.ice_servers.clone(),
+            ice_servers: self
+                .ice_servers
+                .iter()
+                .map(|server| server.for_member(member, now))
+                .collect(),
             ..config_store::read_policy(neighbourhood_url)
                 .await
                 .map_err(|e| e.to_string())?
@@ -3938,32 +3950,60 @@ mod tests {
         assert_eq!(policy.max_mesh_participants, 6);
     }
 
-    /// Every caller gets the executor's ICE servers, credentials included.
+    /// Every caller gets the executor's ICE servers: a fixed entry as
+    /// configured, and for an entry with a shared secret a credential of their
+    /// own, never the secret.
     #[tokio::test]
     async fn get_config_returns_the_executors_ice_servers() {
-        let configured = vec![
-            IceServer {
-                urls: vec!["stun:stun.example.org:3478".into()],
-                username: None,
-                credential: None,
-            },
-            IceServer {
-                urls: vec!["turn:turn.example.org:3478?transport=tcp".into()],
-                username: Some("caller".into()),
-                credential: Some("turn-secret".into()),
-            },
-        ];
+        let fixed = IceServerSetting {
+            urls: vec!["turn:turn.example.org:3478?transport=tcp".into()],
+            username: Some("caller".into()),
+            credential: Some("turn-password".into()),
+            secret: None,
+        };
+        let shared = IceServerSetting {
+            urls: vec!["turns:turn.example.org:443?transport=tcp".into()],
+            secret: Some("shared-relay-secret".into()),
+            ..Default::default()
+        };
         let mut service = fresh_test_service().await;
-        Arc::get_mut(&mut service).unwrap().ice_servers = configured.clone();
+        Arc::get_mut(&mut service).unwrap().ice_servers = vec![fixed.clone(), shared.clone()];
+        let unix_now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let lifetime = crate::sfu::ice_servers::TURN_CREDENTIAL_LIFETIME.as_secs();
 
         // A neighbourhood this node has not joined has the default policy.
+        let before = unix_now();
         let config = service
-            .get_config("neighbourhood://ice-servers-config")
+            .get_config("neighbourhood://ice-servers-config", "did:key:member")
             .await
             .unwrap();
+        let after = unix_now();
 
-        assert_eq!(config.ice_servers, configured);
         assert_eq!(config.mode, "mesh");
+        assert_eq!(config.ice_servers.len(), 2);
+        assert_eq!(config.ice_servers[0].urls, fixed.urls);
+        assert_eq!(config.ice_servers[0].username, fixed.username);
+        assert_eq!(config.ice_servers[0].credential, fixed.credential);
+
+        let minted = &config.ice_servers[1];
+        assert_eq!(minted.urls, shared.urls);
+        let username = minted.username.as_deref().unwrap();
+        let (expiry, member) = username.split_once(':').unwrap();
+        assert_eq!(member, "did:key:member");
+        let expiry: u64 = expiry.parse().unwrap();
+        assert!(
+            (before + lifetime..=after + lifetime).contains(&expiry),
+            "{expiry} is not {lifetime} s after {before}..={after}"
+        );
+        assert!(minted.credential.is_some());
+        let sent = serde_json::to_string(&config).unwrap();
+        assert!(!sent.contains("shared-relay-secret"), "{sent}");
+        assert!(!sent.contains("\"secret\""), "{sent}");
         service.shutdown().await;
     }
 
@@ -4005,7 +4045,7 @@ mod tests {
         );
         refused(
             SfuConfig {
-                ice_servers: vec![IceServer {
+                ice_servers: vec![crate::sfu::IceServer {
                     urls: vec!["turn:t".into()],
                     username: Some("u".into()),
                     credential: Some("c".into()),

@@ -1,9 +1,12 @@
 use log::{debug, error, info};
 use serde_json::Value as JsonValue;
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::runtime::Builder;
 use tokio::sync::{
@@ -18,7 +21,7 @@ use crate::languages::LanguageContext;
 
 use super::language_runtime::{
     CallKind, LanguageOperation, LanguageRuntime, LanguageRuntimeRequest, QueuedRequests,
-    RunningRequest,
+    RunningRequest, StopReason,
 };
 
 /// How long a script call into a language (`Execute`) may run before the calls behind it stop
@@ -41,6 +44,75 @@ pub(crate) const LANGUAGE_CALL_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Ids for `LanguageRuntimeRequest::id`.
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Executor work a language's event starts (`spawn_host_task`).
+type HostTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+thread_local! {
+    /// On a language thread: the queue of its host tasks (`run_host_tasks_on`).
+    static HOST_TASKS: OnceCell<UnboundedSender<HostTask>> = const { OnceCell::new() };
+}
+
+/// The task that runs the host tasks of the last thread started for each language address.
+static HOST_QUEUES: LazyLock<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>> =
+    LazyLock::new(Default::default);
+
+/// Makes the calling language thread run its host tasks on `host`, one at a time, in the
+/// order it queued them. The queue's sender is the thread's: when the thread ends, the task
+/// runs what is still queued and then ends. A reloaded language gets a new thread for the
+/// same `address`: its queue starts only after the old thread's queue has run out, so an
+/// old diff never applies after a newer one.
+fn run_host_tasks_on(host: &tokio::runtime::Handle, address: &str) {
+    let (tx, rx) = mpsc::unbounded_channel::<HostTask>();
+    HOST_TASKS.with(|tasks| {
+        let _ = tasks.set(tx);
+    });
+    let mut queues = HOST_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = queues.remove(address);
+    let queue = host.spawn(host_queue(previous, rx));
+    queues.insert(address.to_string(), queue);
+}
+
+/// Runs the tasks of `rx` one at a time, in order, once `previous` (the queue of the
+/// language's last thread) has ended.
+async fn host_queue(
+    previous: Option<tokio::task::JoinHandle<()>>,
+    mut rx: mpsc::UnboundedReceiver<HostTask>,
+) {
+    if let Some(previous) = previous {
+        let _ = previous.await;
+    }
+    while let Some(task) = rx.recv().await {
+        task.await;
+    }
+}
+
+/// Runs `task`, executor work a language event starts (a synced diff, a sync state), on the
+/// executor's runtime, after every task the same language queued before it.
+///
+/// In order: an ingest can wait (on the fetch of a signer's key log), and a later one must not
+/// apply meanwhile. A diff that adds a link and a later one that removes it must apply in that
+/// order (a removal of a link the store lacks applies nothing, so the add would stay), and a
+/// sync state the language sets after a diff must follow it. Not on the language's thread:
+/// when it ends (a reload, a removal), the tasks still queued on its runtime would be dropped,
+/// and a link language that has moved its cursor past a diff does not send it again.
+///
+/// The queue has no bound: a bound would block the language's thread, or drop diffs.
+/// A slow ingest delays the language's later ones; its store reads have their own timeouts
+/// (`identity::backend::CALL_TIMEOUT`), and it is not cut off, as that would lose the diff.
+/// On a thread with no queue (a language spawned outside a multi-thread runtime, as in
+/// tests), `task` is spawned on the current runtime. After the executor's runtime has shut
+/// down, `task` is dropped.
+pub(crate) fn spawn_host_task(task: impl Future<Output = ()> + Send + 'static) {
+    HOST_TASKS.with(|tasks| match tasks.get() {
+        Some(queue) => {
+            let _ = queue.send(Box::pin(task));
+        }
+        None => {
+            tokio::spawn(task);
+        }
+    });
+}
 
 /// A call's entry in the queue report while its caller waits; removed when dropped. The
 /// runtime also removes it when it starts the call.
@@ -80,6 +152,8 @@ pub struct LanguageRuntimeHandle {
     running: RunningRequest,
     /// The requests sent and not yet started by the runtime (`queue_report`).
     queued: QueuedRequests,
+    /// Set by the runtime when it stops for good: every call then fails with it.
+    stopped: StopReason,
     /// Set by `load_module` (`is_wasm_bundle`): the language is wasm-bindgen
     /// output, so every call into it runs ordered, a concurrent-marked one
     /// included — `send` rewrites such a call's kind before it is sent.
@@ -109,6 +183,13 @@ impl LanguageRuntimeHandle {
         let runtime_running = running.clone();
         let queued = QueuedRequests::default();
         let runtime_queued = queued.clone();
+        // The executor's runtime runs this language's host tasks (`spawn_host_task`); a
+        // current-thread one (another language's) ends with that language's thread.
+        let host = tokio::runtime::Handle::try_current()
+            .ok()
+            .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        let stopped = StopReason::default();
+        let runtime_stopped = stopped.clone();
 
         std::thread::Builder::new()
             .name(format!("lang-{}", &addr[..prefix_len]))
@@ -117,6 +198,9 @@ impl LanguageRuntimeHandle {
                     .enable_all()
                     .build()
                     .expect("Failed to create Tokio runtime for language");
+                if let Some(host) = &host {
+                    run_host_tasks_on(host, &addr);
+                }
 
                 rt.block_on(async {
                     let runtime =
@@ -129,7 +213,7 @@ impl LanguageRuntimeHandle {
                     }
 
                     runtime
-                        .process_requests(rx, runtime_running, runtime_queued)
+                        .process_requests(rx, runtime_running, runtime_queued, runtime_stopped)
                         .await;
                 });
             })
@@ -144,6 +228,7 @@ impl LanguageRuntimeHandle {
             call_stats: Arc::default(),
             running,
             queued,
+            stopped,
             wasm: Default::default(),
         })
     }
@@ -163,6 +248,7 @@ impl LanguageRuntimeHandle {
             call_stats: Arc::default(),
             running: RunningRequest::default(),
             queued: QueuedRequests::default(),
+            stopped: StopReason::default(),
             wasm: Default::default(),
         }
     }
@@ -195,6 +281,11 @@ impl LanguageRuntimeHandle {
                 .ordered
                 .map(|(_, since)| since.elapsed()),
         })
+    }
+
+    /// Why the runtime stopped for good, once it has (`StopReason`).
+    fn stopped(&self) -> Option<String> {
+        self.stopped.get().cloned()
     }
 
     /// Test-only: mark the language WASM, as `load_module` does on a real bundle.
@@ -307,6 +398,9 @@ impl LanguageRuntimeHandle {
         );
         // A call refused below (busy, channel closed) counts as an error.
         let counted = kind.is_some().then(|| self.call_stats.start());
+        if let Some(reason) = self.stopped() {
+            return Err(reason);
+        }
         if kind == Some(CallKind::Ordered) {
             // Not queued behind a call that has run past the deadline: retries during a hang
             // would pile up in the channel. A concurrent call does not wait for that call.
@@ -339,7 +433,10 @@ impl LanguageRuntimeHandle {
                     id,
                     started: started.clone(),
                 })
-                .map_err(|e| format!("Language runtime channel closed: {}", e))?;
+                .map_err(|e| {
+                    self.stopped()
+                        .unwrap_or_else(|| format!("Language runtime channel closed: {}", e))
+                })?;
         }
 
         let response = if let Some(kind) = kind {
@@ -356,8 +453,10 @@ impl LanguageRuntimeHandle {
             ran_from.saturating_duration_since(queued_at),
         );
         crate::call_diag::phase("language_call", ended.saturating_duration_since(ran_from));
-        let result =
-            response.map_err(|e| format!("Language runtime dropped without responding: {}", e))?;
+        let result = response.map_err(|e| {
+            self.stopped()
+                .unwrap_or_else(|| format!("Language runtime dropped without responding: {}", e))
+        })?;
         if let Some(call) = counted {
             call.finish(result.is_ok());
         }
@@ -495,5 +594,178 @@ mod tests {
         let summary = op_summary(&op);
         assert_eq!(summary.chars().count(), 100);
         assert!(summary.ends_with('ü'), "{summary:?}");
+    }
+
+    /// A language's synced diffs apply in emit order, though the first one's ingest waits on
+    /// the fetch of its signer's key log: the second, the removal of the link the first adds,
+    /// starts only after it, and the link is gone. Run side by side, the removal would find no
+    /// link, apply nothing, and the add would stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_applies_after_the_waiting_ingest_of_the_add_it_removes() {
+        use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache};
+        use crate::identity::resolver::Resolver;
+        use crate::perspectives::sparql_store::EvalStop;
+        use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus, PerspectiveDiff};
+        use ad4m_identity_core::build::Signer;
+        use tokio::sync::Notify;
+
+        let (perspective, _, _) =
+            crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+        // The signer's key log is not in the key map: the ingest of its link fetches it, and
+        // the store holds the fetch until the test releases it.
+        let log = TestLog::new(211);
+        global_key_map().forget(&log.scid());
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let (fetching, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((fetching.clone(), release.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let cache = KelCache::open(
+            dir.path().join("ad4m_db.sqlite"),
+            vec![store_key().multikey()],
+        )
+        .unwrap();
+        let resolver = Arc::new(Resolver::new(Arc::new(cache), store, None, false));
+
+        let key = log.device.key();
+        let data = Link {
+            source: "order://s".into(),
+            predicate: Some("order://p".into()),
+            target: "order://t".into(),
+        }
+        .normalize();
+        let at = chrono::Utc::now();
+        let bytes = crate::agent::signatures::hash_data_and_timestamp(&data, &at);
+        let link = LinkExpression {
+            author: format!("did:key:{key}"),
+            timestamp: at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            data,
+            proof: ExpressionProof {
+                key: format!("did:key:{key}#{key}"),
+                signature: hex::encode(log.device.sign(&bytes)),
+                anchor: None,
+            },
+            status: Some(LinkStatus::Shared),
+        };
+
+        let host = tokio::runtime::Handle::current();
+        let (added, add_has_run) = oneshot::channel::<()>();
+        let (removed, removal_has_run) = oneshot::channel::<()>();
+        let (finish, finished) = oneshot::channel::<()>();
+        let (adder, remover) = (perspective.clone(), perspective.clone());
+        // A language thread: a current-thread runtime that goes on serving after it emits.
+        let language = std::thread::spawn(move || {
+            let rt = Builder::new_current_thread().enable_all().build().unwrap();
+            run_host_tasks_on(&host, "ingest-order-language");
+            rt.block_on(async move {
+                let addition = PerspectiveDiff::from_additions(vec![link.clone()]);
+                spawn_host_task(crate::identity::with_test_resolver(resolver, async move {
+                    adder.diff_from_link_language(addition).await.unwrap();
+                    let _ = added.send(());
+                }));
+                spawn_host_task(async move {
+                    remover
+                        .diff_from_link_language(PerspectiveDiff::from_removals(vec![link]))
+                        .await
+                        .unwrap();
+                    let _ = removed.send(());
+                });
+                let _ = finished.await;
+            });
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), fetching.notified())
+            .await
+            .expect("the add's ingest fetches its signer's key log");
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            add_has_run.await.unwrap();
+            removal_has_run.await.unwrap();
+        })
+        .await
+        .expect("both ingests run");
+        finish.send(()).unwrap();
+        tokio::task::spawn_blocking(move || language.join().unwrap())
+            .await
+            .unwrap();
+
+        let stored = perspective
+            .sparql_store
+            .get_all_links(&EvalStop::none())
+            .unwrap();
+        global_key_map().forget(&log.scid());
+        assert!(
+            stored.iter().all(|l| l.data.source != "order://s"),
+            "the removal applied after the add: {stored:?}"
+        );
+    }
+
+    /// When a language's thread ends, its queued host tasks still run, in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_language_threads_queued_host_tasks_run_after_it_ends() {
+        let host = tokio::runtime::Handle::current();
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (open, gate) = oneshot::channel::<()>();
+        let (all_ran, every_task_has_run) = oneshot::channel::<()>();
+        let thread_ran = ran.clone();
+        // A language thread: it queues two tasks on its current-thread runtime and ends.
+        let language = std::thread::spawn(move || {
+            let rt = Builder::new_current_thread().enable_all().build().unwrap();
+            run_host_tasks_on(&host, "ended-language");
+            rt.block_on(async move {
+                let first = thread_ran.clone();
+                spawn_host_task(async move {
+                    gate.await.unwrap();
+                    first.lock().unwrap().push(0);
+                });
+                spawn_host_task(async move {
+                    thread_ran.lock().unwrap().push(1);
+                    let _ = all_ran.send(());
+                });
+            });
+        });
+        tokio::task::spawn_blocking(move || language.join().unwrap())
+            .await
+            .unwrap();
+
+        let _ = open.send(());
+        tokio::time::timeout(Duration::from_secs(10), every_task_has_run)
+            .await
+            .expect("the queued tasks run after the thread ended")
+            .expect("no queued task is dropped with the thread");
+        assert_eq!(*ran.lock().unwrap(), vec![0, 1]);
+    }
+
+    /// A reloaded language's queue (`host_queue`) runs nothing until the queue of the
+    /// language's previous thread has ended, so an old diff never applies after a newer one.
+    /// The runner is polled by hand: a poll while the predecessor is pending must return
+    /// `Pending` with no task run.
+    #[tokio::test]
+    async fn a_reloaded_languages_queue_waits_for_the_old_threads_queue() {
+        use std::task::Poll;
+        let (open, gate) = oneshot::channel::<()>();
+        let previous = tokio::spawn(async move {
+            gate.await.unwrap();
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::unbounded_channel::<HostTask>();
+        let task_ran = ran.clone();
+        tx.send(Box::pin(
+            async move { task_ran.store(true, Ordering::SeqCst) },
+        ))
+        .unwrap();
+        drop(tx);
+
+        let mut runner = Box::pin(host_queue(Some(previous), rx));
+        let first = std::future::poll_fn(|cx| Poll::Ready(runner.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "the runner waits for the old queue");
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "no task runs before the old queue ends"
+        );
+
+        open.send(()).unwrap();
+        runner.await;
+        assert!(ran.load(Ordering::SeqCst));
     }
 }

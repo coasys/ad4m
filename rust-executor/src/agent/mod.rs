@@ -1,8 +1,8 @@
 use std::path;
 use std::sync::{Arc, Mutex};
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use serde::{Deserialize, Serialize};
 
 use crate::types::domain::Perspective;
@@ -932,7 +932,7 @@ impl AgentService {
             }
             // A hung publish must not stop the next agents or keep the publish lock: dropping
             // it at the deadline releases the lock.
-            match tokio::time::timeout(
+            match crate::rt::time::timeout(
                 MANAGED_PROFILE_PUBLISH_TIMEOUT,
                 publish(AgentContext::managed(did.clone())),
             )
