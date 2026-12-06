@@ -1,4 +1,3 @@
-use crate::db::Ad4mDb;
 use crate::pubsub::mark_credits_dirty;
 
 #[derive(Debug, thiserror::Error)]
@@ -34,7 +33,7 @@ pub mod test_seam {
 
     #[derive(Debug, Clone, PartialEq)]
     pub struct BillCall {
-        pub email: String,
+        pub agent_did: String,
         pub amount: f64,
         pub operation: String,
         pub summary: Option<String>,
@@ -75,10 +74,10 @@ pub mod test_seam {
         FORCED_RESULT.with(|f| *f.borrow_mut() = Some(r));
     }
 
-    pub(super) fn record(email: &str, amount: f64, operation: &str, summary: Option<&str>) {
+    pub(super) fn record(agent_did: &str, amount: f64, operation: &str, summary: Option<&str>) {
         CALLS.with(|c| {
             c.borrow_mut().push(BillCall {
-                email: email.to_string(),
+                agent_did: agent_did.to_string(),
                 amount,
                 operation: operation.to_string(),
                 summary: summary.map(|s| s.to_string()),
@@ -102,7 +101,8 @@ const DEFAULT_LINK_WRITE_RATE: f64 = 0.25; // credits per link write
 
 /// Look up the link write rate from the host_rates DB table, falling back to the default.
 pub fn get_link_write_rate() -> f64 {
-    Ad4mDb::with_global_instance(|db| db.get_host_rate("link write"))
+    crate::db_backend::db_backend()
+        .get_host_rate("link write")
         .ok()
         .flatten()
         .unwrap_or(DEFAULT_LINK_WRITE_RATE)
@@ -111,7 +111,7 @@ pub fn get_link_write_rate() -> f64 {
 /// Bill a single AI compute operation using the shared `host_rates` table.
 ///
 /// This is the ONE call site every AI billing path (WS-RPC prompt/embed,
-/// /v1 chat/embeddings, whisper transcription worker) should go through.
+/// /v1 chat/embeddings, transcription) should go through.
 /// It matches the pre-existing transcription-worker pattern:
 ///
 ///   1. Look up the model's `name` (falling back to `model_id` when the
@@ -127,11 +127,11 @@ pub fn get_link_write_rate() -> f64 {
 ///      compute; other errors are logged and swallowed (do not fail the
 ///      user's request on a bookkeeping hiccup).
 ///
-/// Consistency with the WS-RPC transcription pattern (ai_service::
-/// open_transcription_stream) is deliberate. Do not inline a
+/// Transcription bills through here too (`ai_service::transcription::
+/// bill_transcription`). Do not inline a
 /// different formula per surface — route through this helper.
 pub fn bill_ai_operation(
-    email: &str,
+    agent_did: &str,
     model_id: &str,
     operation: &str,
     unit_count: usize,
@@ -141,16 +141,11 @@ pub fn bill_ai_operation(
         return Ok(());
     }
 
-    let rate_key = Ad4mDb::with_global_instance(|db| db.get_model(model_id.to_string()))
-        .ok()
-        .flatten()
-        .map(|m| m.name)
-        .unwrap_or_else(|| model_id.to_string());
-
-    let rate = Ad4mDb::with_global_instance(|db| db.get_host_rate(&rate_key))
-        .ok()
-        .flatten()
-        .unwrap_or(0.0);
+    let AiRate {
+        rate_key,
+        endpoint_id,
+        rate,
+    } = AiRate::of(model_id)?;
 
     let cost = unit_count as f64 * rate;
     if cost <= 0.0 {
@@ -167,20 +162,20 @@ pub fn bill_ai_operation(
         return Ok(());
     }
 
-    let summary = format!(
-        "{unit_count} {unit_label} (model: {rate_key})",
-        unit_count = unit_count,
-        unit_label = unit_label,
-        rate_key = rate_key
-    );
+    let summary = match endpoint_id {
+        Some(endpoint_id) => {
+            format!("{unit_count} {unit_label} (model: {rate_key}, endpoint: {endpoint_id})")
+        }
+        None => format!("{unit_count} {unit_label} (model: {rate_key})"),
+    };
 
-    match bill_compute(email, cost, operation, Some(&summary)) {
+    match bill_compute(agent_did, cost, operation, Some(&summary)) {
         Ok(()) => Ok(()),
         Err(BillingError::InsufficientCredits) => {
             log::warn!(
-                "{}: insufficient credits for user {} — delivering already-computed result",
+                "{}: insufficient credits for agent {} — delivering already-computed result",
                 operation,
-                email
+                agent_did
             );
             Err(BillingError::InsufficientCredits)
         }
@@ -191,35 +186,86 @@ pub fn bill_ai_operation(
     }
 }
 
-/// Read-only credit check. Returns Ok(()) if the user can afford compute.
-/// Used as a pre-check before link operations; the actual deduction happens
-/// after the operation via bill_compute with the exact cost.
+/// What a unit of an AI model costs: `host_rates` keyed by the model's name (by `model_id`
+/// when the model has no row), 0 when the operator has not priced it.
+struct AiRate {
+    rate_key: String,
+    endpoint_id: Option<String>,
+    rate: f64,
+}
+
+impl AiRate {
+    /// A read error is an error, not a zero rate: a zero rate makes the operation free.
+    fn of(model_id: &str) -> Result<AiRate, anyhow::Error> {
+        let db = crate::db_backend::db_backend();
+        let model = db.get_model(model_id.to_string())?;
+        let (rate_key, endpoint_id) = match model {
+            Some(model) => (model.name, Some(model.endpoint_id)),
+            None => (model_id.to_string(), None),
+        };
+        let rate = db.get_host_rate(&rate_key)?.unwrap_or(0.0);
+        Ok(AiRate {
+            rate_key,
+            endpoint_id,
+            rate,
+        })
+    }
+}
+
+/// How many units of `model_id` the agent `agent_did` can pay for at the rate
+/// [`bill_ai_operation`] bills: its credits divided by the model's rate. `None` when it
+/// pays nothing: free hosting, free access, or a model without a price.
+pub fn affordable_ai_units(
+    agent_did: &str,
+    model_id: &str,
+) -> Result<Option<usize>, anyhow::Error> {
+    let db = crate::db_backend::db_backend();
+    if db.get_free_hosting_enabled()? || db.get_agent_free_access(agent_did)? {
+        return Ok(None);
+    }
+    let rate = AiRate::of(model_id)?.rate;
+    if rate <= 0.0 {
+        return Ok(None);
+    }
+    let credits = db.get_agent_credits(agent_did)?.max(0.0);
+    // `as` saturates: a balance beyond usize::MAX units is usize::MAX.
+    Ok(Some((credits / rate).floor() as usize))
+}
+
+/// Read-only credit check for the account that owns the agent `agent_did`. Returns Ok(()) if
+/// it can afford compute. Used as a pre-check before link operations; the actual deduction
+/// happens after the operation via bill_compute with the exact cost.
 /// No-ops (allows) if free hosting is enabled or user has free access.
-pub fn check_compute_credits(email: &str) -> Result<(), anyhow::Error> {
-    let global_free =
-        Ad4mDb::with_global_instance(|db| db.get_free_hosting_enabled()).unwrap_or(true);
+pub fn check_compute_credits(agent_did: &str) -> Result<(), anyhow::Error> {
+    check_credits_cover(agent_did, 0.0)
+}
+
+/// [`check_compute_credits`] for an operation whose least cost is known: the balance must be
+/// above 0 and at least `amount`, the credits [`bill_compute`] will deduct.
+pub fn check_credits_cover(agent_did: &str, amount: f64) -> Result<(), anyhow::Error> {
+    let global_free = crate::db_backend::db_backend().get_free_hosting_enabled()?;
     if global_free {
         return Ok(());
     }
-    let free = Ad4mDb::with_global_instance(|db| db.get_user_free_access(email))?;
+    let free = crate::db_backend::db_backend().get_agent_free_access(agent_did)?;
     if free {
         return Ok(());
     }
-    let credits = Ad4mDb::with_global_instance(|db| db.get_user_credits(email))?;
-    if credits <= 0.0 {
+    let credits = crate::db_backend::db_backend().get_agent_credits(agent_did)?;
+    if credits <= 0.0 || credits < amount {
         return Err(anyhow::anyhow!("Insufficient compute credits"));
     }
     Ok(())
 }
 
-/// Deduct credits and log a compute event for the given user email.
-/// No-ops if free hosting is enabled globally or the user has free access.
+/// Deduct credits from the account that owns the agent `agent_did` and log a compute event
+/// for the agent. No-ops if free hosting is enabled globally or the user has free access.
 ///
 /// This is the shared billing function callable from anywhere in the executor
 /// (e.g. AI service async tasks, perspective instance methods) without needing
 /// a REST RequestContext or auth token.
 pub fn bill_compute(
-    email: &str,
+    agent_did: &str,
     amount: f64,
     operation: &str,
     summary: Option<&str>,
@@ -229,27 +275,26 @@ pub fn bill_compute(
     // whether the underlying DB is initialised.
     #[cfg(test)]
     {
-        test_seam::record(email, amount, operation, summary);
+        test_seam::record(agent_did, amount, operation, summary);
         if let Some(forced) = test_seam::take_forced_result() {
             return forced;
         }
     }
 
-    let global_free = Ad4mDb::with_global_instance(|db| db.get_free_hosting_enabled())?;
+    let global_free = crate::db_backend::db_backend().get_free_hosting_enabled()?;
     if global_free {
         return Ok(());
     }
-    let free = Ad4mDb::with_global_instance(|db| db.get_user_free_access(email))?;
+    let free = crate::db_backend::db_backend().get_agent_free_access(agent_did)?;
     if free {
         return Ok(());
     }
-    let result = Ad4mDb::with_global_instance(|db| {
-        db.deduct_credits_and_log(email, amount, operation, summary)
-    });
+    let result = crate::db_backend::db_backend()
+        .deduct_credits_and_log(agent_did, amount, operation, summary);
 
     match result {
-        Ok(_) => {
-            mark_credits_dirty(email);
+        Ok((_, _, email)) => {
+            mark_credits_dirty(&email);
             Ok(())
         }
         Err(e) => {
@@ -257,10 +302,31 @@ pub fn bill_compute(
             if msg.contains("Insufficient compute credits") {
                 Err(BillingError::InsufficientCredits)
             } else if msg.starts_with("User not found") {
-                Err(BillingError::UserNotFound(email.to_string()))
+                Err(BillingError::UserNotFound(agent_did.to_string()))
             } else {
                 Err(BillingError::Other(e))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod closed_db_tests {
+    // On dev a closed database panicked the check, so the metered operation did not run.
+    // The read error must not count as free hosting: `bill_compute` fails on the same read,
+    // so the operation would run unbilled.
+    #[test]
+    fn a_closed_database_is_not_free_hosting() {
+        let _closed = crate::test_utils::DbClosed::now();
+        assert!(super::check_compute_credits("did:key:z6MkClosedDbCompute").is_err());
+    }
+
+    // A read error of the model or its rate made the rate 0, so the operation was not billed.
+    #[test]
+    fn a_rate_that_cannot_be_read_is_not_a_zero_rate() {
+        let _closed = crate::test_utils::DbClosed::now();
+        let billed =
+            super::bill_ai_operation("did:key:z6MkClosedDbRate", "model", "chat", 10, "tokens");
+        assert!(billed.is_err());
     }
 }

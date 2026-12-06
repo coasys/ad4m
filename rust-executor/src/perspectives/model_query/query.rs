@@ -6,38 +6,43 @@
 //! [`ShapeResolver`] that recursive include resolution uses to look up
 //! target-class shapes (themselves cached).
 
+use super::containment::{contains_patterns, has_child_only, ContainmentEdge};
+use super::cursor::{refuse_unsupported_cursor, KeysetCursor};
 use super::eval_transform::eval_transform;
 use super::filtering::{matches_where, sort_instances};
 use super::getters::evaluate_getters;
-use super::hydration::{filter_properties, group_results_by_source, hydrate_instances};
+use super::hydration::{
+    filter_properties, group_results_by_source, hydrate_instances, ALWAYS_KEPT,
+};
 use super::link_author::refuse_unanswerable_link_author;
 use super::links::{attach_links, resolve_link_keys};
 use super::projection::resolve_projections;
 use super::relations::{resolve_includes_recursive, resolve_reverse_relations};
 use super::sparql_builder::{
-    all_where_pushable, build_count_sparql, build_instance_sparql, level_limits,
-    link_status_filter, local_status_filter, per_anchor_limit, proof_valid_filter, LinkGuard,
-    ANCHOR_VAR,
+    all_where_pushable, build_count_sparql, build_instance_sparql, created_at_query, ids_query,
+    level_limits, link_status_filter, local_status_filter, per_anchor_limit, proof_valid_filter,
+    LinkGuard, ANCHOR_VAR,
 };
 use super::types::{
     InstanceQueryPlan, ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, Scope,
-    ScopeDirection, ShapeResolver, SortKey, SparqlPagination,
+    ScopeDirection, ShapeResolver, SortKey, SparqlPagination, WhereCondition,
 };
 use super::utils::{validate_iri, values_or_str_filter, MAX_INCLUDE_DEPTH};
-use crate::perspectives::sparql_store::SparqlStore;
-use deno_core::anyhow::Error;
+use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use anyhow::Error;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// The anchors, predicate and direction a walk starts from.
+/// The anchors, predicate and direction a `levels` walk starts from.
 ///
-/// `None` for any scope that is not a traversal — the walk is meaningless without a relation to
-/// follow, and the caller falls back to asking once.
+/// `None` for any scope that is not a traversal over a predicate — the walk is meaningless without
+/// a relation to follow, and the caller falls back to asking once. (A containment traversal with
+/// `levels` is refused before this is asked.)
 fn walk_roots(query: &ModelQueryInput) -> Option<(Vec<String>, String, ScopeDirection)> {
     match &query.parent {
         Some(Scope::Traverse {
             ids,
-            predicate,
+            predicate: Some(predicate),
             direction,
             ..
         }) => Some((ids.clone(), predicate.clone(), *direction)),
@@ -45,70 +50,216 @@ fn walk_roots(query: &ModelQueryInput) -> Option<(Vec<String>, String, ScopeDire
     }
 }
 
-/// Everything each of `starts` reaches over `<predicate>` in one or more steps,
+/// Everything each of `starts` reaches over `edges` in one or more steps,
 /// following only links `guard` admits, as `(start, reached)` pairs without
-/// duplicates.
+/// duplicates, nearest first: every pair one hop out, then two, up to
+/// `max_depth` hops when that is set.
 ///
-/// A property path (`<p>+`) is a reachability test over triples and has no
-/// link per hop whose status or verdict it could read, so a transitive walk
-/// that must honour `linkStatus` / `includeUnverified` is done here (#1120):
-/// one guarded single-step query per depth for the whole frontier, until no
+/// An edge is a predicate, and for a containment edge the class its holder
+/// must be (see [`super::containment`]): a traversal over one predicate is one
+/// edge with no holder check. A property path (`<p>+`) is a reachability test
+/// over triples and has no link per hop whose status or verdict it could
+/// read, nor a holder to check, so the walk is done here (#1120): one guarded
+/// query per depth for the whole frontier, a `UNION` of the edges, until no
 /// new node turns up. `Out` follows `start -> node`, `In` follows
 /// `node -> start`. As with `+`, a start on a cycle reaches itself.
 pub(super) fn guarded_reach(
+    stop: &EvalStop,
     store: &SparqlStore,
     starts: &[String],
-    predicate: &str,
+    edges: &[ContainmentEdge],
     direction: ScopeDirection,
     guard: LinkGuard,
+    max_depth: Option<usize>,
 ) -> Result<Vec<(String, String)>, Error> {
-    let pred = format!("<{predicate}>");
     // `?s` is always the frontier end of the step, `?o` the node it reaches.
-    let (subject, object) = match direction {
-        ScopeDirection::Out => ("?s", "?o"),
-        ScopeDirection::In => ("?o", "?s"),
+    let step = match direction {
+        ScopeDirection::Out => contains_patterns(edges, "?s", "?o", guard),
+        ScopeDirection::In => contains_patterns(edges, "?o", "?s", guard),
     };
-    let step = format!(
-        "{subject} {pred} {object} .{}",
-        guard.join("?_wr", subject, &pred, object)
-    );
-    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
-    // Every node queued so far, so each is expanded once.
-    let mut discovered: HashSet<String> = starts.iter().cloned().collect();
-    let mut frontier: Vec<String> = starts.to_vec();
-    while !frontier.is_empty() {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut reached: HashMap<String, HashSet<String>> = HashMap::new();
+    // Frontier node -> the starts it was reached from at this depth.
+    let mut frontier: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for start in starts {
+        frontier
+            .entry(start.clone())
+            .or_default()
+            .push(start.clone());
+    }
+    let mut depth = 0;
+    while !frontier.is_empty() && max_depth.is_none_or(|max| depth < max) {
+        let nodes: Vec<String> = frontier.keys().cloned().collect();
         let sparql = format!(
-            "SELECT ?s ?o WHERE {{ {step} {} }}",
-            values_or_str_filter("s", &frontier)
+            "SELECT DISTINCT ?s ?o WHERE {{\n{step}\n    {} }}",
+            values_or_str_filter("s", &nodes)
         );
-        let rows: Vec<Value> = serde_json::from_str(&store.query(&sparql)?)?;
-        let mut next: Vec<String> = Vec::new();
-        for row in &rows {
-            let (Some(s), Some(o)) = (row["s"].as_str(), row["o"].as_str()) else {
-                continue;
-            };
-            edges.entry(s.to_string()).or_default().push(o.to_string());
-            if discovered.insert(o.to_string()) {
-                next.push(o.to_string());
+        let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &sparql)?)?;
+        let mut steps: Vec<(String, String)> = rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row["s"].as_str()?.to_string(),
+                    row["o"].as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        steps.sort();
+        let mut next: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (s, o) in steps {
+            for start in frontier.get(&s).into_iter().flatten() {
+                if reached.entry(start.clone()).or_default().insert(o.clone()) {
+                    pairs.push((start.clone(), o.clone()));
+                    next.entry(o.clone()).or_default().push(start.clone());
+                }
             }
         }
         frontier = next;
+        depth += 1;
     }
+    Ok(pairs)
+}
 
-    let mut pairs = Vec::new();
-    for start in starts {
-        let mut seen: HashSet<&str> = HashSet::new();
-        let mut stack: Vec<&str> = vec![start.as_str()];
-        while let Some(node) = stack.pop() {
-            for next in edges.get(node).into_iter().flatten() {
-                if seen.insert(next.as_str()) {
-                    pairs.push((start.clone(), next.clone()));
-                    stack.push(next.as_str());
+/// `query` with its walk made (see [`ModelQueryInput::walked`]), or `None`
+/// when its scope needs none: a transitive traversal over containment, one
+/// bounded by `maxDepth`, or one under a guard that restricts links. A
+/// traversal over one predicate with an open guard and no bound is left to
+/// the `+` path.
+pub(super) fn with_walk(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    query: &ModelQueryInput,
+) -> Result<Option<ModelQueryInput>, Error> {
+    let Some(Scope::Traverse {
+        ids,
+        predicate,
+        transitive: true,
+        direction,
+        max_depth,
+        ..
+    }) = &query.parent
+    else {
+        return Ok(None);
+    };
+    if query.walked.is_some() {
+        return Ok(None);
+    }
+    let guard = LinkGuard::of(query);
+    let edges: Vec<ContainmentEdge> = match predicate {
+        None => query
+            .containment
+            .clone()
+            .unwrap_or_else(has_child_only)
+            .to_vec(),
+        Some(_) if guard.is_open() && max_depth.is_none() => return Ok(None),
+        Some(predicate) => match validate_iri(predicate) {
+            Ok(safe) => vec![ContainmentEdge {
+                predicate: safe.to_string(),
+                holder: None,
+            }],
+            // The builder answers an invalid predicate with nothing.
+            Err(_) => return Ok(None),
+        },
+    };
+    let anchors: Vec<String> = ids
+        .iter()
+        .filter(|id| validate_iri(id).is_ok())
+        .cloned()
+        .collect();
+    let pairs = guarded_reach(stop, store, &anchors, &edges, *direction, guard, *max_depth)?;
+    Ok(Some(ModelQueryInput {
+        walked: Some(pairs),
+        ..query.clone()
+    }))
+}
+
+/// The position of each node in a containment walk's order (nearest first),
+/// when the query asked for no order: a containment walk's rows keep it, so
+/// the waker's ancestors come back nearest first. `None` otherwise.
+pub(super) fn walk_order(query: &ModelQueryInput) -> Option<HashMap<String, usize>> {
+    if query.order.is_some() {
+        return None;
+    }
+    let Some(Scope::Traverse {
+        predicate: None,
+        transitive: true,
+        ..
+    }) = &query.parent
+    else {
+        return None;
+    };
+    let mut positions = HashMap::new();
+    for (_, node) in query.walked.iter().flatten() {
+        let next = positions.len();
+        positions.entry(node.clone()).or_insert(next);
+    }
+    Some(positions)
+}
+
+/// Whether the store can sort by `query`'s whole `order`, so that a window or a
+/// per-anchor limit cut in the store keeps the rows the caller asked for.
+///
+/// A single order key is pushable to SPARQL when it is:
+///   - a reifier-timestamp synonym (`timestamp`/`createdAt`/`updatedAt`),
+///   - a scalar property on the entry shape,
+///   - a `$`-prefixed projection count key whose `from` relation exists, or
+///   - a dotted relation-property path (`relName.propName`) where the
+///     relation exists in the shape's include_relations and the named
+///     property exists as a scalar on the target shape.
+///
+/// Anything else (or more than one key) falls back to the post-hydration
+/// Rust sort. No `order` is pushable: the store sorts by timestamp.
+pub(super) fn order_fully_pushable(
+    query_input: &ModelQueryInput,
+    shape: &ModelShape,
+    resolver: &dyn ShapeResolver,
+) -> bool {
+    match &query_input.order {
+        None => true,
+        Some(order) => {
+            order.len() == 1 && {
+                let name = &order[0].0;
+                if name == "timestamp" || name == "createdAt" || name == "updatedAt" {
+                    true
+                } else if shape
+                    .properties
+                    .iter()
+                    .any(|p| p.name == *name && !p.is_collection && !p.predicate.is_empty())
+                {
+                    true
+                } else if name.starts_with('$') {
+                    query_input
+                        .projections
+                        .as_ref()
+                        .and_then(|projs| projs.get(name.as_str()))
+                        .map(|proj| {
+                            proj.count
+                                && shape
+                                    .properties
+                                    .iter()
+                                    .any(|p| p.name == proj.from && !p.predicate.is_empty())
+                        })
+                        .unwrap_or(false)
+                } else if let Some(dot_pos) = name.find('.') {
+                    let rel_name = &name[..dot_pos];
+                    let prop_name = &name[dot_pos + 1..];
+                    shape
+                        .include_relations
+                        .iter()
+                        .find(|r| r.name == rel_name && !r.predicate.is_empty())
+                        .and_then(|rel| resolver.get_shape(rel.target()).ok())
+                        .map(|target_shape| {
+                            target_shape.properties.iter().any(|p| {
+                                p.name == prop_name && !p.is_collection && !p.predicate.is_empty()
+                            })
+                        })
+                        .unwrap_or(false)
+                } else {
+                    false
                 }
             }
         }
     }
-    Ok(pairs)
 }
 
 /// Keep the first `n` rows of each anchor, discarding the rest.
@@ -159,6 +310,7 @@ fn slice_per_anchor(rows: &mut Vec<Value>, n: usize) {
 /// A node already seen is not walked again, so a cycle terminates rather than looping.
 #[allow(clippy::too_many_arguments)]
 async fn walk_levels(
+    stop: &EvalStop,
     store: &SparqlStore,
     shape: &ModelShape,
     query_input: &ModelQueryInput,
@@ -184,11 +336,12 @@ async fn walk_levels(
         let mut level_input = query_input.clone();
         level_input.parent = Some(Scope::Traverse {
             ids: frontier.clone(),
-            predicate: predicate.to_string(),
+            predicate: Some(predicate.to_string()),
             transitive: false,
             direction,
             limit_per_anchor: Some(*limit),
             levels: None,
+            max_depth: None,
         });
         // Paging belongs to the caller's whole result, not to a level of the walk.
         level_input.limit = None;
@@ -206,7 +359,7 @@ async fn walk_levels(
             break;
         };
 
-        let json = store.query_async(&pagination_subquery).await?;
+        let json = store.query_async(stop, &pagination_subquery).await?;
         let rows: Vec<Value> = serde_json::from_str(&json)?;
 
         // Slicing and de-duplication are one pass, not two, because a node that is not going to be
@@ -256,6 +409,29 @@ async fn walk_levels(
     Ok(ordered)
 }
 
+/// The total a page tells by itself, or `None` when only a COUNT can say.
+///
+/// A page shorter than `limit` means the scope ran out inside it: with no offset the page is the
+/// whole set, and after an offset the set is `offset + rows` — as long as the page is not empty,
+/// because an empty page after an offset only says the set ends somewhere before the offset. A
+/// full page says nothing about what follows it. `limit: 0` (count-only) and no limit never take
+/// this path.
+fn total_from_short_page(
+    offset: Option<usize>,
+    limit: Option<usize>,
+    rows: usize,
+) -> Option<usize> {
+    let limit = limit.filter(|&l| l > 0)?;
+    if rows >= limit {
+        return None;
+    }
+    match offset.unwrap_or(0) {
+        0 => Some(rows),
+        _ if rows == 0 => None,
+        offset => Some(offset + rows),
+    }
+}
+
 /// Execute a model query against the Oxigraph store.
 ///
 /// This is the main public entry point.  It delegates to
@@ -275,37 +451,46 @@ pub async fn execute_model_query(
     query_input: &ModelQueryInput,
     resolver: &dyn ShapeResolver,
 ) -> Result<ModelQueryResult, Error> {
-    execute_model_query_inner(store, shape, query_input, resolver, 0).await
+    execute_model_query_inner(&EvalStop::none(), store, shape, query_input, resolver, 0).await
 }
 
-/// Inner implementation with recursion depth tracking.
-///
-/// The `depth` parameter prevents infinite cycles when resolving nested
-/// `include` relations (e.g. A includes B which includes A).  If depth
-/// exceeds [`MAX_INCLUDE_DEPTH`], an empty result is returned.
-pub(super) async fn execute_model_query_inner(
+/// [`execute_model_query`] under `stop` — every SPARQL evaluation the query
+/// makes (page, hydration, walk, include) checks its token and ends when the
+/// gate fires, reporting why.
+pub async fn execute_model_query_stopped(
+    stop: &EvalStop,
     store: &SparqlStore,
     shape: &ModelShape,
     query_input: &ModelQueryInput,
     resolver: &dyn ShapeResolver,
-    depth: u8,
 ) -> Result<ModelQueryResult, Error> {
-    if depth > MAX_INCLUDE_DEPTH {
-        log::warn!(
-            "Include resolution depth {} exceeded for class '{}'; returning empty",
-            MAX_INCLUDE_DEPTH,
-            shape.target_class
+    // `query_timing` (see `SparqlStore::query`): the input is formatted only when it is logged.
+    let started =
+        log::log_enabled!(target: "query_timing", log::Level::Debug).then(std::time::Instant::now);
+    let result = execute_model_query_inner(stop, store, shape, query_input, resolver, 0).await;
+    if let Some(started) = started {
+        // The input is not logged: its `where` values and ids stay out of the call diagnostics.
+        // `rpc.slow` has the query's shape.
+        crate::call_diag::emit(
+            log::Level::Debug,
+            "query_timing",
+            "model.query",
+            &[
+                ("ms", started.elapsed().as_millis().to_string()),
+                ("class", shape.target_class.to_string()),
+            ],
         );
-        return Ok(ModelQueryResult {
-            instances: vec![],
-            total_count: 0,
-        });
     }
+    result
+}
 
-    // The scope's documentation promises these combinations are mutually
-    // exclusive; honouring only one of them silently would be a wrong answer
-    // that looks like a right one, so they are refused up front — the same
-    // treatment a transitive projection gives a reifier filter.
+/// Refuse a scope that combines options with no single meaning.
+///
+/// The scope's documentation promises these combinations are mutually
+/// exclusive; honouring only one of them silently would be a wrong answer
+/// that looks like a right one, so they are refused up front — the same
+/// treatment a transitive projection gives a reifier filter.
+fn refuse_unanswerable_scope(query_input: &ModelQueryInput) -> Result<(), Error> {
     if let Some(Scope::Traverse {
         transitive,
         limit_per_anchor,
@@ -328,44 +513,142 @@ pub(super) async fn execute_model_query_inner(
         }
     }
 
-    // A transitive scope under a guard that restricts links is walked here and
-    // handed to the builder as pairs (see `ModelQueryInput::walked`), so the
-    // rows, the page and the count all read the same guarded walk.
-    let walked_input;
-    let query_input = match &query_input.parent {
-        Some(Scope::Traverse {
-            ids,
-            predicate,
-            transitive: true,
-            direction,
-            ..
-        }) if query_input.walked.is_none() && !LinkGuard::of(query_input).is_open() => {
-            match validate_iri(predicate) {
-                Ok(safe_pred) => {
-                    let anchors: Vec<String> = ids
-                        .iter()
-                        .filter(|id| validate_iri(id).is_ok())
-                        .cloned()
-                        .collect();
-                    let pairs = guarded_reach(
-                        store,
-                        &anchors,
-                        safe_pred,
-                        *direction,
-                        LinkGuard::of(query_input),
-                    )?;
-                    walked_input = ModelQueryInput {
-                        walked: Some(pairs),
-                        ..query_input.clone()
-                    };
-                    &walked_input
-                }
-                // The builder answers an invalid predicate with nothing.
-                Err(_) => query_input,
-            }
+    if let Some(Scope::Traverse {
+        predicate,
+        transitive,
+        limit_per_anchor,
+        levels,
+        max_depth,
+        ..
+    }) = &query_input.parent
+    {
+        if max_depth.is_some() && !*transitive {
+            return Err(Error::msg(
+                "Traverse scope: `maxDepth` bounds a transitive walk. Set `transitive: true`, or \
+                 leave it out for one step.",
+            ));
         }
-        _ => query_input,
+        // A containment walk is made in the executor over every edge, with no
+        // per-level breadth yet (design note, open in v1).
+        if predicate.is_none() && levels.is_some() {
+            return Err(Error::msg(
+                "Traverse scope: `levels` needs a `predicate`. A containment walk (no predicate) \
+                 takes `transitive` and `maxDepth`.",
+            ));
+        }
+        if predicate.is_none() && *transitive && limit_per_anchor.is_some() {
+            return Err(Error::msg(
+                "Traverse scope: `limitPerAnchor` is not supported on a transitive containment \
+                 walk. Bound it with `maxDepth`, or page the result with `limit`.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The id phase of [`execute_model_query_inner`] on its own: every record in
+/// scope that passes `where`, as the rows of the two-phase plan's first query
+/// with no window — `?source` and the binding the order sorts on: `?_sort_num` /
+/// `?_sort_str` for the value of `property`, or `?_first_ts`, the creation time, with
+/// none (see [`created_at_query`]). Nothing is hydrated. A union over several classes
+/// pages on these and hydrates only its page.
+///
+/// `None` when the store cannot answer the read on its own: a `where` that is
+/// matched after hydration, or a scope that slices per anchor (whose rows are
+/// one per anchor). Those need the full pipeline.
+pub(super) async fn select_ids(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    shape: &ModelShape,
+    query_input: &ModelQueryInput,
+    resolver: &dyn ShapeResolver,
+    property: Option<&str>,
+) -> Result<Option<Vec<Value>>, Error> {
+    refuse_unanswerable_scope(query_input)?;
+    let walked_input = with_walk(stop, store, query_input)?;
+    let query_input = walked_input.as_ref().unwrap_or(query_input);
+    refuse_unanswerable_link_author(query_input, shape, resolver)?;
+    if per_anchor_limit(query_input).is_some()
+        || level_limits(query_input).is_some()
+        || !all_where_pushable(query_input, shape, Some(resolver))
+    {
+        return Ok(None);
+    }
+    let Some(predicate) = property else {
+        // The kind's ids first, then their creation times (see `ids_query_of`).
+        let ids = match ids_query(shape, query_input, Some(resolver)) {
+            Some(ids_query) => {
+                let rows: Vec<Value> =
+                    serde_json::from_str(&store.query_async(stop, &ids_query).await?)?;
+                let ids: Vec<String> = rows
+                    .iter()
+                    .filter_map(|r| r["source"].as_str().map(str::to_string))
+                    .collect();
+                if ids.is_empty() {
+                    return Ok(Some(vec![]));
+                }
+                Some(ids)
+            }
+            None => None,
+        };
+        let sparql = created_at_query(shape, query_input, Some(resolver), ids.as_deref());
+        return Ok(Some(serde_json::from_str(
+            &store.query_async(stop, &sparql).await?,
+        )?));
     };
+    let pagination = SparqlPagination {
+        sort_key: SortKey::Property(predicate.to_string()),
+        direction: OrderDirection::ASC,
+        offset: None,
+        limit: None,
+        keyset: None,
+    };
+    let InstanceQueryPlan::TwoPhase {
+        pagination_subquery,
+        ..
+    } = build_instance_sparql(shape, query_input, Some(&pagination), Some(resolver))
+    else {
+        return Ok(None);
+    };
+    let rows_json = store.query_async(stop, &pagination_subquery).await?;
+    Ok(Some(serde_json::from_str(&rows_json)?))
+}
+
+/// Inner implementation with recursion depth tracking.
+///
+/// The `depth` parameter prevents infinite cycles when resolving nested
+/// `include` relations (e.g. A includes B which includes A).  If depth
+/// exceeds [`MAX_INCLUDE_DEPTH`], an empty result is returned.
+pub(super) async fn execute_model_query_inner(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    shape: &ModelShape,
+    query_input: &ModelQueryInput,
+    resolver: &dyn ShapeResolver,
+    depth: u8,
+) -> Result<ModelQueryResult, Error> {
+    if depth > MAX_INCLUDE_DEPTH {
+        log::warn!(
+            "Include resolution depth {} exceeded for class '{}'; returning empty",
+            MAX_INCLUDE_DEPTH,
+            shape.target_class
+        );
+        return Ok(ModelQueryResult {
+            instances: vec![],
+            total_count: query_input.count.unwrap_or(false).then_some(0),
+            next_cursor: None,
+        });
+    }
+
+    refuse_unanswerable_scope(query_input)?;
+
+    // A transitive scope over containment, bounded by `maxDepth`, or under a
+    // guard that restricts links is walked here and handed to the builder as
+    // pairs (see `ModelQueryInput::walked`), so the rows, the page and the
+    // count all read the same walk.
+    let walked_input = with_walk(stop, store, query_input)?;
+    let query_input = walked_input.as_ref().unwrap_or(query_input);
+    let walk_order = walk_order(query_input);
 
     // A per-link `author` condition is answered in the store or not at all.
     // The post-hydration fallback only knows the earliest link's author, so a
@@ -387,7 +670,28 @@ pub(super) async fn execute_model_query_inner(
     // full pipeline was just taught not to report; leaving it here would mean the same walk answers
     // two different figures depending on whether the caller asked for rows alongside it, and
     // `count()` in TypeScript is exactly `limit: 0`. A walk has to be walked to be counted.
+    let wants_count = query_input.count.unwrap_or(false);
     let is_count_only = query_input.limit == Some(0);
+    // The count-only returns below answer before the page pipeline — and its
+    // cursor refusals — runs, so the `after` checks have to come first: a
+    // count-only query has no page a cursor can point into, and an `include`
+    // cursor would be dropped the way it would be on any other early answer.
+    // `refuse_unsupported_cursor` holds every `after` rule that needs no
+    // shape (`model_query_classes_within` runs it ahead of its own empty
+    // answers) and returns the decoded cursor the keyset block below pages
+    // from; what is still refused there needs the shape.
+    let cursor = if depth == 0 {
+        refuse_unsupported_cursor(query_input)?
+    } else {
+        None
+    };
+    if is_count_only && !wants_count {
+        return Ok(ModelQueryResult {
+            instances: vec![],
+            total_count: None,
+            next_cursor: None,
+        });
+    }
     let count_only_can_skip_the_walk = !matches!(
         query_input.parent,
         Some(Scope::Traverse {
@@ -400,7 +704,7 @@ pub(super) async fn execute_model_query_inner(
         && all_where_pushable(query_input, shape, Some(resolver))
     {
         if let Some(sparql) = build_count_sparql(shape, query_input, Some(resolver)) {
-            let result_json = store.query(&sparql)?;
+            let result_json = store.query(stop, &sparql)?;
             let results: Vec<Value> = serde_json::from_str(&result_json)?;
             let count = results
                 .first()
@@ -413,72 +717,14 @@ pub(super) async fn execute_model_query_inner(
                 .unwrap_or(0);
             return Ok(ModelQueryResult {
                 instances: vec![],
-                total_count: count,
+                total_count: Some(count),
+                next_cursor: None,
             });
         }
     }
 
     // Full pipeline.
-    //
-    // A single order key is pushable to SPARQL when it is:
-    //   - a reifier-timestamp synonym (`timestamp`/`createdAt`/`updatedAt`),
-    //   - a scalar property on the entry shape,
-    //   - a `$`-prefixed projection count key whose `from` relation exists, or
-    //   - a dotted relation-property path (`relName.propName`) where the
-    //     relation exists in the shape's include_relations and the named
-    //     property exists as a scalar on the target shape.
-    // Anything else (or more than one key) falls back to the post-hydration
-    // Rust sort.
-    let order_fully_pushable = {
-        match &query_input.order {
-            None => true,
-            Some(order) => {
-                order.len() == 1 && {
-                    let name = &order[0].0;
-                    if name == "timestamp" || name == "createdAt" || name == "updatedAt" {
-                        true
-                    } else if shape
-                        .properties
-                        .iter()
-                        .any(|p| p.name == *name && !p.is_collection && !p.predicate.is_empty())
-                    {
-                        true
-                    } else if name.starts_with('$') {
-                        query_input
-                            .projections
-                            .as_ref()
-                            .and_then(|projs| projs.get(name.as_str()))
-                            .map(|proj| {
-                                proj.count
-                                    && shape
-                                        .properties
-                                        .iter()
-                                        .any(|p| p.name == proj.from && !p.predicate.is_empty())
-                            })
-                            .unwrap_or(false)
-                    } else if let Some(dot_pos) = name.find('.') {
-                        let rel_name = &name[..dot_pos];
-                        let prop_name = &name[dot_pos + 1..];
-                        shape
-                            .include_relations
-                            .iter()
-                            .find(|r| r.name == rel_name && !r.predicate.is_empty())
-                            .and_then(|rel| resolver.get_shape(&rel.target_class_name).ok())
-                            .map(|target_shape| {
-                                target_shape.properties.iter().any(|p| {
-                                    p.name == prop_name
-                                        && !p.is_collection
-                                        && !p.predicate.is_empty()
-                                })
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    }
-                }
-            }
-        }
-    };
+    let order_fully_pushable = order_fully_pushable(query_input, shape, resolver);
     let can_push_pagination =
         all_where_pushable(query_input, shape, Some(resolver)) && order_fully_pushable;
 
@@ -535,7 +781,40 @@ pub(super) async fn execute_model_query_inner(
     // taken one of its parent's places. That is the same trade `limit_per_anchor` has always made,
     // and the alternative — fetching a level whole to filter it — is what the limit exists to avoid.
     let scope_needs_phases = anchor_limit.is_some() || walk.is_some();
-    let sparql_pagination = if scope_needs_phases
+
+    // Keyset cursor (`after`), top-level queries only: `Some(None)` = first
+    // page in cursor mode, `Some(Some(c))` = continue after `c`. Only the
+    // timestamp order, fully in the store, with a `limit` and without a
+    // non-zero `offset`; see `cursor.rs`. A containment walk with no order is
+    // ordered by the walk, not by timestamp, so it takes no cursor either.
+    // Anything else that sends `after` is refused: a missing `nextCursor`
+    // would read as the last page.
+    let keyset: Option<Option<KeysetCursor>> = match query_input.after.as_deref() {
+        Some(_) if depth == 0 => {
+            // The rules that read only the query ran above; what remains
+            // needs the shape: the page's `where` and `order` must be ones
+            // the store can evaluate, or a `limit` cut in the store would
+            // not be the page the caller asked for.
+            if !can_push_pagination {
+                return Err(Error::msg(
+                    "`after` cursors need the timestamp order (no `order`, or one of \
+                     timestamp/createdAt/updatedAt), a `limit`, a `where` the store can \
+                     evaluate, no non-zero `offset`, and no per-anchor limit or `levels`. \
+                     Page any other query with `offset`.",
+                ));
+            }
+            Some(cursor)
+        }
+        _ => None,
+    };
+
+    // A containment walk with no order keeps the walk's order, which the
+    // store cannot sort by: it is applied below, with the window, after
+    // hydration.
+    let sparql_pagination = if walk_order.is_some() {
+        None
+    } else if scope_needs_phases
+        || keyset.is_some()
         || (can_push_pagination && (query_input.limit.is_some() || query_input.offset.is_some()))
     {
         let direction = query_input
@@ -580,22 +859,19 @@ pub(super) async fn execute_model_query_inner(
                         .iter()
                         .find(|r| r.name == rel_name && !r.predicate.is_empty())
                         .and_then(|rel| {
-                            resolver
-                                .get_shape(&rel.target_class_name)
-                                .ok()
-                                .and_then(|ts| {
-                                    ts.properties
-                                        .iter()
-                                        .find(|p| {
-                                            p.name == prop_name
-                                                && !p.is_collection
-                                                && !p.predicate.is_empty()
-                                        })
-                                        .map(|p| SortKey::RelationProperty {
-                                            rel_pred: rel.predicate.clone(),
-                                            prop_pred: p.predicate.clone(),
-                                        })
-                                })
+                            resolver.get_shape(rel.target()).ok().and_then(|ts| {
+                                ts.properties
+                                    .iter()
+                                    .find(|p| {
+                                        p.name == prop_name
+                                            && !p.is_collection
+                                            && !p.predicate.is_empty()
+                                    })
+                                    .map(|p| SortKey::RelationProperty {
+                                        rel_pred: rel.predicate.clone(),
+                                        prop_pred: p.predicate.clone(),
+                                    })
+                            })
                         })
                         .unwrap_or(SortKey::Timestamp)
                 } else {
@@ -613,6 +889,7 @@ pub(super) async fn execute_model_query_inner(
                 None
             },
             limit: if push_window { query_input.limit } else { None },
+            keyset: keyset.clone(),
         })
     } else {
         None
@@ -635,10 +912,12 @@ pub(super) async fn execute_model_query_inner(
     // Captures the source IRI order returned by the phase-1 pagination subquery
     // so we can restore it after hydration (which uses BTreeMap, alphabetical order).
     let mut pagination_source_order: Option<Vec<String>> = None;
+    // Cursor mode: size of the id page and its last `(first timestamp, id)`.
+    let mut page_tail: Option<(usize, Option<(String, String)>)> = None;
 
     let raw_results: Vec<Value> = match query_plan {
         InstanceQueryPlan::Single(sparql) => {
-            let result_json = store.query_async(&sparql).await?;
+            let result_json = store.query_async(stop, &sparql).await?;
             serde_json::from_str(&result_json)?
         }
         InstanceQueryPlan::TwoPhase {
@@ -651,6 +930,7 @@ pub(super) async fn execute_model_query_inner(
             let ordered_ids: Vec<String> = match (&walk, walk_roots(query_input)) {
                 (Some(levels), Some((roots, predicate, direction))) => {
                     walk_levels(
+                        stop,
                         store,
                         shape,
                         query_input,
@@ -666,10 +946,19 @@ pub(super) async fn execute_model_query_inner(
                     .await?
                 }
                 _ => {
-                    let page_json = store.query_async(&pagination_subquery).await?;
+                    let page_json = store.query_async(stop, &pagination_subquery).await?;
                     let mut page_results: Vec<Value> = serde_json::from_str(&page_json)?;
                     if let Some(n) = anchor_limit {
                         slice_per_anchor(&mut page_results, n);
+                    }
+                    if keyset.is_some() {
+                        let last = page_results.last().and_then(|r| {
+                            Some((
+                                r["_first_ts"].as_str()?.to_string(),
+                                r["source"].as_str()?.to_string(),
+                            ))
+                        });
+                        page_tail = Some((page_results.len(), last));
                     }
                     page_results
                         .iter()
@@ -683,20 +972,14 @@ pub(super) async fn execute_model_query_inner(
             if ordered_ids.is_empty() {
                 vec![]
             } else {
-                let source_ids: Vec<String> = ordered_ids
-                    .iter()
-                    .filter_map(|s| validate_iri(s).ok().map(|s| s.to_string()))
-                    .collect();
-
-                if source_ids.is_empty() {
-                    vec![]
-                } else {
-                    let source_constraint = values_or_str_filter("source", &source_ids);
-                    let local_status = local_status_filter(shape);
-                    let link_status = link_status_filter(query_input.link_status.as_ref());
-                    let proof_valid = proof_valid_filter(query_input.include_unverified);
-                    let property_sparql = format!(
-                        r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
+                // Every id the store answered, whatever its text: an id that cannot sit in `<…>`
+                // (a space, a quote) is matched by `STR`, escaped.
+                let source_constraint = values_or_str_filter("source", &ordered_ids);
+                let local_status = local_status_filter(shape);
+                let link_status = link_status_filter(query_input.link_status.as_ref());
+                let proof_valid = proof_valid_filter(query_input.include_unverified);
+                let property_sparql = format!(
+                    r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
     {source_constraint}
 {predicate_filter}    ?source ?predicate ?target .
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
@@ -704,10 +987,9 @@ pub(super) async fn execute_model_query_inner(
     ?_reifier <ad4m://ontology/author> ?author .
     ?_reifier <ad4m://ontology/timestamp> ?timestamp .
 {link_status}{proof_valid}{local_status}}}"#
-                    );
-                    let result_json = store.query_async(&property_sparql).await?;
-                    serde_json::from_str(&result_json)?
-                }
+                );
+                let result_json = store.query_async(stop, &property_sparql).await?;
+                serde_json::from_str(&result_json)?
             }
         }
     };
@@ -735,25 +1017,42 @@ pub(super) async fn execute_model_query_inner(
         });
     }
 
-    // Apply transform expressions for resolveLanguage properties
-    resolve_language_transforms(&shape, &mut instances).await?;
+    // Apply transform expressions for resolveLanguage properties. A language-backed value is a
+    // fetch per row, so it is resolved only where it is needed, each once:
+    //   - what the filter and sort below read (`read_before_window`), for every row, here;
+    //   - what the query hands back (`returned`: every property when it names no `properties`)
+    //     and the filter and sort did not read, for the page only, after the window.
+    // A property in neither is never resolved: it keeps its hydrated value and is stripped.
+    let read_before_window = read_before_window(query_input);
+    let returned_keys = returned(query_input);
+    let is_returned = |name: &str| {
+        returned_keys
+            .as_ref()
+            .is_none_or(|keep| keep.iter().any(|k| k == name))
+    };
+    resolve_language_transforms(shape, &mut instances, |name| {
+        read_before_window.contains(name)
+    })
+    .await?;
 
-    // Resolve reverse relations
-    let reverse_rels: Vec<(String, String, bool)> = shape
+    // Reverse relations are a store read each, so by the same rule: what the filter and sort read
+    // for every row, here; what the query returns and they did not read, for the page only, after
+    // the window; the rest never.
+    let (reverse_before_window, reverse_on_page): (Vec<_>, Vec<_>) = shape
         .properties
         .iter()
         .filter(|p| p.direction.as_deref() == Some("reverse"))
+        .filter(|p| read_before_window.contains(&p.name) || is_returned(&p.name))
         .map(|p| (p.name.clone(), p.predicate.clone(), p.is_scalar_relation))
-        .collect();
-    if !reverse_rels.is_empty() && !instances.is_empty() {
-        resolve_reverse_relations(
-            store,
-            &mut instances,
-            &reverse_rels,
-            query_input.link_status.as_ref(),
-            query_input.include_unverified,
-        )?;
-    }
+        .partition(|(name, _, _)| read_before_window.contains(name));
+    resolve_reverse_relations(
+        stop,
+        store,
+        &mut instances,
+        &reverse_before_window,
+        query_input.link_status.as_ref(),
+        query_input.include_unverified,
+    )?;
 
     // Apply post-hydration where-clause filters
     if let Some(ref where_clause) = query_input.where_clause {
@@ -779,11 +1078,34 @@ pub(super) async fn execute_model_query_inner(
     // A per-anchor limit without a walk keeps the store's count. There the scope *is* the whole
     // question — "how many replies exist under these anchors" — and the limit says how many of them
     // to return, exactly the "showing 5 of 320" reading a total carries everywhere else.
-    let total_count = if walk.is_some() {
-        instances.len()
+    //
+    // A page the store cut short already tells the total, so no COUNT runs for it. That only holds
+    // where the store applied the caller's window (`window_pushed`): then nothing after the id phase
+    // drops rows (no post-hydration filter, no per-anchor slice), and the id phase groups by
+    // `?source` over the same scope patterns the COUNT's `DISTINCT ?source` reads, so its page
+    // length (not the hydrated instances) is the figure the COUNT would extend.
+    //
+    // A page after a cursor is the exception: the rows before the cursor are skipped by the keyset,
+    // not by an `offset` the page could add back, so a short page there tells only how many rows
+    // follow the cursor. Such a page takes the COUNT; a first cursor page (`after: ""`) starts at
+    // the beginning, like offset 0, and keeps the shortcut.
+    let after_a_cursor = matches!(keyset, Some(Some(_)));
+    let page_total = if window_pushed && !after_a_cursor {
+        pagination_source_order.as_ref().and_then(|page| {
+            total_from_short_page(query_input.offset, query_input.limit, page.len())
+        })
+    } else {
+        None
+    };
+    let total_count = if !wants_count {
+        None
+    } else if walk.is_some() {
+        Some(instances.len())
+    } else if let Some(total) = page_total {
+        Some(total)
     } else if sparql_pagination.is_some() {
         if let Some(count_sparql) = build_count_sparql(shape, query_input, Some(resolver)) {
-            let result_json = store.query(&count_sparql)?;
+            let result_json = store.query(stop, &count_sparql)?;
             let results: Vec<Value> = serde_json::from_str(&result_json)?;
             results
                 .first()
@@ -793,12 +1115,12 @@ pub(super) async fn execute_model_query_inner(
                         .and_then(|s| s.parse::<usize>().ok())
                         .or_else(|| r["cnt"].as_u64().map(|n| n as usize))
                 })
-                .unwrap_or(instances.len())
+                .or(Some(instances.len()))
         } else {
-            instances.len()
+            Some(instances.len())
         }
     } else {
-        instances.len()
+        Some(instances.len())
     };
 
     // Apply ordering and pagination
@@ -825,7 +1147,15 @@ pub(super) async fn execute_model_query_inner(
             instances.into_iter().skip(offset).collect()
         }
     } else {
-        if let Some(ref order) = query_input.order {
+        if let Some(positions) = &walk_order {
+            instances.sort_by_key(|inst| {
+                inst["id"]
+                    .as_str()
+                    .and_then(|id| positions.get(id))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        } else if let Some(ref order) = query_input.order {
             sort_instances(&mut instances, order);
         } else if query_input.limit.is_some() || query_input.offset.is_some() {
             sort_instances(
@@ -842,14 +1172,45 @@ pub(super) async fn execute_model_query_inner(
         }
     };
 
-    // Evaluate property/relation getters (post-pagination)
+    // A full page may have a successor; a short one is the last.
+    let next_cursor = match (&keyset, query_input.limit, page_tail) {
+        (Some(_), Some(limit), Some((len, Some((ts, id))))) if limit > 0 && len >= limit => {
+            let direction = sparql_pagination
+                .as_ref()
+                .map(|pg| pg.direction)
+                .unwrap_or(OrderDirection::ASC);
+            Some(KeysetCursor::new(ts, id, direction).encode())
+        }
+        _ => None,
+    };
+
+    // The language-backed values the filter and sort did not read, for the page only, and of
+    // those only what the query hands back: the strip below drops the rest.
+    resolve_language_transforms(shape, &mut paginated, |name| {
+        !read_before_window.contains(name) && is_returned(name)
+    })
+    .await?;
+
+    // The reverse relations the filter and sort did not read, for the page only.
+    resolve_reverse_relations(
+        stop,
+        store,
+        &mut paginated,
+        &reverse_on_page,
+        query_input.link_status.as_ref(),
+        query_input.include_unverified,
+    )?;
+
+    // Evaluate property/relation getters (post-pagination), only for what the query returns: they
+    // run after the filter and sort, so those never read a getter's value.
     if !paginated.is_empty() {
         let deep_query = query_input.deep_query.unwrap_or(true);
         evaluate_getters(
+            stop,
             store,
             &mut paginated,
             shape,
-            query_input.include.as_ref(),
+            returned_keys.as_deref(),
             deep_query,
             query_input.link_status.as_ref(),
             query_input.include_unverified,
@@ -860,6 +1221,7 @@ pub(super) async fn execute_model_query_inner(
     if let Some(ref include) = query_input.include {
         if !paginated.is_empty() && !shape.include_relations.is_empty() {
             resolve_includes_recursive(
+                stop,
                 store,
                 &mut paginated,
                 include,
@@ -874,15 +1236,7 @@ pub(super) async fn execute_model_query_inner(
     }
 
     // Strip unrequested properties if specified
-    let mut final_instances: Vec<Value> = if let Some(ref requested) = query_input.properties {
-        let mut keep = requested.clone();
-        if let Some(ref inc) = query_input.include {
-            for rel_name in inc.keys() {
-                if !keep.contains(rel_name) {
-                    keep.push(rel_name.clone());
-                }
-            }
-        }
+    let mut final_instances: Vec<Value> = if let Some(keep) = returned_keys {
         paginated
             .into_iter()
             .map(|inst| filter_properties(inst, &keep))
@@ -893,6 +1247,7 @@ pub(super) async fn execute_model_query_inner(
 
     // After `filter_properties`, so a `properties` selection cannot strip it.
     attach_links(
+        stop,
         store,
         shape,
         &link_keys,
@@ -905,6 +1260,7 @@ pub(super) async fn execute_model_query_inner(
     // Attach projection results
     if let Some(ref projections) = query_input.projections {
         resolve_projections(
+            stop,
             store,
             &mut final_instances,
             projections,
@@ -920,7 +1276,60 @@ pub(super) async fn execute_model_query_inner(
     Ok(ModelQueryResult {
         instances: final_instances,
         total_count,
+        next_cursor,
     })
+}
+
+/// The keys a query hands back of each instance, or `None` when it names no `properties` and so
+/// returns every one: the named properties, the `include` keys beside them, and [`ALWAYS_KEPT`] —
+/// exactly what [`filter_properties`] keeps.
+pub(super) fn returned(query: &ModelQueryInput) -> Option<Vec<String>> {
+    let requested = query.properties.as_ref()?;
+    let mut keep: Vec<String> = ALWAYS_KEPT.iter().map(|k| k.to_string()).collect();
+    let include_keys = query.include.iter().flat_map(|include| include.keys());
+    for name in requested.iter().chain(include_keys) {
+        if !keep.contains(name) {
+            keep.push(name.clone());
+        }
+    }
+    Some(keep)
+}
+
+/// Every property the `where` and the `order` name, read as [`matches_where`] and
+/// [`sort_instances`] read them: the values the post-hydration filter and sort need, so the ones a
+/// language holds are resolved before them. A name too many costs a fetch per row; a name missing
+/// would filter or sort on the undecoded value.
+fn read_before_window(query: &ModelQueryInput) -> HashSet<String> {
+    fn walk(clause: &BTreeMap<String, WhereCondition>, names: &mut HashSet<String>) {
+        for (name, condition) in clause {
+            match (name.as_str(), condition) {
+                ("OR" | "AND", WhereCondition::SubClauses(branches)) => {
+                    branches.iter().for_each(|branch| walk(branch, names))
+                }
+                ("NOT", _) => {
+                    if let Some(branch) = condition.as_not_clause() {
+                        walk(&branch, names);
+                    }
+                }
+                _ => {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    let mut names: HashSet<String> = HashSet::new();
+    if let Some(clause) = &query.where_clause {
+        walk(clause, &mut names);
+    }
+    // A dotted sort key (`file.name`) reads a field of the decoded `file`.
+    names.extend(
+        query
+            .order
+            .iter()
+            .flatten()
+            .map(|(key, _)| key.split('.').next().unwrap_or(key).to_string()),
+    );
+    names
 }
 
 /// Apply transform expressions to expression-resolved properties.
@@ -933,9 +1342,14 @@ pub(super) async fn execute_model_query_inner(
 ///   - `Some(<addr>)`    → expression on that custom language.
 /// Values stored as deterministic `literal:` IRIs (i.e. `resolve_language ==
 /// None`) are left untouched by the per-value check below.
-async fn resolve_language_transforms(
+///
+/// Only the properties whose name `resolve` accepts are touched, so a pipeline
+/// can resolve what its filter reads before the filter and what it returns after
+/// its page, each once (see `execute_model_query_inner`).
+pub(super) async fn resolve_language_transforms(
     shape: &ModelShape,
     instances: &mut [Value],
+    resolve: impl Fn(&str) -> bool,
 ) -> Result<(), Error> {
     // Two kinds of properties need post-hydration work here:
     //   - expression-resolved properties (`resolve_language` set): fetch the
@@ -947,6 +1361,10 @@ async fn resolve_language_transforms(
         .properties
         .iter()
         .filter(|p| !p.is_deterministic_literal() || p.transform.is_some())
+        // A reverse property holds the ids of the instances that point here,
+        // filled in between the two passes, not a value to resolve.
+        .filter(|p| p.direction.as_deref() != Some("reverse"))
+        .filter(|p| resolve(&p.name))
         .collect();
 
     if resolve_props.is_empty() {

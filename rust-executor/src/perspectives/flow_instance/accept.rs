@@ -31,11 +31,14 @@
 //! and it is the one that runs here.
 
 use super::atom::{
-    check_outputs_commitment, signed_by, OutputRef, TransitionAtom, ACCEPTED_BY_PREDICATE,
-    FLOW_INSTANCE_PREDICATE,
+    check_outputs_commitment, signed_by, OutputRef, OutputsRefusal, TransitionAtom,
+    ACCEPTED_BY_PREDICATE, FLOW_INSTANCE_PREDICATE,
 };
-use super::pass::{run_flow_consensus_pass, FireOutcome};
+use super::pass::{
+    catch_up_before_own_vote, run_flow_consensus_pass, run_flow_pass_for_co_owners, FireOutcome,
+};
 use super::receipt::is_terminal_state;
+use super::refusal::{FlowError, FlowRefusal};
 use super::FlowInstance;
 use crate::agent::AgentContext;
 use crate::perspectives::flow_context::{
@@ -45,6 +48,7 @@ use crate::perspectives::flow_evaluator::{
     recompute_evidence_hash, run_query, EvidenceItem, RequiresQueryable,
 };
 use crate::perspectives::perspective_instance::PerspectiveInstance;
+use crate::perspectives::sparql_store::EvalStop;
 use crate::types::{DecoratedLinkExpression, Link, LinkQuery, LinkStatus};
 use std::collections::HashMap;
 
@@ -57,35 +61,55 @@ use std::collections::HashMap;
 /// (each failure names its own `OutputsRefusal`). Returns whatever
 /// settled as a result, which may be nothing: a vote that does not yet reach
 /// quorum is a landed vote, not a failure.
+///
+/// Holds the perspective's `flow_pass_lock` throughout, so no background
+/// pass records this vote's settle before this call's own pass reports it.
 pub async fn accept_flow_proposal(
     perspective: &mut PerspectiveInstance,
     proposal_uri: &str,
     context: &AgentContext,
-) -> anyhow::Result<Vec<FireOutcome>> {
+) -> Result<Vec<FireOutcome>, FlowError> {
+    let lock = perspective.flow_pass_lock.clone();
+    let _passes = lock.lock().await;
+    accept_flow_proposal_locked(perspective, proposal_uri, context).await
+}
+
+/// [`accept_flow_proposal`] for a caller that already holds `flow_pass_lock`.
+pub(crate) async fn accept_flow_proposal_locked(
+    perspective: &mut PerspectiveInstance,
+    proposal_uri: &str,
+    context: &AgentContext,
+) -> Result<Vec<FireOutcome>, FlowError> {
     let links = proposal_links(perspective, proposal_uri).await?;
     let Some(instance_uri) = links.iter().find_map(|l| {
         (l.data.predicate.as_deref() == Some(FLOW_INSTANCE_PREDICATE))
             .then(|| l.data.target.clone())
     }) else {
-        return Err(anyhow::anyhow!(
-            "proposal {proposal_uri} carries no {FLOW_INSTANCE_PREDICATE} link — not engine-visible, accept not recorded"
-        ));
+        return Err(FlowRefusal::NotEngineVisible {
+            proposal: proposal_uri.to_string(),
+            reason: None,
+        }
+        .into());
     };
     // The visibility gate IS the atom check, so what a client may vote on and
     // what the fold may count are one rule. A proposal that fails it is left
     // in place: a mid-sync proposer link may still arrive and complete it.
-    let atom = TransitionAtom::from_links(&instance_uri, proposal_uri, &links).map_err(|reason| {
-        anyhow::anyhow!(
-            "proposal {proposal_uri} is not engine-visible ({reason} — a mid-sync proposal may still complete) — accept not recorded"
-        )
-    })?;
+    let atom =
+        TransitionAtom::from_links(&instance_uri, proposal_uri, &links).map_err(|reason| {
+            FlowRefusal::NotEngineVisible {
+                proposal: proposal_uri.to_string(),
+                reason: Some(reason.to_string()),
+            }
+        })?;
 
-    let flows = load_shacl_flows(perspective).await?;
+    let flows = load_shacl_flows(&EvalStop::none(), perspective).await?;
     let instances = load_all_flow_instances(perspective).await?;
     let record = instances
         .iter()
         .find(|r| r.instance_uri == instance_uri)
-        .ok_or_else(|| anyhow::anyhow!("no FlowInstance at {instance_uri}"))?;
+        .ok_or_else(|| FlowRefusal::NoInstance {
+            instance: instance_uri.clone(),
+        })?;
     let flow = flows
         .get(&record.flow_uri)
         .ok_or_else(|| anyhow::anyhow!("flow `{}` is not in the catalogue", record.flow_uri))?;
@@ -93,11 +117,13 @@ pub async fn accept_flow_proposal(
 
     let derived = instance.derive_state(perspective).await?;
     if atom.from_state != derived.state {
-        return Err(anyhow::anyhow!(
-            "proposal {proposal_uri} is stale: it leaves `{}` but {instance_uri} is in `{}` — accept not recorded",
-            atom.from_state,
-            derived.state
-        ));
+        return Err(FlowRefusal::StaleProposal {
+            proposal: proposal_uri.to_string(),
+            leaves: atom.from_state.clone(),
+            instance: instance_uri.clone(),
+            current: derived.state.clone(),
+        }
+        .into());
     }
 
     // The one guard re-run in this engine, and it gates only our own
@@ -119,9 +145,10 @@ pub async fn accept_flow_proposal(
     // gone). Sealed(h) and NoGuard both produce a well-defined hash, so they
     // can be compared against the proposal's stored seal.
     if recomputed.hash().as_deref() != Some(atom.evidence_hash.as_str()) {
-        return Err(anyhow::anyhow!(
-            "proposal {proposal_uri} cites evidence this replica cannot reproduce — refusing to co-sign; the proposal is left untouched"
-        ));
+        return Err(FlowRefusal::EvidenceUnreproducible {
+            proposal: proposal_uri.to_string(),
+        }
+        .into());
     }
 
     // Into a terminal state the vote also agrees to the run's outputs.
@@ -132,9 +159,22 @@ pub async fn accept_flow_proposal(
         HashMap::new()
     };
     check_outputs_commitment(&atom, terminal, |r| loaded.get(r).cloned()).map_err(|refusal| {
-        anyhow::anyhow!(
-            "proposal {proposal_uri} is refused: {refusal} — refusing to co-sign; the proposal is left untouched"
-        )
+        let proposal = proposal_uri.to_string();
+        match refusal {
+            OutputsRefusal::Uncommitted => FlowRefusal::OutputsUncommitted { proposal },
+            OutputsRefusal::OutputNotInstance { output } => FlowRefusal::OutputNotInstance {
+                output,
+                proposal: Some(proposal),
+            },
+            OutputsRefusal::HashMismatch {
+                committed,
+                recomputed,
+            } => FlowRefusal::OutputsMismatch {
+                proposal,
+                committed,
+                recomputed,
+            },
+        }
     })?;
 
     let did = crate::agent::did_for_context(context)
@@ -152,6 +192,9 @@ pub async fn accept_flow_proposal(
     if already {
         log::debug!("accept_flow_proposal: {proposal_uri} already accepted by {did}");
     } else {
+        // So the pass below reports what this vote settles, even when it is
+        // this agent's first contact with the instance.
+        catch_up_before_own_vote(perspective, context, &instance_uri).await;
         perspective
             .add_link(
                 Link {
@@ -166,26 +209,29 @@ pub async fn accept_flow_proposal(
             .await
             .map_err(|e| anyhow::anyhow!("accept_flow_proposal: add_link failed: {e:#}"))?;
     }
-    Ok(run_flow_consensus_pass(
-        perspective,
-        None,
-        context,
-        None,
-        Some(std::slice::from_ref(&instance_uri)),
-    )
-    .await)
+    let only = std::slice::from_ref(&instance_uri);
+    let outcomes = run_flow_consensus_pass(perspective, None, context, None, Some(only)).await;
+    run_flow_pass_for_co_owners(perspective, context, None, Some(only)).await;
+    Ok(outcomes)
 }
 
 /// Reject a proposal: retract the links on it that this replica signed.
 ///
-/// Invariant: a replica only ever refuses its own action. So we delete only
+/// Invariant: a replica only ever refuses its own action. So we retract only
 /// the links this DID actually signed — another agent's links are theirs to
 /// retract, and a link that merely *claims* our authorship without a valid
 /// signature is not our action either, so it is left alone.
 ///
-/// There is deliberately no "already fired, refuse" guard. A `resolved_as →
-/// "fired"` mark is an index any member may write, not authority, and this
-/// engine reads no mark to decide anything. Retracting a vote that helped
+/// A proposal's links are monotonic (#1176): each one ends by a signed
+/// `ad4m://retracted` tombstone naming its signature
+/// ([`crate::perspectives::monotonic`]), never by a removal. The tombstones
+/// take the links out of this store at once and out of every peer's when
+/// they sync; readers see the links gone, as after a removal. Our earlier
+/// tombstones on the proposal are not counted again.
+///
+/// There is deliberately no "already fired, refuse" guard. A fired mark is
+/// this replica's own index (`replica_state`), not authority, and this engine
+/// reads no mark to decide anything. Retracting a vote that helped
 /// settle an edge therefore does move the flow back — that is the semantics
 /// stated in this module's parent doc, not a hole in this function: state is
 /// a function of the links present now.
@@ -193,7 +239,8 @@ pub async fn reject_flow_proposal(
     perspective: &mut PerspectiveInstance,
     proposal_uri: &str,
     context: &AgentContext,
-) -> anyhow::Result<usize> {
+) -> Result<usize, FlowError> {
+    use crate::perspectives::monotonic::{is_retractable, retraction_for};
     use crate::types::LinkExpression;
 
     let links = proposal_links(perspective, proposal_uri).await?;
@@ -201,24 +248,43 @@ pub async fn reject_flow_proposal(
     let did = crate::agent::did_for_context(context)
         .map_err(|e| anyhow::anyhow!("reject_flow_proposal: no acting DID: {e:#}"))?;
 
-    let to_remove: Vec<LinkExpression> = links
+    // Shared links end by tombstone; our Local ones (a `resolved_as` mark
+    // written before the marks moved to `replica_state`) are this replica's
+    // own and are removed as before.
+    let (shared, local): (Vec<_>, Vec<_>) = links
         .into_iter()
         .filter(|l| signed_by(l, &did))
-        .map(LinkExpression::from)
-        .collect();
+        .partition(|l| l.status != Some(LinkStatus::Local));
+    let tombstones = shared
+        .into_iter()
+        .filter(|l| is_retractable(l.data.predicate.as_deref()))
+        .map(|l| retraction_for(&LinkExpression::from(l)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("reject_flow_proposal: {e:#}"))?;
+    let local: Vec<LinkExpression> = local.into_iter().map(LinkExpression::from).collect();
 
-    if to_remove.is_empty() {
-        return Err(anyhow::anyhow!(
-            "proposal {proposal_uri} carries no link signed by {did} — cannot reject another agent's proposal"
-        ));
+    if tombstones.is_empty() && local.is_empty() {
+        return Err(FlowRefusal::NotYourProposal {
+            proposal: proposal_uri.to_string(),
+            agent: did,
+        }
+        .into());
     }
 
     // Callers report this rather than a bare "deleted": retracting one vote
     // and retracting a whole proposal are different events, and the count is
     // the only thing that distinguishes them at the wire.
-    let retracted = to_remove.len();
+    let retracted = tombstones.len() + local.len();
+    if !tombstones.is_empty() {
+        perspective
+            .add_links(tombstones, LinkStatus::Shared, None, context)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("reject_flow_proposal: writing retractions failed: {e:#}")
+            })?;
+    }
     perspective
-        .remove_links(to_remove, None)
+        .remove_links(local, None)
         .await
         .map_err(|e| anyhow::anyhow!("reject_flow_proposal: remove_links failed: {e:#}"))?;
     Ok(retracted)
@@ -263,7 +329,7 @@ pub(crate) async fn load_outputs<Q: RequiresQueryable + ?Sized>(
 async fn proposal_links(
     perspective: &PerspectiveInstance,
     proposal_uri: &str,
-) -> anyhow::Result<Vec<DecoratedLinkExpression>> {
+) -> Result<Vec<DecoratedLinkExpression>, FlowError> {
     let links = perspective
         .get_links(&LinkQuery {
             source: Some(proposal_uri.to_string()),
@@ -272,9 +338,10 @@ async fn proposal_links(
         .await
         .map_err(|e| anyhow::anyhow!("proposal lookup on {proposal_uri} failed: {e:#}"))?;
     if links.is_empty() {
-        return Err(anyhow::anyhow!(
-            "no FlowTransitionProposal at {proposal_uri}"
-        ));
+        return Err(FlowRefusal::NoProposal {
+            proposal: proposal_uri.to_string(),
+        }
+        .into());
     }
     Ok(links)
 }

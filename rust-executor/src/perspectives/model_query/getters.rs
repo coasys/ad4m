@@ -19,16 +19,16 @@
 //! ([`apply_where_filter_to_relation`]) can further narrow down relation
 //! results based on target instance properties.
 
-use deno_core::anyhow::Error;
+use anyhow::Error;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
 use super::filtering::matches_condition;
 use super::hydration::{reorder_members, ORDERING_STASH_KEY};
 use super::sparql_builder::{verified_link_exists, LinkGuard};
-use super::types::{IncludeValue, ModelShape, ShapeProperty};
+use super::types::{ModelShape, ShapeProperty};
 use super::utils::{parse_literal_value, validate_iri, values_or_str_filter};
-use crate::perspectives::sparql_store::SparqlStore;
+use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::LinkStatus;
 
 /// Decode a SPARQL getter row's raw string based on the property's
@@ -55,6 +55,7 @@ fn decode_getter_target(target: &str, datatype: Option<&str>) -> Value {
 /// the client requests a targeted getter evaluation (as opposed to the
 /// full query pipeline).  Returns a map of `instance_id → { prop: value }`.
 pub fn evaluate_getters_batch(
+    stop: &EvalStop,
     store: &SparqlStore,
     shape: &ModelShape,
     instance_ids: &[String],
@@ -104,6 +105,7 @@ pub fn evaluate_getters_batch(
         .collect();
 
     evaluate_getters(
+        stop,
         store,
         &mut instances,
         &filtered_shape,
@@ -206,24 +208,16 @@ pub(super) fn verify_relation_getter(
     if filter.is_empty() {
         return getter.to_string();
     }
-    let own_triple = regex::Regex::new(&format!(
-        r"(?is)^\s*SELECT\s+\?target\s+WHERE\s*\{{\s*<Base>\s+<{}>\s+\?target\b",
-        regex::escape(predicate)
-    ))
-    .expect("escaped predicate");
-    let Some(m) = own_triple.find(getter) else {
+    let Some(end) = own_triple_end(getter, predicate) else {
         return getter.to_string();
     };
-    let rest = &getter[m.end()..];
-    let condition = r"\?target\s+<([^<>\s]+)>\s+(<[^<>\s]+>|\?_v\d+)\s*\.";
-    let generated = regex::Regex::new(&format!(r"(?s)^\s*\.(?:\s*{condition})*\s*\}}\s*$"))
-        .expect("static pattern");
-    let rest = if generated.is_match(rest) {
+    let rest = &getter[end..];
+    let rest = if is_generated_conformance(rest) {
         let guard = LinkGuard {
             status: link_status,
             include_unverified,
         };
-        regex::Regex::new(condition)
+        regex::Regex::new(CONFORMANCE_CONDITION)
             .expect("static pattern")
             .replace_all(rest, |c: &regex::Captures| {
                 let (pred, object) = (format!("<{}>", &c[1]), &c[2]);
@@ -236,7 +230,61 @@ pub(super) fn verify_relation_getter(
     } else {
         rest.to_string()
     };
-    format!("{}{filter}{rest}", &getter[..m.end()])
+    format!("{}{filter}{rest}", &getter[..end])
+}
+
+/// One conformance triple of a generated relation getter: `?target <p> <v> .`
+/// for a flag, `?target <p> ?_vN .` for a required property.
+const CONFORMANCE_CONDITION: &str = r"\?target\s+<([^<>\s]+)>\s+(<[^<>\s]+>|\?_v\d+)\s*\.";
+
+/// Where `getter`'s opening `SELECT ?target WHERE { <Base> <predicate>
+/// ?target` ends, if it opens with the relation's own triple.
+fn own_triple_end(getter: &str, predicate: &str) -> Option<usize> {
+    regex::Regex::new(&format!(
+        r"(?is)^\s*SELECT\s+\?target\s+WHERE\s*\{{\s*<Base>\s+<{}>\s+\?target\b",
+        regex::escape(predicate)
+    ))
+    .expect("escaped predicate")
+    .find(getter)
+    .map(|m| m.end())
+}
+
+/// Whether `getter` is the conformance getter the SDK generates for a typed
+/// relation over `predicate`: the relation's own triple, then only the target
+/// class's conformance triples. Such a getter lists exactly the relation's
+/// links whose targets conform, which is also what a query of the target class
+/// scoped by those links returns.
+pub(super) fn is_generated_relation_getter(getter: &str, predicate: &str) -> bool {
+    own_triple_end(getter, predicate).is_some_and(|end| is_generated_conformance(&getter[end..]))
+}
+
+/// Whether `rest`, a getter after its own triple, is only conformance
+/// triples and the closing brace.
+fn is_generated_conformance(rest: &str) -> bool {
+    regex::Regex::new(&format!(
+        r"(?s)^\s*\.(?:\s*{CONFORMANCE_CONDITION})*\s*\}}\s*$"
+    ))
+    .expect("static pattern")
+    .is_match(rest)
+}
+
+/// The predicates a relation getter reads on its targets, when the getter is
+/// exactly the conformance form `buildConformanceFilter` generates (see
+/// [`verify_relation_getter`]): every triple after the relation's own has the
+/// target as its subject. `None` for any other getter, whose reads cannot be
+/// placed on the target alone.
+pub(crate) fn conformance_predicates(getter: &str, predicate: &str) -> Option<Vec<String>> {
+    let rest = &getter[own_triple_end(getter, predicate)?..];
+    if !is_generated_conformance(rest) {
+        return None;
+    }
+    Some(
+        regex::Regex::new(CONFORMANCE_CONDITION)
+            .expect("static pattern")
+            .captures_iter(rest)
+            .map(|c| c[1].to_string())
+            .collect(),
+    )
 }
 
 /// Inject a `?source` batching constraint into a `SELECT` getter.
@@ -278,11 +326,16 @@ pub(super) fn inject_values_into_select(select: &str, source_constraint: &str) -
 /// When `deep_query` is `false`, only relation conformance getters (collections
 /// and scalar relations) are evaluated, skipping pure-property getters for
 /// performance.
+///
+/// Only the getters of `returned` keys run (all of them when `None`): each is
+/// a store read, and a value the query does not hand back would be stripped.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_getters(
+    stop: &EvalStop,
     store: &SparqlStore,
     instances: &mut [Value],
     shape: &ModelShape,
-    _include: Option<&HashMap<String, IncludeValue>>,
+    returned: Option<&[String]>,
     deep_query: bool,
     link_status: Option<&LinkStatus>,
     include_unverified: Option<bool>,
@@ -291,6 +344,7 @@ pub(super) fn evaluate_getters(
         .properties
         .iter()
         .filter(|p| p.getter.is_some() && (deep_query || p.is_collection || p.is_scalar_relation))
+        .filter(|p| returned.is_none_or(|keep| keep.contains(&p.name)))
         .collect();
 
     if getter_props.is_empty() || instances.is_empty() {
@@ -322,7 +376,7 @@ pub(super) fn evaluate_getters(
 
         if upper.starts_with("ASK") {
             let batched = convert_ask_to_batched_select(getter, &source_constraint);
-            match store.query(&batched) {
+            match store.query(stop, &batched) {
                 Ok(result_json) => {
                     let rows: Vec<Value> = serde_json::from_str(&result_json).unwrap_or_default();
                     let matched: std::collections::HashSet<&str> = rows
@@ -344,6 +398,11 @@ pub(super) fn evaluate_getters(
                         }
                     }
                 }
+                // A stopped call must fail, not answer with the getters it had not
+                // reached yet missing: a re-check would store that as its baseline.
+                Err(e) if stop.is_stopped() => {
+                    return Err(stop.stopped_err("getter").unwrap_or(e));
+                }
                 Err(e) => {
                     log::warn!("Batched ASK getter failed for '{}': {}", prop.name, e);
                 }
@@ -356,7 +415,7 @@ pub(super) fn evaluate_getters(
             };
             let batched = inject_values_into_select(&getter, &source_constraint);
 
-            match store.query(&batched) {
+            match store.query(stop, &batched) {
                 Ok(result_json) => {
                     let rows: Vec<Value> = serde_json::from_str(&result_json).unwrap_or_default();
 
@@ -452,6 +511,11 @@ pub(super) fn evaluate_getters(
                         }
                     }
                 }
+                // A stopped call must fail, not answer with the getters it had not
+                // reached yet missing: a re-check would store that as its baseline.
+                Err(e) if stop.is_stopped() => {
+                    return Err(stop.stopped_err("getter").unwrap_or(e));
+                }
                 Err(e) => {
                     log::warn!("Batched SELECT getter failed for '{}': {}", prop.name, e);
                 }
@@ -466,6 +530,7 @@ pub(super) fn evaluate_getters(
             _ => continue,
         };
         apply_where_filter_to_relation(
+            stop,
             store,
             instances,
             &prop.name,
@@ -516,7 +581,9 @@ fn strip_stashed_entries(instances: &mut [Value]) {
 /// The values are read through the query's `linkStatus` and #1113 proof
 /// filter, so a withheld link on a target neither admits it nor, as the last
 /// row read, drops it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_where_filter_to_relation(
+    stop: &EvalStop,
     store: &SparqlStore,
     instances: &mut [Value],
     relation_name: &str,
@@ -589,7 +656,7 @@ pub(super) fn apply_where_filter_to_relation(
             )
         );
 
-        let result_json = store.query(&query)?;
+        let result_json = store.query(stop, &query)?;
         let rows: Vec<Value> = serde_json::from_str(&result_json).unwrap_or_default();
 
         let mut target_vals: HashMap<String, Value> = HashMap::new();
@@ -752,7 +819,7 @@ mod verify_relation_getter_tests {
             Some(&LinkStatus::Shared),
             Some(true),
         );
-        assert!(shared.contains("<ad4m://ontology/status> \"Shared\""));
+        assert!(shared.contains("<ad4m://ontology/status> ") && shared.contains("= \"Shared\")"));
         assert_eq!(
             verify_relation_getter(
                 SDK_GETTER,

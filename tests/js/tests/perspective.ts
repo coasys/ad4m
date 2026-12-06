@@ -1,8 +1,18 @@
-import { Ad4mClient, Link, LinkQuery, MentionMessage, PerspectiveProxy, PerspectiveState, QuerySubscriptionProxy, WakerSubscriptionManager } from "@coasys/ad4m";
+import { Ad4mClient, Ad4mModel, HasMany, Link, LinkQuery, Literal, MentionMessage, Mentioning, Model, PerspectiveProxy, PerspectiveState, Property, TextContent, WakerSubscriptionManager } from "@coasys/ad4m";
 import { TestContext } from './test-context'
 import { expect } from "chai";
 import * as sinon from "sinon";
-import { pollUntil } from "../utils/utils";
+import { pollUntil, sleep } from "../utils/utils";
+
+/** A note that takes part in TextContent and Mentioning, as an app's message would. */
+@Model({ name: "WakerNote", implements: [TextContent, Mentioning] })
+class WakerNote extends Ad4mModel {
+    @Property({ through: "test://note_text", required: true, alias: { TextContent: "text" } })
+    body: string = ""
+
+    @HasMany({ through: "test://mentions", alias: { Mentioning: "mentions" } })
+    mentioned: string[] = []
+}
 
 export default function perspectiveTests(testContext: TestContext) {
     return  () => {
@@ -128,6 +138,41 @@ export default function perspectiveTests(testContext: TestContext) {
 
                 const linksPostMutation = await create.get({} as LinkQuery);
                 expect(linksPostMutation.length).to.equal(2);
+            })
+
+            // #1176: flow links are monotonic only when Shared. The executor
+            // reads the stored status, not the one a call names, so the
+            // engine's Local cache stays replaceable: by a batched update whose
+            // old link carries no status, and by a linkMutations removal
+            // labelled 'shared' (the default).
+            it('can replace a Local ad4m://flow/ link by batched update and by linkMutations', async () => {
+                const ad4mClient = testContext.ad4mClient!;
+                const p = await ad4mClient.perspective.add("test-local-flow-cache");
+                const query = new LinkQuery({source: 'ad4m://proposal-1176', predicate: 'ad4m://flow/current_state'})
+                const cache = await p.add(new Link({
+                    source: 'ad4m://proposal-1176',
+                    predicate: 'ad4m://flow/current_state',
+                    target: 'literal:string:done'
+                }), 'local')
+
+                const { status: _status, ...oldWithoutStatus } = cache as any
+                const batchId = await p.createBatch()
+                await p.update(oldWithoutStatus, new Link({
+                    source: 'ad4m://proposal-1176',
+                    predicate: 'ad4m://flow/current_state',
+                    target: 'literal:string:next'
+                }), batchId)
+                const committed = await p.commitBatch(batchId)
+                expect(committed.removals.length).to.equal(1)
+                let links = await p.get(query)
+                expect(links.map(l => l.data.target)).to.deep.equal(['literal:string:next'])
+
+                const removed = await p.linkMutations({additions: [], removals: links})
+                expect(removed.removals.length).to.equal(1)
+                links = await p.get(query)
+                expect(links.length, "the Local cache link is gone").to.equal(0)
+
+                await ad4mClient.perspective.remove(p.uuid)
             })
 
             it(`doesn't error when duplicate entries passed to removeLinks`, async () => {
@@ -269,25 +314,80 @@ export default function perspectiveTests(testContext: TestContext) {
                 const manager = new WakerSubscriptionManager({
                     perspectiveClient: ad4mClient.perspective,
                     logger: quiet,
-                    QuerySubscriptionProxy,
                     debounceMs: 50,
                     onWake: (_sub, _result, mentions) => { wakes.push(mentions) },
                 })
+                // The agent a mention is for: not the executor's agent, which writes
+                // the links here, since the agent's own links never mention it.
+                const me = 'did:test:me'
                 try {
+                    await WakerNote.register(p)
                     await manager.subscribe({
                         id: 'waker-mention-parents',
                         type: 'mention',
                         perspective: p.uuid,
                         channel: '',
-                        query: 'SELECT ?source WHERE { ?source <test://mentions> <test://me> . }',
+                        // The shape of get_mention_waker_config's queries: names in
+                        // TextContent text, and Mentioning's `mentions` (here `test://mentions`).
+                        className: TextContent.builtinUri,
+                        query: JSON.stringify({
+                            where: { OR: [{ text: { contains: 'Mia', author: { not: me } } }] },
+                            properties: ['text'],
+                            links: ['text'],
+                        }),
+                        terms: ['Mia', me],
+                        did: me,
+                        mentionClass: Mentioning.builtinUri,
+                        mentionQuery: JSON.stringify({
+                            where: { mentions: { eq: me, author: { not: me } } },
+                            properties: ['mentions'],
+                            links: ['mentions'],
+                        }),
                     })
                     await p.add(new Link({ source: 'test://channel', predicate: 'ad4m://has_child', target: 'test://msg1' }))
-                    await p.add(new Link({ source: 'test://msg1', predicate: 'test://mentions', target: 'test://me' }))
+                    await p.add(new Link({ source: 'test://msg1', predicate: 'test://note_text', target: Literal.from('@Miai have news').toUrl() }))
+                    await p.add(new Link({ source: 'test://msg1', predicate: 'test://mentions', target: me }))
 
                     await pollUntil(() => wakes.length > 0, { label: 'waker wake for test://msg1' })
-                    expect(wakes).to.deep.equal([[{ address: 'test://msg1', parents: ['test://channel'] }]])
+                    const executorAgent = (await ad4mClient.agent.me()).did
+                    expect(wakes).to.have.length(1)
+                    expect(wakes[0]).to.have.length(1)
+                    const [mention] = wakes[0]!
+                    expect(mention).to.deep.include({
+                        address: 'test://msg1',
+                        parents: ['test://channel'],
+                        ancestors: [],
+                        // The mention link's provenance: who wrote it, verified. Its
+                        // text holds "Mia" only as a substring, so the link woke it.
+                        author: executorAgent,
+                        verified: true,
+                        via: 'mentions',
+                    })
+                    expect(mention.timestamp).to.be.a('string')
                 } finally {
                     manager.disposeAll()
+                    await ad4mClient.perspective.remove(p.uuid)
+                }
+            })
+
+            it('a SPARQL live query follows a link that is added, then removed', async () => {
+                const ad4mClient: Ad4mClient = testContext.ad4mClient!
+                const p = await ad4mClient.perspective.add("live sparql rows")
+                const live = p.liveSparql('SELECT ?target WHERE { <test://live-source> <test://live-predicate> ?target . }')
+                const rows = () => (live.getSnapshot().data ?? []) as any[]
+                try {
+                    await live.first
+                    expect(live.getSnapshot().initial).to.equal(true)
+                    expect(rows()).to.eql([])
+
+                    const link = await p.add(new Link({ source: 'test://live-source', predicate: 'test://live-predicate', target: 'test://live-target' }))
+                    await pollUntil(() => rows().length === 1, { label: 'live query row for the added link' })
+                    expect(JSON.stringify(rows()[0])).to.include('test://live-target')
+
+                    await p.remove(link)
+                    await pollUntil(() => rows().length === 0, { label: 'live query row removed with the link' })
+                } finally {
+                    live.dispose()
                     await ad4mClient.perspective.remove(p.uuid)
                 }
             })
@@ -343,76 +443,79 @@ export default function perspectiveTests(testContext: TestContext) {
                 //expect(linkRemoved.getCall(0).args[0]).to.eql(copiedUpdatedLinkExpression)
             })
 
-            // SdnaOnly doesn't load links into prolog engine
-            it.skip('shares subscription between identical prolog queries', async () => {
+            // Updates a link inside Ad4mModel.transaction() (createBatch,
+            // update(..., batchId), commitBatch) and returns what the
+            // link-added / link-removed / link-updated listeners saw for it.
+            async function updateLinkInTransaction(status: 'shared' | 'local') {
                 const ad4mClient: Ad4mClient = testContext.ad4mClient!
-                const p = await ad4mClient.perspective.add("Subscription test")
+                const p = await ad4mClient.perspective.add(`batched update (${status})`)
+                const source = `test://batched-update-${status}`
+                const oldTarget = `test://old-target-${status}`
+                const newTarget = `test://new-target-${status}`
 
-                const query = 'triple(X, _, "test://target").'
-                
-                // Create first subscription
-                const sub1 = await p.subscribeInfer(query)
-                const sub1Id = sub1.id
-                const callback1 = sinon.fake()
-                sub1.onResult(callback1)
+                const added: any[] = []
+                const removed: any[] = []
+                const updated: { oldLink: any, newLink: any }[] = []
+                const unsubscribe = [
+                    ad4mClient.on('link-added', ({ link }) => { if (link.data.source === source) added.push(link) }, { perspective: p.uuid }),
+                    ad4mClient.on('link-removed', ({ link }) => { if (link.data.source === source) removed.push(link) }, { perspective: p.uuid }),
+                    ad4mClient.on('link-updated', ({ oldLink, newLink }) => {
+                        if (oldLink.data.source === source || newLink.data.source === source) updated.push({ oldLink, newLink })
+                    }, { perspective: p.uuid }),
+                ]
 
-                // Create second subscription with same query
-                const sub2 = await p.subscribeInfer(query) 
-                const sub2Id = sub2.id
-                const callback2 = sinon.fake()
-                sub2.onResult(callback2)
+                try {
+                    const original = await p.add(new Link({ source, predicate: 'test://predicate', target: oldTarget }), status)
+                    await pollUntil(() => added.length === 1, { timeoutMs: 5000, label: 'link-added for the original link' })
+                    added.length = 0
 
-                // Assert they got same subscription ID
-                expect(sub1Id).to.equal(sub2Id)
+                    await Ad4mModel.transaction(p, async (tx) => {
+                        await p.update(original, new Link({ source, predicate: 'test://predicate', target: newTarget }), tx.batchId)
+                    })
 
-                // Add a link that matches the query
-                await p.add(new Link({
-                    source: "test://source",
-                    target: "test://target"
-                }))
+                    await pollUntil(() => updated.length >= 1, { timeoutMs: 5000, label: 'link-updated for the batched update' })
+                    // Give any stray link-added / link-removed (the old
+                    // removal + addition shape) time to arrive.
+                    await sleep(1000)
 
-                // Wait for subscription callbacks to fire (covers establishment + propagation)
-                await pollUntil(() => callback1.called && callback2.called, { timeoutMs: 5000, intervalMs: 100, label: "subscription callbacks fire" });
+                    const stored = await p.get(new LinkQuery({ source }))
+                    return { added, removed, updated, stored, oldTarget, newTarget }
+                } finally {
+                    unsubscribe.forEach(off => off())
+                    await ad4mClient.perspective.remove(p.uuid)
+                }
+            }
 
-                // Verify both callbacks were called
-                expect(callback1.called).to.be.true
-                expect(callback2.called).to.be.true
+            it('publishes a link updated inside a transaction as one link-updated', async () => {
+                const { added, removed, updated, stored, oldTarget, newTarget } = await updateLinkInTransaction('shared')
 
-                // Verify both got same result
-                const result1 = callback1.getCall(callback1.callCount - 1).args[0]
-                const result2 = callback2.getCall(callback2.callCount - 1).args[0]
-                console.log("result1", result1)
-                expect(result1).to.deep.equal(result2)
-                expect(result1[0].X).to.equal("test://source")
+                expect(updated.length).to.equal(1)
+                expect(updated[0].oldLink.data.target).to.equal(oldTarget)
+                expect(updated[0].newLink.data.target).to.equal(newTarget)
+                expect(added, 'no link-added for a batched update').to.eql([])
+                expect(removed, 'no link-removed for a batched update').to.eql([])
+
+                expect(stored.length).to.equal(1)
+                expect(stored[0].data.target).to.equal(newTarget)
+                expect(String(stored[0].status).toLowerCase()).to.equal('shared')
             })
 
-            // SdnaOnly doesn't load links into prolog engine
-            it.skip('can run Prolog queries', async () => {
-                const ad4mClient: Ad4mClient = testContext.ad4mClient!
-                const p = await ad4mClient.perspective.add("Prolog test")
-                await p.add(new Link({
-                    source: "ad4m://root",
-                    target: "note-ipfs://Qm123"
-                }))
-                await p.add(new Link({
-                    source: "note-ipfs://Qm123",
-                    target: "todo-ontology://is-todo"
-                }))
+            it('keeps a Local link Local when it is updated inside a transaction', async () => {
+                const { added, removed, updated, stored, oldTarget, newTarget } = await updateLinkInTransaction('local')
 
-                const result = await p.infer('triple(X, _, "todo-ontology://is-todo").')
-                expect(result).not.to.be.false;
-                expect(result.length).to.equal(1)
-                expect(result[0].X).to.equal('note-ipfs://Qm123')
+                expect(updated.length).to.equal(1)
+                expect(updated[0].oldLink.data.target).to.equal(oldTarget)
+                expect(updated[0].newLink.data.target).to.equal(newTarget)
+                expect(String(updated[0].oldLink.status).toLowerCase()).to.equal('local')
+                expect(String(updated[0].newLink.status).toLowerCase()).to.equal('local')
+                expect(added, 'no link-added for a batched update').to.eql([])
+                expect(removed, 'no link-removed for a batched update').to.eql([])
 
-                expect(await p.infer('reachable("ad4m://root", "todo-ontology://is-todo")')).to.be.true;
-
-                const linkResult = await p.infer('link(X, _, "todo-ontology://is-todo", Timestamp, Author).')
-                expect(linkResult).not.to.be.false;
-                expect(linkResult.length).to.equal(1)
-                expect(linkResult[0].X).to.equal('note-ipfs://Qm123');
-                expect(linkResult[0].Timestamp).not.to.be.null;
-                expect(linkResult[0].Author).not.to.be.null;
+                expect(stored.length).to.equal(1)
+                expect(stored[0].data.target).to.equal(newTarget)
+                expect(String(stored[0].status).toLowerCase()).to.equal('local')
             })
+
         })
 
         describe.skip('Batch Operations', () => {
@@ -677,126 +780,80 @@ export default function perspectiveTests(testContext: TestContext) {
                 expect(currentLinks.length).to.equal(0)
             })
 
-            it("should support batch operations with executeCommands", async () => {
-                const perspective = await ad4mClient.perspective.add("test-batch-execute-commands");
-                const batchId = await perspective.createBatch();
+        })
 
-                // Execute commands in batch
-                await perspective.executeAction(
-                    [
-                        {
-                            action: "addLink",
-                            source: "test://source1",
-                            predicate: "test://predicate1",
-                            target: "test://target1"
-                        },
-                        {
-                            action: "addLink",
-                            source: "test://source2",
-                            predicate: "test://predicate2",
-                            target: "test://target2"
-                        }
-                    ],
-                    "test://expression",
-                    [],
-                    batchId
-                );
+        // Not under the skipped block above: these are the batch tests of
+        // `perspective.mutate`, and they run.
+        describe('Batch operations of mutate', () => {
+            let ad4mClient: Ad4mClient
 
-                // Verify links are not visible before commit
-                let links = await perspective.get(new LinkQuery({}));
-                expect(links.length).to.equal(0);
+            beforeEach(() => {
+                ad4mClient = testContext.ad4mClient!
+            })
 
-                // Commit batch and verify links are now visible
-                const diff = await perspective.commitBatch(batchId);
-                expect(diff.additions.length).to.equal(2);
-                expect(diff.removals.length).to.equal(0);
+            describe("mutate in a batch", () => {
+                @Model({ name: "BatchedNote" })
+                class BatchedNote extends Ad4mModel {
+                    @Property({ through: "batchnote://title", resolveLanguage: "literal" })
+                    title: string = "";
+                }
+                const shape = BatchedNote.generateSHACL().shape;
+                const instanceLinks = (perspective: PerspectiveProxy, id: string) =>
+                    perspective.get(new LinkQuery({ source: id, predicate: "batchnote://title" }));
 
-                links = await perspective.get({ isMatch: () => true });
-                expect(links.length).to.equal(2);
+                it("stages the ops of several mutate calls until the commit", async () => {
+                    const perspective = await ad4mClient.perspective.add("test-batch-mutate");
+                    await perspective.registerShapes([shape]);
+                    const batchId = await perspective.createBatch();
 
-                // Verify link contents
-                const link1 = links.find(l => l.data.source === "test://source1");
-                if (!link1) throw new Error("Expected to find link1");
-                expect(link1.data.predicate).to.equal("test://predicate1");
-                expect(link1.data.target).to.equal("test://target1");
+                    await perspective.mutate(
+                        [{ op: "create", class: shape.targetClass, id: "test://note1", values: { title: "one" } }],
+                        { batch: batchId },
+                    );
+                    await perspective.mutate(
+                        [{ op: "create", class: shape.targetClass, id: "test://note2", values: { title: "two" } }],
+                        { batch: batchId },
+                    );
 
-                const link2 = links.find(l => l.data.source === "test://source2");
-                if (!link2) throw new Error("Expected to find link2");
-                expect(link2.data.predicate).to.equal("test://predicate2");
-                expect(link2.data.target).to.equal("test://target2");
-            });
+                    expect(await instanceLinks(perspective, "test://note1")).to.have.length(0);
+                    expect(await instanceLinks(perspective, "test://note2")).to.have.length(0);
 
-            it("should support batch operations with multiple commands", async () => {
-                const perspective = await ad4mClient.perspective.add("test-batch-multiple-commands");
-                
-                // Add a link outside the batch first
-                await perspective.executeAction(
-                    [{
-                        action: "addLink",
-                        source: "test://source0",
-                        predicate: "test://predicate0",
-                        target: "test://target0"
-                    }],
-                    "test://expression",
-                    []
-                );
+                    const diff = await perspective.commitBatch(batchId);
+                    expect(diff.additions.length).to.be.greaterThan(1);
+                    expect(diff.removals.length).to.equal(0);
 
-                const batchId = await perspective.createBatch();
+                    expect(await instanceLinks(perspective, "test://note1")).to.have.length(1);
+                    expect(await instanceLinks(perspective, "test://note2")).to.have.length(1);
+                });
 
-                // Execute multiple commands in batch including a remove
-                await perspective.executeAction(
-                    [
-                        {
-                            action: "removeLink",
-                            source: "test://source0",
-                            predicate: "test://predicate0",
-                            target: "test://target0"
-                        },
-                        {
-                            action: "addLink",
-                            source: "test://source1",
-                            predicate: "test://predicate1",
-                            target: "test://target1"
-                        },
-                        {
-                            action: "setSingleTarget",
-                            source: "test://source2",
-                            predicate: "test://predicate2",
-                            target: "test://target2"
-                        }
-                    ],
-                    "test://expression",
-                    [],
-                    batchId
-                );
+                it("commits an update and a delete staged in one batch", async () => {
+                    const perspective = await ad4mClient.perspective.add("test-batch-mutate-update");
+                    await perspective.registerShapes([shape]);
+                    await perspective.mutate([
+                        { op: "create", class: shape.targetClass, id: "test://keep", values: { title: "old" } },
+                        { op: "create", class: shape.targetClass, id: "test://drop", values: { title: "gone" } },
+                    ]);
 
-                // Verify state before commit
-                let links = await perspective.get(new LinkQuery({}));
-                expect(links.length).to.equal(1); // Only the initial link
-                expect(links[0].data.source).to.equal("test://source0");
+                    const batchId = await perspective.createBatch();
+                    await perspective.mutate(
+                        [
+                            { op: "update", class: shape.targetClass, id: "test://keep", set: { title: "new" } },
+                            { op: "delete", class: shape.targetClass, id: "test://drop" },
+                        ],
+                        { batch: batchId },
+                    );
 
-                // Commit batch and verify final state
-                const diff = await perspective.commitBatch(batchId);
-                expect(diff.additions.length).to.equal(2); // New links
-                expect(diff.removals.length).to.equal(1); // Removed initial link
+                    // Nothing changed before the commit.
+                    let keep = await instanceLinks(perspective, "test://keep");
+                    expect(keep.map((l) => Literal.fromUrl(l.data.target).get().data)).to.deep.equal(["old"]);
+                    expect(await instanceLinks(perspective, "test://drop")).to.have.length(1);
 
-                links = await perspective.get(new LinkQuery({}));
-                expect(links.length).to.equal(2); // Two new links
+                    await perspective.commitBatch(batchId);
 
-                // Verify final link contents
-                const link1 = links.find(l => l.data.source === "test://source1");
-                if (!link1) throw new Error("Expected to find link1");
-                expect(link1.data.predicate).to.equal("test://predicate1");
-                expect(link1.data.target).to.equal("test://target1");
-
-                const link2 = links.find(l => l.data.source === "test://source2");
-                if (!link2) throw new Error("Expected to find link2");
-                expect(link2.data.predicate).to.equal("test://predicate2");
-                expect(link2.data.target).to.equal("test://target2");
-
-                // Verify removed link is gone
-                const removedLink = links.find(l => l.data.source === "test://source0");
-                expect(removedLink).to.be.undefined;
+                    keep = await instanceLinks(perspective, "test://keep");
+                    expect(keep.map((l) => Literal.fromUrl(l.data.target).get().data)).to.deep.equal(["new"]);
+                    expect(await instanceLinks(perspective, "test://drop")).to.have.length(0);
+                });
             });
         })
 
@@ -841,26 +898,48 @@ export default function perspectiveTests(testContext: TestContext) {
                 expect(await proxy.get(all)).to.eql([])
             })
 
-            it('an on() handler fires without awaiting; dispose stops it and leaves a second proxy listening', async () => {
+            it('an on() handler fires without awaiting; its release stops it and leaves the others listening', async () => {
                 const p = await ad4mClient.perspective.add("proxy listener test")
                 try {
                     const first = sinon.fake()
-                    p.on('link-added', ({ link }) => first(link))
+                    const releaseFirst = p.on('link-added', ({ link }) => first(link))
                     await p.add(new Link({ source: 'test://listener', predicate: 'test://p', target: 'test://one' }))
-                    await pollUntil(() => first.callCount === 1, { label: 'link-added on the first proxy' })
+                    await pollUntil(() => first.callCount === 1, { label: 'link-added on the first handler' })
 
-                    const other = (await ad4mClient.perspective.byUUID(p.uuid))!
+                    const same = (await ad4mClient.perspective.byUUID(p.uuid))!
+                    expect(same).to.equal(p)
                     const second = sinon.fake()
-                    other.on('link-added', ({ link }) => second(link))
-                    p.dispose()
+                    same.on('link-added', ({ link }) => second(link))
+                    releaseFirst()
                     await p.add(new Link({ source: 'test://listener', predicate: 'test://p', target: 'test://two' }))
-                    await pollUntil(() => second.callCount === 1, { label: 'link-added on the second proxy' })
-                    // Both proxies share one socket, so the first would have seen the event by now.
+                    await pollUntil(() => second.callCount === 1, { label: 'link-added on the second handler' })
+                    // Both handlers share one socket, so the first would have seen the event by now.
                     expect(first.callCount).to.equal(1)
                     expect(second.getCall(0).args[0].data.target).to.equal('test://two')
-                    other.dispose()
+                    p.dispose()
                 } finally {
                     await ad4mClient.perspective.remove(p.uuid)
+                }
+            })
+
+            it('perspective.all() is a live list that keeps one proxy per perspective', async () => {
+                const list = ad4mClient.perspective.all()
+                const unsubscribe = list.subscribe(() => {})
+                const listed = (uuid: string) => list.getSnapshot().value?.find((x) => x.uuid === uuid)
+                const p = await ad4mClient.perspective.add("live list test")
+                try {
+                    await pollUntil(() => listed(p.uuid) !== undefined, { label: 'the new perspective in the list' })
+                    expect(listed(p.uuid)).to.equal(p)
+
+                    await ad4mClient.perspective.update(p.uuid, "live list test renamed")
+                    await pollUntil(() => p.name === "live list test renamed", { label: 'the new name on the proxy' })
+                    expect((await list).find((x) => x.uuid === p.uuid)).to.equal(p)
+
+                    await ad4mClient.perspective.remove(p.uuid)
+                    await pollUntil(() => listed(p.uuid) === undefined, { label: 'the removed perspective gone from the list' })
+                } finally {
+                    unsubscribe()
+                    if (await ad4mClient.perspective.byUUID(p.uuid)) await ad4mClient.perspective.remove(p.uuid)
                 }
             })
 
@@ -896,55 +975,17 @@ export default function perspectiveTests(testContext: TestContext) {
                 expect(await proxy.getSingleTarget(new LinkQuery(link1))).to.equal('test://target2')
             })
 
-            // SdnaOnly doesn't load links into prolog engine
-            it.skip('can subscribe to Prolog query results', async () => {
-                // Add some test data
-                await proxy.add(new Link({
-                    source: "ad4m://root",
-                    target: "note-ipfs://Qm123"
-                }))
-                await proxy.add(new Link({
-                    source: "note-ipfs://Qm123",
-                    target: "todo-ontology://is-todo"
-                }))
-
-                // Create subscription
-                const subscription = await (proxy as any).subscribeInfer('triple(X, _, "todo-ontology://is-todo").')
-                
-                // Check initial result
-                const initialResult = subscription.result
-                expect(initialResult).to.be.an('array')
-                expect(initialResult.length).to.equal(1)
-                expect(initialResult[0].X).to.equal('note-ipfs://Qm123')
-
-                // Set up callback for updates
-                const updates: any[] = []
-                const unsubscribe = subscription.onResult((result: any) => {
-                    updates.push(result)
-                })
-
-                // Add another link that should trigger an update
-                await proxy.add(new Link({
-                    source: "note-ipfs://Qm456",
-                    target: "todo-ontology://is-todo"
-                }))
-
-                // Wait for subscription update
-                await pollUntil(() => updates.length > 0, { timeoutMs: 5000, intervalMs: 100, label: "subscription update received" });
-
-                // Verify we got an update
-                expect(updates.length).to.be.greaterThan(0)
-                const latestResult = updates[updates.length - 1]
-                expect(latestResult).to.be.an('array')
-                expect(latestResult.length).to.equal(2)
-                expect(latestResult.map((r: any) => r.X)).to.include('note-ipfs://Qm123')
-                expect(latestResult.map((r: any) => r.X)).to.include('note-ipfs://Qm456')
-
-                // Clean up subscription
-                unsubscribe()
-                subscription.dispose()
+            it('refuses a Prolog live query with 400', async () => {
+                let error: any
+                try {
+                    await ad4mClient.perspective.subscribe(proxy.uuid, { sparql: 'triple(X, _, "todo-ontology://is-todo").' })
+                } catch (e) {
+                    error = e
+                }
+                expect(error, 'subscribe rejects').to.exist
+                expect(error.status).to.equal(400)
+                expect(error.body).to.include('Prolog live queries are no longer supported')
             })
-
         })
     }
 }

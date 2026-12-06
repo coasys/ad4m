@@ -4,32 +4,32 @@
  * AD4M link language that syncs a perspective through a self-hosted
  * `link-server` instance over HTTP (auth, commit, catch-up sync,
  * peers, ACL, E2E key exchange) and native WebSocket (real-time diff
- * push, telepresence, presence). Implements every link-language
- * capability: perspective-commit, perspective-sync, perspective-query,
- * peers, and telepresence.
+ * push, telepresence, presence). Implements perspective-commit,
+ * perspective-sync, peers and telepresence. It holds no links: every
+ * inbound link goes to the executor, which keeps the perspective, so it
+ * has no perspective-query capability.
  *
  * See README.md for architecture and AGENTS.md for operational notes /
  * known limitations.
  */
 
-import { defineLanguage, hash } from "@coasys/ad4m-ldk";
+import { defineLanguage } from "@coasys/ad4m-ldk";
 
-import type { PerspectiveDiff } from "./src/types.js";
-import * as store from "./src/store.js";
+import type { LinkExpression, PerspectiveDiff } from "./src/types.js";
 import * as api from "./src/api.js";
 import * as auth from "./src/auth.js";
 import * as syncModule from "./src/sync.js";
 import * as telepresenceModule from "./src/telepresence.js";
 import { WsClient } from "./src/ws-client.js";
+import { buildKeyRing, opensOwnBoxes, type KeyRing } from "./src/encryption.js";
 import {
-    buildKeyRing,
-    deriveX25519KeyPair,
-    generateRoomKey,
-    hexToBytes,
-    sealRoomKeyForRecipient,
-    verifyX25519Ownership,
-    type KeyRing,
-} from "./src/encryption.js";
+    adminRotationStep,
+    afterFailedKeyRead,
+    grantMissingRoomKeys,
+    rotateRoomKey,
+    type KeyRingStatus,
+    type RoomRole,
+} from "./src/room-keys.js";
 
 import {
     initAdapters,
@@ -46,7 +46,6 @@ import {
     DenoTransport,
     DenoWebSocketFactory,
 } from "./src/adapters-deno.js";
-import { commitNeedsKeyRetry, type KeyRingStatus } from "./src/key-ring-policy.js";
 
 // ---------------------------------------------------------------------------
 // Template Variables
@@ -70,22 +69,22 @@ let localAgents: string[] = [];
 let wsClient: WsClient | null = null;
 
 /** The room's versioned key ring (version → decrypted AES-256-GCM key).
- * Null for a plaintext room OR while E2E setup is still in flight. */
+ * Null while this agent holds no room key it can open. */
 let keyRing: KeyRing | null = null;
 /**
- * - "none": room has no E2E — plaintext commits are fine.
+ * Every room is end-to-end encrypted: commits wait for "ready".
+ * - "pending": this agent holds no key it can open: the admin has not
+ *   rotated one in yet, no member holding one has been online since it
+ *   joined, or none of its boxes opens (a spoiled grant). An admin in this
+ *   state rotates; a member waits for a grant.
  * - "ready": key ring acquired and decrypted — encrypted commits ready.
- * - "pending": room HAS E2E but this agent has no keys yet (freshly
- *   added member awaiting grant). commit() refuses to send plaintext.
- * - "error": E2E keys almost certainly exist but we could not get/open
- *   them. commit() refuses to send plaintext.
+ * - "error": we could not get/open the keys.
  */
-let keyRingStatus: KeyRingStatus = "none";
-/** True when this agent has been identified as the room admin. */
-let isRoomAdmin = false;
-/** Cooldown for key ring retries — shared across WS and HTTP paths (ms since epoch). */
-let lastKeyRingRetry = 0;
-const KEY_RING_RETRY_COOLDOWN_MS = 10_000;
+let keyRingStatus: KeyRingStatus = "pending";
+/** What the ACL said this agent is at init; "unknown" while that read has not succeeded. */
+let roomRole: RoomRole = "unknown";
+/** Set once this run has minted a room key version (see `rotateIfAdminWithoutKey`). */
+let rotatedThisRun = false;
 /** In-flight setupKeyRing promise for single-flight deduplication. */
 let keyRingInflight: Promise<void> | null = null;
 /** Monotonic lifecycle counter — incremented on teardown to invalidate
@@ -94,6 +93,26 @@ let lifecycleGen = 0;
 
 function isPlaceholder(value: string): boolean {
     return !value || value === "<to-be-filled>";
+}
+
+/** Open room-key versions, low to high. Empty when this agent holds none. */
+function openKeyVersions(): number[] {
+    return keyRing ? [...keyRing.keys()].sort((a, b) => a - b) : [];
+}
+
+/**
+ * A successful refresh. Info when the status or the open versions changed
+ * since `before` (a `keyRingState()`); debug when this cycle saw the same
+ * ring, as the pull refreshes on every cycle while an entry is held. Errors
+ * stay on `console.error`.
+ */
+function logKeyRingRefresh(before: string, message: string): void {
+    (keyRingState() === before ? console.debug : console.info)(message);
+}
+
+/** The key ring as one comparable value: its status and its open versions. */
+function keyRingState(): string {
+    return `${keyRingStatus}:${openKeyVersions().join(",")}`;
 }
 
 function setupKeyRingCoalesced(): Promise<void> {
@@ -110,173 +129,147 @@ function setupKeyRingCoalesced(): Promise<void> {
 // Startup helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Reads this agent's room keys from the server into the key ring. Entries
+ * held for a key it loads open on the next pull, which every caller that
+ * needs them soon starts (init, a key grant) and the pull itself runs while
+ * entries are held.
+ */
 async function setupKeyRing(): Promise<void> {
     const gen = lifecycleGen;
+    const before = keyRingState();
     const config = getConfig();
     try {
         const token = await auth.getValidToken();
         const keysRes = await api.fetchRoomKeys(config, token);
         if (gen !== lifecycleGen) return;
-        if (!keysRes) {
-            keyRingStatus = "none";
-            keyRing = null;
-            return;
-        }
-        if (keysRes.keys.length === 0 && keysRes.e2e_enabled) {
+        if (keysRes.keys.length === 0) {
             keyRingStatus = "pending";
             keyRing = null;
-            console.log(
-                "[server-link-language] room has E2E enabled but this agent has no keys yet — " +
-                "commits blocked until the room admin grants keys",
+            logKeyRingRefresh(
+                before,
+                "[server-link-language] this agent holds no room key yet — commits wait until the admin " +
+                "rotates one in or a member holding one grants it",
             );
             return;
         }
-        if (keysRes.keys.length === 0) {
-            keyRingStatus = "none";
+        const { ring, spoiled } = buildKeyRing(keysRes.keys, getAgent());
+        if (spoiled.length > 0 && !opensOwnBoxes(getAgent(), myDid)) {
+            // The boxes failed because this executor cannot open any box now (a locked
+            // agent), not because they are spoiled: drop none, and try again later.
+            throw new Error(`this executor does not open a box sealed to ${myDid} right now`);
+        }
+        // A spoiled box would block its version for good: drop it, and a member holding the
+        // version grants it again.
+        for (const version of spoiled) {
+            await api.deleteRoomKey(config, token, version).catch((err) =>
+                console.error(`[server-link-language] could not drop the spoiled box for version ${version}:`, err),
+            );
+        }
+        if (gen !== lifecycleGen) return;
+        keyRing = ring;
+        if (keyRing.size === 0) {
+            // Boxes sealed to this agent, none of which open (spoiled grants):
+            // the same as holding none.
+            keyRingStatus = "pending";
             keyRing = null;
+            logKeyRingRefresh(
+                before,
+                "[server-link-language] no room key version opens for this agent — waiting for a new one",
+            );
             return;
         }
-        const { privateKey } = deriveX25519KeyPair((payload) => getAgent().signStringHex(payload));
-        keyRing = buildKeyRing(keysRes.keys, privateKey);
         keyRingStatus = "ready";
-        const versions = [...keyRing.keys()].sort((a, b) => a - b);
-        console.log(`[server-link-language] E2E key ring acquired (${versions.length} version(s): ${versions.join(", ")})`);
+        const versions = openKeyVersions();
+        logKeyRingRefresh(
+            before,
+            `[server-link-language] E2E key ring acquired (${versions.length} version(s): ${versions.join(", ")})`,
+        );
     } catch (err) {
         if (gen !== lifecycleGen) return;
-        keyRingStatus = "error";
-        keyRing = null;
+        ({ status: keyRingStatus, ring: keyRing } = afterFailedKeyRead(keyRingStatus, keyRing));
         console.error(
-            "[server-link-language] failed to acquire/decrypt E2E key ring — " +
-            "refusing to commit plaintext until this resolves:",
+            keyRingStatus === "ready"
+                ? "[server-link-language] key ring refresh failed — keeping the key ring already loaded:"
+                : "[server-link-language] failed to acquire/decrypt E2E key ring — " +
+                  "commits wait until this resolves:",
             err,
         );
     }
 }
 
-/**
- * Refresh the key ring from the server. If new versions appeared,
- * re-bootstrap the full link set so previously-undecryptable links
- * get picked up. Returns true when new key versions were obtained.
- */
-async function refreshKeyRingIfNeeded(): Promise<boolean> {
-    const now = Date.now();
-    if (now - lastKeyRingRetry < KEY_RING_RETRY_COOLDOWN_MS) {
-        return false;
+/** This agent's role, as the server's ACL says now; "unknown" when the read fails. */
+async function readRoomRole(): Promise<RoomRole> {
+    try {
+        const aclInfo = await api.fetchAclInfo(getConfig(), await auth.getValidToken());
+        return aclInfo.admin === myDid ? "admin" : "member";
+    } catch (err) {
+        console.error("[server-link-language] could not read the room's ACL — retrying before the next rotation check:", err);
+        return "unknown";
     }
-    lastKeyRingRetry = now;
-    const prevSize = keyRing?.size ?? 0;
-    await setupKeyRingCoalesced();
-    const newSize = keyRing?.size ?? 0;
-    if (newSize > prevSize) {
-        console.log("[server-link-language] key ring refreshed — re-bootstrapping");
-        await syncModule.bootstrap();
-        const recovered = syncModule.render();
-        if (recovered.links.length > 0) {
-            getRuntime().emitPerspectiveDiff({ additions: recovered.links, removals: [] });
-        }
-        return true;
-    }
-    return false;
 }
 
 /**
- * If this agent holds admin rights and the key ring has decrypted keys,
- * detect members missing historical key versions and re-seal those
- * versions for them. Runs after setupKeyRing and on peer-joined events.
- *
- * This closes the "late-member history" problem: when a member joins an
- * encrypted room, the admin's language instance automatically grants
- * them every historical key version the admin holds, so the new member
- * can decrypt the room's full link history.
+ * The admin mints a room key when it holds none it can open
+ * (`adminRotationStep`). An admin whose ACL read at init failed would never
+ * commit, so the ACL is read again while a key is missing and the role is
+ * still unknown; a member the ACL already named is not re-read.
  */
-async function performAdminKeyGrants(): Promise<void> {
-    if (!isRoomAdmin || !keyRing || keyRing.size === 0) return;
-    const config = getConfig();
+async function rotateIfAdminWithoutKey(): Promise<void> {
+    if (adminRotationStep(keyRingStatus, rotatedThisRun, roomRole) === "read-acl") {
+        roomRole = await readRoomRole();
+    }
+    if (adminRotationStep(keyRingStatus, rotatedThisRun, roomRole) !== "rotate") return;
+    // Debug: a commit retry reaches this again while the key stays pending.
+    console.debug(
+        `[server-link-language] admin holds no room key (${keyRingStatus}) — generating a new one`,
+    );
+    await performRotation();
+}
+
+/**
+ * If this agent holds room key versions, seal them to every ACL member
+ * lacking them. Any member does this, not only the admin: a member's key
+ * follows from its DID, so a joiner gets the room's history from whichever
+ * member holding it is online first. Runs after setupKeyRing, after every
+ * sync and on peer-joined and key-needed events; the server rate-limits the calls.
+ */
+async function performKeyGrants(): Promise<void> {
+    if (!keyRing || keyRing.size === 0) return;
     try {
         const token = await auth.getValidToken();
-        const missingRes = await api.fetchMissingKeys(config, token);
-        const members = missingRes.membersNeedingHistoricalKeys;
-        if (members.length === 0) return;
-
-        for (const member of members) {
-            // Verify X25519 key ownership before trusting the server's ACL
-            if (member.x25519Signature) {
-                if (!verifyX25519Ownership(member.did, member.x25519PublicKey, member.x25519Signature)) {
-                    console.error(
-                        `[server-link-language] X25519 signature verification failed for ${member.did} — skipping key grant`,
-                    );
-                    continue;
-                }
-            }
-            const recipientPub = hexToBytes(member.x25519PublicKey);
-            const sealedKeys: Array<{ version: number; encryptedKey: ReturnType<typeof sealRoomKeyForRecipient> }> = [];
-            for (const version of member.missingVersions) {
-                const roomKey = keyRing.get(version);
-                if (!roomKey) continue; // admin also lacks this version — skip
-                sealedKeys.push({
-                    version,
-                    encryptedKey: sealRoomKeyForRecipient(roomKey, recipientPub),
-                });
-            }
-            if (sealedKeys.length === 0) continue;
-            const granted = await api.grantKeys(config, token, member.did, sealedKeys);
-            if (granted.length > 0) {
-                console.log(
-                    `[server-link-language] admin auto-granted key versions [${granted.join(", ")}] to ${member.did}`,
-                );
-            }
+        const grants = await grantMissingRoomKeys(getConfig(), token, keyRing, myDid);
+        for (const grant of grants) {
+            console.info(
+                `[server-link-language] granted key versions [${grant.versions.join(", ")}] to ${grant.did}`,
+            );
         }
     } catch (err) {
-        console.error("[server-link-language] admin auto-grant failed (non-fatal):", err);
+        console.error("[server-link-language] key grant failed (non-fatal):", err);
     }
 }
 
 /**
- * Client-side key rotation — generates the room key locally, seals it to
- * every ACL member's X25519 public key, and sends only the sealed
- * envelopes to the server. The server never touches plaintext key
- * material. Exposed for programmatic use but currently called from the
- * language's init flow or admin tooling.
+ * Client-side key rotation (room admin only): generates the room key
+ * locally, seals it to the DID of every ACL member, including members that
+ * never connected, and sends only the sealed boxes. The server never
+ * touches plaintext key material. Called from the language's init flow.
  */
 async function performRotation(): Promise<void> {
-    if (!isRoomAdmin) return;
-    const config = getConfig();
+    if (roomRole !== "admin") return;
     try {
         const token = await auth.getValidToken();
-        const aclRes = await api.fetchAclInfo(config, token);
-
-        const roomKey = generateRoomKey();
-
-        const sealedKeys: api.RotateKeyEntry[] = [];
-        for (const member of aclRes.members) {
-            if (!member.x25519PublicKey) continue;
-            // Verify X25519 key ownership before trusting the server's ACL
-            if (member.x25519Signature) {
-                if (!verifyX25519Ownership(member.did, member.x25519PublicKey, member.x25519Signature)) {
-                    console.error(
-                        `[server-link-language] X25519 signature verification failed for ${member.did} — skipping`,
-                    );
-                    continue;
-                }
-            }
-            const recipientPub = hexToBytes(member.x25519PublicKey);
-            sealedKeys.push({
-                did: member.did,
-                encryptedKey: sealRoomKeyForRecipient(roomKey, recipientPub),
-            });
-        }
-
-        if (sealedKeys.length === 0) {
-            console.log("[server-link-language] no members with X25519 keys — skipping rotation");
+        const result = await rotateRoomKey(getConfig(), token);
+        if (!result) {
+            // Debug: a skip leaves `rotatedThisRun` unset, so it repeats.
+            console.debug("[server-link-language] no ACL member to seal a room key to — skipping rotation");
             return;
         }
-
-        const result = await api.rotateKeys(config, token, sealedKeys);
-        console.log(
+        rotatedThisRun = true;
+        console.info(
             `[server-link-language] client-side key rotation complete: version ${result.version}, ` +
             `${result.recipients.length} recipient(s)`,
         );
-
         await setupKeyRing();
     } catch (err) {
         console.error("[server-link-language] key rotation failed:", err);
@@ -304,11 +297,10 @@ const language = defineLanguage({
         });
 
         myDid = getAgent().did();
-        store.initStore(hash);
 
         configured = !isPlaceholder(SERVER_URL) && !isPlaceholder(UID);
         if (!configured) {
-            console.log(
+            console.info(
                 `[server-link-language] init: did=${myDid}, template variables not filled in — ` +
                 "running inert until published with SERVER_URL/UID.",
             );
@@ -321,42 +313,29 @@ const language = defineLanguage({
         syncModule.initSync({
             config,
             getToken: () => auth.getValidToken(),
+            invalidateToken: () => auth.invalidateSession(),
             emitDiff: (diff) => getRuntime().emitPerspectiveDiff(diff),
             emitSyncState: (state) => getRuntime().emitSyncStateChange(state),
             getKeyRing: () => keyRing,
-            refreshKeyRing: async () => {
-                const now = Date.now();
-                if (now - lastKeyRingRetry < KEY_RING_RETRY_COOLDOWN_MS) {
-                    return null;
-                }
-                lastKeyRingRetry = now;
-                const prevSize = keyRing?.size ?? 0;
-                await setupKeyRingCoalesced();
-                return (keyRing?.size ?? 0) > prevSize;
-            },
-            // Periodic admin key grants — fallback for when the WS
-            // `peer-joined` event never fires (WS down, CI, firewalls).
-            // Each successful HTTP sync triggers a check so the admin
-            // discovers new members who need historical keys.
-            onPostSync: () => performAdminKeyGrants(),
+            refreshKeyRing: () => setupKeyRingCoalesced(),
+            // Periodic key grants — fallback for when the WS
+            // `peer-joined` and `key-needed` events never fire (WS down, CI, firewalls).
+            // Each successful HTTP sync triggers a check so a member
+            // holding keys discovers members who lack them.
+            onPostSync: () => performKeyGrants(),
         });
 
         wsClient = new WsClient({
             getUrl: async () => api.wsUrl(config),
             getToken: () => auth.getValidToken(),
+            invalidateToken: () => auth.invalidateSession(),
             handlers: {
                 onDiff(msg) {
-                    const result = syncModule.applyInboundWireDiff(msg.payload, msg.sequence, msg.revision);
-                    // If the live push contained links we couldn't decrypt,
-                    // bridge the missing versions into the HTTP-sync retry
-                    // set so `catchUp()` retries on the next cycle, then
-                    // kick off an immediate background refresh attempt.
-                    if (result.missingVersions.size > 0) {
-                        syncModule.trackMissingKeyVersions(result.missingVersions);
-                        void refreshKeyRingIfNeeded().catch((err) => {
-                            console.error("[server-link-language] WS diff key ring refresh failed:", err);
-                        });
-                    }
+                    // An entry no key opens yet is held, and the next pull
+                    // re-reads the key ring for it.
+                    syncModule.receivePush(msg.entry).catch((err) => {
+                        console.error("[server-link-language] applying a pushed diff failed:", err);
+                    });
                 },
                 onTelepresenceSignal(msg) {
                     // Directed at us specifically — this connection is
@@ -377,8 +356,15 @@ const language = defineLanguage({
                     // event. Rotating on presence would mint a new version
                     // on every reconnect. Rotation belongs on ACL changes
                     // or explicit admin action.
-                    void performAdminKeyGrants().catch((err) => {
-                        console.error("[server-link-language] peer-joined admin grant failed:", err);
+                    void performKeyGrants().catch((err) => {
+                        console.error("[server-link-language] peer-joined key grant failed:", err);
+                    });
+                },
+                onKeyNeeded() {
+                    // A member signed in without the room's keys; it may
+                    // never open a WebSocket, so this is not presence.
+                    void performKeyGrants().catch((err) => {
+                        console.error("[server-link-language] key-needed key grant failed:", err);
                     });
                 },
                 onPeerLeft(msg) {
@@ -386,6 +372,13 @@ const language = defineLanguage({
                 },
                 onStatusChanged(msg) {
                     telepresenceModule.handleStatusChanged(msg);
+                },
+                onKeysGranted() {
+                    // Load the granted key, then pull: the pull opens the
+                    // entries held for it and brings what arrived since.
+                    void setupKeyRingCoalesced().then(() => syncModule.catchUp()).catch((err) => {
+                        console.error("[server-link-language] catch-up after key grant failed:", err);
+                    });
                 },
                 onOpen() {
                     getRuntime().emitSyncStateChange("Synced");
@@ -405,7 +398,7 @@ const language = defineLanguage({
                     getRuntime().emitSyncStateChange("LinkLanguageInstalledButNotSynced");
                 },
                 onReconnecting(attempt, delayMs) {
-                    console.log(
+                    console.debug(
                         `[server-link-language] websocket reconnecting (attempt ${attempt}) in ${Math.round(delayMs)}ms`,
                     );
                 },
@@ -420,51 +413,26 @@ const language = defineLanguage({
         try {
             await auth.authenticate();
 
-            // Determine admin status — used by performAdminKeyGrants.
-            try {
-                const aclInfo = await api.fetchAclInfo(config, await auth.getValidToken());
-                isRoomAdmin = aclInfo.admin === myDid;
-            } catch {
-                isRoomAdmin = false;
-            }
+            // Determine admin status — only the admin rotates the room key.
+            roomRole = await readRoomRole();
 
-            await setupKeyRing();
+            await setupKeyRingCoalesced();
+            // The admin that just created the room (E2E from creation, no key
+            // yet) mints key version 1 here, before its first commit; any admin
+            // holding no key it can open rotates, sealing a new version to
+            // every ACL member.
+            await rotateIfAdminWithoutKey();
 
-            // E2E is mandatory — if admin and no E2E exists yet,
-            // generate the initial room key. Every room gets encrypted
-            // automatically; there is no plaintext mode.
-            if (isRoomAdmin && keyRingStatus === "none") {
-                console.log(
-                    "[server-link-language] admin, no E2E yet — generating initial room key",
-                );
-                await performRotation();
-            }
+            // The room's current links (a fresh member's snapshot, or the
+            // log after the cursor), emitted to the executor; entries no key
+            // opens yet are held until one does. A pull that fails here runs
+            // again on every sync() and WebSocket open.
+            await syncModule.catchUp();
 
-            await syncModule.bootstrap();
-
-            // E2E timing fix: if keyRingStatus is still "pending" after
-            // bootstrap, the admin may have granted keys between our
-            // setupKeyRing() call and now. Retry once — if keys arrived,
-            // re-bootstrap so any encrypted links in the room's history
-            // get picked up immediately instead of waiting for the next
-            // sync cycle.
-            // Cast needed: setupKeyRing() mutates the module-level
-            // keyRingStatus across an await boundary; TS literal
-            // narrowing doesn't track that.
-            if ((keyRingStatus as KeyRingStatus) === "pending") {
-                await setupKeyRing();
-                if ((keyRingStatus as KeyRingStatus) === "ready") {
-                    console.log(
-                        "[server-link-language] keys acquired after init grant — re-bootstrapping",
-                    );
-                    await syncModule.bootstrap();
-                }
-            }
-
-            // If admin and key ring ready, grant historical keys to any
-            // members who joined while we were offline.
-            void performAdminKeyGrants().catch((err) => {
-                console.error("[server-link-language] initial admin grant check failed:", err);
+            // With a key ring, grant the versions we hold to any member
+            // who joined while we were offline.
+            void performKeyGrants().catch((err) => {
+                console.error("[server-link-language] initial key grant check failed:", err);
             });
         } catch (err) {
             console.error(
@@ -480,20 +448,11 @@ const language = defineLanguage({
             console.error("[server-link-language] initial websocket connect failed:", err);
         });
 
-        console.log(`[server-link-language] init complete: did=${myDid}, uid=${UID}`);
+        console.info(`[server-link-language] init complete: did=${myDid}, uid=${UID}`);
     },
 
     async teardown() {
         lifecycleGen++;
-        try {
-            await syncModule.drainCommitBatch();
-        } catch (err) {
-            console.error(
-                "[server-link-language] teardown: draining batched commits failed; " +
-                "some writes may not have reached the server:",
-                err,
-            );
-        }
         if (wsClient) {
             wsClient.close();
             wsClient = null;
@@ -502,13 +461,13 @@ const language = defineLanguage({
         configured = false;
         localAgents = [];
         keyRing = null;
-        keyRingStatus = "none";
-        isRoomAdmin = false;
-        lastKeyRingRetry = 0;
+        keyRingStatus = "pending";
+        roomRole = "unknown";
+        rotatedThisRun = false;
         keyRingInflight = null;
         auth.resetAuth();
         resetAdapters();
-        console.log("[server-link-language] teardown");
+        console.info("[server-link-language] teardown");
     },
 
     interactions() {
@@ -525,72 +484,38 @@ const language = defineLanguage({
                     "server-link-language: not configured (SERVER_URL/UID template variables unfilled)",
                 );
             }
-            if (commitNeedsKeyRetry(keyRingStatus)) {
-                console.log(
-                    `[server-link-language] retrying E2E key ring acquisition before commit (status: ${keyRingStatus})...`,
-                );
+            if (keyRingStatus === "pending" || keyRingStatus === "error") {
+                // The next pull opens any entries held for the key loaded here.
                 await setupKeyRingCoalesced();
-                if (keyRingStatus === "ready") {
-                    console.log(
-                        "[server-link-language] key ring acquired — re-bootstrapping to recover skipped links",
-                    );
-                    await syncModule.bootstrap();
-                    const recovered = syncModule.render();
-                    if (recovered.links.length > 0) {
-                        getRuntime().emitPerspectiveDiff({ additions: recovered.links, removals: [] });
-                    }
-                }
             }
             if (keyRingStatus === "error") {
                 throw new Error(
-                    "server-link-language: refusing to commit — this room's E2E key ring could not be " +
-                    "acquired/decrypted, and sending plaintext to a possibly-encrypted room would be unsafe. " +
-                    "Retry once connectivity/auth recovers.",
+                    "server-link-language: cannot commit yet — this room's E2E key ring could not be " +
+                    "acquired/decrypted. Retry once connectivity/auth recovers.",
                 );
             }
-            if (keyRingStatus === "pending") {
+            // An admin that still holds no room key rotates before it
+            // commits; a failed rotation throws, and the executor keeps the
+            // diff for retry. There is no plaintext mode: a member without a
+            // key waits for a grant.
+            await rotateIfAdminWithoutKey();
+            if (keyRingStatus !== "ready") {
                 throw new Error(
-                    "server-link-language: refusing to commit — this room has E2E encryption enabled " +
-                    "but this agent has not received room keys yet. The room admin must grant keys " +
-                    "before this agent can write.",
+                    "server-link-language: cannot commit yet — this agent holds no room key it can open. " +
+                    "The admin rotates one in, or a member holding one grants it when it is next online.",
                 );
             }
 
-            // E2E is mandatory — if admin and keyRingStatus is still
-            // "none" (init's performRotation failed or was skipped),
-            // retry rotation before committing. Non-admin "none" means
-            // the room genuinely has no E2E yet — plaintext is correct
-            // for the first commit that triggers the admin flow.
-            if (isRoomAdmin && keyRingStatus === "none") {
-                console.log(
-                    "[server-link-language] admin with keyRingStatus=none — retrying rotation before commit",
-                );
-                await performRotation();
-                // performRotation throws on server/auth failure →
-                // executor keeps the diff for retry. If it returns
-                // (success or no-op), keyRingStatus may now be "ready"
-                // or still "none" (no members with X25519 keys yet).
-            }
-
-            console.log(
+            console.debug(
                 `[server-link-language] commit: ${diff.additions.length} adds, ` +
                 `${diff.removals.length} removes (keyRingStatus=${keyRingStatus})`,
             );
 
-            // 1. Store links locally (plaintext, always — see src/sync.ts module doc).
-            store.applyDiff(diff);
-
-            // 2. Push the diff to the server. Awaiting the POST ensures
-            //    the executor only clears its pending-diff DB entry AFTER
-            //    the server accepted the commit. The executor's own
-            //    batching (pending_diffs_loop: 1s inactivity / 3s max /
-            //    150 max count) handles coalescence for burst scenarios
-            //    — the language-level fire-and-forget batch is no longer
-            //    needed on this path.
+            // Push the diff to the server. Nothing is stored locally or
+            // echoed back (the executor committed it and already holds it).
+            // Awaiting the POST ensures the executor only clears its
+            // pending-diff DB entry AFTER the server accepted the commit.
             await syncModule.commit(diff);
-
-            // 3. Emit so local subscribers see it after the POST landed.
-            getRuntime().emitPerspectiveDiff(diff);
 
             return "";
         },
@@ -612,23 +537,9 @@ const language = defineLanguage({
         async currentRevision() {
             return syncModule.currentRevision();
         },
-    },
 
-    // -----------------------------------------------------------------------
-    // perspective-query
-    // -----------------------------------------------------------------------
-    query: {
-        supportedKinds() {
-            return ["link-pattern"];
-        },
-
-        async run(req: { kind: string; payload: unknown }) {
-            if (req.kind !== "link-pattern") {
-                return { kind: "error", payload: `Unsupported query kind: ${req.kind}` };
-            }
-            const pattern = (req.payload ?? {}) as { source?: string; target?: string; predicate?: string };
-            const links = store.queryLinks(pattern);
-            return { kind: "links", payload: links };
+        async missing(links: LinkExpression[]) {
+            return syncModule.missing(links);
         },
     },
 
@@ -686,8 +597,7 @@ export const {
     perspectiveSyncSync,
     perspectiveSyncRender,
     perspectiveSyncCurrentRevision,
-    perspectiveQuerySupportedKinds,
-    perspectiveQueryRun,
+    perspectiveSyncMissing,
     peersSetLocal,
     peersRemote,
     telepresenceSetOnlineStatus,

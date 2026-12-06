@@ -1,4 +1,3 @@
-use super::audio::{audio_decode, decode_pcm_wav};
 use super::billing_amounts::speech_amount;
 use super::errors::OpenAIError;
 use super::realtime::pcm16_to_f32;
@@ -195,120 +194,6 @@ fn speech_request_deser() {
     assert_eq!(req.model, "tts-1");
     assert_eq!(req.voice.as_deref(), Some("nova"));
     assert_eq!(req.speed, Some(1.5));
-}
-
-// ---------------------------------------------------------------------------
-// WAV decoding (audio_decode / decode_pcm_wav)
-// ---------------------------------------------------------------------------
-
-fn make_wav(sample_rate: u32, channels: u16, bits: u16, samples: &[i16]) -> Vec<u8> {
-    let data_size = (samples.len() * 2) as u32;
-    let fmt_size: u32 = 16;
-    let file_size = 4 + (8 + fmt_size) + (8 + data_size);
-    let byte_rate = sample_rate * (channels as u32) * (bits as u32 / 8);
-    let block_align = channels * (bits / 8);
-
-    let mut buf = Vec::with_capacity(file_size as usize + 8);
-    buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&file_size.to_le_bytes());
-    buf.extend_from_slice(b"WAVE");
-    // fmt chunk
-    buf.extend_from_slice(b"fmt ");
-    buf.extend_from_slice(&fmt_size.to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    buf.extend_from_slice(&channels.to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.extend_from_slice(&byte_rate.to_le_bytes());
-    buf.extend_from_slice(&block_align.to_le_bytes());
-    buf.extend_from_slice(&bits.to_le_bytes());
-    // data chunk
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_size.to_le_bytes());
-    for &s in samples {
-        buf.extend_from_slice(&s.to_le_bytes());
-    }
-    buf
-}
-
-#[test]
-fn decode_valid_16khz_mono_wav() {
-    let samples: Vec<i16> = vec![0, 16383, -16384, i16::MAX, i16::MIN];
-    let wav = make_wav(16_000, 1, 16, &samples);
-    let result = decode_pcm_wav(&wav).unwrap();
-    assert_eq!(result.len(), 5);
-    assert!((result[0] - 0.0).abs() < 1e-5);
-    assert!((result[3] - 1.0).abs() < 1e-5);
-    assert!((result[4] - (-1.0)).abs() < 1e-3);
-}
-
-#[test]
-fn decode_wav_via_audio_decode() {
-    let wav = make_wav(16_000, 1, 16, &[0, 100, -100]);
-    let result = audio_decode(&wav, Some("audio/wav")).unwrap();
-    assert_eq!(result.len(), 3);
-}
-
-#[test]
-fn reject_stereo_wav() {
-    let wav = make_wav(16_000, 2, 16, &[0, 0, 100, 100]);
-    let err = decode_pcm_wav(&wav).unwrap_err();
-    let body = serde_json::to_value(&err).unwrap();
-    assert!(body["error"]["message"].as_str().unwrap().contains("mono"));
-}
-
-#[test]
-fn reject_wrong_sample_rate() {
-    let wav = make_wav(44_100, 1, 16, &[0, 100]);
-    let err = decode_pcm_wav(&wav).unwrap_err();
-    let body = serde_json::to_value(&err).unwrap();
-    assert!(body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("16 kHz"));
-}
-
-#[test]
-fn reject_non_pcm_wav() {
-    let mut wav = make_wav(16_000, 1, 16, &[0]);
-    // Overwrite audio_format (offset 20-21) to 3 (IEEE float)
-    wav[20] = 3;
-    wav[21] = 0;
-    let err = decode_pcm_wav(&wav).unwrap_err();
-    let body = serde_json::to_value(&err).unwrap();
-    assert!(body["error"]["message"].as_str().unwrap().contains("PCM"));
-}
-
-#[test]
-fn reject_non_wav_audio() {
-    let mp3_header = vec![0xFF, 0xFB, 0x90, 0x00]; // fake MP3 sync
-    let err = audio_decode(&mp3_header, Some("audio/mpeg")).unwrap_err();
-    let body = serde_json::to_value(&err).unwrap();
-    assert!(body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Unsupported"));
-}
-
-#[test]
-fn reject_truncated_wav() {
-    let wav = make_wav(16_000, 1, 16, &[0, 100]);
-    let truncated = &wav[..20]; // cut off mid-fmt
-    let err = decode_pcm_wav(truncated).unwrap_err();
-    let body = serde_json::to_value(&err).unwrap();
-    assert!(body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Truncated"));
-}
-
-#[test]
-fn decode_wav_inflated_chunk_size() {
-    let mut wav = make_wav(16_000, 1, 16, &[100, -100]);
-    let data_size_pos = wav.windows(4).position(|w| w == b"data").unwrap() + 4;
-    wav[data_size_pos..data_size_pos + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-
-    let result = decode_pcm_wav(&wav).unwrap();
-    assert_eq!(result.len(), 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -541,11 +426,9 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 /// Admin-credential token used by all handler-driven tests. Sending this
-/// as `Authorization: Bearer <token>` makes capabilities_from_token()
-/// short-circuit to ALL_CAPABILITY without hitting Ad4mDb for the
-/// capability lookup itself — but the auth extractor still calls
-/// `track_last_seen_from_token` → `user_email_from_token` which reads
-/// `multi_user_enabled` from Ad4mDb before any early return. So we
+/// as `Authorization: Bearer <token>` opens an operator session with
+/// ALL_CAPABILITY without hitting Ad4mDb for the capability lookup itself.
+/// The handlers still read Ad4mDb (free hosting, credits, models), so we
 /// initialise an in-memory DB once per test binary. See init_test_db().
 const TEST_ADMIN_TOKEN: &str = "marvin-test-admin-credential";
 
@@ -554,9 +437,7 @@ const TEST_ADMIN_TOKEN: &str = "marvin-test-admin-credential";
 /// the DB mutex, we clear the poison and reinstall.
 ///
 /// Called from every handler-driven test (via router_and_db()) because
-/// axum's AuthContext extractor unconditionally invokes
-/// `track_last_seen_from_token` → `user_email_from_token`, which reads
-/// `multi_user_enabled` from Ad4mDb before deciding to no-op.
+/// the handlers read Ad4mDb before they reach the AIService boundary.
 fn init_test_db() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -587,8 +468,7 @@ fn init_test_db() {
 fn test_router() -> Router {
     init_test_db();
     let state = AppState {
-        admin_credential: Some(TEST_ADMIN_TOKEN.to_string()),
-        auto_permit_cap_requests: true,
+        admin_credential: Some(TEST_ADMIN_TOKEN.into()),
     };
     super::router::router().with_state(state)
 }
@@ -658,12 +538,12 @@ fn seam_records_calls_and_resets() {
     assert_eq!(test_seam::call_count(), 0);
 
     test_seam::force_result(test_seam::ForcedResult::Success);
-    let _ = crate::billing::bill_compute("a@ex.test", 1.5, "ai_prompt", Some("v1/chat"));
-    let _ = crate::billing::bill_compute("a@ex.test", 3.0, "ai_tts", None);
+    let _ = crate::billing::bill_compute("did:key:a", 1.5, "ai_prompt", Some("v1/chat"));
+    let _ = crate::billing::bill_compute("did:key:a", 3.0, "ai_tts", None);
 
     let calls = test_seam::calls();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].email, "a@ex.test");
+    assert_eq!(calls[0].agent_did, "did:key:a");
     assert_eq!(calls[0].amount, 1.5);
     assert_eq!(calls[0].operation, "ai_prompt");
     assert_eq!(calls[0].summary.as_deref(), Some("v1/chat"));
@@ -679,7 +559,7 @@ fn seam_can_force_insufficient_credits() {
     test_seam::reset();
     test_seam::force_result(test_seam::ForcedResult::InsufficientCredits);
 
-    let r = crate::billing::bill_compute("x@ex.test", 1.0, "ai_prompt", None);
+    let r = crate::billing::bill_compute("did:key:x", 1.0, "ai_prompt", None);
     assert!(matches!(r, Err(BillingError::InsufficientCredits)));
 
     // Even a forced-error call is still counted — that's the whole point:
@@ -690,33 +570,27 @@ fn seam_can_force_insufficient_credits() {
 
 // ---------------------------------------------------------------------------
 // Regression guard for round-1 finding #2: /v1/audio/transcriptions
-// double-billed (once at the handler, once in the whisper worker).
+// double-billed (once at the handler, once in the transcription worker).
 //
-// Behavioural test: send a real multipart request through the router
-// with a valid audio blob. The handler will reach
-// AIService::global_instance() and 500 (AIService is not initialised in
-// tests) — but by that point it will have made EXACTLY zero bill_compute
-// calls if the fix from commit 849681b4 is intact. Any regression that
-// re-adds handler-level billing will make call_count > 0 and fail this
-// test with a clear message.
+// Transcription is billed in one function, `ai_service::transcription::
+// bill_transcription`, once per transcript (`transcription_is_billed_in_one_place`
+// pins that). The handler calls it after the upstream answered: a request
+// that never reaches the upstream bills nothing, and the main agent (the
+// admin credential here) pays nothing.
 // ---------------------------------------------------------------------------
 
-/// Build a minimal but valid multipart body: `model=whisper-1` + a tiny
-/// WAV file. Enough to get past parse + audio_decode and reach the
-/// AIService boundary.
-fn tiny_multipart_transcription() -> (String, Vec<u8>) {
+/// A minimal multipart body: `model`, a tiny WAV file, and `fields`.
+fn tiny_multipart_transcription(model: &str, fields: &[(&str, &str)]) -> (String, Vec<u8>) {
     let boundary = "----marvin-test-boundary-12345";
     let mut body: Vec<u8> = Vec::new();
-    // model field
-    body.extend_from_slice(
-        format!(
-            "--{b}\r\n\
-             Content-Disposition: form-data; name=\"model\"\r\n\r\n\
-             whisper-1\r\n",
-            b = boundary
-        )
-        .as_bytes(),
-    );
+    for (name, value) in std::iter::once(("model", model)).chain(fields.iter().copied()) {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
     // file field with a minimal 16 kHz mono WAV (44-byte header + 32 samples of silence)
     let wav = tiny_wav_16khz_mono(32);
     body.extend_from_slice(
@@ -738,7 +612,7 @@ fn tiny_multipart_transcription() -> (String, Vec<u8>) {
 #[tokio::test]
 async fn transcriptions_handler_does_not_bill() {
     test_seam::reset();
-    let (ct, body) = tiny_multipart_transcription();
+    let (ct, body) = tiny_multipart_transcription("whisper-1", &[]);
     let req = Request::builder()
         .uri("/audio/transcriptions")
         .method("POST")
@@ -749,31 +623,137 @@ async fn transcriptions_handler_does_not_bill() {
 
     let _ = test_router().oneshot(req).await.unwrap();
 
-    // Whatever status the router returned (400/500 for missing model or
-    // AIService), the handler MUST NOT have called bill_compute. All
-    // transcription billing happens per-word inside the whisper worker
-    // in ai_service/mod.rs::open_transcription_stream.
+    // No model `whisper-1`: the request never reached an upstream, so nothing
+    // was transcribed and nothing may be billed.
     let calls = test_seam::calls();
     assert!(
         calls.is_empty(),
         "regression: /v1/audio/transcriptions handler called bill_compute {} time(s): {calls:?}\n\
-         Transcription is billed per-word inside the whisper worker \
-         (ai_service/mod.rs::open_transcription_stream). Handler-level \
-         billing double-charges the user. See round-1 review finding #2.",
+         Transcription is billed once per transcript, in \
+         ai_service::transcription::bill_transcription. See round-1 review finding #2.",
         calls.len()
     );
     test_seam::reset();
+}
+
+/// A transcription model named `name` on an endpoint for the OpenAI-shaped audio server at
+/// `url`, served upstream as `remote`.
+///
+/// Its key is unique: mockito hands out pooled servers, so an endpoint another test left in
+/// the shared database can sit at this URL, and one with the same key would be refused.
+fn transcription_model_on(url: &str, name: &str, remote: &str) {
+    let endpoint = crate::types::Endpoint::for_test(
+        &format!("{name}-endpoint"),
+        crate::types::EndpointKind::OpenAiAudio,
+        url,
+        &format!("{name}-key"),
+    );
+    crate::db::Ad4mDb::with_global_instance(|db| {
+        db.insert_endpoint(&endpoint)?;
+        db.add_model(&crate::types::ModelInput {
+            name: name.to_string(),
+            model_type: crate::types::ModelType::Transcription,
+            endpoint_id: endpoint.id.clone(),
+            remote_model: remote.to_string(),
+            native_tools: None,
+        })
+    })
+    .expect("the model is added");
+}
+
+fn transcription_request(model: &str, fields: &[(&str, &str)]) -> Request<Body> {
+    let (ct, body) = tiny_multipart_transcription(model, fields);
+    Request::builder()
+        .uri("/audio/transcriptions")
+        .method("POST")
+        .header("content-type", ct)
+        .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn transcriptions_pass_through_to_the_models_endpoint() {
+    use mockito::Matcher;
+    let router = test_router();
+    let mut upstream = mockito::Server::new_async().await;
+    let name = format!("stt-{}", uuid::Uuid::new_v4());
+    transcription_model_on(&upstream.url(), &name, "parakeet-tdt-0.6b-v3");
+    let srt = "1\n00:00:00,000 --> 00:00:01,000\nhello there\n";
+    let mock = upstream
+        .mock("POST", "/v1/audio/transcriptions")
+        .match_body(Matcher::AllOf(vec![
+            Matcher::Regex("name=\"model\"\r\n\r\nparakeet-tdt-0.6b-v3\r\n".into()),
+            Matcher::Regex("name=\"response_format\"\r\n\r\nsrt\r\n".into()),
+            Matcher::Regex("filename=\"a.wav\"".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/x-subrip")
+        .with_body(srt)
+        .create_async()
+        .await;
+
+    let resp = router
+        .oneshot(transcription_request(&name, &[("response_format", "srt")]))
+        .await
+        .unwrap();
+
+    mock.assert_async().await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "application/x-subrip");
+    assert_eq!(body_bytes(resp).await, srt.as_bytes());
+}
+
+#[tokio::test]
+async fn a_failing_upstream_is_a_gateway_error_that_names_no_endpoint() {
+    let router = test_router();
+    let mut upstream = mockito::Server::new_async().await;
+    let name = format!("stt-{}", uuid::Uuid::new_v4());
+    transcription_model_on(&upstream.url(), &name, "m");
+    upstream
+        .mock("POST", "/v1/audio/transcriptions")
+        .with_status(500)
+        .with_body("internal")
+        .create_async()
+        .await;
+
+    let resp = router
+        .clone()
+        .oneshot(transcription_request(&name, &[]))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "upstream_error");
+    assert!(!body.to_string().contains(&upstream.url()), "{body}");
+
+    upstream.reset();
+    upstream
+        .mock("POST", "/v1/audio/transcriptions")
+        .with_status(400)
+        .with_body(r#"{"error":{"message":"unsupported audio"}}"#)
+        .create_async()
+        .await;
+    let resp = router
+        .oneshot(transcription_request(&name, &[]))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported audio"));
 }
 
 // ---------------------------------------------------------------------------
 // Per-endpoint operation-label + amount contract.
 //
 // Handler-driven router tests can't reach the billing path for speech
-// end-to-end here because the handler gates billing on
-// `user_email_from_token(auth_token).is_some()`, which requires a
-// JWT-shaped token — constructing which would need the Wallet
-// initialised (heavy). The admin credential token used by the router
-// tests deliberately bypasses that path.
+// end-to-end here because the handler gates billing on the request's
+// user (`auth.user_did()`), which requires a user session — a user JWT
+// and a user key in the Wallet (heavy). The admin credential token used
+// by the router tests deliberately bypasses that path.
 //
 // The contract we care about is instead covered by three layered
 // assertions elsewhere in this file:
@@ -790,7 +770,7 @@ async fn transcriptions_handler_does_not_bill() {
 //
 // The transcription "handler MUST NOT bill" invariant IS driven
 // end-to-end below — the transcriptions handler doesn't gate its
-// (deliberately absent) bill on user_email_from_token, so a router
+// (deliberately absent) bill on the request's user, so a router
 // request with any token exercises the code path far enough to prove
 // the invariant.
 // ---------------------------------------------------------------------------
@@ -979,59 +959,13 @@ async fn chat_completions_stream_does_not_bill_at_setup() {
 
 use crate::ai_service::{AIService, PromptResult};
 
-/// Ensure the global wallet has a "main" keypair (decode_jwt signs and
-/// verifies with it) and return a user JWT whose `sub` is `email`.
-///
-/// Mints against the *current* global "main" key. Safe under the project's
-/// single-threaded test convention (`--test-threads=1`, see package.json);
-/// a parallel test rotating the key via `test_utils::setup_wallet()`
-/// between mint and decode would break verification.
-fn user_jwt_token(email: &str) -> String {
-    use jsonwebtoken::{encode, EncodingKey, Header};
-    // Use the trait-based wallet_backend (same path as decode_jwt) so the
-    // signing and verification keys match.
-    let local = std::sync::Arc::new(crate::wallet::LocalWallet::new());
-    let _ = crate::wallet::try_init_wallet_backend(
-        local as std::sync::Arc<dyn crate::wallet::WalletBackend>,
-    );
-    crate::config::set_global_config(crate::config::Ad4mConfig::default());
-
-    let backend = crate::wallet::wallet_backend();
-    let key_name = crate::agent::capabilities::token::signing_key_name();
-    if !backend.key_exists(&key_name) {
-        backend
-            .generate_keypair(&key_name)
-            .expect("generate signing key");
-    }
-    let secret = backend
-        .get_secret_key(&key_name)
-        .expect("signing key must exist");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    encode(
-        &Header::default(),
-        &serde_json::json!({
-            "iss": "ad4m-test",
-            "sub": email,
-            "aud": "ad4m-test",
-            "exp": now + 3600,
-            "iat": now,
-            "nonce": "test-nonce",
-            "capabilities": { "appName": "test", "appDesc": "test" },
-        }),
-        &EncodingKey::from_secret(secret.as_slice()),
-    )
-    .unwrap()
-}
-
 fn sample_prompt_result() -> PromptResult {
     PromptResult {
         text: "hello world".to_string(),
         prompt_tokens: 10,
         completion_tokens: 5,
         model_id: "gpt-4".to_string(),
+        stop_reason: None,
     }
 }
 
@@ -1076,15 +1010,20 @@ async fn stream_completion_bills_once_on_success() {
     test_seam::reset();
     test_seam::force_result(test_seam::ForcedResult::Success);
 
-    // bill_prompt_if_authed needs multi-user mode on + a user JWT, and
-    // bill_ai_operation needs a priced model. The guard restores both even
-    // if an assertion below panics.
+    // bill_ai_operation needs a priced model; multi-user mode matches a
+    // user session. The guard restores both even if an assertion below panics.
     let _guard = DbSettingsGuard::set(true, &[("gpt-4".to_string(), 0.5)]);
 
-    let token = user_jwt_token("billing-user@ex.test");
+    // #1175: billing takes the user the request resolved. No token exists
+    // here, so nothing can decode one to find the user.
     let (tx, rx) = tokio::sync::oneshot::channel();
-    AIService::bill_and_forward_stream_result(Some(token), "gpt-4", Ok(sample_prompt_result()), tx)
-        .await;
+    AIService::bill_and_forward_stream_result(
+        Some("did:key:billing-user".to_string()),
+        "gpt-4",
+        Ok(sample_prompt_result()),
+        tx,
+    )
+    .await;
     let forwarded = rx.await.unwrap().unwrap();
     assert_eq!(forwarded.text, "hello world");
     assert_eq!(forwarded.prompt_tokens, 10);
@@ -1096,7 +1035,7 @@ async fn stream_completion_bills_once_on_success() {
         1,
         "stream completion must bill exactly once; got calls: {calls:?}"
     );
-    assert_eq!(calls[0].email, "billing-user@ex.test");
+    assert_eq!(calls[0].agent_did, "did:key:billing-user");
     assert!(
         (calls[0].amount - 7.5).abs() < f64::EPSILON,
         "15 tokens @ 0.5"
@@ -1122,13 +1061,13 @@ async fn stream_error_does_not_bill() {
     // even if error streams did bill.
     let _guard = DbSettingsGuard::set(true, &[("gpt-4".to_string(), 0.5)]);
 
-    // A valid user token is passed on purpose: the skip must come from
-    // the Err gate, not from token absence (matches prompt_messages, which
-    // bills only after a successful prompt).
+    // A user is passed on purpose: the skip must come from the Err gate,
+    // not from a missing user (matches prompt_messages, which bills only
+    // after a successful prompt).
     let result: Result<PromptResult, anyhow::Error> = Err(anyhow::anyhow!("inference failed"));
     let (tx, rx) = tokio::sync::oneshot::channel();
     AIService::bill_and_forward_stream_result(
-        Some(user_jwt_token("billing-user@ex.test")),
+        Some("billing-user@ex.test".to_string()),
         "gpt-4",
         result,
         tx,
@@ -1146,7 +1085,7 @@ async fn stream_error_does_not_bill() {
 }
 
 #[tokio::test]
-async fn stream_without_token_does_not_bill() {
+async fn stream_without_a_user_does_not_bill() {
     init_test_db();
     test_seam::reset();
     test_seam::force_result(test_seam::ForcedResult::Success);
@@ -1212,43 +1151,6 @@ fn tool_result_with_an_empty_id_renders_the_bare_tag() {
 }
 
 // ---------------------------------------------------------------------------
-// ai.addModel / ai.updateModel — a saved key must not travel in the clear
-// ---------------------------------------------------------------------------
-
-fn model_at(base_url: &str, api_key: &str) -> crate::types::ModelInput {
-    crate::types::ModelInput {
-        name: "m".into(),
-        api: Some(crate::types::ModelApiInput {
-            base_url: base_url.into(),
-            api_key: api_key.into(),
-            model: "m".into(),
-            api_type: "ANTHROPIC".into(),
-            max_num_ctx: None,
-        }),
-        ..Default::default()
-    }
-}
-
-#[test]
-fn a_saved_model_may_not_send_its_key_over_plain_http() {
-    // Discovery sends a key once; a saved model sends it on every completion.
-    use super::super::ai_ws::refuse_cleartext_credential as refuse;
-    let error = refuse(&model_at("http://api.anthropic.com", "sk-ant")).expect_err("refused");
-    assert!(error.message.contains("plain HTTP"), "{}", error.message);
-}
-
-#[test]
-fn a_saved_model_is_held_to_the_same_exemptions_as_discovery() {
-    use super::super::ai_ws::refuse_cleartext_credential as refuse;
-    assert!(refuse(&model_at("https://api.anthropic.com", "sk-ant")).is_ok());
-    assert!(refuse(&model_at("http://localhost:11434/v1", "ollama")).is_ok());
-    // Keyless over plain HTTP carries nothing to leak.
-    assert!(refuse(&model_at("http://192.168.1.10:11434/v1", "")).is_ok());
-    // A local model has no endpoint at all.
-    assert!(refuse(&crate::types::ModelInput::default()).is_ok());
-}
-
-// ---------------------------------------------------------------------------
 // native_tools — /v1 chat for a provider that carries tools as data
 // ---------------------------------------------------------------------------
 
@@ -1268,6 +1170,7 @@ fn reply_calling(text: &str) -> ChatReply {
             arguments: serde_json::json!({ "patches": [] }),
         }],
         usage: ChatUsage::default(),
+        stop_reason: None,
     }
 }
 
@@ -1562,4 +1465,43 @@ fn usage_counts_cached_input_as_prompt_tokens() {
 fn usage_a_provider_did_not_report_reads_as_zero() {
     let usage = native_tools::usage_of(&ChatUsage::default());
     assert_eq!(usage.total_tokens, 0);
+}
+
+fn app_session() -> crate::agent::session::Session {
+    use crate::agent::session::{Principal, Session};
+    Session::for_test(Principal::Agent(crate::agent::AgentContext::main_agent()))
+}
+
+// A transcription delta used to go out without a check, so a revoked or expired token kept
+// receiving transcripts until the client sent a message.
+#[test]
+fn a_transcription_delta_goes_out_only_while_the_token_holds() {
+    use crate::agent::session::AuthError;
+    let session = app_session();
+    let frame = super::realtime::delta_frame(&session, "hello")
+        .unwrap()
+        .unwrap();
+    assert!(frame.contains("hello"), "{frame}");
+    assert_eq!(super::realtime::delta_frame(&session, "").unwrap(), None);
+
+    session.grant().unwrap().ended.cancel();
+    assert_eq!(
+        super::realtime::delta_frame(&session, "hello"),
+        Err(AuthError::Revoked)
+    );
+}
+
+// The SSE chat stream used to run to its end after a revocation.
+#[tokio::test]
+async fn a_chat_stream_ends_when_its_session_is_revoked() {
+    let session = app_session();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let forwarder = super::chat::spawn_until_over(&session, async move {
+        let _tx = tx;
+        std::future::pending::<()>().await
+    });
+    session.grant().unwrap().ended.cancel();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+    assert_eq!(ended, Ok(None), "the stream's sender is dropped");
+    forwarder.await.unwrap();
 }

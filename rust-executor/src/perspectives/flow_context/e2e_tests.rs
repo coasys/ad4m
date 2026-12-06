@@ -29,12 +29,13 @@
 //! AIService, which none of the code paths under test touch.
 
 use super::loader::{gather_active_flow_contexts, load_all_flow_instances, load_flow_instances};
-use crate::perspectives::flow_classes::{advance_flow_instance_state, mint_flow_instance};
+use crate::perspectives::flow_classes::mint_flow_instance;
 use crate::perspectives::interpretation::{
     build_interpretation_input, ExistingInstances, TranscriptTurn,
 };
 use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
 use crate::perspectives::shacl_parser::parse_flow_to_links;
+use crate::perspectives::sparql_store::EvalStop;
 use crate::types::LinkStatus;
 
 /// Delivery flow JSON matching what `SHACLFlow.toJSON()` emits on the TS
@@ -89,7 +90,7 @@ fn delivery_flow_json() -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn gather_active_flow_contexts_wires_definition_and_instance_e2e() {
     // 1) Real perspective, no LLM — everything else is genuine
-    //    (SPARQL store, Prolog engine, add_sdna registration path,
+    //    (SPARQL store, Prolog engine, register_shapes path,
     //     model_query resolution).
     let (mut perspective, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
 
@@ -137,7 +138,8 @@ async fn gather_active_flow_contexts_wires_definition_and_instance_e2e() {
     //    FlowInstance's subject (J#1, PR #929 James review — the fix
     //    replaced `Option<&Scope>` on the dedup axis with
     //    `subjects: &[String]` sourced from the batch cursor).
-    let contexts = gather_active_flow_contexts(&perspective, &[base_uri.to_string()], None).await;
+    let contexts =
+        gather_active_flow_contexts(&perspective, &ctx, &[base_uri.to_string()], None).await;
     assert_eq!(
         contexts.len(),
         1,
@@ -170,7 +172,7 @@ async fn gather_active_flow_contexts_wires_definition_and_instance_e2e() {
         base_uri.to_string(),
         "ad4m://task/other-batch-item".to_string(),
     ];
-    let scoped = gather_active_flow_contexts(&perspective, &multi_matching, None).await;
+    let scoped = gather_active_flow_contexts(&perspective, &ctx, &multi_matching, None).await;
     assert_eq!(
         scoped.len(),
         1,
@@ -181,9 +183,13 @@ async fn gather_active_flow_contexts_wires_definition_and_instance_e2e() {
     // 6) Subjects that don't include the instance's base URI: empty.
     //    This is the property that lets batch-scoped passes ignore
     //    flows running on unrelated bases.
-    let other =
-        gather_active_flow_contexts(&perspective, &["ad4m://task/unrelated".to_string()], None)
-            .await;
+    let other = gather_active_flow_contexts(
+        &perspective,
+        &ctx,
+        &["ad4m://task/unrelated".to_string()],
+        None,
+    )
+    .await;
     assert!(
         other.is_empty(),
         "batch narrowed to a different subject must drop the running flow, got {other:?}"
@@ -193,7 +199,7 @@ async fn gather_active_flow_contexts_wires_definition_and_instance_e2e() {
     //     used to sweep every FlowInstance on the perspective and
     //     inject it into every prompt (unbounded). The fix makes empty
     //     mean empty — no flow context, no unbounded sweep.
-    let empty = gather_active_flow_contexts(&perspective, &[] as &[String], None).await;
+    let empty = gather_active_flow_contexts(&perspective, &ctx, &[] as &[String], None).await;
     assert!(
         empty.is_empty(),
         "empty subjects must not surface any flows, got {empty:?}"
@@ -245,10 +251,10 @@ async fn load_flow_instances_absent_class_returns_empty() {
     assert!(all.is_empty());
 }
 
-/// `gather_active_flow_contexts` must use the `Local` `currentState` cache
-/// rather than deriving.  Observable: set the cache to "scoped" WITHOUT any
-/// transition proposals in the graph.  The fold, seeing no quorum, returns
-/// "identified" (genesis state).  Only cache-first can return "scoped".
+/// `gather_active_flow_contexts` must use this agent's recorded state rather
+/// than deriving. Observable: record "scoped" WITHOUT any transition
+/// proposals in the graph. The fold, seeing no quorum, returns "identified"
+/// (genesis state). Only cache-first can return "scoped".
 #[tokio::test(flavor = "multi_thread")]
 async fn gather_active_flow_contexts_cache_first_skips_derive() {
     let (mut perspective, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
@@ -275,14 +281,25 @@ async fn gather_active_flow_contexts_cache_first_skips_derive() {
     .await
     .expect("mint_flow_instance");
 
-    // Advance the Local cache to "scoped" WITHOUT any proposals.
+    // The definition links queued a sweep that records the fold's
+    // "identified"; let it finish so it cannot overwrite the record below.
+    perspective.settle_flow_passes().await;
+
+    // Record "scoped" WITHOUT any proposals.
     // The fold sees no quorum and would return "identified".
     // Only a cache-first reader can produce "scoped".
-    advance_flow_instance_state(&mut perspective, &inst_uri, "scoped", None, &ctx)
-        .await
-        .expect("advance_flow_instance_state to scoped");
+    let did = crate::agent::did_for_context(&ctx).expect("did");
+    crate::perspectives::flow_instance::replica_state::FlowReplicaState::set_current_state(
+        &perspective.uuid,
+        &did,
+        &inst_uri,
+        "scoped",
+        &perspective.is_teardown,
+    )
+    .expect("record scoped");
 
-    let contexts = gather_active_flow_contexts(&perspective, &[base_uri.to_string()], None).await;
+    let contexts =
+        gather_active_flow_contexts(&perspective, &ctx, &[base_uri.to_string()], None).await;
     assert_eq!(
         contexts.len(),
         1,
@@ -290,6 +307,84 @@ async fn gather_active_flow_contexts_cache_first_skips_derive() {
     );
     assert_eq!(
         contexts[0].current_state, "scoped",
-        "Local cache at 'scoped' must be returned (fold would give 'identified' — no proposals)"
+        "recorded 'scoped' must be returned (fold would give 'identified' — no proposals)"
+    );
+
+    // The record is per agent: another agent on the executor has none, so its
+    // gather derives — and gets the fold's "identified".
+    let bob = crate::perspectives::flow_evaluator_e2e::second_agent("bob-gather@flow.local");
+    let theirs =
+        gather_active_flow_contexts(&perspective, &bob, &[base_uri.to_string()], None).await;
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(
+        theirs[0].current_state, "identified",
+        "another agent's gather never sees this agent's record"
+    );
+}
+
+/// Only links whose stored verdict counts may define a flow — the same
+/// `proof.valid` cut model queries make. A definition link that does not
+/// count must neither enumerate the flow (a forged `rdf://type`) nor read
+/// into its fields (a forged `ad4m://flowName`).
+#[tokio::test(flavor = "multi_thread")]
+async fn load_shacl_flows_ignores_links_that_do_not_count() {
+    use super::loader::load_shacl_flows;
+    use crate::agent::signatures::TestSigner;
+    use crate::perspectives::perspective_instance::PerspectiveInstance;
+    use crate::types::LinkExpression;
+
+    let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
+    let signer = TestSigner::generate();
+
+    // `name`'s definition on the store, with the signature of every link
+    // under `forged` tampered so the store judges it `invalid`.
+    async fn store_flow(
+        perspective: &PerspectiveInstance,
+        name: &str,
+        namespace: &str,
+        forged: &[&str],
+        signer: &TestSigner,
+    ) {
+        let json = serde_json::json!({
+            "name": name,
+            "namespace": namespace,
+            "start_action": [],
+            "states": [{
+                "name": "identified",
+                "value": 0.0,
+                "state_check": {
+                    "source": null,
+                    "predicate": format!("{namespace}state"),
+                    "target": format!("{namespace}identified"),
+                },
+            }],
+            "transitions": [],
+            "inputTypes": [],
+            "outputTypes": [],
+        })
+        .to_string();
+        for link in parse_flow_to_links(&json, name).expect("parse_flow_to_links") {
+            let mut expr = LinkExpression::from(signer.sign(link.normalize()));
+            expr.status = Some(LinkStatus::Shared);
+            if forged.contains(&expr.data.predicate.as_deref().unwrap_or("")) {
+                expr.proof.signature = "ab".repeat(64);
+            }
+            perspective.sparql_store.add_link(&expr).unwrap();
+        }
+    }
+
+    store_flow(&perspective, "Delivery", "delivery://", &[], &signer).await;
+    store_flow(&perspective, "Other", "other://", &["rdf://type"], &signer).await;
+
+    let flows = load_shacl_flows(&EvalStop::none(), &perspective)
+        .await
+        .unwrap();
+    assert!(
+        flows.contains_key("delivery://DeliveryFlow"),
+        "control flow loads: {flows:?}"
+    );
+    assert!(
+        !flows.keys().any(|u| u.contains("other://")),
+        "a flow whose type link does not count is not loaded: {flows:?}"
     );
 }

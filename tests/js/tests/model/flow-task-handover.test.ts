@@ -31,8 +31,8 @@
  *     Seeded in the LOWEST-VALUED state.
  *
  *  3. RENDER THE CURRENT STATE AND ITS BUTTONS
- *       inst.currentStateName
- *       inst.currentState.interpretationHint
+ *       inst.currentStateName   // undefined = not derived by this agent yet
+ *       inst.currentState?.interpretationHint
  *       inst.availableTransitions   // one button each; empty = terminal
  *
  *  4. USER CLICKS A BUTTON
@@ -66,6 +66,12 @@
  *         },
  *       }
  *     `fromRole` is an ordinary ModelQuery. Roles are not special objects.
+ *     A key the engine does not know anywhere in the rule is refused by
+ *     `addFlow` before the definition is stored (Part 4); it is not dropped.
+ *     A definition that reached the store another way (synced from a peer)
+ *     is refused when it is read: the edge fires for nobody. A grant starts
+ *     at a link whose signature verifies, from an author the rule accepts;
+ *     an earlier link from anyone else does not move it (Part 5).
  *
  *  7. GRANTING A ROLE IS ITSELF A FLOW  (the fractal stretch)
  *     A `ReviewerRoleGrant` flow runs over a `HandoverReviewerRole` instance
@@ -115,7 +121,7 @@
  */
 
 import { expect } from "chai";
-import { Ad4mClient, PerspectiveProxy, SHACLFlow } from "@coasys/ad4m";
+import { Ad4mClient, Link, LinkQuery, PerspectiveProxy, SHACLFlow } from "@coasys/ad4m";
 import { FlowInstance } from "@coasys/ad4m";
 import type { ConsensusRule, FlowProposeResult } from "@coasys/ad4m";
 import { Ad4mModel, Model, Property } from "@coasys/ad4m";
@@ -539,9 +545,8 @@ describe("flow task handover — WE-facing API with roles", function () {
     // receipt yet, so there is nothing for the gate to verify and Bob must
     // NOT count. "The run completed" is not evidence; a receipt is.
     // Fail-on-old-code: if producedByFlow is dropped on the floor, this
-    // n:1 edge fires the same way the hole did. So does a misspelt key:
-    // the fromRole query ignores keys it does not know, so the pre-#1076
-    // name `grantedByFlow` silently degrades to the plain fromRole above.
+    // n:1 edge fires the same way the hole did. (A misspelt key, or the
+    // pre-#1076 name `grantedByFlow`, is refused by addFlow instead: Part 4.)
     // Distinct flow name so this definition does not collide with TaskFlow
     // above. flowUri is handover://GatedTaskFlowFlow.
     await aliceP.addFlow(
@@ -589,7 +594,12 @@ describe("flow task handover — WE-facing API with roles", function () {
     // is a valid output of a completed ReviewerRoleGrant run in `Granted`.
     const granted = await aliceP.flowValidOutputs(GRANT_FLOW_URI, "Granted");
     expect(granted).to.have.lengthOf(1);
-    expect(granted[0].output).to.deep.equal({ className: "HandoverReviewerRole", id: role.id });
+    // Named by the class's target class IRI: the proposal resolved the name
+    // before signing it.
+    expect(granted[0].output).to.deep.equal({
+      className: ReviewerRole.getTargetClass(),
+      id: role.id,
+    });
     expect(granted[0].receiptUri).to.equal(minted.receiptUri);
     const verdict = await bobP.verifyFlowReceipt(minted.receipt);
     expect(verdict.outcome, verdict.detail).to.equal("verified");
@@ -667,5 +677,110 @@ describe("flow task handover — WE-facing API with roles", function () {
       aliceDid,
     );
     expect(bobDone.derivedState).to.equal("Done");
+  });
+
+  // ── Part 4: a role gate with a key the engine does not know ──────────────
+
+  it("Part 4 — a fromRole with an unknown key is refused by addFlow, naming the key; nothing is stored", async () => {
+    const { aliceP } = await sharedPerspective("handover-unknown-key");
+    // Built from JSON, the way an untyped client or a stored definition
+    // arrives: the TS types would reject `grantedByFlow` in an object
+    // literal, but nothing checks a parsed one. `grantedByFlow` is the name
+    // #1076 renamed to `producedByFlow`.
+    const staleGate = JSON.parse(`{
+      "n": 1,
+      "fromRole": {
+        "className": "HandoverReviewerRole",
+        "where": { "domain": "frontend" },
+        "didProperty": "agent",
+        "grantedByFlow": { "flow": "${GRANT_FLOW_URI}", "state": "Granted" }
+      }
+    }`) as ConsensusRule;
+
+    // Fail-on-old-code: addFlow stored the definition. The engine then
+    // refused the rule when it read it, so the edge fired for nobody and
+    // only the executor log named the key. (That read-side refusal still
+    // holds for a definition that arrives by sync, past this check: Rust
+    // e2e `a_role_gate_with_an_unknown_key_refuses_the_edge`.)
+    let refusal: Error | undefined;
+    try {
+      await aliceP.addFlow("TaskFlow", makeTaskFlow(staleGate));
+    } catch (e) {
+      refusal = e as Error;
+    }
+    expect(refusal, "addFlow rejects a definition whose rule the engine could not read").to.not.be
+      .undefined;
+    expect(refusal!.message, "the error names the state").to.include("handover://TaskFlow.Done");
+    expect(refusal!.message, "the error names the key").to.include("fromRole.grantedByFlow");
+    expect(refusal!.message, "and where it went").to.include("producedByFlow");
+    expect(await aliceP.getFlow("TaskFlow"), "nothing of the definition is stored").to.be.null;
+
+    // Control: the same gate under the key the engine knows adds, so the
+    // refusal above is the key's.
+    const { grantedByFlow, ...fromRole } = staleGate.fromRole as any;
+    const currentGate: ConsensusRule = { n: 1, fromRole: { ...fromRole, producedByFlow: grantedByFlow } };
+    await aliceP.addFlow("TaskFlow", makeTaskFlow(currentGate));
+    const stored = await aliceP.getFlow("TaskFlow");
+    expect(stored, "the corrected definition is stored").to.not.be.null;
+    expect(
+      stored!.states.find((s) => s.name === "Done")?.consensusRule?.fromRole,
+      "with the gate as written",
+    ).to.have.property("producedByFlow");
+  });
+
+  // ── Part 5: when a grant starts ──────────────────────────────────────────
+
+  it("Part 5 — a grant starts at the granter's link, not at an earlier one the grantee wrote", async () => {
+    const { aliceP, bobP } = await sharedPerspective("handover-grant-start");
+    // Only Alice grants the role: the rule's author sits under every field,
+    // so both the `agent` and the `domain` link must be hers.
+    await aliceP.addFlow(
+      "TaskFlow",
+      makeTaskFlow({
+        n: 1,
+        fromRole: {
+          className: "HandoverReviewerRole",
+          where: { domain: "frontend", author: aliceDid },
+          didProperty: "agent",
+        },
+      }),
+    );
+
+    const task = (await (Task as any).create(aliceP, { title: "Early self-assignment" })) as Task;
+    await FlowInstance.start(aliceP, "TaskFlow", task.id);
+    await advanceToInReview(aliceP, bobP, task.id);
+    await createUnder<ReviewNote>(ReviewNote, aliceP, task.id, { body: "Looks good" });
+
+    // Bob writes the role instance naming himself, then votes. His own links
+    // are not a grant under this rule, so the vote does not count.
+    const role = await createUnder<ReviewerRole>(ReviewerRole, bobP, task.id, {
+      agent: bobDid,
+      domain: "frontend",
+    });
+    const bobPress = await (await instanceOn(bobP, task.id)).proposeTransition("Done");
+    expect(bobPress.outcomes, "Bob granted himself nothing").to.have.lengthOf(0);
+    expect(bobPress.recordedVote).to.be.true;
+
+    // Alice grants him the role after his vote, by writing the same two
+    // links herself. The vote was cast outside the role.
+    for (const predicate of ["handover://role_agent", "handover://role_domain"]) {
+      const [bobs] = await aliceP.get(new LinkQuery({ source: role.id, predicate }));
+      expect(bobs, `Bob's ${predicate} link`).to.exist;
+      await aliceP.add(new Link({ source: role.id, predicate, target: bobs.data.target }));
+    }
+
+    // Alice's own click re-derives the run. She holds no role, so it counts
+    // for nothing, and Bob's vote predates his grant.
+    // Fail-on-old-code: the grant started at the earliest `agent` link naming
+    // Bob from ANY author, which was his own, written before his vote, so the
+    // vote counted, the run had already settled Done, and this press failed
+    // with "`Done` is not reachable from `Done`".
+    const alicePress = await (await instanceOn(aliceP, task.id)).proposeTransition("Done");
+    expect(
+      alicePress.outcomes,
+      "Bob's own earlier link must not date the grant Alice made after his vote",
+    ).to.have.lengthOf(0);
+    expect(alicePress.derivedState).to.equal("InReview");
+    // Part 2 is the positive half: a vote cast after a genuine grant counts.
   });
 });

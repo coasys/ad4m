@@ -1,7 +1,11 @@
 import {ApiClient, CallOptions } from '../apiClient'
 import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
-import { RuntimeInfo, SentMessage, NotificationInput, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
-import type { HostRate, UnytVersionInfo } from "../generated/api"
+import { RuntimeInfo, SentMessage, NotificationInput, NotificationUpdate, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
+import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytVersionInfo } from "../generated/api"
+import { LanguageMeta } from "../language/LanguageMeta"
+import type { SfuStatus } from "../generated/api/SfuStatus"
+import type { Live } from "../mirror/Mirror"
+import { sfuStatusEntry } from "./sfuStatus"
 
 export class RuntimeClient {
     #apiClient: ApiClient
@@ -14,12 +18,61 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.info', {})
     }
 
+    /**
+     * Whether this executor can relay media to remote participants: `public`, behind NAT
+     * (`nat`) or `unknown`. Fixed for an executor process, so one value is kept per client
+     * and read again after a reconnect; an answer sent before a reconnect is not kept, and
+     * the reader gets the value read after it. A failure (the SFU is not running yet) is not kept: the next read asks again.
+     */
+    sfuStatus(): Live<SfuStatus> {
+        return sfuStatusEntry(this.#apiClient)
+    }
+
     async tlsDomain(): Promise<string | null> {
         return this.#apiClient.call('runtime.tlsDomain', {})
     }
 
+    /** Stops the executor (exit 0). Only the operator on the executor's machine. */
     async quit(): Promise<Boolean> {
         return this.#apiClient.call('runtime.quit', {})
+    }
+
+    /** Answers, then the executor exits 75 and its supervisor starts it again. */
+    async restart(): Promise<boolean> {
+        return this.#apiClient.call('runtime.restart', {})
+    }
+
+    /** The newest lines (at most 2000) of the executor's log file (`--log-dir`). */
+    async logTail(lines: number): Promise<LogTail> {
+        return this.#apiClient.call('runtime.logTail', { lines })
+    }
+
+    /**
+     * Logs `filter` (directives like `ws_rpc=debug,sfu=debug`) over the executor's startup
+     * filter for `ttlSeconds` (default 1800, at most 14400), then the startup filter is back by
+     * itself. A directive name matches whole module path segments of a log target; targets it
+     * does not name keep their level. An empty filter reverts at once. Only the operator.
+     */
+    async setLogFilter(filter: string, ttlSeconds?: number): Promise<LogFilter> {
+        return this.#apiClient.call('runtime.setLogFilter', ttlSeconds === undefined ? { filter } : { filter, ttlSeconds })
+    }
+
+    /** The executor's startup log filter, the override in force and when it reverts. Only the operator. */
+    async logFilter(): Promise<LogFilter> {
+        return this.#apiClient.call('runtime.logFilter', {})
+    }
+
+    /** The executor's config file: its values, every key with its class, and whether a write waits for a restart. */
+    async config(): Promise<RuntimeConfig> {
+        return this.#apiClient.call('runtime.config', {})
+    }
+
+    /**
+     * Writes keys to the executor's config file (`--config`); they take effect at the next
+     * start. A `machine` key from a caller off the executor's machine is refused `local-only`.
+     */
+    async setConfig(set?: Record<string, unknown>, unset?: string[]): Promise<SetConfigResult> {
+        return this.#apiClient.call('runtime.setConfig', { set, unset })
     }
 
     async openLink(url: string): Promise<Boolean> {
@@ -46,7 +99,9 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.removeLinkLanguageTemplates', { addresses })
     }
 
-    async knownLinkLanguageTemplates(): Promise<string[]> {
+    /** Every link-language template the executor knows, with its meta (name, description,
+     *  `possibleTemplateParams`). A template whose meta cannot be read is left out. */
+    async knownLinkLanguageTemplates(): Promise<LanguageMeta[]> {
         return this.#apiClient.call('runtime.linkLanguageTemplates', {})
     }
 
@@ -119,7 +174,7 @@ export class RuntimeClient {
 
     async importDb(filePath: string): Promise<ImportResult> {
         const result = await this.#apiClient.call('runtime.importData', { type: "db", filePath })
-        if ('success' in result) throw new Error('runtime.importData answered a perspective import for type "db"')
+        if ('imported' in result) throw new Error('runtime.importData answered a perspective import for type "db"')
         return result
     }
 
@@ -127,7 +182,7 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.notifications', {})
     }
 
-    async updateNotification(id: string, notification: NotificationInput): Promise<boolean> {
+    async updateNotification(id: string, notification: NotificationUpdate): Promise<boolean> {
         return this.#apiClient.call('runtime.updateNotification', { ...notification, id })
     }
 
@@ -139,9 +194,19 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.exportData', { type: "perspective", perspectiveUuid: uuid, filePath })
     }
 
-    async importPerspective(filePath: string): Promise<boolean> {
-        const result = await this.#apiClient.call('runtime.importData', { type: "perspective", filePath })
-        return 'success' in result && result.success
+    /** Bulk-loads a `runtime.exportData {type:"perspective"}` file into the
+     * perspective's store. The import adds links that are new to the
+     * perspective in one commit and publishes nothing to the link
+     * language — in a neighbourhood perspective the imported Shared links
+     * may sync to peers later, as links written while offline would. The
+     * whole file is refused (nothing committed) when a link's reifier
+     * already stands in the store, a reifier appears twice in the file,
+     * or a valid tombstone in the file ends a stored or in-file link.
+     */
+    async importPerspective(uuid: string, filePath: string): Promise<RuntimeImportPerspectiveResult> {
+        const result = await this.#apiClient.call('runtime.importData', { type: "perspective", perspectiveUuid: uuid, filePath })
+        if ('imported' in result) return result
+        throw new Error('runtime.importData answered a db import for type "perspective"')
     }
 
     async multiUserEnabled(): Promise<boolean> {

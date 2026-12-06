@@ -1,14 +1,13 @@
 //! Perspective and link operation tools
 //!
-//! Tools for managing perspectives (knowledge graphs) and raw links.
+//! Tools for managing perspectives (knowledge graphs) and raw links. Each tool calls the RPC
+//! method that does its job (`perspective.all`, `.create`, `.addLink`, `.queryLinks`,
+//! `.registerShapes`) through the handler map, so the method's guard decides who may call it.
 
 use super::instances::{normalize_legacy_literal, other_literal_spelling};
-use super::Ad4mMcpHandler;
-use crate::agent::capabilities::defs::PERSPECTIVE_CREATE_CAPABILITY;
-use crate::perspectives::perspective_instance::SdnaType;
-use crate::perspectives::{add_perspective, all_perspectives};
-use crate::types::Link;
-use crate::types::{LinkQuery, LinkStatus, PerspectiveHandle};
+use super::{labelled, method_error, Ad4mMcpHandler};
+use crate::perspectives::perspective_instance::RegisterResult;
+use crate::types::{DecoratedLinkExpression, PerspectiveHandle};
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -55,7 +54,7 @@ pub struct QueryLinksParams {
     pub target: Option<String>,
 }
 
-/// Parameters for adding SDNA (subject class definition) to a perspective
+/// Parameters for registering a model (subject class) in a perspective
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AddModelParams {
     /// Perspective UUID
@@ -83,20 +82,21 @@ fn local_class_name(target_class: &str) -> &str {
 /// looks fine in `describe_perspective` but whose property setters are never
 /// found, so every write fails with "read-only". Rejecting the mismatch up
 /// front turns a silent broken registration into an actionable error.
-fn validate_class_name(class_name: &str, shacl_json: &str) -> Result<(), String> {
+fn validate_class_name(class_name: &str, shacl_json: &str) -> Result<serde_json::Value, String> {
     let shape: serde_json::Value = serde_json::from_str(shacl_json)
         .map_err(|e| format!("Error: shacl_json is not valid JSON: {}", e))?;
 
     let target_class = shape
         .get("target_class")
         .and_then(|v| v.as_str())
+        .map(str::to_string)
         .ok_or_else(|| {
             "Error: shacl_json has no `target_class` field. Every SHACL shape must declare \
              the class URI it describes, e.g. \"target_class\": \"board://Task\"."
                 .to_string()
         })?;
 
-    let expected = local_class_name(target_class);
+    let expected = local_class_name(&target_class);
     if class_name != expected {
         return Err(format!(
             "Error: class_name '{}' does not match the SHACL target_class '{}'. \
@@ -107,7 +107,7 @@ fn validate_class_name(class_name: &str, shacl_json: &str) -> Result<(), String>
         ));
     }
 
-    Ok(())
+    Ok(shape)
 }
 
 /// The link filters `query_links` should try, in order.
@@ -151,28 +151,23 @@ impl Ad4mMcpHandler {
         description = "List all AD4M perspectives. A perspective is a subjective graph database — a personal collection of links (RDF-like triples: source → predicate → target) that can be queried, modified, and optionally shared as a 'neighbourhood' for real-time P2P collaboration. Each has a UUID and a human-readable name."
     )]
     pub async fn list_perspectives(&self, _params: Parameters<ListPerspectivesParams>) -> String {
-        let _agent_context = match self.get_agent_context().await {
-            Ok(ctx) => ctx,
-            Err(e) => return format!("Authentication error: {}", e),
-        };
-
-        let perspectives = all_perspectives();
-        let mut result: Vec<serde_json::Value> = Vec::new();
-        for p in perspectives.iter() {
-            let handle = p.persisted.lock().await.clone();
-
-            // Multi-user isolation: only show perspectives the user can access
-            if !self.can_access_perspective(&handle).await {
-                continue;
-            }
-
-            result.push(json!({
-                "uuid": handle.uuid,
-                "name": handle.name,
-                "shared_url": handle.shared_url,
-                "has_neighbourhood": handle.neighbourhood.is_some(),
-            }));
-        }
+        // `perspective.all` lists the caller's own perspectives (every one to the operator).
+        let handles: Vec<PerspectiveHandle> =
+            match self.call("perspective.all", json!({}), method_error).await {
+                Ok(handles) => handles,
+                Err(e) => return e,
+            };
+        let result: Vec<serde_json::Value> = handles
+            .iter()
+            .map(|handle| {
+                json!({
+                    "uuid": handle.uuid,
+                    "name": handle.name,
+                    "shared_url": handle.shared_url,
+                    "has_neighbourhood": handle.neighbourhood.is_some(),
+                })
+            })
+            .collect();
         serde_json::to_string_pretty(&result).unwrap_or_else(|e| format!("Error: {}", e))
     }
 
@@ -183,44 +178,24 @@ impl Ad4mMcpHandler {
     pub async fn add_perspective(&self, params: Parameters<AddPerspectiveParams>) -> String {
         let p = &params.0;
 
-        let _agent_context = match self.get_agent_context().await {
-            Ok(ctx) => ctx,
-            Err(e) => return format!("Authentication error: {}", e),
-        };
-
-        let capabilities = self.get_capabilities().await;
-        if let Err(e) = crate::agent::capabilities::check_capability(
-            &capabilities,
-            &PERSPECTIVE_CREATE_CAPABILITY,
-        ) {
-            return format!("Capability error: {}", e);
-        }
-
-        // In multi-user mode, set the creating user as owner (reuses REST pattern)
-        let user_email = self.get_user_email().await;
-        let owner_did = if let Some(email) = &user_email {
-            crate::agent::AgentService::get_user_did_by_email(email).ok()
-        } else {
-            None
-        };
-
-        let handle = if let Some(owner) = &owner_did {
-            PerspectiveHandle::new_with_owner(p.name.clone(), owner.clone())
-        } else {
-            PerspectiveHandle::new_from_name(p.name.clone())
-        };
-        let uuid = handle.uuid.clone();
-
-        match add_perspective(handle, None).await {
-            Ok(_) => {
+        // The caller's user owns the new perspective; the operator's and an app's have no owner.
+        let created = self
+            .call::<PerspectiveHandle>(
+                "perspective.create",
+                json!({ "name": p.name }),
+                labelled("Error creating perspective"),
+            )
+            .await;
+        match created {
+            Ok(handle) => {
                 let result = json!({
                     "success": true,
-                    "uuid": uuid,
+                    "uuid": handle.uuid,
                     "name": p.name,
                 });
                 serde_json::to_string_pretty(&result).unwrap_or_else(|e| format!("Error: {}", e))
             }
-            Err(e) => format!("Error creating perspective: {}", e),
+            Err(e) => e,
         }
     }
 
@@ -231,38 +206,35 @@ impl Ad4mMcpHandler {
     pub async fn add_link(&self, params: Parameters<AddLinkParams>) -> String {
         let p = &params.0;
 
-        match self.get_writable_perspective(&p.perspective_id).await {
-            Ok((mut perspective, agent_context)) => {
-                // The legacy `literal://…` spelling the old example advertised
-                // is not a parseable IRI, so storing it verbatim poisons every
-                // SPARQL read of the link. Normalise to the single-colon form
-                // (what the TypeScript SDK's `Literal` now requires too) and
-                // echo the stored target back so the caller sees it.
-                let link = Link {
-                    source: normalize_legacy_literal(&p.source).into_owned(),
-                    predicate: Some(p.predicate.clone()),
-                    target: normalize_legacy_literal(&p.target).into_owned(),
-                };
-
-                match perspective
-                    .add_link(link, LinkStatus::Shared, None, &agent_context)
-                    .await
-                {
-                    Ok(decorated) => {
-                        let result = json!({
-                            "success": true,
-                            "link": {
-                                "source": decorated.data.source,
-                                "predicate": decorated.data.predicate,
-                                "target": decorated.data.target,
-                                "timestamp": decorated.timestamp,
-                            }
-                        });
-                        serde_json::to_string_pretty(&result)
-                            .unwrap_or_else(|e| format!("Error: {}", e))
+        // The legacy `literal://…` spelling the old example advertised is not a parseable
+        // IRI, so storing it verbatim poisons every SPARQL read of the link. Normalise to the
+        // single-colon form (what the TypeScript SDK's `Literal` now requires too) and echo
+        // the stored target back so the caller sees it.
+        let link = json!({
+            "source": normalize_legacy_literal(&p.source),
+            "predicate": p.predicate,
+            "target": normalize_legacy_literal(&p.target),
+        });
+        let params = json!({ "uuid": p.perspective_id, "link": link, "status": "shared" });
+        let added = self
+            .call::<DecoratedLinkExpression>(
+                "perspective.addLink",
+                params,
+                labelled("Error adding link"),
+            )
+            .await;
+        match added {
+            Ok(decorated) => {
+                let result = json!({
+                    "success": true,
+                    "link": {
+                        "source": decorated.data.source,
+                        "predicate": decorated.data.predicate,
+                        "target": decorated.data.target,
+                        "timestamp": decorated.timestamp,
                     }
-                    Err(e) => format!("Error adding link: {}", e),
-                }
+                });
+                serde_json::to_string_pretty(&result).unwrap_or_else(|e| format!("Error: {}", e))
             }
             Err(e) => e,
         }
@@ -304,52 +276,53 @@ impl Ad4mMcpHandler {
         // which covers a caller using one spelling.
         let filters = link_filter_variants(&p.source, &p.predicate, &p.target);
 
-        match self.get_readable_perspective(&p.perspective_id).await {
-            Ok(perspective) => {
-                let mut result: Vec<serde_json::Value> = Vec::new();
-                let mut seen: std::collections::HashSet<(String, String, String, String)> =
-                    std::collections::HashSet::new();
+        let mut result: Vec<serde_json::Value> = Vec::new();
+        let mut seen: std::collections::HashSet<(String, String, String, String)> =
+            std::collections::HashSet::new();
 
-                for (source, predicate, target) in filters {
-                    let query = LinkQuery {
-                        source,
-                        predicate,
-                        target,
-                        ..Default::default()
-                    };
+        for (source, predicate, target) in filters {
+            let params = json!({
+                "uuid": p.perspective_id,
+                "source": source,
+                "predicate": predicate,
+                "target": target,
+            });
+            let links: Vec<DecoratedLinkExpression> = match self
+                .call(
+                    "perspective.queryLinks",
+                    params,
+                    labelled("Error querying links"),
+                )
+                .await
+            {
+                Ok(links) => links,
+                Err(e) => return e,
+            };
 
-                    let links = match perspective.get_links(&query).await {
-                        Ok(links) => links,
-                        Err(e) => return format!("Error querying links: {}", e),
-                    };
-
-                    for l in &links {
-                        // Two filters can match the same link only if the store
-                        // holds both spellings; dedupe so the caller never sees
-                        // a row twice because of how it spelled the filter.
-                        let key = (
-                            l.data.source.clone(),
-                            l.data.predicate.clone().unwrap_or_default(),
-                            l.data.target.clone(),
-                            l.timestamp.clone(),
-                        );
-                        if !seen.insert(key) {
-                            continue;
-                        }
-                        result.push(json!({
-                            "source": l.data.source,
-                            "predicate": l.data.predicate,
-                            "target": l.data.target,
-                            "timestamp": l.timestamp,
-                            "author": l.author,
-                        }));
-                    }
+            for l in &links {
+                // Two filters can match the same link only if the store
+                // holds both spellings; dedupe so the caller never sees
+                // a row twice because of how it spelled the filter.
+                let key = (
+                    l.data.source.clone(),
+                    l.data.predicate.clone().unwrap_or_default(),
+                    l.data.target.clone(),
+                    l.timestamp.clone(),
+                );
+                if !seen.insert(key) {
+                    continue;
                 }
-
-                serde_json::to_string_pretty(&result).unwrap_or_else(|e| format!("Error: {}", e))
+                result.push(json!({
+                    "source": l.data.source,
+                    "predicate": l.data.predicate,
+                    "target": l.data.target,
+                    "timestamp": l.timestamp,
+                    "author": l.author,
+                }));
             }
-            Err(e) => e,
         }
+
+        serde_json::to_string_pretty(&result).unwrap_or_else(|e| format!("Error: {}", e))
     }
 
     /// Add a model (subject class definition) to a perspective
@@ -359,35 +332,295 @@ impl Ad4mMcpHandler {
     pub async fn add_model(&self, params: Parameters<AddModelParams>) -> String {
         let p = &params.0;
 
-        if let Err(message) = validate_class_name(&p.class_name, &p.shacl_json) {
-            return message;
+        // The method's guard answers before the caller's own arguments are read: a
+        // perspective the caller may not write is refused, not validated against.
+        // Admission checks the params against the method's contract too, so it gets
+        // the call's form with no shape yet.
+        if let Err(e) = self
+            .admit_method(
+                "perspective.registerShapes",
+                &json!({ "uuid": p.perspective_id, "shapes": [] }),
+            )
+            .await
+        {
+            return method_error(e);
         }
 
-        match self.get_writable_perspective(&p.perspective_id).await {
-            Ok((mut perspective, agent_context)) => {
-                match perspective
-                    .add_sdna(
-                        p.class_name.clone(),
-                        String::new(),
-                        SdnaType::SubjectClass,
-                        Some(p.shacl_json.clone()),
-                        &agent_context,
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        let result = json!({
-                            "success": true,
-                            "perspective_id": p.perspective_id,
-                            "class_name": p.class_name,
-                        });
-                        serde_json::to_string_pretty(&result)
-                            .unwrap_or_else(|e| format!("Error: {}", e))
-                    }
-                    Err(e) => format!("Error adding SDNA: {}", e),
-                }
+        let shape = match validate_class_name(&p.class_name, &p.shacl_json) {
+            Ok(shape) => shape,
+            Err(message) => return message,
+        };
+        let params = json!({
+            "uuid": p.perspective_id,
+            "shapes": [shape],
+        });
+        let registered = self
+            .call::<RegisterResult>(
+                "perspective.registerShapes",
+                params,
+                labelled("Error registering model"),
+            )
+            .await;
+        match registered {
+            Ok(registered) => {
+                let result = json!({
+                    "success": true,
+                    "perspective_id": p.perspective_id,
+                    "class_name": p.class_name,
+                    "changed": !registered.written.is_empty(),
+                });
+                serde_json::to_string_pretty(&result).unwrap_or_else(|e| format!("Error: {}", e))
             }
             Err(e) => e,
+        }
+    }
+}
+
+/// What the method matrix through MCP does not pin: a capability scoped to another
+/// perspective, and the operator's list (#851). The rows of every caller on every perspective
+/// are in `api::tests::method_matrix_mcp_tests`.
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use crate::agent::capabilities::{perspective_query_capability, perspective_update_capability};
+    use crate::mcp::tools::test_support::{
+        app, handler_as, links_of, operator, perspective, setup, status, user,
+    };
+
+    // Writes checked PERSPECTIVE_CREATE on every perspective; the method checks the update
+    // capability on the one it names.
+    #[tokio::test]
+    async fn add_link_needs_the_update_capability_on_that_perspective() {
+        setup();
+        let uuid = perspective(None).await;
+        let other = perspective(None).await;
+        let handler = handler_as(app(vec![perspective_update_capability(
+            vec![other.clone()],
+        )]));
+        let refused = handler
+            .add_link(Parameters(AddLinkParams {
+                perspective_id: uuid.clone(),
+                source: "test://s".into(),
+                predicate: "test://p".into(),
+                target: "test://t".into(),
+            }))
+            .await;
+        assert_eq!(status(&refused), Some(403), "{refused}");
+
+        let added = handler
+            .add_link(Parameters(AddLinkParams {
+                perspective_id: other.clone(),
+                source: "test://s".into(),
+                predicate: "test://p".into(),
+                target: "literal://string:legacy".into(),
+            }))
+            .await;
+        let added: serde_json::Value = serde_json::from_str(&added).expect(&added);
+        assert_eq!(added["success"], true, "{added}");
+        assert_eq!(added["link"]["target"], "literal:string:legacy");
+        for uuid in [uuid, other] {
+            crate::perspectives::remove_perspective(&uuid).await;
+        }
+    }
+
+    /// `add_model` registers through `perspective.registerShapes`: the guard answers before
+    /// the shape is read (a caller who may not write the perspective gets 403, not a
+    /// validation error), then the class is written once and a second call changes nothing.
+    #[tokio::test]
+    async fn add_model_is_admitted_before_its_shape_is_read() {
+        setup();
+        let uuid = perspective(None).await;
+        let other = perspective(None).await;
+        let handler = handler_as(app(vec![perspective_update_capability(
+            vec![other.clone()],
+        )]));
+        let add = |perspective_id: &str, shacl_json: &str| AddModelParams {
+            perspective_id: perspective_id.to_string(),
+            class_name: "Note".into(),
+            shacl_json: shacl_json.to_string(),
+        };
+
+        let refused = handler.add_model(Parameters(add(&uuid, "{"))).await;
+        assert_eq!(status(&refused), Some(403), "{refused}");
+
+        let shape = r#"{"target_class": "test://Note", "properties": [
+            {"path": "test://title", "name": "title", "datatype": "xsd:string", "max_count": 1}
+        ]}"#;
+        for changed in [true, false] {
+            let added = handler.add_model(Parameters(add(&other, shape))).await;
+            let added: serde_json::Value = serde_json::from_str(&added).expect(&added);
+            assert_eq!(added["success"], true, "{added}");
+            assert_eq!(added["changed"], changed, "{added}");
+        }
+        for uuid in [uuid, other] {
+            crate::perspectives::remove_perspective(&uuid).await;
+        }
+    }
+
+    /// Re-registering through `add_model` keeps the links a class does not own:
+    /// an annotation on the shape node and one on a property node survive a
+    /// second `add_model` that changes the shape.
+    #[tokio::test]
+    async fn add_model_again_keeps_foreign_annotations() {
+        setup();
+        let uuid = perspective(None).await;
+        let handler = handler_as(operator());
+        let note = |properties: &str| {
+            format!(r#"{{"target_class":"ns://Note","properties":[{properties}]}}"#)
+        };
+        let title = r#"{"path":"ns://title","name":"title","datatype":"xsd:string","max_count":1}"#;
+        let body = r#"{"path":"ns://body","name":"body","datatype":"xsd:string"}"#;
+        let add = |shacl_json: String| AddModelParams {
+            perspective_id: uuid.clone(),
+            class_name: "Note".into(),
+            shacl_json,
+        };
+
+        let first = handler.add_model(Parameters(add(note(title)))).await;
+        let first: serde_json::Value = serde_json::from_str(&first).expect(&first);
+        assert_eq!(first["success"], true, "{first}");
+
+        // Another app's annotations, on the shape node and on the property
+        // node: `we://display` is no predicate of the class's.
+        for source in ["ns://NoteShape", "ns://Note.title"] {
+            let added = handler
+                .add_link(Parameters(AddLinkParams {
+                    perspective_id: uuid.clone(),
+                    source: source.into(),
+                    predicate: "we://display".into(),
+                    target: "we://card".into(),
+                }))
+                .await;
+            let added: serde_json::Value = serde_json::from_str(&added).expect(&added);
+            assert_eq!(added["success"], true, "{added}");
+        }
+
+        let second = handler
+            .add_model(Parameters(add(note(&format!("{title},{body}")))))
+            .await;
+        let second: serde_json::Value = serde_json::from_str(&second).expect(&second);
+        assert_eq!(second["success"], true, "{second}");
+        assert_eq!(second["changed"], true, "{second}");
+
+        let links = links_of(&uuid).await;
+        for source in ["ns://NoteShape", "ns://Note.title"] {
+            assert!(
+                links.contains(&(
+                    source.to_string(),
+                    "we://display".to_string(),
+                    "we://card".to_string()
+                )),
+                "the annotation on {source} stays: {links:?}"
+            );
+        }
+        for (source, predicate, target) in [
+            ("ns://NoteShape", "sh://property", "ns://Note.body"),
+            ("ns://Note.body", "sh://path", "ns://body"),
+        ] {
+            assert!(
+                links.contains(&(
+                    source.to_string(),
+                    predicate.to_string(),
+                    target.to_string()
+                )),
+                "the added property landed ({source} {predicate} {target}): {links:?}"
+            );
+        }
+
+        crate::perspectives::remove_perspective(&uuid).await;
+    }
+
+    // The operator saw only the unowned and the main agent's perspectives, as an app does.
+    #[tokio::test]
+    async fn the_operator_lists_every_perspective() {
+        setup();
+        let users = perspective(Some(vec!["did:key:mcp-lister".into()])).await;
+        let listed = handler_as(operator())
+            .list_perspectives(Parameters(ListPerspectivesParams {}))
+            .await;
+        assert!(listed.contains(&users), "{listed}");
+
+        let app_listed = handler_as(app(vec![perspective_query_capability(vec!["*".into()])]))
+            .list_perspectives(Parameters(ListPerspectivesParams {}))
+            .await;
+        assert!(!app_listed.contains(&users), "{app_listed}");
+        let refused = handler_as(app(vec![]))
+            .list_perspectives(Parameters(ListPerspectivesParams {}))
+            .await;
+        assert_eq!(status(&refused), Some(403), "{refused}");
+        crate::perspectives::remove_perspective(&users).await;
+    }
+
+    /// READ on one perspective's uuid admits the call (`perspective.all` is
+    /// `Guard::CapAnyPointer`), and the answer narrows to the pointers the caller may read;
+    /// `*` keeps the answer it had. The matrix pins the admission; this pins the narrowing.
+    /// (No substring checks: a refusal's error text echoes the caller's pointers.)
+    #[tokio::test]
+    async fn a_caller_scoped_to_one_perspective_lists_only_it() {
+        setup();
+        let a = perspective(None).await;
+        let b = perspective(None).await;
+        let uuids = |answer: &str| -> Vec<String> {
+            let listed: Vec<serde_json::Value> =
+                serde_json::from_str(answer).unwrap_or_else(|_| panic!("a list: {answer}"));
+            listed
+                .iter()
+                .map(|p| p["uuid"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let caller = |caps| handler_as(app(caps));
+
+        // READ on [a]: admitted, and only A is in the answer.
+        let scoped = caller(vec![perspective_query_capability(vec![a.clone()])])
+            .list_perspectives(Parameters(ListPerspectivesParams {}))
+            .await;
+        let scoped = uuids(&scoped);
+        assert!(scoped.contains(&a), "A is listed: {scoped:?}");
+        assert!(!scoped.contains(&b), "B is not: {scoped:?}");
+
+        // READ on `*`: both, as before.
+        let all = caller(vec![perspective_query_capability(vec!["*".into()])])
+            .list_perspectives(Parameters(ListPerspectivesParams {}))
+            .await;
+        let all = uuids(&all);
+        assert!(all.contains(&a), "{all:?}");
+        assert!(all.contains(&b), "{all:?}");
+
+        // No perspective READ: refused, as before.
+        let refused = caller(vec![])
+            .list_perspectives(Parameters(ListPerspectivesParams {}))
+            .await;
+        assert_eq!(status(&refused), Some(403), "{refused}");
+
+        // The same narrowing for a user, within the ownership filter: theirs is not theirs
+        // to see whatever the capability says, and a `*` user sees only its own.
+        let did = "did:key:mcp-scoped-lister";
+        let mine = perspective(Some(vec![did.into()])).await;
+        let theirs = perspective(Some(vec!["did:key:mcp-scoped-other".into()])).await;
+        let users = handler_as(user(
+            did,
+            vec![perspective_query_capability(vec![mine.clone()])],
+        ))
+        .list_perspectives(Parameters(ListPerspectivesParams {}))
+        .await;
+        let users = uuids(&users);
+        assert!(users.contains(&mine), "{users:?}");
+        assert!(!users.contains(&theirs), "{users:?}");
+        let wide = handler_as(user(
+            did,
+            vec![perspective_query_capability(vec!["*".into()])],
+        ))
+        .list_perspectives(Parameters(ListPerspectivesParams {}))
+        .await;
+        let wide = uuids(&wide);
+        assert!(wide.contains(&mine), "{wide:?}");
+        assert!(
+            !wide.contains(&theirs),
+            "another user's stays out, `*` or not: {wide:?}"
+        );
+
+        for uuid in [a, b, mine, theirs] {
+            crate::perspectives::remove_perspective(&uuid).await;
         }
     }
 }

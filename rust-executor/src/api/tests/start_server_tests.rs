@@ -3,7 +3,7 @@
 //! The launcher embeds the executor, so a bad TLS certificate must leave the
 //! cleartext API serving.
 
-use crate::api::start_server;
+use crate::api::{bind_api_listeners, start_server, AppState};
 use crate::config::TlsConfig;
 use crate::Ad4mConfig;
 use std::time::Duration;
@@ -98,4 +98,90 @@ async fn a_bad_tls_certificate_leaves_the_cleartext_api_serving() {
     );
 
     server.abort();
+}
+
+/// With a good certificate, the HTTPS listener answers beside the cleartext one.
+#[tokio::test]
+async fn a_good_tls_certificate_serves_the_api_over_https() {
+    // `run()` installs this before any listener starts; the test binary has to do it itself.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+    let (port, tls_port) = two_free_ports();
+    let server = tokio::spawn(start_server(Ad4mConfig {
+        port: Some(port),
+        tls: Some(TlsConfig {
+            cert_file_path: cert_path.to_string_lossy().into_owned(),
+            key_file_path: key_path.to_string_lossy().into_owned(),
+            tls_port,
+        }),
+        ..Default::default()
+    }));
+
+    // Both listeners are bound before the cleartext one answers.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while get_health(port).await.is_none() {
+            assert!(!server.is_finished(), "start_server returned");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no response on the cleartext port within 5 s");
+
+    let health = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(cert.cert.pem().as_bytes()).unwrap())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
+        .get(format!("https://localhost:{tls_port}/health"))
+        .send()
+        .await
+        .expect("GET /health over HTTPS")
+        .text()
+        .await
+        .unwrap();
+    assert!(health.contains(r#""status":"ok""#), "{health}");
+
+    server.abort();
+}
+
+/// A taken API port ends the server with exit code 80 (`BindFailed`): a supervisor picks
+/// another port and starts the executor again, which it does not do for a crash.
+#[tokio::test]
+async fn a_taken_port_ends_the_server_with_exit_code_80() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Ad4mConfig {
+        port: Some(taken.local_addr().unwrap().port()),
+        ..Default::default()
+    };
+    let error = tokio::time::timeout(Duration::from_secs(10), start_server(config))
+        .await
+        .expect("start_server returns at once")
+        .expect_err("the port is taken");
+    assert_eq!(crate::exit::exit_code_of(&error), 80, "{error:?}");
+}
+
+/// A connection the API accepts has `TCP_NODELAY` set (`send_at_once` says why).
+#[tokio::test]
+async fn the_api_listener_sends_each_reply_at_once() {
+    use axum::serve::Listener;
+
+    let state = AppState {
+        admin_credential: None,
+    };
+    let listeners = bind_api_listeners(state, 0, true, None).await.unwrap();
+    let (mut listener, _) = listeners.http;
+    let address = listener.local_addr().unwrap();
+    let (_client, (accepted, _)) = tokio::join!(
+        async { TcpStream::connect(address).await.unwrap() },
+        // The listener's accept, as `axum::serve` calls it.
+        Listener::accept(&mut listener),
+    );
+    assert!(accepted.nodelay().unwrap());
 }

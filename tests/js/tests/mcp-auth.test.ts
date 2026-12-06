@@ -38,8 +38,8 @@ describe("MCP Authentication HTTP Tests", function() {
     const TEST_DIR = path.join(__dirname + "/../tst-tmp");
     const appDataPath = path.join(TEST_DIR, "agents", "mcp-auth-test");
     const bootstrapSeedPath = path.join(__dirname + "/../bootstrapSeed.json");
-    // Unique ports for mcp-auth tests — must not collide with other concurrent
-    // CI jobs (integration-tests-js uses 15700-15702, mcp-http uses 16000-16002)
+    // Ports come from getFreePorts() in `before`, so concurrent CI jobs on one
+    // host do not collide.
     let apiPort: number;
     let hcAdminPort: number;
     let hcAppPort: number;
@@ -56,9 +56,9 @@ describe("MCP Authentication HTTP Tests", function() {
         registerPorts([apiPort, hcAdminPort, hcAppPort, MCP_PORT]);
 
         // Clean up and create test directory
-        if (fs.existsSync(appDataPath)) {
-            fs.rmSync(appDataPath, { recursive: true });
-        }
+        // rmSync with force also removes a dangling symlink, which existsSync reports as absent:
+        // startExecutor links appDataPath to /tmp/ad4m-<hash>, and CI deletes old /tmp dirs.
+        fs.rmSync(appDataPath, { recursive: true, force: true });
         fs.mkdirSync(appDataPath, { recursive: true });
 
         // Start executor with MCP enabled

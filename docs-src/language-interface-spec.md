@@ -190,7 +190,7 @@ independently exported. A Language exports whichever subset it supports:
 |---|---|---|
 | `perspective-commit` | Write diffs into the shared state | `perspectiveCommit(diff)` |
 | `perspective-query` | Answer reads without requiring a full local replica | `perspectiveQueryRun(request)`, `perspectiveQuerySupportedKinds()` |
-| `perspective-sync` | Bidirectional full-replica CRDT convergence | `perspectiveSyncSync()`, `perspectiveSyncRender()`, `perspectiveSyncCurrentRevision()` |
+| `perspective-sync` | Bidirectional full-replica CRDT convergence | `perspectiveSyncSync()`, `perspectiveSyncRender()`, `perspectiveSyncCurrentRevision()`; optional `perspectiveSyncMissing(links)` |
 
 And one peer-fabric interface the first and third usually pair with:
 
@@ -283,6 +283,13 @@ queries are first-class; Prolog is supported for back-compat.
 | `perspectiveSyncSync()` | — | `Promise<PerspectiveDiff>` |
 | `perspectiveSyncRender()` | — | `Promise<Perspective>` |
 | `perspectiveSyncCurrentRevision()` | — | `Promise<string \| null>` |
+| `perspectiveSyncMissing(links)` (optional) | `LinkExpression[]` | `Promise<LinkExpression[] \| null>` |
+
+`perspectiveSyncMissing` returns the links of `links` the shared state
+lacks, or null when the Language cannot say yet. The runtime's fallback
+sync asks it in batches of 500 links instead of comparing with
+`perspectiveSyncRender()`, and uses `render()` only for a Language
+without it.
 
 The runtime calls `perspectiveSyncSync` on a timer; the Language
 fetches new diffs from its underlying transport (Holochain or
@@ -306,8 +313,8 @@ agents **in** via `peersSetLocal` and pulls the set of remote
 participants **out** via `peersRemote`.
 
 **`peersSetLocal` is called at instance creation AND whenever a local
-agent joins or leaves the node.** It's not one-shot init — a second
-user logging into the same node after the Language instance is
+agent joins or leaves the executor.** It's not one-shot init — a second
+user logging into the same executor after the Language instance is
 already loaded must cause a fresh `peersSetLocal` call. The Language
 uses this for:
 
@@ -359,8 +366,8 @@ Language, not at the spec level.
 **Online fast-path** is handled by `telepresence.sendSignal` — when the
 recipient is online, the sender also (or instead) pushes the message
 through telepresence for instant delivery. **Offline delivery** falls
-through to `perspective-commit`, and the sender's node / friend relay
-/ DHT holds it until the recipient's node runs sync.
+through to `perspective-commit`, and the sender's executor / friend relay
+/ DHT holds it until the recipient's executor runs sync.
 
 > **Runtime divergence:** The AD4M runtime retains a flat
 > `direct-message` capability (`dmSendMessage`, `dmInbox`, etc.) and
@@ -397,6 +404,153 @@ For Languages that store other languages (the Language Language).
 | Export | Parameters | Returns |
 |---|---|---|
 | `interactions(address)` | `string` | `Interaction[]` |
+
+### 5.8 Identity (agent language only)
+
+The agent language's identity interface: the calls the executor makes
+to read, append and resolve `did:scid:coasys:1` key logs, to pass offers and claims, and to
+carry the device inbox, the private details record and the request box. The
+closed beta's `centralized-agent-language` maps each call to one route of the shared identity
+store (`identity-store`); a later Holochain or Holograph agent language serves the same calls.
+
+Each call is its own capability (`identity-log`, `identity-head`, …), detected from its flat
+export. **The executor calls them only on the language at `system_addresses.agent_language`**
+(`LanguageController::language_for_capability` refuses any other language with
+`NotAgentLanguage`), so a third-party language that exports them is never asked. The executor
+side of this section (this routing, `IdentityBackend` and the `identity.storeUrl` and
+`identity.storeKeys` config keys) is the executor's planned behaviour: the guard exists, and
+the executor's identity change routes every identity call through it; until then no executor
+path makes these calls.
+
+| Export | Parameters | Returns | Store route |
+|---|---|---|---|
+| `identityLog(did, from)` | `string`, `number` | `Promise<LogPage \| null>` | `GET /v1/logs/{scid}?from=` |
+| `identityHead(did)` | `string` | `Promise<SignedHead \| null>` | `GET /v1/heads/{scid}` |
+| `identityAppend(did, req)` | `string`, `AppendRequest` | `Promise<SignedHead>` | `POST /v1/logs/{scid}/events` |
+| `identityKeyOwner(multikey, waitSec?)` | `string`, `number` (0–8) | `Promise<KeyIndexEntry \| null>` | `GET /v1/keys/{multikey}?wait=` |
+| `identityPowParams()` | — | `Promise<PowParams>` | `GET /v1/pow` |
+| `identityAttachNote(did, token, req)` | `string`, `string`, `SignedRequest` | `Promise<VouchNote>` | `POST /v1/notes/{scid}` |
+| `identityPutAgent(record, req?)` | `AgentRecord`, `SignedRequest?` | `Promise<void>` | `PUT /v1/agents/{did}` |
+| `identityOpenOffer(offer)` | `SignedOffer` | `Promise<OfferOpened>` | `POST /v1/offers/{scid}` |
+| `identityListOffers(did, req, waitSec?)` | `string`, `SignedRequest`, `number` | `Promise<OfferListing[]>` | `GET /v1/offers/{scid}?wait=` |
+| `identityCancelOffer(did, offerId, req)` | `string`, `string`, `SignedRequest` | `Promise<void>` | `DELETE /v1/offers/{scid}/{offerId}` |
+| `identityClaimOffer(did, offerId, claim)` | `string`, `string`, `Claim` | `Promise<ClaimReceipt>` | `POST /v1/offers/{scid}/{offerId}/claim` |
+| `identityOfferState(did, offerId, key, waitSec?)` | `string`, `string`, `string`, `number` | `Promise<OfferProgress>` | `GET /v1/offers/{scid}/{offerId}/state` |
+| `identityInboxPut(address, write, req)` | `InboxAddress`, `InboxWrite`, `SignedRequest` | `Promise<InboxStored>` | `PUT /v1/inbox/pre/{pre}` or `PUT /v1/inbox/{scid}/{keyId}` |
+| `identityInboxList(address, auth, waitSec?, after?)` | `InboxAddress`, `SignedRequest \| PreInboxAuth`, `number` (0–8), `number` | `Promise<InboxMessage[]>` | `GET` of the inbox `?wait=&after=`: one page of the messages whose `seq` is above `after`; ask again with the last `seq` until a page is empty |
+| `identityInboxAck(address, id, auth)` | `InboxAddress`, `string`, `SignedRequest \| PreInboxAuth` | `Promise<void>` | `DELETE` of the inbox's `/{id}` |
+| `identityGetRecord(did, req)` | `string`, `SignedRequest` | `Promise<StoredRecord \| null>` (`{record, receipt}`) | `GET /v1/private/{scid}` |
+| `identityPutRecord(did, record, req)` | `string`, `SealedRecord`, `SignedRequest` | `Promise<RecordStored>` | `PUT /v1/private/{scid}` |
+| `identityPostRequest(did, post, req)` | `string`, `PostedRequest`, `SignedRequest` | `Promise<RequestPosted>` | `POST /v1/requests/{scid}` |
+| `identityListRequests(did, since, req)` | `string`, `number`, `SignedRequest` | `Promise<DeviceRequest[]>` | `GET /v1/requests/{scid}?since=` |
+| `identityDeleteRequest(did, id, req)` | `string`, `string`, `SignedRequest` | `Promise<void>` | `DELETE /v1/requests/{scid}/{id}` |
+
+An `InboxAddress` is `{pre}` (a device's pre-join address, before it joins) or `{scid, keyId}`.
+A write may carry `ttl`, seconds the message lives (the store cuts a longer one to its limit).
+A pre-join write carries `bind` `{scid, offerId, sign}`, never the device string's `r`. The
+device string's `r` enters the pre-join address, the pre-join seal and the match code, and a
+device never sends it to a store or host; a pre-join read authenticates with a `PreInboxAuth` (no `r` either), which names the store it is for (`store`, as a `SignedRequest` does) and
+travels in the `X-Coasys-Inbox` header (base64url of its JCS), and a
+joined read with the device key's `SignedRequest`. The language opens nothing: messages and
+records are sealed (`docs-src/identity/did-scid-coasys-1.md`, section 17), and it passes
+`sealed`, `wrapped` and `ciphertext` through as they are. A record read and a record write
+carry the store's `RecordReceipt` (`{scid, version, envelope, seq, kelHash, time, store, sig}`, section 17),
+which the language passes through unchecked; the reader checks it.
+
+Every call goes to the language's own store. A did:scid `src` hint (a DID URL's `?src=`,
+another host of the log) is not part of this interface: the executor fetches such a host
+itself, over the did:scid host profile (`GET {base}/v1/logs/{scid}?from=`), with a transport
+that refuses non-public addresses when it connects. A log page over 256 events, and any reply
+over the size of 257 store bodies (64 KiB each; a full log page), whatever the route and
+status, is refused as `invalid` (`too-large`).
+
+`did` is the full `did:scid:coasys:1:<scid>`. The wire types live in `ad4m-ldk`
+(`js/src/types.ts`, `rust/src/identity.rs`); JSON field names are camelCase.
+
+Rules for an implementation:
+
+- **It signs nothing and holds no key.** Events, offers, claims and signed requests pass
+  through unchanged; a `SignedRequest` travels in the `X-Coasys-Request` header. Its `req`
+  is `{did, store, keyId, kelSeq, kelHash, method, path, bodyHash, nonce, expires}`, where
+  `store` is the `did:key` of the store the request is for (as a signed head names its
+  store): a store refuses a request for another as `forbidden` (`store`), so a request cannot
+  be replayed to a second store holding the same log. The signer takes it from
+  `identity.storeKeys`, or from the `store` of a head it checked against them. Events are
+  opaque JSON objects, so a new event format needs no new language: the language never reads
+  one; the executor and the store check each with the identity core. One check needs the
+  store's text, which the executor never sees (the page reaches it as values, which keep only
+  the last of two members of one name): `identityLog` refuses a page with an event whose text
+  names a member twice as `invalid` (`DuplicateMember`).
+- **Refusals map one to one** onto `IdentityErrorCode` (`conflict` with the store's head,
+  `key-taken`, `forbidden` with a reason (`vouch`, `pow`, `claim`, `signer`, `secret`,
+  `bound`, `cosig`, `writer`, `store`), `invalid` (a record whose version is not the stored one
+  plus one is `invalid` with reason `version`), `rate-limited`, `gone` with the offer's state, `not-found`,
+  `unavailable`). A refusal crosses the runtime as a language error whose
+  message is the refusal as JSON (`IdentityError` in JS, `IdentityErrorCode::from_language_error`
+  in Rust). A network failure or the 10-second host timeout is `unavailable`.
+- **The store's base URL comes from the language settings** (`{"storeUrl": "https://…"}`),
+  which the executor fills from its config key `identity.storeUrl` before the language loads.
+  The URL is `https`, or plain `http` to a loopback address only; the language refuses any
+  other as `invalid` (`store-url`) and sends nothing. The executor accepts a head from the
+  language only when one of the keys in its config key `identity.storeKeys` signed it
+  (`coasys:head`), and fills the same keys into the `storeKeys` setting
+  (`{"storeKeys": ["z6Mk…"]}`): when the language reads a log itself (to check a `did:scid`
+  agent record), it keeps the log only when it ends exactly at a head one of those keys signed
+  for that log, and reads at most 64 pages and two pages' worth of bytes. With neither
+  `identity.storeUrl` nor `identity.storeKeys` set, the executor fills in the store and keys
+  of its network's bootstrap seed (`identityStore`; the seed the executor ships names
+  `https://store.ad4m.dev`), and without one no `storeUrl` (the language has no default
+  store); a configured `storeUrl` without `storeKeys` gets no key. A signed head
+  carries no freshness (an older one verifies as well), so it proves the store held at least
+  that log, never that the log ends there.
+- `expressionGet` / `expressionCreate` keep working for agent profiles, on the store's
+  `/v1/agents/{did}` routes. A `did:key` record's `profile` is the Agent as the agent's signed
+  AD4M expression (the host's `createSignedExpression`), and `expressionGet` answers that
+  expression unchanged, so the executor's check of `proof.signature` holds as before.
+- **A `did:scid` profile carries its record's proof.** A `did:scid` record's `profile` is the
+  Agent as an AD4M expression authored by the did:scid, with `proof.key` the record's
+  `signedBy` and no `proof.valid`, `proof.invalid` or `proof.record`. `expressionGet` answers
+  it exactly as stored plus one field, `proof.record` = `{version, anchor, sig}` of the record
+  (`AgentRecordProof`), and ignores a record whose profile is not of that form. The executor
+  then checks the record itself at its anchor, from signed data only: removing `proof.record`
+  gives back `profile`, `sig` must hold over `{profile, version, anchor}` (`coasys:agent-record`) by
+  `proof.key`, and that key must be valid at `anchor` in the log. A profile the store took
+  before a revocation so stays valid after it, as the anchor rule below says.
+- **An agent record's `anchor` is one seq.** `sig` covers `{profile, version, anchor}`. A
+  `did:key` record's `anchor` is `null`; a `did:scid` record's is the seq of that log the
+  signer knew when it signed. The store on write and the language on read keep a `did:scid`
+  record only when the anchor is at or below the log's head and the log lists `signedBy` (a
+  bare `did:key`) as a device key (never a master: the master never signs for the person),
+  without the bot mark and valid at the anchor: a key revoked at seq N signs
+  nothing valid anchored at or after N. The signer picks the anchor, so the store, which
+  orders arrivals, also requires `signedBy` without the bot mark and valid at the log's head
+  when the record arrives (`403 signer` otherwise): a revoked key cannot backdate a new record
+  to an anchor before its revocation, and a record the store took before the revocation stays
+  valid. The language on read checks at the anchor and relies on that admission. The DID is the record's, the key id is in the log, and
+  the store keeps one branch of a fork, so the anchor carries no DID, key id or hash.
+
+The executor-side contract is `IdentityBackend` (`rust-executor/src/identity/backend.rs`); the
+calls it makes today are `log`, `keyOwner`, `append`, `openOffer`, `listOffers`, `claimOffer`
+and `offerState`; the language serves the others for apps and for later executor features.
+
+### 5.9 Token (agent language only, interfaces only)
+
+The token interface: accounts are DIDs, amounts are decimal
+strings (`Amount { value, decimals }`, no floats), and the interface carries no signature (the
+language signs through its context, as for expressions). Same routing rule as identity: the
+executor calls these only on the agent language.
+
+| Export | Parameters | Returns |
+|---|---|---|
+| `tokenAssets()` | — | `Promise<string[]>` |
+| `tokenBalance(account, asset)` | `string`, `string` | `Promise<TokenBalance>` |
+| `tokenSend(to, asset, amount, memo?)` | `string`, `string`, `Amount`, `string?` | `Promise<TokenTransfer>` |
+| `tokenReceived(cursor, limit)` | `string \| null`, `number` | `Promise<{ items: TokenTransfer[]; cursor: string \| null }>` |
+
+Transfers reach the executor as a language signal with the tag `token-transfer`. Refusals are
+`TokenErrorCode` (`disabled`, `unknown-asset`, `unknown-account`, `insufficient`, `refused`,
+`unavailable`), carried like identity refusals (`TokenError`). In the closed beta no language
+implements the interface and every call answers `{ code: "disabled" }`.
 
 ---
 
@@ -453,6 +607,11 @@ as `extern "C"`.
 | `agentGetAllLocalUserDids()` | `string[]` |
 | `agentDidForUser(email: string)` | `string` |
 | `agentCreateSignedExpressionForUser(email, data)` | `Expression` |
+| `agentOpenSealed(sealed: SealedBox)` | `string` (plaintext, hex) |
+
+`agentOpenSealed` opens only boxes sealed (`{ ephemeralPublicKey, nonce,
+ciphertext }`, hex) to the acting agent, and throws for any other. The format is
+in `host-contract.md` ("Sealed boxes").
 
 #### Ambient acting-agent contract
 
@@ -468,7 +627,7 @@ stated explicitly here:
 > invocation consult this context and return values scoped to that
 > agent.
 
-This is how multi-user nodes work. A single Language instance shared by
+This is how multi-user executors work. A single Language instance shared by
 a perspective that multiple local agents participate in will see the
 acting agent change from call to call — Alice commits a diff on her
 behalf, then a moment later Bob commits a diff on his, and the same
@@ -483,10 +642,24 @@ primary agent" for some bootstrapping reason, it should do so during
 consult `agentDid()` / `agentSign()` fresh each time.
 
 **`peers.setLocal` is a different concept.** `setLocal` tells the
-Language about the *set of local agents that exist on this node*
+Language about the *set of local agents that exist on this executor*
 (used for routing and remote membership advertisement). The ambient
 acting agent is *which one of those local agents is currently
 acting*. Both concepts are needed; neither substitutes for the other.
+
+**Call scheduling and callbacks.** The executor may run more than one
+call at a time against a JS language's instance (eligible reads run
+beside other calls), each with its own acting agent. It never does so
+against a WASM language: wasm-bindgen polls all of a module's futures
+from one microtask queue that does not restore each task's acting-agent
+context, and the Rust ALDK's async exports hold the instance's single
+lock across their awaits, so every call into a WASM language runs
+ordered. Whatever fires from inside an export's invocation — an `emit*`
+import, a callback closure the language was handed, a promise it
+started — runs as that invoking call's agent, whichever agent that is.
+A call with no acting-agent token acts as no agent: the agent
+operations (`agentDid()`, `agentSign()`, `createSignedExpression()`,
+the sealed boxes) refuse rather than fall back to the main agent.
 
 #### Multi-user imports
 
@@ -524,28 +697,31 @@ users at once.
 
 ### 7.4 Persistent key/value storage (core)
 
-Per-Language scoped key/value persistence. The runtime namespaces every
-key by `languageAddress()`, so two Language instances cannot read each
-other's values even if they pick the same key. Values are arbitrary
-strings — Languages serialize structured data themselves.
+Per-Language scoped key/value persistence. Each Language has its own
+store, so two Languages cannot read each other's values even if they
+pick the same key. Values are arbitrary well-formed strings — Languages
+serialize structured data themselves. A key, value or prefix with a
+lone surrogate (not well-formed UTF-16) throws.
 
 | Import | Parameters | Returns |
 |---|---|---|
 | `storageGet(key)` | `string` | `string \| null` |
 | `storagePut(key, value)` | `string, string` | `void` |
 | `storageDelete(key)` | `string` | `void` |
-| `storageListKeys(prefix?)` | `string?` | `string[]` (un-namespaced — the language address scope is stripped before return) |
+| `storageListKeys(prefix?)` | `string?` | `string[]`: every key that starts with `prefix` (all keys when absent), in key order |
 
 Storage operations are synchronous from the Language's perspective.
-The runtime is free to back them with any persistent store; Languages
-must not assume durability semantics beyond "writes are visible to
-subsequent reads from the same Language instance."
+A `storagePut` or `storageDelete` that returns is durable: the
+Language finds it after a restart of the runtime. One that fails
+throws; the runtime does not keep the write in memory instead. Reads
+go to the store per key, so a large store costs no isolate memory.
+`storageListKeys` returns the whole list in one array: a Language that
+may hold very many keys under one prefix splits them under narrower
+prefixes.
 
-This API is **core** — every compliant runtime provides it. A runtime
-that has no persistent backend may still implement the KV as
-in-memory-only; writes will be visible to subsequent reads within the
-same Language instance but won't survive restarts. Languages must not
-rely on cross-instance durability.
+This API is **core** — every compliant runtime provides it. The Deno
+executor keeps each Language's store in one SQLite file in the
+Language's storage directory (`host-contract.md`, "Storage KV").
 
 ### 7.5 Event emission (the language pushes events to the runtime)
 
@@ -581,13 +757,12 @@ don't.
 
 | Import | Parameters | Returns |
 |---|---|---|
-| `readStorageFile(path)` | `string` | `string` (UTF-8). Throws if the path is absent; error message contains `"NotFound"` or `"No such file"` so the KV layer can distinguish missing from broken. |
-| `writeStorageFile(path, content)` | `string, string` | `void`. Creates parent directories as needed. |
+| `readStorageFile(path)` | `string` | `string` (UTF-8). Throws if the path is absent; error message contains `"NotFound"` or `"No such file"` so a caller can distinguish missing from broken. |
+| `writeStorageFile(path, content)` | `string, string` | `void`. Replaces the file atomically (a reader never sees part of it) and throws if the write fails. Hosts may create parent directories; the Deno executor does not. |
 
 **When to use:** only when the core KV (§7.4) can't express what you
 need — for example a custom storage layout with one file per
-expression, large blobs where the KV's full-rewrite-on-put is wasteful,
-or shared paths outside the per-Language storage scope (test fixtures
+expression, or shared paths outside the per-Language storage scope (test fixtures
 storing Language bundles). **Default to the KV**; this extension is
 for the rest.
 
@@ -595,10 +770,8 @@ for the rest.
 install this extension, calling `readStorageFile` or `writeStorageFile`
 throws `"[ad4m:host] Storage File I/O extension is not installed …"` —
 the same pattern as Holochain imports on non-Holochain runtimes. The
-core KV is deliberately decoupled from this: it uses the same
-underlying runtime methods *when available* for its persistence, but
-falls back to in-memory-only when they aren't, so `storageGet` /
-`storagePut` keep working even without the extension.
+core KV does not depend on this extension: `storageGet` /
+`storagePut` work on a runtime without it.
 
 **Permissions.** The runtime's sandbox (e.g. Deno's filesystem
 permission allow-list) governs which paths a Language can actually
@@ -611,12 +784,19 @@ Small utility surface every runtime provides.
 
 | Import | Parameters | Returns | Description |
 |---|---|---|---|
-| `hash(data)` | `string` | `string` | Canonical AD4M content-address hash: SHA-256 → CIDv1 (DAG-Protobuf) → base58btc, prefixed with `"Qm"`. |
+| `hash(data)` | `string` | `string` | Canonical AD4M content-address hash: SHA-256 multihash in a CIDv1 with the raw codec (`0x55`), base32-lower multibase — a `bafk…` string. |
 
 `hash()` is the function every content-addressed Language uses to
 compute deterministic Expression addresses. Two runtimes MUST produce
 identical output for identical input or Expression URLs stop being
 portable across runtimes.
+
+Addresses computed before the CIDv1 switch use
+**`ad4m-legacy-hash-v0`**: `"Qm"` followed by the base58btc multibase of
+a CIDv1 with codec `0x00` over the same SHA-256 multihash (the string
+starts `Qmz`; it is not an IPFS CIDv0). Runtimes MUST keep verifying
+legacy addresses — existing languages and expressions carry them — but
+`hash()` and every newly computed address use the CIDv1 format.
 
 In the Deno reference implementation the underlying op is also
 exposed as `globalThis.UTILS.hash` for backwards compatibility with
@@ -653,7 +833,7 @@ Per-DNA signal delivery is built without per-call callbacks.
 
 A single language instance can register multiple DNAs and disambiguate them
 via `signal.zome_name` inside `handleHolochainSignal`. Multiple language instances on
-the same node never collide because each has its own DnaHash → instance entry.
+the same executor never collide because each has its own DnaHash → instance entry.
 
 > **Runtime divergence note:** The WIT definition (`ad4m-lang.wit`) specifies
 > `handle-holochain-signal(dna-nick, agent-did, signal-data)` — three named

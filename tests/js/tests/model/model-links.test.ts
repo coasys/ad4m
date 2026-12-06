@@ -12,7 +12,7 @@
  *      are the stored `LinkExpression`s (same author, timestamp, signature).
  *   3. Fail-closed keys: a reverse relation or an unresolvable key is an
  *      error, not `[]`; "asked, none found" is `[]`, "not asked" is absent.
- *   4. The same option through the fluent builder, an `include` sub-query and
+ *   4. The same option through an `include` sub-query and
  *      the raw `perspective.modelQuery` RPC.
  *   5. A live subscription re-fires when a link it asks for lands, even on a
  *      predicate the model does not declare (a subscribed revocation check
@@ -21,6 +21,9 @@
  *      its author, timestamp and the stored signature verdict, so a member
  *      written under someone else's name with a signature that does not verify
  *      reads `valid: false` next to a genuine one.
+ *   7. Each row carries its link's status (`"SHARED"` / `"LOCAL"`), spelled as
+ *      `perspective.get()` spells it, so a reader can tell its own Local
+ *      bookkeeping from a Shared link (#1103).
  *
  * Run with:
  *   pnpm ts-mocha -p tsconfig.json --timeout 120000 --exit tests/model/model-links.test.ts
@@ -225,18 +228,6 @@ describe("Ad4mModel — links option (per-link rows)", function () {
 
   // ── 4. other entry points ─────────────────────────────────────────────────
 
-  it("works through the fluent builder", async () => {
-    const post = await TestPost.create(perspective, { title: "fluent" });
-    const tag = await TestTag.create(perspective, { label: "t" });
-    await post.addTags(tag.id);
-
-    const [found] = await TestPost.query(perspective)
-      .where({ id: post.id } as any)
-      .links(["tags"])
-      .get();
-    expect(found.__links!.tags.map((r) => r.data.target)).to.deep.equal([tag.id]);
-  });
-
   it("works inside an include sub-query, and only there", async () => {
     const post = await TestPost.create(perspective, { title: "outer" });
     const c = await TestComment.create(perspective, { body: "inner" });
@@ -336,7 +327,7 @@ describe("Ad4mModel — links option (per-link rows)", function () {
 
   // ── 5. subscriptions re-fire on a requested link ──────────────────────────
 
-  it("subscribe() re-fires when a link on an undeclared links IRI is added", async () => {
+  it("a live query re-fires when a link on an undeclared links IRI is added", async () => {
     const post = await TestPost.create(perspective, { title: "watched" });
     // Let the executor's 250 ms subscription batch drain first. Otherwise the
     // setup links above land in the same batch as the tombstone and re-run the
@@ -344,10 +335,11 @@ describe("Ad4mModel — links option (per-link rows)", function () {
     await sleep(1000);
 
     const all: TestPost[][] = [];
-    const builder = TestPost.query(perspective)
-      .where({ id: post.id } as any)
-      .links([TOMBSTONE]);
-    const initial = await builder.subscribe((r) => all.push(r));
+    const live = TestPost.query(perspective, { where: { id: post.id }, links: [TOMBSTONE] } as any);
+    const initial = (await live.first).results;
+    live.subscribe((s) => {
+      if (s.status === "ready" && !s.initial) all.push(s.data!.results);
+    });
     try {
       expect(initial).to.have.length(1);
       expect(initial[0].__links![TOMBSTONE]).to.deep.equal([]);
@@ -368,11 +360,11 @@ describe("Ad4mModel — links option (per-link rows)", function () {
         target: "literal://string:revoked",
       });
     } finally {
-      builder.dispose();
+      live.dispose();
     }
   });
 
-  it("subscribe() re-fires when a link on a links IRI inside an include lands", async () => {
+  it("a live query re-fires when a link on a links IRI inside an include lands", async () => {
     const post = await TestPost.create(perspective, { title: "outer" });
     const c = await TestComment.create(perspective, { body: "inner" });
     await post.addComments(c.id);
@@ -382,10 +374,14 @@ describe("Ad4mModel — links option (per-link rows)", function () {
     await sleep(1000);
 
     const all: TestPost[][] = [];
-    const builder = TestPost.query(perspective)
-      .where({ id: post.id } as any)
-      .include({ comments: { links: [TOMBSTONE] } } as any);
-    const initial = await builder.subscribe((r) => all.push(r));
+    const live = TestPost.query(perspective, {
+      where: { id: post.id },
+      include: { comments: { links: [TOMBSTONE] } },
+    } as any);
+    const initial = (await live.first).results;
+    live.subscribe((s) => {
+      if (s.status === "ready" && !s.initial) all.push(s.data!.results);
+    });
     try {
       expect(initial[0].comments[0].__links![TOMBSTONE]).to.deep.equal([]);
 
@@ -402,7 +398,37 @@ describe("Ad4mModel — links option (per-link rows)", function () {
         "subscription re-fires with the included tombstone row",
       );
     } finally {
-      builder.dispose();
+      live.dispose();
+    }
+  });
+
+  // ── 7. status ────────────────────────────────────────────────────────────
+
+  it("each row carries its link's status, as perspective.get() returns it", async () => {
+    const post = await TestPost.create(perspective, { title: "marked" });
+    await perspective.add(
+      new Link({ source: post.id, predicate: TOMBSTONE, target: "literal://string:shared" }),
+    );
+    await perspective.add(
+      new Link({ source: post.id, predicate: TOMBSTONE, target: "literal://string:local" }),
+      "local",
+    );
+
+    const [found] = await TestPost.findAll(perspective, {
+      where: { id: post.id },
+      links: [TOMBSTONE],
+    });
+    const rows = found.__links![TOMBSTONE];
+    expect(rows).to.have.length(2);
+    const statusOf = (target: string) => rows.find((r) => r.data.target === target)?.status;
+    expect(statusOf("literal://string:shared")).to.equal("SHARED");
+    expect(statusOf("literal://string:local")).to.equal("LOCAL");
+
+    const stored = await perspective.get(
+      new LinkQuery({ source: post.id, predicate: TOMBSTONE }),
+    );
+    for (const link of stored) {
+      expect(statusOf(link.data.target), link.data.target).to.equal(link.status);
     }
   });
 });

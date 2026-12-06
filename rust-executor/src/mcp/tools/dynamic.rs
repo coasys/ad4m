@@ -4,9 +4,9 @@
 //! This enables AI agents to work with any data model defined in a perspective,
 //! not just hardcoded tool sets.
 
+use super::side_effects::generated_verb_writes;
 use super::Ad4mMcpHandler;
 use crate::mcp::shacl::{self, ShaclProperty};
-use crate::perspectives::perspective_instance::SubjectClassOption;
 use crate::perspectives::{all_perspectives, get_perspective};
 use crate::types::Link;
 use crate::types::{LinkQuery, LinkStatus};
@@ -16,21 +16,26 @@ use serde_json::json;
 use std::sync::Arc;
 
 impl Ad4mMcpHandler {
-    /// Generate dynamic MCP tools from SHACL subject classes across all perspectives
+    /// Generate dynamic MCP tools from the SHACL subject classes of every perspective the
+    /// caller may read, or of the context's `perspective_scope` only when it is set.
     pub(crate) async fn generate_dynamic_tools(&self) -> Vec<Tool> {
-        let perspectives = all_perspectives();
+        let uuids = match &self.context.perspective_scope {
+            Some(uuid) => vec![uuid.clone()],
+            None => {
+                let mut uuids = Vec::new();
+                for p in all_perspectives() {
+                    uuids.push(p.persisted.load().uuid.clone());
+                }
+                uuids
+            }
+        };
         let mut tools = Vec::new();
         let mut seen_classes = std::collections::HashSet::new();
 
-        for p in perspectives.iter() {
-            let handle = p.persisted.lock().await.clone();
-
-            // Multi-user isolation: skip perspectives the user can't access
-            if !self.can_access_perspective(&handle).await {
+        for uuid in uuids {
+            if !self.may_read_perspective(&uuid).await {
                 continue;
             }
-
-            let uuid = handle.uuid.clone();
 
             let perspective = match get_perspective(&uuid) {
                 Some(p) => p,
@@ -39,30 +44,75 @@ impl Ad4mMcpHandler {
 
             let classes = shacl::load_classes(&perspective).await;
 
+            // A name two classes share is no key: `class_keys` names those
+            // classes by their target class IRI, and an IRI cannot name a
+            // tool — the instance_* tools take one. A `task_*` tool generated
+            // for the shared name could only ever dispatch to one of them.
+            let class_keys: std::collections::HashSet<String> = perspective
+                .class_keys()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+
             for class in &classes {
+                if !class_keys.contains(&class.name) {
+                    continue;
+                }
                 if !seen_classes.insert(class.name_lower.clone()) {
                     continue;
                 }
 
-                tools.push(Self::make_create_tool(&class.name, &class.properties));
-                tools.push(Self::make_query_tool(&class.name));
-                tools.push(Self::make_list_tool(&class.name));
-                tools.push(Self::make_get_tool(&class.name));
-                tools.push(Self::make_delete_tool(&class.name));
-                // Per-property set tools and collection tools
-                for prop in &class.properties {
-                    if prop.is_collection {
-                        tools.push(Self::make_collection_get_tool(&class.name, &prop.name));
-                        tools.push(Self::make_collection_add_tool(&class.name, &prop.name));
-                        tools.push(Self::make_collection_remove_tool(&class.name, &prop.name));
-                    } else {
-                        tools.push(Self::make_set_property_tool(&class.name, &prop.name));
-                    }
-                }
+                // If the abstract-class index does not load, the writes are listed and
+                // refused when called.
+                let writable = !perspective.is_abstract_class(&class.name).unwrap_or(false);
+                tools.extend(Self::class_tools(class, writable));
             }
         }
 
         tools
+    }
+
+    /// The dynamic tools of `class`. An abstract class (#1435) is not `writable`: it gets
+    /// only its reads (see `handle_dynamic_tool`).
+    pub(crate) fn class_tools(class: &shacl::ShaclClass, writable: bool) -> Vec<Tool> {
+        let mut tools = Vec::new();
+        if writable {
+            tools.push(Self::make_create_tool(&class.name, &class.properties));
+        }
+        tools.push(Self::make_query_tool(&class.name));
+        tools.push(Self::make_list_tool(&class.name));
+        tools.push(Self::make_get_tool(&class.name));
+        if writable {
+            tools.push(Self::make_delete_tool(&class.name));
+        }
+        for prop in &class.properties {
+            if prop.is_collection {
+                tools.push(Self::make_collection_get_tool(&class.name, &prop.name));
+                if writable {
+                    tools.push(Self::make_collection_add_tool(&class.name, &prop.name));
+                    tools.push(Self::make_collection_remove_tool(&class.name, &prop.name));
+                }
+            } else if writable {
+                tools.push(Self::make_set_property_tool(&class.name, &prop.name));
+            }
+        }
+        tools
+    }
+
+    /// The names of the dynamic tools of `classes` that are theirs alone: a generated name
+    /// that a static tool also has (a class named `Instance` generates `instance_query`)
+    /// dispatches to the static tool, so it is left out.
+    pub(crate) fn class_tool_names(
+        classes: &[shacl::ShaclClass],
+    ) -> std::collections::HashSet<String> {
+        let statics: std::collections::HashSet<String> =
+            Self::static_tool_names().into_iter().collect();
+        classes
+            .iter()
+            .flat_map(|class| Self::class_tools(class, true))
+            .map(|t| t.name.to_string())
+            .filter(|name| !statics.contains(name))
+            .collect()
     }
 
     /// Extract property information from a SHACL shape
@@ -304,22 +354,22 @@ impl Ad4mMcpHandler {
             }
         };
 
-        // rest could be "create", "query", "get", "delete", "set_propname", "add_propname", "remove_propname", "get_propname"
+        // rest could be "create", "query", "list", "get", "update", "delete",
+        // "set_propname", "add_propname", "remove_propname", "get_propname".
         let (operation, property_name) = if let Some((op, prop)) = rest.split_once('_') {
             (op, Some(prop.to_string()))
         } else {
             (rest, None)
         };
 
-        if !matches!(
-            operation,
-            "create" | "query" | "list" | "get" | "update" | "delete" | "set" | "add" | "remove"
-        ) {
+        // The same lists the classifier uses, so a write verb cannot be a
+        // read on one side and a write on the other.
+        let Some(writes) = generated_verb_writes(operation) else {
             return Ok(CallToolResult::error(vec![Content::text(format!(
                 "Unknown tool: {}",
                 tool_name
             ))]));
-        }
+        };
 
         let perspective_id = match args.get("perspective_id").and_then(|v| v.as_str()) {
             Some(id) => id.to_string(),
@@ -330,26 +380,45 @@ impl Ad4mMcpHandler {
             }
         };
 
-        // Find actual class name (preserving original case)
+        // Find the class the tool name's class part resolves to (a tool name is
+        // lowercased), through the same lookup the instance_* tools use: a name
+        // two registered classes share is refused as ambiguous rather than
+        // resolved to one of them. A write checks the write guard here already,
+        // so a caller who may not write is refused as the write would refuse it.
         let class_name = {
-            let perspective = match self.get_readable_perspective(&perspective_id).await {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(CallToolResult::error(vec![Content::text(format!(
-                        "Perspective not found: {}",
-                        perspective_id
-                    ))]));
-                }
+            let perspective = if writes {
+                self.get_writable_perspective(&perspective_id)
+                    .await
+                    .map(|(p, _)| p)
+            } else {
+                self.get_readable_perspective(&perspective_id).await
             };
-            match shacl::find_class_name(&perspective, class_name_lower).await {
-                Some(name) => name,
-                None => {
-                    return Ok(CallToolResult::error(vec![Content::text(format!(
-                        "Subject class '{}' not found in perspective {}",
-                        class_name_lower, perspective_id
-                    ))]));
-                }
+            let perspective = match perspective {
+                Ok(p) => p,
+                Err(e) => return Ok(CallToolResult::error(vec![Content::text(e)])),
+            };
+            let (name, _shape) =
+                match super::instances::resolve_class(&perspective, class_name_lower).await {
+                    Ok(resolved) => resolved,
+                    Err(e) => return Ok(CallToolResult::error(vec![Content::text(e)])),
+                };
+            // The generated tools of an abstract class (#1435) only read: the
+            // write tools write links at one class's predicates.
+            let refusal = match writes.then(|| perspective.is_abstract_class(&name)) {
+                Some(Ok(true)) => Some(format!(
+                    "'{name}' is an abstract class: its generated tools only read, and it \
+                     cannot be created. instance_update and instance_remove write a record \
+                     through it, to the record's own classes."
+                )),
+                Some(Err(e)) => Some(e.to_string()),
+                _ => None,
+            };
+            if let Some(refusal) = refusal {
+                return Ok(CallToolResult::error(vec![Content::text(format!(
+                    "Error: {refusal}"
+                ))]));
             }
+            name
         };
 
         let result = match operation {
@@ -452,28 +521,28 @@ impl Ad4mMcpHandler {
             }
         };
 
-        let subject_class: SubjectClassOption = match serde_json::from_value(json!({
-            "className": class_name
-        })) {
-            Ok(sc) => sc,
-            Err(e) => return format!("Error: {}", e),
-        };
-
         let (mut perspective, agent_context) =
             match self.get_writable_perspective(perspective_id).await {
                 Ok(p) => p,
                 Err(e) => return e,
             };
 
-        match perspective
-            .create_subject(
-                subject_class,
-                expression_address.clone(),
-                initial_values,
-                None,
-                &agent_context,
-            )
-            .await
+        let properties = match initial_values {
+            Some(serde_json::Value::Object(values)) => Some(values),
+            _ => None,
+        };
+        match crate::perspectives::instances::create(
+            &mut perspective,
+            &agent_context,
+            crate::perspectives::instances::InstanceCreate {
+                class_name: class_name.to_string(),
+                properties,
+                base_uri: Some(expression_address.clone()),
+                parent: None,
+                batch_id: None,
+            },
+        )
+        .await
         {
             Ok(_) => {
                 // If parent is provided, add as child
@@ -522,7 +591,7 @@ impl Ad4mMcpHandler {
                     .unwrap_or_else(|e| format!("Error: {}", e))
                 }
             }
-            Err(e) => format!("Error creating subject: {}", e),
+            Err(e) => format!("Error creating subject: {:#}", e.into_anyhow()),
         }
     }
 
@@ -535,11 +604,7 @@ impl Ad4mMcpHandler {
         // Strategy 1: Find instances via SHACL constructor "type marker" link pattern.
         // The constructor's first addLink action typically defines the type marker
         // (e.g., flux://entry_type → flux://has_message for Message class).
-        let shape_links = Self::get_shacl_shape_links(&perspective, class_name).await;
-
-        if let Some(shape_link) = shape_links.first() {
-            let shape_uri = &shape_link.data.target;
-
+        if let Some(shape_uri) = Self::class_shape_uri(&perspective, class_name) {
             // Get constructor actions
             let constructor_links = perspective
                 .get_links(&LinkQuery {
@@ -593,29 +658,13 @@ impl Ad4mMcpHandler {
             }
         }
 
-        // Strategy 2: Fallback to rdf://type matching (for classes that use standard RDF typing)
-        let class_links = match perspective
-            .get_links(&LinkQuery {
-                predicate: Some("rdf://type".to_string()),
-                target: Some("ad4m://SubjectClass".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) => links,
-            Err(e) => return format!("Error: {}", e),
-        };
-
-        let target_class = match class_links.iter().find_map(|l| {
-            let name = l.data.source.split("://").last().unwrap_or("");
-            if name == class_name {
-                Some(l.data.source.clone())
-            } else {
-                None
-            }
-        }) {
-            Some(tc) => tc,
-            None => return format!("Subject class '{}' not found", class_name),
+        // Strategy 2: rdf://type matching on the resolved class's IRI (for
+        // classes that use standard RDF typing). The class was resolved from
+        // the shape registry already; its shape names the IRI instances type
+        // against.
+        let target_class = match perspective.get_shape(class_name) {
+            Ok(shape) => shape.target_class.clone(),
+            Err(_) => return format!("Subject class '{}' not found", class_name),
         };
 
         let instance_links = match perspective
@@ -669,13 +718,10 @@ impl Ad4mMcpHandler {
 
         // Filter to only those children that are instances of the given class
         // We need to find the type marker for the class
-        let shape_links = Self::get_shacl_shape_links(&perspective, class_name).await;
-
         // Track which child addresses matched the SHACL type
         let mut matched_addrs: Vec<String> = Vec::new();
 
-        if let Some(shape_link) = shape_links.first() {
-            let shape_uri = &shape_link.data.target;
+        if let Some(shape_uri) = Self::class_shape_uri(&perspective, class_name) {
             let constructor_links = perspective
                 .get_links(&LinkQuery {
                     source: Some(shape_uri.clone()),
@@ -772,14 +818,9 @@ impl Ad4mMcpHandler {
             Err(e) => return e,
         };
 
-        // Reuse get_subject_data logic — try both encoded and raw SHACL name
-        let shape_links = Self::get_shacl_shape_links(&perspective, class_name).await;
-
-        if shape_links.is_empty() {
+        let Some(shape_uri) = Self::class_shape_uri(&perspective, class_name) else {
             return format!("No SHACL shape found for class '{}'", class_name);
-        }
-
-        let shape_uri = &shape_links[0].data.target;
+        };
         let prop_links = match perspective
             .get_links(&LinkQuery {
                 source: Some(shape_uri.clone()),
@@ -946,12 +987,7 @@ impl Ad4mMcpHandler {
             Err(e) => return e,
         };
 
-        let agent_context = match self.get_agent_context().await {
-            Ok(ctx) => ctx,
-            Err(e) => return format!("Authentication error: {}", e),
-        };
-
-        let (mut perspective, _agent_ctx) =
+        let (mut perspective, agent_context) =
             match self.get_writable_perspective(perspective_id).await {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -1054,11 +1090,6 @@ impl Ad4mMcpHandler {
             Err(e) => return e,
         };
 
-        let _agent_context = match self.get_agent_context().await {
-            Ok(ctx) => ctx,
-            Err(e) => return format!("Authentication error: {}", e),
-        };
-
         let (mut perspective, _agent_ctx) =
             match self.get_writable_perspective(perspective_id).await {
                 Ok(p) => p,
@@ -1119,7 +1150,7 @@ impl Ad4mMcpHandler {
             Err(e) => return e,
         };
 
-        let (mut perspective, _agent_ctx) =
+        let (mut perspective, agent_context) =
             match self.get_writable_perspective(perspective_id).await {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -1132,11 +1163,6 @@ impl Ad4mMcpHandler {
         {
             Ok(pred) => pred,
             Err(e) => return format!("Error resolving property '{}': {}", property_name, e),
-        };
-
-        let agent_context = match self.get_agent_context().await {
-            Ok(ctx) => ctx,
-            Err(e) => return format!("Authentication error: {}", e),
         };
 
         let target = Self::create_property_expression(
@@ -1224,7 +1250,7 @@ impl Ad4mMcpHandler {
             Err(e) => return e,
         };
 
-        let (perspective, _agent_ctx) = match self.get_writable_perspective(perspective_id).await {
+        let perspective = match self.get_readable_perspective(perspective_id).await {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -1276,7 +1302,7 @@ impl Ad4mMcpHandler {
             Err(e) => return e,
         };
 
-        let (mut perspective, _agent_ctx) =
+        let (mut perspective, agent_context) =
             match self.get_writable_perspective(perspective_id).await {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -1289,11 +1315,6 @@ impl Ad4mMcpHandler {
         {
             Ok(pred) => pred,
             Err(e) => return format!("Error resolving collection '{}': {}", collection_name, e),
-        };
-
-        let agent_context = match self.get_agent_context().await {
-            Ok(ctx) => ctx,
-            Err(e) => return format!("Authentication error: {}", e),
         };
 
         let target = Self::create_property_expression(
@@ -1404,104 +1425,86 @@ impl Ad4mMcpHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use tokio::sync::RwLock;
 
-    // Test-only struct that mirrors McpContext for test isolation
-    struct TestAuthContext {
-        admin_credential: Option<String>,
-        auth_token: Arc<RwLock<Option<String>>>,
-    }
-
-    impl TestAuthContext {
-        fn new(admin_credential: Option<String>) -> Self {
-            Self {
-                admin_credential,
-                auth_token: Arc::new(RwLock::new(None)),
-            }
-        }
-
-        async fn get_auth_token(&self) -> Option<String> {
-            self.auth_token.read().await.clone()
-        }
-    }
-
-    // `test_auth_status_unauthenticated` used to live here. It re-implemented the
-    // match inside the test body and asserted against its own copy, so no change to
-    // the real tool could ever fail it. The real answer function is now tested
-    // directly in `mcp::tools::auth::auth_status_tests`.
-
-    #[tokio::test]
-    async fn test_auth_token_stores_value() {
-        let ctx = TestAuthContext::new(None);
-
-        // Simulate token storage logic
-        {
-            let mut token_guard = ctx.auth_token.write().await;
-            *token_guard = Some("test-token".to_string());
-        }
-
-        let token = ctx.get_auth_token().await;
-        assert_eq!(token, Some("test-token".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_admin_credential_check() {
-        let ctx = TestAuthContext::new(Some("my-admin-secret".to_string()));
-
-        // Set admin credential as token
-        {
-            let mut token_guard = ctx.auth_token.write().await;
-            *token_guard = Some("my-admin-secret".to_string());
-        }
-
-        let token = ctx.get_auth_token().await;
-        let is_admin = token.as_ref() == ctx.admin_credential.as_ref();
-
-        assert!(is_admin);
-    }
-
-    #[tokio::test]
-    async fn test_invalid_admin_credential() {
-        let ctx = TestAuthContext::new(Some("my-admin-secret".to_string()));
-
-        // Set wrong credential
-        {
-            let mut token_guard = ctx.auth_token.write().await;
-            *token_guard = Some("wrong-secret".to_string());
-        }
-
-        let token = ctx.get_auth_token().await;
-        let is_admin = token.as_ref() == ctx.admin_credential.as_ref();
-
-        assert!(!is_admin);
-    }
-
-    #[test]
-    fn test_escape_prolog_string() {
-        assert_eq!(
-            Ad4mMcpHandler::escape_prolog_string(r#"test"value"#),
-            r#"test\"value"#
-        );
-        assert_eq!(
-            Ad4mMcpHandler::escape_prolog_string(r"test\path"),
-            r"test\\path"
-        );
-        assert_eq!(
-            Ad4mMcpHandler::escape_prolog_string("test'quote"),
-            r"test\'quote"
-        );
-        // Test newline and carriage return escaping
-        assert_eq!(
-            Ad4mMcpHandler::escape_prolog_string("line1\nline2"),
-            r"line1\nline2"
-        );
-        assert_eq!(
-            Ad4mMcpHandler::escape_prolog_string("text\r\nmore"),
-            r"text\r\nmore"
-        );
-    }
+    // The MCP session's caller is tested in `mcp::caller` and `mcp::tools`
+    // (`agent_context_tests`), and `auth_status` in `mcp::tools::auth`.
 
     // Integration tests for full login flow would need the database initialized
     // See tests/js/tests/mcp-auth.test.ts for full integration tests
+
+    /// What one class costs in the tools[] JSON: 16 tools, ~8.3 KB. The #1713
+    /// TS repro registers 100 of these (≈ 1,600 tools, ~837 KB — several times
+    /// a 49152-token context); this pins the per-class weight that number is
+    /// computed from, so a slimmer generator updates the test's class count.
+    #[test]
+    fn generated_class_tools_json_size() {
+        // One class with 8 scalar properties + 1 collection, the shape the
+        // #1713 repro test registers in a loop.
+        let scalars: Vec<ShaclProperty> = (0..8)
+            .map(|i| ShaclProperty {
+                name: format!("property{i}"),
+                is_collection: false,
+                predicate: Some(format!("repro://class/property{i}")),
+                datatype: Some("xsd://string".into()),
+                min_count: None,
+                max_count: Some(1),
+                node_kind: None,
+                getter: None,
+                class: None,
+                resolve_language: None,
+                interpretation_hint: None,
+                local: false,
+            })
+            .collect();
+        let collection = ShaclProperty {
+            name: "members".into(),
+            is_collection: true,
+            predicate: Some("repro://class/member".into()),
+            datatype: None,
+            min_count: None,
+            max_count: None,
+            node_kind: Some("sh://IRI".into()),
+            getter: None,
+            class: None,
+            resolve_language: None,
+            interpretation_hint: None,
+            local: false,
+        };
+        let class = shacl::ShaclClass {
+            name: "ReproClass00".into(),
+            name_lower: "reproclass00".into(),
+            properties: [scalars, vec![collection]].concat(),
+            shape_uri: Some("repro://ReproClass00Shape".into()),
+            all_predicates: vec![],
+        };
+        let tools = Ad4mMcpHandler::class_tools(&class, true);
+        assert_eq!(
+            tools.len(),
+            16,
+            "5 class ops + 8 setters + 3 collection ops"
+        );
+        let bytes: usize = tools
+            .iter()
+            .map(|t| {
+                serde_json::to_string(&json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    }
+                }))
+                .unwrap()
+                .len()
+            })
+            .sum();
+        // The class count the #1713 repro registers times this per-class cost
+        // must clear the model's context several times over. 8.3 KB × 100
+        // classes ≈ 837 KB ≈ ~210,000 tokens at ~4 chars/token, over 4× a
+        // num_ctx of 49152 — the We failure was ~1,500 tools / ~750 KB.
+        assert!(
+            bytes > 8_000,
+            "a repro class's tools[] JSON shrank to {bytes} bytes — the TS repro needs more classes"
+        );
+    }
 }

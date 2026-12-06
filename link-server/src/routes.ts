@@ -1,14 +1,11 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest, RequestPayload } from "fastify";
+import { Transform } from "node:stream";
 import { didToPublicKey, hashMessageForVerify, verifyHex, type AuthManager, type ChallengeStore } from "./auth.js";
 import type { LinkServerDB } from "./db.js";
-import type { EncryptedKeyPayload } from "./encryption.js";
+import type { SealedBox } from "./encryption.js";
 import type { SlidingWindowLimiter } from "./rate-limit.js";
 import type { TelepresenceManager } from "./telepresence.js";
-import {
-  isEncryptedLinkData,
-  type LinkExpression,
-  type RoomParams,
-} from "./types.js";
+import type { BatchCommit, LogEntry, RoomParams } from "./types.js";
 import type { WsManager } from "./ws.js";
 
 export interface RouteContext {
@@ -21,7 +18,9 @@ export interface RouteContext {
   rateLimits: {
     authIp: SlidingWindowLimiter;
     roomJwt: SlidingWindowLimiter;
-    commitJwt: SlidingWindowLimiter;
+    /** Commit body bytes per JWT and window. */
+    commitBytes: SlidingWindowLimiter;
+    missingJwt: SlidingWindowLimiter;
   };
 }
 
@@ -56,9 +55,53 @@ function requireAdmin(ctx: RouteContext) {
   };
 }
 
-function rateLimitHook(limiter: SlidingWindowLimiter, keyOf: (request: FastifyRequest) => string) {
+function isSealedBox(value: unknown): value is SealedBox {
+  const box = value as Partial<SealedBox> | null;
+  return (
+    !!box &&
+    typeof box === "object" &&
+    typeof box.ephemeralPublicKey === "string" &&
+    typeof box.nonce === "string" &&
+    typeof box.ciphertext === "string"
+  );
+}
+
+/** The ACL members lacking one or more of the room's key versions, by DID. */
+function membersMissingKeys(
+  ctx: Pick<RouteContext, "db">,
+  roomId: string
+): Array<{ did: string; missingVersions: number[] }> {
+  const latestVersion = ctx.db.getLatestKeyVersion(roomId);
+  if (latestVersion === 0) return [];
+  const held = ctx.db.getAllMemberKeyVersions(roomId);
+  const expected = Array.from({ length: latestVersion }, (_, i) => i + 1);
+  const missing: Array<{ did: string; missingVersions: number[] }> = [];
+  for (const row of ctx.db.getAcl(roomId)) {
+    const has = new Set(held.get(row.did) ?? []);
+    const missingVersions = expected.filter((v) => !has.has(v));
+    if (missingVersions.length > 0) missing.push({ did: row.did, missingVersions });
+  }
+  return missing;
+}
+
+/**
+ * Takes a DID out of a room: ACL row, sessions and open sockets, so access ends at once on every path.
+ * Returns false when the DID was not a member (sessions and sockets are still cleared).
+ */
+export function removeMember(ctx: Pick<RouteContext, "db" | "auth" | "ws">, roomId: string, did: string): boolean {
+  const removed = ctx.db.removeAcl(roomId, did);
+  ctx.auth.revokeSessionsForDid(roomId, did);
+  ctx.ws.disconnectDid(roomId, did);
+  return removed;
+}
+
+function rateLimitHook(
+  limiter: SlidingWindowLimiter,
+  keyOf: (request: FastifyRequest) => string,
+  costOf: (request: FastifyRequest) => number = () => 1
+) {
   return async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const check = limiter.check(keyOf(request));
+    const check = limiter.check(keyOf(request), costOf(request));
     if (!check.allowed) {
       reply
         .header("Retry-After", String(check.retryAfterSec))
@@ -72,8 +115,110 @@ function ipRateLimit(limiter: SlidingWindowLimiter) {
   return rateLimitHook(limiter, (request) => request.ip);
 }
 
-function jwtRateLimit(limiter: SlidingWindowLimiter) {
-  return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip);
+function jwtRateLimit(limiter: SlidingWindowLimiter, costOf?: (request: FastifyRequest) => number) {
+  return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip, costOf);
+}
+
+/**
+ * Counts the bytes of a request's body as they arrive (`receivedBytes`), so
+ * a body is charged its size on the wire, with or without Content-Length.
+ */
+async function countBody(request: FastifyRequest, _reply: FastifyReply, payload: RequestPayload): Promise<RequestPayload> {
+  request.receivedBytes = 0;
+  const counted = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      request.receivedBytes! += chunk.length;
+      callback(null, chunk);
+    },
+  });
+  payload.on("error", (err) => counted.destroy(err));
+  return payload.pipe(counted);
+}
+
+/** The bytes of a request's body, as `countBody` counted them. */
+function bodyBytes(request: FastifyRequest): number {
+  return request.receivedBytes ?? 0;
+}
+
+/**
+ * The JSON one `/render` or `/sync` page carries, in bytes. A page is about
+ * 3 s at the 0.36 MB/s one connection to a far server gets, before
+ * compression. The server sizes pages; a client cannot. A page stops before
+ * the entry that would cross it, unless the page is empty: an entry larger
+ * than this goes alone, never split.
+ */
+export const PAGE_BYTES = 1_000_000;
+
+/**
+ * The most link hashes one page carries, however small its entries are. An
+ * entry with more hashes than this goes alone on a page, never split.
+ */
+export const MAX_PAGE_ITEMS = 5000;
+
+/** The most hashes one `/missing` call asks about. */
+export const MAX_MISSING_HASHES = 10_000;
+
+/** Pages `entries`: stops before the entry that would make the page full, and names the last sequence sent as `next`. */
+function page(entries: IterableIterator<LogEntry>): { entries: LogEntry[]; next: number | null } {
+  const out: LogEntry[] = [];
+  let items = 0;
+  let bytes = 0;
+  for (const entry of entries) {
+    const count = entry.added.length + entry.removed.length;
+    // The entry's JSON: its batch, and each hash quoted with a comma.
+    const size = entry.batch.ciphertext.length + entry.batch.nonce.length + count * 67 + 200;
+    if (out.length > 0 && (items + count > MAX_PAGE_ITEMS || bytes + size > PAGE_BYTES)) {
+      return { entries: out, next: out[out.length - 1].sequence };
+    }
+    items += count;
+    bytes += size;
+    out.push(entry);
+  }
+  return { entries: out, next: null };
+}
+
+const LINK_HASH = /^[0-9a-f]{64}$/;
+
+function isHashList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((h) => typeof h === "string" && LINK_HASH.test(h));
+}
+
+/** Whether `value` is canonical base64 (padded): the database keeps it as sent and serves it to every member. */
+function isBase64(value: unknown): value is string {
+  return typeof value === "string" && Buffer.from(value, "base64").toString("base64") === value;
+}
+
+/** A commit's body, or an error message. Only the batch fields: anything beside them would be stored in the clear. */
+function parseCommit(body: Record<string, unknown>): BatchCommit | string {
+  const { batch, added, removed } = body as Partial<BatchCommit>;
+  if (Object.keys(body).some((key) => key !== "batch" && key !== "added" && key !== "removed")) {
+    return "a commit carries only batch, added and removed";
+  }
+  if (
+    !batch || typeof batch !== "object" || Object.keys(batch).length !== 3 ||
+    !isBase64(batch.ciphertext) || !isBase64(batch.nonce) ||
+    !(Number.isSafeInteger(batch.key_version) && batch.key_version > 0)
+  ) {
+    return "batch must be exactly {ciphertext, nonce, key_version}: base64, base64 and a positive integer";
+  }
+  if (!isHashList(added) || !isHashList(removed)) {
+    return "added and removed must be arrays of link hashes (64 lowercase hex characters)";
+  }
+  if (added.length === 0 && removed.length === 0) {
+    return "commit must contain at least one addition or removal";
+  }
+  return { batch, added, removed };
+}
+
+/** A non-negative integer query parameter, `fallback` when absent, null when malformed. */
+function sequenceParam(raw: string | undefined, fallback: number): number | null {
+  if (raw === undefined) return fallback;
+  return /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
+}
+
+/** Whether `did` lacks a version of the room's key, so a member holding it has to grant it. */
+function lacksRoomKey(ctx: Pick<RouteContext, "db">, roomId: string, did: string): boolean {
+  return ctx.db.getAllRoomKeys(roomId, did).length < ctx.db.getLatestKeyVersion(roomId);
 }
 
 export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
@@ -94,8 +239,6 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
         did?: string;
         challenge?: string;
         signature?: string;
-        x25519PublicKey?: string;
-        x25519Signature?: string;
       } | null;
 
       if (!body || typeof body.did !== "string") {
@@ -145,33 +288,14 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
         }
       }
 
-      // Store the agent's derived X25519 public key for E2E room-key
-      // sealing. The language sends this during step 2 of the DID
-      // challenge-response — the one point where DID ownership has
-      // already been verified.
-      //
-      // When x25519Signature is provided, verify that the key genuinely
-      // belongs to the DID (prevents a MITM from substituting keys).
-      // The signature is: ed25519.sign(SHA-256(x25519PublicKey), privateKey)
-      // — same hashing convention as agentSignStringHex.
-      if (
-        typeof body.x25519PublicKey === "string" &&
-        body.x25519PublicKey.length === 64 &&
-        /^[0-9a-fA-F]{64}$/.test(body.x25519PublicKey)
-      ) {
-        let x25519Sig: string | undefined;
-        if (typeof body.x25519Signature === "string") {
-          const keyHash = hashMessageForVerify(body.x25519PublicKey);
-          const sigValid = await verifyHex(pubkey, keyHash, body.x25519Signature);
-          if (!sigValid) {
-            return reply.code(400).send({ error: "x25519 public key signature verification failed" });
-          }
-          x25519Sig = body.x25519Signature;
-        }
-        ctx.db.setX25519PublicKey(roomId, body.did, body.x25519PublicKey, x25519Sig);
-      }
-
       const { token, expiresAt } = await ctx.auth.issueSession(body.did, roomId);
+      // A member joins without the room's keys, and its WebSocket may never
+      // connect (the joiner's catch-up can fail first). `key-needed` tells the
+      // members online to grant them; it is not presence, so a sign-in does
+      // not make the DID an online peer.
+      if (lacksRoomKey(ctx, roomId, body.did)) {
+        ctx.ws.broadcast(roomId, { type: "key-needed", did: body.did }, { excludeDid: body.did });
+      }
       return reply.send({ token, expiresAt });
     }
   );
@@ -181,97 +305,45 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
   app.post(
     "/rooms/:roomId/commit",
     {
+      preParsing: countBody,
       preHandler: [
         requireAuth(ctx),
         jwtRateLimit(ctx.rateLimits.roomJwt),
-        jwtRateLimit(ctx.rateLimits.commitJwt),
+        jwtRateLimit(ctx.rateLimits.commitBytes, bodyBytes),
       ],
     },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const body = request.body as { additions?: unknown; removals?: unknown } | null;
-      if (!body || typeof body !== "object") {
-        return reply.code(400).send({ error: "request body must be an object with additions and/or removals" });
+      const body = request.body as Record<string, unknown> | null;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return reply.code(400).send({ error: "request body must be a commit object" });
       }
-      if (body.additions !== undefined && !Array.isArray(body.additions)) {
-        return reply.code(400).send({ error: "additions must be an array" });
-      }
-      if (body.removals !== undefined && !Array.isArray(body.removals)) {
-        return reply.code(400).send({ error: "removals must be an array" });
-      }
-      const additions = (body.additions as LinkExpression[] | undefined) ?? [];
-      const removals = (body.removals as LinkExpression[] | undefined) ?? [];
+      const commit = parseCommit(body);
+      if (typeof commit === "string") return reply.code(400).send({ error: commit });
 
-      if (additions.length === 0 && removals.length === 0) {
-        return reply.code(400).send({ error: "commit must contain at least one addition or removal" });
-      }
+      const entry = ctx.db.commit(claims.roomId, commit, claims.did);
+      // A commit that changed nothing (a resend) has no place in the log, so
+      // its answer names no sequence.
+      if (!entry) return reply.send({});
 
-      // Enforce E2E: once a room has been rotated to E2E, reject plaintext
-      // links.
-      const room = ctx.db.getRoom(claims.roomId);
-      if (room && room.e2e_enabled) {
-        for (const link of [...additions, ...removals]) {
-          if (link && typeof link === "object" && link.data && !isEncryptedLinkData(link.data)) {
-            return reply.code(400).send({
-              error: "this room requires end-to-end encryption; plaintext links are not accepted",
-            });
-          }
-        }
-      }
+      ctx.ws.broadcast(claims.roomId, { type: "diff", entry }, { excludeDid: claims.did });
 
-      for (const link of [...additions, ...removals]) {
-        if (!link || typeof link !== "object") {
-          return reply.code(400).send({ error: "each link must be an object" });
-        }
-        if (!link.data || typeof link.data !== "object") {
-          return reply.code(400).send({ error: "each link must have a data object" });
-        }
-        if (isEncryptedLinkData(link.data)) {
-          if (!link.link_hash || typeof link.link_hash !== "string") {
-            return reply.code(400).send({ error: "encrypted links must include a link_hash" });
-          }
-        } else {
-          if (link.author !== claims.did) {
-            return reply
-              .code(400)
-              .send({ error: "every link's author must match the authenticated DID" });
-          }
-          if (typeof link.timestamp !== "string") {
-            return reply.code(400).send({ error: "each link must have a string timestamp" });
-          }
-        }
-      }
-
-      const { sequence, revision } = ctx.db.applyDiffAndAppend(
-        claims.roomId,
-        { additions, removals },
-        claims.did
-      );
-
-      ctx.ws.broadcast(
-        claims.roomId,
-        { type: "diff", payload: { additions, removals }, revision, sequence },
-        { excludeDid: claims.did }
-      );
-
-      return reply.send({ sequence, revision });
+      return reply.send({ sequence: entry.sequence, revision: entry.revision });
     }
   );
 
   // ---- sync / render / revision / peers ----
 
+  // Both routes are paged; see README, "Paged snapshot, then tail".
   app.get(
     "/rooms/:roomId/sync",
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const query = request.query as { since?: string };
-      const parsedSince = query.since !== undefined ? Number.parseInt(query.since, 10) : 0;
-      const since = Number.isFinite(parsedSince) ? Math.max(parsedSince, 0) : 0;
-      const rows = ctx.db.getDiffsSinceParsed(claims.roomId, since);
-      const revision = ctx.db.getRoomRevision(claims.roomId);
-      const sequence = ctx.db.getMaxSequence(claims.roomId);
-      return reply.send({ diffs: rows.map((r) => r.diff), revision, sequence });
+      const since = sequenceParam((request.query as { since?: string }).since, 0);
+      if (since === null) return reply.code(400).send({ error: "since must be a non-negative integer" });
+      const { sequence } = ctx.db.head(claims.roomId);
+      return reply.send({ ...page(ctx.db.entriesSince(claims.roomId, since)), sequence });
     }
   );
 
@@ -280,10 +352,32 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const links = ctx.db.getActiveLinks(claims.roomId);
-      const revision = ctx.db.getRoomRevision(claims.roomId);
-      const sequence = ctx.db.getMaxSequence(claims.roomId);
-      return reply.send({ links, revision, sequence });
+      const query = request.query as { after?: string; upto?: string };
+      const head = ctx.db.head(claims.roomId).sequence;
+      // The first page pins the snapshot at the room's head; the client sends it back as `upto`.
+      const after = sequenceParam(query.after, 0);
+      const upto = sequenceParam(query.upto, head);
+      if (after === null || upto === null) {
+        return reply.code(400).send({ error: "after and upto must be non-negative integers" });
+      }
+      const pinned = Math.min(upto, head);
+      const { entries, next } = page(ctx.db.liveEntries(claims.roomId, after, pinned));
+      return reply.send({ entries, upto: pinned, revision: ctx.db.revisionAt(claims.roomId, pinned), next });
+    }
+  );
+
+  app.post(
+    "/rooms/:roomId/missing",
+    { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.missingJwt)] },
+    async (request, reply) => {
+      const claims = request.authClaims!;
+      const hashes = (request.body as { hashes?: unknown } | null)?.hashes;
+      if (!isHashList(hashes) || hashes.length > MAX_MISSING_HASHES) {
+        return reply.code(400).send({ error: `hashes must be an array of at most ${MAX_MISSING_HASHES} link hashes` });
+      }
+      // The head names the state the answer is of: a member trusts it only at the same sequence.
+      const { sequence } = ctx.db.head(claims.roomId);
+      return reply.send({ missing: ctx.db.missing(claims.roomId, hashes), sequence });
     }
   );
 
@@ -292,9 +386,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const revision = ctx.db.getRoomRevision(claims.roomId);
-      const sequence = ctx.db.getMaxSequence(claims.roomId);
-      return reply.send({ revision, sequence });
+      return reply.send(ctx.db.head(claims.roomId));
     }
   );
 
@@ -323,15 +415,13 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
         return reply.code(400).send({ error: "did is required" });
       }
 
-      if (body.action === "remove") {
-        if (body.did === claims.did) {
-          return reply.code(400).send({ error: "admin cannot remove themselves from the ACL" });
-        }
-        ctx.db.removeAcl(claims.roomId, body.did);
-        ctx.auth.revokeSessionsForDid(claims.roomId, body.did);
-      } else {
-        ctx.db.addAcl(claims.roomId, body.did);
+      if (body.action === "remove" && body.did === claims.did) {
+        return reply.code(400).send({ error: "admin cannot remove themselves from the ACL" });
       }
+      const changed =
+        body.action === "remove" ? removeMember(ctx, claims.roomId, body.did) : ctx.db.addAcl(claims.roomId, body.did);
+      // A repeated add or a removal of a non-member changes nothing, so it is not history.
+      if (changed) ctx.db.recordAclChange(claims.roomId, body.did, body.action, claims.did, "room-admin");
 
       const acl = ctx.db.getAcl(claims.roomId);
       const room = ctx.db.getRoom(claims.roomId)!;
@@ -348,11 +438,8 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       const acl = ctx.db.getAcl(claims.roomId);
       return reply.send({
         admin: room.admin_did,
-        members: acl.map((a) => ({
-          did: a.did,
-          x25519PublicKey: a.x25519_public_key ?? null,
-          x25519Signature: a.x25519_signature ?? null,
-        })),
+        // A member is its DID: its X25519 key for room keys follows from it.
+        members: acl.map((a) => ({ did: a.did })),
       });
     }
   );
@@ -364,19 +451,15 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const room = ctx.db.getRoom(claims.roomId);
-      const e2eEnabled = !!(room && room.e2e_enabled);
+      // An empty list: the admin has not rotated a key in yet, or no holder
+      // has granted this agent one.
       const rows = ctx.db.getAllRoomKeys(claims.roomId, claims.did);
-      if (rows.length === 0 && !e2eEnabled) {
-        // Room has never had E2E enabled — genuinely no keys.
-        return reply.code(404).send({ error: "no room key available for this agent yet" });
-      }
-      // Room has E2E (agent may or may not have keys yet). Return the
-      // e2e_enabled flag so the client can distinguish "no E2E" (404)
-      // from "E2E but keys pending" (200, empty keys array).
       return reply.send({
-        keys: rows.map((r) => ({ encryptedKey: JSON.parse(r.encrypted_key), version: r.version })),
-        e2e_enabled: e2eEnabled,
+        keys: rows.map((r) => ({
+          encryptedKey: JSON.parse(r.encrypted_key),
+          version: r.version,
+          commitment: r.commitment ?? undefined,
+        })),
       });
     }
   );
@@ -388,6 +471,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       const claims = request.authClaims!;
       const body = request.body as {
         keys?: Array<{ did: string; encryptedKey: unknown }>;
+        commitment?: unknown;
       } | null;
 
       if (!body || !Array.isArray(body.keys) || body.keys.length === 0) {
@@ -409,20 +493,20 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
             error: `DID ${entry.did ?? "(missing)"} is not in this room's ACL`,
           });
         }
-        const ek = entry.encryptedKey as Partial<EncryptedKeyPayload> | null;
-        if (
-          !ek ||
-          typeof ek.ephemeralPublicKey !== "string" ||
-          typeof ek.nonce !== "string" ||
-          typeof ek.ciphertext !== "string"
-        ) {
+        if (!isSealedBox(entry.encryptedKey)) {
           return reply.code(400).send({
             error: `malformed encryptedKey for DID ${entry.did}`,
           });
         }
       }
 
+      // Members check every key they open against it, whoever granted the box.
+      if (typeof body.commitment !== "string" || !/^[0-9a-f]{64}$/.test(body.commitment)) {
+        return reply.code(400).send({ error: "commitment is required: 64 hex characters committing to the new key" });
+      }
+
       const version = ctx.db.getLatestKeyVersion(claims.roomId) + 1;
+      ctx.db.addKeyCommitment(claims.roomId, version, body.commitment);
       const recipients: string[] = [];
       for (const entry of body.keys) {
         ctx.db.addRoomKey(
@@ -433,81 +517,48 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
         );
         recipients.push(entry.did);
       }
-      ctx.db.setE2eEnabled(claims.roomId, true);
 
-      // Detect members missing historical key versions so the admin can
-      // grant them (same logic as the old server-side rotate).
-      const membersNeedingHistoricalKeys: Array<{
-        did: string;
-        missingVersions: number[];
-        x25519PublicKey: string;
-        x25519Signature: string | null;
-      }> = [];
-      if (version > 1) {
-        const allAcl = ctx.db.getAcl(claims.roomId);
-        const allVersions = ctx.db.getAllMemberKeyVersions(claims.roomId);
-        const expected = Array.from({ length: version }, (_, i) => i + 1);
-        for (const row of allAcl) {
-          if (!row.x25519_public_key) continue;
-          const has = new Set(allVersions.get(row.did) ?? []);
-          const missing = expected.filter((v) => !has.has(v));
-          if (missing.length > 0) {
-            membersNeedingHistoricalKeys.push({
-              did: row.did,
-              missingVersions: missing,
-              x25519PublicKey: row.x25519_public_key,
-              x25519Signature: row.x25519_signature ?? null,
-            });
-          }
-        }
-      }
-
-      return reply.send({ version, recipients, membersNeedingHistoricalKeys });
+      return reply.send({ version, recipients, membersNeedingHistoricalKeys: membersMissingKeys(ctx, claims.roomId) });
     }
   );
 
-  // ---- E2E missing keys (admin query — who needs historical keys?) ----
+  // ---- E2E missing keys (any member: who lacks which version?) ----
 
   app.get(
     "/rooms/:roomId/keys/missing",
-    { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt), requireAdmin(ctx)] },
+    { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const latestVersion = ctx.db.getLatestKeyVersion(claims.roomId);
-      if (latestVersion === 0) {
-        return reply.send({ membersNeedingHistoricalKeys: [] });
-      }
-      const aclRows = ctx.db.getAcl(claims.roomId);
-      const allVersions = ctx.db.getAllMemberKeyVersions(claims.roomId);
-      const expectedVersions = Array.from({ length: latestVersion }, (_, i) => i + 1);
-      const missingKeys: Array<{ did: string; missingVersions: number[]; x25519PublicKey: string; x25519Signature: string | null }> = [];
-      for (const row of aclRows) {
-        if (!row.x25519_public_key) continue;
-        const memberVersions = new Set(allVersions.get(row.did) ?? []);
-        const missing = expectedVersions.filter((v) => !memberVersions.has(v));
-        if (missing.length > 0) {
-          missingKeys.push({
-            did: row.did,
-            missingVersions: missing,
-            x25519PublicKey: row.x25519_public_key,
-            x25519Signature: row.x25519_signature ?? null,
-          });
-        }
-      }
-      return reply.send({ membersNeedingHistoricalKeys: missingKeys });
+      return reply.send({ membersNeedingHistoricalKeys: membersMissingKeys(ctx, claims.roomId) });
     }
   );
 
-  // ---- E2E key grant (admin re-seals historical versions for a member) ----
+  // ---- E2E: a member drops its own box for a version (it did not open to the committed key) ----
+
+  app.delete(
+    "/rooms/:roomId/keys/:version",
+    { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
+    async (request, reply) => {
+      const claims = request.authClaims!;
+      const version = Number((request.params as { version: string }).version);
+      if (!Number.isInteger(version) || version < 1) {
+        return reply.code(400).send({ error: "version must be a positive integer" });
+      }
+      // The version is then missing for this member again, so a member holding it grants it.
+      return reply.send({ deleted: ctx.db.deleteRoomKey(claims.roomId, claims.did, version) });
+    }
+  );
+
+  // ---- E2E key grant (any member re-seals versions it holds for a member lacking them) ----
 
   app.post(
     "/rooms/:roomId/keys/grant",
-    { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt), requireAdmin(ctx)] },
+    { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
       const body = request.body as {
         targetDid?: string;
-        keys?: Array<{ version: number; encryptedKey: EncryptedKeyPayload }>;
+        keys?: Array<{ version: number; encryptedKey: SealedBox }>;
       } | null;
 
       if (!body || typeof body.targetDid !== "string") {
@@ -522,33 +573,37 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
         return reply.code(404).send({ error: "target DID is not a member of this room" });
       }
 
-      // Validate each entry: version must be a positive integer, encryptedKey
-      // must have the expected shape. The server cannot verify the plaintext
-      // inside — the admin holds the trust anchor for the room.
+      // Validate every entry before storing any: the version exists, the
+      // granter holds it (a member passes on only what it was given), and the
+      // box has the expected shape. The server cannot check the key inside;
+      // the first box stored for a version stays.
       const latestVersion = ctx.db.getLatestKeyVersion(claims.roomId);
-      const stored: number[] = [];
+      const held = new Set(ctx.db.getAllRoomKeys(claims.roomId, claims.did).map((r) => r.version));
       for (const entry of body.keys) {
-        if (typeof entry.version !== "number" || entry.version < 1 || entry.version > latestVersion) {
+        if (!entry || typeof entry !== "object") {
+          return reply.code(400).send({ error: "each key entry must be a non-null object" });
+        }
+        if (!Number.isInteger(entry.version) || entry.version < 1 || entry.version > latestVersion) {
           return reply.code(400).send({ error: `invalid version ${entry.version}; latest is ${latestVersion}` });
         }
-        const ek = entry.encryptedKey;
-        if (
-          !ek ||
-          typeof ek.ephemeralPublicKey !== "string" ||
-          typeof ek.nonce !== "string" ||
-          typeof ek.ciphertext !== "string"
-        ) {
+        if (!held.has(entry.version)) {
+          return reply.code(403).send({ error: `you do not hold key version ${entry.version}` });
+        }
+        if (!isSealedBox(entry.encryptedKey)) {
           return reply.code(400).send({ error: `malformed encryptedKey for version ${entry.version}` });
         }
-        const inserted = ctx.db.addRoomKeyIfMissing(
-          claims.roomId,
-          body.targetDid,
-          entry.version,
-          JSON.stringify(ek)
-        );
-        if (inserted) stored.push(entry.version);
       }
 
+      const stored: number[] = [];
+      for (const entry of body.keys) {
+        if (ctx.db.addRoomKeyIfMissing(claims.roomId, body.targetDid, entry.version, JSON.stringify(entry.encryptedKey))) {
+          stored.push(entry.version);
+        }
+      }
+      // The grantee waits for these to read the room's history: tell it now.
+      if (stored.length > 0) {
+        ctx.ws.sendToDid(claims.roomId, body.targetDid, { type: "keys-granted", versions: stored });
+      }
       return reply.send({ granted: stored });
     }
   );

@@ -29,8 +29,8 @@ Perspectives are local by default. Publishing a perspective as a neighbourhood m
 - `add_model(perspective_id, class_name, shacl_json)` — register a subject class schema
 - `describe_perspective(perspective_id)` — the way to discover what's registered: every class's properties/collections/flows as data, in one call, instead of inspecting the raw SHACL links
 - `instance_create` / `instance_query` / `instance_get` / `instance_update` / `instance_add_to_collection` / `instance_remove_from_collection` / `instance_remove` — the way to read/write instances of any registered class, taking `class_name` as a parameter. See "Generated MCP Tools" below for how this relates to per-class tool generation
-- `instance_transcript(perspective_id, class_name, parent, limit?, text_property?)` — the newest N instances of one class that are `ad4m://has_child` children of a node, as a chronological plain-text transcript (timestamp, author, text). The way to read a chat channel; `instance_query` has no ordering parameter and returns the oldest matches first
-- `add_child(perspective_id, parent, child)` / `get_children(perspective_id, parent, limit?)` — the raw `ad4m://has_child` tree, class-agnostic: neither node needs to be an instance (e.g. channels under `ad4m://self`). `get_children` returns `id`, `timestamp`, `author` per child, oldest first, plus `total_count`
+- `instance_transcript(perspective_id, parent, limit?)` — the newest N children of a node (through the built-in `Container`) that carry text, as a chronological plain-text transcript (timestamp, author, text). One model query on the built-in abstract class TextContent: every class with a `text` property or a property aliased to `text`. The way to read a chat channel; `instance_query` has no ordering parameter and returns the oldest matches first
+- `add_child(perspective_id, parent, child)` / `get_children(perspective_id, parent, limit?)` — the containment tree, class-agnostic: neither node needs to be an instance (e.g. channels under `ad4m://self`). A node's children are its `ad4m://has_child` targets, plus those of its class's own `children` relation (the built-in `Container`); `add_child` writes through that relation when the parent's class has one. `get_children` returns `id`, `timestamp`, `author` per child, oldest first, plus `total_count`
 
 ## Links
 
@@ -113,7 +113,7 @@ Subject classes impose structure on the link graph using SHACL (Shapes Constrain
 
 ### How It Works
 
-Classes are registered via the `add_model` MCP tool (or `add_sdna()` in Rust) using a JSON representation of a SHACL shape. The JSON is parsed by `SHACLShape` / `PropertyShape` structs and converted to RDF links in the perspective.
+Classes are registered via the `add_model` MCP tool (the `perspective.registerShapes` RPC; `register_shapes()` in Rust) using a JSON representation of a SHACL shape. The JSON is parsed by `SHACLShape` / `PropertyShape` structs and converted to RDF links in the perspective. A class is its target class IRI. Registering the same shape again writes nothing. A class name (the IRI's local name) is unique in a perspective: a class whose name another registered class already has is refused.
 
 Each instance's identity is its base expression — a freshly generated, content-independent `ad4m://obj/<id>` IRI (see [Links Alone Don't Give You Uniqueness](#links-alone-dont-give-you-uniqueness) above). This is what makes subject classes the canonical way to model anything where two instances might end up with identical property values.
 
@@ -284,7 +284,7 @@ property-level flag covers both. `describe_perspective` surfaces it as
 `"local": true` on the property.
 
 Local means *executor*-private, not *user*-private: on a multi-user executor
-every user of that node shares the same local links (issue #1024).
+every user of that executor shares the same local links (issue #1024).
 
 ### Generated MCP Tools
 
@@ -323,16 +323,16 @@ The static tools write the same links: `instance_update` for the scalar case, `i
 SHACL definitions are decomposed into RDF links in the perspective. Key link patterns:
 
 ```
-(ad4m://self) --ad4m://has_shacl--> (literal:string:shacl://Message)
-(literal:string:shacl://Message) --ad4m://shacl_shape_uri--> (message://MessageShape)
 (message://Message) --rdf://type--> (ad4m://SubjectClass)
+(message://Message) --ad4m://shape--> (message://MessageShape)
+(message://MessageShape) --sh://targetClass--> (message://Message)
 (message://MessageShape) --sh://property--> (message://Message.body)
 ```
 
-Query available models with `describe_perspective` (the fully-resolved schema of every class in one call — see Key Operations above), or retrieve the raw links with predicate `ad4m://has_shacl`.
+The first two links are the name index: the class name is the IRI's local name (`Message`). Query available models with `describe_perspective` (the fully-resolved schema of every class in one call — see Key Operations above), or retrieve the raw links with `rdf://type` `ad4m://SubjectClass`.
 
 ## Built-in Services
 
-- **AI Service** — local LLM inference, embeddings, Whisper transcription
+- **AI Service** — LLM prompts, embeddings and transcription through the model servers registered as endpoints (Ollama, llama-server, vLLM, speaches, remote APIs)
 - **Prolog Engine** — logic queries over perspectives (legacy, being replaced)
 - **SPARQL (Oxigraph)** — per-perspective RDF store for indexed queries

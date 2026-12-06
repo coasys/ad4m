@@ -1,6 +1,7 @@
 version: 2.1
 
-# Scheduled pipelines (Project Settings → Triggers) set this true.
+# The GitHub workflow nightly-trigger.yml starts the nightly pipeline every night with this set
+# true, through CircleCI's API. A scheduled pipeline (Project Settings → Triggers) can set it too.
 # In-config `triggers: schedule` is deprecated and does not show up under
 # "Scheduled Pipelines"; on the GitHub-App project it also never reaches
 # resource class `coasys/marvin` (legacy org `gh/coasys/ad4m` still fires
@@ -9,6 +10,19 @@ parameters:
   run-nightly-llm:
     type: boolean
     default: false
+  # The WE branch, tag or full commit the nightly `coasys-spaces` job tests with this commit's
+  # executor and SDK.
+  we-ref:
+    type: string
+    default: dev
+  # The fingerprint (SHA256:... or MD5 aa:bb:...) of the write deploy key for
+  # coasys/ad4m-wind-tunnel, added under Project Settings → SSH Keys → Additional SSH Keys
+  # (hostname github.com). The nightly jobs push their performance history with it
+  # (perf_finish). Empty: no key is loaded, and `scripts/perf/record` warns
+  # "history not pushed" and keeps the records in the job's artifacts.
+  perf-history-key-fingerprint:
+    type: string
+    default: ""
 
 references:
   ad4m_image: &ad4m_image coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
@@ -17,21 +31,194 @@ references:
 # - coasys/marvin: every job that compiles Rust (build, clippy, rust-tests) and llm-e2e
 #   (local Ollama). Few runners, each with a warm ~28GB target/ cache.
 # - coasys/marvin-light: every job that compiles no Rust. These jobs restore the stashed
-#   binaries (integration tests, CLI), run Node only (js-unit-tests, plugin) or only parse
-#   Rust (fmt). More runners, with small working dirs.
-# Only `build` gates the integration tests. clippy and rust-tests start after it and run
-# next to the integration tests. fmt, js-unit-tests and plugin-ad4m-tests start at once.
+#   binaries (integration tests, CLI, publish-executor), run Node only (js-unit-tests,
+#   plugin) or only parse Rust (fmt). More runners, with small working dirs.
+# Only `build` gates the integration tests. clippy, rust-tests and publish-executor start
+# after it and run next to the integration tests. fmt, js-unit-tests and plugin-ad4m-tests
+# start at once.
+# integration-tests-sfu-e2e halts on a PR only when every file the PR changes is on its skip
+# list (.circleci/sfu-e2e-skip-paths, read by .circleci/scripts/paths-changed.sh).
+# integration-tests-mcp and integration-tests-email-verification run on dev pushes only. On
+# dev, a red run of these three opens the GitHub issue "dev red: <job>"
+# (.circleci/scripts/dev-red.sh).
+# A test whose pass depends on wall-clock time runs in the nightly only, with its production
+# values: the Rust ones on .config/timing-tests.txt in rust-tests-timing, the sfu-e2e
+# scenarios of the `timing` set in integration-tests-sfu-e2e-timing. A red run of either
+# opens its "dev red: <job>" issue too.
+# No CI runs on a draft PR: every job of the PR pipeline starts with a gate and halts green
+# at once (.circleci/scripts/should-run-heavy.sh). The light jobs (build, clippy, fmt,
+# js-unit-tests, plugin-ad4m-tests, deploy-scripts, publish-executor) use `draft_gate`: they
+# halt on a draft only.
+# The heavy jobs (rust-tests, rust-client-tests, the integration suites) use `heavy_gate`: they
+# also halt on a PR whose base is not dev, or a branch with no PR. The full-ci label or [full-ci]
+# in the commit message runs everything anyway; a branch with no PR runs the light jobs. A new
+# job of the PR pipeline starts with one of the two gates. The GitHub workflow heavy-suites.yml
+# shows a halt as the pending status ci/heavy-suites; it turns success only once a pipeline of
+# the commit runs the heavy jobs, and starts one when the PR gets ready, is retargeted to dev or
+# gets the full-ci label without a push (it also starts one for a ready PR whose draft pipeline
+# halted the light jobs, so the light jobs run when a draft turns ready).
 
 commands:
-  fix_workdir:
-    description: "Recover from corrupted .git directory (e.g. after disk-full)"
+  free_disk:
+    description: "Fail at once with a clear message when the runner's disk is nearly full, after removing what this CI created and can rebuild (#2021)"
     steps:
       - run:
-          name: Fix corrupted working directory
+          name: Check free disk space
+          # Runs first in `fix_workdir`, before checkout: a full disk breaks checkout and the
+          # `fix_workdir` step with "HEAD.lock" errors that hide the cause. The limit is
+          # `CI_MIN_FREE_GB` (15; a job sets its own). Below it, this step removes only paths
+          # this CI makes, stage by stage, and checks again after each:
+          #   1. leftovers of earlier runs under ~/.cache/ad4m-ci (artifacts, unpacked
+          #      packages, feed-scale's data dir),
+          #   2. this runner's own `target/` in the working directory (Cargo rebuilds it).
+          # It never removes a path that a running executor names or that changed in the last
+          # 60 minutes (a concurrent job's), and nothing outside these paths. Still below the
+          # limit: it prints the largest directories and fails. Only the runner's owner can
+          # free the rest. scripts/ci-free-disk.test.sh runs this block from the config.
           command: |
-            if [ -d .git ] && ! git rev-parse --git-dir >/dev/null 2>&1; then
-              echo "Corrupted .git directory detected, removing for fresh clone..."
+            min_gb="${CI_MIN_FREE_GB:-15}"
+            cache="${XDG_CACHE_HOME:-$HOME/.cache}/ad4m-ci"
+            free_gb() { df -Pk "$1" | awk 'NR == 2 { print int($4 / 1048576) }'; }
+            # The workdir and the home directory can be on different disks: the smaller counts.
+            free_now() {
+              local a b
+              a="$(free_gb .)"
+              b="$(free_gb "$HOME")"
+              echo $((a < b ? a : b))
+            }
+            enough() { [ "$(free_now)" -ge "$min_gb" ]; }
+            echo "free_disk: $(free_now) GB free, limit $min_gb GB"
+            df -h . "$HOME" /tmp || true
+            if enough; then exit 0; fi
+            echo "free_disk: below the limit -- removing what this CI created and can rebuild"
+            in_use="$(pgrep -a -f 'ad4m-executor run' || true)"
+            reclaim() {
+              [ -e "$1" ] || return 0
+              case "$in_use" in *"$1"*) echo "free_disk: kept $1 (a running executor uses it)"; return 0 ;; esac
+              # $2 = own: this runner's own workdir, which no other job uses at this moment.
+              if [ "${2:-}" != own ] && [ -n "$(find "$1" -mmin -60 -print -quit 2>/dev/null)" ]; then
+                echo "free_disk: kept $1 (changed in the last 60 minutes)"
+                return 0
+              fi
+              echo "free_disk: removing $1 ($(du -sh "$1" 2>/dev/null | cut -f1))"
+              rm -rf "$1"
+            }
+            for dir in "$cache"/*/artifacts "$cache"/*/unpacked "$cache"/feed-scale/tmp; do
+              reclaim "$dir"
+              if enough; then break; fi
+            done
+            if ! enough && [ -f Cargo.toml ] && [ -d target ]; then
+              reclaim "$PWD/target" own
+            fi
+            if enough; then
+              echo "free_disk: $(free_now) GB free now"
+              exit 0
+            fi
+            echo "free_disk: ERROR: only $(free_now) GB free; this job needs $min_gb GB (CI_MIN_FREE_GB)." >&2
+            echo "free_disk: nothing more that this CI created can go. The runner's owner must free the disk." >&2
+            df -h . "$HOME" /tmp >&2 || true
+            echo "free_disk: largest directories:" >&2
+            for dir in . "$cache" "$HOME/.cache" "$HOME/.local/state"; do
+              if [ -d "$dir" ]; then timeout 120 du -xh --max-depth=1 "$dir" 2>/dev/null | sort -rh | head -8 >&2 || true; fi
+            done
+            exit 1
+
+  fix_workdir:
+    description: "Recover from a corrupted or incomplete .git and stale local branches before checkout (#1325)"
+    steps:
+      - free_disk
+      - run:
+          name: Fix corrupted working directory
+          # Runs before `checkout` in every job. Each runner instance keeps one persistent
+          # workdir, so the .git found here is whatever the previous job left behind.
+          # scripts/ci-fix-workdir.test.sh extracts this block from the config and runs it
+          # against scratch repositories; keep the step name and the `command: |` line as is.
+          command: |
+            heal() {
+              echo "fix_workdir: $1 -- removing .git for a fresh clone"
               rm -rf .git
+            }
+            # `-e`, not `-d`: a .git file (a worktree gitlink) must be healed too, and rm -rf
+            # removes a file as well. No runner workdir is a gitlink today.
+            if [ -e .git ] && ! git rev-parse --git-dir >/dev/null 2>&1; then
+              heal "corrupted .git (git rev-parse fails)"
+            fi
+            # A .git that opens but has no origin remote fails checkout with "No such remote
+            # 'origin'" (seen 2026-11-20, after the runner's disk filled during checkout). Checkout
+            # sets origin's URL but never adds the remote, so add it back here.
+            if [ -e .git ] && ! git remote get-url origin >/dev/null 2>&1; then
+              echo "fix_workdir: no origin remote -- adding it"
+              git remote add origin "$CIRCLE_REPOSITORY_URL"
+            fi
+            # A .git that opens but lacks objects its refs reach passes the check above and then
+            # fails checkout with "pack has N unresolved deltas": checkout offers the local refs as
+            # haves, GitHub sends a thin pack against them, and the bases are not there. A
+            # connectivity check walks the same refs and finds the gap (0.3 s on a full clone,
+            # about 3 s on a blob:none clone with 2000 promisor packs).
+            # Some workdirs are blob:none partial clones. fsck accepts their missing blobs only
+            # while the packs' .promisor marker files exist AND origin is still a promisor remote,
+            # which any one of remote.origin.promisor, remote.origin.partialclonefilter or
+            # extensions.partialClone makes it. Losing the first two (seen 2026-09-30) fails the
+            # check with one "broken link" line per missing blob. Log that state with the fsck
+            # output, so a broken pack can be told from lost partial-clone metadata afterwards.
+            # The output goes through a here-string, not a pipe: under `bash -eo pipefail`,
+            # `echo | head` dies of SIGPIPE once fsck prints more than a pipe buffer, which the
+            # lost-metadata case does (megabytes), and the heal below would never run.
+            if [ -e .git ]; then
+              fsck_out="$(git fsck --connectivity-only --no-progress 2>&1)" || {
+                echo "fix_workdir: git fsck --connectivity-only failed ($(wc -l \<<<"$fsck_out") lines, first 20):"
+                head -20 \<<<"$fsck_out"
+                echo "fix_workdir: partial-clone state:" \
+                  "extensions.partialClone=$(git config --get extensions.partialClone || echo unset)" \
+                  "remote.origin.promisor=$(git config --get remote.origin.promisor || echo unset)" \
+                  "remote.origin.partialclonefilter=$(git config --get remote.origin.partialclonefilter || echo unset)" \
+                  "promisor packs=$(ls .git/objects/pack/*.promisor 2>/dev/null | wc -l)"
+                heal "missing objects reachable from refs"
+              }
+            fi
+            # Stale local branches: checkout creates refs/heads/$CIRCLE_BRANCH and fails with
+            # 'a branch named "refs/heads/<branch>" already exists' when an earlier job on the
+            # same branch left it behind; the workdirs had 25-235 of them. Nothing else holds
+            # these refs (one job per workdir, no linked worktrees), so drop them all in one
+            # transaction; the fetched objects stay, so the next fetch is no larger. Detach HEAD
+            # first: deleting the checked-out branch would otherwise leave the repo on an unborn
+            # branch until checkout runs, and git log/status in a debugging session would show
+            # an empty repo.
+            # A branch checked out in a linked worktree is kept: deleting its ref would leave
+            # that worktree on an unborn branch, and checkout -B would still fail with "already
+            # used by worktree" (git checks the other worktree's HEAD, not the ref). None exist on
+            # the runners today.
+            if [ -e .git ]; then
+              if head_sha="$(git rev-parse --verify -q HEAD)"; then
+                git update-ref --no-deref HEAD "$head_sha"
+                # Every build output and cache is gitignored, so an untracked file that no
+                # .gitignore covers is left from a checkout that stopped part way (seen 2026-11-20,
+                # after the disk filled: another branch's core/src/host/HostClient.ts broke tsc).
+                # git clean without -x keeps the ignored caches.
+                cleaned="$(git clean -fd)"
+                if [ -n "$cleaned" ]; then
+                  echo "fix_workdir: removed $(wc -l \<<<"$cleaned") untracked path(s) no .gitignore covers"
+                fi
+              fi
+              # Records after the first are the linked worktrees (the first is this one).
+              held="$(git worktree list --porcelain | awk -v RS= 'NR > 1' | sed -n 's/^branch //p')"
+              stale="$(git for-each-ref --format='%(refname)' refs/heads | grep -vxF -f <(printf '%s\n' $held /nonexistent) || true)"
+              if [ -n "$stale" ]; then
+                sed 's/^/delete /' \<<<"$stale" | git update-ref --stdin
+                echo "fix_workdir: removed $(wc -l \<<<"$stale") stale local branch ref(s)"
+              fi
+              if [ -n "$held" ]; then
+                echo "fix_workdir: kept branch(es) checked out in linked worktrees: $(tr '\n' ' ' \<<<"$held")"
+              fi
+            fi
+            # Checkout refuses a non-empty directory that is not a repository, and these runners
+            # keep untracked caches (target/, node_modules/) beside the checkout. An empty
+            # repository with origin set lets checkout fetch everything and check out over the
+            # old files, keeping the caches. (Ported from feat/embedded-sfu.)
+            if [ ! -e .git ] && [ -n "$(ls -A)" ]; then
+              echo "fix_workdir: files but no .git -- initialising an empty repository for checkout"
+              git init -q
+              git remote add origin "$CIRCLE_REPOSITORY_URL"
             fi
       - run:
           # tests/js/utils/utils.ts starts each executor in /tmp/ad4m-<hash>
@@ -40,13 +227,90 @@ commands:
           # tests fail with "No space left on device" and then en masse
           # with PoisonError (#1123, 2026-09-25). Skip dirs that a live
           # executor still uses; a concurrent job's dir is younger than 60 min.
+          # WE's live harness (coasys-spaces) makes /tmp/we-live-web-<random> and
+          # removes it when the suite ends; a killed run leaves it.
           name: Clean up stale test executor dirs in /tmp (older than 60 min)
           command: |
-            in_use=$(pgrep -a -f 'ad4m-executor run' | grep -oE '/tmp/ad4m-[0-9a-f]+' | sort -u || true)
-            find /tmp -maxdepth 1 -name 'ad4m-*' -user "$(id -u)" -mmin +60 -print 2>/dev/null \
+            in_use=$(pgrep -a -f 'ad4m-executor run' | grep -oE '/tmp/(ad4m-[0-9a-f]+|we-live-web-[A-Za-z0-9]+)' | sort -u || true)
+            find /tmp -maxdepth 1 \( -name 'ad4m-*' -o -name 'we-live-web-*' \) -user "$(id -u)" -mmin +60 -print 2>/dev/null \
               | grep -vxF -f <(printf '%s\n' $in_use /nonexistent) \
               | xargs -r -d '\n' rm -rf || true
             df -h /tmp | tail -1
+
+  heavy_gate:
+    description: "Halt a heavy job (green) on a draft PR, a PR whose base is not dev, or a branch with no PR"
+    steps:
+      - run:
+          # A draft PR runs no CI (see draft_gate). A stack of PRs pays the heavy suites once,
+          # at the PR that targets dev; the ready branches below it get fmt, build and clippy. dev, staging, main, tags and the
+          # nightly always run; so do a PR with the `full-ci` label and a head commit
+          # with [full-ci] in its message. The decision is in the script (tested in
+          # `build`); anything but its "skip" answer runs the suite, so a GitHub API
+          # failure costs a full run, never a skipped one. A halted job is green; the
+          # GitHub workflow heavy-suites.yml keeps the status ci/heavy-suites pending
+          # until a pipeline of the commit runs the heavy jobs, and starts one when the
+          # PR gets ready, is reopened, retargeted to dev or labeled full-ci without a
+          # push. Its script tells a halted job from one that ran by this step's name
+          # (it starts with "Stack gate") and whether a step follows it: keep both. An override
+          # (the label, [full-ci], the nightly) is written to $BASH_ENV as CI_FULL_CI, so a later
+          # path gate in the job (sfu-e2e) honours the same decision. That path gate must stay
+          # after this step, and its step name must start with "Path gate": heavy-suites-pr.sh
+          # counts a job as halted when this step is its last, and a job whose last step is the
+          # Path gate as path-halted: ran (so ci/heavy-suites can turn green) unless the PR now
+          # has the override, which that run did not see: then halted, and a pipeline starts.
+          name: Stack gate (heavy suites only for non-draft PRs to dev)
+          environment:
+            HEAVY_GATE_FORCE: << pipeline.parameters.run-nightly-llm >>
+          command: |
+            rc=0
+            HEAVY_GATE_EXPORT="$BASH_ENV" bash .circleci/scripts/should-run-heavy.sh || rc=$?
+            if [ "$rc" = 10 ]; then
+              circleci-agent step halt
+            fi
+            exit 0
+
+  dev_red_report:
+    description: >-
+      Last steps of a job: on dev, a red run opens or comments the GitHub issue
+      "dev red: <job>", a green run closes it (.circleci/scripts/dev-red.sh). Other
+      branches report nothing.
+    parameters:
+      workflow:
+        description: The workflow the job runs in (the last green run is looked up there).
+        type: string
+    steps:
+      - run:
+          # DEV_RED_GITHUB_TOKEN (Issues: write) is a project environment variable, not a
+          # context: a job that names a context does not start on a fork PR. Without it
+          # the step prints the issue text and opens nothing.
+          name: 'Report a red run on dev (GitHub issue "dev red: <job>")'
+          when: on_fail
+          command: bash .circleci/scripts/dev-red.sh red "$CIRCLE_JOB" "<< parameters.workflow >>"
+      - run:
+          name: Close the "dev red" issue on a green run on dev
+          when: on_success
+          command: bash .circleci/scripts/dev-red.sh green "$CIRCLE_JOB" "<< parameters.workflow >>"
+
+  draft_gate:
+    description: "Halt a light job (green) on a draft PR"
+    steps:
+      - run:
+          # No CI on a draft PR. The same script and the same one lookup as heavy_gate (the
+          # `light` question), so a workflow's jobs agree. Only a draft halts: a PR whose base
+          # is not dev and a branch with no PR still run these jobs. Fails open like
+          # heavy_gate. The step name starts with "Draft gate", not "Stack gate", so that
+          # heavy-suites-pr.sh does not take a light job for a heavy one; it finds a halted
+          # `build` by this name (its last step), so keep both.
+          name: Draft gate (no CI on draft PRs)
+          environment:
+            HEAVY_GATE_FORCE: << pipeline.parameters.run-nightly-llm >>
+          command: |
+            rc=0
+            bash .circleci/scripts/should-run-heavy.sh light || rc=$?
+            if [ "$rc" = 10 ]; then
+              circleci-agent step halt
+            fi
+            exit 0
 
   setup_env:
     description: "Set up build environment (Node, Rust, Deno, Go, pnpm)"
@@ -112,15 +376,28 @@ commands:
           name: Install core dependencies
           command: cd ./core && pnpm install --no-frozen-lockfile
       - run:
-          name: Build deno snapshot
-          command: pnpm run build-deno-snapshot
-          no_output_timeout: 30m
-      - run:
           name: Remove stale binaries (self-hosted runner incremental cache)
           command: rm -f target/release/ad4m target/release/ad4m-executor
       - run:
+          # Makes the Deno snapshot too: build-libs runs @coasys/rust-ad4m-executor#build
+          # (`build-deno-snapshot`) before the cli builds the executor. The script
+          # skips the snapshot when its inputs did not change since this workdir's
+          # last build, or copies it from the host-wide cache in
+          # $CI_ARTIFACT_DIR/deno-snapshot/ when another runner built those inputs.
           name: Build ADAM (without bootstrap languages)
-          command: pnpm run build-libs
+          command: |
+            export CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
+            pnpm run build-libs
+          no_output_timeout: 30m
+      - run:
+          # The identity suite's tools: the integration runners compile no Rust.
+          # One invocation with `ad4m`: the holder reaches the executor through rust-client,
+          # whose TLS needs OpenSSL, and only `ad4m`'s graph vendors it (no system OpenSSL here).
+          name: Build identity-store and the identity test holder
+          command: |
+            cargo build --release -p ad4m -p identity-store -p ad4m-identity-client \
+              --bin identity-store --example holder \
+              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault
           no_output_timeout: 30m
 
   build_integration_inputs:
@@ -134,14 +411,19 @@ commands:
           name: Clear stale bootstrap-language build cache (cross-branch shared workdir)
           command: |
             rm -rf .turbo bootstrap-languages/*/.turbo bootstrap-languages/*/build
+      # Built ONCE in `build` instead of in every integration job (Nico,
+      # 2026-09-25); the integration jobs restore the outputs. Only the
+      # nightly and the dev tier, which have no `build` job, run this themselves.
+      # Rollup bundles + Holochain wasm DNAs packed with build_adam's pinned `hc`.
+      # The longest normal run is about 2 min; a hung rollup prints nothing, so
+      # the build fails after 15 min without output. The limit stays above the
+      # waits of up to 10 min that the WASM cargo builds in this step
+      # (hc-dna-build.sh, agent-language) can spend silent on the host's shared
+      # ~/.cargo package-cache lock.
       - run:
-          # Built ONCE in `build` instead of in every integration job (Nico,
-          # 2026-09-25); the integration jobs restore the outputs. Only the
-          # nightly, which has no `build` job, runs this itself. Rollup
-          # bundles + Holochain wasm DNAs packed with build_adam's pinned `hc`.
           name: Build bootstrap languages
           command: pnpm run build-languages
-          no_output_timeout: 30m
+          no_output_timeout: 15m
 
   restore_binaries:
     description: "Restore the ad4m + ad4m-executor binaries that build stashed on this host"
@@ -160,13 +442,14 @@ commands:
             set -eo pipefail
             CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
             src="$CI_ARTIFACT_DIR/${CIRCLE_SHA1}"
-            for bin in ad4m ad4m-executor; do
+            for bin in ad4m ad4m-executor identity-store holder; do
               test -s "$src/$bin" || { echo "missing $src/$bin: rerun build"; exit 1; }
             done
-            mkdir -p target/release
+            mkdir -p target/release/examples
             # Remove before copy: unlinking avoids ETXTBSY if a previous executor still holds the binary
-            rm -f target/release/ad4m target/release/ad4m-executor
-            cp "$src/ad4m" "$src/ad4m-executor" target/release/
+            rm -f target/release/ad4m target/release/ad4m-executor target/release/identity-store target/release/examples/holder
+            cp "$src/ad4m" "$src/ad4m-executor" "$src/identity-store" target/release/
+            cp "$src/holder" target/release/examples/holder
 
   restore_integration_inputs:
     description: "Restore the JS build outputs and hc toolchain that build produced (bootstrap languages, link-server, core, ALDK)"
@@ -194,6 +477,124 @@ commands:
             ls -l bootstrap-languages/*/build/bundle.js bootstrap-languages/local/dist/docker_seed.json \
                   link-server/dist/index.js .hc-toolchain/bin/
 
+  test_artifacts_dir:
+    description: "Give this job an empty test-artifact directory, test-artifacts/ in the workdir, as $TEST_ARTIFACTS"
+    steps:
+      - run:
+          # Not a shared /tmp dir: the runners on this host share /tmp, so concurrent jobs mixed
+          # each other's mocha.log and logs, and old runs' files were stored again. The workdir
+          # belongs to one runner instance, which runs one job at a time; emptying it here makes
+          # it this job's. store_artifacts takes `path: test-artifacts` (relative to the workdir):
+          # it does not expand environment variables.
+          name: Create an empty test-artifact directory for this job
+          command: |
+            rm -rf test-artifacts
+            mkdir -p test-artifacts
+            echo "export TEST_ARTIFACTS=\"$PWD/test-artifacts\"" >> "$BASH_ENV"
+
+  # Performance history of the nightly jobs (scripts/perf/, see the header of
+  # scripts/perf/perf.mjs). perf_setup goes right before a job's test steps,
+  # perf_finish after them. A job that halts or fails before perf_setup has no
+  # results directory, and perf_finish records nothing. The history is
+  # nightly/<job>.jsonl on branch main of coasys/ad4m-wind-tunnel: record commits
+  # and pushes there with the deploy key of pipeline parameter
+  # perf-history-key-fingerprint. A push problem never fails the job: the records
+  # stay in the artifacts (perf/records.jsonl).
+  perf_setup:
+    description: "Give the tests a results directory for the performance history ($PERF_RESULTS_DIR)"
+    steps:
+      - run:
+          name: Perf history - results directory for this run
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}/perf/results/raw"
+            {
+              echo "export PERF_ARTIFACTS_DIR=\"$TEST_ARTIFACTS/perf\""
+              echo "export PERF_RESULTS_DIR=\"$TEST_ARTIFACTS/perf/results\""
+              echo "export PERF_PIPELINE_NUMBER=<< pipeline.number >>"
+            } >> "$BASH_ENV"
+      # The key is loaded here, before the tests, so a run whose tests fail still pushes.
+      - perf_history_key
+
+  # The history's deploy key, for a job that records. perf_history_cleanup deletes it.
+  perf_history_key:
+    steps:
+      - when:
+          condition: << pipeline.parameters.perf-history-key-fingerprint >>
+          steps:
+            - add_ssh_keys:
+                fingerprints:
+                  - << pipeline.parameters.perf-history-key-fingerprint >>
+            - run:
+                # Push with this key only: ssh would offer the checkout key first, and
+                # GitHub would take it as the (read-only) ad4m deploy key. The runner
+                # also runs PR jobs, so the key leaves ~/.ssh at once, with its
+                # ~/.ssh/config lines: this build keeps a copy of its own.
+                name: Perf history - use the history's deploy key
+                command: |
+                  scripts/perf/history-key use "<< pipeline.parameters.perf-history-key-fingerprint >>" >> "$BASH_ENV"
+
+  # Nothing of the history outlives the job on the runner: the key (in ~/.ssh, its
+  # ~/.ssh/config lines and this build's copy, found by fixed paths, so a failed
+  # perf_history_key is cleaned too), and any clone a killed command left (each
+  # command removes its own). Only this job's clones: each nightly job has its own
+  # serial group, so none of them is in use.
+  perf_history_cleanup:
+    parameters:
+      job:
+        type: string
+    steps:
+      - run:
+          name: Perf history - delete the key and the clones
+          when: always
+          command: |
+            fp="<< pipeline.parameters.perf-history-key-fingerprint >>"
+            if [ -n "$fp" ]; then scripts/perf/history-key clean "$fp"; fi
+            rm -rf "${TMPDIR:-/tmp}"/ad4m-perf-history-<< parameters.job >>-*
+
+  perf_finish:
+    description: "Record this run's numbers in the performance history, check them against it, draw the trend"
+    parameters:
+      job:
+        type: string
+      collect:
+        description: Steps that turn the raw logs into results JSON (always run)
+        type: steps
+        default: []
+    steps:
+      - run:
+          # Runs only when every step before it passed: the record's status.
+          name: Perf history - mark the tests passed
+          command: touch "${PERF_RESULTS_DIR:?}/.passed"
+      - steps: << parameters.collect >>
+      - run:
+          name: Perf history - record
+          when: always
+          command: |
+            if [ ! -d "${PERF_RESULTS_DIR:-}" ]; then
+              echo "no perf results directory (the job halted or failed before its tests): nothing recorded"
+              exit 0
+            fi
+            status=failed
+            if [ -e "$PERF_RESULTS_DIR/.passed" ]; then status=passed; fi
+            scripts/perf/record --job << parameters.job >> --status "$status" "$PERF_RESULTS_DIR"
+      - run:
+          # Fails the job on a serious regression against the last passing runs.
+          # A failed run is recorded but not checked: it makes no baseline either.
+          name: Perf history - check
+          command: scripts/perf/check --job << parameters.job >>
+      - run:
+          name: Perf history - trend page
+          when: always
+          command: |
+            if [ ! -d "${PERF_RESULTS_DIR:-}" ]; then exit 0; fi
+            scripts/perf/report --job << parameters.job >>
+      - store_artifacts:
+          when: always
+          path: test-artifacts/perf
+          destination: perf
+      - perf_history_cleanup:
+          job: << parameters.job >>
+
   setup_integration_test_environment:
     description: "Setup integration test environment from build's stash (Holochain or local-only bootstrap languages)"
     parameters:
@@ -211,9 +612,31 @@ commands:
           may be gone.
         type: boolean
         default: false
+      skip_list:
+        description: >-
+          A skip list file (syntax in the header of .circleci/scripts/paths-changed.sh).
+          When set, the job halts green on a PR whose own changed files are all on it.
+        type: string
+        default: ""
     steps:
       - fix_workdir
       - checkout
+      - test_artifacts_dir
+      - heavy_gate
+      - when:
+          condition: << parameters.skip_list >>
+          steps:
+            - run:
+                # Anything but the script's "skip" answer runs the job. heavy_gate's
+                # full-ci decision (CI_FULL_CI in $BASH_ENV) runs it too.
+                name: Path gate (on a PR, skip only when every changed file is on the skip list)
+                command: |
+                  rc=0
+                  bash .circleci/scripts/paths-changed.sh "<< parameters.skip_list >>" || rc=$?
+                  if [ "$rc" = 10 ]; then
+                    circleci-agent step halt
+                  fi
+                  exit 0
       - when:
           condition: << parameters.local >>
           steps:
@@ -271,6 +694,26 @@ commands:
             rm -rf dapp/dist
             tar -xf "$src"
 
+  install_nextest:
+    description: >-
+      cargo-nextest 0.9.152 on PATH: a pinned release, checked against its SHA-256, kept
+      in the runner's workdir (not the shared ~/.cargo/bin)
+    steps:
+      - run:
+          name: Install cargo-nextest 0.9.152
+          command: |
+            set -euo pipefail
+            bin="$PWD/target/nextest-bin"
+            if ! "$bin/cargo-nextest" nextest --version 2>/dev/null | grep -q '^cargo-nextest 0.9.152 '; then
+              dir=$(mktemp -d)
+              curl -fsSL -o "$dir/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
+              echo "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a  $dir/nextest.tar.gz" | sha256sum -c -
+              mkdir -p "$bin"
+              tar -xzf "$dir/nextest.tar.gz" -C "$bin"
+              rm -rf "$dir"
+            fi
+            echo "export PATH=\"$bin:\$PATH\"" >> "$BASH_ENV"
+
 jobs:
   build:
     machine: true
@@ -278,18 +721,82 @@ jobs:
     steps:
       - fix_workdir
       - checkout
+      - draft_gate
       - setup_env
       - run:
           name: Clean up stale local artifact stashes (older than 12 hours)
           command: |
             CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
-            find "$CI_ARTIFACT_DIR" -maxdepth 1 -mindepth 1 -mmin +720 -exec rm -rf {} + 2>/dev/null || true
+            # deno-snapshot/ prunes its own entries by last use (build-deno-snapshot.sh);
+            # its directory's mtime moves only when an entry is added or removed.
+            find "$CI_ARTIFACT_DIR" -maxdepth 1 -mindepth 1 ! -name deno-snapshot -mmin +720 -exec rm -rf {} + 2>/dev/null || true
       - run:
           # Local git repo + fake cargo, no network; about a second.
           name: Test install-hc-toolchain.sh
           command: bash scripts/install-hc-toolchain.test.sh
+      - run:
+          # Scratch workdirs + fake cargo, no network; about a second. The snapshot's
+          # stamp and the host-wide cache's digests (a kept workdir must not embed
+          # another commit's snapshot).
+          name: Test build-deno-snapshot.sh
+          command: bash rust-executor/scripts/build-deno-snapshot.test.sh
+      - run:
+          # Scratch git repos, no network; about two seconds. Runs the fix_workdir
+          # block above against healthy and deliberately broken workdirs (#1325).
+          name: Test the fix_workdir step
+          command: bash scripts/ci-fix-workdir.test.sh
+      - run:
+          # Fake df, scratch home and workdir; about a second. The free_disk step above
+          # frees only CI-owned leftovers, and fails with a message when that is not enough (#2021).
+          name: Test the free_disk step
+          command: bash scripts/ci-free-disk.test.sh
+      - run:
+          # Fake executor, local git repo, local HTTP server; about a second. The nightly
+          # coasys-spaces job's executor fetch, skip and model check.
+          name: Test coasys-spaces.sh
+          command: bash scripts/coasys-spaces.test.sh
+      - run:
+          # Fake WE suite, fake scripts/perf, local git repo; about a second. The nightly
+          # feed-scale job's skip, data dir and calls to the performance history.
+          name: Test feed-scale.sh
+          command: bash scripts/feed-scale.test.sh
+      - run:
+          # Fake sudo and apt, no root, no network; about a second. The browser libraries'
+          # install waits while another job on the runner host holds apt's lock.
+          name: Test install-browser-deps.sh
+          command: bash tests/js/scripts/install-browser-deps.test.sh
+      - run:
+          # Fake curl with fixture PRs, no network; about a second. The heavy_gate decision.
+          name: Test should-run-heavy.sh
+          command: bash .circleci/scripts/should-run-heavy.test.sh
+      - run:
+          # Scratch git repos and a fake curl, no network; about 5 seconds.
+          name: Test paths-changed.sh and dev-red.sh (sfu-e2e path gate, dev red issue)
+          command: |
+            bash .circleci/scripts/paths-changed.test.sh
+            bash .circleci/scripts/dev-red.test.sh
+      - run:
+          # Fake curl for the GitHub and CircleCI APIs, no network; about 15 seconds. The
+          # ci/heavy-suites status: CircleCI reads, the new pipeline, every pending (heavy-suites.yml).
+          name: Test heavy-suites-pr.sh
+          command: bash .github/scripts/heavy-suites-pr.test.sh
+      - run:
+          # Fake pnpm, no network, no waiting. The snapshot publish runs again on pkg.pr.new's 500.
+          name: Test pkg-pr-new-publish.sh
+          command: bash .github/scripts/pkg-pr-new-publish.test.sh
       - build_adam
       - build_integration_inputs
+      - run:
+          # The newest glibc symbol the executor needs decides which Linux it runs on: one built
+          # here needs at least the glibc of the machine that built it, as far as the symbols it
+          # uses go. Printed so a binary meant for other machines can be checked against them
+          # (Ubuntu 24.04 has 2.39, 22.04 has 2.35).
+          name: Report the executor's glibc floor
+          command: |
+            if ! command -v objdump >/dev/null; then echo "objdump not installed"; exit 0; fi
+            floor="$(objdump -T target/release/ad4m-executor | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+            echo "ad4m-executor needs ${floor:-no versioned glibc symbols}"
+            echo "This machine: $(ldd --version | head -1)"
       - run:
           name: Stash binaries locally (skip CircleCI network storage — all jobs run on same host)
           command: |
@@ -299,20 +806,28 @@ jobs:
             CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
             dst="$CI_ARTIFACT_DIR/${CIRCLE_SHA1}"
             mkdir -p "$dst"
-            for bin in ad4m ad4m-executor; do
+            for bin in ad4m ad4m-executor identity-store examples/holder; do
               # `a && b` inside a loop does not stop the step under bash -e.
-              cp "target/release/$bin" "$dst/$bin.tmp" || exit 1
-              mv "$dst/$bin.tmp" "$dst/$bin"
+              name="$(basename "$bin")"
+              cp "target/release/$bin" "$dst/$name.tmp" || exit 1
+              mv "$dst/$name.tmp" "$dst/$name"
             done
       - run:
           # clippy and rust-tests compile on other runners. These generated files are
           # embedded by that compile (include_bytes!/include!/include_dir!) and are
-          # not in git.
+          # not in git. The stamp (.inputs) goes with the snapshot: the workdir
+          # keeps what this restores. Without it, another commit's snapshot sat
+          # under this workdir's old stamp, the next build there said "up to
+          # date" and embedded it (deno panics: the snapshot's op count is not
+          # the binary's). The stamp now also holds the outputs' digest, so
+          # build-deno-snapshot.sh rebuilds such a mix anyway; with the stamp
+          # restored too, a later build of this commit there needs no rebuild.
           name: Stash generated Rust compile inputs for clippy and rust-tests
           command: |
             CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
             dst="$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/compile-inputs.tar"
             tar -cf "$dst.tmp" \
+              rust-executor/CUSTOM_DENO_SNAPSHOT.inputs \
               rust-executor/CUSTOM_DENO_SNAPSHOT.bin \
               rust-executor/CUSTOM_DENO_SNAPSHOT.residual_esm.rs \
               rust-executor/CUSTOM_DENO_SNAPSHOT.residual_js.rs \
@@ -352,18 +867,149 @@ jobs:
             mv "$dst.tmp" "$dst"
             ls -l "$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/"
 
+  # The executor for this commit, for use outside this host: the binary `build` stashed,
+  # written on the runner's magnetic disk and served at
+  # https://executor.ad4m.dev/<commit>/manifest.json. Not a CircleCI artifact: that storage is
+  # billed, and one file is about 90 MB per push. No job requires this one.
+  #
+  # A consumer (coasys/we scripts/ad4m-executor-download.mjs) fetches the manifest, then the
+  # file it names, and checks the sha256. The manifest schema is unchanged: commit, platform,
+  # file, sha256, glibc, size. Directories older than 35 days are removed, which covers the
+  # month a pkg.pr.new snapshot of the commit is kept. A missing file is a reason to compile.
+  #
+  # zstd -19: about 90 MB from 370, against 130 MB with gzip. Debug symbols are kept.
+  # gzip only if zstd is missing, so a missing tool cannot fail the job. The directory is
+  # swapped into place, so a reader sees the previous set or the new set, never a mix (a mixed
+  # set fails the consumer's checksum instead of falling back).
+  #
+  # Linux x64 only. The binary needs the glibc that build's "Report the executor's glibc
+  # floor" step reports. It compiles nothing and needs only system tools, so it runs on the
+  # light pool, on the same host as build's stash and the publish dir.
+  publish-executor:
+    machine: true
+    resource_class: coasys/marvin-light
+    steps:
+      - fix_workdir
+      - checkout
+      - draft_gate
+      - restore_binaries
+      - run:
+          name: Publish the executor on this host
+          command: |
+            set -euo pipefail
+            root="${EXECUTOR_PUBLISH_DIR:-/mnt/hdd/executor-artifacts}"
+            if ! printf '%s' "$CIRCLE_SHA1" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "refusing to publish: CIRCLE_SHA1 is not 40 hex"
+              exit 1
+            fi
+            if [ ! -d "$root" ] || [ ! -w "$root" ]; then
+              echo "publish dir $root is not writable"
+              exit 1
+            fi
+            bin=target/release/ad4m-executor
+            test -s "$bin"
+            stage=$(mktemp -d "$root/.staging.XXXXXX")
+            trap 'rm -rf "$stage"' EXIT
+            if command -v zstd >/dev/null; then
+              file=ad4m-executor.zst
+              zstd -19 -T0 -q -c "$bin" > "$stage/$file"
+            else
+              echo "zstd not installed: falling back to gzip"
+              file=ad4m-executor.gz
+              gzip -6 -c "$bin" > "$stage/$file"
+            fi
+            (cd "$stage" && sha256sum "$file" > "$file.sha256")
+            floor="$(objdump -T "$bin" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)"
+            printf '{\n  "commit": "%s",\n  "platform": "linux-x64",\n  "file": "%s",\n  "sha256": "%s",\n  "glibc": "%s",\n  "size": %s\n}\n' \
+              "$CIRCLE_SHA1" "$file" "$(cut -d' ' -f1 "$stage/$file.sha256")" "${floor#GLIBC_}" \
+              "$(stat -c %s "$bin")" > "$stage/manifest.json"
+            dest="$root/$CIRCLE_SHA1"
+            if [ -e "$dest" ]; then
+              old=$(mktemp -d "$root/.old.XXXXXX")
+              mv "$dest" "$old/prev"
+              mv "$stage" "$dest"
+              rm -rf "$old"
+            else
+              mv "$stage" "$dest"
+            fi
+            trap - EXIT
+            # mktemp makes the directory 700. nginx reads it as www-data.
+            chmod 755 "$dest"
+            chmod 644 "$dest"/*
+            # Cleanup only: the publish above is done. Other pipelines publish here at the same
+            # time, and another job's .staging/.old dir can go away while find reads the dir.
+            # find then exits 1 (-ignore_readdir_race does not cover it). The next publish
+            # removes whatever this one skipped.
+            find "$root" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex '.*/[0-9a-f]{40}' -mtime +35 -exec rm -rf {} + || true
+            find "$root" -mindepth 1 -maxdepth 1 \( -name '.staging.*' -o -name '.old.*' \) -mmin +60 -exec rm -rf {} + || true
+            echo "published https://executor.ad4m.dev/$CIRCLE_SHA1/manifest.json"
+            ls -l "$dest" && cat "$dest/manifest.json"
+
+  # Clippy and the Rust tests outside rust-executor. They run here, beside rust-tests,
+  # because rust-executor's single-threaded suite alone fills rust-tests; both jobs are
+  # required checks. Each test step runs even if an earlier step failed.
   clippy:
     machine: true
     resource_class: coasys/marvin
     steps:
       - fix_workdir
       - checkout
+      - draft_gate
       - setup_env
       - restore_rust_compile_inputs
       - run:
           name: cargo clippy
           no_output_timeout: 30m
           command: cargo clippy --all --exclude ad4m-launcher
+      - run:
+          # The cli and the identity client in one cargo run: the client's ws feature needs
+          # OpenSSL, which only `ad4m`'s graph vendors, and one run builds `ad4m` once, with
+          # one feature set. Testing them apart builds `ad4m` twice.
+          name: cli and identity client tests
+          when: always
+          command: |
+            cargo test --release -p ad4m -p ad4m-identity-client \
+              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault
+          no_output_timeout: 30m
+      - run:
+          # The other identity crates: one run per crate, because each tests its own feature set.
+          name: identity crates tests
+          when: always
+          command: |
+            cargo test --release -p ad4m-hash-chain --all-features
+            cargo test --release -p ad4m-identity-core --all-features
+            cargo test --release -p identity-store
+          no_output_timeout: 30m
+      - run:
+          # ad4m-hash-chain on wasm32 under Node: the shared vectors, the RFC 8785 data, the
+          # text checks and the wasm-bindgen exports. The test runner must be the locked
+          # wasm-bindgen version; it is installed once into the (persistent) target dir.
+          name: identity crates wasm tests
+          when: always
+          command: |
+            WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+            RUNNER=$PWD/target/wasm-tools/bin/wasm-bindgen-test-runner
+            if ! "$RUNNER" --version 2>/dev/null | grep -q " $WASM_BINDGEN\$"; then
+              cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked --root target/wasm-tools
+            fi
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
+              cargo test -p ad4m-hash-chain --target wasm32-unknown-unknown --features wasm
+          no_output_timeout: 30m
+      - run:
+          # ad4m-literal (moved out of ad4m-client, which re-exports it): its tests, and the
+          # wasm32 build the web executor needs.
+          name: ad4m-literal tests and wasm32 check
+          when: always
+          command: |
+            cargo test --release -p ad4m-literal
+            cargo check -p ad4m-literal --target wasm32-unknown-unknown
+          no_output_timeout: 30m
+      - run:
+          # ad4m-ldk/rust is its own workspace, so the commands above skip it.
+          name: ad4m-ldk (Rust) tests
+          when: always
+          command: cd ad4m-ldk/rust && cargo test
+          no_output_timeout: 30m
 
   fmt:
     # rustfmt only parses the sources, so it needs no build and no warm target/.
@@ -372,34 +1018,105 @@ jobs:
     steps:
       - fix_workdir
       - checkout
+      - draft_gate
       - setup_env
       - run:
           name: cargo fmt --check
           command: cargo fmt --check
+      - run:
+          # rust-executor/src/lib.rs only include!s these two roots, and rustfmt
+          # does not follow include!, so cargo fmt skips every executor module.
+          name: rustfmt --check the executor's crate roots
+          command: |
+            rustfmt --edition 2021 --check rust-executor/src/lib_native.rs rust-executor/src/lib_wasm.rs || {
+              echo "Formatting differs. Run scripts/fmt.sh from the repo root and commit the result."
+              exit 1
+            }
 
+  # rust-executor's tests under cargo-nextest: one process per test, in parallel
+  # (.config/nextest.toml, profile `ci`). nextest runs no doc-tests; the crate's are all
+  # `ignore`. The JUnit report gives per-test times in the job's Tests tab. The run leaves
+  # out the tests that depend on wall-clock time (.config/timing-tests.txt):
+  # rust-tests-timing runs them in the nightly. The PR filter is `not (<list>)` and the
+  # nightly's is `<list>`, so every test runs in one of the two.
   rust-tests:
     machine: true
     resource_class: coasys/marvin
     steps:
       - fix_workdir
       - checkout
+      - heavy_gate
       - setup_env
       - restore_rust_compile_inputs
       - run:
-          # Unit tests, the crate's integration tests and doc-tests; the same command as
-          # the crate's `pnpm test` script.
-          name: rust-executor tests
-          command: cd rust-executor && cargo test --release -- --test-threads=1
-          no_output_timeout: 30m
+          # The WASM language the runtime's ordering tests load; without the bundle they skip.
+          name: Build test WASM language
+          command: bash tests/rust-languages/build.sh && test -f tests/rust-languages/test-wasm-language/build/bundle.js
+      - install_nextest
       - run:
-          name: cli tests
-          command: cd cli && cargo test --release
+          # The report is removed first: the workdir keeps the last job's, and a run that
+          # fails to compile writes none.
+          name: rust-executor tests (nextest, profile ci)
+          command: |
+            rm -f target/nextest/ci/junit.xml
+            cd rust-executor
+            cargo nextest run --release --profile ci -E "not ($(bash ../.circleci/scripts/timing-tests.sh filter))"
           no_output_timeout: 30m
+      - store_test_results:
+          path: target/nextest/ci/junit.xml
+
+  # The rust-executor tests that depend on wall-clock time (.config/timing-tests.txt: ratios
+  # of elapsed times, time budgets, counts over a fixed window, holds past a production
+  # bound), with their production values. Nightly against `dev`, in `nightly-llm-e2e`;
+  # rust-tests runs every other test, and the functional part of each of these as a test
+  # of its own. Same nextest profile as rust-tests. It builds its own compile inputs (the
+  # dapp and the Deno snapshot): that pipeline has no `build` job. A red run opens or
+  # comments the issue "dev red: rust-tests-timing" (dev_red_report).
+  rust-tests-timing:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - fix_workdir
+      - checkout
+      - setup_env
+      - build_adam
+      - install_nextest
       - run:
-          # ad4m-ldk/rust is its own workspace, so the commands above skip it. Here
-          # rather than in a separate job because rust-tests is a required check.
-          name: ad4m-ldk (Rust) tests
-          command: cd ad4m-ldk/rust && cargo test
+          name: rust-executor timing tests (nextest, profile ci)
+          command: |
+            rm -f target/nextest/ci/junit.xml
+            cd rust-executor
+            cargo nextest run --release --profile ci -E "$(bash ../.circleci/scripts/timing-tests.sh filter)"
+          no_output_timeout: 30m
+      - store_test_results:
+          path: target/nextest/ci/junit.xml
+      - dev_red_report:
+          workflow: nightly-llm-e2e
+
+  # The Rust client: unit tests plus its real-executor integration test.
+  # ad4m-executor comes from the build job's stash; AD4M_REQUIRE_EXECUTOR
+  # turns a missing binary into a failure instead of a silent skip (F11).
+  # The job compiles Rust, so it belongs to the marvin pool (marvin-light
+  # compiles none). The run also resolves its own dependency graph:
+  # restored binaries provide no OpenSSL headers, and a bare
+  # `cargo test -p ad4m-client` selects openssl-sys without `vendored` —
+  # the feature that, in `ad4m`'s graph, only lair_keystore's
+  # bundled-sqlcipher-vendored-openssl path switches on. ad4m-client's own
+  # `vendored` feature does the same through tokio-tungstenite's
+  # native-tls-vendored, so the test invocation carries the vendored
+  # graph on a host with no system OpenSSL.
+  rust-client-tests:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - fix_workdir
+      - checkout
+      - heavy_gate
+      - setup_env
+      - restore_binaries
+      - run:
+          name: ad4m-client tests (unit + real-executor integration)
+          command: AD4M_REQUIRE_EXECUTOR=1 cargo test -p ad4m-client --features vendored
           no_output_timeout: 30m
 
   js-unit-tests:
@@ -408,6 +1125,7 @@ jobs:
     steps:
       - fix_workdir
       - checkout
+      - draft_gate
       - setup_env
       - run:
           name: Install dependencies
@@ -432,6 +1150,17 @@ jobs:
           name: JS unit tests
           command: pnpm exec turbo run test --concurrency=1 --filter='!@coasys/rust-ad4m-executor' --filter='!@coasys/ad4m-cli'
           no_output_timeout: 30m
+      - run:
+          # The wind tunnel's pure parts (no model server), including the check that
+          # ai-wind-tunnel/recommendations.json is what the checked-in evidence derives.
+          name: AI wind tunnel unit tests
+          command: cd ./tests/js && pnpm run test-ai-wind-tunnel-unit
+      - run:
+          # The nightly performance history's tools (scripts/perf/) and the SFU
+          # wind tunnel's metric extraction (tests/js/helpers/sfu/perf.ts) and
+          # join helper (tests/js/helpers/sfu/renegotiation.ts).
+          name: Perf history unit tests
+          command: cd ./tests/js && pnpm run test-perf-unit
 
   # The regular JS integration suite: local bootstrap languages only, no
   # Holochain conductor. Two-executor suites share languages, neighbourhoods
@@ -445,26 +1174,158 @@ jobs:
       - run:
           name: Run JS integration tests (local languages, no Holochain)
           command: |
-            mkdir -p /tmp/test-artifacts
+            mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
-            cd ./tests/js && pnpm run test-main-local 2>&1 | tee /tmp/test-artifacts/mocha.log
+            cd ./tests/js && pnpm run test-main-local 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
           no_output_timeout: 30m
       - run:
           name: Collect logs on failure
           when: always
           command: |
-            mkdir -p /tmp/test-artifacts
+            mkdir -p "${TEST_ARTIFACTS:?}"
             shopt -s nullglob
             for ad4m_dir in tests/js/tst-tmp/agents/*/ad4m; do
               agent_id="$(basename "$(dirname "$ad4m_dir")")"
-              mkdir -p "/tmp/test-artifacts/$agent_id"
-              cp -r "$ad4m_dir/logs" "/tmp/test-artifacts/$agent_id/" 2>/dev/null || true
+              mkdir -p "$TEST_ARTIFACTS/$agent_id"
+              cp -r "$ad4m_dir/logs" "$TEST_ARTIFACTS/$agent_id/" 2>/dev/null || true
             done
-            lsof -i -P -n 2>/dev/null | grep LISTEN > /tmp/test-artifacts/listening-ports.txt || true
+            lsof -i -P -n 2>/dev/null | grep LISTEN > "$TEST_ARTIFACTS/listening-ports.txt" || true
       - store_artifacts:
           when: always
-          path: /tmp/test-artifacts
+          path: test-artifacts
           destination: test-logs
+
+  # SFU and mesh calls end to end through the SDK: managed users on one
+  # executor, local languages (no Holochain). `set` picks the scenarios
+  # (SFU_E2E_SET, tests/js/helpers/sfu/e2e/sets.ts): `pr` on PRs and dev pushes
+  # (every scenario not timed throughout, its holds skipped), `timing` in the
+  # nightly, as integration-tests-sfu-e2e-timing (every scenario with a timed
+  # part, in full). E6, a timing scenario, shapes the
+  # loopback with `tc` for its own ports only (runners share the host), and
+  # skips where passwordless sudo is missing.
+  # On a PR it halts green only when every file the PR changes is on its skip list,
+  # .circleci/sfu-e2e-skip-paths (syntax: the header of paths-changed.sh); any other
+  # file, a new one too, runs it. On dev, staging, main and tags it runs. The list
+  # holds only what the job cannot read; .circleci/scripts/paths-changed.test.sh
+  # checks it against the suite's imports and against the tracked files.
+  integration-tests-sfu-e2e:
+    machine: true
+    resource_class: coasys/marvin
+    parameters:
+      set:
+        type: enum
+        enum: [pr, timing, all]
+        default: pr
+      # The nightly pipeline has no `build` job, so its run builds the binaries.
+      build_binaries:
+        type: boolean
+        default: false
+      # The workflow the job runs in, for the "last green" of its dev red report.
+      workflow:
+        type: string
+        default: build-and-test
+    steps:
+      - setup_integration_test_environment:
+          local: true
+          build_binaries: << parameters.build_binaries >>
+          skip_list: .circleci/sfu-e2e-skip-paths
+      - run:
+          name: Run SFU end-to-end tests, set << parameters.set >> (local languages, no Holochain)
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            export SFU_E2E_SET=<< parameters.set >>
+            cd ./tests/js && pnpm run test-main-sfu-e2e 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 20m
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
+      - dev_red_report:
+          workflow: << parameters.workflow >>
+
+  # SFU and mesh calls in real Chromium, Firefox and WebKit, mixed, through the
+  # SDK's browser build (tests/js/tests/sfu-browsers.test.ts). One executor,
+  # local languages. Nightly against `dev`, in `nightly-llm-e2e`, with the SFU
+  # wind tunnel: it is the only check that a browser other than Chromium can
+  # call (#1684 broke Firefox on the SFU while every Chromium-based suite stayed
+  # green). It builds its own binaries: that pipeline has no `build` job.
+  # The runner is Ubuntu 25.04, which Playwright has no builds for: it falls back
+  # to the 24.04 builds, whose WebKit needs ICU 74 and ffmpeg 6, absent on 25.04.
+  # Debian 13's builds use the same ICU (76) and ffmpeg (7) as 25.04, so the job
+  # takes those, in their own browsers path so they never mix with the 24.04
+  # builds other jobs on the runner use. The path persists on the runner, so the
+  # install is a download only when playwright-core's version changes.
+  # `SFU_BROWSERS_REQUIRED` makes a browser that cannot start fail the job
+  # instead of skipping its tests.
+  integration-tests-sfu-browsers:
+    machine: true
+    resource_class: coasys/marvin
+    environment:
+      PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
+      PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
+    steps:
+      - setup_integration_test_environment:
+          local: true
+          build_binaries: true
+      - run:
+          name: Install Chromium, Firefox and WebKit
+          command: |
+            cd ./tests/js
+            # The install's own host check knows no 25.04 package names, so it is skipped
+            # here; the script installs the libraries, and the launch checks them again.
+            PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 pnpm exec playwright-core install chromium firefox webkit
+            ./scripts/install-browser-deps.sh
+      - run:
+          name: Run cross-browser SFU and mesh call tests
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && SFU_BROWSERS_REQUIRED=1 pnpm run test-main-sfu-browsers 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 20m
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
+
+  # What the executor spends on calls of 3, 8 and 16 participants in real
+  # Chromium tabs (tests/js/tests/sfu-capacity.test.ts): its CPU, the UDP
+  # datagrams the SFU sends and the passes of its media loop, per second. The
+  # test writes $PERF_RESULTS_DIR/sfu-capacity.json. Nightly only. Like
+  # integration-tests-sfu-browsers it builds its own binaries.
+  integration-tests-sfu-capacity:
+    machine: true
+    resource_class: coasys/marvin
+    environment:
+      PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
+      PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
+    steps:
+      - setup_integration_test_environment:
+          local: true
+          build_binaries: true
+      - run:
+          name: Install Chromium
+          command: |
+            cd ./tests/js
+            PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 pnpm exec playwright-core install chromium
+            ./scripts/install-browser-deps.sh
+      - run:
+          name: Prepare the local test languages
+          command: cd ./tests/js && pnpm run prepare-test-local
+      - perf_setup
+      - run:
+          name: Run the SFU capacity measurement
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-capacity 2>&1 | tee "$TEST_ARTIFACTS/sfu-capacity.log"
+          no_output_timeout: 30m
+      - perf_finish:
+          job: integration-tests-sfu-capacity
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: sfu-capacity-logs
 
   # Multi-node suite over the server-link-language: Alice + Bob on local
   # languages (no Holochain), links syncing through a link-server the suite
@@ -483,25 +1344,62 @@ jobs:
       - run:
           name: Run multi-node server-link integration tests (Alice + Bob, no Holochain)
           command: |
-            mkdir -p /tmp/test-artifacts
+            mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
-            cd ./tests/js && pnpm run test-main-server-link 2>&1 | tee /tmp/test-artifacts/mocha.log
+            cd ./tests/js && pnpm run test-main-server-link 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
           no_output_timeout: 30m
       - run:
           name: Collect logs on failure
           when: always
           command: |
-            mkdir -p /tmp/test-artifacts
+            mkdir -p "${TEST_ARTIFACTS:?}"
             shopt -s nullglob
             for ad4m_dir in tests/js/tst-tmp/agents/*/ad4m; do
               agent_id="$(basename "$(dirname "$ad4m_dir")")"
-              mkdir -p "/tmp/test-artifacts/$agent_id"
-              cp -r "$ad4m_dir/logs" "/tmp/test-artifacts/$agent_id/" 2>/dev/null || true
+              mkdir -p "$TEST_ARTIFACTS/$agent_id"
+              cp -r "$ad4m_dir/logs" "$TEST_ARTIFACTS/$agent_id/" 2>/dev/null || true
             done
-            lsof -i -P -n 2>/dev/null | grep LISTEN > /tmp/test-artifacts/listening-ports.txt || true
+            lsof -i -P -n 2>/dev/null | grep LISTEN > "$TEST_ARTIFACTS/listening-ports.txt" || true
       - store_artifacts:
           when: always
-          path: /tmp/test-artifacts
+          path: test-artifacts
+          destination: test-logs
+
+  # Identity end to end: a real identity-store and three executors (create, link,
+  # first-link refusal, revoke, a store restored behind the cache, cache after restart).
+  # No Holochain. The suite builds identity-store and the holder example with cargo.
+  integration-tests-identity:
+    machine: true
+    resource_class: coasys/marvin-light
+    steps:
+      - setup_integration_test_environment:
+          local: true
+      - run:
+          # The revocation test syncs links through a link-server (link-server/dist from
+          # build's stash); this installs the native better-sqlite3 module its runtime needs.
+          name: Install link-server dependencies
+          command: pnpm --filter @coasys/link-server install
+      - run:
+          name: Run identity integration tests (identity-store, three executors)
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-main-identity 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 30m
+      - run:
+          name: Collect logs on failure
+          when: always
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            shopt -s nullglob
+            for ad4m_dir in tests/js/tst-tmp/agents/*/ad4m; do
+              agent_id="$(basename "$(dirname "$ad4m_dir")")"
+              mkdir -p "$TEST_ARTIFACTS/$agent_id"
+              cp -r "$ad4m_dir/logs" "$TEST_ARTIFACTS/$agent_id/" 2>/dev/null || true
+            done
+      - store_artifacts:
+          when: always
+          path: test-artifacts
           destination: test-logs
 
   # Multi-node suites that need Holochain: links syncing between executors
@@ -514,26 +1412,26 @@ jobs:
       - run:
           name: Run multi-node Holochain integration tests (Alice + Bob)
           command: |
-            mkdir -p /tmp/test-artifacts
+            mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
-            cd ./tests/js && pnpm run test-main-multi-node-holochain 2>&1 | tee /tmp/test-artifacts/mocha.log
+            cd ./tests/js && pnpm run test-main-multi-node-holochain 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
           no_output_timeout: 30m
       - run:
           name: Collect logs on failure
           when: always
           command: |
-            mkdir -p /tmp/test-artifacts
+            mkdir -p "${TEST_ARTIFACTS:?}"
             shopt -s nullglob
             for ad4m_dir in tests/js/tst-tmp/agents/*/ad4m; do
               agent_id="$(basename "$(dirname "$ad4m_dir")")"
-              mkdir -p "/tmp/test-artifacts/$agent_id"
-              cp -r "$ad4m_dir/logs" "/tmp/test-artifacts/$agent_id/" 2>/dev/null || true
-              cp -r "$ad4m_dir/holochain" "/tmp/test-artifacts/$agent_id/" 2>/dev/null || true
+              mkdir -p "$TEST_ARTIFACTS/$agent_id"
+              cp -r "$ad4m_dir/logs" "$TEST_ARTIFACTS/$agent_id/" 2>/dev/null || true
+              cp -r "$ad4m_dir/holochain" "$TEST_ARTIFACTS/$agent_id/" 2>/dev/null || true
             done
-            lsof -i -P -n 2>/dev/null | grep LISTEN > /tmp/test-artifacts/listening-ports.txt || true
+            lsof -i -P -n 2>/dev/null | grep LISTEN > "$TEST_ARTIFACTS/listening-ports.txt" || true
       - store_artifacts:
           when: always
-          path: /tmp/test-artifacts
+          path: test-artifacts
           destination: test-logs
 
   integration-tests-multi-user-simple:
@@ -546,6 +1444,7 @@ jobs:
           command: cd ./tests/js && ./test-multi-user-with-setup.sh
           no_output_timeout: 30m
 
+  # On dev pushes only (the workflow's branch filter).
   integration-tests-email-verification:
     machine: true
     resource_class: coasys/marvin-light
@@ -556,7 +1455,10 @@ jobs:
           name: Run email-verification integration tests (local)
           command: cd ./tests/js && ./email-verification-test-with-setup.sh --local
           no_output_timeout: 30m
+      - dev_red_report:
+          workflow: build-and-test
 
+  # On dev pushes only (the workflow's branch filter).
   integration-tests-mcp:
     machine: true
     resource_class: coasys/marvin-light
@@ -567,6 +1469,8 @@ jobs:
           name: Run MCP integration tests (local)
           command: cd ./tests/js && pnpm install && pnpm run test-mcp
           no_output_timeout: 30m
+      - dev_red_report:
+          workflow: build-and-test
 
   integration-tests-model:
     machine: true
@@ -584,9 +1488,12 @@ jobs:
           no_output_timeout: 30m
 
   # Runs everything gated by #[ignore = "llm-e2e"] (Rust) or LLM_E2E=1 (JS).
-  # These hit Marvin's local Ollama; too slow + occasionally flaky for
-  # per-push CI, so they run once nightly against `dev` via a scheduled
-  # pipeline (`run-nightly-llm: true`).
+  # The suites prompt staging's llama-server (llama-qwen27b.service on
+  # :12460). This job does not start a server and does not load a model:
+  # the GPU already holds that one. Embeddings stay on Ollama's
+  # nomic-embed-text. Too slow + occasionally flaky for per-push CI, so
+  # they run once nightly against `dev` via a scheduled pipeline
+  # (`run-nightly-llm: true`).
   #
   # The exception is `anthropic_e2e`, which calls api.anthropic.com and
   # costs real money on every run. It reads `ANTHROPIC_API_KEY`
@@ -595,6 +1502,17 @@ jobs:
   llm-e2e:
     machine: true
     resource_class: coasys/marvin
+    environment:
+      INTERPRETATION_E2E_BASE_URL: http://127.0.0.1:12460/v1
+      INTERPRETATION_E2E_MODEL: qwen3.8-27b-ud-q4_k_m
+      INTERPRETATION_E2E_ENDPOINT_KIND: LLAMA_SERVER
+      # Under the server's one 65536-token slot. The chat template and the
+      # server's reasoning budget sit on top of what a request sends.
+      INTERPRETATION_E2E_MAX_NUM_CTX: "57344"
+      # One completion may wait behind staging on that slot, then generate.
+      INTERPRETATION_E2E_REQUEST_TIMEOUT_SECS: "900"
+      INTERPRETATION_EMBED_BASE_URL: http://127.0.0.1:11434/v1
+      INTERPRETATION_EMBED_MODEL: nomic-embed-text
     steps:
       # Skip-if-unchanged: only run the expensive suite when dev has moved
       # since the last successful nightly. `circleci-agent step halt` ends
@@ -624,24 +1542,89 @@ jobs:
             else
               echo "dev @ $CIRCLE_SHA1, last tested $LAST_SHA — proceeding"
             fi
+      # Staging's llama-qwen27b.service is already running. This job does
+      # not start it, stop it, or load another model.
+      - run:
+          name: Preflight staging llama-server
+          command: |
+            set -euo pipefail
+            BASE="${INTERPRETATION_E2E_BASE_URL:?INTERPRETATION_E2E_BASE_URL is unset}"
+            MODEL="${INTERPRETATION_E2E_MODEL:?INTERPRETATION_E2E_MODEL is unset}"
+            ROOT="${BASE%/v1}"
+            ROOT="${ROOT%/}"
+            echo "Checking llama-server at ${ROOT} for model ${MODEL}"
+            if ! HEALTH=$(curl -sfL --max-time 10 "${ROOT}/health"); then
+              echo "llama-server is not healthy at ${ROOT}/health."
+              echo "The llm-e2e job uses staging's already-running llama-qwen27b.service and does not start a server."
+              echo "Repair that unit before rerunning. This job will not load another model."
+              exit 1
+            fi
+            echo "health: ${HEALTH}"
+            if ! MODELS=$(curl -sfL --max-time 15 "${ROOT}/v1/models"); then
+              echo "GET ${ROOT}/v1/models failed."
+              echo "llama-qwen27b.service should be serving ${MODEL}. This job does not start a server."
+              exit 1
+            fi
+            if ! echo "$MODELS" | jq -e --arg m "$MODEL" '[(.data // [])[]?.id, (.models // [])[]?.id] | index($m) != null' >/dev/null; then
+              echo "llama-server at ${ROOT} does not list model alias ${MODEL}."
+              echo "Expected the alias served by llama-qwen27b.service. This job does not start a server or load a model."
+              echo "Models response:"
+              echo "$MODELS"
+              exit 1
+            fi
+            echo "llama-server lists ${MODEL}"
+            if ! TAGS=$(curl -sfL --max-time 10 "http://127.0.0.1:11434/api/tags"); then
+              echo "Ollama at :11434 did not answer /api/tags."
+              echo "Embeddings (nomic-embed-text) stay on Ollama. The LLM does not. This job does not pull models."
+              exit 1
+            fi
+            if ! echo "$TAGS" | jq -e '[.models[]?.name] | any(. == "nomic-embed-text" or . == "nomic-embed-text:latest" or startswith("nomic-embed-text:"))' >/dev/null; then
+              echo "Ollama at :11434 does not list nomic-embed-text."
+              echo "The semantic-dedup e2e needs that embedding model. This job does not pull models."
+              exit 1
+            fi
+            echo "Ollama lists nomic-embed-text"
       # Build here: this pipeline has no `build` job, and the stash of an
       # older `build` for this SHA may already be deleted.
       - setup_integration_test_environment:
           build_binaries: true
+      # Perf history: each suite writes raw logs to $PERF_RESULTS_DIR/raw/<suite>.*
+      # (libtest-timer for the Rust tests, PERF_MOCHA_LOG for mocha) and each
+      # step's output to <suite>.log: the executor logs every prompt there
+      # ("prompt done"/"prompt failed" with its latency). perf_finish turns them
+      # into metrics with scripts/perf/llm-e2e-results.mjs.
+      - perf_setup
       - run:
           name: Rust LLM-E2E (interpretation + harness + flow-context suites)
+          # The tests log at warn; the AI service's info lines carry each prompt.
           command: |
+            set -o pipefail
+            export RUST_LOG="warn,rust_executor::ai_service=info"
             cd rust-executor && cargo test --release --lib -- \
               perspectives::interpretation_e2e \
               perspectives::interpretation_harness_e2e \
               perspectives::flow_context::real_llm_e2e \
               ai_service::providers::anthropic_e2e \
-              --ignored --test-threads=1 --nocapture
+              --ignored --test-threads=1 --nocapture 2>&1 \
+              | tee "$PERF_RESULTS_DIR/raw/rust.log" \
+              | node ../scripts/perf/libtest-timer.mjs "$PERF_RESULTS_DIR/raw/rust.libtest.json"
           no_output_timeout: 60m
       - run:
           name: JS LLM-E2E (auto-processor + interpretation suites)
           command: |
-            cd ./tests/js && LLM_E2E=1 pnpm run test-model
+            set -o pipefail
+            export PERF_MOCHA_LOG="$PERF_RESULTS_DIR/raw/js_model.mocha.jsonl"
+            cd ./tests/js && LLM_E2E=1 pnpm run test-model 2>&1 \
+              | tee "$PERF_RESULTS_DIR/raw/js_model.log"
+          no_output_timeout: 60m
+      - run:
+          name: JS LLM-E2E (auto-processor multi-user)
+          # Not under tests/model/, so `test-model` does not pick it up.
+          # prepare-test publishes perspective-diff-sync. Bob joins that
+          # neighbourhood so he can write Alice's perspective; a private
+          # one is owner-scoped. The integration step prepares again.
+          command: |
+            cd ./tests/js && pnpm run prepare-test && LLM_E2E=1 pnpm exec ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/auto-processor-multi-user.test.ts
           no_output_timeout: 60m
       - run:
           name: JS LLM-E2E (integration — includes auto-processor-neighbourhood)
@@ -649,8 +1632,418 @@ jobs:
           # integration-tests-multi-node-holochain job does. Bare
           # `test-integration` needs the publishing agent in tst-tmp/.
           command: |
-            cd ./tests/js && LLM_E2E=1 pnpm run test-main-multi-node-holochain
+            set -o pipefail
+            export PERF_MOCHA_LOG="$PERF_RESULTS_DIR/raw/js_integration.mocha.jsonl"
+            cd ./tests/js && LLM_E2E=1 pnpm run test-main-multi-node-holochain 2>&1 \
+              | tee "$PERF_RESULTS_DIR/raw/js_integration.log"
           no_output_timeout: 60m
+      - perf_finish:
+          job: llm-e2e
+          collect:
+            - run:
+                # The suites' model (their default when INTERPRETATION_E2E_MODEL is
+                # unset): another model is another series, never compared.
+                name: Perf history - llm-e2e results from the raw logs
+                when: always
+                command: |
+                  if [ ! -d "${PERF_RESULTS_DIR:-}" ]; then exit 0; fi
+                  node scripts/perf/llm-e2e-results.mjs --dir "$PERF_RESULTS_DIR/raw" \
+                    --model "${INTERPRETATION_E2E_MODEL:-qwen3.8-27b-48k}" \
+                    --out "$PERF_RESULTS_DIR/llm-e2e.json"
+
+  # Wind tunnel across executors: cascade, the two-executor session (T21)
+  # and network baselines, over Holochain. Several scenarios sleep on
+  # purpose (30s media/RTT, 35s TTL). That is a nightly measurement, not a
+  # merge check, so this job is only in `nightly-llm-e2e`; the single-executor
+  # calls run in `integration-tests-sfu-e2e` (every PR unless all its files are on the
+  # job's skip list, and every dev push; its timing scenarios nightly). It builds its
+  # own binaries: that pipeline has no `build` job, and `build` deletes stashes older
+  # than 12 hours.
+  integration-tests-sfu:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - setup_integration_test_environment:
+          build_binaries: true
+      - run:
+          # T21 runs calls in real neighbourhoods, so it needs the test languages published.
+          name: Prepare the test languages
+          command: cd ./tests/js && pnpm run prepare-test
+      - perf_setup
+      - run:
+          # Each scenario writes its numbers to $PERF_RESULTS_DIR/sfu-<id>.json
+          # (tests/js/helpers/sfu/perf.ts); the step adds the suite's own time.
+          name: Run SFU wind tunnel tests
+          command: |
+            start=$(date +%s%3N)
+            status=0
+            (cd ./tests/js && pnpm run test-sfu) || status=$?
+            jq -n --argjson ms "$(( $(date +%s%3N) - start ))" \
+              '{metrics: [{metric: "sfu.suite.duration_ms", value: $ms, unit: "ms", better: "lower"}]}' \
+              > "$PERF_RESULTS_DIR/sfu-suite.json"
+            exit "$status"
+          no_output_timeout: 30m
+      - perf_finish:
+          job: integration-tests-sfu
+      - run:
+          name: Collect logs on failure
+          when: on_fail
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            cp -r /tmp/ad4m-sfu-test-* "$TEST_ARTIFACTS/" 2>/dev/null || true
+      - store_artifacts:
+          when: on_fail
+          path: test-artifacts
+          destination: sfu-test-logs
+
+  # Agent harness scenarios (tests/agent-harness): A2 provision & connect, A4
+  # waker and A5 mocked A/V loop, each route in its own Docker pod (executor +
+  # mock LLM + the real OpenClaw / Hermes / Sovereign harness). Nightly only:
+  # the harness images are third-party and large, and a run takes tens of
+  # minutes. Like integration-tests-sfu it builds its own binaries, then wraps
+  # them in a thin executor image. Sovereign needs a privately built image and
+  # skips here; every OpenClaw and Hermes route is required, so a failure or a
+  # skip (e.g. an image that cannot be pulled) fails the job.
+  # It needs Docker on the runner host; no resource class provides that by
+  # itself (.circleci/AGENTS.md), so the first check fails before the build.
+  integration-tests-agent-harness:
+    machine: true
+    resource_class: coasys/marvin
+    environment:
+      AD4M_EXEC_IMAGE: ad4m-agent-harness-executor:nightly
+      AGENT_HARNESS_REQUIRED: a2/external-native,a2/external-plugin,a2/managed,a2/hermes,a4/openclaw,a4/hermes,a5/hermes,a5/openclaw
+    steps:
+      - run:
+          name: Clear results and artifacts from earlier runs on this host
+          command: rm -rf /tmp/agent-harness-results /tmp/agent-harness-artifacts
+      - run:
+          name: Check Docker
+          command: |
+            if ! command -v docker >/dev/null 2>&1; then
+              problem="no docker command on PATH"
+            elif ! server="$(docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs')"; then
+              problem="docker is installed, but this user cannot use the Docker daemon"
+            else
+              echo "$server"
+              exit 0
+            fi
+            echo "ERROR: $problem. Runner host $(hostname), user $(id -un), resource class coasys/marvin." >&2
+            echo "The runner owner must give this user a working Docker Engine (.circleci/AGENTS.md, Runner hosts)." >&2
+            exit 1
+      - setup_integration_test_environment:
+          build_binaries: true
+      - run:
+          name: Build the executor image from this commit's binaries
+          command: bash tests/agent-harness/interop/executor/build-image.sh
+      - run:
+          name: Install, typecheck and unit-test the agent harness
+          command: cd tests/agent-harness && pnpm install --ignore-workspace --frozen-lockfile && pnpm run build && pnpm test
+      - run:
+          name: Run agent harness scenarios
+          command: |
+            cd tests/agent-harness && ./node_modules/.bin/tsx src/main.ts --results-dir /tmp/agent-harness-results
+          no_output_timeout: 30m
+      - run:
+          name: Remove this run's harness images
+          when: always
+          command: docker image rm "$AD4M_EXEC_IMAGE" ad4m-agent-harness-openclaw-node:local ad4m-agent-harness-mockllm:local >/dev/null 2>&1 || true
+      - run:
+          name: Collect results and pod logs on failure
+          when: on_fail
+          command: |
+            mkdir -p /tmp/agent-harness-artifacts
+            cp -r /tmp/agent-harness-results/agent-harness /tmp/agent-harness-artifacts/ 2>/dev/null || true
+      - store_artifacts:
+          when: on_fail
+          path: /tmp/agent-harness-artifacts
+          destination: agent-harness
+
+  # The Coasys product path in WE, end to end, on this commit: a space, a call, its
+  # transcript, extraction into the social DNA's classes, and the flows on what was found
+  # (WE apps/we-web/tests/live/coasys-spaces/, `test:spaces`). The suite lives in WE because
+  # it drives WE's UI; this job runs it with this commit's executor and SDK, so the client
+  # and the executor are one commit and a failure has one owner. WE comes from the `we-ref`
+  # parameter (default dev). Nightly only, in `nightly-llm-e2e`.
+  #
+  # The shell steps are in scripts/coasys-spaces.sh, which also runs by hand (`all`):
+  # - the executor published on this host for the commit (the `build` job's publish step),
+  #   checked against its manifest; a build only when there is none;
+  # - core and connect built and packed, and WE's ad4m pin (root pnpm.overrides) pointed at
+  #   the two tarballs; WE installs with its own pnpm (its packageManager, pnpm 10);
+  # - we-web built with WE_SEED=seeds/coasys.seed.json, then `test:spaces` in the real tier:
+  #   Whisper in the executor, extraction on staging's llama-server (127.0.0.1:12460,
+  #   model qwen3.8-27b-ud-q4_k_m). This job does not start that server and does not
+  #   load a model. A completion may wait on its one slot, behind staging.
+  # It halts green when this ad4m commit and the WE commit `we-ref` names already passed
+  # here: the pipeline fires several times a night, and WE moves on its own, so either repo
+  # moving runs it again. The record is a file on the runner host (no API token).
+  # Playwright's Chromium: the debian13 builds and browsers path of integration-tests-sfu-browsers.
+  coasys-spaces:
+    machine: true
+    resource_class: coasys/marvin
+    environment:
+      PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
+      PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
+      WE_REF: << pipeline.parameters.we-ref >>
+      COASYS_SPACES_TIER: real
+      # Staging's llama-server (systemd user unit llama-qwen27b). Already running;
+      # this job does not start it, stop it, or load another model.
+      COASYS_SPACES_LLM_BASE_URL: http://127.0.0.1:12460/v1
+      COASYS_SPACES_LLM_MODEL: qwen3.8-27b-ud-q4_k_m
+      # Empty: do not make an Ollama /api/create variant. llama-server's slot is
+      # already 98304 tokens, and /api/create is not that server.
+      COASYS_SPACES_LLM_NUM_CTX: ""
+      # WE#468's real tier (apps/we-web/e2e/coasys-spaces/models.mjs realLlm)
+      # reads these and sends them on ai.addEndpoint / ai.addModel. Unset, the
+      # harness registers OPEN_AI_COMPATIBLE with the executor's defaults.
+      # LLAMA_SERVER is what turns thinking off. native tools stay on so the
+      # Qwen parser is not handed a prompt-injected tool list. 900s covers a
+      # few minutes queued on the one slot. 90112 is the 98304 window minus 8192.
+      COASYS_SPACES_LLM_ENDPOINT_KIND: LLAMA_SERVER
+      COASYS_SPACES_LLM_NATIVE_TOOLS: "true"
+      COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS: "900"
+      COASYS_SPACES_LLM_MAX_NUM_CTX: "90112"
+      # Its own directory, which preflight empties; one coasys-spaces runs at a time (serial
+      # group nightly-llm).
+      COASYS_SPACES_ARTIFACTS: /tmp/coasys-spaces-artifacts
+    steps:
+      - fix_workdir
+      - checkout
+      - setup_env
+      - run:
+          name: Skip if this ad4m commit and this WE commit already passed
+          command: |
+            rc=0
+            bash scripts/coasys-spaces.sh preflight || rc=$?
+            if [ "$rc" = 10 ]; then
+              circleci-agent step halt
+              exit 0
+            fi
+            exit "$rc"
+      - run:
+          # Before any build: a missing server fails in seconds. GET /v1/models
+          # is llama-server's listing; the hint is the user unit, not an ollama pull.
+          name: Check that llama-server answers and lists the model
+          command: bash scripts/coasys-spaces.sh llm-check
+      - run:
+          name: Get the executor for this commit (published, else build)
+          command: bash scripts/coasys-spaces.sh executor
+          no_output_timeout: 30m
+      - run:
+          name: Build and pack core and connect
+          command: bash scripts/coasys-spaces.sh sdk
+          no_output_timeout: 20m
+      - run:
+          name: Clone WE at we-ref and install it with this commit's SDK
+          command: bash scripts/coasys-spaces.sh we
+          no_output_timeout: 20m
+      - run:
+          # Usually a no-op: integration-tests-sfu-browsers installs the same libraries nightly.
+          name: Install Chromium's system libraries
+          command: |
+            ./tests/js/scripts/install-browser-deps.sh
+      - run:
+          name: Build we-web with the Coasys seed
+          command: bash scripts/coasys-spaces.sh build-web
+          no_output_timeout: 20m
+      - run:
+          # Model calls share staging's one llama-server slot and may wait a few
+          # minutes in the queue, then generate. The suite prints a wait line
+          # each minute, so this bound is silence, not the length of a call.
+          # The per-call limit is COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS (900),
+          # which the harness sets on the endpoint. The executor default is 600s.
+          name: Run the coasys-spaces suite (WE test:spaces)
+          command: bash scripts/coasys-spaces.sh test
+          no_output_timeout: 60m
+      - run:
+          name: Record this commit pair as passed
+          command: bash scripts/coasys-spaces.sh record
+      - store_artifacts:
+          when: always
+          path: /tmp/coasys-spaces-artifacts
+          destination: coasys-spaces
+
+  # How the Feed behaves in a space with a million messages, on this commit's executor: WE web
+  # opens the space in Chromium, and the job measures the newest page (cold, then warm), the
+  # older page a scroll loads, the executor's model query under those loads, the executor's
+  # CPU over the loads (with the auto-processor WE registers for the space), its RSS, and the
+  # seeding itself (WE apps/we-web/e2e/feed-scale/, `test:feed-scale`).
+  # No model and no GPU. Nightly only, in `nightly-llm-e2e`, in a serial group of its own.
+  #
+  # The shell steps are in scripts/feed-scale.sh, which also runs by hand (`all`). The
+  # executor, SDK, WE and we-web steps are coasys-spaces.sh's, run in this job's work dir.
+  # The suite seeds by `runtime.importData` of a file of signed links, keeps its data off /tmp (a
+  # tmpfs on this host), and writes metrics.json; `perf` hands that to scripts/perf/record
+  # and lets scripts/perf/check judge it against the history, by the `feed-scale` rules in
+  # scripts/perf/thresholds.json. The job halts green when this
+  # ad4m commit, the WE commit and the size were already measured here.
+  feed-scale:
+    machine: true
+    resource_class: coasys/marvin
+    environment:
+      PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
+      PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
+      WE_REF: << pipeline.parameters.we-ref >>
+      # Not /tmp: a million messages make a data dir of tens of GB. preflight empties it.
+      FEED_SCALE_ARTIFACTS: /home/marvin/.cache/ad4m-ci/feed-scale/artifacts
+      # A run needs 40 GB (FEED_SCALE_MIN_FREE_GB); free_disk frees stale CI data first and
+      # fails at the start, not after the build.
+      CI_MIN_FREE_GB: "40"
+      # The record's `pipeline` field (scripts/perf/record reads it from here only).
+      PERF_PIPELINE_NUMBER: << pipeline.number >>
+    steps:
+      - fix_workdir
+      - checkout
+      - setup_env
+      - run:
+          name: Skip if this ad4m commit, this WE commit and this size were already measured
+          command: |
+            rc=0
+            bash scripts/feed-scale.sh preflight || rc=$?
+            if [ "$rc" = 10 ]; then
+              circleci-agent step halt
+              exit 0
+            fi
+            exit "$rc"
+      - run:
+          name: Get the executor for this commit (published, else build)
+          command: bash scripts/feed-scale.sh executor
+          no_output_timeout: 30m
+      - run:
+          name: Build and pack core and connect
+          command: bash scripts/feed-scale.sh sdk
+          no_output_timeout: 20m
+      - run:
+          name: Clone WE at we-ref and install it with this commit's SDK
+          command: bash scripts/feed-scale.sh we
+          no_output_timeout: 20m
+      - run:
+          name: Install Chromium's system libraries
+          command: |
+            ./tests/js/scripts/install-browser-deps.sh
+      - run:
+          name: Build we-web
+          command: bash scripts/feed-scale.sh build-web
+          no_output_timeout: 20m
+      # add_ssh_keys takes no `when: always`, so this cannot go between the suite and
+      # perf steps: a failed suite would skip it and the run's record would not push.
+      - perf_history_key
+      - run:
+          # The seed logs every 1%; one page load at a million may wait several minutes.
+          name: Run the feed-scale suite (WE test:feed-scale)
+          command: bash scripts/feed-scale.sh test
+          no_output_timeout: 60m
+      - run:
+          # A failed run is recorded too (as failed), and only a passed one is judged.
+          name: Record the numbers in the performance history and check them
+          when: always
+          command: bash scripts/feed-scale.sh perf
+      - run:
+          name: Record this commit pair and size as measured
+          command: bash scripts/feed-scale.sh record
+      - run:
+          # A stopped or timed-out suite can leave the executor, a browser or its tens
+          # of GB behind.
+          name: Stop what the run left and empty the data dir
+          when: always
+          command: bash scripts/feed-scale.sh cleanup
+      - store_artifacts:
+          when: always
+          path: /home/marvin/.cache/ad4m-ci/feed-scale/artifacts
+          destination: feed-scale
+      - perf_history_cleanup:
+          job: feed-scale
+      - run:
+          name: Summary
+          when: always
+          command: bash scripts/feed-scale.sh summary
+
+  # How the work of ONE executor grows with the number of agents it holds: multi-user mode,
+  # without Holochain, at 10, 20, 50 and 100 agents (tests/js/tests/agent-scale.test.ts). Each
+  # count runs on a fresh executor and data dir: onboarding, a sign-in of all agents at once,
+  # writes, reads, events, one shared neighbourhood (local link language), 30 s idle and a
+  # restart; RSS and threads are sampled every second. Every metric is recorded per count
+  # (`params: {agents: N}`) with its growth from 10 to 100, and scripts/perf/check judges it by
+  # the `agent-scale` rules in scripts/perf/thresholds.json. The test fails only on a functional
+  # error; a metric that scales poorly is flagged in its table, not failed. Nightly only, in
+  # `nightly-llm-e2e`, in a serial group of its own. It builds its own binaries: that pipeline has
+  # no `build` job.
+  agent-scale:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - setup_integration_test_environment:
+          local: true
+          build_binaries: true
+      - run:
+          name: Prepare the local test languages
+          command: cd ./tests/js && pnpm run prepare-test-local
+      - perf_setup
+      - run:
+          # The test writes $PERF_RESULTS_DIR/agent-scale.json and prints its table.
+          name: Run the agent-scale wind tunnel
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test:agent-scale 2>&1 | tee "$TEST_ARTIFACTS/agent-scale.log"
+          no_output_timeout: 40m
+      - perf_finish:
+          job: agent-scale
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: agent-scale-logs
+
+  # How the server link language and the link server hold up as a room grows
+  # (tests/js/tests/link-scale.test.ts): two executors in multi-user mode, no Holochain, one
+  # link server, over loopback and over the throttling proxy's `wan` profile. Per profile and
+  # room size (1000, 5000, 20000 links): publish, join (key, first query, all links, a small
+  # call's latency), small commits, an offline catch-up; then a ramp of diffs for the largest
+  # the other executor holds in time (`max_received_diff_links`; expects coasys/ad4m#2043's
+  # batched commits); then a large room (LINK_SCALE_LARGE, 100000 links, loopback, three
+  # executors: join, restart, catch-up, peak memory, language directory size). First the link
+  # server's large-room bench. Metrics carry `params: {links, profile}` (the large room adds
+  # `member`); scripts/perf/check judges them by the
+  # `link-scale` rules in scripts/perf/thresholds.json. The test fails only on a functional
+  # error (a link that never arrives, no key, a commit retried without end, a ramp step that
+  # hangs, an executor that exits, a language directory of 1 MB or more). Nightly only, in
+  # `nightly-llm-e2e`, in a serial group of its own; it builds its own binaries.
+  link-scale:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - setup_integration_test_environment:
+          local: true
+          build_binaries: true
+      - run:
+          # link-server/dist comes from build_adam (build-libs builds it); this installs the
+          # native better-sqlite3 module its runtime needs.
+          name: Install link-server dependencies
+          command: pnpm --filter @coasys/link-server install
+      - run:
+          name: Prepare the local test languages
+          command: cd ./tests/js && pnpm run prepare-test-local
+      - perf_setup
+      - run:
+          # Writes $PERF_RESULTS_DIR/link-server-bench.json.
+          name: Run the link server's large-room bench
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./link-server && pnpm run bench 2>&1 | tee "$TEST_ARTIFACTS/link-server-bench.log"
+      - run:
+          # The proxy's timing test, then the wind tunnel; it writes $PERF_RESULTS_DIR/link-scale.json.
+          name: Run the link-scale wind tunnel
+          command: |
+            set -o pipefail
+            cd ./tests/js && LINK_SCALE_LARGE=100000 pnpm run test:link-scale 2>&1 | tee "$TEST_ARTIFACTS/link-scale.log"
+          no_output_timeout: 60m
+      - perf_finish:
+          job: link-scale
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: link-scale-logs
 
   integration-tests-cli:
     machine: true
@@ -676,6 +2069,7 @@ jobs:
     steps:
       - fix_workdir
       - checkout
+      - draft_gate
       - run:
           name: Install dependencies
           working_directory: plugins/ad4m
@@ -722,6 +2116,7 @@ jobs:
     steps:
       - fix_workdir
       - checkout
+      - draft_gate
       - run:
           name: shellcheck deploy/staging
           command: |
@@ -732,11 +2127,18 @@ jobs:
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             # -x follows `source`d files, so a sourced helper is checked too.
             "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh
+            # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
+            "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh
             rm -rf "$dir"
       - run:
           name: update.sh test
           # Stubbed build and systemd; see the job comment above.
           command: deploy/staging/test/update.test.sh
+      - run:
+          name: docker AI env test
+          # docker/ai-env.sh against a fake executor: the AD4M_AI_* variables register
+          # the endpoints, models and defaults they name, once.
+          command: bash docker/ai-env.test.sh
 
 workflows:
   version: 2
@@ -752,13 +2154,26 @@ workflows:
       - clippy:
           requires:
             - build
+      - publish-executor:
+          requires:
+            - build
       - rust-tests:
+          requires:
+            - build
+      - rust-client-tests:
           requires:
             - build
       - integration-tests-js:
           requires:
             - build
+      # On a PR unless every changed file is on its skip list (the job's path gate).
+      - integration-tests-sfu-e2e:
+          requires:
+            - build
       - integration-tests-multi-node-server-link:
+          requires:
+            - build
+      - integration-tests-identity:
           requires:
             - build
       - integration-tests-multi-node-holochain:
@@ -770,16 +2185,32 @@ workflows:
       - integration-tests-email-verification:
           requires:
             - build
+          filters:
+            branches:
+              only: dev
       - integration-tests-mcp:
           requires:
             - build
+          filters:
+            branches:
+              only: dev
       - integration-tests-model:
           requires:
             - build
 
-  # Nightly against `dev`. Fired by a CircleCI *scheduled pipeline*
-  # (visible under Project → Triggers), not by in-config cron.
-  # Same resource class (Marvin) so Ollama is local.
+  # Nightly against `dev`. An API trigger (or a Project Trigger) sets
+  # `run-nightly-llm`. In-config cron does not reach this project.
+  # Same resource class (Marvin). llm-e2e and coasys-spaces both prompt
+  # staging's llama-server, which already holds the GPU, and neither loads
+  # a model. llm-e2e's embeddings stay on Ollama (:11434). The agent harness
+  # uses its own mock LLM. feed-scale, agent-scale, link-scale and the timing tests need no model.
+  # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces, the agent harness,
+  # feed-scale, agent-scale, link-scale and the two timing jobs start together and do not build on
+  # each other's result: one failing must not skip the others. More than one trigger may fire
+  # this pipeline on a night (nightly-trigger.yml, a CircleCI trigger, a manual run) on one host.
+  # Each job has its own serial group, so a second trigger waits instead of
+  # sharing ports, DIDs and the GPU with the first. llm-e2e and coasys-spaces
+  # share one group (`nightly-llm`) so they do not run at once on that one slot.
   nightly-llm-e2e:
     when: << pipeline.parameters.run-nightly-llm >>
     jobs:
@@ -787,3 +2218,30 @@ workflows:
           # Provides `CIRCLECI_API_TOKEN` for the skip-if-unchanged preflight.
           context:
             - nightly-llm-e2e
+          serial-group: << pipeline.project.slug >>/nightly-llm
+      - integration-tests-sfu:
+          serial-group: << pipeline.project.slug >>/nightly-sfu
+      - integration-tests-sfu-browsers:
+          serial-group: << pipeline.project.slug >>/nightly-sfu-browsers
+      - integration-tests-sfu-capacity:
+          serial-group: << pipeline.project.slug >>/nightly-sfu-capacity
+      - coasys-spaces:
+          serial-group: << pipeline.project.slug >>/nightly-llm
+      - integration-tests-agent-harness:
+          serial-group: << pipeline.project.slug >>/nightly-agent-harness
+      - feed-scale:
+          serial-group: << pipeline.project.slug >>/nightly-feed-scale
+      - agent-scale:
+          serial-group: << pipeline.project.slug >>/nightly-agent-scale
+      - link-scale:
+          serial-group: << pipeline.project.slug >>/nightly-link-scale
+      # The timed parts the PR jobs rust-tests and integration-tests-sfu-e2e leave out.
+      # A red run opens or comments the GitHub issue "dev red: <job>" (dev_red_report).
+      - rust-tests-timing:
+          serial-group: << pipeline.project.slug >>/nightly-rust-tests-timing
+      - integration-tests-sfu-e2e:
+          name: integration-tests-sfu-e2e-timing
+          set: timing
+          build_binaries: true
+          workflow: nightly-llm-e2e
+          serial-group: << pipeline.project.slug >>/nightly-sfu-e2e-timing

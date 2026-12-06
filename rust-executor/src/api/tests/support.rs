@@ -2,19 +2,15 @@
 
 use std::sync::Arc;
 
-use crate::agent::capabilities::ALL_CAPABILITY;
 use crate::types::RequestContext;
 
 pub(crate) fn admin_ctx() -> Arc<RequestContext> {
-    Arc::new(RequestContext {
-        capabilities: Ok(vec![ALL_CAPABILITY.clone()]),
-        auto_permit_cap_requests: false,
-        auth_token: String::new(),
-        is_admin_credential: true,
-        user_email: None,
-        user_did: None,
-        cancel_token: None,
-    })
+    Arc::new(RequestContext::operator_for_test())
+}
+
+/// `admin_ctx()` on the WS RPC connection `connection_id`.
+pub(crate) fn admin_conn_ctx(connection_id: &str) -> Arc<RequestContext> {
+    Arc::new(RequestContext::operator_for_test().on_connection(connection_id))
 }
 
 /// Unregisters the fixture perspective when the test ends (also on panic).
@@ -30,7 +26,7 @@ impl Drop for Registered {
 pub(crate) async fn registered_perspective(classes: &[(&str, &str)]) -> Registered {
     let (perspective, _shapes, _ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(classes).await;
-    let uuid = perspective.persisted.lock().await.uuid.clone();
+    let uuid = perspective.persisted.load().uuid.clone();
     crate::perspectives::register_perspective(uuid.clone(), perspective);
     Registered(uuid)
 }

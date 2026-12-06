@@ -1,5 +1,12 @@
+// AI: not in the web executor (wasm32).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod agent_session;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod agent_session_tests;
 pub mod auto_processor;
 pub(crate) mod content_address;
+pub(crate) mod fallback_sync;
 pub(crate) mod flow_classes;
 pub(crate) mod flow_context;
 pub(crate) mod flow_evaluator;
@@ -11,45 +18,53 @@ mod flow_instance_e2e;
 pub(crate) mod flow_semantic_check;
 pub(crate) mod flow_spawn;
 pub(crate) mod hardwired_class;
+pub(crate) mod hosted_status;
+pub(crate) mod ingest;
+pub mod instances;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod interpretation;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod interpretation_e2e;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod interpretation_harness_e2e;
 // `pub(crate)` so test modules outside `perspectives` (e.g. the MCP flow
 // tools, which read flow state through the same loaders) can seed a real
 // `PerspectiveInstance` instead of duplicating the setup. Still `#[cfg(test)]`,
 // so it never reaches a release build.
 #[cfg(test)]
+mod ingest_proof_tests;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod interpretation_test_support;
 pub mod memory_diagnostics;
 pub mod migration;
 pub mod model_query;
+pub(crate) mod monotonic;
 pub mod ordering;
 pub mod perspective_instance;
 #[cfg(test)]
 mod read_back_round_trip_tests;
 pub mod sdna;
 pub mod shacl_parser;
-pub mod shacl_to_prolog;
 pub mod sparql_store;
 pub mod subject_classes_of;
 pub mod utils;
+pub(crate) mod write_log;
 use crate::types::{
-    LinkQuery, LinkStatus, NeighbourhoodSignalFilter, PerspectiveExpression, PerspectiveHandle,
-    PerspectiveRemovedWithOwner, PerspectiveState, PerspectiveWithOwner,
+    LinkQuery, LinkStatus, NeighbourhoodSignalFilter, PerspectiveEvent, PerspectiveExpression,
+    PerspectiveHandle, PerspectiveRemovedEvent, PerspectiveState,
 };
 use lazy_static::lazy_static;
 use perspective_instance::PerspectiveInstance;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::RwLock;
 
-use crate::db::Ad4mDb;
-use crate::pubsub::{
-    get_global_pubsub, get_global_pubsub_sync, NEIGHBOURHOOD_SIGNAL_TOPIC, PERSPECTIVE_ADDED_TOPIC,
-    PERSPECTIVE_REMOVED_TOPIC, PERSPECTIVE_UPDATED_TOPIC,
-};
+use crate::events::{Audience, Event, Topic};
+use crate::pubsub::get_global_pubsub_sync;
 use crate::types::{LinkExpression, PerspectiveDiff};
 
 lazy_static! {
@@ -59,6 +74,33 @@ lazy_static! {
     /// Cache mapping link_language address → PerspectiveHandle for fast signal routing
     static ref LINK_LANG_TO_PERSPECTIVE_HANDLE: RwLock<HashMap<String, PerspectiveHandle>> =
         RwLock::new(HashMap::new());
+}
+
+#[cfg(test)]
+type RoutingCacheWriteHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test seam: `register_link_language_perspective` runs this right before
+    /// it writes the routing cache, so a test can run a concurrent handle
+    /// change at exactly that point. Set per task, so only the task under test
+    /// runs it.
+    static BEFORE_ROUTING_CACHE_WRITE: RoutingCacheWriteHook;
+}
+
+/// Test seam: [`sweep_link_metadata`] fails for the perspectives named here,
+/// so a test can see what startup does when the sweep fails.
+#[cfg(test)]
+static FAIL_METADATA_SWEEP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Remove the links in the store's metadata vocabulary that `p`'s store holds
+/// (see [`sparql_store::SparqlStore::purge_link_metadata_links`]).
+fn sweep_link_metadata(p: &PerspectiveInstance) -> Result<usize, anyhow::Error> {
+    #[cfg(test)]
+    if FAIL_METADATA_SWEEP.lock().unwrap().contains(&p.uuid) {
+        return Err(anyhow::anyhow!("induced metadata-vocabulary sweep failure"));
+    }
+    p.sparql_store.purge_link_metadata_links()
 }
 
 /// Set the application data path for perspective storage
@@ -89,12 +131,33 @@ pub struct SerializedPerspective {
     pub links: Vec<LinkExpression>,
 }
 
-pub fn initialize_from_db() {
-    let handles = Ad4mDb::global_instance()
-        .lock()
-        .expect("Couldn't get write lock on Ad4mDb")
-        .as_ref()
-        .expect("Ad4mDb not initialized")
+/// Set once the start-up has opened every perspective in the database (`open_at_start`).
+static OPENED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// Opens every perspective in the database at start-up and marks them opened once all the
+/// tasks have ended, whether each opened or not (see [`opened`]).
+pub fn open_at_start() {
+    let tasks = initialize_from_db();
+    crate::rt::spawn(async move {
+        for task in tasks {
+            let _ = task.await;
+        }
+        OPENED.send_replace(true);
+    });
+}
+
+/// Waits until the start-up has opened the perspectives in the database (`open_at_start`).
+pub async fn opened() {
+    let mut opened = OPENED.subscribe();
+    let _ = opened.wait_for(|opened| *opened).await;
+}
+
+/// Open every perspective in the database, each in its own task. Returns the
+/// tasks, so a test can wait for them.
+pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
+    let mut tasks = Vec::new();
+    let handles = crate::db_backend::db_backend()
         .get_all_perspectives()
         .expect("Couldn't get perspectives from db");
 
@@ -114,7 +177,7 @@ pub fn initialize_from_db() {
         }
 
         // Spawn async task to initialize perspective
-        tokio::spawn(async move {
+        tasks.push(crate::rt::spawn(async move {
             let p = PerspectiveInstance::new(handle_clone.clone(), None);
 
             // Run literal:// → literal: URI migration (idempotent)
@@ -132,6 +195,34 @@ pub fn initialize_from_db() {
                 }
                 Ok(_) => {} // Already migrated or nothing to migrate
                 Err(e) => log::warn!("Migration check for {}: {}", handle_clone.uuid, e),
+            }
+
+            // A store written before it refused links in its metadata
+            // vocabulary may hold some (#1564): remove them. A perspective
+            // whose store could not be swept does not open, so nothing reads
+            // provenance from it; the next start tries again.
+            match sweep_link_metadata(&p) {
+                Ok(0) => {}
+                Ok(removed) => log::warn!(
+                    "Removed {} link(s) in the metadata vocabulary from perspective {}",
+                    removed,
+                    handle_clone.uuid
+                ),
+                Err(e) => {
+                    log::error!(
+                        "Not opening perspective {}: its metadata-vocabulary sweep failed: {}",
+                        handle_clone.uuid,
+                        e
+                    );
+                    return;
+                }
+            }
+
+            // Links stored before verdicts keep their validity as a verdict (idempotent).
+            match p.sparql_store.migrate_link_verdicts() {
+                Ok(0) => {}
+                Ok(n) => log::info!("Gave {n} stored links of {} a verdict", handle_clone.uuid),
+                Err(e) => log::warn!("Verdict migration for {}: {}", handle_clone.uuid, e),
             }
 
             // No named-graph → reifier migration. The named-graph storage model
@@ -209,10 +300,11 @@ pub fn initialize_from_db() {
 
             if should_start_tasks {
                 // Start background tasks
-                tokio::spawn(p.start_background_tasks());
+                crate::rt::spawn(p.start_background_tasks());
             }
-        });
+        }));
     }
+    tasks
 }
 
 pub async fn add_perspective(
@@ -226,11 +318,7 @@ pub async fn add_perspective(
         ));
     }
 
-    Ad4mDb::global_instance()
-        .lock()
-        .expect("Couldn't get write lock on Ad4mDb")
-        .as_ref()
-        .expect("Ad4mDb not initialized")
+    crate::db_backend::db_backend()
         .add_perspective(&handle)
         .map_err(|e| e.to_string())?;
 
@@ -254,47 +342,97 @@ pub async fn add_perspective(
     }
 
     let p = PerspectiveInstance::new(handle.clone(), created_from_join);
-    tokio::spawn(p.clone().start_background_tasks());
+    crate::rt::spawn(p.clone().start_background_tasks());
 
     {
         let mut perspectives = PERSPECTIVES.write().unwrap();
         perspectives.insert(handle.uuid.clone(), RwLock::new(p));
     }
 
-    // Publish one event per owner so each user gets their own notification
-    let pubsub = get_global_pubsub().await;
-    let owners_list = handle.owners.as_ref().filter(|o| !o.is_empty());
-
-    if let Some(owners) = owners_list {
-        for owner in owners {
-            let perspective_with_owner = PerspectiveWithOwner {
-                perspective_uuid: handle.uuid.clone(),
-                perspective: handle.clone(),
-                owner: owner.clone(),
-            };
-            pubsub
-                .publish(
-                    &PERSPECTIVE_ADDED_TOPIC,
-                    &serde_json::to_string(&perspective_with_owner).unwrap(),
-                )
-                .await;
-        }
-    } else {
-        // For perspectives without explicit owners (main agent), publish with main agent DID
-        let main_agent_did = crate::agent::did();
-        let perspective_with_owner = PerspectiveWithOwner {
+    publish_list_event(
+        Topic::PerspectiveAdded,
+        event_recipients(&handle),
+        PerspectiveEvent {
             perspective_uuid: handle.uuid.clone(),
             perspective: handle.clone(),
-            owner: main_agent_did,
-        };
-        pubsub
-            .publish(
-                &PERSPECTIVE_ADDED_TOPIC,
-                &serde_json::to_string(&perspective_with_owner).unwrap(),
-            )
+        },
+    );
+    Ok(())
+}
+
+/// The DIDs that receive a perspective's events: its owners, or the main agent for an
+/// unowned perspective (the rule of `helpers::can_access_perspective`). Read from the
+/// handle when the event is published. Empty while the main agent has no DID.
+pub(crate) fn event_recipients(handle: &PerspectiveHandle) -> Vec<String> {
+    match handle.owners.as_ref().filter(|owners| !owners.is_empty()) {
+        Some(owners) => owners.clone(),
+        None => crate::agent::did_for_context(&crate::agent::AgentContext::main_agent())
+            .ok()
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Publishes one `topic` event with `payload` to the sessions of every DID in `owners` (a
+/// perspective's [`event_recipients`]): one event per audience, not one per owner.
+pub(crate) fn publish_to_owners(topic: Topic, owners: Vec<String>, payload: impl Serialize) {
+    get_global_pubsub_sync().publish_event(Event::new(topic, Audience::Dids(owners), payload));
+}
+
+/// Publishes a perspective list event (`perspective-added`, `-updated`, `-removed`) to the
+/// owners and to the operator: `perspective.all` lists every perspective to the operator, so
+/// the operator must hear every change to that list. Link and state events use
+/// [`publish_to_owners`].
+fn publish_list_event(topic: Topic, owners: Vec<String>, payload: impl Serialize) {
+    get_global_pubsub_sync().publish_event(Event::new(
+        topic,
+        Audience::DidsAndOperator(owners),
+        payload,
+    ));
+}
+
+/// End every live query the RPC connection `connection_id` opened.
+pub async fn dispose_connection_subscriptions(connection_id: &str) {
+    for perspective in all_perspectives() {
+        perspective
+            .dispose_connection_subscriptions(connection_id)
             .await;
     }
-    Ok(())
+}
+
+/// Which stored links a re-check judges again.
+#[derive(Clone, Debug)]
+pub enum Recheck {
+    /// The links these `did:key` DIDs signed (their key's verdict changed).
+    Signers(std::collections::BTreeSet<String>),
+    /// The links stored as `cantCheck`.
+    CantCheck,
+    /// The links stored with a person: every link whose verdict came from its signer's key log,
+    /// whether or not the key map holds that log now. After the re-check's receiver lagged,
+    /// since a lost change may belong to a log the map's bound dropped.
+    Logged,
+}
+
+/// Judges the links of `scope` again in every perspective, from the key map, and rewrites
+/// those whose verdict or person changed. `false` when a perspective's re-check failed (a
+/// store error): the caller runs the scope again later, since nothing else revisits a valid
+/// link whose signer's verdict changed.
+pub async fn recheck_links(scope: &Recheck) -> bool {
+    let mut all = true;
+    for perspective in all_perspectives() {
+        match perspective.recheck_links(scope).await {
+            Ok(0) => {}
+            Ok(changed) => log::info!(
+                "identity: {changed} links of perspective {} have a new verdict",
+                perspective.persisted.load().uuid
+            ),
+            Err(e) => {
+                all = false;
+                log::warn!("identity: re-check of links failed: {e}")
+            }
+        }
+    }
+    all
 }
 
 pub fn all_perspectives() -> Vec<PerspectiveInstance> {
@@ -337,84 +475,64 @@ pub fn get_perspective(uuid: &str) -> Option<PerspectiveInstance> {
         })
 }
 
-pub async fn update_perspective(handle: &PerspectiveHandle) -> Result<(), String> {
-    {
-        if PERSPECTIVES.read().unwrap().get(&handle.uuid).is_none() {
-            return Err(format!("Perspective with uuid {} not found", &handle.uuid));
-        }
-
-        let instance = PERSPECTIVES
-            .read()
-            .unwrap()
-            .get(&handle.uuid)
-            .unwrap()
-            .read()
-            .unwrap()
-            .clone();
-
-        instance.update_from_handle(handle.clone()).await;
-
-        Ad4mDb::with_global_instance(|db| {
-            db.update_perspective(handle).map_err(|e| e.to_string())
-        })?;
-
-        // Update the signal routing cache if this perspective has a link language.
-        // Without this, the cached PerspectiveHandle retains a stale owners list,
-        // causing signals (especially broadcasts) to not be delivered to owners
-        // added after the cache was first populated (e.g. managed users joining
-        // an existing neighbourhood).
-        if let Some(nh) = &handle.neighbourhood {
-            register_link_language_perspective(nh.data.link_language.clone(), handle.clone());
-        }
-    }
-
-    // Publish one event per owner so each user gets their own notification
-    let pubsub = get_global_pubsub().await;
-    let owners_list = handle.owners.as_ref().filter(|o| !o.is_empty());
-
-    if let Some(owners) = owners_list {
-        for owner in owners {
-            let perspective_with_owner = PerspectiveWithOwner {
-                perspective_uuid: handle.uuid.clone(),
-                perspective: handle.clone(),
-                owner: owner.clone(),
+/// Applies `change` to a perspective's handle under the instance's lock, then
+/// persists and announces the result. It is the only way to change a handle: a
+/// change that wrote back a whole copy overwrote a concurrent one (users joining
+/// one neighbourhood at once lost owners; a join wrote back over the state the
+/// link language's install had just set).
+pub async fn update_perspective_with(
+    uuid: &str,
+    change: impl FnOnce(&mut PerspectiveHandle),
+) -> Result<PerspectiveHandle, String> {
+    let instance =
+        get_perspective(uuid).ok_or_else(|| format!("Perspective with uuid {} not found", uuid))?;
+    let mut language_changed = false;
+    let result = instance
+        .persisted
+        .update(|persisted| {
+            let link_language = |h: &PerspectiveHandle| {
+                h.neighbourhood
+                    .as_ref()
+                    .map(|nh| nh.data.link_language.clone())
             };
-            pubsub
-                .publish(
-                    &PERSPECTIVE_UPDATED_TOPIC,
-                    &serde_json::to_string(&perspective_with_owner).unwrap(),
-                )
-                .await;
-        }
-    } else {
-        // For perspectives without explicit owners (main agent), publish with main agent DID
-        let main_agent_did = crate::agent::did();
-        let perspective_with_owner = PerspectiveWithOwner {
+            let before = link_language(persisted);
+            change(persisted);
+            language_changed = link_language(persisted) != before;
+            crate::db_backend::db_backend()
+                .update_perspective(persisted)
+                .map_err(|e| e.to_string())?;
+            // Keep the DB and routing cache writes serialized with handle writes.
+            // A removed perspective's change must not put its entry back after
+            // `remove_perspective` cleared it.
+            let torn_down = instance.is_teardown.load(Ordering::Acquire);
+            if let (Some(nh), false) = (&persisted.neighbourhood, torn_down) {
+                register_link_language_perspective(
+                    nh.data.link_language.clone(),
+                    persisted.clone(),
+                );
+            }
+            Ok::<_, String>(persisted.clone())
+        })
+        .await;
+    // Wake only after the new snapshot is visible, including on a DB error:
+    // historically the in-memory change survives a failed DB write.
+    if language_changed {
+        instance.link_language_changed();
+    }
+    let handle = result?;
+
+    publish_list_event(
+        Topic::PerspectiveUpdated,
+        event_recipients(&handle),
+        PerspectiveEvent {
             perspective_uuid: handle.uuid.clone(),
             perspective: handle.clone(),
-            owner: main_agent_did,
-        };
-        pubsub
-            .publish(
-                &PERSPECTIVE_UPDATED_TOPIC,
-                &serde_json::to_string(&perspective_with_owner).unwrap(),
-            )
-            .await;
-    }
-    Ok(())
+        },
+    );
+    Ok(handle)
 }
 
 pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
-    if let Err(e) = Ad4mDb::global_instance()
-        .lock()
-        .expect("Couldn't get write lock on Ad4mDb")
-        .as_ref()
-        .expect("Ad4mDb not initialized")
-        .remove_perspective(uuid)
-    {
-        log::error!("Error removing perspective from db: {}", e);
-    }
-
     let removed_instance = {
         let mut perspectives = PERSPECTIVES.write().unwrap();
         perspectives
@@ -422,24 +540,40 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
             .and_then(|instance_lock| instance_lock.into_inner().ok())
     };
 
+    // Torn down BEFORE the rows are deleted. A flow pass still running holds
+    // a clone of this instance, and every flow-bookkeeping write checks the
+    // flag under the DB lock this delete takes (`FlowReplicaState::record_pass`).
+    // So such a write either lands before the delete and is removed with
+    // the rest, or sees the flag and writes nothing. Deleting first let it
+    // write after the delete, leaving rows for a perspective that is gone.
     if let Some(ref instance) = removed_instance {
         instance.teardown_background_tasks().await;
+    }
 
+    if let Err(e) = crate::db_backend::db_backend().remove_perspective(uuid) {
+        log::error!("Error removing perspective from db: {}", e);
+    }
+
+    if let Some(ref instance) = removed_instance {
         // Drop any link-language -> perspective cache entries that
         // pointed at this uuid. Without this, the cache keeps a
         // stale PerspectiveHandle forever; the slow-path fallback
-        // self-heals for the async lookup but `publish_telepresence_signal_sync`
+        // self-heals for the async lookup but the fast path
         // in handle_telepresence_signal_from_link_language uses the
         // cached handle DIRECTLY without verifying get_perspective
         // still returns Some, so signals would keep flowing for a
         // removed perspective until the cache entry was overwritten.
-        {
-            let handle_snapshot = instance.persisted.lock().await.clone();
-            if let Some(nh) = &handle_snapshot.neighbourhood {
-                let mut cache = LINK_LANG_TO_PERSPECTIVE_HANDLE.write().unwrap();
-                cache.remove(&nh.data.link_language);
-            }
-        }
+        // Taken as a handle write, so a change already writing finishes (and
+        // registers its entry) first; later ones see the teardown flag.
+        instance
+            .persisted
+            .update(|handle| {
+                if let Some(nh) = &handle.neighbourhood {
+                    let mut cache = LINK_LANG_TO_PERSPECTIVE_HANDLE.write().unwrap();
+                    cache.remove(&nh.data.link_language);
+                }
+            })
+            .await;
 
         // Clean up the per-perspective SPARQL (Oxigraph/RocksDB) directory
         if let Some(data_path) = get_app_data_path() {
@@ -459,38 +593,32 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
             }
         }
 
-        // Publish one removal event per owner so each user gets their own notification
-        let handle = instance.persisted.lock().await.clone();
-        let pubsub = get_global_pubsub().await;
-        if let Some(owners) = &handle.owners {
-            for owner in owners {
-                let removed_with_owner = PerspectiveRemovedWithOwner {
-                    perspective_uuid: uuid.to_string(),
-                    uuid: uuid.to_string(),
-                    owner: owner.clone(),
-                };
-                pubsub
-                    .publish(
-                        &PERSPECTIVE_REMOVED_TOPIC,
-                        &serde_json::to_string(&removed_with_owner).unwrap(),
-                    )
-                    .await;
-            }
-        }
+        let recipients = event_recipients(&instance.persisted.snapshot());
+        publish_list_event(
+            Topic::PerspectiveRemoved,
+            recipients,
+            PerspectiveRemovedEvent {
+                perspective_uuid: uuid.to_string(),
+                uuid: uuid.to_string(),
+            },
+        );
     }
 
     removed_instance
 }
 
 pub fn handle_perspective_diff_from_link_language(diff: PerspectiveDiff, language_address: String) {
-    tokio::spawn(handle_perspective_diff_from_link_language_impl(
-        diff,
-        language_address,
-    ));
+    crate::languages::language_runtime_handle::spawn_host_task(
+        handle_perspective_diff_from_link_language_impl(diff, language_address),
+    );
 }
 
 /// Register a mapping from link_language address to PerspectiveHandle for fast signal routing
 pub fn register_link_language_perspective(language_address: String, handle: PerspectiveHandle) {
+    #[cfg(test)]
+    if let Ok(hook) = BEFORE_ROUTING_CACHE_WRITE.try_with(|hook| hook.clone()) {
+        hook();
+    }
     LINK_LANG_TO_PERSPECTIVE_HANDLE
         .write()
         .unwrap()
@@ -498,7 +626,7 @@ pub fn register_link_language_perspective(language_address: String, handle: Pers
 }
 
 /// Look up PerspectiveHandle by link language address from cache
-fn cached_perspective_handle(language_address: &str) -> Option<PerspectiveHandle> {
+pub(crate) fn cached_perspective_handle(language_address: &str) -> Option<PerspectiveHandle> {
     LINK_LANG_TO_PERSPECTIVE_HANDLE
         .read()
         .unwrap()
@@ -522,14 +650,27 @@ async fn perspective_by_link_language(language_address: String) -> Option<Perspe
         .map(|lock| lock.read().unwrap().clone())
         .collect::<Vec<_>>();
     for perspective in perspectives.into_iter() {
-        let handle = perspective.persisted.lock().await.clone();
-
-        if let Some(nh) = &handle.neighbourhood {
-            if nh.data.link_language == language_address {
-                // Populate cache for future lookups
-                register_link_language_perspective(language_address, handle);
-                return Some(perspective);
-            }
+        let matches = perspective
+            .persisted
+            .update(|handle| {
+                if perspective.is_teardown.load(Ordering::Acquire) {
+                    return false;
+                }
+                if let Some(nh) = &handle.neighbourhood {
+                    if nh.data.link_language == language_address {
+                        // Serialize cache fills with handle updates, so an old copy cannot win.
+                        register_link_language_perspective(
+                            language_address.clone(),
+                            handle.clone(),
+                        );
+                        return true;
+                    }
+                }
+                false
+            })
+            .await;
+        if matches {
+            return Some(perspective);
         }
     }
     None
@@ -559,10 +700,9 @@ pub fn handle_sync_state_changed_from_link_language(
     state: PerspectiveState,
     language_address: String,
 ) {
-    tokio::spawn(handle_sync_state_changed_from_link_language_impl(
-        state,
-        language_address,
-    ));
+    crate::languages::language_runtime_handle::spawn_host_task(
+        handle_sync_state_changed_from_link_language_impl(state, language_address),
+    );
 }
 
 pub async fn handle_sync_state_changed_from_link_language_impl(
@@ -588,10 +728,12 @@ pub fn handle_telepresence_signal_from_link_language(
     // delay spawned tasks by seconds when the executor is busy with Deno operations.
     if let Some(handle) = cached_perspective_handle(&language_address) {
         signal.verify_signatures();
-        publish_telepresence_signal_sync(handle, signal, recipient_did);
+        publish_telepresence_signal(handle, signal, recipient_did);
     } else {
-        // Slow path: need to look up perspective by language address
-        tokio::spawn(handle_telepresence_signal_from_link_language_impl(
+        // Slow path: need to look up perspective by language address. Not
+        // `spawn_host_task`: a signal must not wait behind the language's diff ingests,
+        // and signals need no order.
+        crate::rt::spawn(handle_telepresence_signal_from_link_language_impl(
             signal,
             language_address,
             recipient_did,
@@ -599,102 +741,56 @@ pub fn handle_telepresence_signal_from_link_language(
     }
 }
 
-/// Publish a telepresence signal to PubSub for delivery to REST subscribers
-pub(crate) async fn publish_telepresence_signal(
+/// The `signal` event that carries `signal` on `handle` to the sessions of `recipient`. The
+/// payload names the recipient.
+pub(crate) fn signal_event(
     handle: PerspectiveHandle,
     signal: PerspectiveExpression,
-    recipient_did: Option<String>,
-) {
-    if let Some(recipient) = recipient_did {
-        get_global_pubsub()
-            .await
-            .publish(
-                &NEIGHBOURHOOD_SIGNAL_TOPIC,
-                &serde_json::to_string(&NeighbourhoodSignalFilter {
-                    perspective_uuid: handle.uuid.clone(),
-                    perspective: handle,
-                    signal,
-                    recipient: Some(recipient),
-                })
-                .unwrap(),
-            )
-            .await;
-    } else if let Some(owners) = handle.owners.as_ref().filter(|o| !o.is_empty()) {
-        for owner_did in owners {
-            get_global_pubsub()
-                .await
-                .publish(
-                    &NEIGHBOURHOOD_SIGNAL_TOPIC,
-                    &serde_json::to_string(&NeighbourhoodSignalFilter {
-                        perspective_uuid: handle.uuid.clone(),
-                        perspective: handle.clone(),
-                        signal: signal.clone(),
-                        recipient: Some(owner_did.clone()),
-                    })
-                    .unwrap(),
-                )
-                .await;
-        }
-    } else {
-        get_global_pubsub()
-            .await
-            .publish(
-                &NEIGHBOURHOOD_SIGNAL_TOPIC,
-                &serde_json::to_string(&NeighbourhoodSignalFilter {
-                    perspective_uuid: handle.uuid.clone(),
-                    perspective: handle,
-                    signal,
-                    recipient: None,
-                })
-                .unwrap(),
-            )
-            .await;
-    }
+    recipient: String,
+) -> Event {
+    let audience = Audience::Dids(vec![recipient.clone()]);
+    let payload = NeighbourhoodSignalFilter {
+        perspective_uuid: handle.uuid.clone(),
+        perspective: handle,
+        signal,
+        recipient: Some(recipient),
+    };
+    Event::new(Topic::NeighbourhoodSignal, audience, payload)
 }
 
-/// Synchronous version of publish_telepresence_signal for use in Deno op context
-/// where tokio::spawn tasks get delayed by Tokio scheduler contention.
-fn publish_telepresence_signal_sync(
+/// Publishes a telepresence signal from the link language: to `recipient_did`, or else once
+/// to each of the perspective's [`event_recipients`] (its owners, or the main agent for an
+/// unowned perspective), each copy naming that DID as `recipient`. Never to every session.
+/// A `recipient_did` that is not one of those recipients gets nothing: a link language or a
+/// peer may not address a local DID that does not own the perspective.
+pub(crate) fn publish_telepresence_signal(
     handle: PerspectiveHandle,
     signal: PerspectiveExpression,
     recipient_did: Option<String>,
 ) {
-    let pubsub = get_global_pubsub_sync();
-    if let Some(recipient) = recipient_did {
-        pubsub.publish_sync(
-            &NEIGHBOURHOOD_SIGNAL_TOPIC,
-            &serde_json::to_string(&NeighbourhoodSignalFilter {
-                perspective_uuid: handle.uuid.clone(),
-                perspective: handle,
-                signal,
-                recipient: Some(recipient),
-            })
-            .unwrap(),
-        );
-    } else if let Some(owners) = &handle.owners {
-        for owner_did in owners {
-            pubsub.publish_sync(
-                &NEIGHBOURHOOD_SIGNAL_TOPIC,
-                &serde_json::to_string(&NeighbourhoodSignalFilter {
-                    perspective_uuid: handle.uuid.clone(),
-                    perspective: handle.clone(),
-                    signal: signal.clone(),
-                    recipient: Some(owner_did.clone()),
-                })
-                .unwrap(),
+    // A signal from a member this executor does not host ends an "every
+    // member local" verdict, so the next broadcast reaches that member.
+    // Only a verified author counts: the language names the author, and a
+    // sighting holds the policy at mesh until the executor restarts.
+    if let (Some(url), Some(true)) = (&handle.shared_url, signal.proof.valid) {
+        crate::sfu::config_store::saw_member(url, &signal.author);
+    }
+    let audience = event_recipients(&handle);
+    let recipients = match recipient_did {
+        Some(recipient) if audience.contains(&recipient) => vec![recipient],
+        Some(recipient) => {
+            log::debug!(
+                "Dropping telepresence signal for {} on perspective {}: not one of its recipients",
+                recipient,
+                handle.uuid
             );
+            return;
         }
-    } else {
-        pubsub.publish_sync(
-            &NEIGHBOURHOOD_SIGNAL_TOPIC,
-            &serde_json::to_string(&NeighbourhoodSignalFilter {
-                perspective_uuid: handle.uuid.clone(),
-                perspective: handle,
-                signal,
-                recipient: None,
-            })
-            .unwrap(),
-        );
+        None => audience,
+    };
+    let pubsub = get_global_pubsub_sync();
+    for recipient in recipients {
+        pubsub.publish_event(signal_event(handle.clone(), signal.clone(), recipient));
     }
 }
 
@@ -713,7 +809,7 @@ pub async fn handle_telepresence_signal_from_link_language_impl(
 pub async fn export_perspective(uuid: &str) -> Result<SerializedPerspective, String> {
     let perspective =
         get_perspective(uuid).ok_or_else(|| format!("Perspective not found: {}", uuid))?;
-    let handle = perspective.persisted.lock().await.clone();
+    let handle = perspective.persisted.snapshot();
 
     let decorated_links = perspective
         .get_links(&LinkQuery::default())
@@ -758,11 +854,16 @@ pub async fn import_perspective(
         })
         .collect();
 
+    // The proofs arrive with the file: the links are judged as a peer's are,
+    // not as this executor's own write.
     perspective
-        .persist_link_diff(&crate::types::PerspectiveDiff {
-            additions,
-            removals: vec![],
-        })
+        .persist_link_diff(
+            &crate::types::PerspectiveDiff {
+                additions,
+                removals: vec![],
+            },
+            false,
+        )
         .await
         .map_err(|e| format!("Failed to persist link diff to SPARQL store: {}", e))?;
 
@@ -772,6 +873,7 @@ pub async fn import_perspective(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Ad4mDb;
     use crate::types::{ExpressionProof, Link};
     use chrono::Utc;
 
@@ -825,19 +927,19 @@ mod tests {
             .await
             .expect("Failed to find perspective by uuid");
         assert_eq!(
-            p1.persisted.lock().await.name,
+            p1.persisted.load().name,
             Some("Test Perspective 1".to_string())
         );
 
-        let mut handle_updated = handle1.clone();
-        handle_updated.name = Some("Test Perspective 1 Updated".to_string());
-        update_perspective(&handle_updated)
-            .await
-            .expect("Failed to update perspective");
+        update_perspective_with(&handle1.uuid, |h| {
+            h.name = Some("Test Perspective 1 Updated".to_string())
+        })
+        .await
+        .expect("Failed to update perspective");
 
         let p1_updated = get_perspective(&handle1.uuid).unwrap();
         assert_eq!(
-            p1_updated.persisted.lock().await.name,
+            p1_updated.persisted.load().name,
             Some("Test Perspective 1 Updated".to_string())
         );
 
@@ -847,7 +949,7 @@ mod tests {
             .await
             .expect("Failed to find perspective by uuid");
         assert_eq!(
-            p1_updated_from_all.persisted.lock().await.name,
+            p1_updated_from_all.persisted.load().name,
             Some("Test Perspective 1 Updated".to_string())
         );
 
@@ -883,6 +985,7 @@ mod tests {
             proof: ExpressionProof {
                 key: "test-key".to_string(),
                 signature: "test-signature".to_string(),
+                anchor: None,
             },
             status: Some(LinkStatus::Local),
         };
@@ -934,6 +1037,272 @@ mod tests {
         assert_eq!(imported_links[0].proof.signature, test_link.proof.signature);
 
         remove_perspective(&handle.uuid).await;
+    }
+
+    /// A flow pass that is still running when its perspective is removed
+    /// must not leave bookkeeping rows behind (Marvin, #1425). The removal
+    /// tears the perspective down before it can delete anything, so a pass
+    /// that writes after the delete sees the flag and writes nothing.
+    ///
+    /// The DB lock is held on another thread so the removal stops at its
+    /// delete; the flag must already be set by then. Before the fix the
+    /// removal waited on that lock first, with the perspective still live.
+    ///
+    /// The removal runs on its own thread and runtime, and this thread
+    /// polls with a blocking sleep, so the perspective's background tasks
+    /// (spawned on this runtime) cannot interleave with the window.
+    #[tokio::test]
+    async fn removal_tears_down_before_it_deletes_flow_rows() {
+        use crate::perspectives::flow_instance::replica_state::FlowReplicaState;
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        setup();
+        let handle = PerspectiveHandle::new_from_name("teardown order".to_string());
+        add_perspective(handle.clone(), None)
+            .await
+            .expect("add perspective");
+        // What a running pass holds: a clone sharing the teardown flag.
+        let in_flight = get_perspective(&handle.uuid).expect("perspective");
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let db = Ad4mDb::global_instance();
+            let _guard = db.lock().expect("db lock");
+            locked_tx.send(()).expect("signal locked");
+            // Returns on release or when the test drops the sender.
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().expect("holder took the lock");
+
+        let uuid = handle.uuid.clone();
+        let removal = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(remove_perspective(&uuid))
+                .is_some()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !in_flight.is_teardown.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let torn_down_before_delete = in_flight.is_teardown.load(Ordering::Acquire);
+        drop(release_tx);
+        holder.join().expect("holder thread");
+        assert!(
+            removal.join().expect("removal thread"),
+            "the perspective was removed"
+        );
+        assert!(
+            torn_down_before_delete,
+            "the removal must tear the perspective down before it deletes its rows"
+        );
+
+        // The in-flight pass now records, after the delete.
+        let recorded = FlowReplicaState::record_pass(
+            &handle.uuid,
+            "did:key:alice",
+            "ad4m://flow/instance/1",
+            Some("open"),
+            &["ad4m://flow/proposal/1".to_string()],
+            &in_flight.is_teardown,
+        )
+        .expect("record_pass");
+        assert_eq!(recorded, None, "nothing is written");
+        assert!(
+            FlowReplicaState::states(&handle.uuid, "did:key:alice", None)
+                .expect("states")
+                .is_empty(),
+            "no row outlives the perspective"
+        );
+        assert!(!FlowReplicaState::is_fired(
+            &handle.uuid,
+            "did:key:alice",
+            "ad4m://flow/proposal/1"
+        )
+        .expect("is_fired"));
+    }
+
+    /// A neighbourhood perspective on `link_language`, owned by `owners`.
+    /// Registered without background tasks: the link language's install would
+    /// write the routing cache too.
+    fn neighbourhood_perspective(
+        link_language: &str,
+        owners: Option<Vec<String>>,
+    ) -> PerspectiveInstance {
+        let mut handle = PerspectiveHandle::new_from_name(link_language.to_string());
+        handle.owners = owners;
+        handle.neighbourhood = Some(crate::types::DecoratedNeighbourhoodExpression {
+            data: crate::types::domain::Neighbourhood {
+                link_language: link_language.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        crate::db_backend::db_backend()
+            .add_perspective(&handle)
+            .unwrap();
+        register_perspective(
+            handle.uuid.clone(),
+            PerspectiveInstance::new(handle.clone(), None),
+        );
+        get_perspective(&handle.uuid).unwrap()
+    }
+
+    /// A hook for the task under test, plus a second task that adds the owner
+    /// `did:test:b` through `update_perspective_with` once the hook starts it.
+    /// The hook runs where the task under test writes the routing cache. If
+    /// that task no longer holds the handle lock there, the hook waits until
+    /// the second change has finished, cache write included, so the first
+    /// task's cache write comes last. If it still holds the lock, the second
+    /// change waits for that lock and the hook returns at once.
+    fn add_b_at_the_cache_write(
+        instance: &PerspectiveInstance,
+    ) -> (RoutingCacheWriteHook, tokio::task::JoinHandle<()>) {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let start_b = Arc::new(Notify::new());
+        let b_done = Arc::new(Notify::new());
+        let b = tokio::spawn({
+            let (uuid, start_b, b_done) = (instance.uuid.clone(), start_b.clone(), b_done.clone());
+            async move {
+                start_b.notified().await;
+                update_perspective_with(&uuid, |h| h.add_owner("did:test:b"))
+                    .await
+                    .unwrap();
+                b_done.notify_one();
+            }
+        });
+        let instance = instance.clone();
+        let hook: RoutingCacheWriteHook = Arc::new(move || {
+            let lock_released = instance.persisted.try_hold_writer().is_some();
+            start_b.notify_one();
+            if lock_released {
+                let b_done = b_done.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(b_done.notified())
+                });
+            }
+        });
+        (hook, b)
+    }
+
+    /// The owners in the routing cache for `link_language`; removes the cache
+    /// entry and the perspective so later tests start clean.
+    fn cached_owners_and_clean_up(link_language: &str, uuid: &str) -> Vec<String> {
+        let cached = cached_perspective_handle(link_language);
+        LINK_LANG_TO_PERSPECTIVE_HANDLE
+            .write()
+            .unwrap()
+            .remove(link_language);
+        unregister_perspective(uuid);
+        cached.and_then(|h| h.owners).unwrap_or_default()
+    }
+
+    /// Two concurrent changes to a neighbourhood's handle: the routing cache
+    /// must end with both. A's cache write coming after B's would put back A's
+    /// older copy, and B would get no broadcast signals.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_handle_changes_keep_every_owner_in_the_routing_cache() {
+        setup();
+        let link_language = "routing-cache-concurrent-changes";
+        let instance = neighbourhood_perspective(link_language, None);
+        let (hook, b) = add_b_at_the_cache_write(&instance);
+
+        BEFORE_ROUTING_CACHE_WRITE
+            .scope(
+                hook,
+                update_perspective_with(&instance.uuid, |h| h.add_owner("did:test:a")),
+            )
+            .await
+            .unwrap();
+        b.await.unwrap();
+
+        let owners = cached_owners_and_clean_up(link_language, &instance.uuid);
+        assert!(owners.contains(&"did:test:a".to_string()), "{owners:?}");
+        assert!(
+            owners.contains(&"did:test:b".to_string()),
+            "the routing cache lost B: {owners:?}"
+        );
+    }
+
+    /// A signal lookup that fills the routing cache on a miss, while a handle
+    /// change adds an owner: the lookup's copy must not replace the newer one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routing_cache_miss_does_not_overwrite_a_concurrent_owner() {
+        setup();
+        let link_language = "routing-cache-miss-during-change";
+        let instance =
+            neighbourhood_perspective(link_language, Some(vec!["did:test:a".to_string()]));
+        let (hook, b) = add_b_at_the_cache_write(&instance);
+
+        let found = BEFORE_ROUTING_CACHE_WRITE
+            .scope(
+                hook,
+                perspective_by_link_language(link_language.to_string()),
+            )
+            .await;
+        b.await.unwrap();
+
+        let owners = cached_owners_and_clean_up(link_language, &instance.uuid);
+        assert_eq!(found.map(|p| p.uuid), Some(instance.uuid.clone()));
+        assert!(
+            owners.contains(&"did:test:b".to_string()),
+            "the routing cache lost B: {owners:?}"
+        );
+    }
+
+    /// A change still writing when the perspective is removed must not leave
+    /// the removed handle in the routing cache: the signal fast path uses the
+    /// cached handle without checking the perspective still exists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_a_perspective_during_a_change_leaves_no_routing_cache_entry() {
+        setup();
+        let link_language = "routing-cache-remove-during-change";
+        let instance = neighbourhood_perspective(link_language, None);
+        let uuid = instance.uuid.clone();
+
+        let writer = instance.persisted.hold_writer().await;
+        let change = tokio::spawn({
+            let uuid = uuid.clone();
+            async move { update_perspective_with(&uuid, |h| h.add_owner("did:test:b")).await }
+        });
+        // The change has found the instance and waits for the handle's writer lock.
+        let queued = |n| {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                instance.persisted.writers_queued(n),
+            )
+        };
+        queued(1)
+            .await
+            .expect("the change never queued for the writer lock");
+        let removal = tokio::spawn({
+            let uuid = uuid.clone();
+            async move { remove_perspective(&uuid).await }
+        });
+        // The removal's cache cleanup waits behind it, so the two overlap.
+        queued(2)
+            .await
+            .expect("the removal never queued for the writer lock");
+        drop(writer);
+        change.await.unwrap().unwrap();
+        assert!(removal.await.unwrap().is_some());
+
+        let cached = cached_perspective_handle(link_language);
+        LINK_LANG_TO_PERSPECTIVE_HANDLE
+            .write()
+            .unwrap()
+            .remove(link_language);
+        assert!(
+            cached.is_none(),
+            "the routing cache kept the removed perspective"
+        );
     }
 
     // Migration tests have been moved to src/perspectives/migration.rs

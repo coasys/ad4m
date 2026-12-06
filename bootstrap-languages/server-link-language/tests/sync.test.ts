@@ -1,65 +1,25 @@
 /**
- * Tests for src/sync.ts — most importantly applyInboundWireDiff, the
- * single choke point that MUST call emitDiff for every inbound diff
- * (see the "CRITICAL TRAP" note in src/sync.ts and the task brief: 7 of
- * 13 existing link languages got this wrong).
+ * Tests for src/sync.ts: the single inbound path, which MUST call emitDiff
+ * for every inbound link (see the "CRITICAL RULE" note in src/sync.ts), must
+ * apply each log entry once and in order, and must not lose a link it cannot
+ * decrypt yet. The language holds no link: the tests check what reaches the
+ * executor (`executorView`, the emitted diffs replayed) against what the room
+ * holds (`FakeLinkServer.live`).
  */
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import type { RoomConfig, StorageAdapter, Transport, TransportResponse } from "../src/adapters.js";
+import type { RoomConfig } from "../src/adapters.js";
 import { initAdapters, resetAdapters } from "../src/adapters.js";
 import * as store from "../src/store.js";
 import * as syncModule from "../src/sync.js";
-import { encryptLinkForWire, generateRoomKey, type KeyRing } from "../src/encryption.js";
-import type { LinkExpression, PerspectiveDiff } from "../src/types.js";
-import { isEncryptedLinkData } from "../src/types.js";
+import { base64ToBytes, bytesToBase64, generateRoomKey, openBatch, sealBatch, wireLinkHash, type KeyRing } from "../src/encryption.js";
+import type { Entry, LinkExpression, PerspectiveDiff } from "../src/types.js";
+import { EMPTY_REVISION, FakeLinkServer, MockStorage, MockTransport, jsonResponse } from "./fake-link-server.js";
 
 // ---------------------------------------------------------------------------
-// Mock adapters
-// ---------------------------------------------------------------------------
-
-class MockStorage implements StorageAdapter {
-    private data = new Map<string, string>();
-    get(key: string): string | null { return this.data.get(key) ?? null; }
-    put(key: string, value: string): void { this.data.set(key, value); }
-    delete(key: string): void { this.data.delete(key); }
-    listKeys(prefix?: string): string[] {
-        return [...this.data.keys()].filter((k) => !prefix || k.startsWith(prefix));
-    }
-}
-
-function simpleHash(data: string): string {
-    let h = 0;
-    for (let i = 0; i < data.length; i++) h = ((h << 5) - h + data.charCodeAt(i)) | 0;
-    return `Qm${Math.abs(h).toString(16)}`;
-}
-
-class MockTransport implements Transport {
-    calls: Array<{ url: string; method: string; body: string }> = [];
-    private routes: Array<{
-        test: (url: string, method: string) => boolean;
-        handle: (url: string, method: string, body: string) => TransportResponse;
-    }> = [];
-
-    route(
-        test: (url: string, method: string) => boolean,
-        handle: (url: string, method: string, body: string) => TransportResponse,
-    ): void {
-        this.routes.push({ test, handle });
-    }
-
-    async fetch(url: string, method: string, _headers: Record<string, string>, body: string): Promise<TransportResponse> {
-        this.calls.push({ url, method, body });
-        const route = this.routes.find((r) => r.test(url, method));
-        if (!route) throw new Error(`MockTransport: no route for ${method} ${url}`);
-        return route.handle(url, method, body);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Fixtures / harness
+// Harness
 // ---------------------------------------------------------------------------
 
 const config: RoomConfig = { serverUrl: "https://server.example", roomId: "room-1" };
@@ -73,493 +33,483 @@ function makeLink(overrides?: Partial<LinkExpression["data"]>): LinkExpression {
     };
 }
 
+function manyLinks(n: number, prefix = "s"): LinkExpression[] {
+    return Array.from({ length: n }, (_, i) => makeLink({ source: `${prefix}-${i}` }));
+}
+
+/** The room key `setup()` gives the agent: every room is E2E, so a member holding its key is the normal state. */
+const TEST_KEY = generateRoomKey();
+
 let emittedDiffs: PerspectiveDiff[];
 let syncStates: string[];
 let keyRing: KeyRing | null;
+let storage: MockStorage;
 
-function setup(transport: MockTransport): void {
+interface Harness {
+    transport: MockTransport;
+    server: FakeLinkServer;
+}
+
+function setup(deps: Partial<Parameters<typeof syncModule.initSync>[0]> = {}): Harness {
     resetAdapters();
-    // Wipe any leftover batch state so a previous test's queued diff can't
-    // flush against this test's transport.
-    syncModule._resetBatchStateForTests();
-    initAdapters({ storage: new MockStorage(), transport, config });
-    store.initStore(simpleHash);
-
+    syncModule._resetSyncStateForTests();
+    const transport = new MockTransport();
+    const server = new FakeLinkServer(transport);
+    storage = new MockStorage();
+    initAdapters({ storage, transport, config });
     emittedDiffs = [];
     syncStates = [];
-    keyRing = null;
-
+    keyRing = new Map([[1, TEST_KEY]]);
     syncModule.initSync({
         config,
         getToken: async () => "test-token",
         emitDiff: (diff) => emittedDiffs.push(diff),
         emitSyncState: (state) => syncStates.push(state),
         getKeyRing: () => keyRing,
+        ...deps,
     });
+    return { transport, server };
+}
+
+/** What the executor holds after every emitted diff, by link hash. */
+async function executorView(): Promise<string[]> {
+    const view = new Set<string>();
+    for (const diff of emittedDiffs) {
+        for (const link of diff.additions) view.add(await wireLinkHash(link));
+        for (const link of diff.removals) view.delete(await wireLinkHash(link));
+    }
+    return [...view].sort();
+}
+
+function roomView(server: FakeLinkServer): string[] {
+    return [...server.live.keys()].sort();
+}
+
+const hashesOf = async (links: LinkExpression[]) => (await Promise.all(links.map(wireLinkHash))).sort();
+const nothing: PerspectiveDiff = { additions: [], removals: [] };
+
+/** `entry` with its ciphertext altered, so the key it names does not open it (an AES-GCM tag failure). */
+function spoiled(entry: Entry): Entry {
+    const bytes = base64ToBytes(entry.batch.ciphertext);
+    bytes[0] ^= 0xff;
+    return { ...entry, batch: { ...entry.batch, ciphertext: bytesToBase64(bytes) } };
+}
+
+/** Puts the cursor where a member that applied the room up to `sequence` has it. */
+function cursorAt(server: FakeLinkServer, sequence: number): void {
+    store.setCursor({ sequence, revision: server.revisionAt(sequence) });
 }
 
 // ---------------------------------------------------------------------------
-// applyInboundWireDiff — the critical emitPerspectiveDiff trap
+// The inbound path
 // ---------------------------------------------------------------------------
 
-describe("sync: applyInboundWireDiff (the emitPerspectiveDiff trap)", () => {
-    it("applies the diff to the local store AND calls emitDiff", () => {
-        const transport = new MockTransport();
-        setup(transport);
+describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
+    it("emits the next entry's links, moves the cursor to its sequence and revision, and stores no link", async () => {
+        const { server } = setup();
         const link = makeLink();
+        cursorAt(server, 0);
+        const entry = await server.commit({ additions: [link] }, TEST_KEY);
 
-        const result = syncModule.applyInboundWireDiff({ additions: [link], removals: [] }, 5, "rev-5");
+        await syncModule.receivePush(entry);
 
-        assert.deepEqual(store.allLinks().links, [link]);
-        assert.equal(store.getSequence(), 5);
-        assert.equal(store.getRevision(), "rev-5");
-        assert.equal(emittedDiffs.length, 1);
-        assert.deepEqual(emittedDiffs[0], { additions: [link], removals: [] });
-        assert.deepEqual(result.diff, { additions: [link], removals: [] });
-        assert.equal(result.missingVersions.size, 0);
+        assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }]);
+        assert.deepEqual(store.getCursor(), { sequence: 1, revision: entry.revision });
+        assert.deepEqual(storage.listKeys(""), ["cursor"], "the language keeps its cursor, no link");
     });
 
-    it("applies removals and still emits", () => {
-        const transport = new MockTransport();
-        setup(transport);
+    it("a push ahead of the next entry starts a pull, which brings the entries between in order", { timeout: 5_000 }, async () => {
+        const { server, transport } = setup();
+        cursorAt(server, 0);
+        const link = makeLink({ source: "added-then-removed" });
+        await server.commit({ additions: [link] }, TEST_KEY);
+        await server.commit({ removals: [link] }, TEST_KEY);
+        const third = await server.commit({ additions: [makeLink({ source: "third" })] }, TEST_KEY);
+        let pulled!: () => void;
+        const pullStarted = new Promise<void>((resolve) => (pulled = resolve));
+        const fetch = transport.fetch.bind(transport);
+        transport.fetch = (url, method, headers, body) => {
+            if (new URL(url).pathname.endsWith("/sync")) pulled();
+            return fetch(url, method, headers, body);
+        };
+
+        await syncModule.receivePush(third); // entries 1 and 2 come first: it starts a pull
+        await pullStarted; // the push's own pull: the test fails on its timeout without it
+        await syncModule.catchUp(); // joins that pull
+
+        assert.equal(new URL(transport.callsTo("/sync")[0].url).search, "?since=0");
+        assert.equal(store.cursorSequence(), 3);
+        assert.deepEqual(await executorView(), roomView(server));
+        assert.deepEqual(emittedDiffs[1].removals, [link], "the removal follows the add");
+    });
+
+    it("an emit that throws leaves the cursor, so the entry applies again", async () => {
+        let fail = true;
+        const { server } = setup({
+            emitDiff: (diff) => {
+                if (fail) throw new Error("executor gone");
+                emittedDiffs.push(diff);
+            },
+        });
+        cursorAt(server, 0);
         const link = makeLink();
-        store.putLink(link);
+        const entry = await server.commit({ additions: [link] }, TEST_KEY);
 
-        syncModule.applyInboundWireDiff({ additions: [], removals: [link] }, 1, "rev-1");
+        await assert.rejects(() => syncModule.receivePush(entry), /executor gone/);
+        assert.equal(store.cursorSequence(), 0);
 
-        assert.equal(store.allLinks().links.length, 0);
-        assert.equal(emittedDiffs.length, 1);
-        assert.deepEqual(emittedDiffs[0].removals, [link]);
+        fail = false;
+        await syncModule.receivePush(entry);
+        assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }]);
+        assert.equal(store.cursorSequence(), 1);
     });
 
-    it("decrypts wire links before applying/emitting when a key ring is set", () => {
-        const transport = new MockTransport();
-        setup(transport);
-        const rk = generateRoomKey();
-        keyRing = new Map([[1, rk]]);
-        const link = makeLink({ source: "secret-source" });
-        const wireLink = encryptLinkForWire(link, rk, 1);
+    it("a push at or below the cursor is ignored, so it cannot re-add a link a later entry removed", async () => {
+        const { server } = setup();
+        const link = makeLink();
+        const added = await server.commit({ additions: [link] }, TEST_KEY);
+        await server.commit({ removals: [link] }, TEST_KEY);
+        cursorAt(server, 2);
 
-        syncModule.applyInboundWireDiff({ additions: [wireLink], removals: [] }, 1, "rev-1");
-
-        assert.equal(emittedDiffs.length, 1);
-        assert.deepEqual(emittedDiffs[0].additions[0], link);
-        assert.deepEqual(store.allLinks().links[0], link);
+        await syncModule.receivePush(added);
+        assert.deepEqual(emittedDiffs, []);
+        assert.deepEqual(store.getCursor(), { sequence: 2, revision: server.revisionAt(2) });
     });
 
-    it("skips encrypted diff without key ring — reports missing versions, advances cursor", () => {
-        const transport = new MockTransport();
-        setup(transport);
-        // keyRing stays null — simulates a freshly joined member awaiting key grant
-        const rk = generateRoomKey();
-        const link = makeLink({ source: "encrypted-no-ring" });
-        const wireLink = encryptLinkForWire(link, rk, 1);
+    it("a removal emits the removed link from its own batch: no stored copy is needed", async () => {
+        const { server } = setup();
+        const link = makeLink({ source: "removed-by-another-batch" });
+        cursorAt(server, 0);
+        await syncModule.receivePush(await server.commit({ additions: [link] }, TEST_KEY));
+        await syncModule.receivePush(await server.commit({ removals: [link] }, TEST_KEY));
 
-        const result = syncModule.applyInboundWireDiff({ additions: [wireLink], removals: [] }, 5, "rev-5");
-
-        assert.equal(store.allLinks().links.length, 0, "undecryptable link must not appear in store");
-        assert.equal(store.getSequence(), 5, "sequence must advance — cursor must not get stuck");
-        assert.equal(result.missingVersions.size, 1, "must report the missing version");
-        assert.ok(result.missingVersions.has(1), "must report version 1");
+        assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }, { additions: [], removals: [link] }]);
+        assert.deepEqual(await executorView(), []);
     });
 
-    it("skips encrypted diff with missing key version — applies rest, reports missing versions", () => {
-        const transport = new MockTransport();
-        setup(transport);
-        const rk1 = generateRoomKey();
+    it("emits only the links the entry's hash lists name: the server keeps only the part that changed", async () => {
+        const { server } = setup();
+        const kept = makeLink({ source: "already-in-room" });
+        const fresh = makeLink({ source: "fresh" });
+        await server.commit({ additions: [kept] }, TEST_KEY);
+        cursorAt(server, 1);
+        const entry = await server.commit({ additions: [kept, fresh] }, TEST_KEY);
+        assert.deepEqual(entry.added, [await wireLinkHash(fresh)]);
+
+        await syncModule.receivePush(entry);
+        assert.deepEqual(emittedDiffs, [{ additions: [fresh], removals: [] }]);
+    });
+
+    it("entries that arrive together are applied in arrival order, though the first takes longer to open", async () => {
+        const { server } = setup();
+        cursorAt(server, 0);
+        const link = makeLink({ source: "added-then-removed" });
+        // A big first batch takes longer to decompress than the small second one.
+        const first = await server.commit({ additions: [link, ...manyLinks(2000, "bulk")] }, TEST_KEY);
+        const second = await server.commit({ removals: [link] }, TEST_KEY);
+
+        await Promise.all([syncModule.receivePush(first), syncModule.receivePush(second)]);
+
+        assert.equal(store.cursorSequence(), 2);
+        assert.deepEqual(await executorView(), roomView(server), "the removal at 2 came after the add at 1");
+    });
+
+    it("skips an entry that is not a batch commit, a per-link diff included, and still moves the cursor", async () => {
+        const { server } = setup();
+        cursorAt(server, 4);
+        const plain = makeLink({ source: "injected" }); // plaintext: what a server, not a member, could add
+
+        await syncModule.receivePush({ additions: [plain], removals: [], sequence: 5, revision: "f".repeat(64) });
+
+        assert.deepEqual(emittedDiffs, []);
+        assert.deepEqual(store.heldEntries(), [], "nothing is held for a key either");
+        assert.equal(store.cursorSequence(), 5);
+    });
+
+    it("ignores a push without a sequence and a revision", async () => {
+        const { server } = setup();
+        cursorAt(server, 0);
+        const entry = await server.commit({ additions: [makeLink()] }, TEST_KEY);
+        const { sequence: _, ...noSequence } = entry;
+
+        await syncModule.receivePush(noSequence);
+        assert.deepEqual(emittedDiffs, []);
+        assert.equal(store.cursorSequence(), 0);
+    });
+
+    it("a removal in a batch under a later key version removes the link a batch under an earlier one added", async () => {
+        const { server } = setup();
         const rk2 = generateRoomKey();
-        keyRing = new Map([[1, rk1]]);
-        const link = makeLink({ source: "wrong-version" });
-        const wireLink = encryptLinkForWire(link, rk2, 2); // encrypted with version 2, ring only has 1
-
-        const result = syncModule.applyInboundWireDiff({ additions: [wireLink], removals: [] }, 5, "rev-5");
-
-        assert.equal(store.allLinks().links.length, 0, "undecryptable link must not appear in store");
-        assert.equal(store.getSequence(), 5, "sequence must advance — cursor must not get stuck");
-        assert.equal(emittedDiffs.length, 1, "still emits (empty) diff");
-        assert.deepEqual(result.missingVersions, new Set([2]));
-    });
-
-    it("applies plaintext links and skips undecryptable ones in a mixed batch", () => {
-        const transport = new MockTransport();
-        setup(transport);
-        const rk = generateRoomKey();
-        keyRing = new Map([[1, rk]]);
-        const plaintextLink = makeLink({ source: "visible" });
-        const encryptedLink = encryptLinkForWire(makeLink({ source: "secret" }), rk, 2); // version 2, ring only has 1
-
-        const result = syncModule.applyInboundWireDiff(
-            { additions: [plaintextLink, encryptedLink], removals: [] }, 5, "rev-5",
-        );
-
-        assert.equal(store.allLinks().links.length, 1, "plaintext link must be applied");
-        assert.deepEqual(store.allLinks().links[0].data.source, "visible");
-        assert.equal(emittedDiffs.length, 1, "diff emitted with the plaintext link");
-        assert.deepEqual(result.missingVersions, new Set([2]));
-        assert.equal(store.getSequence(), 5, "sequence advances past the batch");
-    });
-
-    it("encrypted removal across key versions removes the correct link", () => {
-        const transport = new MockTransport();
-        setup(transport);
-        const rk1 = generateRoomKey();
-        const rk2 = generateRoomKey();
-        keyRing = new Map([[1, rk1], [2, rk2]]);
+        keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
         const link = makeLink({ source: "will-be-removed" });
+        cursorAt(server, 0);
 
-        // Add with version 1
-        const wireAdd = encryptLinkForWire(link, rk1, 1);
-        syncModule.applyInboundWireDiff({ additions: [wireAdd], removals: [] }, 1, "rev-1");
-        assert.equal(store.allLinks().links.length, 1);
+        await syncModule.receivePush(await server.commit({ additions: [link] }, TEST_KEY, 1));
+        await syncModule.receivePush(await server.commit({ removals: [link] }, rk2, 2));
 
-        // Remove with version 2 (after key rotation)
-        const wireRemove = encryptLinkForWire(link, rk2, 2);
-        syncModule.applyInboundWireDiff({ additions: [], removals: [wireRemove] }, 2, "rev-2");
-        assert.equal(store.allLinks().links.length, 0, "removal must match by plaintext identity, not by key version");
+        assert.deepEqual(await executorView(), [], "the removal matches by link hash, not by key version");
     });
 });
 
 // ---------------------------------------------------------------------------
-// toWireLink / toWireDiff — outbound encryption contracts
+// Held entries
 // ---------------------------------------------------------------------------
 
-describe("sync: toWireLink contracts", () => {
-    it("produces plaintext wire link when key ring is null", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-        // keyRing stays null
-        let capturedBody = "";
-        transport.route(
-            (url, method) => method === "POST" && url.includes("/commit"),
-            (_url, _method, body) => {
-                capturedBody = body;
-                return { status: 200, headers: {}, body: JSON.stringify({ sequence: 1, revision: "rev-1" }) };
-            },
-        );
+describe("sync: an entry no key opens yet is held, then read again", () => {
+    it("holds an entry without a key: the cursor moves, the sequence and key version are kept, nothing is emitted", async () => {
+        const { server } = setup();
+        keyRing = null; // a freshly joined member awaiting a key grant
+        cursorAt(server, 0);
+        const entry = await server.commit({ additions: [makeLink()] }, TEST_KEY);
 
-        const link = makeLink();
-        await syncModule.commit({ additions: [link], removals: [] });
-        const sent = JSON.parse(capturedBody);
-        assert.equal(sent.additions[0].author, "did:key:zAuthor", "plaintext link must retain author");
-        assert.equal(sent.additions[0].data.source, "a", "plaintext link must retain data fields");
-        assert.equal(isEncryptedLinkData(sent.additions[0].data), false, "data must not be encrypted");
+        await syncModule.receivePush(entry);
+
+        assert.equal(store.cursorSequence(), 1, "the cursor moves: the entry is held, not lost");
+        assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 1 }]);
+        assert.deepEqual(emittedDiffs, []);
+        assert.deepEqual(storage.listKeys("").sort(), ["cursor", "held/1"], "no batch and no link is kept");
     });
 
-    it("encrypts wire link when key ring has keys", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-        const rk = generateRoomKey();
-        keyRing = new Map([[1, rk]]);
-        let capturedBody = "";
-        transport.route(
-            (url, method) => method === "POST" && url.includes("/commit"),
-            (_url, _method, body) => {
-                capturedBody = body;
-                return { status: 200, headers: {}, body: JSON.stringify({ sequence: 1, revision: "rev-1" }) };
-            },
-        );
-
-        const link = makeLink();
-        await syncModule.commit({ additions: [link], removals: [] });
-        const sent = JSON.parse(capturedBody);
-        assert.ok(isEncryptedLinkData(sent.additions[0].data), "data must be encrypted");
-        assert.equal(sent.additions[0].author, undefined, "author must be absent on encrypted wire link");
-        assert.equal(sent.additions[0].key_version, 1, "key_version must be set");
-        assert.equal(typeof sent.additions[0].link_hash, "string", "link_hash must be present");
-    });
-
-    it("throws when key ring exists but has no keys (empty Map)", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-        keyRing = new Map(); // non-null but empty
-
-        const link = makeLink();
-        await assert.rejects(
-            () => syncModule.commit({ additions: [link], removals: [] }),
-            /key ring has no keys/,
-        );
-    });
-});
-
-// ---------------------------------------------------------------------------
-// catchUp / performSync
-// ---------------------------------------------------------------------------
-
-describe("sync: catchUp / performSync", () => {
-    it("fetches since=<lastSequence>, applies + emits every diff, and advances the cursor", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-        const linkA = makeLink({ source: "a" });
-        const linkB = makeLink({ source: "b" });
-
-        transport.route(
-            (url, method) => method === "GET" && url.includes("/sync?since=0"),
-            () => ({
-                status: 200,
-                headers: {},
-                body: JSON.stringify({
-                    diffs: [
-                        { additions: [linkA], removals: [] },
-                        { additions: [linkB], removals: [] },
-                    ],
-                    revision: "rev-2",
-                    sequence: 2,
-                }),
-            }),
-        );
-
-        const last = await syncModule.catchUp();
-
-        assert.equal(emittedDiffs.length, 2);
-        assert.equal(store.allLinks().links.length, 2);
-        assert.equal(store.getSequence(), 2);
-        assert.equal(store.getRevision(), "rev-2");
-        assert.deepEqual(last.additions[0].data, linkB.data);
-        assert.ok(syncStates.includes("Synced"));
-    });
-
-    it("is idempotent: replaying against an unchanged server does not re-emit", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-        const linkA = makeLink({ source: "a" });
-        const sinceSeen: string[] = [];
-
-        transport.route(
-            (url, method) => method === "GET" && url.includes("/sync"),
-            (url) => {
-                const since = new URL(url).searchParams.get("since")!;
-                sinceSeen.push(since);
-                if (since === "0") {
-                    return {
-                        status: 200,
-                        headers: {},
-                        body: JSON.stringify({ diffs: [{ additions: [linkA], removals: [] }], revision: "rev-1", sequence: 1 }),
-                    };
-                }
-                return { status: 200, headers: {}, body: JSON.stringify({ diffs: [], revision: "rev-1", sequence: 1 }) };
-            },
-        );
+    it("reads a held entry again once its key arrives, and emits it", async () => {
+        const { server } = setup();
+        const rk2 = generateRoomKey();
+        const link = makeLink({ source: "wrong-version" });
+        cursorAt(server, 0);
+        await syncModule.receivePush(await server.commit({ additions: [link] }, rk2, 2)); // the ring only has 1
 
         await syncModule.catchUp();
-        await syncModule.catchUp();
+        assert.deepEqual(emittedDiffs, [], "version 1 does not open it");
+        assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 2 }]);
 
-        assert.deepEqual(sinceSeen, ["0", "1"]);
-        assert.equal(emittedDiffs.length, 1);
+        keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
+        await syncModule.catchUp();
+        assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }]);
+        assert.deepEqual(store.heldEntries(), []);
     });
 
-    it("normalizes nested-shape diff entries ({diff: {additions, removals}})", async () => {
-        const transport = new MockTransport();
-        setup(transport);
+    it("a held entry whose emit throws stays held for the next retry", async () => {
+        let fail = true;
+        const { server } = setup({
+            emitDiff: (diff) => {
+                if (fail) throw new Error("executor gone");
+                emittedDiffs.push(diff);
+            },
+        });
+        keyRing = null;
+        cursorAt(server, 0);
         const link = makeLink();
+        await syncModule.receivePush(await server.commit({ additions: [link] }, TEST_KEY));
+        keyRing = new Map([[1, TEST_KEY]]);
 
-        transport.route(
-            (url, method) => method === "GET" && url.includes("/sync"),
-            () => ({
-                status: 200,
-                headers: {},
-                body: JSON.stringify({
-                    diffs: [{ diff: { additions: [link], removals: [] }, revision: "rev-1", sequence: 1 }],
-                    revision: "rev-1",
-                    sequence: 1,
-                }),
-            }),
-        );
+        await assert.rejects(() => syncModule.catchUp(), /executor gone/);
+        assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 1 }]);
 
+        fail = false;
         await syncModule.catchUp();
-        assert.equal(emittedDiffs.length, 1);
-        assert.deepEqual(emittedDiffs[0].additions[0].data, link.data);
-        assert.equal(store.getSequence(), 1);
+        assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }]);
+        assert.deepEqual(store.heldEntries(), []);
     });
 
-    it("retries refreshKeyRing on subsequent sync when first attempt found no new keys", async () => {
-        // Simulates the CI race condition: Bob's first catchUp encounters an
-        // encrypted diff but refreshKeyRing finds no key yet (admin hasn't
-        // granted). The cursor advances past the diff. On the SECOND catchUp,
-        // the server returns empty diffs — but the persistent missing-versions
-        // set triggers another refreshKeyRing attempt, which now succeeds.
-        const transport = new MockTransport();
-        setup(transport);
-        const rk = generateRoomKey();
-        const link = makeLink({ source: "encrypted-retry" });
-        const wireLink = encryptLinkForWire(link, rk, 1);
+    it("a held entry's links emit only what still holds: an addition a later entry removed, or a removal a later entry undid, does not", async () => {
+        const { server } = setup();
+        const rk2 = generateRoomKey();
+        const removedLater = makeLink({ source: "removed-later" });
+        const readded = makeLink({ source: "re-added" });
+        const stays = makeLink({ source: "stays" });
+        const goneForGood = makeLink({ source: "gone-for-good" });
+        await server.commit({ additions: [readded, goneForGood] }, TEST_KEY);
+        cursorAt(server, 1);
 
-        let refreshCallCount = 0;
+        // Held: entry 2 under version 2 adds two links and removes two.
+        await syncModule.receivePush(
+            await server.commit({ additions: [removedLater, stays], removals: [readded, goneForGood] }, rk2, 2),
+        );
+        // Opened: entry 3 removes one of its additions, entry 4 re-adds one of its removals.
+        await syncModule.receivePush(await server.commit({ removals: [removedLater] }, TEST_KEY));
+        await syncModule.receivePush(await server.commit({ additions: [readded] }, TEST_KEY));
 
-        syncModule.initSync({
-            config,
-            getToken: async () => "test-token",
-            emitDiff: (diff) => emittedDiffs.push(diff),
-            emitSyncState: (state) => syncStates.push(state),
-            getKeyRing: () => keyRing,
+        keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
+        const before = emittedDiffs.length;
+        await syncModule.catchUp();
+
+        assert.deepEqual(emittedDiffs.slice(before), [{ additions: [stays], removals: [goneForGood] }]);
+        assert.deepEqual(store.heldEntries(), []);
+    });
+
+    it("a held entry no key opens is released without links; the held entries around it are emitted", async () => {
+        const { server, transport } = setup();
+        keyRing = null;
+        cursorAt(server, 0);
+        const [a, b] = [makeLink({ source: "a" }), makeLink({ source: "b" })];
+        await syncModule.receivePush(await server.commit({ additions: [a] }, TEST_KEY));
+        await syncModule.receivePush(await server.commit({ additions: [makeLink({ source: "spoiled" })] }, TEST_KEY));
+        await syncModule.receivePush(await server.commit({ additions: [b] }, TEST_KEY));
+        assert.equal(store.heldEntries().length, 3);
+        server.log[1] = spoiled(server.log[1]);
+
+        keyRing = new Map([[1, TEST_KEY]]);
+        await syncModule.catchUp();
+
+        assert.deepEqual(emittedDiffs.flatMap((diff) => diff.additions), [a, b]);
+        assert.deepEqual(store.heldEntries(), []);
+        assert.equal(transport.callsTo("/missing").length, 1, "one /missing for the page");
+    });
+
+    it("reads held entries a /sync page at a time, from the lowest held entry", async () => {
+        const { server, transport } = setup();
+        server.pageEntries = 2;
+        keyRing = null;
+        cursorAt(server, 0);
+        const links = manyLinks(6, "held");
+        for (const link of links) await syncModule.receivePush(await server.commit({ additions: [link] }, TEST_KEY));
+        assert.equal(store.heldEntries().length, 6);
+
+        keyRing = new Map([[1, TEST_KEY]]);
+        await syncModule.catchUp();
+
+        assert.deepEqual(await hashesOf(emittedDiffs.flatMap((diff) => diff.additions)), await hashesOf(links));
+        assert.deepEqual(
+            transport.callsTo("/sync").map((c) => new URL(c.url).searchParams.get("since")),
+            ["6", "0", "2", "4"],
+        );
+        assert.deepEqual(store.heldEntries(), []);
+    });
+
+    it("a pull re-reads the key ring while entries are held, and emits them once a key opens them", async () => {
+        let refreshed = 0;
+        const { server } = setup({
             refreshKeyRing: async () => {
-                refreshCallCount++;
-                if (refreshCallCount >= 2) {
-                    // Second attempt: admin has granted the key
-                    keyRing = new Map([[1, rk]]);
-                    return true;
+                refreshed++;
+                keyRing = new Map([[1, TEST_KEY]]);
+            },
+        });
+        keyRing = null;
+        cursorAt(server, 0);
+        const link = makeLink();
+        await server.commit({ additions: [link] }, TEST_KEY);
+
+        await syncModule.catchUp();
+
+        assert.equal(refreshed, 1);
+        assert.deepEqual(await executorView(), [await wireLinkHash(link)]);
+        assert.deepEqual(store.heldEntries(), []);
+    });
+
+    it("a pull does not re-read the key ring when no entry is held", async () => {
+        let refreshed = 0;
+        const { server } = setup({ refreshKeyRing: async () => { refreshed++; } });
+        cursorAt(server, 0);
+        await server.commit({ additions: [makeLink()] }, TEST_KEY);
+
+        await syncModule.catchUp();
+        assert.equal(refreshed, 0);
+    });
+
+    it("an entry applied while /missing answers leaves the held entries held, and the next retry decides them on the room's present state", async () => {
+        const { server, transport } = setup();
+        const rk2 = generateRoomKey();
+        const link = makeLink({ source: "re-added-meanwhile" });
+        await server.commit({ additions: [link] }, TEST_KEY);
+        cursorAt(server, 1);
+        await syncModule.receivePush(await server.commit({ removals: [link] }, rk2, 2)); // held
+        emittedDiffs = [{ additions: [link], removals: [] }]; // the executor holds what entry 1 added
+
+        // The room answers at sequence 2 (the link is absent); before the answer
+        // arrives, entry 3 adds the link again and is applied.
+        let raced = false;
+        transport.route(
+            (url, m) => m === "POST" && new URL(url).pathname.endsWith("/missing"),
+            async (_url, _m, body) => {
+                const { hashes } = JSON.parse(body) as { hashes: string[] };
+                const answer = { missing: hashes.filter((h) => !server.live.has(h)), sequence: server.head().sequence };
+                if (!raced) {
+                    raced = true;
+                    await syncModule.receivePush(await server.commit({ additions: [link] }, TEST_KEY));
                 }
-                // First attempt: no key yet
-                return false;
-            },
-        });
-
-        let syncCallCount = 0;
-        transport.route(
-            (url, method) => method === "GET" && url.includes("/sync"),
-            () => {
-                syncCallCount++;
-                if (syncCallCount === 1) {
-                    // First sync: returns encrypted diff
-                    return {
-                        status: 200, headers: {},
-                        body: JSON.stringify({
-                            diffs: [{ additions: [wireLink], removals: [] }],
-                            revision: "rev-1", sequence: 1,
-                        }),
-                    };
-                }
-                // Second sync: empty — cursor already advanced past the diff
-                return {
-                    status: 200, headers: {},
-                    body: JSON.stringify({ diffs: [], revision: "rev-1", sequence: 1 }),
-                };
+                return jsonResponse(answer);
             },
         );
-        // bootstrap(/render) route for re-bootstrap after key ring refresh
-        transport.route(
-            (url, method) => method === "GET" && url.includes("/render"),
-            () => ({
-                status: 200, headers: {},
-                body: JSON.stringify({ links: [wireLink], revision: "rev-1" }),
-            }),
-        );
+        keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
 
-        // First catchUp: encrypted diff skipped, refreshKeyRing returns false
         await syncModule.catchUp();
-        assert.equal(refreshCallCount, 1, "first catchUp must call refreshKeyRing");
-        assert.equal(emittedDiffs.length, 1, "first catchUp emits (with skipped links)");
-        const firstEmit = emittedDiffs[0];
-        assert.equal(firstEmit.additions.length, 0, "encrypted link must be skipped");
+        assert.equal(emittedDiffs.length, 2, "only entry 3's addition: the answer is older than the cursor");
+        assert.deepEqual(store.heldEntries(), [{ sequence: 2, keyVersion: 2 }]);
+        await syncModule.catchUp();
+        assert.equal(emittedDiffs.length, 2, "the room holds the link again: its removal is not emitted");
+        assert.deepEqual(store.heldEntries(), []);
+        assert.deepEqual(await executorView(), roomView(server));
+        assert.deepEqual(await executorView(), [await wireLinkHash(link)]);
+    });
 
-        // Second catchUp: empty diffs, but persistent missing versions
-        // triggers retry — this time refreshKeyRing succeeds → re-bootstrap
+    it("a pull asked for while a held retry's /missing is out runs after it: its data reset keeps the hold its render made at the same sequence", async () => {
+        const { server, transport } = setup();
+        const [rk2, rk3] = [generateRoomKey(), generateRoomKey()];
+        const stale = makeLink({ source: "before-reset" });
+        cursorAt(server, 0);
+        await syncModule.receivePush(await server.commit({ additions: [makeLink({ source: "a" })] }, TEST_KEY));
+        await syncModule.receivePush(await server.commit({ additions: [stale] }, rk2, 2)); // held at 2
+        await syncModule.receivePush(await server.commit({ additions: [makeLink({ source: "c" })] }, TEST_KEY));
+        keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
+
+        // While the retry's /missing is out, the server loses its data and
+        // gets two new entries, and a pull is asked for. It runs after the
+        // retry: it renders the room again and holds the new entry 2, under a
+        // key version this member lacks.
+        let second: Promise<void> | null = null;
+        const fresh = makeLink({ source: "after-reset" });
+        transport.route(
+            (url, m) => m === "POST" && new URL(url).pathname.endsWith("/missing") && second === null,
+            async (_url, _m, body) => {
+                server.wipe();
+                await server.commit({ additions: [makeLink({ source: "x" })] }, TEST_KEY);
+                await server.commit({ additions: [stale, fresh] }, rk3, 3);
+                second = syncModule.catchUp();
+                const { hashes } = JSON.parse(body) as { hashes: string[] };
+                return jsonResponse({ missing: hashes.filter((h) => !server.live.has(h)), sequence: server.head().sequence });
+            },
+        );
         emittedDiffs = [];
-        await syncModule.catchUp();
-        assert.equal(refreshCallCount, 2, "second catchUp must retry refreshKeyRing");
-        // Re-bootstrap should have emitted the decrypted link
-        assert.ok(emittedDiffs.length > 0, "re-bootstrap must emit the recovered link");
-        const recoveredLinks = emittedDiffs.flatMap((d) => d.additions);
-        assert.ok(
-            recoveredLinks.some((l) => l.data.source === "encrypted-retry"),
-            "recovered link must have the original plaintext data",
-        );
-    });
-
-    it("trackMissingKeyVersions bridges WS-path misses into the HTTP-sync retry set", async () => {
-        // Simulates the real-world flow: Bob receives an encrypted diff via
-        // WebSocket (applyInboundWireDiff called OUTSIDE catchUp), can't
-        // decrypt it, and calls trackMissingKeyVersions. The next catchUp
-        // sees _pendingMissingVersions > 0 even though the HTTP response
-        // has 0 diffs (cursor already advanced by applyInboundWireDiff).
-        const transport = new MockTransport();
-        setup(transport);
-        const rk = generateRoomKey();
-        const link = makeLink({ source: "ws-recovery" });
-        const wireLink = encryptLinkForWire(link, rk, 1);
-
-        let refreshCallCount = 0;
-
-        syncModule.initSync({
-            config,
-            getToken: async () => "test-token",
-            emitDiff: (diff) => emittedDiffs.push(diff),
-            emitSyncState: (state) => syncStates.push(state),
-            getKeyRing: () => keyRing,
-            refreshKeyRing: async () => {
-                refreshCallCount++;
-                // First call (from catchUp): grant the key
-                keyRing = new Map([[1, rk]]);
-                return true;
-            },
-        });
-
-        // Step 1: Simulate WS onDiff — applyInboundWireDiff outside catchUp.
-        // This advances the sequence cursor but can't decrypt.
-        const wsResult = syncModule.applyInboundWireDiff(
-            { additions: [wireLink], removals: [] }, 1, "rev-1",
-        );
-        assert.equal(wsResult.missingVersions.size, 1, "WS diff must report missing version");
-        assert.equal(emittedDiffs.length, 1, "WS diff must emit (with skipped links)");
-        assert.equal(emittedDiffs[0].additions.length, 0, "encrypted link must be skipped");
-
-        // Step 2: Bridge the missing versions — this is what index.ts does
-        syncModule.trackMissingKeyVersions(wsResult.missingVersions);
-
-        // Step 3: HTTP catchUp — server returns empty (cursor already past)
-        transport.route(
-            (url, method) => method === "GET" && url.includes("/sync"),
-            () => ({
-                status: 200, headers: {},
-                body: JSON.stringify({ diffs: [], revision: "rev-1", sequence: 1 }),
-            }),
-        );
-        // bootstrap route for re-bootstrap after key ring refresh
-        transport.route(
-            (url, method) => method === "GET" && url.includes("/render"),
-            () => ({
-                status: 200, headers: {},
-                body: JSON.stringify({ links: [wireLink], revision: "rev-1" }),
-            }),
-        );
-
-        emittedDiffs = [];
-        await syncModule.catchUp();
-        assert.equal(refreshCallCount, 1, "catchUp must call refreshKeyRing from pending set");
-        assert.ok(emittedDiffs.length > 0, "re-bootstrap must emit the recovered link");
-        const recoveredLinks = emittedDiffs.flatMap((d) => d.additions);
-        assert.ok(
-            recoveredLinks.some((l) => l.data.source === "ws-recovery"),
-            "recovered link must have the original plaintext data",
-        );
-    });
-
-    it("clearPendingMissingVersions prevents redundant retries", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-
-        // Populate and then clear
-        syncModule.trackMissingKeyVersions(new Set([1, 2, 3]));
-        syncModule.clearPendingMissingVersions();
-
-        let refreshCalled = false;
-        syncModule.initSync({
-            config,
-            getToken: async () => "test-token",
-            emitDiff: (diff) => emittedDiffs.push(diff),
-            emitSyncState: (state) => syncStates.push(state),
-            getKeyRing: () => keyRing,
-            refreshKeyRing: async () => { refreshCalled = true; return false; },
-        });
-
-        transport.route(
-            (url, method) => method === "GET" && url.includes("/sync"),
-            () => ({ status: 200, headers: {}, body: JSON.stringify({ diffs: [], revision: "rev-1", sequence: 0 }) }),
-        );
 
         await syncModule.catchUp();
-        assert.equal(refreshCalled, false, "refreshKeyRing must not be called after clear");
+        await second;
+
+        assert.ok(second, "a pull was asked for during the retry");
+        assert.equal(transport.callsTo("/render").length, 1, "the second pull found the reset and rendered the room again");
+        assert.deepEqual(store.heldEntries(), [{ sequence: 2, keyVersion: 3 }], "the new hold waits for key version 3");
+        assert.deepEqual(emittedDiffs.flatMap((diff) => diff.additions), [makeLink({ source: "x" })], "only the new render's entry 1");
     });
 
-    it("performSync never throws — logs and reports LinkLanguageInstalledButNotSynced on failure", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-        transport.route(() => true, () => ({ status: 500, headers: {}, body: "server error" }));
+    it("an applied entry and a retried held entry hash each of their links once, with the native SHA-256", async (t) => {
+        const { server } = setup();
+        const rk2 = generateRoomKey();
+        const held = Array.from({ length: 5 }, (_, i) => makeLink({ source: `held-${i}` }));
+        const pushed = Array.from({ length: 3 }, (_, i) => makeLink({ source: `pushed-${i}` }));
+        cursorAt(server, 0);
+        const heldEntry = await server.commit({ additions: held }, rk2, 2);
+        const pushedEntry = await server.commit({ additions: pushed }, TEST_KEY);
+        const digest = t.mock.method(crypto.subtle, "digest");
 
-        const result = await syncModule.performSync();
-        assert.deepEqual(result, { additions: [], removals: [] });
-        // Must be a valid `PerspectiveState` variant on the executor side —
-        // see the comment in src/sync.ts::performSync.
-        assert.ok(syncStates.includes("LinkLanguageInstalledButNotSynced"));
+        await syncModule.receivePush(heldEntry);
+        assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 2 }]);
+        await syncModule.receivePush(pushedEntry);
+        assert.equal(digest.mock.callCount(), pushed.length, "the applied entry: one hash a link");
+
+        keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
+        await syncModule.catchUp();
+        assert.equal(digest.mock.callCount(), pushed.length + held.length, "the retried entry: one hash a link");
+        digest.mock.restore();
+        assert.deepEqual(store.heldEntries(), []);
+        assert.deepEqual(await executorView(), await hashesOf([...held, ...pushed]));
+    });
+
+    it("a held entry the log no longer has is released", async () => {
+        const { server } = setup();
+        cursorAt(server, 0);
+        store.hold(7, 1);
+
+        await syncModule.catchUp();
+        assert.deepEqual(emittedDiffs, []);
+        assert.deepEqual(store.heldEntries(), []);
     });
 });
 
@@ -568,650 +518,529 @@ describe("sync: catchUp / performSync", () => {
 // ---------------------------------------------------------------------------
 
 describe("sync: commit", () => {
-    it("posts a plaintext wire diff when there is no room key", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-        const link = makeLink();
-        let posted: any = null;
+    it("refuses to commit without a key ring, and posts nothing: there is no plaintext mode", async () => {
+        const { transport } = setup();
+        keyRing = null;
 
-        transport.route(
-            (url, method) => method === "POST" && url.endsWith("/commit"),
-            (_url, _method, body) => {
-                posted = JSON.parse(body);
-                return { status: 200, headers: {}, body: "{}" };
-            },
+        await assert.rejects(
+            () => syncModule.commit({ additions: [makeLink()], removals: [makeLink({ source: "gone" })] }),
+            /no room key/,
         );
-
-        await syncModule.commit({ additions: [link], removals: [] });
-
-        assert.ok(posted);
-        assert.deepEqual(posted.additions[0].data, link.data);
-        assert.ok(!isEncryptedLinkData(posted.additions[0].data));
+        assert.deepEqual(transport.calls, []);
     });
 
-    it("posts an encrypted wire diff when a key ring is set", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-        keyRing = new Map([[1, generateRoomKey()]]);
-        const link = makeLink();
-        let posted: any = null;
+    it("refuses to commit with an empty key ring", async () => {
+        const { transport } = setup();
+        keyRing = new Map();
 
-        transport.route(
-            (url, method) => method === "POST" && url.endsWith("/commit"),
-            (_url, _method, body) => {
-                posted = JSON.parse(body);
-                return { status: 200, headers: {}, body: "{}" };
-            },
-        );
-
-        await syncModule.commit({ additions: [link], removals: [] });
-
-        assert.ok(isEncryptedLinkData(posted.additions[0].data));
+        await assert.rejects(() => syncModule.commit({ additions: [makeLink()], removals: [] }), /no room key/);
+        assert.deepEqual(transport.calls, []);
     });
 
-    it("propagates a network failure to the caller", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-        transport.route(() => true, () => ({ status: 500, headers: {}, body: "boom" }));
+    it("posts one batch sealed with the newest key: the hashes in the clear, the links only inside", async () => {
+        const { transport } = setup();
+        const rk2 = generateRoomKey();
+        keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
+        const added = [makeLink({ source: "secret-a" }), makeLink({ source: "secret-b" })];
+        const removed = makeLink({ source: "secret-gone" });
+
+        await syncModule.commit({ additions: added, removals: [removed] });
+
+        const posted = JSON.parse(transport.callsTo("/commit")[0].body);
+        assert.deepEqual(Object.keys(posted).sort(), ["added", "batch", "removed"]);
+        assert.deepEqual(Object.keys(posted.batch).sort(), ["ciphertext", "key_version", "nonce"]);
+        assert.equal(posted.batch.key_version, 2);
+        assert.deepEqual(posted.added, await Promise.all(added.map(wireLinkHash)));
+        assert.deepEqual(posted.removed, [await wireLinkHash(removed)]);
+        assert.ok(!JSON.stringify(posted).includes("secret"), "no link field travels in the clear");
+        assert.deepEqual(await openBatch(posted.batch, keyRing), { additions: added, removals: [removed] });
+    });
+
+    it("a rate-limited commit waits as long as the server asks and is sent once more: the executor sees it accepted", async (t) => {
+        const { transport, server } = setup();
+        cursorAt(server, 0);
+        let limited = 0;
+        let answered429!: () => void;
+        const limitedOnce = new Promise<void>((resolve) => (answered429 = resolve));
+        transport.route(
+            (url, m) => m === "POST" && new URL(url).pathname.endsWith("/commit") && limited === 0,
+            () => {
+                limited++;
+                answered429();
+                return jsonResponse({ error: "rate limit exceeded", retryAfterSec: 2 }, 429);
+            },
+        );
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+
+        const done = syncModule.commit({ additions: [makeLink()], removals: [] });
+        await limitedOnce;
+        await new Promise((resolve) => setImmediate(resolve)); // the commit has started its wait
+        t.mock.timers.tick(1_999);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(transport.callsTo("/commit").length, 1, "no resend before the wait the server asked for");
+        t.mock.timers.tick(1);
+        await done;
+
+        assert.equal(transport.callsTo("/commit").length, 2);
+        assert.equal(server.log.length, 1, "the resend is in the room's log");
+    });
+
+    it("a commit the server does not accept rejects and writes nothing: the executor's retry is its only send", async () => {
+        const { transport, server } = setup();
+        cursorAt(server, 0);
+        transport.route((url) => url.endsWith("/commit"), () => jsonResponse({ error: "down" }, 500));
 
         await assert.rejects(() => syncModule.commit({ additions: [makeLink()], removals: [] }));
+        assert.deepEqual(storage.listKeys(""), ["cursor"]);
+        assert.deepEqual(store.getCursor(), { sequence: 0, revision: EMPTY_REVISION });
+    });
+
+    it("an accepted commit stores no link, emits nothing and leaves the cursor: the pull reads our own entry back, harmlessly", async () => {
+        const { server } = setup();
+        cursorAt(server, 0);
+        const ours = makeLink({ source: "ours" });
+
+        await syncModule.commit({ additions: [ours], removals: [] });
+
+        assert.deepEqual(emittedDiffs, []);
+        assert.deepEqual(storage.listKeys(""), ["cursor"]);
+        assert.equal(store.cursorSequence(), 0, "entry 1, ours, is still to apply");
+
+        await syncModule.catchUp();
+        assert.deepEqual(store.getCursor(), server.head());
+        assert.deepEqual(emittedDiffs, [{ additions: [ours], removals: [] }], "the executor already holds it: it changes nothing");
+    });
+
+    it("a commit the server puts after entries the pull applied while the POST was out is applied too: the room's log is the order", async () => {
+        const { server, transport } = setup();
+        cursorAt(server, 0);
+        const link = makeLink({ source: "added-removed-added" });
+        // Another member adds the link at 1 and removes it at 2. This member
+        // adds it too; while its POST is out, the pull applies 1 and 2, and
+        // the server puts our commit at 3, which adds the link again.
+        await server.commit({ additions: [link] }, TEST_KEY);
+        await server.commit({ removals: [link] }, TEST_KEY);
+        transport.route(
+            (url, m) => m === "POST" && new URL(url).pathname.endsWith("/commit"),
+            async (_url, _m, body) => {
+                await syncModule.catchUp();
+                const entry = server.append(JSON.parse(body));
+                return jsonResponse(entry ? { sequence: entry.sequence, revision: entry.revision } : {});
+            },
+        );
+
+        await syncModule.commit({ additions: [link], removals: [] });
+        assert.equal(store.cursorSequence(), 2);
+        await syncModule.catchUp();
+
+        assert.deepEqual(store.getCursor(), server.head());
+        assert.deepEqual(roomView(server), [await wireLinkHash(link)]);
+        assert.deepEqual(await executorView(), roomView(server), "entry 3 restores the link entry 2 removed");
     });
 });
 
 // ---------------------------------------------------------------------------
-// bootstrap
+// The pull: render, tail, reset
 // ---------------------------------------------------------------------------
 
-describe("sync: bootstrap", () => {
-    it("pulls a full render snapshot into the local store and sets the cursor, without emitting", async () => {
-        const transport = new MockTransport();
-        setup(transport);
-        const linkA = makeLink({ source: "a" });
-        const linkB = makeLink({ source: "b" });
+describe("sync: the pull", () => {
+    it("a fresh member renders the room in pages pinned at the head, then sets the cursor to it", async () => {
+        const { server, transport } = setup();
+        server.pageEntries = 2;
+        const links = manyLinks(5);
+        for (const link of links) await server.commit({ additions: [link] }, TEST_KEY);
 
-        transport.route(
-            (url, method) => method === "GET" && url.endsWith("/render"),
-            () => ({ status: 200, headers: {}, body: JSON.stringify({ links: [linkA, linkB], revision: "rev-snap", sequence: 7 }) }),
+        await syncModule.catchUp();
+
+        assert.deepEqual(
+            transport.callsTo("/render").map((c) => new URL(c.url).search),
+            ["?after=0", "?after=2&upto=5", "?after=4&upto=5"],
         );
-
-        await syncModule.bootstrap();
-
-        assert.equal(store.allLinks().links.length, 2);
-        assert.equal(store.getRevision(), "rev-snap");
-        assert.equal(store.getSequence(), 7);
-        assert.equal(emittedDiffs.length, 0);
+        assert.deepEqual(store.getCursor(), server.head());
+        assert.deepEqual(await executorView(), roomView(server));
+        assert.deepEqual(syncStates.at(-1), "Synced");
     });
 
-    it("tracks missing key versions so catchUp retries key ring refresh", async () => {
-        const transport = new MockTransport();
-        resetAdapters();
-        syncModule._resetBatchStateForTests();
-        initAdapters({ storage: new MockStorage(), transport, config });
-        store.initStore(simpleHash);
-        emittedDiffs = [];
-        syncStates = [];
-        keyRing = null;
+    it("the render emits only the links the room still holds", async () => {
+        const { server } = setup();
+        const [kept, removed] = [makeLink({ source: "kept" }), makeLink({ source: "removed" })];
+        await server.commit({ additions: [kept, removed] }, TEST_KEY);
+        await server.commit({ removals: [removed] }, TEST_KEY);
+        await server.commit({ additions: [makeLink({ source: "dead" })] }, TEST_KEY);
+        await server.commit({ removals: [makeLink({ source: "dead" })] }, TEST_KEY);
 
-        let refreshCalled = false;
-        syncModule.initSync({
-            config,
-            getToken: async () => "test-token",
-            emitDiff: (diff) => emittedDiffs.push(diff),
-            emitSyncState: (state) => syncStates.push(state),
-            getKeyRing: () => keyRing,
-            refreshKeyRing: async () => { refreshCalled = true; return false; },
-        });
+        await syncModule.catchUp();
 
-        const rk = generateRoomKey();
-        const plainLink = makeLink({ source: "plain" });
-        const encLink = encryptLinkForWire(makeLink({ source: "secret" }), rk, 3);
+        assert.deepEqual(emittedDiffs, [{ additions: [kept], removals: [] }]);
+        assert.deepEqual(store.getCursor(), server.head(), "the cursor is the head, past the entries the render left out");
+    });
 
+    it("a render of an empty room sets the cursor to 0 and the empty revision, and the next pull tails", async () => {
+        const { transport } = setup();
+
+        await syncModule.catchUp();
+        assert.deepEqual(store.getCursor(), { sequence: 0, revision: EMPTY_REVISION });
+
+        await syncModule.catchUp();
+        assert.equal(transport.callsTo("/render").length, 1);
+    });
+
+    it("a render cut off after its first page resumes from /sync at the cursor, and the executor ends with the room", async () => {
+        const { server, transport } = setup();
+        server.pageEntries = 2;
+        const links = manyLinks(6);
+        for (const link of links) await server.commit({ additions: [link] }, TEST_KEY);
+        await server.commit({ removals: [links[1], links[4]] }, TEST_KEY);
+        // The first /render page reaches the server; every later one fails.
+        let renders = 0;
         transport.route(
-            (url, method) => method === "GET" && url.endsWith("/render"),
-            () => ({
-                status: 200,
-                headers: {},
-                body: JSON.stringify({ links: [plainLink, encLink], revision: "rev-1", sequence: 1 }),
-            }),
+            (url) => new URL(url).pathname.endsWith("/render") && renders++ >= 1,
+            () => jsonResponse({ error: "down" }, 500),
         );
 
-        await syncModule.bootstrap();
+        await assert.rejects(() => syncModule.catchUp());
+        assert.equal(store.cursorSequence(), 3, "the first page's entries moved the cursor");
 
-        assert.equal(store.allLinks().links.length, 1, "only the plaintext link should be stored");
-        assert.equal(store.allLinks().links[0].data.source, "plain");
+        await syncModule.catchUp();
+        assert.equal(transport.callsTo("/render").length, 2, "no render again: the cursor is above 0");
+        assert.deepEqual(store.getCursor(), server.head());
+        assert.deepEqual(await executorView(), roomView(server));
+    });
 
-        // catchUp with empty diffs — should still attempt refresh because
-        // bootstrap tracked version 3 via trackMissingKeyVersions.
+    it("a push that arrives while a render runs applies nothing: the tail after the render brings it, so a later removal is not lost", async () => {
+        const { server, transport } = setup();
+        const link = makeLink({ source: "added-then-removed" });
+        const added = await server.commit({ additions: [link] }, TEST_KEY);
+        const removed = await server.commit({ removals: [link] }, TEST_KEY);
+        // Entry 1 is pushed while the /render page is out. The page is pinned
+        // at 2, where the room no longer holds the link: it has no entry.
         transport.route(
-            (url, method) => method === "GET" && url.includes("/sync"),
-            () => ({ status: 200, headers: {}, body: JSON.stringify({ diffs: [], revision: "rev-1", sequence: 1 }) }),
+            (url) => new URL(url).pathname.endsWith("/render"),
+            async () => {
+                await syncModule.receivePush(added);
+                return jsonResponse({ entries: [], next: null, upto: 2, revision: server.revisionAt(2) });
+            },
         );
 
         await syncModule.catchUp();
-        assert.equal(refreshCalled, true, "catchUp should retry key ring refresh for versions tracked by bootstrap");
+        await syncModule.receivePush(removed);
+
+        assert.deepEqual(store.getCursor(), server.head());
+        assert.deepEqual(await executorView(), roomView(server), "the executor does not keep the removed link");
     });
 
-    it("replaces stale local links with the server snapshot", async () => {
-        const transport = new MockTransport();
-        setup(transport);
+    it("a member with a cursor sends no /render: it tails /sync from its cursor, page by page", async () => {
+        const { server, transport } = setup();
+        server.pageEntries = 2;
+        for (const link of manyLinks(5)) await server.commit({ additions: [link] }, TEST_KEY);
+        cursorAt(server, 1);
 
-        // Pre-populate with a stale link that the server no longer has.
-        const staleLink = makeLink({ source: "stale" });
-        store.putLink(staleLink);
-        assert.equal(store.allLinks().links.length, 1);
+        await syncModule.catchUp();
 
-        const freshLink = makeLink({ source: "fresh" });
-        transport.route(
-            (url, method) => method === "GET" && url.endsWith("/render"),
-            () => ({ status: 200, headers: {}, body: JSON.stringify({ links: [freshLink], revision: "rev-2", sequence: 5 }) }),
+        assert.equal(transport.callsTo("/render").length, 0);
+        assert.deepEqual(
+            transport.callsTo("/sync").map((c) => new URL(c.url).searchParams.get("since")),
+            ["1", "3"],
         );
-
-        await syncModule.bootstrap();
-
-        const links = store.allLinks().links;
-        assert.equal(links.length, 1, "stale link should have been removed");
-        assert.equal(links[0].data.source, "fresh");
-    });
-});
-
-// ---------------------------------------------------------------------------
-// render / currentRevision
-// ---------------------------------------------------------------------------
-
-describe("sync: render / currentRevision", () => {
-    it("render() returns the local store contents", () => {
-        const transport = new MockTransport();
-        setup(transport);
-        store.putLink(makeLink());
-        assert.equal(syncModule.render().links.length, 1);
+        assert.deepEqual(store.getCursor(), server.head());
     });
 
-    it("currentRevision() returns the stored revision, or empty string when unset", () => {
-        const transport = new MockTransport();
-        setup(transport);
-        assert.equal(syncModule.currentRevision(), "");
-        store.setRevision("rev-x");
-        assert.equal(syncModule.currentRevision(), "rev-x");
-    });
-});
+    it("is idempotent: a second pull against an unchanged room emits nothing", async () => {
+        const { server } = setup();
+        for (const link of manyLinks(3)) await server.commit({ additions: [link] }, TEST_KEY);
 
-// ---------------------------------------------------------------------------
-// coalesceDiffs — pure logic
-// ---------------------------------------------------------------------------
-
-describe("sync: coalesceDiffs (batch merge safety)", () => {
-    function link(overrides: Partial<LinkExpression["data"]> & { sig?: string; author?: string }): LinkExpression {
-        const { sig, author, ...data } = overrides;
-        return {
-            author: author ?? "did:key:zAuthor",
-            timestamp: "2026-01-01T00:00:00.000Z",
-            data: { source: "s", target: "t", predicate: "p", ...data },
-            proof: { signature: sig ?? "", key: "key" },
-        };
-    }
-
-    it("merges consecutive pure additions into a single segment (bulk-add hot path)", () => {
-        const diffs = Array.from({ length: 1500 }, (_, i) => ({
-            additions: [link({ source: `s${i}` })],
-            removals: [] as LinkExpression[],
-        }));
-        const segments = syncModule.coalesceDiffs(diffs);
-        assert.equal(segments.length, 1, "1500 pure additions should collapse to one POST");
-        assert.equal(segments[0].additions.length, 1500);
-        assert.equal(segments[0].removals.length, 0);
+        await syncModule.catchUp();
+        const first = emittedDiffs.length;
+        await syncModule.catchUp();
+        assert.equal(emittedDiffs.length, first);
     });
 
-    it("splits when a later diff adds a link that an earlier diff removed (remove-then-add preserves ordering)", () => {
-        // User intent: remove X, then re-add X → X should exist afterwards.
-        // Merging would give additions:[X],removals:[X]. Server applies adds
-        // then removes, and X would be gone. Split forces two POSTs so the
-        // server applies them in caller order.
-        const X = link({ source: "x", sig: "sig-X" });
-        const segments = syncModule.coalesceDiffs([
-            { additions: [], removals: [X] },
-            { additions: [X], removals: [] },
-        ]);
-        assert.equal(segments.length, 2);
-        assert.deepEqual(segments[0].removals, [X]);
-        assert.deepEqual(segments[1].additions, [X]);
+    it("a pull emits each entry's links as one diff and keeps none: a room of any size never passes through one call", async () => {
+        const { server } = setup();
+        server.pageEntries = 2;
+        const batches = [manyLinks(3, "a"), manyLinks(4, "b"), manyLinks(5, "c")];
+        for (const links of batches) await server.commit({ additions: links }, TEST_KEY);
+
+        assert.equal(await syncModule.catchUp(), undefined, "the pull hands back no links");
+        assert.equal(await syncModule.performSync().then((diff) => diff.additions.length), 0);
+
+        assert.deepEqual(emittedDiffs, batches.map((links) => ({ additions: links, removals: [] })));
     });
 
-    it("splits when a later diff removes a link that an earlier diff added", () => {
-        // User intent: add X, then remove X → X should be gone.
-        // Merging here would happen to give the right answer (adds-then-removes
-        // in server order), but caller-visible ordering is still preserved by
-        // splitting — critical for anything relying on emitted-diff sequence.
-        const X = link({ source: "x", sig: "sig-X" });
-        const segments = syncModule.coalesceDiffs([
-            { additions: [X], removals: [] },
-            { additions: [], removals: [X] },
-        ]);
-        assert.equal(segments.length, 2);
-    });
-
-    it("merges when link identities never collide across the boundary", () => {
-        const X = link({ source: "x", sig: "sig-X" });
-        const Y = link({ source: "y", sig: "sig-Y" });
-        const segments = syncModule.coalesceDiffs([
-            { additions: [X], removals: [] },
-            { additions: [Y], removals: [] },
-            { additions: [], removals: [X] },
-        ]);
-        // First two diffs merge (X-add + Y-add, no collision). Third splits
-        // because removing X collides with the segment's X-add.
-        assert.equal(segments.length, 2);
-        assert.deepEqual(segments[0].additions.map((l) => l.data.source), ["x", "y"]);
-        assert.deepEqual(segments[1].removals.map((l) => l.data.source), ["x"]);
-    });
-
-    it("uses canonical fields (not signature) — same link with different signatures collides", () => {
-        // Two links with identical canonical fields but different
-        // signatures ARE the same link from the server's perspective
-        // (linkHash ignores the signature). A signature-based identity
-        // would let remove(oldSig) + add(newSig) merge into one segment
-        // and the server would apply add-then-remove → X gone, contrary
-        // to caller intent. Canonical-only identity forces the split.
-        const oldSig = link({ source: "x", sig: "sig-old" });
-        const reSigned = link({ source: "x", sig: "sig-new" });
-        const segments = syncModule.coalesceDiffs([
-            { additions: [], removals: [oldSig] },
-            { additions: [reSigned], removals: [] },
-        ]);
-        assert.equal(segments.length, 2, "identity must treat re-signed links as the same link");
-    });
-
-    it("works for signature-less fixtures via canonical fields", () => {
-        // Same canonical fields, no signature at all → same identity.
-        const X = link({ source: "x", sig: "" });
-        const segments = syncModule.coalesceDiffs([
-            { additions: [], removals: [X] },
-            { additions: [X], removals: [] },
-        ]);
-        assert.equal(segments.length, 2, "signature-less links must still collide by canonical fields");
-    });
-
-    it("collides regardless of whether one side has a signature and the other doesn't", () => {
-        // Locks in the identity invariant across the mixed-signature case:
-        // remove(unsigned copy) then add(signed copy) of the same logical
-        // link must still split into two segments, because canonical
-        // identity ignores the signature entirely.
-        const signed = link({ source: "x", sig: "sig-X" });
-        const unsigned = link({ source: "x", sig: "" });
-        const segments = syncModule.coalesceDiffs([
-            { additions: [], removals: [unsigned] },
-            { additions: [signed], removals: [] },
-        ]);
-        assert.equal(segments.length, 2, "same link identity must split regardless of signature presence");
-    });
-
-    it("distinguishes links whose fields would collide under naïve pipe-serialisation", () => {
-        // author="a|b" timestamp="t" vs author="a" timestamp="b|t" would
-        // collide under `${author}|${timestamp}`. JSON serialisation
-        // escapes the boundary so identities stay distinct — meaning a
-        // remove of A must NOT be treated as a conflict with a segment
-        // containing B, and vice versa.
-        const A: LinkExpression = {
-            author: "a|b",
-            timestamp: "t",
-            data: { source: "s", target: "t", predicate: "p" },
-            proof: { signature: "", key: "k" },
-        };
-        const B: LinkExpression = {
-            author: "a",
-            timestamp: "b|t",
-            data: { source: "s", target: "t", predicate: "p" },
-            proof: { signature: "", key: "k" },
-        };
-        // Adding both together shouldn't count as a self-conflict when a
-        // later diff removes A: only A's segment should conflict.
-        const segments = syncModule.coalesceDiffs([
-            { additions: [A, B], removals: [] },
-            { additions: [], removals: [A] },
-        ]);
-        assert.equal(segments.length, 2);
-        assert.equal(segments[1].removals[0].author, "a|b");
-    });
-});
-
-// ---------------------------------------------------------------------------
-// enqueueCommitBatched / drainCommitBatch — flush behavior
-// ---------------------------------------------------------------------------
-
-describe("sync: enqueueCommitBatched", () => {
-    function makeCommitTransport(): { transport: MockTransport; posts: any[] } {
-        const transport = new MockTransport();
-        const posts: any[] = [];
+    it("a pull asked for while one is out joins it and runs once more, so it sees an entry committed meanwhile", async () => {
+        const { server, transport } = setup();
+        cursorAt(server, 0);
+        const late = makeLink({ source: "late" });
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let first = true;
         transport.route(
-            (url, method) => method === "POST" && url.endsWith("/commit"),
-            (_url, _method, body) => {
-                posts.push(JSON.parse(body));
-                return { status: 200, headers: {}, body: "{}" };
+            (url) => new URL(url).pathname.endsWith("/sync") && first,
+            async () => {
+                first = false;
+                await gate;
+                return jsonResponse({ entries: [], sequence: 0, next: null });
             },
         );
-        return { transport, posts };
-    }
 
-    it("collapses a burst of 1500 addLinks into ONE POST (the stress-test hot path)", async () => {
-        const { transport, posts } = makeCommitTransport();
-        setup(transport);
-        for (let i = 0; i < 1500; i++) {
-            syncModule.enqueueCommitBatched({
-                additions: [{
-                    author: "did:key:zAuthor",
-                    timestamp: `2026-01-01T00:00:00.${String(i).padStart(3, "0")}Z`,
-                    data: { source: `s${i}`, target: "t", predicate: "p" },
-                    proof: { signature: `sig-${i}`, key: "k" },
-                }],
-                removals: [],
+        const a = syncModule.catchUp();
+        await server.commit({ additions: [late] }, TEST_KEY);
+        const b = syncModule.catchUp();
+        release();
+        await Promise.all([a, b]);
+
+        assert.deepEqual(await executorView(), [await wireLinkHash(late)]);
+    });
+
+    it("a pull asked for while one is out runs once more when the first fails, and both callers settle from that run", async () => {
+        const { server, transport } = setup();
+        cursorAt(server, 0);
+        const late = makeLink({ source: "late" });
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let first = true;
+        transport.route(
+            (url) => new URL(url).pathname.endsWith("/sync") && first,
+            async () => {
+                first = false;
+                await gate;
+                return jsonResponse({ error: "down" }, 500);
+            },
+        );
+
+        const a = syncModule.catchUp();
+        await server.commit({ additions: [late] }, TEST_KEY);
+        const b = syncModule.catchUp();
+        release();
+        await Promise.all([a, b]);
+
+        assert.equal(transport.callsTo("/sync").length, 2, "the rerun the second caller asked for");
+        assert.deepEqual(await executorView(), [await wireLinkHash(late)]);
+    });
+
+    it("a pull asked for at any step after the running pull's last rerun check gets a pull that starts after its call", async () => {
+        const late = makeLink({ source: "late" });
+        const sealed = await sealBatch({ additions: [late], removals: [] }, TEST_KEY, 1);
+        // The call comes `ticks` microtasks after the first pull's last step.
+        for (let ticks = 0; ticks <= 12; ticks++) {
+            let armed = true;
+            let joined!: (pull: Promise<void>) => void;
+            const second = new Promise<Promise<void>>((resolve) => (joined = resolve));
+            const harness: Harness = setup({
+                emitSyncState: (state) => {
+                    if (state !== "Synced" || !armed) return;
+                    armed = false;
+                    let step = Promise.resolve();
+                    for (let i = 0; i < ticks; i++) step = step.then(() => undefined);
+                    void step.then(() => {
+                        harness.server.append(sealed);
+                        joined(syncModule.catchUp());
+                    });
+                },
             });
+            cursorAt(harness.server, 0);
+
+            await syncModule.catchUp();
+            await (await second);
+
+            assert.deepEqual(await executorView(), [await wireLinkHash(late)], `the call ${ticks} microtask(s) after the last step`);
         }
-        await syncModule.drainCommitBatch();
-        assert.equal(posts.length, 1, "microtask flush should coalesce the burst into one POST");
-        assert.equal(posts[0].additions.length, 1500);
     });
 
-    it("splits into two POSTs when remove(X) is followed by add(X)", async () => {
-        const { transport, posts } = makeCommitTransport();
-        setup(transport);
-        const X: LinkExpression = {
-            author: "did:key:zAuthor",
-            timestamp: "2026-01-01T00:00:00.000Z",
-            data: { source: "x", target: "t", predicate: "p" },
-            proof: { signature: "sig-X", key: "k" },
-        };
-        syncModule.enqueueCommitBatched({ additions: [], removals: [X] });
-        syncModule.enqueueCommitBatched({ additions: [X], removals: [] });
-        await syncModule.drainCommitBatch();
-        assert.equal(posts.length, 2, "must not swap remove-then-add into add-then-remove");
-        assert.deepEqual(posts[0].removals.length, 1);
-        assert.deepEqual(posts[1].additions.length, 1);
-    });
-
-    it("drainCommitBatch flushes anything still pending (used by teardown)", async () => {
-        const { transport, posts } = makeCommitTransport();
-        setup(transport);
-        syncModule.enqueueCommitBatched({
-            additions: [{
-                author: "did:key:zAuthor",
-                timestamp: "2026-01-01T00:00:00.000Z",
-                data: { source: "s", target: "t", predicate: "p" },
-                proof: { signature: "sig", key: "k" },
-            }],
-            removals: [],
-        });
-        await syncModule.drainCommitBatch();
-        assert.equal(posts.length, 1);
-    });
-
-    it("retries a failing segment with backoff and succeeds when the server recovers", async () => {
-        const transport = new MockTransport();
-        let calls = 0;
+    it("a /sync answer whose head is below the cursor a push moved meanwhile is not a data reset: the held entries stay", async () => {
+        const { server, transport } = setup();
+        const rk2 = generateRoomKey();
+        cursorAt(server, 0);
+        await syncModule.receivePush(await server.commit({ additions: [makeLink({ source: "held" })] }, rk2, 2));
+        const pushed = await server.commit({ additions: [makeLink({ source: "pushed" })] }, TEST_KEY);
+        // The server answers /sync?since=1 with its head before entry 2; entry 2's push is applied before that answer arrives.
+        let raced = false;
         transport.route(
-            (url, method) => method === "POST" && url.endsWith("/commit"),
-            () => {
-                calls++;
-                if (calls < 3) return { status: 500, headers: {}, body: "transient" };
-                return { status: 200, headers: {}, body: "{}" };
+            (url) => new URL(url).pathname.endsWith("/sync") && !raced,
+            async () => {
+                raced = true;
+                await syncModule.receivePush(pushed);
+                return jsonResponse({ entries: [], next: null, sequence: 1 });
             },
         );
-        setup(transport);
-        syncModule.enqueueCommitBatched({
-            additions: [{
-                author: "did:key:zAuthor",
-                timestamp: "2026-01-01T00:00:00.000Z",
-                data: { source: "s", target: "t", predicate: "p" },
-                proof: { signature: "sig", key: "k" },
-            }],
-            removals: [],
-        });
-        await syncModule.drainCommitBatch();
-        assert.equal(calls, 3, "must retry up to MAX_COMMIT_ATTEMPTS on transient failure");
-        assert.ok(!syncStates.includes("LinkLanguageInstalledButNotSynced"),
-            "successful retry should not emit the not-synced state");
+
+        await syncModule.catchUp();
+
+        assert.equal(transport.callsTo("/render").length, 0, "no render again");
+        assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 2 }]);
+        assert.deepEqual(store.getCursor(), server.head());
     });
 
-    it("a throwing emitSyncState during a failed flush does not poison the flush chain", async () => {
-        // Regression: _inflight is a single promise chain. If a flush
-        // rejects (e.g. because emitSyncState throws after resetAdapters),
-        // every subsequent `_inflight.then(flushBatch)` would be skipped
-        // and no future enqueue would ever POST. The terminal `.catch()`
-        // on the chain — plus emitSyncStateSafe wrapping the emit — must
-        // keep the chain live.
-        const transport = new MockTransport();
-        const posts: any[] = [];
-        let shouldFail = true;
-        transport.route(
-            (url, method) => method === "POST" && url.endsWith("/commit"),
-            (_url, _method, body) => {
-                posts.push(JSON.parse(body));
-                if (shouldFail) return { status: 500, headers: {}, body: "hard failure" };
-                return { status: 200, headers: {}, body: "{}" };
-            },
-        );
-        resetAdapters();
-        syncModule._resetBatchStateForTests();
-        initAdapters({ storage: new MockStorage(), transport, config });
-        store.initStore(simpleHash);
+    it("a room whose head is below the cursor (the server lost entries) drops the cursor and the held entries, and renders again", async () => {
+        const { server } = setup();
+        for (const link of manyLinks(4, "old")) await server.commit({ additions: [link] }, TEST_KEY);
+        await syncModule.catchUp();
+        store.hold(2, 9);
+        server.wipe();
+        const fresh = makeLink({ source: "after-reset" });
+        await server.commit({ additions: [fresh] }, TEST_KEY);
         emittedDiffs = [];
-        syncStates = [];
-        keyRing = null;
-        // Throw from emitSyncState — simulates a torn-down runtime.
-        syncModule.initSync({
-            config,
-            getToken: async () => "test-token",
-            emitDiff: (diff) => emittedDiffs.push(diff),
-            emitSyncState: () => { throw new Error("runtime torn down"); },
-            getKeyRing: () => keyRing,
+
+        await syncModule.catchUp();
+
+        assert.deepEqual(emittedDiffs, [{ additions: [fresh], removals: [] }]);
+        assert.deepEqual(store.getCursor(), server.head());
+        assert.deepEqual(store.heldEntries(), []);
+    });
+
+    it("a fresh member's render holds what no key opens, and a key grant brings the whole room", async () => {
+        const { server } = setup();
+        const rk2 = generateRoomKey();
+        const early = manyLinks(3, "v1");
+        const late = manyLinks(3, "v2");
+        for (const link of early) await server.commit({ additions: [link] }, TEST_KEY, 1);
+        for (const link of late) await server.commit({ additions: [link] }, rk2, 2);
+        await server.commit({ removals: [early[0], late[0]] }, rk2, 2);
+
+        await syncModule.catchUp();
+        assert.deepEqual(await executorView(), await hashesOf(early.slice(1)));
+        assert.equal(store.heldEntries().length, 2, "the two live entries under version 2");
+
+        keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
+        await syncModule.catchUp();
+        assert.deepEqual(await executorView(), roomView(server));
+    });
+
+    it("performSync never throws: it logs and reports LinkLanguageInstalledButNotSynced on failure", async () => {
+        const { transport } = setup();
+        transport.route(() => true, () => jsonResponse({ error: "server error" }, 500));
+
+        assert.deepEqual(await syncModule.performSync(), nothing);
+        assert.ok(syncStates.includes("LinkLanguageInstalledButNotSynced"));
+    });
+
+    for (const what of ["fails", "succeeds"] as const) {
+        it(`performSync runs the key grants (onPostSync) when its pull ${what}`, { timeout: 5_000 }, async () => {
+            let granted!: () => void;
+            const grants = new Promise<void>((resolve) => { granted = resolve; });
+            const { transport, server } = setup({ onPostSync: async () => granted() });
+            if (what === "fails") transport.route(() => true, () => jsonResponse({ error: "down" }, 500));
+
+            await syncModule.performSync();
+            await grants; // the test fails on its timeout when onPostSync never runs
+
+            if (what === "fails") {
+                assert.deepEqual(syncStates, ["LinkLanguageInstalledButNotSynced"]);
+                assert.equal(store.getCursor(), null);
+            } else {
+                assert.deepEqual(syncStates, ["Synced"]);
+                assert.deepEqual(store.getCursor(), server.head(), "the pull rendered the room");
+            }
         });
+    }
 
-        // First flush: hard-fails all retries → tries to emit → emitter throws.
-        const X: LinkExpression = {
-            author: "did:key:zAuthor",
-            timestamp: "2026-01-01T00:00:00.000Z",
-            data: { source: "x", target: "t", predicate: "p" },
-            proof: { signature: "sig-X", key: "k" },
-        };
-        syncModule.enqueueCommitBatched({ additions: [X], removals: [] });
-        // Await one flush cycle only — drainCommitBatch would re-schedule
-        // the permanently-failing segment indefinitely.
-        await syncModule._awaitInflightForTests();
-        assert.equal(posts.length, 3, "first flush must attempt all 3 retries");
+    it("a 401 drops the token and the call runs once more with a fresh one", async () => {
+        let invalidated = 0;
+        let token = "stale";
+        const { transport, server } = setup({
+            getToken: async () => token,
+            invalidateToken: () => {
+                invalidated++;
+                token = "fresh";
+            },
+        });
+        cursorAt(server, 0);
+        transport.route(
+            (url, _m, headers) => new URL(url).pathname.endsWith("/sync") && headers["Authorization"] === "Bearer stale",
+            () => jsonResponse({ error: "session revoked" }, 401),
+        );
 
-        // Now the server recovers. The chain must still be live — the
-        // next enqueue must actually POST. The re-enqueued X from the
-        // failed flush coalesces with Y into one successful commit.
-        shouldFail = false;
-        const Y: LinkExpression = {
-            author: "did:key:zAuthor",
-            timestamp: "2026-01-01T00:00:00.001Z",
-            data: { source: "y", target: "t", predicate: "p" },
-            proof: { signature: "sig-Y", key: "k" },
-        };
-        syncModule.enqueueCommitBatched({ additions: [Y], removals: [] });
-        await syncModule.drainCommitBatch();
-        assert.ok(posts.length > 3, "chain must still be live after the poisoning attempt");
-        const successfulAdds = posts.slice(3).flatMap((p: any) => p.additions);
-        assert.ok(
-            successfulAdds.some((a: any) => a.data.source === "y"),
-            "Y must appear in a successful commit after the chain survived",
+        await syncModule.catchUp();
+        assert.equal(invalidated, 1);
+        assert.deepEqual(
+            transport.callsTo("/sync").map((c) => c.headers["Authorization"]),
+            ["Bearer stale", "Bearer fresh"],
         );
     });
 
-    it("re-enqueues failed segments for the next flush cycle", async () => {
-        // When a segment fails all retries, it and all remaining
-        // downstream segments get re-enqueued into the pending queue
-        // so the next flush picks them up automatically.
-        const transport = new MockTransport();
-        const posts: any[] = [];
-        let failCount = 0;
-        transport.route(
-            (url, method) => method === "POST" && url.endsWith("/commit"),
-            (_url, _method, body) => {
-                posts.push(JSON.parse(body));
-                failCount++;
-                // Fail the first 3 attempts (one full retry cycle),
-                // then succeed so the drain can settle.
-                if (failCount <= 3) return { status: 500, headers: {}, body: "hard failure" };
-                return { status: 200, headers: {}, body: "{}" };
-            },
-        );
-        setup(transport);
-        const X: LinkExpression = {
-            author: "did:key:zAuthor",
-            timestamp: "2026-01-01T00:00:00.000Z",
-            data: { source: "x", target: "t", predicate: "p" },
-            proof: { signature: "sig-X", key: "k" },
-        };
-        // Forces three segments: remove(X); add(X); remove(X).
-        syncModule.enqueueCommitBatched({ additions: [], removals: [X] });
-        syncModule.enqueueCommitBatched({ additions: [X], removals: [] });
-        syncModule.enqueueCommitBatched({ additions: [], removals: [X] });
-        await syncModule.drainCommitBatch();
-        // First flush: segment 1 fails 3 times → re-enqueued with segments 2+3.
-        // Second flush: segment 1 succeeds (attempt 4), then segments 2+3.
-        assert.ok(posts.length > 3,
-            `re-enqueued segments should produce more POSTs than the initial 3 retries (got ${posts.length})`);
-        assert.ok(syncStates.includes("LinkLanguageInstalledButNotSynced"),
-            "must report LinkLanguageInstalledButNotSynced on first failure");
+    it("refuses a /sync answer without the expected fields instead of reading it as a page", async () => {
+        const { transport, server } = setup();
+        cursorAt(server, 0);
+        transport.route((url) => new URL(url).pathname.endsWith("/sync"), () => jsonResponse({ diffs: [], revision: "r" }));
+
+        await assert.rejects(() => syncModule.catchUp(), /without the expected body/);
     });
 });
 
 // ---------------------------------------------------------------------------
-// refreshKeyRing — cooldown and recovery
+// render / currentRevision / missing
 // ---------------------------------------------------------------------------
 
-describe("sync: refreshKeyRing cooldown and recovery", () => {
-    it("returns null when skipped by cooldown and does not re-bootstrap", async () => {
-        const transport = new MockTransport();
-        resetAdapters();
-        syncModule._resetBatchStateForTests();
-        initAdapters({ storage: new MockStorage(), transport, config });
-        store.initStore(simpleHash);
-        emittedDiffs = [];
-        syncStates = [];
-        keyRing = null;
-
-        let refreshCallCount = 0;
-        let lastReturnValue: boolean | null = null;
-        let cooldownTimestamp = 0;
-
-        const refreshKeyRing = async (): Promise<boolean | null> => {
-            refreshCallCount++;
-            const now = Date.now();
-            if (now - cooldownTimestamp < 10_000) {
-                return null;
-            }
-            cooldownTimestamp = now;
-            return false;
-        };
-
-        syncModule.initSync({
-            config,
-            getToken: async () => "test-token",
-            emitDiff: (diff) => emittedDiffs.push(diff),
-            emitSyncState: (state) => syncStates.push(state),
-            getKeyRing: () => keyRing,
-            refreshKeyRing,
-        });
-
-        const rk = generateRoomKey();
-        const encLink = encryptLinkForWire(makeLink({ source: "secret" }), rk, 3);
-
-        transport.route(
-            (url, method) => method === "GET" && url.endsWith("/render"),
-            () => ({
-                status: 200,
-                headers: {},
-                body: JSON.stringify({ links: [encLink], revision: "rev-1", sequence: 1 }),
-            }),
-        );
-
-        await syncModule.bootstrap();
-
-        transport.route(
-            (url, method) => method === "GET" && url.includes("/sync"),
-            () => ({ status: 200, headers: {}, body: JSON.stringify({ diffs: [], revision: "rev-1", sequence: 1 }) }),
-        );
-
-        // First catchUp: refresh fires (not within cooldown)
+describe("sync: what the room holds", () => {
+    it("render() is always null: the language holds no link", async () => {
+        const { server } = setup();
+        await server.commit({ additions: [makeLink()] }, TEST_KEY);
         await syncModule.catchUp();
-        assert.equal(refreshCallCount, 1, "first catchUp should call refreshKeyRing");
-
-        // Second catchUp immediately: within cooldown window, should get null
-        await syncModule.catchUp();
-        assert.equal(refreshCallCount, 2, "second catchUp should still call refreshKeyRing");
-        // The dep returns null; _pendingMissingVersions survives for next cycle
+        assert.equal(syncModule.render(), null);
     });
 
-    it("catchUp re-bootstraps when refreshKeyRing returns true", async () => {
-        const transport = new MockTransport();
-        resetAdapters();
-        syncModule._resetBatchStateForTests();
-        initAdapters({ storage: new MockStorage(), transport, config });
-        store.initStore(simpleHash);
-        emittedDiffs = [];
-        syncStates = [];
-
-        const rk = generateRoomKey();
-        keyRing = new Map([[3, rk]]);
-
-        let callCount = 0;
-
-        syncModule.initSync({
-            config,
-            getToken: async () => "test-token",
-            emitDiff: (diff) => emittedDiffs.push(diff),
-            emitSyncState: (state) => syncStates.push(state),
-            getKeyRing: () => keyRing,
-            refreshKeyRing: async () => {
-                callCount++;
-                return callCount === 1 ? false : true;
-            },
-        });
-
-        const encLink = encryptLinkForWire(makeLink({ source: "secret" }), rk, 3);
-
-        // Bootstrap with null keyRing — link goes to pending
-        keyRing = null;
-        transport.route(
-            (url, method) => method === "GET" && url.endsWith("/render"),
-            () => ({
-                status: 200,
-                headers: {},
-                body: JSON.stringify({ links: [encLink], revision: "rev-1", sequence: 1 }),
-            }),
-        );
-
-        await syncModule.bootstrap();
-        assert.equal(store.allLinks().links.length, 0, "encrypted link should be skipped without key ring");
-
-        transport.route(
-            (url, method) => method === "GET" && url.includes("/sync"),
-            () => ({ status: 200, headers: {}, body: JSON.stringify({ diffs: [], revision: "rev-1", sequence: 1 }) }),
-        );
-
-        // First catchUp: refreshKeyRing returns false — no recovery
+    it("currentRevision() is empty before the first render, then the room's revision at the cursor", async () => {
+        const { server } = setup();
+        assert.equal(syncModule.currentRevision(), "");
+        await server.commit({ additions: [makeLink()] }, TEST_KEY);
         await syncModule.catchUp();
-        assert.equal(callCount, 1);
-        assert.equal(emittedDiffs.length, 0, "no emit when refresh returns false");
+        assert.equal(syncModule.currentRevision(), server.head().revision);
+    });
 
-        // Set keyRing so re-bootstrap can decrypt
-        keyRing = new Map([[3, rk]]);
-
-        // Re-route /render to return the encrypted link (re-bootstrap will re-fetch)
-        transport.route(
-            (url, method) => method === "GET" && url.endsWith("/render"),
-            () => ({
-                status: 200,
-                headers: {},
-                body: JSON.stringify({ links: [encLink], revision: "rev-2", sequence: 2 }),
-            }),
-        );
-
-        // Second catchUp: refreshKeyRing returns true — re-bootstraps and emits
+    it("missing() asks POST /missing with the link hashes, and answers the links the room lacks", async () => {
+        const { server, transport } = setup();
+        const [inRoom, absent] = [makeLink({ source: "in-room" }), makeLink({ source: "absent" })];
+        await server.commit({ additions: [inRoom] }, TEST_KEY);
         await syncModule.catchUp();
-        assert.equal(callCount, 2);
-        assert.ok(emittedDiffs.length > 0, "should emit recovered links after re-bootstrap");
-        assert.equal(emittedDiffs[0].additions[0].data.source, "secret");
+
+        assert.deepEqual(await syncModule.missing([inRoom, absent]), [absent]);
+        assert.deepEqual(JSON.parse(transport.callsTo("/missing")[0].body), { hashes: await Promise.all([inRoom, absent].map(wireLinkHash)) });
+    });
+
+    it("missing() matches a link with an empty predicate in either form it may have been sent in", async () => {
+        const { server } = setup();
+        const sentWithEmpty = makeLink({ source: "empty", predicate: "" });
+        const sentWithout = makeLink({ source: "none", predicate: undefined });
+        await server.commit({ additions: [sentWithEmpty, sentWithout] }, TEST_KEY);
+        await syncModule.catchUp();
+
+        const asked = [
+            { ...sentWithEmpty, data: { ...sentWithEmpty.data, predicate: undefined } },
+            { ...sentWithout, data: { ...sentWithout.data, predicate: "" } },
+        ];
+        assert.deepEqual(await syncModule.missing(asked), []);
+        const lacking = makeLink({ source: "lacking", predicate: undefined });
+        assert.deepEqual(await syncModule.missing([lacking]), [lacking]);
+    });
+
+    it("missing() asks at most 10000 hashes per call", async () => {
+        const { transport } = setup();
+        await syncModule.catchUp();
+        const links = manyLinks(5001).map((l) => ({ ...l, data: { ...l.data, predicate: undefined } }));
+
+        const lacking = await syncModule.missing(links);
+
+        assert.equal(lacking?.length, 5001);
+        assert.deepEqual(
+            transport.callsTo("/missing").map((c) => (JSON.parse(c.body) as { hashes: string[] }).hashes.length),
+            [10_000, 2],
+        );
+    });
+
+    it("missing() is null (unknown) before the first render, while an entry is held, and when the room's head is not the cursor", async () => {
+        const { server } = setup();
+        const link = makeLink();
+        assert.equal(await syncModule.missing([link]), null, "before the first render");
+
+        await syncModule.catchUp();
+        store.hold(1, 2);
+        assert.equal(await syncModule.missing([link]), null, "a held entry may remove a link the executor has");
+        store.release(1);
+
+        await server.commit({ additions: [makeLink({ source: "not-applied" })] }, TEST_KEY);
+        assert.equal(await syncModule.missing([link]), null, "an entry not applied yet may remove one");
+
+        await syncModule.catchUp();
+        assert.deepEqual(await syncModule.missing([link]), [link]);
     });
 });

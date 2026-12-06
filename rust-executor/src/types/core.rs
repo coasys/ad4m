@@ -1,14 +1,13 @@
-use deno_core::{anyhow::anyhow, error::AnyError};
+use anyhow::{anyhow, Error as AnyError};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt::Display;
 use std::str::FromStr;
 use ts_rs::TS;
 use url::Url;
 
-use super::domain::{
-    LinkExpressionInput, LinkInput, LinkStatus, NotificationInput, PerspectiveInput,
-};
+use super::domain::{LinkExpressionInput, LinkInput, LinkStatus, PerspectiveInput};
 use crate::agent::signatures::verify_or_false;
+use crate::secret::Secret;
 use regex::Regex;
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
@@ -25,6 +24,12 @@ pub struct Expression<T> {
 pub struct ExpressionProof {
     pub key: String,
     pub signature: String,
+    /// One seq of the log that lists the signer's key: the head seq the signer knew. With it,
+    /// the signature covers `coasys:link` `{data, timestamp, anchor}`; without it, the old
+    /// signed bytes (a device-only key, or a link made before key logs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub anchor: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
@@ -40,24 +45,46 @@ pub struct VerifiedExpression<T> {
 pub struct DecoratedExpressionProof {
     pub key: String,
     pub signature: String,
+    /// `true` only when the link counts for logic reads (its verdict is `valid`).
     pub valid: Option<bool>,
     pub invalid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub anchor: Option<u64>,
+}
+
+impl ExpressionProof {
+    /// This proof with the verdict `valid` (`true`: the expression counts).
+    pub fn decorated(&self, valid: bool) -> DecoratedExpressionProof {
+        DecoratedExpressionProof {
+            key: self.key.clone(),
+            signature: self.signature.clone(),
+            valid: Some(valid),
+            invalid: Some(!valid),
+            anchor: self.anchor,
+        }
+    }
+}
+
+impl DecoratedExpressionProof {
+    /// The signed part of this proof, without the verdict.
+    pub fn plain(&self) -> ExpressionProof {
+        ExpressionProof {
+            key: self.key.clone(),
+            signature: self.signature.clone(),
+            anchor: self.anchor,
+        }
+    }
 }
 
 impl<T: Serialize> From<Expression<T>> for VerifiedExpression<T> {
     fn from(expr: Expression<T>) -> Self {
         let valid = verify_or_false(&expr, "VerifiedExpression::from");
-        let invalid = !valid;
         VerifiedExpression {
+            proof: expr.proof.decorated(valid),
             author: expr.author,
             timestamp: expr.timestamp,
             data: expr.data,
-            proof: DecoratedExpressionProof {
-                key: expr.proof.key,
-                signature: expr.proof.signature,
-                valid: Some(valid),
-                invalid: Some(invalid),
-            },
         }
     }
 }
@@ -168,6 +195,7 @@ impl TryFrom<LinkExpressionInput> for LinkExpression {
             proof: ExpressionProof {
                 key: input.proof.key.ok_or(anyhow!("Key is required"))?,
                 signature: input.proof.signature.ok_or(anyhow!("Key is required"))?,
+                anchor: input.proof.anchor,
             },
             status: input.status,
         })
@@ -191,21 +219,82 @@ impl LinkExpression {
         }
     }
 
-    /// Derive the signature verdict for this link — the same recipe as
-    /// [`DecoratedLinkExpression::compute_proof_valid`], for the plain form
-    /// whose proof carries no verdict field at all. Code that hands links
-    /// across a trust boundary carries `LinkExpression` precisely so a
-    /// verdict cannot travel with them; the receiving side calls this instead
-    /// of believing anyone. Normalizing `data` first is not optional: the
-    /// signature was produced over the normalized link.
+    /// Derive the verdict for this link (`true` only when it counts) — the same recipe as
+    /// [`DecoratedLinkExpression::compute_proof_valid`], for the plain form whose proof
+    /// carries no verdict field at all. Code that hands links across a trust boundary carries
+    /// `LinkExpression` precisely so a verdict cannot travel with them; the receiving side
+    /// calls this instead of believing anyone.
     pub fn compute_proof_valid(&self) -> bool {
+        self.check().verdict.counts()
+    }
+
+    /// Whether this link's signature holds under its author's `did:key`, over its normalized
+    /// form and the bytes its proof names ([`crate::agent::signatures::signature_holds`]).
+    /// Reads no log: unlike [`Self::compute_proof_valid`], no revocation, freshness or expiry
+    /// enters it.
+    pub fn signature_holds(&self) -> bool {
+        crate::agent::signatures::signature_holds(&Expression::<Link> {
+            author: self.author.clone(),
+            timestamp: self.timestamp.clone(),
+            data: self.data.normalize(),
+            proof: self.proof.clone(),
+        })
+    }
+
+    /// The verdict of this link and its person ([`crate::identity::check_signed`]).
+    /// Normalizing `data` first is not optional: the signature was produced over the
+    /// normalized link.
+    pub fn check(&self) -> crate::identity::resolver::CheckedLink {
+        self.check_entered(None, None)
+    }
+
+    /// [`LinkExpression::check`] with what the caller knows of where the link entered the
+    /// space against its key's revocation ([`crate::identity::check_signed_entered`]).
+    pub fn check_entered(
+        &self,
+        entered_after_revoke: Option<bool>,
+        received_at: Option<u64>,
+    ) -> crate::identity::resolver::CheckedLink {
         let link_expr = Expression::<Link> {
             author: self.author.clone(),
             timestamp: self.timestamp.clone(),
             data: self.data.normalize(),
             proof: self.proof.clone(),
         };
-        verify_or_false(&link_expr, "LinkExpression::compute_proof_valid")
+        crate::identity::check_signed_entered(&link_expr, entered_after_revoke, received_at)
+    }
+
+    /// [`LinkExpression::check_entered`] for the bulk import, which fetches no signer log
+    /// ([`crate::identity::check_signed_import`]): an unanchored link from a signer the key
+    /// map does not know is `cantCheck`, not `valid`.
+    pub fn check_imported(
+        &self,
+        received_at: Option<u64>,
+    ) -> crate::identity::resolver::CheckedLink {
+        let link_expr = Expression::<Link> {
+            author: self.author.clone(),
+            timestamp: self.timestamp.clone(),
+            data: self.data.normalize(),
+            proof: self.proof.clone(),
+        };
+        crate::identity::check_signed_import(&link_expr, received_at)
+    }
+
+    /// [`LinkExpression::check_entered`] for a link this executor signed during the call that
+    /// writes it ([`crate::identity::check_signed_own`]): the local write path only, never a
+    /// link that arrives already signed.
+    pub fn check_own_entered(
+        &self,
+        entered_after_revoke: Option<bool>,
+        received_at: Option<u64>,
+    ) -> crate::identity::resolver::CheckedLink {
+        let link_expr = Expression::<Link> {
+            author: self.author.clone(),
+            timestamp: self.timestamp.clone(),
+            data: self.data.normalize(),
+            proof: self.proof.clone(),
+        };
+        crate::identity::check_signed_own(&link_expr, entered_after_revoke, received_at)
     }
 }
 
@@ -242,37 +331,74 @@ pub struct DecoratedLinkExpression {
     pub proof: DecoratedExpressionProof,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<LinkStatus>,
+    /// The link's verdict, as this executor judged it. Logic reads count only `valid`;
+    /// display reads show `cantCheck` and `flagged` with it, and show `invalid` only with
+    /// `includeUnverified: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub verdict: Option<crate::identity::verdict::LinkVerdict>,
+    /// The `did:scid` the signer's key speaks for (a bot key: its owner), derived from the
+    /// signer and the anchor; only on a `valid` link whose signer a log lists. The link itself
+    /// never carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub person: Option<String>,
 }
 
 impl DecoratedLinkExpression {
-    /// Derive the signature verdict for this link, without touching
-    /// `self.proof.valid`.
+    /// Whether this link counts: its stored verdict is `valid`
+    /// (`proof.valid == Some(true)` — the same `proofValid` a model query
+    /// requires on the reifier). `invalid`, `cantCheck` and `flagged` do not
+    /// count. This is the one cut every logic read of stored links makes —
+    /// schema discovery, property metadata, action lookup — so no reader
+    /// invents a second notion of "counts".
+    pub fn counts(&self) -> bool {
+        self.proof.valid == Some(true)
+    }
+
+    /// Derive the verdict for this link, without touching `self.proof.valid`: `true` only
+    /// when it counts ([`DecoratedLinkExpression::check`]).
     ///
-    /// `proof.valid` is a *read view* over the signature, not a stored fact, so
-    /// every place that needs the verdict recomputes it from here rather than
-    /// trusting a value someone handed along. Normalizing `data` first is not
-    /// optional: the signature was produced over the normalized link, so
-    /// verifying the raw form reports a valid link as invalid.
-    ///
-    /// A verification error counts as "not verified" — see
-    /// [`verify_or_false`](crate::agent::signatures::verify_or_false).
+    /// `proof.valid` is a *read view* over the signature and the signer's log, not a stored
+    /// fact, so every place that needs the verdict recomputes it from here rather than
+    /// trusting a value someone handed along.
     pub fn compute_proof_valid(&self) -> bool {
+        self.check().verdict.counts()
+    }
+
+    /// The verdict of this link and its person, from the signature and the executor's key map
+    /// ([`crate::identity::check_signed`]). Normalizing `data` first is not optional: the
+    /// signature was produced over the normalized link, so verifying the raw form reports a
+    /// valid link as invalid.
+    pub fn check(&self) -> crate::identity::resolver::CheckedLink {
+        self.check_with(crate::identity::check_signed)
+    }
+
+    fn check_with(
+        &self,
+        check: impl FnOnce(&Expression<Link>) -> crate::identity::resolver::CheckedLink,
+    ) -> crate::identity::resolver::CheckedLink {
         let link_expr = Expression::<Link> {
             author: self.author.clone(),
             timestamp: self.timestamp.clone(),
             data: self.data.normalize(),
-            proof: ExpressionProof {
-                key: self.proof.key.clone(),
-                signature: self.proof.signature.clone(),
-            },
+            proof: self.proof.plain(),
         };
-        verify_or_false(&link_expr, "DecoratedLinkExpression::compute_proof_valid")
+        check(&link_expr)
     }
 
+    /// Sets `proof.valid`, the verdict and the person from [`DecoratedLinkExpression::check`].
     pub fn verify_signature(&mut self) {
-        let valid = self.compute_proof_valid();
+        let checked = self.check();
+        self.set_judgement(checked);
+    }
+
+    fn set_judgement(&mut self, checked: crate::identity::resolver::CheckedLink) {
+        let valid = checked.verdict.counts();
         self.proof.valid = Some(valid);
         self.proof.invalid = Some(!valid);
+        self.verdict = Some(checked.verdict);
+        self.person = checked.person;
     }
 }
 
@@ -280,13 +406,15 @@ impl From<(LinkExpression, LinkStatus)> for DecoratedLinkExpression {
     fn from((expr, status): (LinkExpression, LinkStatus)) -> Self {
         let mut expr: Expression<Link> = expr.into();
         expr.data = expr.data.normalize();
-        let verified_expr: VerifiedExpression<Link> = expr.into();
+        let checked = crate::identity::check_signed(&expr);
         DecoratedLinkExpression {
-            author: verified_expr.author,
-            timestamp: verified_expr.timestamp,
-            data: verified_expr.data,
-            proof: verified_expr.proof,
+            proof: expr.proof.decorated(checked.verdict.counts()),
+            author: expr.author,
+            timestamp: expr.timestamp,
+            data: expr.data,
             status: Some(status),
+            verdict: Some(checked.verdict),
+            person: checked.person,
         }
     }
 }
@@ -297,11 +425,37 @@ impl From<DecoratedLinkExpression> for LinkExpression {
             author: decorated.author,
             timestamp: decorated.timestamp,
             data: decorated.data.normalize(),
-            proof: ExpressionProof {
-                key: decorated.proof.key,
-                signature: decorated.proof.signature,
-            },
+            proof: decorated.proof.plain(),
             status: decorated.status,
+        }
+    }
+}
+
+/// A stored link, as a removal for `link_mutations`.
+impl From<DecoratedLinkExpression> for LinkExpressionInput {
+    fn from(link: DecoratedLinkExpression) -> Self {
+        LinkExpressionInput {
+            author: link.author,
+            timestamp: link.timestamp,
+            data: link.data.into(),
+            proof: super::domain::ExpressionProofInput {
+                key: Some(link.proof.key),
+                signature: Some(link.proof.signature),
+                valid: link.proof.valid,
+                invalid: link.proof.invalid,
+                anchor: link.proof.anchor,
+            },
+            status: link.status,
+        }
+    }
+}
+
+impl From<Link> for LinkInput {
+    fn from(link: Link) -> Self {
+        LinkInput {
+            predicate: link.predicate,
+            source: link.source,
+            target: link.target,
         }
     }
 }
@@ -462,8 +616,9 @@ impl PerspectiveDiff {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, TS)]
-#[serde(rename_all = "camelCase")]
+/// A notification as the executor stores and fires it. Not serialisable: its webhook
+/// credential goes only to the webhook. Results and events carry [`NotificationView`].
+#[derive(Debug, Clone)]
 pub struct Notification {
     pub id: String,
     pub granted: bool,
@@ -474,8 +629,136 @@ pub struct Notification {
     pub trigger: String,
     pub perspective_ids: Vec<String>,
     pub webhook_url: String,
-    pub webhook_auth: String,
-    pub user_email: Option<String>, // NULL for main agent, Some(email) for managed users
+    pub webhook_auth: Secret,
+    /// The owner's DID: a managed user's, or the main agent's.
+    pub owner_did: String,
+}
+
+impl Notification {
+    /// The notification as its owner and the operator see it.
+    pub fn view(&self) -> NotificationView {
+        NotificationView {
+            id: self.id.clone(),
+            granted: self.granted,
+            description: self.description.clone(),
+            app_name: self.app_name.clone(),
+            app_url: self.app_url.clone(),
+            app_icon_path: self.app_icon_path.clone(),
+            trigger: self.trigger.clone(),
+            perspective_ids: self.perspective_ids.clone(),
+            webhook_url: self.webhook_url.clone(),
+            has_webhook_auth: !self.webhook_auth.is_empty(),
+            owner_did: self.owner_did.clone(),
+        }
+    }
+
+    /// The webhook credential after an update that moves the notification to `webhook_url`
+    /// and sends `sent`: a sent value (`""` clears it) replaces the stored one; without one
+    /// the stored credential stays, unless it is set and the URL changes.
+    pub fn webhook_auth_after_update(
+        &self,
+        webhook_url: &str,
+        sent: Option<Secret>,
+    ) -> Result<Secret, WebhookAuthNotResent> {
+        match sent {
+            Some(sent) => Ok(sent),
+            None if self.webhook_auth.is_empty()
+                || same_endpoint(&self.webhook_url, webhook_url) =>
+            {
+                Ok(self.webhook_auth.clone())
+            }
+            None => Err(WebhookAuthNotResent),
+        }
+    }
+
+    /// Every field, the credential included, for equality and ordering: the fire path
+    /// keys its trigger matches by notification, and an edited credential is another
+    /// notification there, as it was before the credential became a [`Secret`]. The
+    /// value is read in place and leaves nothing.
+    #[allow(clippy::type_complexity)]
+    fn ordering_key(
+        &self,
+    ) -> (
+        (&str, bool, &str, &str),
+        (&str, &str, &str),
+        (&[String], &str),
+        (&str, &str),
+    ) {
+        (
+            (&self.id, self.granted, &self.description, &self.app_name),
+            (&self.app_url, &self.app_icon_path, &self.trigger),
+            (&self.perspective_ids, &self.webhook_url),
+            (self.webhook_auth.expose(), &self.owner_did),
+        )
+    }
+}
+
+impl PartialEq for Notification {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Notification {}
+
+impl PartialOrd for Notification {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Notification {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.ordering_key().cmp(&other.ordering_key())
+    }
+}
+
+/// `runtime.updateNotification` was asked to keep a stored webhook credential while moving
+/// the notification to another webhook URL. The credential goes only to the webhook it was
+/// set for, so the caller sends it again (or an empty one) with the new URL. A caller's
+/// mistake: a bad request.
+#[derive(Debug)]
+pub struct WebhookAuthNotResent;
+
+impl std::fmt::Display for WebhookAuthNotResent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The notification has a stored webhook credential and the webhook URL changed: \
+             send webhookAuth again (an empty string for none) to move the notification to \
+             another webhook",
+        )
+    }
+}
+
+impl std::error::Error for WebhookAuthNotResent {}
+
+/// Whether `sent` names the same endpoint as `stored`: equal as parsed URLs, or as strings
+/// when either does not parse.
+pub(crate) fn same_endpoint(stored: &str, sent: &str) -> bool {
+    match (Url::parse(stored), Url::parse(sent)) {
+        (Ok(stored), Ok(sent)) => stored == sent,
+        _ => stored == sent,
+    }
+}
+
+/// A notification as RPC results and events show it: whether a webhook credential is
+/// set, never the credential.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "Notification")]
+pub struct NotificationView {
+    pub id: String,
+    pub granted: bool,
+    pub description: String,
+    pub app_name: String,
+    pub app_url: String,
+    pub app_icon_path: String,
+    pub trigger: String,
+    pub perspective_ids: Vec<String>,
+    pub webhook_url: String,
+    pub has_webhook_auth: bool,
+    /// The owner's DID: a managed user's, or the main agent's.
+    pub owner_did: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, TS)]
@@ -498,32 +781,10 @@ pub struct AITask {
     pub updated_at: String,
 }
 
-impl Notification {
-    pub fn from_input_and_id(
-        id: String,
-        input: NotificationInput,
-        user_email: Option<String>,
-    ) -> Self {
-        Notification {
-            id,
-            granted: false,
-            description: input.description,
-            app_name: input.app_name,
-            app_url: input.app_url,
-            app_icon_path: input.app_icon_path,
-            trigger: input.trigger,
-            perspective_ids: input.perspective_ids,
-            webhook_url: input.webhook_url,
-            webhook_auth: input.webhook_auth,
-            user_email,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TriggeredNotification {
-    pub notification: Notification,
+    pub notification: NotificationView,
     pub perspective_id: String,
     pub trigger_match: String,
 }
@@ -577,41 +838,6 @@ impl ToString for ModelApiType {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelApi {
-    pub base_url: Url,
-    pub api_key: String,
-    pub model: String,
-    pub api_type: ModelApiType,
-    /// Ceiling for the context window requested from the provider, in tokens.
-    ///
-    /// Only the Ollama provider reads this today: `num_ctx` sizes the KV
-    /// cache at model load, so the right ceiling depends on how much VRAM
-    /// the operator of that Ollama host can spend — a per-model decision,
-    /// not a compile-time one. Unset falls back to the provider's built-in
-    /// default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_num_ctx: Option<u32>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalModel {
-    pub file_name: String,
-    pub tokenizer_source: Option<TokenizerSource>,
-    pub huggingface_repo: Option<String>,
-    pub revision: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct TokenizerSource {
-    pub repo: String,
-    pub revision: String,
-    pub file_name: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, TS)]
 #[serde(rename_all = "UPPERCASE")]
 #[ts(export)]
@@ -623,6 +849,9 @@ pub enum ModelType {
     Embedding,
     #[serde(alias = "transcription", alias = "Transcription")]
     Transcription,
+    /// Text to speech (`/v1/audio/speech`), served by an endpoint with the speech capability.
+    #[serde(alias = "speech", alias = "Speech")]
+    Speech,
 }
 
 impl Display for ModelType {
@@ -631,19 +860,356 @@ impl Display for ModelType {
             ModelType::Llm => write!(f, "LLM"),
             ModelType::Embedding => write!(f, "EMBEDDING"),
             ModelType::Transcription => write!(f, "TRANSCRIPTION"),
+            ModelType::Speech => write!(f, "SPEECH"),
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
-#[serde(rename_all = "camelCase")]
+/// A model: one upstream model on one endpoint. The endpoint owns the URL, the key and the
+/// protocol; the model names the endpoint, the id the endpoint knows the model by, and what
+/// the executor uses it for. Its `name` is what `/v1` clients send and the host-rate key.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub id: String,
     pub name: String,
-    pub api: Option<ModelApi>,
-    pub local: Option<LocalModel>,
-    #[serde(rename = "modelType")]
     pub model_type: ModelType,
+    pub endpoint_id: String,
+    pub remote_model: String,
+    /// See [`ModelView::native_tools`].
+    pub native_tools: Option<bool>,
+}
+
+impl Model {
+    /// Whether a prompt with tools reaches this model as tool definitions. Otherwise the
+    /// caller renders the tools into the prompt and reads the calls back from the text.
+    ///
+    /// Anthropic and Ollama take tools by default. An OpenAI-shaped server takes them only
+    /// when the model says so: llama-server, vLLM and the hosted clones differ per model
+    /// and per server flag, and a server that ignores `tools` answers in prose.
+    pub fn uses_native_tools(&self, endpoint: &Endpoint) -> bool {
+        let protocol = endpoint.kind.protocol();
+        crate::ai_service::providers::api_type_supports_native_tools(&protocol)
+            && self
+                .native_tools
+                .unwrap_or(protocol != ModelApiType::OpenAi)
+    }
+
+    /// The model as RPC results show it, with where it stands on `endpoint` (`None`: the
+    /// endpoint is gone).
+    pub fn view(&self, endpoint: Option<&Endpoint>) -> ModelView {
+        ModelView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            model_type: self.model_type.clone(),
+            endpoint_id: self.endpoint_id.clone(),
+            remote_model: self.remote_model.clone(),
+            native_tools: self.native_tools,
+            status: match endpoint {
+                Some(endpoint) => endpoint.model_status(&self.remote_model),
+                None => ModelStatus {
+                    state: ModelState::EndpointDown,
+                    progress: None,
+                    detail: Some("The model's endpoint is gone".to_string()),
+                },
+            },
+        }
+    }
+}
+
+/// A model as RPC results show it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "Model")]
+pub struct ModelView {
+    pub id: String,
+    pub name: String,
+    pub model_type: ModelType,
+    pub endpoint_id: String,
+    /// The id the endpoint knows the model by.
+    pub remote_model: String,
+    /// Whether prompts with tools send them as tool definitions. Unset: yes on Anthropic
+    /// and Ollama endpoints, no on an OpenAI-shaped server (see [`Model::uses_native_tools`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_tools: Option<bool>,
+    /// Where the model stands by its endpoint's last health check.
+    pub status: ModelStatus,
+}
+
+/// What an endpoint is, for discovery and health. The chat wire protocol is
+/// [`EndpointKind::protocol`]: llama-server, vLLM, speaches and OpenAI speak the same one
+/// and differ only in how they list models.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, TS)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EndpointKind {
+    /// `/api/tags`, `/api/show`, `/api/pull`, `/api/delete`, native `/api/chat`.
+    Ollama,
+    /// `/v1/models`, `/props`.
+    LlamaServer,
+    /// `/v1/models`.
+    Vllm,
+    /// api.openai.com and its clones (Groq, OpenRouter, Gemini compat).
+    OpenAi,
+    Anthropic,
+    /// speaches, a Parakeet wrapper, whisper.cpp with `--inference-path`.
+    OpenAiAudio,
+    /// Anything else that answers `/v1/models`.
+    OpenAiCompatible,
+}
+
+impl EndpointKind {
+    /// The chat wire protocol. Only Ollama and Anthropic are not OpenAI-shaped.
+    pub fn protocol(&self) -> ModelApiType {
+        match self {
+            EndpointKind::Ollama => ModelApiType::Ollama,
+            EndpointKind::Anthropic => ModelApiType::Anthropic,
+            EndpointKind::LlamaServer
+            | EndpointKind::Vllm
+            | EndpointKind::OpenAi
+            | EndpointKind::OpenAiAudio
+            | EndpointKind::OpenAiCompatible => ModelApiType::OpenAi,
+        }
+    }
+
+    /// What an endpoint of this kind serves when its models say nothing more (plan §3.3).
+    pub fn default_capabilities(&self) -> Vec<AiCapability> {
+        use AiCapability::*;
+        match self {
+            EndpointKind::OpenAi => vec![Chat, Embeddings, Transcription, Speech],
+            EndpointKind::Ollama => vec![Chat, Embeddings],
+            EndpointKind::OpenAiAudio => vec![Transcription],
+            EndpointKind::Anthropic
+            | EndpointKind::LlamaServer
+            | EndpointKind::Vllm
+            | EndpointKind::OpenAiCompatible => vec![Chat],
+        }
+    }
+}
+
+/// What an endpoint or one of its models can do.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum AiCapability {
+    Chat,
+    Embeddings,
+    Transcription,
+    Speech,
+}
+
+impl From<&ModelType> for AiCapability {
+    fn from(model_type: &ModelType) -> Self {
+        match model_type {
+            ModelType::Llm => AiCapability::Chat,
+            ModelType::Embedding => AiCapability::Embeddings,
+            ModelType::Transcription => AiCapability::Transcription,
+            ModelType::Speech => AiCapability::Speech,
+        }
+    }
+}
+
+/// An upstream model server, as the executor stores and uses it. Not serialisable: it
+/// holds the key. RPC results and events carry [`EndpointView`].
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    pub id: String,
+    pub name: String,
+    pub kind: EndpointKind,
+    pub base_url: Url,
+    /// Empty: no key.
+    pub api_key: Secret,
+    /// Probed when added without any, else the operator's. A health check adds what the
+    /// models it lists do; it removes nothing.
+    pub capabilities: Vec<AiCapability>,
+    /// Ceiling for Ollama's `num_ctx` on every model it serves.
+    pub max_num_ctx: Option<u32>,
+    /// See [`EndpointView::request_timeout_secs`].
+    pub request_timeout_secs: Option<u32>,
+    /// See [`EndpointView::max_concurrent`].
+    pub max_concurrent: Option<u32>,
+    /// See [`EndpointView::managed`].
+    pub managed: bool,
+    pub health: EndpointHealth,
+}
+
+impl Endpoint {
+    /// Where `remote_model` stands on this endpoint by its last health check: down when
+    /// the endpoint is, missing when it answered and did not list the model (Ollama lists
+    /// `m` as `m:latest`), unknown before a check. Carries no detail of the endpoint's:
+    /// managed users read model statuses, and the endpoint's health names its URL
+    /// (`ai.endpoints`, the operator's, has it).
+    pub fn model_status(&self, remote_model: &str) -> ModelStatus {
+        let served = || {
+            self.health.served_models.iter().any(|served| {
+                served == remote_model || served.strip_suffix(":latest") == Some(remote_model)
+            })
+        };
+        let state = match self.health.state {
+            EndpointState::Unknown => ModelState::Unknown,
+            EndpointState::Unreachable | EndpointState::Unauthorized => ModelState::EndpointDown,
+            EndpointState::Reachable if served() => ModelState::Ready,
+            EndpointState::Reachable => ModelState::Missing,
+        };
+        ModelStatus {
+            state,
+            progress: None,
+            detail: None,
+        }
+    }
+
+    /// The endpoint as a client sees it: whether a key is set, never the key.
+    pub fn view(&self) -> EndpointView {
+        EndpointView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: self.kind,
+            base_url: self.base_url.clone(),
+            has_api_key: !self.api_key.is_empty(),
+            capabilities: self.capabilities.clone(),
+            max_num_ctx: self.max_num_ctx,
+            request_timeout_secs: self.request_timeout_secs,
+            max_concurrent: self.max_concurrent,
+            managed: self.managed,
+            health: self.health.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Endpoint {
+    /// An endpoint of `kind` at `base_url`, never checked, serving what its kind serves.
+    pub fn for_test(name: &str, kind: EndpointKind, base_url: &str, api_key: &str) -> Endpoint {
+        Endpoint {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            kind,
+            base_url: Url::parse(base_url).expect("a test endpoint URL parses"),
+            api_key: Secret::new(api_key),
+            capabilities: kind.default_capabilities(),
+            max_num_ctx: None,
+            request_timeout_secs: None,
+            max_concurrent: None,
+            managed: false,
+            health: EndpointHealth::default(),
+        }
+    }
+}
+
+/// An endpoint as RPC results show it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "AiEndpoint")]
+pub struct EndpointView {
+    pub id: String,
+    pub name: String,
+    pub kind: EndpointKind,
+    pub base_url: Url,
+    pub has_api_key: bool,
+    pub capabilities: Vec<AiCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_num_ctx: Option<u32>,
+    /// How long a request to this endpoint may take, queueing included. Unset: 300 s for
+    /// chat `/v1` forwards, 600 s for chat the executor answers, 60 s for embeddings, 120 s
+    /// for speech. An OpenAI-protocol chat client uses this value for a stream too. A value
+    /// above 600 s is kept. A stream has no second timer in `within_endpoint_limits`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u32>,
+    /// At most this many requests to this endpoint at once; the rest queue. Unset: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+    /// The executor's own local AI runs this server (`ai.localInstall`): its URL, key and
+    /// models follow the supervisor, `ai.updateEndpoint` and `ai.removeEndpoint` refuse it,
+    /// and its health is the supervisor's liveness check. `ai.localRemove` removes it.
+    #[serde(default)]
+    pub managed: bool,
+    pub health: EndpointHealth,
+}
+
+/// The last health check of an endpoint.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointHealth {
+    pub state: EndpointState,
+    /// Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number")]
+    pub checked_at: Option<i64>,
+    /// The upstream's reason, with the endpoint's key scrubbed out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The model ids the last check listed.
+    pub served_models: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, TS)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EndpointState {
+    #[default]
+    Unknown,
+    Reachable,
+    Unauthorized,
+    Unreachable,
+}
+
+/// A server found on a loopback port by `ai.detectEndpoints`. Nothing is saved.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedEndpoint {
+    pub kind: EndpointKind,
+    pub base_url: Url,
+    pub capabilities: Vec<AiCapability>,
+    pub served_models: Vec<String>,
+}
+
+/// One model an endpoint lists.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredModel {
+    pub id: String,
+    /// What the endpoint says the model does, or a guess from its id where it says nothing.
+    pub capabilities: Vec<AiCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u32>,
+}
+
+/// Where an upstream model stands.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStatus {
+    pub state: ModelState,
+    /// 0..100, only while `PULLING`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, TS)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ModelState {
+    /// The endpoint has not been checked yet.
+    Unknown,
+    Ready,
+    Missing,
+    Pulling,
+    EndpointDown,
+}
+
+/// The `model-status` event: an upstream model on one endpoint, e.g. while `ai.pullModel`
+/// downloads it. A model names it by its `endpointId` and `remoteModel`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStatusEvent {
+    pub endpoint_id: String,
+    pub remote_model: String,
+    pub status: ModelStatus,
+}
+
+/// The `ai-endpoint-status` event: an endpoint's health or capabilities changed.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AiEndpointStatusEvent {
+    pub endpoint_id: String,
+    pub health: EndpointHealth,
+    pub capabilities: Vec<AiCapability>,
 }
 
 // Internal User struct - NOT exposed via REST API
@@ -678,4 +1244,44 @@ pub struct UserInfo {
     pub username: String,
     pub did: String,
     pub last_seen: Option<i64>,
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    fn notification(webhook_auth: &str) -> Notification {
+        Notification {
+            id: "n".into(),
+            granted: true,
+            description: String::new(),
+            app_name: String::new(),
+            app_url: String::new(),
+            app_icon_path: String::new(),
+            trigger: String::new(),
+            perspective_ids: vec![],
+            webhook_url: "https://hook.test".into(),
+            webhook_auth: webhook_auth.into(),
+            owner_did: "did:x".into(),
+        }
+    }
+
+    // The fire path keys trigger matches by notification, so equality and order still
+    // include the credential, as the derived impls did.
+    #[test]
+    fn equality_and_order_include_the_credential() {
+        assert_eq!(notification("a"), notification("a"));
+        assert_ne!(notification("a"), notification("b"));
+        assert!(notification("a") < notification("b"));
+    }
+
+    #[test]
+    fn the_view_and_debug_never_carry_the_credential() {
+        let n = notification("wh-cred");
+        let json = serde_json::to_string(&n.view()).unwrap();
+        assert!(!json.contains("wh-cred"), "{json}");
+        assert!(json.contains(r#""hasWebhookAuth":true"#), "{json}");
+        assert!(!format!("{n:?}").contains("wh-cred"));
+        assert!(!notification("").view().has_webhook_auth);
+    }
 }

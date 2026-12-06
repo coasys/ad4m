@@ -1,8 +1,11 @@
-import { PerspectiveProxy, QuerySubscriptionProxy } from './PerspectiveProxy';
+import { PerspectiveProxy } from './PerspectiveProxy';
+import { PerspectiveClient } from './PerspectiveClient';
+import { Mirror } from '../mirror/Mirror';
 import { Link, LinkExpression } from '../links/Links';
 import { LinkQuery } from './LinkQuery';
 import { Literal } from '../Literal';
 import { SHACLFlow } from '../shacl/SHACLFlow';
+import { TextContent } from './TextContent';
 
 function createProxy(client: any): PerspectiveProxy {
   return new PerspectiveProxy(
@@ -11,489 +14,130 @@ function createProxy(client: any): PerspectiveProxy {
   );
 }
 
-describe('QuerySubscriptionProxy', () => {
-  it('treats the initial subscribeQuery() result as a completed initialization', async () => {
-    const initialResult = [
-      {
-        source: 'literal:string:test-channel',
-        predicate: 'flux://has_channel_name',
-        target: 'literal:string:Runtime Fix Channel',
-      },
-    ];
-
-    const unsubscribe = jest.fn();
-    const mockClient = {
-      subscribeQuery: jest.fn().mockResolvedValue({
-        subscriptionId: 'sub-1',
-        result: initialResult,
-      }),
-      subscribeToQueryUpdates: jest.fn().mockReturnValue(unsubscribe),
-      keepAliveQuery: jest.fn().mockResolvedValue(true),
+describe('perspective.liveSparql', () => {
+  function liveClient(subscribe: jest.Mock) {
+    const reconnects = new Set<() => void>();
+    // The real client over a bare mirror: it opens and shares live queries; its calls are the fakes below.
+    const client = Object.assign(new PerspectiveClient('http://localhost:0', undefined, { mirror: new Mirror(() => '', () => {}, () => null) } as any), {
+      subscribe,
+      onQueryUpdate: (_cb: any) => () => {},
+      onReconnect: (cb: () => void) => { reconnects.add(cb); return () => reconnects.delete(cb); },
       disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    } as any;
+    }) as any;
+    return { client, reconnects };
+  }
 
-    const subscription = new QuerySubscriptionProxy('perspective-1', 'SELECT * WHERE { ?s ?p ?o }', mockClient);
-
-    await subscription.subscribe();
-
-    const initialized = await Promise.race([
-      subscription.initialized.then(() => 'resolved'),
-      new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 25)),
-    ]);
-
-    expect(initialized).toBe('resolved');
-    expect(subscription.result).toEqual(initialResult);
-    expect(mockClient.subscribeQuery).toHaveBeenCalledWith('perspective-1', 'SELECT * WHERE { ?s ?p ?o }');
-    expect(mockClient.subscribeToQueryUpdates).toHaveBeenCalledWith('sub-1', expect.any(Function));
-
-    subscription.dispose();
-    expect(unsubscribe).toHaveBeenCalled();
+  it('opens through perspective.subscribe and resolves `first` with the rows, marked initial', async () => {
+    const { client } = liveClient(jest.fn().mockResolvedValue({ subscriptionId: 'sub-1', result: [{ s: 'a' }], revision: 0 }));
+    const live = createProxy(client).liveSparql('SELECT * WHERE { ?s ?p ?o }', { keepAliveMs: 0 });
+    await expect(live.first).resolves.toEqual([{ s: 'a' }]);
+    expect(live.getSnapshot()).toMatchObject({ status: 'ready', data: [{ s: 'a' }], initial: true });
+    expect(client.subscribe).toHaveBeenCalledWith(
+      'test-uuid', { sparql: 'SELECT * WHERE { ?s ?p ?o }' }, { signal: expect.any(AbortSignal), timeoutMs: undefined });
+    live.dispose();
+    await new Promise(r => setTimeout(r, 10));
+    expect(client.disposeQuerySubscription).toHaveBeenCalledWith('test-uuid', 'sub-1');
   });
 
-  // Subscribers of the same query share one executor subscription id, and each
-  // disposeQuerySubscription releases one hold on it. Every hold this proxy
-  // acquires must be released exactly once.
-  describe('executor hold', () => {
-    function holdClient(ids: string[]) {
-      let next = 0;
-      return {
-        subscribeQuery: jest.fn(async () => ({ subscriptionId: ids[next++], result: [] })),
-        subscribeToQueryUpdates: jest.fn(() => jest.fn()),
-        keepAliveQuery: jest.fn().mockResolvedValue(true),
-        disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-      } as any;
+  it('publishes a copy of the rows, so changing `data` does not corrupt later diffs', async () => {
+    const { client } = liveClient(jest.fn().mockResolvedValue({ subscriptionId: 'sub-1', result: [{ s: 'a' }], revision: 0 }));
+    let push!: (u: any) => void;
+    client.onQueryUpdate = (cb: any) => { push = cb; return () => {}; };
+    const live = createProxy(client).liveSparql('SELECT * WHERE { ?s ?p ?o }');
+    const rows = await live.first;
+    rows.push({ s: 'x' });
+    rows[0].s = 'changed';
+    push({ subscriptionId: 'sub-1', revision: 1, added: [{ s: 'b' }], removed: [] });
+    expect(live.getSnapshot().data).toEqual([{ s: 'a' }, { s: 'b' }]);
+    live.dispose();
+  });
+
+  it('passes the timeout to the open call', async () => {
+    const { client } = liveClient(jest.fn().mockResolvedValue({ subscriptionId: 'sub-1', result: [], revision: 0 }));
+    const live = createProxy(client).liveSparql('SELECT ?x WHERE { ?x ?p ?o }', { timeoutMs: 5000 });
+    await live.first;
+    expect(client.subscribe.mock.calls[0][2]).toMatchObject({ timeoutMs: 5000 });
+    live.dispose();
+  });
+
+  it('rejects `first` and sets the error snapshot when the subscribe call fails', async () => {
+    const { client } = liveClient(jest.fn().mockRejectedValue(new Error('locked')));
+    const live = createProxy(client).liveSparql('SELECT ?x WHERE { ?x ?p ?o }');
+    await expect(live.first).rejects.toThrow('locked');
+    expect(live.getSnapshot()).toMatchObject({ status: 'error' });
+  });
+
+  it('leaves no unhandled rejection when the caller never reads `first`', async () => {
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', record);
+    try {
+      const { client } = liveClient(jest.fn().mockRejectedValue(new Error('refused')));
+      createProxy(client).liveSparql('not sparql');
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', record);
     }
-
-    it('dispose() releases the hold once, even when called twice', async () => {
-      const mockClient = holdClient(['shared-sub']);
-      const subscription = new QuerySubscriptionProxy('p-1', 'SELECT ?x WHERE { ?x ?p ?o }', mockClient);
-      await subscription.subscribe();
-
-      subscription.dispose();
-      subscription.dispose();
-
-      expect(mockClient.disposeQuerySubscription).toHaveBeenCalledTimes(1);
-      expect(mockClient.disposeQuerySubscription).toHaveBeenCalledWith('p-1', 'shared-sub');
-    });
-
-    it('a retried subscribe() releases the hold it replaces', async () => {
-      // The executor returns the same id while the entry is alive, so the
-      // retry adds a second hold on it; the first must be released.
-      const mockClient = holdClient(['shared-sub', 'shared-sub']);
-      const subscription = new QuerySubscriptionProxy('p-1', 'SELECT ?x WHERE { ?x ?p ?o }', mockClient);
-      await subscription.subscribe();
-      await subscription.subscribe();
-      expect(mockClient.disposeQuerySubscription).toHaveBeenCalledTimes(1);
-
-      subscription.dispose();
-      expect(mockClient.disposeQuerySubscription).toHaveBeenCalledTimes(2);
-      expect(mockClient.disposeQuerySubscription).toHaveBeenNthCalledWith(2, 'p-1', 'shared-sub');
-    });
-
-    it('a reconnect swap releases the hold it replaces', async () => {
-      let reconnectCallback: (() => Promise<void>) | undefined;
-      const mockClient = holdClient(['sub-1', 'sub-2']);
-      mockClient.onReconnect = jest.fn((cb: () => Promise<void>) => {
-        reconnectCallback = cb;
-        return jest.fn();
-      });
-      const subscription = new QuerySubscriptionProxy('p-1', 'SELECT ?x WHERE { ?x ?p ?o }', mockClient);
-      await subscription.subscribe();
-
-      await reconnectCallback!();
-      expect(subscription.id).toBe('sub-2');
-      expect(mockClient.disposeQuerySubscription).toHaveBeenCalledTimes(1);
-      expect(mockClient.disposeQuerySubscription).toHaveBeenCalledWith('p-1', 'sub-1');
-
-      subscription.dispose();
-      subscription.dispose();
-      expect(mockClient.disposeQuerySubscription).toHaveBeenCalledTimes(2);
-      expect(mockClient.disposeQuerySubscription).toHaveBeenNthCalledWith(2, 'p-1', 'sub-2');
-    });
   });
 
-  it('re-subscribes immediately when onReconnect fires', async () => {
-    let reconnectCallback: (() => void) | undefined;
-    const initialUnsubscribe = jest.fn();
-    const reconnectUnsubscribe = jest.fn();
-    let subscribeToUpdatesCall = 0;
-    const unsubReconnect = jest.fn();
-    const mockClient = {
-      subscribeQuery: jest.fn().mockResolvedValue({
-        subscriptionId: 'sub-1',
-        result: [{ s: 'a', p: 'b', o: 'c' }],
-      }),
-      subscribeToQueryUpdates: jest.fn(() => {
-        subscribeToUpdatesCall++;
-        return subscribeToUpdatesCall === 1 ? initialUnsubscribe : reconnectUnsubscribe;
-      }),
-      keepAliveQuery: jest.fn().mockResolvedValue(true),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-      onReconnect: jest.fn((cb: () => void) => {
-        reconnectCallback = cb;
-        return unsubReconnect;
-      }),
-    } as any;
-
-    const subscription = new QuerySubscriptionProxy('perspective-1', 'SELECT ?x WHERE { ?x ?p ?o }', mockClient);
-    await subscription.subscribe();
-
-    // onReconnect should have been registered
-    expect(mockClient.onReconnect).toHaveBeenCalledTimes(1);
-    expect(reconnectCallback).toBeDefined();
-
-    // Reset call counts to isolate the reconnect re-subscribe — but do NOT
-    // reset the monotonic counter: the mock must keep returning DISTINCT
-    // unsubscribers so the assertions below can tell "old callback disposed"
-    // apart from "new callback disposed" (they'd be the same jest.fn if the
-    // counter restarted at 1).
-    mockClient.subscribeQuery.mockClear();
-    mockClient.subscribeToQueryUpdates.mockClear();
-
-    // Return a fresh subscriptionId on reconnect
-    mockClient.subscribeQuery.mockResolvedValue({
-      subscriptionId: 'sub-2',
-      result: [{ s: 'x', p: 'y', o: 'z' }],
-    });
-
-    // Simulate reconnect
-    reconnectCallback!();
-    // Allow the async swap to settle
-    await new Promise((r) => setTimeout(r, 10));
-
-    // Should have re-established the server-side subscription with a fresh ID
-    // and swapped the client-side callback in place — NEW callback registered
-    // BEFORE the old one is disposed (so the WS never dips to 0 subscribers).
-    expect(mockClient.subscribeQuery).toHaveBeenCalledWith('perspective-1', 'SELECT ?x WHERE { ?x ?p ?o }');
-    expect(mockClient.subscribeToQueryUpdates).toHaveBeenCalledWith('sub-2', expect.any(Function));
-    // The OLD callback was disposed, the NEW one was not.
-    expect(initialUnsubscribe).toHaveBeenCalledTimes(1);
-    expect(reconnectUnsubscribe).not.toHaveBeenCalled();
-
-    subscription.dispose();
-    // dispose() tears down the callback that is live at that point — the
-    // reconnect-registered one.
-    expect(reconnectUnsubscribe).toHaveBeenCalledTimes(1);
-  });
-
-  it('cleans up reconnect listener on dispose', async () => {
-    const unsubReconnect = jest.fn();
-    const mockClient = {
-      subscribeQuery: jest.fn().mockResolvedValue({
-        subscriptionId: 'sub-1',
-        result: [],
-      }),
-      subscribeToQueryUpdates: jest.fn().mockReturnValue(jest.fn()),
-      keepAliveQuery: jest.fn().mockResolvedValue(true),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-      onReconnect: jest.fn(() => unsubReconnect),
-    } as any;
-
-    const subscription = new QuerySubscriptionProxy('p-1', 'SELECT ?x WHERE { ?x ?p ?o }', mockClient);
-    await subscription.subscribe();
-
-    expect(unsubReconnect).not.toHaveBeenCalled();
-    subscription.dispose();
-    expect(unsubReconnect).toHaveBeenCalledTimes(1);
-  });
-
-  // Regression for CodeRabbit review on PR #899 AND for the follow-on
-  // integration-tests-mcp failure the first fix exposed.
-  //
-  // CodeRabbit warned about the "final-subscriber" loop: when this query
-  // owns the LAST `_handlers` entry in ApiClient, calling `#unsubscribe`
-  // inside a reconnect-driven `subscribe()` closes the WebSocket
-  // (the release ApiClient.on() returns: "if no more handlers and no pending
-  // calls, close the socket"). The subsequent `subscribeQuery` reopens the
-  // socket, whose fresh `onopen` fires every registered reconnect callback
-  // → recursion.
-  //
-  // The current fix avoids the loop AND the collateral damage by NOT
-  // calling `subscribe()` from the reconnect handler at all. Instead it
-  // swap-in-place: get a new server-side subscription ID via
-  // `subscribeQuery`, register the new client-side callback FIRST, then
-  // dispose the old callback. `_handlers.size` never dips to 0 across
-  // the swap, so the socket stays open, no `onopen` re-fires, no
-  // cross-proxy RPCs die with 503 (the mcp-http.test.ts "should fire
-  // onWake when mention uses agent DID" failure).
-  //
-  // This test models the invariant the swap guarantees.
-  it('reconnect handler swaps subscriptions without dropping to zero WS callbacks (regression)', async () => {
-    // Real Set so we can observe the swap ordering.
-    const reconnectCallbacks = new Set<() => void>();
-    // Count of live client-side callback subscriptions (proxy analogue of
-    // ApiClient._handlers.size). Bumped by subscribeToQueryUpdates, and
-    // decremented by the returned unsubscribe. If this ever drops to 0
-    // during the swap, ApiClient would close the socket — which is
-    // exactly the loop CodeRabbit flagged.
-    let liveCallbacks = 0;
-    let minLiveDuringSwap = Number.POSITIVE_INFINITY;
-    let subscribeQueryCount = 0;
-    let subscribeToUpdatesCount = 0;
-
-    const mockClient = {
-      subscribeQuery: jest.fn(async (_uuid: string, _query: string) => {
-        subscribeQueryCount++;
-        return {
-          subscriptionId: `sub-${subscribeQueryCount}`,
-          result: [{ s: 'a', p: 'b', o: 'c' }],
-        };
-      }),
-      subscribeToQueryUpdates: jest.fn(() => {
-        subscribeToUpdatesCount++;
-        liveCallbacks++;
-        // Sample the invariant after each mutation.
-        if (liveCallbacks < minLiveDuringSwap) minLiveDuringSwap = liveCallbacks;
-        return jest.fn(() => {
-          liveCallbacks--;
-          if (liveCallbacks < minLiveDuringSwap) minLiveDuringSwap = liveCallbacks;
-        });
-      }),
-      keepAliveQuery: jest.fn().mockResolvedValue(true),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-      onReconnect: jest.fn((cb: () => void) => {
-        reconnectCallbacks.add(cb);
-        return () => { reconnectCallbacks.delete(cb); };
-      }),
-    } as any;
-
-    const subscription = new QuerySubscriptionProxy(
-      'perspective-1',
-      'SELECT ?x WHERE { ?x ?p ?o }',
-      mockClient,
-    );
-
-    // Initial subscribe — one server subscription, one live callback.
-    await subscription.subscribe();
-    expect(subscribeQueryCount).toBe(1);
-    expect(subscribeToUpdatesCount).toBe(1);
-    expect(liveCallbacks).toBe(1);
-    expect(reconnectCallbacks.size).toBe(1);
-    // Reset the low-water mark to the post-init steady state so we only
-    // measure what the reconnect handler does.
-    minLiveDuringSwap = liveCallbacks;
-
-    // Fire one genuine reconnect. The handler should:
-    //   (a) call subscribeQuery (new server-side sub id: sub-2)
-    //   (b) call subscribeToQueryUpdates for sub-2 → liveCallbacks 1 → 2
-    //   (c) THEN invoke the old unsubscribe → liveCallbacks 2 → 1
-    // At no point should liveCallbacks reach 0. And the fresh listener
-    // installed at the top of the initial subscribe() must NOT itself
-    // re-enter subscribe() from this reconnect.
-    for (const cb of Array.from(reconnectCallbacks)) cb();
-    // Let the async swap settle.
-    await new Promise((r) => setTimeout(r, 20));
-
-    expect(subscribeQueryCount).toBe(2);
-    expect(subscribeToUpdatesCount).toBe(2);
-    // The critical assertion: the swap never let the callback set go to 0.
-    // A zero here would mean the socket got closed → reopened → onopen
-    // fires reconnect callbacks again → the loop CodeRabbit warned about.
-    expect(minLiveDuringSwap).toBeGreaterThanOrEqual(1);
-    // One reconnect fired → exactly one server-side re-establish. NOT a
-    // recursive cascade.
-    expect(reconnectCallbacks.size).toBe(1);
-    expect(liveCallbacks).toBe(1);
-
-    subscription.dispose();
-    // Dispose drops both the live callback and the reconnect listener.
-    expect(liveCallbacks).toBe(0);
-    expect(reconnectCallbacks.size).toBe(0);
-  });
-
-  // Regression for the review-blocker on PR #899: a failed full resubscribe
-  // (the keepalive / init-timeout retry path) used to remove the reconnect
-  // listener at the top of subscribe() and only re-register on success —
-  // one subscribeQuery failure during a network flap left the proxy
-  // permanently dead (keepalive loop stops itself on resubscribe failure,
-  // no listener left to retry). The catch block must install a recovery
-  // listener so the next reconnect retries the full subscribe.
-  it('keeps reconnect recovery alive after a failed resubscribe attempt', async () => {
-    let reconnectCallback: (() => void) | undefined;
-    const mockClient = {
-      subscribeQuery: jest.fn()
-        .mockResolvedValueOnce({ subscriptionId: 'sub-1', result: [] })   // initial subscribe OK
-        .mockRejectedValueOnce(new Error('flap'))                          // resubscribe attempt fails
-        .mockResolvedValueOnce({ subscriptionId: 'sub-2', result: [] }),  // recovery succeeds
-      subscribeToQueryUpdates: jest.fn().mockReturnValue(jest.fn()),
-      keepAliveQuery: jest.fn().mockResolvedValue(true),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-      onReconnect: jest.fn((cb: () => void) => {
-        reconnectCallback = cb;
-        return jest.fn();
-      }),
-    } as any;
-
-    const subscription = new QuerySubscriptionProxy('p-1', 'SELECT ?x WHERE { ?x ?p ?o }', mockClient);
-    await subscription.subscribe();
-    expect(subscription.id).toBe('sub-1');
-
-    // A retry-subscribe fails (this is what the keepalive path does when
-    // the server subscription died).
-    await expect(subscription.subscribe()).rejects.toThrow('flap');
-
-    // The failure must have installed a recovery listener — total listener
-    // registrations: initial subscribe + failure recovery.
-    expect(mockClient.onReconnect).toHaveBeenCalledTimes(2);
-    expect(reconnectCallback).toBeDefined();
-
-    // A reconnect arrives → the recovery listener runs a full subscribe()
-    // and the proxy comes back to life on a fresh server subscription.
-    reconnectCallback!();
-    await new Promise((r) => setTimeout(r, 10));
-
-    expect(mockClient.subscribeQuery).toHaveBeenCalledTimes(3);
-    expect(subscription.id).toBe('sub-2');
-
-    subscription.dispose();
-  });
-
-  // Regression for the concurrent-writers race flagged in the PR #899
-  // review: the reconnect swap handler, the keepalive-retry subscribe() and
-  // the init-timeout retry subscribe() all write `#unsubscribe` /
-  // `#subscriptionId`. Without the generation guard, a swap handler parked
-  // on its subscribeQuery while a full subscribe() ran could register a
-  // client-side callback that the subscribe() then overwrote WITHOUT
-  // disposing — leaking the callback in ApiClient._handlers for the
-  // client lifetime (holding the socket open and firing into a dead
-  // subscription). The stale writer must back out and release its
-  // server-side subscription instead.
-  it('a reconnect swap superseded by a concurrent resubscribe backs out without leaking callbacks', async () => {
-    let reconnectCallback: (() => void) | undefined;
-    // Deferred subscribeQuery responses so the test controls interleaving.
-    const deferreds: Array<{ resolve: (v: any) => void }> = [];
-    let subCounter = 0;
-    let liveCallbacks = 0;
-    const disposedServerSubs: string[] = [];
-
-    const mockClient = {
-      subscribeQuery: jest.fn(() => new Promise((resolve) => {
-        deferreds.push({ resolve });
-      })),
-      subscribeToQueryUpdates: jest.fn(() => {
-        liveCallbacks++;
-        return jest.fn(() => { liveCallbacks--; });
-      }),
-      keepAliveQuery: jest.fn().mockResolvedValue(true),
-      disposeQuerySubscription: jest.fn((_uuid: string, subId: string) => {
-        disposedServerSubs.push(subId);
-        return Promise.resolve(true);
-      }),
-      onReconnect: jest.fn((cb: () => void) => {
-        reconnectCallback = cb;
-        return jest.fn();
-      }),
-    } as any;
-
-    const subscription = new QuerySubscriptionProxy('p-1', 'SELECT ?x WHERE { ?x ?p ?o }', mockClient);
-
-    // Initial subscribe.
-    const initial = subscription.subscribe();
-    deferreds[0].resolve({ subscriptionId: `sub-${++subCounter}`, result: [] });
-    await initial;
-    expect(liveCallbacks).toBe(1);
-
-    // 1. Reconnect fires; the swap handler parks on its subscribeQuery.
-    reconnectCallback!();
-    expect(deferreds.length).toBe(2);
-
-    // 2. While the handler is parked, a full resubscribe runs (keepalive
-    //    retry analogue) and parks on ITS subscribeQuery.
-    const retry = subscription.subscribe();
-    expect(deferreds.length).toBe(3);
-
-    // 3. The handler's subscribeQuery resolves FIRST — the handler is now
-    //    stale (the full subscribe superseded it) and must back out.
-    deferreds[1].resolve({ subscriptionId: 'sub-stale', result: [] });
-    await new Promise((r) => setTimeout(r, 5));
-
-    // 4. The full subscribe's subscribeQuery resolves and completes.
-    deferreds[2].resolve({ subscriptionId: `sub-${++subCounter}`, result: [] });
-    await retry;
-
-    // Exactly ONE live client-side callback — the stale handler must not
-    // have left an orphaned one behind (nor disposed the winner's).
-    expect(liveCallbacks).toBe(1);
-    // The winner's subscription is active…
-    expect(subscription.id).toBe('sub-2');
-    // …and the stale handler released its orphaned server-side subscription.
-    expect(disposedServerSubs).toContain('sub-stale');
-
-    subscription.dispose();
-    expect(liveCallbacks).toBe(0);
+  it('leaves nothing re-opening when the first subscribe fails', async () => {
+    const subscribe = jest.fn().mockRejectedValue(new Error('Prolog live queries are not supported'));
+    const { client, reconnects } = liveClient(subscribe);
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const live = createProxy(client).liveSparql('a Prolog query');
+      await expect(live.first).rejects.toThrow('not supported');
+      // A reconnect must not open the failed query again.
+      for (const reconnect of [...reconnects]) reconnect();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      expect(reconnects.size).toBe(0);
+    } finally {
+      errors.mockRestore();
+    }
   });
 });
 
-describe('PerspectiveProxy.subjectClassTargetClasses', () => {
-  function mockLink(source: string) {
-    return { data: { source, predicate: 'rdf://type', target: 'ad4m://SubjectClass' } };
+describe('PerspectiveProxy resolves a template object to a registered class', () => {
+  function shapeJson(targetClass: string, properties: any[]) {
+    return { target_class: targetClass, properties };
   }
 
-  function proxyWithLinks(links: any[]): PerspectiveProxy {
-    const mockClient: any = {
-      queryLinks: jest.fn().mockResolvedValue(links),
+  function proxyWithShapes(shapes: any[]) {
+    const client: any = {
+      shapes: jest.fn().mockResolvedValue(shapes),
+      getSubjectData: jest.fn().mockResolvedValue('{}'),
     };
-    return createProxy(mockClient);
+    return { client, proxy: createProxy(client) };
   }
 
-  it('returns full URIs, not stripped names', async () => {
-    const proxy = proxyWithLinks([
-      mockLink('we://Space'),
-      mockLink('flux://Channel'),
-      mockLink('recipe://Recipe'),
+  it('matches property names and collection names as the shapes declare them', async () => {
+    const { client, proxy } = proxyWithShapes([
+      // Same property, but `tags` is no collection: not a match.
+      { name: 'Card', hash: 'h1', shape: shapeJson('app://Card', [
+        { path: 'app://title', name: 'title' },
+        { path: 'app://tag', name: 'tags' },
+      ]) },
+      { name: 'Post', hash: 'h2', shape: shapeJson('app://Post', [
+        // A name the path's local part does not give.
+        { path: 'app://title', name: 'geo.title' },
+        { path: 'app://tag', name: 'tags', collection: true },
+      ]) },
     ]);
 
-    const result = await proxy.subjectClassTargetClasses();
+    await proxy.getSubjectData({ 'geo.title': '', tags: [] }, 'expr://1');
 
-    expect(result).toContain('we://Space');
-    expect(result).toContain('flux://Channel');
-    expect(result).toContain('recipe://Recipe');
-    expect(result).toHaveLength(3);
+    expect(client.getSubjectData).toHaveBeenCalledWith(
+      'test-uuid', JSON.stringify({ className: 'Post' }), 'expr://1');
   });
 
-  it('deduplicates URIs', async () => {
-    const proxy = proxyWithLinks([
-      mockLink('we://Space'),
-      mockLink('we://Space'),
-    ]);
+  it('refuses a template object no registered class fits', async () => {
+    const { client, proxy } = proxyWithShapes([]);
 
-    expect(await proxy.subjectClassTargetClasses()).toEqual(['we://Space']);
-  });
-
-  it('filters out empty sources', async () => {
-    const proxy = proxyWithLinks([
-      mockLink('we://Space'),
-      mockLink(''),
-    ]);
-
-    expect(await proxy.subjectClassTargetClasses()).toEqual(['we://Space']);
-  });
-
-  it('returns an empty array when no classes are registered', async () => {
-    const proxy = proxyWithLinks([]);
-    expect(await proxy.subjectClassTargetClasses()).toEqual([]);
-  });
-
-  it('rejects when the lookup fails, rather than answering that nothing is registered', async () => {
-    const mockClient: any = {
-      queryLinks: jest.fn().mockRejectedValue(new Error('network error')),
-    };
-    const proxy = createProxy(mockClient);
-
-    await expect(proxy.subjectClassTargetClasses()).rejects.toThrow('network error');
-    await expect(proxy.subjectClasses()).rejects.toThrow('network error');
-  });
-
-  it('still lets subjectClassesByTemplate fall back to property matching when the lookup fails', async () => {
-    const mockClient: any = {
-      queryLinks: jest.fn().mockRejectedValue(new Error('network error')),
-    };
-    const proxy = createProxy(mockClient);
-    const byProperties = jest.spyOn(proxy as any, 'findClassByProperties').mockResolvedValue('Recipe' as never);
-
-    // A className sends it to the subjectClasses() lookup first, which now rejects.
-    await expect(proxy.subjectClassesByTemplate({ className: 'Recipe' })).resolves.toEqual(['Recipe']);
-    expect(byProperties).toHaveBeenCalled();
+    await expect(proxy.getSubjectData({ title: '' }, 'expr://1')).rejects.toThrow('Could not resolve subject class name');
+    expect(client.getSubjectData).not.toHaveBeenCalled();
   });
 });
 
@@ -606,6 +250,69 @@ describe('PerspectiveProxy.interpretationOverlays coalescing', () => {
     resolvers[1]([]);
     expect(await after).toEqual([]);
     expect(await joiner).toEqual([]);
+  });
+
+  describe('scope', () => {
+    const parentA = { id: 'soa://parent-a', predicate: 'ad4m://has_child' };
+    const parentB = { id: 'soa://parent-b', predicate: 'ad4m://has_child' };
+
+    function deferredClient() {
+      const resolvers: Array<(v: any) => void> = [];
+      const client: any = {
+        interpretationOverlays: jest.fn(() => new Promise(r => { resolvers.push(r); })),
+      };
+      return { client, resolvers };
+    }
+
+    it('passes the scope to the client, and none when omitted', async () => {
+      const client: any = { interpretationOverlays: jest.fn(async () => overlayA) };
+      const proxy = createProxy(client);
+      await proxy.interpretationOverlays(parentA);
+      await proxy.interpretationOverlays();
+      expect(client.interpretationOverlays).toHaveBeenNthCalledWith(1, 'test-uuid', parentA);
+      expect(client.interpretationOverlays).toHaveBeenNthCalledWith(2, 'test-uuid', undefined);
+    });
+
+    it('sends one request per scope: different scopes, and a scoped and an unscoped call, do not share', async () => {
+      const { client, resolvers } = deferredClient();
+      const proxy = createProxy(client);
+      const a = proxy.interpretationOverlays(parentA);
+      const b = proxy.interpretationOverlays(parentB);
+      const all = proxy.interpretationOverlays();
+      expect(resolvers.length).toBe(3);
+      resolvers[0](overlayA);
+      resolvers[1](overlayB);
+      resolvers[2]([...overlayA, ...overlayB]);
+      expect(await a).toEqual(overlayA);
+      expect(await b).toEqual(overlayB);
+      expect(await all).toHaveLength(2);
+    });
+
+    it('shares one request between concurrent calls with the same scope', async () => {
+      const { client, resolvers } = deferredClient();
+      const proxy = createProxy(client);
+      const first = proxy.interpretationOverlays(parentA);
+      const second = proxy.interpretationOverlays({ ...parentA });
+      expect(resolvers.length).toBe(1);
+      resolvers[0](overlayA);
+      expect(await first).toEqual(overlayA);
+      expect(await second).toEqual(overlayA);
+      expect(client.interpretationOverlays).toHaveBeenCalledTimes(1);
+    });
+
+    it('a read after acceptInterpretation does not join an older scoped request', async () => {
+      const { client, resolvers } = deferredClient();
+      client.acceptInterpretation = jest.fn(async () => true);
+      const proxy = createProxy(client);
+      const before = proxy.interpretationOverlays(parentA);
+      await proxy.acceptInterpretation('a');
+      const after = proxy.interpretationOverlays(parentA);
+      expect(resolvers.length).toBe(2);
+      resolvers[0](overlayA);
+      resolvers[1]([]);
+      expect(await before).toEqual(overlayA);
+      expect(await after).toEqual([]);
+    });
   });
 });
 
@@ -803,5 +510,91 @@ describe('PerspectiveProxy.addFlow replace', () => {
     const registered = await proxy.get(new LinkQuery({ source: Literal.from('Todo').toUrl(), predicate: 'ad4m://flow_uri' }));
     expect(registered.map(l => l.data.target)).toEqual([todoFlow(2, 'new://').flowUri]);
     expect((await proxy.getFlow('Todo'))?.flowUri).toBe(todoFlow(2, 'new://').flowUri);
+  });
+});
+
+describe('PerspectiveProxy.getSingleTarget', () => {
+  it('queries without the target and leaves its argument unchanged', async () => {
+    const found = LinkExpression.fromWire({
+      author: 'did:test', timestamp: '2026-01-01T00:00:00Z',
+      data: { source: 's://1', predicate: 'p://name', target: 'literal://found' },
+      proof: { key: 'k', signature: 's' },
+    } as any);
+    const client = { queryLinks: jest.fn().mockResolvedValue([found]) } as any;
+    const query = new LinkQuery({ source: 's://1', predicate: 'p://name', target: 'literal://old' });
+
+    await expect(createProxy(client).getSingleTarget(query)).resolves.toBe('literal://found');
+    expect(client.queryLinks.mock.calls[0][1].target).toBeUndefined();
+    expect(query.target).toBe('literal://old');
+  });
+
+  it('passes an explicit limit of 0 on to the executor', async () => {
+    // The executor answers limit 0 with no links, as Perspective.get does.
+    const client = { queryLinks: jest.fn().mockResolvedValue([]) } as any;
+    const query = new LinkQuery({ source: 's://1', predicate: 'p://name', limit: 0 });
+
+    await expect(createProxy(client).getSingleTarget(query)).resolves.toBeNull();
+    expect(client.queryLinks.mock.calls[0][1].limit).toBe(0);
+  });
+});
+
+// A read right after an awaited write sees the write: `mutate` writes in the
+// executor, and querySparql keeps no result once its call settles.
+describe('PerspectiveProxy reads after write RPCs are fresh', () => {
+  const query = 'SELECT ?v WHERE { <ad4m://m/1> <test://text> ?v }';
+
+  function client() {
+    const marker = new LinkExpression();
+    marker.data = new Link({ source: 'test://ReadableShape', predicate: 'ad4m://abstract', target: 'literal:true' });
+    return {
+      querySparql: jest.fn()
+        .mockResolvedValueOnce([{ v: 'old' }])
+        .mockResolvedValueOnce([{ v: 'new' }]),
+      mutate: jest.fn().mockResolvedValue({ ids: [] }),
+      queryLinks: jest.fn().mockResolvedValue([marker]),
+    } as any;
+  }
+
+  it('after an update op', async () => {
+    const c = client();
+    const proxy = createProxy(c);
+    expect(await proxy.querySparql(query)).toEqual([{ v: 'old' }]);
+    await proxy.mutate([{ op: 'update', class: 'Readable', id: 'ad4m://m/1', set: { text: 'new' } }]);
+    expect(c.mutate).toHaveBeenCalledWith(
+      'test-uuid', [{ op: 'update', class: 'Readable', id: 'ad4m://m/1', set: { text: 'new' } }], {});
+    expect(await proxy.querySparql(query)).toEqual([{ v: 'new' }]);
+  });
+
+  it('after delete of a built-in TextContent row', async () => {
+    const c = client();
+    const proxy = createProxy(c);
+    expect(await proxy.querySparql(query)).toEqual([{ v: 'old' }]);
+    await new TextContent(proxy, 'ad4m://m/1').delete();
+    expect(c.mutate).toHaveBeenCalledWith(
+      'test-uuid', [{ op: 'delete', class: 'ad4m://TextContent', id: 'ad4m://m/1' }], {});
+    expect(await proxy.querySparql(query)).toEqual([{ v: 'new' }]);
+  });
+});
+
+// A failure part-way through a write can reject the call after some links are
+// already gone. A read right after must reach the executor.
+describe('PerspectiveProxy reads after a rejected instance write are fresh', () => {
+  const query = 'SELECT ?v WHERE { <ad4m://m/1> <test://text> ?v }';
+  const partial = Object.assign(new Error('partiallyRemoved'), { data: { kind: 'partiallyRemoved', removed: 2 } });
+
+  function client() {
+    return {
+      querySparql: jest.fn()
+        .mockResolvedValueOnce([{ v: 'old' }])
+        .mockResolvedValueOnce([]),
+      mutate: jest.fn().mockRejectedValue(partial),
+    } as any;
+  }
+
+  it('after mutate rejects', async () => {
+    const proxy = createProxy(client());
+    expect(await proxy.querySparql(query)).toEqual([{ v: 'old' }]);
+    await expect(proxy.mutate([{ op: 'delete', class: 'Note', id: 'ad4m://m/1' }])).rejects.toBe(partial);
+    expect(await proxy.querySparql(query)).toEqual([]);
   });
 });

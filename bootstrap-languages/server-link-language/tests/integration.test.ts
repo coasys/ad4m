@@ -1,22 +1,19 @@
 /**
  * Integration tests: server-link-language client modules against a real link-server.
  *
- * Wires the pure client modules (auth, api, sync, store, ws-client) against
+ * Wires the pure client modules (auth, api, sync, store, room-keys) against
  * a real link-server instance (booted per test from ../../link-server), with
  * real ed25519 signing matching the AD4M executor convention. No mocks of
- * the server. Closes the gap between "client logic works against mock
- * transport" and "client logic works against a real server."
+ * the server. Closes the gap between "client logic works against a fake
+ * server" and "client logic works against a real server."
  *
- * Tests validate:
- *   - Real DID challenge-response auth flow
- *   - Commit → HTTP sync round-trip
- *   - Bootstrap (cold-start /render pull)
- *   - Catch-up sync (/sync?since=N)
- *   - Inbound WebSocket diff push
- *   - Two-agent sync through the same server
+ * The language holds no link, so each test checks what reached the executor
+ * (the emitted diffs, replayed: `executorView`) against the links the server
+ * holds live (`liveHashes`).
  */
 
 import { describe, it, afterEach } from "node:test";
+import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
 import { ed25519 } from "@noble/curves/ed25519";
 
@@ -32,7 +29,20 @@ import { initAdapters, resetAdapters } from "../src/adapters.js";
 import * as auth from "../src/auth.js";
 import * as store from "../src/store.js";
 import * as syncModule from "../src/sync.js";
-import type { LinkExpression, PerspectiveDiff } from "../src/types.js";
+import * as api from "../src/api.js";
+import {
+  buildKeyRing,
+  bytesToHex,
+  generateRoomKey,
+  openBatch,
+  sealBatch,
+  sealToDid,
+  wireLinkHash,
+  type KeyRing,
+} from "../src/encryption.js";
+import { grantMissingRoomKeys, rotateRoomKey } from "../src/room-keys.js";
+import type { BatchCommit, LinkExpression, PerspectiveDiff, RenderResponse, SealedBox, SyncResponse } from "../src/types.js";
+import { openSealed } from "./sealed-box.js";
 
 // Link-server imports — test helpers to boot a real server, and auth
 // utilities for DID construction + the SHA-256 pre-hash convention.
@@ -40,7 +50,6 @@ import {
   startTestServer,
   type TestServerHandle,
 } from "../../../link-server/tests/helpers.js";
-import { sha256Hex } from "../../../link-server/src/types.js";
 import {
   publicKeyToDid,
   hashMessageForVerify,
@@ -66,6 +75,21 @@ class FetchTransport implements Transport {
     const resHeaders: Record<string, string> = {};
     res.headers.forEach((v, k) => { resHeaders[k] = v; });
     return { status: res.status, headers: resHeaders, body: text };
+  }
+}
+
+/** A FetchTransport that records each request (all methods, and the GET paths) and can fail chosen requests. */
+class RecordingTransport extends FetchTransport {
+  requests: string[] = [];
+  gets: string[] = [];
+  failIf: ((url: string) => boolean) | null = null;
+
+  async fetch(url: string, method: string, headers: Record<string, string>, body: string): Promise<TransportResponse> {
+    const path = new URL(url).pathname.replace(/^.*\/rooms\/[^/]+/, "") + new URL(url).search;
+    this.requests.push(`${method} ${path}`);
+    if (method === "GET") this.gets.push(path);
+    if (this.failIf?.(url)) throw new Error("httpFetch GET timed out after 10000 ms");
+    return super.fetch(url, method, headers, body);
   }
 }
 
@@ -101,6 +125,11 @@ class RealAgent implements AgentAdapter {
     return Buffer.from(sig).toString("hex");
   }
 
+  /** The executor's `agentOpenSealed`, with this agent's key. */
+  openSealed(sealed: SealedBox): string {
+    return bytesToHex(openSealed(sealed, this.privateKey));
+  }
+
   static create(): RealAgent {
     const privateKey = ed25519.utils.randomPrivateKey();
     const publicKey = ed25519.getPublicKey(privateKey);
@@ -110,7 +139,7 @@ class RealAgent implements AgentAdapter {
 }
 
 /** No-op WS factory — the HTTP-only integration tests don't open WebSockets.
- *  A real WS test would import `ws` from the link-server's devDeps. */
+ *  A push is handed to `receivePush` as the language's onDiff does. */
 class NullWsFactory implements WebSocketFactory {
   connect(_url: string): WSConnection {
     throw new Error("NullWsFactory: WebSocket not available in this test suite");
@@ -122,7 +151,7 @@ class NullWsFactory implements WebSocketFactory {
 // ---------------------------------------------------------------------------
 
 let _server: TestServerHandle | null = null;
-const _cleanups: Array<() => void> = [];
+const _extraServers: TestServerHandle[] = [];
 
 async function bootServer(): Promise<TestServerHandle> {
   if (_server) await _server.close();
@@ -130,50 +159,98 @@ async function bootServer(): Promise<TestServerHandle> {
   return _server;
 }
 
-/** Wire the server-link-language adapters against a real server + agent. */
+/** The room key every agent of these tests holds, as members do once the admin's rotation reached them.
+ *  Rooms this language creates refuse plaintext, so every commit is encrypted. */
+const SHARED_RING: KeyRing = new Map([[1, generateRoomKey()]]);
+
+/** Wire the server-link-language adapters against a real server + agent, as the language's init does. */
 function wireClient(
   serverUrl: string,
   roomId: string,
   agent: RealAgent,
+  storage: MemoryStorage = new MemoryStorage(),
+  transport: Transport = new FetchTransport(),
+  getKeyRing: () => KeyRing | null = () => SHARED_RING,
 ): { emittedDiffs: PerspectiveDiff[]; syncStates: string[] } {
   resetAdapters();
-  syncModule._resetBatchStateForTests();
+  syncModule._resetSyncStateForTests();
   auth.resetAuth();
 
   const emittedDiffs: PerspectiveDiff[] = [];
   const syncStates: string[] = [];
 
   initAdapters({
-    storage: new MemoryStorage(),
-    transport: new FetchTransport(),
+    storage,
+    transport,
     agent,
     wsFactory: new NullWsFactory(),
     config: { serverUrl, roomId },
   });
 
-  store.initStore(sha256Hex);
-
   syncModule.initSync({
     config: { serverUrl, roomId },
     getToken: () => auth.getValidToken(),
+    invalidateToken: () => auth.invalidateSession(),
     emitDiff: (diff) => emittedDiffs.push(diff),
     emitSyncState: (state) => syncStates.push(state),
-    getKeyRing: () => null,
+    getKeyRing,
   });
 
   return { emittedDiffs, syncStates };
 }
 
 afterEach(async () => {
-  for (const fn of _cleanups.splice(0)) fn();
   resetAdapters();
-  syncModule._resetBatchStateForTests();
+  syncModule._resetSyncStateForTests();
   auth.resetAuth();
+  for (const extra of _extraServers.splice(0)) await extra.close();
   if (_server) {
     await _server.close();
     _server = null;
   }
 });
+
+function linkOf(agent: RealAgent, source: string): LinkExpression {
+  return {
+    author: agent.did(),
+    timestamp: new Date().toISOString(),
+    data: { source, predicate: "test://p", target: "test://t" },
+    proof: { signature: `sig-${source}`, key: `${agent.did()}#primary` },
+  };
+}
+
+function sourcesOf(diffs: PerspectiveDiff[], kind: "additions" | "removals"): string[] {
+  return diffs.flatMap((d) => d[kind]).map((l) => (l.data as { source: string }).source);
+}
+
+/** What the executor holds after the emitted diffs of each run, in order, by link hash. */
+async function executorView(...runs: PerspectiveDiff[][]): Promise<string[]> {
+  const view = new Set<string>();
+  for (const diff of runs.flat()) {
+    for (const link of diff.additions) view.add(await wireLinkHash(link));
+    for (const link of diff.removals) view.delete(await wireLinkHash(link));
+  }
+  return [...view].sort();
+}
+
+/** The link hashes the server holds live in `roomId`. */
+function liveHashes(server: TestServerHandle, roomId: string): string[] {
+  const { db } = server.built;
+  return [...db.liveEntries(roomId, 0, db.head(roomId).sequence)].flatMap((e) => e.added).sort();
+}
+
+/** The bytes of random text in each `bulky` link: five of them make a batch of
+ *  more than half a server page (1 MB), so each such commit fills a page. */
+const BULKY_BYTES = 110_000;
+
+/** `count` links whose targets are random text: they barely compress, so their
+ *  batch is about as large as their text. */
+function bulky(agent: RealAgent, prefix: string, count = 5): LinkExpression[] {
+  return Array.from({ length: count }, (_, i) => ({
+    ...linkOf(agent, `${prefix}-${i}`),
+    data: { source: `${prefix}-${i}`, predicate: "test://p", target: randomBytes(BULKY_BYTES * 3 / 4).toString("base64") },
+  }));
+}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -203,210 +280,201 @@ describe("integration: auth against real server", () => {
   });
 });
 
+describe("integration: a room is end-to-end encrypted from creation", () => {
+  it("the server refuses plaintext before any key exists, and a member with no key commits nothing", async () => {
+    const server = await bootServer();
+    const roomId = "e2e-from-creation-room";
+    const admin = RealAgent.create();
+    wireClient(server.url, roomId, admin, new MemoryStorage(), new FetchTransport(), () => null);
+    const adminToken = await auth.getValidToken();
+    // Plaintext sent straight to the server, past the language: refused before any key or commit exists.
+    await assert.rejects(
+      () => api.commitDiff({ serverUrl: server.url, roomId }, adminToken, {
+        additions: [{
+          author: admin.did(),
+          timestamp: new Date().toISOString(),
+          data: { source: "test://plain", predicate: "test://p", target: "test://t" },
+        }],
+        removals: [],
+      } as unknown as BatchCommit),
+      (err) => err instanceof api.ApiError && err.status === 400,
+    );
+
+    // A member signs in before the admin rotated a key in: it holds none.
+    const member = RealAgent.create();
+    wireClient(server.url, roomId, member, new MemoryStorage(), new FetchTransport(), () => null);
+    const memberToken = await auth.getValidToken();
+    assert.deepEqual(await api.fetchRoomKeys({ serverUrl: server.url, roomId }, memberToken), { keys: [] });
+    await assert.rejects(() => syncModule.commit({ additions: [linkOf(member, "test://first")], removals: [] }));
+    const render = await api.fetchRender({ serverUrl: server.url, roomId }, memberToken, 0, null);
+    assert.deepEqual(render.entries, [], "nothing reached the server");
+  });
+});
+
 describe("integration: commit + HTTP sync", () => {
-  it("committed links appear in /render and /sync", async () => {
+  it("a commit is one sealed batch: /render and /sync carry it with its link hashes, the links only inside", async () => {
     const server = await bootServer();
     const agent = RealAgent.create();
-    const { emittedDiffs } = wireClient(server.url, "commit-sync-room", agent);
+    const roomId = "commit-sync-room";
+    wireClient(server.url, roomId, agent);
 
-    const link: LinkExpression = {
-      author: agent.did(),
-      timestamp: new Date().toISOString(),
-      data: { source: "test://int-source", predicate: "test://p", target: "test://int-target" },
-      proof: { signature: "test-sig", key: `${agent.did()}#primary` },
-    };
-
-    // Commit via the sync module
-    await syncModule.commit({ additions: [link], removals: [] });
+    const links = ["one", "two"].map((s) => linkOf(agent, `test://int-${s}`));
+    await syncModule.commit({ additions: links, removals: [] });
+    await syncModule.commit({ additions: [], removals: [links[0]] });
 
     // Verify via direct HTTP (bypass the client — confirm server state)
     const token = await auth.getValidToken();
-    const transport = new FetchTransport();
-    const renderRes = await transport.fetch(
-      `${server.url}/rooms/commit-sync-room/render`,
-      "GET",
-      { Authorization: `Bearer ${token}` },
-      "",
-    );
-    const rendered = JSON.parse(renderRes.body) as { links: LinkExpression[] };
-    assert.equal(rendered.links.length, 1);
-    assert.equal((rendered.links[0].data as { source: string }).source, "test://int-source");
+    const get = async <T>(path: string): Promise<T> => {
+      const res = await new FetchTransport().fetch(`${server.url}/rooms/${roomId}${path}`, "GET", { Authorization: `Bearer ${token}` }, "");
+      return JSON.parse(res.body) as T;
+    };
+
+    const synced = await get<SyncResponse>("/sync?since=0");
+    assert.deepEqual(synced.entries.map((d) => Object.keys(d).sort()), [
+      ["added", "batch", "removed", "revision", "sequence"],
+      ["added", "batch", "removed", "revision", "sequence"],
+    ]);
+    assert.deepEqual(synced.entries[0].added, await Promise.all(links.map(wireLinkHash)));
+    assert.deepEqual(synced.entries[1].removed, [await wireLinkHash(links[0])]);
+    assert.ok(!JSON.stringify(synced).includes("test://int"), "the server holds no link in the clear");
+    assert.deepEqual(await openBatch(synced.entries[0].batch, SHARED_RING), { additions: links, removals: [] });
+
+    // The render sends the first entry with the hash of its one link still live.
+    const rendered = await get<RenderResponse>("/render?after=0");
+    assert.deepEqual(rendered.entries.map((e) => [e.sequence, e.added, e.removed]), [[1, [await wireLinkHash(links[1])], []]]);
+    assert.equal(rendered.upto, 2);
+    assert.equal(rendered.revision, await wireLinkHash(links[1]), "the room's revision is the XOR of its one link hash");
+  });
+
+  it("our own commit leaves the cursor: the pull reads it back like any entry", async () => {
+    const server = await bootServer();
+    const agent = RealAgent.create();
+    const roomId = "own-commit-room";
+    const transport = new RecordingTransport();
+    const { emittedDiffs } = wireClient(server.url, roomId, agent, new MemoryStorage(), transport);
+    await syncModule.catchUp();
+
+    await syncModule.commit({ additions: [linkOf(agent, "own")], removals: [] });
+    assert.equal(store.cursorSequence(), 0);
+    await syncModule.catchUp();
+
+    assert.deepEqual(sourcesOf(emittedDiffs, "additions"), ["own"], "the executor holds it already: it changes nothing");
+    assert.deepEqual(store.getCursor(), server.built.db.head(roomId));
+    assert.deepEqual(transport.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=0", "/sync?since=0"]);
   });
 });
 
-describe("integration: bootstrap (cold-start /render pull)", () => {
-  it("bootstrap() pulls existing links from a populated room", async () => {
+describe("integration: a rejected session is replaced", () => {
+  // The server drops sessions (ACL change, expiry sweep, data reset). The
+  // cached JWT then 401s on every call; the language must re-authenticate
+  // instead of retrying the dead token until the executor restarts.
+  it("commit and catchUp re-authenticate after the server revokes the session", async () => {
     const server = await bootServer();
-    const agentA = RealAgent.create();
-    const roomId = "bootstrap-room";
+    const roomId = "revoked-session-room";
+    const agent = RealAgent.create();
+    wireClient(server.url, roomId, agent);
 
-    // Agent A commits links
+    const links = [linkOf(agent, "test://before"), linkOf(agent, "test://after")];
+    await syncModule.commit({ additions: [links[0]], removals: [] });
+    server.built.db.deleteSessionsForDid(roomId, agent.did());
+    await syncModule.commit({ additions: [links[1]], removals: [] });
+    assert.deepEqual(server.built.db.missing(roomId, await Promise.all(links.map(wireLinkHash))), [], "both commits are on the server");
+
+    server.built.db.deleteSessionsForDid(roomId, agent.did());
+    await syncModule.catchUp();
+    assert.deepEqual(store.getCursor(), server.built.db.head(roomId));
+  });
+});
+
+describe("integration: a fresh member renders, a member with a cursor tails", () => {
+  it("a fresh member gets the room's links from /render, and stores only its cursor", async () => {
+    const server = await bootServer();
+    const roomId = "render-room";
+    const agentA = RealAgent.create();
     wireClient(server.url, roomId, agentA);
-    for (let i = 0; i < 3; i++) {
-      await syncModule.commit({
-        additions: [{
-          author: agentA.did(),
-          timestamp: new Date().toISOString(),
-          data: { source: `test://boot-${i}`, predicate: "test://p", target: "test://t" },
-          proof: { signature: `sig-${i}`, key: `${agentA.did()}#primary` },
-        }],
-        removals: [],
-      });
-    }
+    const links = [0, 1, 2].map((i) => linkOf(agentA, `test://boot-${i}`));
+    for (const link of links) await syncModule.commit({ additions: [link], removals: [] });
+    await syncModule.commit({ additions: [], removals: [links[1]] });
 
-    // Agent B bootstraps into the same room
     const agentB = RealAgent.create();
-    const { emittedDiffs: bDiffs } = wireClient(server.url, roomId, agentB);
+    const bStorage = new MemoryStorage();
+    const { emittedDiffs } = wireClient(server.url, roomId, agentB, bStorage);
+    await syncModule.catchUp();
 
-    await syncModule.bootstrap();
-
-    // bootstrap() does NOT emit diffs (it populates the store silently)
-    assert.equal(bDiffs.length, 0, "bootstrap must not emit diffs");
-
-    // But the store should have all 3 links
-    const links = store.allLinks().links;
-    assert.equal(links.length, 3, "B's store must contain all 3 of A's links");
-
-    const sources = links.map((l) => (l.data as { source: string }).source).sort();
-    assert.deepEqual(sources, ["test://boot-0", "test://boot-1", "test://boot-2"]);
+    assert.deepEqual(sourcesOf(emittedDiffs, "additions").sort(), ["test://boot-0", "test://boot-2"]);
+    assert.deepEqual(sourcesOf(emittedDiffs, "removals"), [], "the render leaves out what the room removed");
+    assert.deepEqual(await executorView(emittedDiffs), liveHashes(server, roomId));
+    assert.deepEqual(store.getCursor(), server.built.db.head(roomId));
+    assert.equal(syncModule.currentRevision(), server.built.db.head(roomId).revision);
+    assert.deepEqual(bStorage.listKeys(""), ["cursor"]);
   });
-});
 
-describe("integration: catch-up sync", () => {
-  it("catchUp() fetches diffs committed after the stored sequence cursor", async () => {
+  it("catchUp brings only what was committed after the cursor", async () => {
     const server = await bootServer();
-    const agentA = RealAgent.create();
     const roomId = "catchup-room";
-
-    // A commits 2 links
+    const agentA = RealAgent.create();
     wireClient(server.url, roomId, agentA);
-    await syncModule.commit({
-      additions: [{
-        author: agentA.did(),
-        timestamp: new Date().toISOString(),
-        data: { source: "test://early", predicate: "test://p", target: "test://t" },
-        proof: { signature: "sig-early", key: `${agentA.did()}#primary` },
-      }],
-      removals: [],
-    });
-    await syncModule.commit({
-      additions: [{
-        author: agentA.did(),
-        timestamp: new Date().toISOString(),
-        data: { source: "test://late", predicate: "test://p", target: "test://t" },
-        proof: { signature: "sig-late", key: `${agentA.did()}#primary` },
-      }],
-      removals: [],
-    });
+    await syncModule.commit({ additions: [linkOf(agentA, "test://early")], removals: [] });
+    await syncModule.commit({ additions: [linkOf(agentA, "test://late")], removals: [] });
 
-    // B bootstraps (gets both links), then A commits a third
     const agentB = RealAgent.create();
-    const { emittedDiffs: bDiffs } = wireClient(server.url, roomId, agentB);
-    await syncModule.bootstrap();
-    assert.equal(store.allLinks().links.length, 2);
-    const seqAfterBootstrap = store.getSequence();
+    const bStorage = new MemoryStorage();
+    wireClient(server.url, roomId, agentB, bStorage);
+    await syncModule.catchUp();
 
-    // Switch back to A and commit a third link
     wireClient(server.url, roomId, agentA);
-    await syncModule.commit({
-      additions: [{
-        author: agentA.did(),
-        timestamp: new Date().toISOString(),
-        data: { source: "test://missed", predicate: "test://p", target: "test://t" },
-        proof: { signature: "sig-missed", key: `${agentA.did()}#primary` },
-      }],
-      removals: [],
-    });
+    await syncModule.commit({ additions: [linkOf(agentA, "test://missed")], removals: [] });
 
-    // Switch to B, set the sequence cursor to where bootstrap left off, and catch up
-    const bDiffs2: PerspectiveDiff[] = [];
-    wireClient(server.url, roomId, agentB);
-    // Re-bootstrap to restore B's store state
-    await syncModule.bootstrap();
-    // Manually set sequence to simulate B having bootstrapped earlier
-    store.setSequence(seqAfterBootstrap);
-
-    syncModule.initSync({
-      config: { serverUrl: server.url, roomId },
-      getToken: () => auth.getValidToken(),
-      emitDiff: (diff) => bDiffs2.push(diff),
-      emitSyncState: () => {},
-      getKeyRing: () => null,
-    });
-
-    const lastDiff = await syncModule.catchUp();
-
-    assert.ok(bDiffs2.length >= 1, "catch-up must emit the missed diff");
-    const sources = bDiffs2.flatMap((d) => d.additions).map((l) => (l.data as { source: string }).source);
-    assert.ok(sources.includes("test://missed"), "missed link must appear in emitted diffs");
+    const { emittedDiffs } = wireClient(server.url, roomId, agentB, bStorage);
+    await syncModule.catchUp();
+    assert.deepEqual(sourcesOf(emittedDiffs, "additions"), ["test://missed"], "catch-up emits only the missed link");
   });
-});
 
-describe("integration: two-agent commit + sync through real server", () => {
-  it("agent A commits, agent B syncs and sees A's links; B commits, A syncs and sees B's", async () => {
+  it("two agents: A commits, B syncs and sees it; B commits, A syncs and sees it", async () => {
     const server = await bootServer();
+    const roomId = "two-agent-room";
     const agentA = RealAgent.create();
     const agentB = RealAgent.create();
-    const roomId = "two-agent-room";
+    const aStorage = new MemoryStorage();
+    const bStorage = new MemoryStorage();
 
-    // A commits
-    wireClient(server.url, roomId, agentA);
-    await syncModule.commit({
-      additions: [{
-        author: agentA.did(),
-        timestamp: new Date().toISOString(),
-        data: { source: "test://from-a", predicate: "test://p", target: "test://to-a" },
-        proof: { signature: "sig-a", key: `${agentA.did()}#primary` },
-      }],
-      removals: [],
-    });
+    wireClient(server.url, roomId, agentA, aStorage);
+    await syncModule.commit({ additions: [linkOf(agentA, "test://from-a")], removals: [] });
 
-    // B bootstraps — should see A's link
-    const bDiffs: PerspectiveDiff[] = [];
-    wireClient(server.url, roomId, agentB);
-    syncModule.initSync({
-      config: { serverUrl: server.url, roomId },
-      getToken: () => auth.getValidToken(),
-      emitDiff: (diff) => bDiffs.push(diff),
-      emitSyncState: () => {},
-      getKeyRing: () => null,
-    });
-    await syncModule.bootstrap();
-    assert.equal(store.allLinks().links.length, 1);
-    assert.equal(
-      (store.allLinks().links[0].data as { source: string }).source,
-      "test://from-a"
+    const b = wireClient(server.url, roomId, agentB, bStorage);
+    await syncModule.catchUp();
+    assert.deepEqual(sourcesOf(b.emittedDiffs, "additions"), ["test://from-a"]);
+    await syncModule.commit({ additions: [linkOf(agentB, "test://from-b")], removals: [] });
+
+    const a = wireClient(server.url, roomId, agentA, aStorage);
+    await syncModule.catchUp();
+    assert.deepEqual(
+      sourcesOf(a.emittedDiffs, "additions").sort(),
+      ["test://from-a", "test://from-b"],
+      "A's first pull renders the room: its own link comes back too, which the executor already holds",
     );
-
-    // B commits
-    await syncModule.commit({
-      additions: [{
-        author: agentB.did(),
-        timestamp: new Date().toISOString(),
-        data: { source: "test://from-b", predicate: "test://p", target: "test://to-b" },
-        proof: { signature: "sig-b", key: `${agentB.did()}#primary` },
-      }],
-      removals: [],
-    });
-
-    // A syncs — should see B's link
-    wireClient(server.url, roomId, agentA);
-    syncModule.initSync({
-      config: { serverUrl: server.url, roomId },
-      getToken: () => auth.getValidToken(),
-      emitDiff: () => {},
-      emitSyncState: () => {},
-      getKeyRing: () => null,
-    });
-    await syncModule.bootstrap();
-    const aLinks = store.allLinks().links;
-    assert.equal(aLinks.length, 2);
-    const aSources = aLinks.map((l) => (l.data as { source: string }).source).sort();
-    assert.deepEqual(aSources, ["test://from-a", "test://from-b"]);
   });
-});
 
-describe("integration: performSync", () => {
+  it("a pushed entry right after the cursor is applied without an HTTP call", async () => {
+    const server = await bootServer();
+    const roomId = "push-room";
+    const agentA = RealAgent.create();
+    const agentB = RealAgent.create();
+    const transport = new RecordingTransport();
+    const { emittedDiffs } = wireClient(server.url, roomId, agentB, new MemoryStorage(), transport);
+    await syncModule.catchUp();
+    transport.requests = [];
+
+    const link = linkOf(agentA, "pushed");
+    const sealed = await sealBatch({ additions: [link], removals: [] }, SHARED_RING.get(1)!, 1);
+    const entry = server.built.db.commit(roomId, sealed, agentA.did())!;
+    await syncModule.receivePush(JSON.parse(JSON.stringify(entry)));
+
+    assert.deepEqual(sourcesOf(emittedDiffs, "additions"), ["pushed"]);
+    assert.deepEqual(transport.requests, [], "no HTTP request of any method");
+    assert.deepEqual(store.getCursor(), { sequence: entry.sequence, revision: entry.revision });
+  });
+
   it("performSync() reports Synced on success", async () => {
     const server = await bootServer();
     const agent = RealAgent.create();
@@ -415,5 +483,365 @@ describe("integration: performSync", () => {
     const result = await syncModule.performSync();
     assert.deepEqual(result, { additions: [], removals: [] });
     assert.ok(syncStates.includes("Synced"), "must report Synced state");
+  });
+
+  it("missing() answers the links the room lacks, matching an empty predicate in either form", async () => {
+    const server = await bootServer();
+    const roomId = "missing-room";
+    const agent = RealAgent.create();
+    wireClient(server.url, roomId, agent);
+    const held = linkOf(agent, "held");
+    const emptyPredicate: LinkExpression = { ...linkOf(agent, "empty"), data: { source: "empty", target: "test://t" } };
+    await syncModule.commit({ additions: [held, emptyPredicate], removals: [] });
+    await syncModule.catchUp();
+
+    const absent = linkOf(agent, "absent");
+    const asSentEmpty = { ...emptyPredicate, data: { ...emptyPredicate.data, predicate: "" } };
+    assert.deepEqual(await syncModule.missing([held, absent, asSentEmpty]), [absent]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Room keys: sealed to DIDs, rotated by the admin, granted by any member
+// ---------------------------------------------------------------------------
+
+describe("integration: room keys", () => {
+  const roomId = "room-keys-room";
+
+  /** Authenticates `agent` as the language would, and returns its token. */
+  async function signIn(serverUrl: string, agent: RealAgent): Promise<string> {
+    wireClient(serverUrl, roomId, agent);
+    return auth.getValidToken();
+  }
+
+  async function admit(serverUrl: string, adminToken: string, did: string): Promise<void> {
+    const res = await fetch(`${serverUrl}/rooms/${roomId}/acl`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ action: "add", did }),
+    });
+    assert.equal(res.status, 200);
+  }
+
+  async function ringOf(serverUrl: string, agent: RealAgent) {
+    const token = await signIn(serverUrl, agent);
+    const keys = await api.fetchRoomKeys({ serverUrl, roomId }, token);
+    return buildKeyRing(keys?.keys ?? [], agent).ring;
+  }
+
+  it("the admin seals a new version to every ACL member, including one that never connected", async () => {
+    const server = await bootServer();
+    const admin = RealAgent.create();
+    const member = RealAgent.create();
+    const adminToken = await signIn(server.url, admin);
+    await admit(server.url, adminToken, member.did());
+
+    const rotated = await rotateRoomKey({ serverUrl: server.url, roomId }, adminToken);
+    assert.equal(rotated?.version, 1);
+    assert.deepEqual(rotated?.recipients.sort(), [admin.did(), member.did()].sort());
+
+    const adminRing = await ringOf(server.url, admin);
+    const memberRing = await ringOf(server.url, member);
+    assert.deepEqual([...memberRing.keys()], [1]);
+    assert.deepEqual(memberRing.get(1), adminRing.get(1), "both hold the same room key");
+  });
+
+  it("a member who is not the admin grants the versions it holds, and only those", async () => {
+    const server = await bootServer();
+    const admin = RealAgent.create();
+    const bob = RealAgent.create();
+    const carol = RealAgent.create();
+    const config = { serverUrl: server.url, roomId };
+
+    const adminToken = await signIn(server.url, admin);
+    await rotateRoomKey(config, adminToken); // version 1: the admin alone
+    await admit(server.url, adminToken, bob.did());
+    await rotateRoomKey(config, adminToken); // version 2: the admin and Bob
+    await admit(server.url, adminToken, carol.did()); // Carol: no version, never connected
+
+    const bobRing = await ringOf(server.url, bob);
+    assert.deepEqual([...bobRing.keys()], [2]);
+    const bobToken = await signIn(server.url, bob);
+    const bobGrants = await grantMissingRoomKeys(config, bobToken, bobRing, bob.did());
+    assert.deepEqual(bobGrants, [{ did: carol.did(), versions: [2] }], "Bob grants Carol the version he holds");
+
+    const adminRing = await ringOf(server.url, admin);
+    const adminGrants = await grantMissingRoomKeys(config, await signIn(server.url, admin), adminRing, admin.did());
+    assert.deepEqual(
+      adminGrants.map((g) => [g.did, g.versions]).sort(),
+      [[bob.did(), [1]], [carol.did(), [1]]].sort(),
+      "the admin fills in version 1",
+    );
+
+    const carolRing = await ringOf(server.url, carol);
+    assert.deepEqual([...carolRing.keys()].sort(), [1, 2]);
+    assert.deepEqual(carolRing.get(1), adminRing.get(1));
+    assert.deepEqual(carolRing.get(2), adminRing.get(2));
+
+    const again = await grantMissingRoomKeys(config, await signIn(server.url, bob), await ringOf(server.url, bob), bob.did());
+    assert.deepEqual(again, [], "nobody lacks a version any more");
+  });
+
+  it("a wrong key a member grants is spoiled, dropped, and replaced by an honest grant", async () => {
+    const server = await bootServer();
+    const admin = RealAgent.create();
+    const mallory = RealAgent.create();
+    const late = RealAgent.create();
+    const config = { serverUrl: server.url, roomId };
+
+    const adminToken = await signIn(server.url, admin);
+    await admit(server.url, adminToken, mallory.did());
+    await rotateRoomKey(config, adminToken); // version 1: the admin and Mallory
+    await admit(server.url, adminToken, late.did());
+
+    // Mallory holds version 1, so the server lets her grant it: she seals a key of her own.
+    await api.grantKeys(config, await signIn(server.url, mallory), late.did(), [
+      { version: 1, encryptedKey: sealToDid(late.did(), generateRoomKey()) },
+    ]);
+    const lateToken = await signIn(server.url, late);
+    const first = buildKeyRing((await api.fetchRoomKeys(config, lateToken))?.keys ?? [], late);
+    assert.equal(first.ring.size, 0, "the wrong key is not taken");
+    assert.deepEqual(first.spoiled, [1]);
+
+    await api.deleteRoomKey(config, lateToken, 1);
+    const adminRing = await ringOf(server.url, admin);
+    const grants = await grantMissingRoomKeys(config, await signIn(server.url, admin), adminRing, admin.did());
+    assert.deepEqual(grants, [{ did: late.did(), versions: [1] }], "the dropped version is missing again");
+
+    const lateRing = await ringOf(server.url, late);
+    assert.deepEqual(lateRing.get(1), adminRing.get(1), "the newcomer now holds the room's key");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Paged snapshot, then tail (link-server README, "Paged snapshot, then tail")
+// ---------------------------------------------------------------------------
+
+describe("integration: paged render, then tail", () => {
+  const noLimit = (gets: string[]) => assert.ok(gets.every((g) => !g.includes("limit")), "the server sizes pages");
+
+  it("loads a room larger than a page page by page, pinned at the head, then tails /sync from it", async () => {
+    const server = await bootServer();
+    const agentA = RealAgent.create();
+    const roomId = "paged-render-room";
+    wireClient(server.url, roomId, agentA);
+    for (const prefix of ["a", "b", "c"]) await syncModule.commit({ additions: bulky(agentA, prefix), removals: [] });
+    for (let i = 0; i < 2; i++) await syncModule.commit({ additions: [linkOf(agentA, `one-${i}`)], removals: [] });
+
+    const agentB = RealAgent.create();
+    const bStorage = new MemoryStorage();
+    const transport = new RecordingTransport();
+    const { emittedDiffs } = wireClient(server.url, roomId, agentB, bStorage, transport);
+    await syncModule.catchUp();
+
+    assert.deepEqual(emittedDiffs.map((d) => d.additions.length), [5, 5, 5, 1, 1], "one emitted diff per entry");
+    assert.deepEqual(await executorView(emittedDiffs), liveHashes(server, roomId));
+    assert.deepEqual(store.getCursor(), server.built.db.head(roomId));
+    assert.deepEqual(bStorage.listKeys(""), ["cursor"]);
+    assert.deepEqual(
+      transport.gets.filter((g) => g.startsWith("/render")),
+      ["/render?after=0", "/render?after=1&upto=5", "/render?after=2&upto=5"],
+    );
+    assert.deepEqual(transport.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=5"]);
+    noLimit(transport.gets);
+  });
+
+  it("a render cut off mid-way resumes from /sync at the cursor after a restart, and the executor ends with the room", async () => {
+    const server = await bootServer();
+    const agentA = RealAgent.create();
+    const roomId = "resume-render-room";
+    wireClient(server.url, roomId, agentA);
+    const initial = ["a", "b", "c"].flatMap((prefix) => bulky(agentA, prefix));
+    for (let i = 0; i < 3; i++) await syncModule.commit({ additions: initial.slice(i * 5, i * 5 + 5), removals: [] });
+
+    const agentB = RealAgent.create();
+    const bStorage = new MemoryStorage();
+    const transport = new RecordingTransport();
+    const before = wireClient(server.url, roomId, agentB, bStorage, transport);
+    transport.failIf = (url) => url.includes("/render") && url.includes("upto=");
+    await assert.rejects(syncModule.catchUp(), /timed out/);
+    assert.equal(store.cursorSequence(), 1, "the first page's entry is applied and the cursor is on it");
+
+    // Meanwhile A removes one link B already has and one it has not got yet, and adds two.
+    const seen = initial[0];
+    const unseen = initial[10];
+    wireClient(server.url, roomId, agentA);
+    await syncModule.commit({ additions: [linkOf(agentA, "late-1")], removals: [] });
+    await syncModule.commit({ additions: [linkOf(agentA, "late-2")], removals: [seen, unseen] });
+
+    // B restarts on its storage and resumes.
+    const restarted = new RecordingTransport();
+    const after = wireClient(server.url, roomId, agentB, bStorage, restarted);
+    await syncModule.catchUp();
+
+    assert.deepEqual(restarted.gets.filter((g) => g.startsWith("/render")), [], "no render: the cursor is above 0");
+    assert.equal(restarted.gets[0], "/sync?since=1", "the tail starts at the cursor");
+    assert.deepEqual(await executorView(before.emittedDiffs, after.emittedDiffs), liveHashes(server, roomId));
+    assert.deepEqual(store.getCursor(), server.built.db.head(roomId));
+    assert.deepEqual(bStorage.listKeys(""), ["cursor"], "no render bookkeeping");
+    noLimit(transport.gets.concat(restarted.gets));
+  });
+
+  it("a restart with a cursor above 0 sends no /render: it tails /sync from its cursor", async () => {
+    const server = await bootServer();
+    const agentA = RealAgent.create();
+    const roomId = "restart-tails-room";
+    wireClient(server.url, roomId, agentA);
+    const first = Array.from({ length: 12 }, (_, i) => linkOf(agentA, `first-${i}`));
+    await syncModule.commit({ additions: first, removals: [] });
+
+    const agentB = RealAgent.create();
+    const bStorage = new MemoryStorage();
+    const before = wireClient(server.url, roomId, agentB, bStorage);
+    await syncModule.catchUp();
+    assert.equal(store.cursorSequence(), 1);
+
+    // While B is down, A adds three entries and removes a link B holds.
+    wireClient(server.url, roomId, agentA);
+    for (let i = 0; i < 3; i++) await syncModule.commit({ additions: [linkOf(agentA, `later-${i}`)], removals: [] });
+    await syncModule.commit({ additions: [], removals: [first[0]] });
+
+    const restarted = new RecordingTransport();
+    const after = wireClient(server.url, roomId, agentB, bStorage, restarted);
+    await syncModule.catchUp();
+
+    assert.deepEqual(restarted.gets, ["/sync?since=1"]);
+    assert.deepEqual(sourcesOf(after.emittedDiffs, "additions"), ["later-0", "later-1", "later-2"]);
+    assert.deepEqual(sourcesOf(after.emittedDiffs, "removals"), [first[0].data.source]);
+    assert.deepEqual(await executorView(before.emittedDiffs, after.emittedDiffs), liveHashes(server, roomId));
+    assert.equal(store.cursorSequence(), 5);
+  });
+
+  it("catchUp reads a long log a page at a time", async () => {
+    const server = await bootServer();
+    const agentA = RealAgent.create();
+    const roomId = "paged-sync-room";
+    const agentB = RealAgent.create();
+    const bStorage = new MemoryStorage();
+    wireClient(server.url, roomId, agentB, bStorage);
+    await syncModule.catchUp(); // the empty room: cursor 0
+
+    wireClient(server.url, roomId, agentA);
+    for (const prefix of ["a", "b", "c"]) await syncModule.commit({ additions: bulky(agentA, prefix), removals: [] });
+
+    const transport = new RecordingTransport();
+    const { emittedDiffs } = wireClient(server.url, roomId, agentB, bStorage, transport);
+    await syncModule.catchUp();
+
+    assert.deepEqual(transport.gets, ["/sync?since=0", "/sync?since=1", "/sync?since=2"], "one entry of over half a page per page");
+    assert.equal(new Set(sourcesOf(emittedDiffs, "additions")).size, 15);
+    assert.deepEqual(store.getCursor(), server.built.db.head(roomId));
+  });
+
+  it("a server that lost the room's entries gets the cursor dropped and the room rendered again", async () => {
+    const server = await bootServer();
+    const roomId = "reset-room";
+    const agentA = RealAgent.create();
+    wireClient(server.url, roomId, agentA);
+    for (let i = 0; i < 3; i++) await syncModule.commit({ additions: [linkOf(agentA, `old-${i}`)], removals: [] });
+    const agentB = RealAgent.create();
+    const bStorage = new MemoryStorage();
+    wireClient(server.url, roomId, agentB, bStorage);
+    await syncModule.catchUp();
+    assert.equal(store.cursorSequence(), 3);
+
+    // The same room on a server with no data: one commit, below B's cursor.
+    const fresh = await startTestServer({ autoAdmit: true });
+    _extraServers.push(fresh);
+    wireClient(fresh.url, roomId, agentA);
+    await syncModule.commit({ additions: [linkOf(agentA, "after-reset")], removals: [] });
+
+    const transport = new RecordingTransport();
+    const { emittedDiffs } = wireClient(fresh.url, roomId, agentB, bStorage, transport);
+    await syncModule.catchUp();
+
+    assert.deepEqual(sourcesOf(emittedDiffs, "additions"), ["after-reset"]);
+    assert.deepEqual(store.getCursor(), fresh.built.db.head(roomId));
+    assert.deepEqual(transport.gets, ["/sync?since=3", "/render?after=0", "/sync?since=1"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Held entries: a member without the key, then with it
+// ---------------------------------------------------------------------------
+
+describe("integration: entries held for a key", () => {
+  it("a member without the key holds the room's entries, emits nothing for them, and gets the room once the key arrives", async () => {
+    const server = await bootServer();
+    const roomId = "held-room";
+    const agentA = RealAgent.create();
+    wireClient(server.url, roomId, agentA);
+    const links = Array.from({ length: 4 }, (_, i) => linkOf(agentA, `held-${i}`));
+    for (const link of links) await syncModule.commit({ additions: [link], removals: [] });
+
+    const agentB = RealAgent.create();
+    const bStorage = new MemoryStorage();
+    let ring: KeyRing | null = null;
+    const { emittedDiffs } = wireClient(server.url, roomId, agentB, bStorage, new FetchTransport(), () => ring);
+    await syncModule.catchUp();
+    assert.deepEqual(emittedDiffs, []);
+    assert.equal(store.heldEntries().length, 4);
+    assert.equal(await syncModule.missing([links[0]]), null, "unknown while entries are held");
+
+    // A removes one of them while B waits.
+    wireClient(server.url, roomId, agentA);
+    await syncModule.commit({ additions: [], removals: [links[2]] });
+
+    const restarted = wireClient(server.url, roomId, agentB, bStorage, new FetchTransport(), () => ring);
+    ring = SHARED_RING;
+    await syncModule.catchUp();
+
+    assert.deepEqual(await executorView(emittedDiffs, restarted.emittedDiffs), liveHashes(server, roomId));
+    assert.equal(sourcesOf(restarted.emittedDiffs, "additions").includes("held-2"), false, "the removed link is not added");
+    assert.deepEqual(store.heldEntries(), []);
+    assert.deepEqual(bStorage.listKeys(""), ["cursor"]);
+  });
+});
+
+describe("integration: key grants do not wait for catch-up", () => {
+  it("a member holding the key grants it to a joiner after a sync whose catch-up failed", async () => {
+    const server = await bootServer();
+    const roomId = "grants-when-catchup-fails-room";
+    const config = { serverUrl: server.url, roomId };
+    const admin = RealAgent.create();
+    wireClient(server.url, roomId, admin);
+    const adminToken = await auth.getValidToken();
+    await rotateRoomKey(config, adminToken);
+    const ring = buildKeyRing((await api.fetchRoomKeys(config, adminToken))?.keys ?? [], admin).ring;
+    assert.equal(ring.size, 1);
+
+    // A joiner signs in after the rotation: it holds no key.
+    const joiner = RealAgent.create();
+    wireClient(server.url, roomId, joiner);
+    const joinerToken = await auth.getValidToken();
+    assert.deepEqual(await api.fetchRoomKeys(config, joinerToken), { keys: [] });
+
+    // The admin's sync: every /render and /sync fails, and onPostSync grants as index.ts's performKeyGrants does.
+    const transport = new RecordingTransport();
+    transport.failIf = (url) => url.includes("/sync") || url.includes("/render");
+    const { syncStates } = wireClient(server.url, roomId, admin, new MemoryStorage(), transport, () => ring);
+    // performSync calls onPostSync before it returns, so the grant run exists
+    // once it has returned, or the test fails at once; a failed grant rejects it.
+    let grants: Promise<Array<{ did: string; versions: number[] }>> | undefined;
+    syncModule.initSync({
+      config,
+      getToken: () => auth.getValidToken(),
+      emitDiff: () => {},
+      emitSyncState: (state) => syncStates.push(state),
+      getKeyRing: () => ring,
+      onPostSync: async () => {
+        grants = auth.getValidToken().then((token) => grantMissingRoomKeys(config, token, ring, admin.did()));
+        await grants;
+      },
+    });
+
+    await syncModule.performSync();
+    assert.ok(syncStates.includes("LinkLanguageInstalledButNotSynced"), "the catch-up failed");
+    assert.ok(grants, "onPostSync ran after the failed catch-up");
+    assert.deepEqual(await grants, [{ did: joiner.did(), versions: [1] }]);
+
+    wireClient(server.url, roomId, joiner);
+    const joinerRing = buildKeyRing((await api.fetchRoomKeys(config, await auth.getValidToken()))?.keys ?? [], joiner).ring;
+    assert.deepEqual(joinerRing.get(1), ring.get(1), "the joiner holds the room's key");
   });
 });

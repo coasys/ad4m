@@ -20,12 +20,22 @@
 //! ad4m_language! { language: MyLang, capabilities: [perspective_commit] }
 //! ```
 
+extern crate self as ad4m_ldk;
+
 pub mod errors;
+pub mod identity;
 pub mod imports;
 pub mod macros;
+pub mod model;
 pub mod state;
+pub mod token;
 pub mod traits;
 pub mod types;
+
+/// `#[derive(Ad4mModel)]` — describe a mounted class's SHACL shape on
+/// its Rust struct, the counterpart of the TS model decorators. See
+/// [`model`].
+pub use ad4m_model_derive::Ad4mModel;
 
 #[doc(hidden)]
 pub use futures as __futures;
@@ -43,11 +53,27 @@ pub mod __serde {
     use serde::Serialize;
     use wasm_bindgen::JsValue;
 
-    pub fn to_js<T: ?Sized + Serialize>(
-        value: &T,
-    ) -> Result<JsValue, serde_wasm_bindgen::Error> {
+    pub fn to_js<T: ?Sized + Serialize>(value: &T) -> Result<JsValue, serde_wasm_bindgen::Error> {
         let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
         value.serialize(&serializer)
+    }
+
+    /// As `to_js`, with `None` and `()` as `null` rather than `undefined`,
+    /// so a value reaches JS in the form `serde_json` gives it. The
+    /// identity and token shims answer through this: their wire types
+    /// write an absent optional field as `null`.
+    pub fn to_json_js<T: ?Sized + Serialize>(
+        value: &T,
+    ) -> Result<JsValue, crate::errors::LanguageError> {
+        let serializer = serde_wasm_bindgen::Serializer::json_compatible();
+        Ok(value.serialize(&serializer)?)
+    }
+
+    /// Reads a shim argument. `undefined` reads as `None` for an `Option`.
+    pub fn from_js<T: serde::de::DeserializeOwned>(
+        value: JsValue,
+    ) -> Result<T, crate::errors::LanguageError> {
+        Ok(serde_wasm_bindgen::from_value(value)?)
     }
 }
 
@@ -55,10 +81,13 @@ pub mod prelude {
     pub use crate::ad4m_language;
     pub use crate::errors::{ErrorCode, LanguageError, LanguageResult};
     pub use crate::imports as runtime;
+    pub use crate::model::{MountClassShape, MountShapeBuilder};
     pub use crate::traits::{
-        ExpressionCapability, HolochainSignalHandler, Language, PeersCapability,
-        PerspectiveCommitCapability, PerspectiveQueryCapability, PerspectiveSyncCapability,
-        TelepresenceCapability,
+        ExpressionCapability, HolochainSignalHandler, IdentityCapability, Language,
+        MountCapability, PeersCapability, PerspectiveCommitCapability,
+        PerspectiveMissingCapability, PerspectiveQueryCapability, PerspectiveSyncCapability,
+        TelepresenceCapability, TokenCapability,
     };
     pub use crate::types::*;
+    pub use crate::Ad4mModel;
 }

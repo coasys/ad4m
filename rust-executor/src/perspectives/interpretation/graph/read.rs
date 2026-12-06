@@ -47,7 +47,7 @@ pub async fn gather_transcript(
 /// parse/serialize type); non-string literals (number/bool/json) and
 /// non-literal URIs yield `None`.
 pub(crate) fn decode_literal_string(uri: &str) -> Option<String> {
-    use ad4m_client::literal::{Literal, LiteralValue};
+    use ad4m_literal::{Literal, LiteralValue};
     match Literal::from_url(uri.to_string()).ok()?.get().ok()? {
         LiteralValue::String(s) => Some(s),
         _ => None,
@@ -75,7 +75,7 @@ pub(crate) fn decode_literal_string(uri: &str) -> Option<String> {
 /// So: a string literal is the body; a JSON envelope carrying a string `data` is
 /// the body inside it; anything else is still not a message body.
 pub(crate) fn decode_transcript_body(uri: &str) -> Option<String> {
-    use ad4m_client::literal::{Literal, LiteralValue};
+    use ad4m_literal::{Literal, LiteralValue};
     match Literal::from_url(uri.to_string()).ok()?.get().ok()? {
         LiteralValue::String(s) => Some(s),
         // An expression envelope. `data` is the payload the author signed; the
@@ -204,9 +204,10 @@ pub fn build_speaker_name_map(
         turns.iter().map(|t| t.speaker.as_str()).collect();
     let mut map = std::collections::HashMap::new();
     for did in unique_dids {
-        let resolved = crate::db::Ad4mDb::with_global_instance(|db| {
-            db.get_username_by_did(did).ok().flatten()
-        });
+        let resolved = crate::db_backend::db_backend()
+            .get_username_by_did(did)
+            .ok()
+            .flatten();
         if let Some(name) = resolved {
             if !name.trim().is_empty() {
                 map.insert(did.to_string(), name);
@@ -280,9 +281,14 @@ pub async fn existing_instance_context(
             .map(|p| p.name.clone())
             .collect();
 
-        let mut requested = Vec::with_capacity(1 + scalar_names.len());
+        let mut requested = Vec::with_capacity(2 + scalar_names.len());
         requested.push(idp_name.clone());
         requested.extend(scalar_names.iter().cloned());
+        // The newest and the first link's timestamps, for the recency order
+        // of the prompt's `existing` rows (`existing_budget`). Kept apart
+        // from `properties`.
+        requested.push("updatedAt".to_string());
+        requested.push("createdAt".to_string());
         // Build the model-query as structured JSON so an optional `scope`
         // (a `Scope`) can be spliced in as the query's `parent` filter —
         // constraining the existing-instance set to a sub-graph/tree rather
@@ -342,6 +348,10 @@ pub async fn existing_instance_context(
                             title: title.to_string(),
                             class: class.clone(),
                             properties,
+                            updated_at: later_timestamp(
+                                inst.get("updatedAt").and_then(|v| v.as_str()),
+                                inst.get("createdAt").and_then(|v| v.as_str()),
+                            ),
                         })
                     })
                     .collect()
@@ -353,6 +363,18 @@ pub async fn existing_instance_context(
         }
     }
     Ok(out)
+}
+
+/// The later of an instance's `updatedAt` and `createdAt`, as stored; empty
+/// when it has neither. A row that an earlier interpretation run wrote counts
+/// as recent either way.
+fn later_timestamp(updated: Option<&str>, created: Option<&str>) -> String {
+    use crate::perspectives::interpretation::existing_budget::timestamp_millis as millis;
+    match (updated, created) {
+        (Some(u), Some(c)) if millis(c) > millis(u) => c.to_string(),
+        (Some(u), _) => u.to_string(),
+        (None, c) => c.unwrap_or_default().to_string(),
+    }
 }
 
 /// Read the relation edges already present in the graph for the given shapes'
@@ -412,13 +434,22 @@ mod tests {
 
     use crate::perspectives::interpretation_test_support::*;
 
+    #[test]
+    fn an_instance_is_as_recent_as_its_later_timestamp() {
+        assert_eq!(later_timestamp(Some("200"), Some("100")), "200");
+        assert_eq!(later_timestamp(Some("100"), Some("200")), "200");
+        assert_eq!(later_timestamp(None, Some("100")), "100");
+        assert_eq!(later_timestamp(Some("100"), None), "100");
+        assert_eq!(later_timestamp(None, None), "");
+    }
+
     /// A body stored by a property with `resolveLanguage` — which `@Property` sets by default — is a
     /// signed expression envelope, not a bare string. Reading only the bare form made both gathers
     /// skip every row and report an empty transcript, which is indistinguishable from a conversation
     /// with nothing in it: no error, no warning, no event.
     #[test]
     fn transcript_body_reads_an_expression_envelope() {
-        use ad4m_client::literal::Literal;
+        use ad4m_literal::Literal;
 
         // What `@Optional` (no resolveLanguage) stores.
         let bare = Literal::from_string("the words".to_string())
@@ -455,7 +486,7 @@ mod tests {
     #[tokio::test]
     async fn gather_transcript_reads_expression_envelope_body() {
         use crate::types::{Link, LinkStatus};
-        use ad4m_client::literal::Literal;
+        use ad4m_literal::Literal;
 
         let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
 
@@ -496,7 +527,7 @@ mod tests {
     #[tokio::test]
     async fn gather_transcript_sparql_reads_expression_envelope_body() {
         use crate::types::{Link, LinkStatus};
-        use ad4m_client::literal::Literal;
+        use ad4m_literal::Literal;
 
         let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
 

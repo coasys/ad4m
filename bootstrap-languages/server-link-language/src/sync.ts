@@ -1,86 +1,83 @@
 /**
- * Sync logic — HTTP commit/catch-up + the single shared application path
- * for every inbound diff, however it arrived.
+ * Sync logic: HTTP commit, the pull of the room's log, and the single path
+ * every inbound entry takes, however it arrived.
  *
  * ## THE CRITICAL RULE
  *
  * The AD4M executor discards the return value of `perspectiveSyncSync()`.
- * The *only* way an inbound link becomes queryable is `emitPerspectiveDiff`.
- * `applyInboundWireDiff` below is the single choke point every inbound
- * diff — HTTP catch-up batch entries AND WebSocket `"diff"` pushes alike —
- * must funnel through, and it is the only function in this module that
- * calls `deps().emitDiff`. Do not add a second inbound-diff code path.
+ * The *only* way an inbound link reaches the perspective is
+ * `emitPerspectiveDiff`. Every inbound entry (a WebSocket push, a `/sync`
+ * page entry, a `/render` page entry) goes through `receive`, and every link
+ * a held entry gives later goes through `retryHeld`; `emit` is the only
+ * function in this module that calls `deps().emitDiff`. Do not add a second
+ * inbound path.
+ *
+ * ## The language holds no link
+ *
+ * The executor keeps the perspective. The language keeps only its cursor in
+ * the room's log and the entries it could not open yet (see store.ts). An
+ * entry is applied once: when its sequence is the one after the cursor (a
+ * `/render` entry: past the cursor), and in the same step the cursor moves
+ * to it. While a render runs, a WebSocket push applies nothing: the render
+ * or the tail after it brings that entry. An applied entry's links go to the executor as
+ * the batch has them, removals included, so a removal needs no lookup of the
+ * link it removes. The executor's store is idempotent, so a link that
+ * arrives twice (our own commit, read back from the log) changes nothing.
+ *
+ * Opening a batch is async (decompression), so inbound work runs one entry
+ * at a time, in arrival order (`inOrder`): each entry checks the cursor,
+ * opens its batch and applies. Only work in that queue moves the cursor, so
+ * nothing moves it while a batch opens.
+ *
+ * An entry no key this agent holds opens is held (its sequence and key
+ * version) and the cursor moves past it. Once a key opens it, `retryHeld`
+ * reads it again from the log and emits the links whose state it still
+ * decides: an addition the room still holds, a removal the room still lacks
+ * (`POST /missing`). The room's later entries were applied in the meantime,
+ * so the room's present state is the one to match. When an entry past the
+ * answer's sequence is applied while the answer comes, the entry stays held
+ * for the next retry.
  */
 
 import * as store from "./store.js";
 import * as api from "./api.js";
 import type { RoomConfig } from "./adapters.js";
-import type {
-    Link,
-    LinkExpression,
-    PerspectiveDiff,
-    SyncDiffEntry,
-    WireLinkExpression,
-    WirePerspectiveDiff,
-} from "./types.js";
-import { isEncryptedLinkData } from "./types.js";
-import { decryptLinkFromWire, encryptLinkForWire, latestKeyVersion, statusField, type KeyRing } from "./encryption.js";
+import type { BatchCommit, EncryptedBatch, Entry, LinkExpression, PerspectiveDiff, RenderResponse } from "./types.js";
+import {
+    latestKeyVersion,
+    openBatch,
+    sealBatch,
+    wireLinkHash,
+    type KeyRing,
+} from "./encryption.js";
 
 export interface SyncDeps {
     config: RoomConfig;
     /** Resolves to a guaranteed-fresh bearer token, re-authenticating as needed. */
     getToken: () => Promise<string>;
-    /** MUST be called for every inbound diff — see module doc above. */
+    /** Drops the cached token so the next getToken() re-authenticates. Called
+     *  when the server answers 401: it revoked or no longer knows the session. */
+    invalidateToken?: () => void;
+    /** MUST be called for every inbound link: see the module doc above. */
     emitDiff: (diff: PerspectiveDiff) => void;
     emitSyncState?: (state: string) => void;
-    /** Returns the current key ring, or null for a plaintext (non-E2E) room. */
+    /** Returns the current key ring, or null while this agent holds no room key. */
     getKeyRing: () => KeyRing | null;
-    /** Re-fetches the key ring from the server. Returns true if new versions
-     *  were obtained, false if refreshed but nothing new, or null if the
-     *  call was skipped (e.g. cooldown). */
-    refreshKeyRing?: () => Promise<boolean | null>;
-    /** Called after every successful sync cycle. The admin uses this to grant
-     *  historical keys to members who joined while WS was down — the periodic
-     *  HTTP sync is the fallback discovery path when onPeerJoined never fires. */
+    /** Re-reads the key ring from the server. A pull calls it while entries
+     *  wait for a key, then retries them (`retryHeld`) whatever it found. */
+    refreshKeyRing?: () => Promise<void>;
+    /** Called after every sync cycle, whether its pull succeeded or not.
+     *  A member holding keys uses it to grant them to members lacking them:
+     *  the periodic HTTP sync is the fallback discovery path when onPeerJoined
+     *  never fires, and a pull that fails must not stop the grants a joiner
+     *  waits for. */
     onPostSync?: () => Promise<void>;
 }
 
 let _deps: SyncDeps | null = null;
 
-/**
- * Key versions that appeared in a catch-up batch but could not be
- * decrypted because the key ring lacked them at the time. Persists
- * across sync cycles: because the sequence cursor advances past
- * encrypted diffs even when links get skipped, a failed
- * refreshKeyRing on the FIRST attempt would otherwise leave those
- * links permanently unreachable — subsequent syncs see empty diffs
- * (cursor already past) and never trigger another refresh. By
- * tracking the missing versions here, every subsequent
- * performSync/catchUp retries the refresh until it succeeds.
- */
-let _pendingMissingVersions = new Set<number>();
-
 export function initSync(deps: SyncDeps): void {
     _deps = deps;
-    _pendingMissingVersions = new Set();
-}
-
-/**
- * Register key versions that could not be decrypted so the next
- * HTTP sync cycle retries the key-ring refresh.  The WebSocket
- * `onDiff` path needs this: it calls `applyInboundWireDiff`
- * directly (outside `catchUp`), so missed versions never reach the
- * `_pendingMissingVersions` set that `catchUp` checks.  Without
- * this bridge the cursor advances past the encrypted diffs and no
- * retry ever triggers.
- */
-export function trackMissingKeyVersions(versions: Set<number>): void {
-    for (const v of versions) _pendingMissingVersions.add(v);
-}
-
-/** Clear the pending-missing-versions set after successful recovery. */
-export function clearPendingMissingVersions(): void {
-    _pendingMissingVersions.clear();
 }
 
 function deps(): SyncDeps {
@@ -90,308 +87,353 @@ function deps(): SyncDeps {
     return _deps;
 }
 
-// ---------------------------------------------------------------------------
-// Wire <-> local translation (encryption is a no-op for plaintext rooms)
-// ---------------------------------------------------------------------------
-
-function toWireLink(link: LinkExpression): WireLinkExpression {
-    const keyRing = deps().getKeyRing();
-    if (!keyRing) {
-        return {
-            author: link.author,
-            timestamp: link.timestamp,
-            proof: link.proof,
-            ...statusField(link.status),
-            data: link.data,
-        };
-    }
-    const version = latestKeyVersion(keyRing);
-    const key = keyRing.get(version);
-    if (!key) {
-        throw new Error("toWireLink: key ring has no keys");
-    }
-    return encryptLinkForWire(link, key, version);
-}
-
-function fromWireLink(wireLink: WireLinkExpression): LinkExpression {
-    const keyRing = deps().getKeyRing();
-    if (isEncryptedLinkData(wireLink.data) && keyRing) {
-        return decryptLinkFromWire(wireLink, keyRing);
-    }
-    if (isEncryptedLinkData(wireLink.data) && !keyRing) {
-        // Throw the same shape as a missing-version error so
-        // fromWireDiff() catches it and skips the link instead of
-        // crashing the entire sync. Recovery happens via the
-        // refreshKeyRing → re-bootstrap path once the admin grants
-        // keys. The version from the wire link (default 1) ensures
-        // the refresh request knows which version(s) to ask for.
-        const v = wireLink.key_version ?? 1;
-        throw new Error(`no key for version ${v} (key ring not yet available)`);
-    }
-    return {
-        author: wireLink.author ?? "",
-        timestamp: wireLink.timestamp ?? "",
-        proof: wireLink.proof ?? { signature: "", key: "" },
-        ...statusField(wireLink.status),
-        data: (wireLink.data as Link) ?? { source: "", target: "" },
-    };
-}
-
-function toWireDiff(diff: PerspectiveDiff): WirePerspectiveDiff {
-    return {
-        additions: diff.additions.map(toWireLink),
-        removals: diff.removals.map(toWireLink),
-    };
-}
-
-interface FromWireDiffResult {
-    diff: PerspectiveDiff;
-    /** Key versions that appeared in the wire batch but could not be
-     *  decrypted because the key ring lacks them. Empty when everything
-     *  decrypted successfully (or the room uses plaintext). */
-    missingVersions: Set<number>;
-}
-
 /**
- * Converts a wire diff to a local diff. When a link cannot be decrypted
- * — whether the key ring lacks that specific version OR the key ring
- * has not arrived yet (freshly joined member awaiting grant) — the link
- * gets **skipped** (not thrown) and its `key_version` is collected into
- * `missingVersions`. This prevents a single undecryptable link from
- * blocking the entire sync cursor. Recovery happens via
- * refreshKeyRing → re-bootstrap once the admin grants keys.
+ * Runs `fn` with a bearer token. A 401 means the server dropped the session
+ * (revocation, expiry sweep, data reset), so the cached token is discarded
+ * and `fn` runs once more with a fresh one. Without this the dead token is
+ * reused until the executor restarts and nothing reaches the server.
  */
-function fromWireDiff(wire: WirePerspectiveDiff): FromWireDiffResult {
-    const missingVersions = new Set<number>();
-    const additions: LinkExpression[] = [];
-    const removals: LinkExpression[] = [];
-
-    for (const wireLink of wire.additions ?? []) {
-        try {
-            additions.push(fromWireLink(wireLink));
-        } catch (err) {
-            if (isMissingVersionError(err)) {
-                missingVersions.add(extractMissingVersion(wireLink));
-            } else {
-                throw err; // non-crypto errors propagate
-            }
-        }
+async function withToken<T>(fn: (token: string) => Promise<T>): Promise<T> {
+    const d = deps();
+    try {
+        return await fn(await d.getToken());
+    } catch (err) {
+        if (!(err instanceof api.ApiError) || err.status !== 401 || !d.invalidateToken) throw err;
+        d.invalidateToken();
+        return fn(await d.getToken());
     }
-    for (const wireLink of wire.removals ?? []) {
-        try {
-            removals.push(fromWireLink(wireLink));
-        } catch (err) {
-            if (isMissingVersionError(err)) {
-                missingVersions.add(extractMissingVersion(wireLink));
-            } else {
-                throw err;
-            }
-        }
-    }
-
-    return { diff: { additions, removals }, missingVersions };
 }
 
-/** Matches the error shape thrown by decryptLinkFromWire when the key ring
- *  has entries but lacks the specific version needed. */
-function isMissingVersionError(err: unknown): boolean {
-    return err instanceof Error && /no key for version \d+/.test(err.message);
-}
-
-function extractMissingVersion(wireLink: WireLinkExpression): number {
-    return wireLink.key_version ?? 1;
-}
-
-function normalizeSyncEntry(
-    entry: SyncDiffEntry,
-    fallbackRevision: string,
-    fallbackSequence: number,
-): { diff: WirePerspectiveDiff; revision: string; sequence: number } {
-    const diff: WirePerspectiveDiff = entry.diff ?? {
-        additions: entry.additions ?? [],
-        removals: entry.removals ?? [],
-    };
-    return {
-        diff,
-        revision: entry.revision ?? fallbackRevision,
-        sequence: typeof entry.sequence === "number" ? entry.sequence : fallbackSequence,
-    };
-}
-
-// ---------------------------------------------------------------------------
-// Inbound — the single choke point (see module doc)
-// ---------------------------------------------------------------------------
-
-export interface ApplyResult {
-    diff: PerspectiveDiff;
-    /** Key versions that could not be decrypted — if non-empty, some links
-     *  were skipped and a key ring refresh + re-bootstrap should follow. */
-    missingVersions: Set<number>;
-}
-
-export function applyInboundWireDiff(wireDiff: WirePerspectiveDiff, sequence: number, revision: string): ApplyResult {
-    const { diff, missingVersions } = fromWireDiff(wireDiff);
-
-    if (missingVersions.size > 0) {
-        console.warn(
-            `[server-link-language] skipped ${missingVersions.size} undecryptable key version(s): ` +
-            `${[...missingVersions].join(", ")} — will request key grant`,
-        );
-    }
-
-    store.applyDiff(diff);
-    if (revision) store.setRevision(revision);
-    if (Number.isFinite(sequence)) store.setSequence(sequence);
-    deps().emitDiff(diff); // <-- CRITICAL. Do not remove. Do not bypass.
-    return { diff, missingVersions };
-}
-
-// ---------------------------------------------------------------------------
-// Outbound — commit
-// ---------------------------------------------------------------------------
+const nothing = (): PerspectiveDiff => ({ additions: [], removals: [] });
 
 /**
- * Direct single-shot commit. Callers that need error propagation (test
- * harnesses, non-batching write paths) can await this. Used by
- * `enqueueCommitBatched` below to send the accumulated batch.
+ * Single flight with a rerun: a call while a run is out joins it and makes it
+ * run once more, so every caller waits for a run that started after its call.
+ * A run that fails while a rerun is asked for runs again, and the callers
+ * settle from that run.
+ */
+class Rerun {
+    private flight: Promise<void> | null = null;
+    private again = false;
+
+    constructor(private readonly run: () => Promise<void>) {}
+
+    start(): Promise<void> {
+        if (this.flight) {
+            this.again = true;
+            return this.flight;
+        }
+        // The step that finds no rerun asked for also ends the flight, so a
+        // call after that step starts a new run instead of joining one that
+        // no longer checks `again`.
+        const end = () => {
+            if (this.flight === flight) this.flight = null;
+        };
+        const flight = (async () => {
+            for (;;) {
+                this.again = false;
+                try {
+                    await this.run();
+                } catch (err) {
+                    if (this.again) continue;
+                    end();
+                    throw err;
+                }
+                if (!this.again) return end();
+            }
+        })();
+        this.flight = flight;
+        return flight;
+    }
+
+    reset(): void {
+        this.flight = null;
+        this.again = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound: the single path (see module doc)
+// ---------------------------------------------------------------------------
+
+/** The tail of the inbound work: each entry starts once the one before it settled. */
+let _inbound: Promise<unknown> = Promise.resolve();
+
+/** Whether `renderRoom` runs: a `/sync` or WebSocket entry applies nothing then (see `receive`). */
+let _rendering = false;
+
+/** Runs `work` after every inbound entry queued before it, so two entries never interleave. */
+function inOrder<T>(work: () => Promise<T>): Promise<T> {
+    const run = _inbound.then(work);
+    _inbound = run.catch(() => undefined);
+    return run;
+}
+
+/** A batch the key it names does not open. */
+const UNOPENABLE = Symbol("unopenable");
+
+function isEncryptedBatch(batch: unknown): batch is EncryptedBatch {
+    const b = batch as Partial<EncryptedBatch> | null;
+    return !!b && typeof b === "object" && typeof b.ciphertext === "string" && typeof b.nonce === "string" &&
+        Number.isSafeInteger(b.key_version);
+}
+
+function isHashList(list: unknown): list is string[] {
+    return Array.isArray(list) && list.every((h) => typeof h === "string");
+}
+
+/** Whether an entry carries a batch commit. The server takes nothing else in a room this language made. */
+function isBatchCommit(entry: unknown): entry is BatchCommit {
+    const e = entry as Partial<BatchCommit> | null;
+    return !!e && typeof e === "object" && isEncryptedBatch(e.batch) && isHashList(e.added) && isHashList(e.removed);
+}
+
+/**
+ * The diff in the batch of entry `sequence`, or null when it is encrypted
+ * with a key version this agent does not hold (yet). A batch the key it
+ * names does not open (wrong key, malformed content) is logged and
+ * `UNOPENABLE`: a key version is fixed by its rotation's commitment, so no
+ * later key opens it either, and it costs that entry only.
+ */
+async function openWireBatch(sequence: number, batch: EncryptedBatch): Promise<PerspectiveDiff | null | typeof UNOPENABLE> {
+    const keyRing = deps().getKeyRing();
+    if (!keyRing || !keyRing.has(batch.key_version)) return null;
+    try {
+        return await openBatch(batch, keyRing);
+    } catch (err) {
+        console.error(
+            `[server-link-language] skipping entry ${sequence}: key version ${batch.key_version} does not open it:`,
+            err instanceof Error ? err.message : err,
+        );
+        return UNOPENABLE;
+    }
+}
+
+/** A link with its wire hash (`wireLinkHash`), so each link is hashed once. */
+type Hashed = [LinkExpression, string];
+
+async function withHashes(links: LinkExpression[]): Promise<Hashed[]> {
+    const hashes = await Promise.all(links.map(wireLinkHash));
+    return links.map((link, i) => [link, hashes[i]]);
+}
+
+/** The links of `diff` whose hash `added` (additions) or `removed` (removals) names, each with its hash. */
+async function named(
+    diff: PerspectiveDiff,
+    added: string[],
+    removed: string[],
+): Promise<{ additions: Hashed[]; removals: Hashed[] }> {
+    const add = new Set(added);
+    const remove = new Set(removed);
+    return {
+        additions: (await withHashes(diff.additions)).filter(([, hash]) => add.has(hash)),
+        removals: (await withHashes(diff.removals)).filter(([, hash]) => remove.has(hash)),
+    };
+}
+
+/** Hands `diff` to the executor. The ONLY caller of `emitDiff` (see the module doc). */
+function emit(diff: PerspectiveDiff): void {
+    if (diff.additions.length > 0 || diff.removals.length > 0) {
+        deps().emitDiff(diff); // <-- CRITICAL. Do not remove. Do not bypass.
+    }
+}
+
+/**
+ * Applies one log entry and emits its links: the ONE inbound function.
+ *
+ * A `/sync` or WebSocket entry is applied only when it is the next after the
+ * cursor: one at or below it is applied already, and applying it again could
+ * undo a later entry; one further ahead waits for the pull, which brings
+ * the entries in between first. A `/render` entry (`fromRender`) is applied
+ * when it is past the cursor: the snapshot leaves out entries whose links
+ * the room no longer holds, and nothing in them is needed. While a render
+ * runs, a WebSocket entry applies nothing: the render reads the links it
+ * leaves live when it is at or below `upto`, and the tail after the render
+ * brings it when it is above. Applied during the render, it could emit a link
+ * that a later entry at or below `upto` removes, and the cursor would pass
+ * that removal when the render ends at `upto`.
+ *
+ * The cursor moves to the entry in the same step, whether its links were
+ * emitted, held (no key yet, see `retryHeld`) or skipped (no key ever opens
+ * them, or the entry is not a batch commit, logged). It moves after the
+ * emit, so an emit that throws leaves the entry to apply again.
+ */
+function receive(entry: Entry, fromRender: boolean): Promise<void> {
+    return inOrder(async () => {
+        const at = store.cursorSequence();
+        if (fromRender ? entry.sequence <= at : _rendering || entry.sequence !== at + 1) return;
+        const commit = isBatchCommit(entry) ? entry : null;
+        if (!commit) console.error(`[server-link-language] skipping entry ${entry.sequence}: it is not a batch commit`);
+        const opened = commit ? await openWireBatch(entry.sequence, commit.batch) : UNOPENABLE;
+        const links = opened && opened !== UNOPENABLE ? await named(opened, commit!.added, commit!.removed) : null;
+        if (links) {
+            emit({ additions: links.additions.map(([link]) => link), removals: links.removals.map(([link]) => link) });
+        }
+        if (opened === null) store.hold(entry.sequence, commit!.batch.key_version);
+        store.setCursor({ sequence: entry.sequence, revision: entry.revision });
+    });
+}
+
+/**
+ * A WebSocket push. An entry further ahead than the next one means pushes
+ * were missed (a reconnect window): it starts a pull, which brings them.
+ */
+export async function receivePush(entry: unknown): Promise<void> {
+    if (!api.isEntry(entry)) {
+        console.error("[server-link-language] ignoring a pushed diff without a sequence and a revision");
+        return;
+    }
+    await receive(entry, false);
+    if (entry.sequence > store.cursorSequence()) {
+        void catchUp().catch((err) => console.error("[server-link-language] pull after a gap in the pushes failed:", err));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Held entries: opened once a key arrives
+// ---------------------------------------------------------------------------
+
+/** The hashes of `hashes` the room does not hold, asked in calls of at most `MAX_MISSING_HASHES`, and the room's sequence of each answer. */
+async function absentHashes(hashes: string[]): Promise<{ absent: Set<string>; sequences: number[] }> {
+    const { config } = deps();
+    const absent = new Set<string>();
+    const sequences: number[] = [];
+    for (let i = 0; i < hashes.length; i += api.MAX_MISSING_HASHES) {
+        const chunk = hashes.slice(i, i + api.MAX_MISSING_HASHES);
+        const res = await withToken((token) => api.fetchMissing(config, token, chunk));
+        for (const hash of res.missing) absent.add(hash);
+        sequences.push(res.sequence);
+    }
+    return { absent, sequences };
+}
+
+/**
+ * Reads again every held entry the key ring now opens, a `/sync` page at a
+ * time from the lowest, and emits what it still decides: its additions the
+ * room still holds and its removals the room still lacks. The entries after
+ * it were applied meanwhile, so the room's present state is what the
+ * executor must end up with; an addition a later entry removed is not
+ * emitted, nor a removal a later entry undid. An entry no key will open, or
+ * one the log no longer has, is released without links.
+ *
+ * Only the pull calls it, after its tail, so one run at a time reads the
+ * held entries, and no data reset (`resetCursor`, also the pull's) runs
+ * while it does: a held entry it read is the one it releases.
+ */
+async function retryHeld(): Promise<void> {
+    const { config } = deps();
+    const ring = deps().getKeyRing();
+    if (!ring) return;
+    let pending = store.heldEntries().filter((h) => ring.has(h.keyVersion)).map((h) => h.sequence);
+    while (pending.length > 0) {
+        const since = pending[0] - 1;
+        const page = await withToken((token) => api.fetchSync(config, token, since));
+        const last = page.entries.length > 0 ? page.entries[page.entries.length - 1].sequence : Infinity;
+        const wanted = new Set(pending.filter((s) => s <= last));
+        pending = pending.filter((s) => s > last);
+
+        const opened: Array<[number, { additions: Hashed[]; removals: Hashed[] }]> = [];
+        const gone = new Set(wanted);
+        for (const entry of page.entries) {
+            if (!wanted.has(entry.sequence)) continue;
+            const diff = isBatchCommit(entry) ? await openWireBatch(entry.sequence, entry.batch) : UNOPENABLE;
+            if (diff === null) {
+                gone.delete(entry.sequence); // Still no key: it stays held.
+            } else if (diff !== UNOPENABLE) {
+                gone.delete(entry.sequence);
+                opened.push([entry.sequence, await named(diff, entry.added, entry.removed)]);
+            }
+        }
+        const hashes = new Set<string>();
+        for (const [, links] of opened) {
+            for (const [, hash] of links.additions) hashes.add(hash);
+            for (const [, hash] of links.removals) hashes.add(hash);
+        }
+        const { absent, sequences } = await absentHashes([...hashes]);
+
+        // No await from here on: an entry is released in the same step as its
+        // links are emitted. An entry applied after an answer's sequence may
+        // have changed a link the answer decides: the entries stay held for
+        // the next retry.
+        if (sequences.some((sequence) => sequence < store.cursorSequence())) return;
+        const diff = nothing();
+        const released = [...gone];
+        for (const [sequence, links] of opened) {
+            for (const [link, hash] of links.additions) if (!absent.has(hash)) diff.additions.push(link);
+            for (const [link, hash] of links.removals) if (absent.has(hash)) diff.removals.push(link);
+            released.push(sequence);
+        }
+        if (diff.additions.length + diff.removals.length > 0) {
+            console.info(
+                `[server-link-language] opened ${opened.length} held entr(ies): ` +
+                `${diff.additions.length} addition(s), ${diff.removals.length} removal(s) still in effect`,
+            );
+        }
+        emit(diff);
+        for (const sequence of released) store.release(sequence);
+    }
+}
+
+/** Whether inbound entries wait for a key this agent does not hold yet. */
+function hasHeldEntries(): boolean {
+    return store.heldEntries().length > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Outbound: commit
+// ---------------------------------------------------------------------------
+
+/** The longest `commit` waits for the server's rate limit: well under the host's 60 s call deadline. */
+const MAX_RATE_LIMIT_WAIT_MS = 30_000;
+
+/**
+ * The language's perspective-commit: one POST of one sealed batch
+ * (`sealBatch`) per diff the executor commits.
+ * A POST the server rate-limits (429) is sent once more after the wait the
+ * server asks for (at most `MAX_RATE_LIMIT_WAIT_MS`).
+ * A POST the server does not accept rejects, and the executor keeps the diff
+ * in its pending-diffs queue (its database: retried with backoff, oldest
+ * first, across restarts), so the language keeps no outbox of its own. The
+ * executor batches bursts before they get here, up to about 3 MB of links
+ * per commit.
+ *
+ * Nothing is written locally, nothing is emitted back and the cursor does not
+ * move: the room's log is the order. The pull (or a push) applies our entry
+ * like any other, after the entries the server put before it, which the pull
+ * may apply while the POST is out; the executor already holds our links, so
+ * reading them back changes nothing.
  */
 export async function commit(diff: PerspectiveDiff): Promise<void> {
-    const { config, getToken } = deps();
-    const token = await getToken();
-    console.log(
+    const { config } = deps();
+    console.debug(
         `[server-link-language] POST /commit: ${diff.additions.length} adds, ` +
         `${diff.removals.length} removes → room=${config.roomId}`,
     );
-    await api.commitDiff(config, token, toWireDiff(diff));
+    const keyRing = deps().getKeyRing();
+    const version = keyRing ? latestKeyVersion(keyRing) : 0;
+    const key = keyRing?.get(version);
+    // There is no plaintext mode: a diff without a key does not leave.
+    if (!key) throw new Error("commit: no room key to encrypt with yet");
+    const sealed = await sealBatch(diff, key, version);
+    const post = () => withToken((token) => api.commitDiff(config, token, sealed));
+    await post().catch(async (err) => {
+        // A rate limit is the server's, not this diff's: wait as it asks and
+        // send once more. A rejection here would make the executor's queue
+        // send the next diff and park this one as one the server refuses.
+        if (!(err instanceof api.ApiError) || err.retryAfterSec === undefined) throw err;
+        const waitMs = Math.min(err.retryAfterSec * 1000, MAX_RATE_LIMIT_WAIT_MS);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        return post();
+    });
     emitSyncStateSafe("Synced");
-}
-
-// ---------------------------------------------------------------------------
-// Batched commit — coalesce contiguous synchronous commits into as few POSTs
-// as possible WITHOUT reordering user-visible operations.
-//
-// Motivation: `alice.perspective.addLink()` × 1500 in a tight loop produced
-// 1500 sequential POSTs to /rooms/<room>/commit, each blocking the next
-// `addLink`. The stress-test integration ran ~200s and timed out.
-//
-// Design:
-//   - Every `enqueueCommitBatched(diff)` appends the diff to a queue and
-//     schedules a microtask flush if not already scheduled. Returns after
-//     enqueuing — the actual POST(s) happen later.
-//   - The flush walks the queue in order and greedily merges adjacent diffs
-//     into "segments" where each segment can be sent as one POST without
-//     losing caller-visible ordering. A merge is UNSAFE iff any link
-//     identity appears in one merged side's additions and the other's
-//     removals — in that case we start a new segment and send a separate
-//     POST so the server applies them in caller order.
-//     (The server applies additions before removals within a single POST:
-//     link-server/src/db.ts::applyDiffAndAppend. So merging `remove(X);
-//     add(X)` into `additions:[X], removals:[X]` would silently swap the
-//     order → X gone when the caller expected X to remain.)
-//   - Common bulk-add case (1500 unique addLinks) → 1 segment → 1 POST.
-//   - Per-segment bounded retries with exponential backoff (replaces the
-//     old `commitWithRetry`). If a segment still fails after
-//     `MAX_COMMIT_ATTEMPTS`, the failed segment and all remaining
-//     downstream segments get re-enqueued into `_pendingQueue` so the
-//     next flush cycle picks them up automatically. The existing
-//     coalescing handles dedup if diffs overlap, and the microtask
-//     scheduling triggers the retry naturally. We emit
-//     `LinkLanguageInstalledButNotSynced` so the executor knows the
-//     language lags until the re-queued segments land.
-// ---------------------------------------------------------------------------
-
-const MAX_COMMIT_ATTEMPTS = 3;
-const RETRY_BASE_DELAY_MS = 200;
-
-const MAX_RETRY_DELAY_MS = 5 * 60 * 1000;
-let _pendingQueue: PerspectiveDiff[] = [];
-let _flushScheduled = false;
-let _inflight: Promise<void> = Promise.resolve();
-let _retryTimer: ReturnType<typeof setTimeout> | null = null;
-let _retryDelay = 2_500;
-
-/** Enqueue a diff to be flushed on the next microtask. */
-export function enqueueCommitBatched(diff: PerspectiveDiff): void {
-    _pendingQueue.push(diff);
-    if (!_flushScheduled) {
-        _flushScheduled = true;
-        // Serialize flushes: each waits for the previous to finish before
-        // starting, so we never have two overlapping POSTs stepping on
-        // sequence order. The terminal `.catch` is load-bearing: `_inflight`
-        // is a single reusable chain, and if a flush rejects (e.g. deps()
-        // throws because the module was torn down mid-microtask), every
-        // subsequent `.then(flushBatch)` would be skipped, silently killing
-        // all future commits. The catch swallows the rejection so the chain
-        // stays live.
-        _inflight = _inflight
-            .then(() => flushBatch())
-            .catch((err) => {
-                console.error(
-                    "[server-link-language] batch flush crashed; keeping the flush chain live for subsequent enqueues:",
-                    err,
-                );
-            });
-    }
-}
-
-async function flushBatch(): Promise<void> {
-    // Snapshot + reset FIRST so any commits arriving during the POST land in
-    // the next batch, not this one.
-    const queue = _pendingQueue;
-    _pendingQueue = [];
-    _flushScheduled = false;
-    if (queue.length === 0) return;
-
-    const segments = coalesceDiffs(queue);
-    for (let i = 0; i < segments.length; i++) {
-        const segment = segments[i];
-        if (segment.additions.length === 0 && segment.removals.length === 0) continue;
-        const ok = await commitSegmentWithRetries(segment);
-        if (!ok) {
-            // Re-enqueue the failed segment + all remaining downstream
-            // segments. They land at the front of the pending queue so
-            // the next flush cycle retries them in original order.
-            const requeue = segments.slice(i);
-            const requeueSummary = requeue.map((s, idx) =>
-                `  segment ${i + 1 + idx}: ${s.additions.length} adds, ${s.removals.length} removes`)
-                .join("\n");
-            console.warn(
-                `[server-link-language] segment ${i + 1}/${segments.length} failed after ` +
-                `${MAX_COMMIT_ATTEMPTS} attempts; re-enqueueing ${requeue.length} segment(s) ` +
-                `for next flush cycle:\n${requeueSummary}`,
-            );
-            _pendingQueue.unshift(...requeue);
-            if (!_retryTimer) {
-                _retryDelay = Math.min(_retryDelay * 2, MAX_RETRY_DELAY_MS);
-                _retryTimer = setTimeout(() => {
-                    _retryTimer = null;
-                    if (_pendingQueue.length > 0 && !_flushScheduled) {
-                        _flushScheduled = true;
-                        _inflight = _inflight
-                            .then(() => flushBatch())
-                            .catch((err) => {
-                                console.error(
-                                    "[server-link-language] retry flush crashed; keeping the flush chain live:",
-                                    err,
-                                );
-                            });
-                    }
-                }, _retryDelay);
-            }
-            emitSyncStateSafe("LinkLanguageInstalledButNotSynced");
-            return;
-        }
-    }
-    _retryDelay = 2_500;
 }
 
 /**
  * `deps()` can throw once the language has been torn down (resetAdapters
  * clears the module state), and a throwing `emitSyncState` (e.g. because
- * getRuntime() no longer exists) would reject the entire flushBatch —
- * poisoning `_inflight` if that rejection escapes the chain's terminal
- * catch. Route every sync-state emission through this so an emit failure
- * during teardown stays local instead of taking the flush chain with it.
+ * getRuntime() no longer exists) would turn a finished commit or sync into a
+ * failure. Route every sync-state emission through this so an emit failure
+ * during teardown stays local.
  */
 function emitSyncStateSafe(state: string): void {
     try {
@@ -401,291 +443,192 @@ function emitSyncStateSafe(state: string): void {
     }
 }
 
-async function commitSegmentWithRetries(segment: PerspectiveDiff): Promise<boolean> {
-    let delay = RETRY_BASE_DELAY_MS;
-    for (let attempt = 1; attempt <= MAX_COMMIT_ATTEMPTS; attempt++) {
-        try {
-            await commit(segment);
-            return true;
-        } catch (err) {
-            const isLast = attempt === MAX_COMMIT_ATTEMPTS;
-            console.error(
-                `[server-link-language] batched commit attempt ${attempt}/${MAX_COMMIT_ATTEMPTS} ` +
-                `failed (${segment.additions.length} adds, ${segment.removals.length} removes)` +
-                (isLast ? " — giving up." : `; retrying in ${delay}ms.`),
-                err,
-            );
-            if (isLast) return false;
-            await new Promise<void>((resolve) => setTimeout(resolve, delay));
-            delay *= 2;
-        }
-    }
-    return false;
-}
+// ---------------------------------------------------------------------------
+// The pull: a fresh member's render, then the log from the cursor
+// ---------------------------------------------------------------------------
 
 /**
- * Coalesce a queue of diffs into the minimum number of segments that
- * preserve observable server-side ordering. See the block comment above
- * for the merge-safety rule.
- *
- * Identity: canonical fields (`author`, `timestamp`, `source`, `predicate`,
- * `target`) serialised via JSON.stringify. Matches the server's own
- * linkHash inputs — see `linkIdentity` below for why signature is
- * deliberately excluded.
+ * A fresh member's snapshot: the `/render` pages pinned at the room's head
+ * (`upto`), each entry applied through `receive`. Each entry moves the cursor,
+ * so a pull cut off after the first entry resumes as a member with a cursor
+ * does, from `/sync`: the log after the cursor brings every later add and
+ * remove. After the last page the cursor is `upto` and the room's revision
+ * there.
  */
-export function coalesceDiffs(queue: PerspectiveDiff[]): PerspectiveDiff[] {
-    const segments: PerspectiveDiff[] = [];
-    for (const next of queue) {
-        const current = segments[segments.length - 1];
-        if (!current) {
-            segments.push({ additions: [...next.additions], removals: [...next.removals] });
-            continue;
-        }
-        const currentAddIds = new Set(current.additions.map(linkIdentity));
-        const currentRemIds = new Set(current.removals.map(linkIdentity));
-        const conflict =
-            next.additions.some((l) => currentRemIds.has(linkIdentity(l))) ||
-            next.removals.some((l) => currentAddIds.has(linkIdentity(l)));
-        if (conflict) {
-            segments.push({ additions: [...next.additions], removals: [...next.removals] });
-        } else {
-            current.additions.push(...next.additions);
-            current.removals.push(...next.removals);
-        }
-    }
-    return segments;
-}
-
-function linkIdentity(link: LinkExpression): string {
-    // Must match the SAME canonical field set (and key order) as the
-    // server's canonicalLinkPayload (link-server/src/types.ts) so that two
-    // links the server considers identical also collapse here. We
-    // deliberately do NOT include proof.signature: two links with
-    // identical canonical fields but different signatures (e.g. re-signed
-    // after a key rotation) are the SAME link from the server's
-    // perspective, and treating them as different identities would let a
-    // remove(oldSig) + add(newSig) sequence merge into one segment →
-    // additions:[X], removals:[X] → server applies add-then-remove → X
-    // gone, contrary to the caller's intent.
-    return JSON.stringify({
-        source: link.data?.source ?? "",
-        predicate: link.data?.predicate ?? null,
-        target: link.data?.target ?? "",
-        author: link.author,
-        timestamp: link.timestamp,
-    });
-}
-
-/** Test/teardown hook: await any in-flight flush + drain everything still
- * queued so a subsequent teardown or read sees a settled server state. Not
- * called on the hot path.
- *
- * Loops rather than making one pass: a diff enqueued during the final
- * await (by a concurrent caller or by teardown code that itself commits)
- * would otherwise stay unflushed. The bound is a runaway-loop guard, not
- * an expected iteration count — a settled system exits after 1 or 2 laps.
- * Enqueues are routed through the normal `enqueueCommitBatched` path so
- * they land in `_inflight` — direct `flushBatch()` calls would break the
- * serialisation invariant that other flushes rely on.
- */
-export async function drainCommitBatch(): Promise<void> {
-    // Cap at 10 laps (not 100) — each lap can trigger up to 3 retry POSTs
-    // per segment. 10 laps × 3 attempts = 30 POSTs max, which keeps the
-    // teardown/outage burst bounded while still giving a genuine queue a
-    // reasonable chance to flush.
-    const MAX_LAPS = 10;
-    for (let lap = 0; lap < MAX_LAPS; lap++) {
-        await _inflight;
-        if (_pendingQueue.length === 0) return;
-        if (!_flushScheduled) {
-            _flushScheduled = true;
-            _inflight = _inflight
-                .then(() => flushBatch())
-                .catch((err) => {
-                    console.error(
-                        "[server-link-language] batch flush crashed during drain:",
-                        err,
-                    );
+async function renderRoom(): Promise<void> {
+    const { config } = deps();
+    let after = 0;
+    let upto: number | null = null;
+    let pages = 0;
+    _rendering = true;
+    try {
+        for (;;) {
+            const from = after;
+            const pinned: number | null = upto;
+            const page: RenderResponse = await withToken((token) => api.fetchRender(config, token, from, pinned));
+            pages++;
+            upto = page.upto;
+            for (const entry of page.entries) await receive(entry, true);
+            if (page.next === null) {
+                const end = { sequence: page.upto, revision: page.revision };
+                await inOrder(async () => {
+                    if (store.cursorSequence() <= end.sequence) store.setCursor(end);
                 });
+                break;
+            }
+            after = page.next;
         }
+    } finally {
+        _rendering = false;
     }
-    if (_pendingQueue.length > 0) {
-        console.warn(
-            `[server-link-language] drainCommitBatch: bailed after ${MAX_LAPS} laps with ` +
-            `${_pendingQueue.length} segment(s) still pending — they will flush on the next ` +
-            `enqueueCommitBatched call.`,
-        );
-    }
+    console.info(`[server-link-language] render: snapshot at sequence ${upto} loaded in ${pages} page(s)`);
 }
-
-/** Test-only: clear all batch state without draining. Used by unit tests
- * that spin up fresh mock adapters between cases and don't want stale
- * queued diffs from the previous case flushing against them. */
-export function _resetBatchStateForTests(): void {
-    _pendingQueue = [];
-    _flushScheduled = false;
-    _inflight = Promise.resolve();
-    if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
-    _retryDelay = 2_500;
-}
-
-/** Test-only: await the current in-flight flush without the drain loop.
- * Unlike drainCommitBatch (which re-schedules until the queue empties),
- * this resolves after exactly one flush cycle — useful when testing
- * failure paths where the queue never empties. */
-export async function _awaitInflightForTests(): Promise<void> {
-    await _inflight;
-}
-
-// ---------------------------------------------------------------------------
-// Cold-start bootstrap — full snapshot instead of replaying every diff
-// ---------------------------------------------------------------------------
-
-export async function bootstrap(): Promise<void> {
-    const { config, getToken } = deps();
-    const token = await getToken();
-
-    const rendered = await api.fetchRender(config, token);
-
-    // Clear stale pending versions before re-processing the full snapshot.
-    // fromWireDiff will re-track any versions that remain missing.
-    _pendingMissingVersions.clear();
-
-    const renderDiff: WirePerspectiveDiff = { additions: rendered.links, removals: [] };
-    const { diff, missingVersions } = fromWireDiff(renderDiff);
-
-    if (missingVersions.size > 0) {
-        console.warn(
-            `[server-link-language] bootstrap: skipped ${missingVersions.size} undecryptable ` +
-            `key version(s): ${[...missingVersions].join(", ")} — will recover after key grant`,
-        );
-        trackMissingKeyVersions(missingVersions);
-    }
-
-    // Replace the local link set atomically: remove any stale links left
-    // from a previous session, then apply the authoritative server snapshot.
-    // Without this, links deleted while the language was stopped would
-    // remain visible locally.
-    const existing = store.allLinks();
-    store.applyDiff({ additions: [], removals: existing.links });
-    store.applyDiff({ additions: diff.additions, removals: [] });
-
-    if (rendered.revision) store.setRevision(rendered.revision);
-    if (typeof rendered.sequence === "number") store.setSequence(rendered.sequence);
-}
-
-// ---------------------------------------------------------------------------
-// HTTP catch-up (used both by sync() and by ws-client's onOpen/reconnect hook)
-// ---------------------------------------------------------------------------
 
 /**
- * Fetches everything since our last known sequence and applies it.
- * Idempotent by construction: `since` only advances after a diff is
- * successfully applied, so a WebSocket that already delivered everything
- * live simply gets back an empty `diffs[]` here — there's no separate
- * "skip because WS is connected" branch to get wrong.
+ * The log after the cursor, a page at a time. False when the room's head is
+ * below the `since` of the request: the server lost entries this member
+ * applied (a data reset), and no `/sync` from the cursor brings the room. A
+ * push may move the cursor past that head while the request is out; that is
+ * no loss.
  */
-export async function catchUp(): Promise<PerspectiveDiff> {
-    const { config, getToken } = deps();
-    const token = await getToken();
-    const since = store.getSequence();
-    const res = await api.fetchSync(config, token, since);
-    console.log(
-        `[server-link-language] catchUp: since=${since}, received ${res.diffs.length} diff(s), ` +
-        `revision=${res.revision}, sequence=${res.sequence}`,
-    );
-
-    let last: PerspectiveDiff = { additions: [], removals: [] };
-    const allMissingVersions = new Set<number>();
-    for (const rawEntry of res.diffs) {
-        const entry = normalizeSyncEntry(rawEntry, res.revision, res.sequence);
-        const result = applyInboundWireDiff(entry.diff, entry.sequence, entry.revision);
-        last = result.diff;
-        for (const v of result.missingVersions) allMissingVersions.add(v);
-    }
-
-    if (res.diffs.length === 0 && res.revision) {
-        store.setRevision(res.revision);
-        store.setSequence(res.sequence);
-    }
-
-    // Merge any newly discovered missing versions into the persistent set.
-    // This set survives across sync cycles so that a failed refreshKeyRing
-    // on one cycle retries on the next — the sequence cursor has already
-    // advanced past the encrypted diffs, so subsequent catchUp() calls
-    // will see empty batches and never re-discover the same versions.
-    for (const v of allMissingVersions) _pendingMissingVersions.add(v);
-
-    // If there are ANY unresolved missing versions — from this cycle or
-    // carried over from a previous one — attempt a key ring refresh.
-    if (_pendingMissingVersions.size > 0 && _deps?.refreshKeyRing) {
-        const isRetry = allMissingVersions.size === 0;
-        console.log(
-            `[server-link-language] ${_pendingMissingVersions.size} pending missing key version(s)` +
-            `${isRetry ? " (retry from previous cycle)" : ""} — refreshing key ring…`,
+async function tail(): Promise<boolean> {
+    const { config } = deps();
+    let since = store.cursorSequence();
+    for (;;) {
+        const from = since;
+        const res = await withToken((token) => api.fetchSync(config, token, from));
+        if (res.sequence < from) return false;
+        console.debug(
+            `[server-link-language] pull: since=${from}, ${res.entries.length} entr(ies), head=${res.sequence}` +
+            (res.next !== null ? `, next=${res.next}` : ""),
         );
+        for (const entry of res.entries) await receive(entry, false);
+        if (res.next === null) return true;
+        since = res.next;
+    }
+}
+
+/**
+ * One pull: a render when there is no cursor, then the log from the cursor.
+ * A room whose head is below the cursor gets the cursor dropped and one
+ * render again. While entries are held it re-reads the key ring, then
+ * retries them against whatever ring it has. It keeps none of the links it
+ * emits: a first pull of a large room passes each page's links on and lets
+ * them go.
+ */
+async function pull(): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+        if (!store.getCursor()) await renderRoom();
+        if (await tail()) break;
+        if (attempt > 0) throw new Error("the room's head stays below the cursor after a new render");
+        console.warn(
+            `[server-link-language] the room's head is below this member's cursor ${store.cursorSequence()}: ` +
+            "the server lost entries; rendering the room again",
+        );
+        await inOrder(async () => store.resetCursor());
+    }
+
+    const { refreshKeyRing } = deps();
+    if (refreshKeyRing && hasHeldEntries()) {
         try {
-            const gotNew = await _deps.refreshKeyRing();
-            if (gotNew === null) {
-                console.log(
-                    "[server-link-language] key ring refresh skipped (cooldown) — will retry next cycle",
-                );
-            } else if (gotNew) {
-                console.log("[server-link-language] key ring refreshed with new versions — re-bootstrapping");
-                await bootstrap();
-                const recovered = store.allLinks();
-                if (recovered.links.length > 0) {
-                    deps().emitDiff({ additions: recovered.links, removals: [] });
-                }
-            } else {
-                console.warn(
-                    "[server-link-language] key ring refresh returned no new versions — " +
-                    "admin has not yet granted historical keys",
-                );
-            }
+            await refreshKeyRing();
         } catch (err) {
             console.error("[server-link-language] key ring refresh failed:", err);
         }
     }
-
+    await retryHeld();
     emitSyncStateSafe("Synced");
-    return last;
 }
 
-/** perspective-sync.sync() (see index.ts). Never throws — sync failures
+const _pull = new Rerun(pull);
+
+/**
+ * Brings the executor up to the room: the pull, one at a time. Called by
+ * init, every sync(), the WebSocket's open and reconnect, a key grant and a
+ * gap in the pushes. Idempotent: an entry is applied only after the cursor,
+ * so a pull after the WebSocket delivered everything gets an empty page.
+ */
+export function catchUp(): Promise<void> {
+    return _pull.start();
+}
+
+/** perspective-sync.sync() (see index.ts). Never throws: sync failures
  * are logged and reported via emitSyncState so a flaky server can't crash
- * the runtime's polling loop. */
+ * the runtime's polling loop. Resolves to an empty diff: the executor
+ * discards what sync() returns, and every link went out through `emit`. */
 export async function performSync(): Promise<PerspectiveDiff> {
     try {
-        const result = await catchUp();
-        // Post-sync admin duties: grant historical keys to members who
-        // joined while the WebSocket was down. Without this, key grants
-        // depend entirely on the WS `peer-joined` event, which may
-        // never fire if the WebSocket can't connect (CI, firewalls,
-        // transient outages). Running here makes every successful HTTP
-        // sync a fallback discovery path for new members.
+        await catchUp();
+    } catch (err) {
+        console.error("[server-link-language] sync failed:", err);
+        // Must be a valid PerspectiveState variant on the executor side.
+        emitSyncStateSafe("LinkLanguageInstalledButNotSynced");
+    } finally {
+        // Grant historical keys to members who joined while the WebSocket
+        // was down. Without this, key grants depend entirely on the WS
+        // `peer-joined` and `key-needed` events, which never fire if the WebSocket can't
+        // connect (CI, firewalls, transient outages). It runs whether the
+        // pull succeeded or not: a pull that fails here does not stop a
+        // joiner from getting its keys.
         if (_deps?.onPostSync) {
             void _deps.onPostSync().catch((err) => {
                 console.error("[server-link-language] post-sync callback failed:", err);
             });
         }
-        return result;
-    } catch (err) {
-        console.error("[server-link-language] sync failed:", err);
-        // See index.ts comment on the same value — must be a valid
-        // PerspectiveState variant on the executor side.
-        // Route through emitSyncStateSafe to honour performSync's
-        // "never throws" contract even if the runtime torn down between
-        // catchUp() rejecting and this emit landing.
-        emitSyncStateSafe("LinkLanguageInstalledButNotSynced");
-        return { additions: [], removals: [] };
     }
+    return nothing();
 }
 
+/** Test-only: clear the inbound queue and the pull's single flight, so one test's state does not leak into the next. */
+export function _resetSyncStateForTests(): void {
+    _inbound = Promise.resolve();
+    _rendering = false;
+    _pull.reset();
+}
+
+// ---------------------------------------------------------------------------
+// What the room holds: revision, render, missing
+// ---------------------------------------------------------------------------
+
+/** perspective-sync.currentRevision(): the room's revision at the cursor; "" before the first render. */
 export function currentRevision(): string {
-    return store.getRevision() || "";
+    return store.getCursor()?.revision ?? "";
 }
 
-export function render() {
-    return store.allLinks();
+/**
+ * perspective-sync.render(): always null (unknown). The language holds no
+ * link; the executor asks `missing()` instead.
+ */
+export function render(): null {
+    return null;
+}
+
+/** The hashes a link may have on the wire: an empty predicate is sent either missing or `""`. */
+function hashForms(link: LinkExpression): Promise<string[]> {
+    if (link.data.predicate) return Promise.all([wireLinkHash(link)]);
+    return Promise.all([
+        wireLinkHash({ ...link, data: { ...link.data, predicate: undefined } }),
+        wireLinkHash({ ...link, data: { ...link.data, predicate: "" } }),
+    ]);
+}
+
+/**
+ * perspective-sync.missing(): the links of `links` the room does not hold,
+ * from `POST /missing`. Null (unknown) when the answer is not of the state
+ * the executor holds: before the first render, while entries are held (one
+ * may remove a link the executor still has), or when the room's head is not
+ * the cursor (an entry not applied yet may remove one). The executor's
+ * fallback sync pushes every link this returns, so it must never name a
+ * link the room removed.
+ *
+ * A link matches with its predicate either missing or `""`: the executor
+ * stores an empty predicate as none, and a member may have sent either.
+ */
+export async function missing(links: LinkExpression[]): Promise<LinkExpression[] | null> {
+    if (!store.getCursor() || hasHeldEntries()) return null;
+    const forms = await Promise.all(links.map(hashForms));
+    const { absent, sequences } = await absentHashes([...new Set(forms.flat())]);
+    const at = store.cursorSequence();
+    if (sequences.some((sequence) => sequence !== at) || hasHeldEntries()) return null;
+    return links.filter((_, i) => forms[i].every((hash) => absent.has(hash)));
 }

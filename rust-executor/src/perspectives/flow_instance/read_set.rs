@@ -2,7 +2,7 @@
 //! a plain value, and the ingest seam (#1068) that re-verifies one that
 //! arrived from elsewhere. [`fold_read_set`] is pure over it.
 
-use super::atom::{marked_fired, TransitionAtom};
+use super::atom::TransitionAtom;
 use super::fold::{fold, rule_for, DerivedState, ResolvedRule, VouchedAtom};
 use super::roles::{self, eligible_votes, RoleGrant, RoleGrantEvidence};
 use crate::perspectives::flow_context::FlowInstanceRecord;
@@ -11,9 +11,9 @@ use crate::perspectives::flow_spawn::initial_state_of;
 use crate::perspectives::shacl_parser::SHACLFlow;
 use crate::types::{DecoratedLinkExpression, LinkExpression};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-/// One proposal exactly as the store returned it: every link on it, from
-/// every author, each carrying its own signature verdict.
+/// One proposal as the store returned it: every verified link on it, from
+/// every author, each carrying its own signature verdict and status
+/// (`atom::load_proposal_links`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProposalLinks {
     pub uri: String,
@@ -28,10 +28,11 @@ pub struct ProposalLinks {
 ///
 /// Both halves are the same kind of thing: **signed links**, carried raw.
 ///
-/// - `proposals` — every link of every proposal, from every author, each with
-///   its own signature verdict.
-/// - `role_grants` — the grant links and revocation tombstones behind each
-///   voter's membership, carried *before* any authority filter.
+/// - `proposals` — every verified link of every proposal, from every author,
+///   each with its own signature verdict.
+/// - `role_grants` — the links that date each voter's grant and the
+///   revocation tombstones that end it; tombstones are carried *before* any
+///   authority filter.
 ///
 /// No derived value travels. Grant windows, revocation times and the
 /// authority rule are all recomputed by the reader
@@ -44,8 +45,10 @@ pub struct ProposalLinks {
 /// Exactly three residues stay asserted, and each is named where it lives:
 /// that a matched instance really satisfied the role query
 /// (`model_query` hydration witnesses no link — the model-query-signatures
-/// gap), [`roles::RoleInstanceHistory::asserted_instance_timestamp`] for
-/// instances with no dated grant link, and **completeness** — a minter can withhold a
+/// gap); that a carried grant link sits on one of the rule's DID fields (the
+/// reader re-checks its instance, target, author and signature, but a field
+/// name maps to a predicate only through the class shape, which a pure
+/// reader does not hold); and **completeness** — a minter can withhold a
 /// tombstone it dislikes, which absence of a link can never disprove.
 ///
 /// # Reading one that arrived from elsewhere
@@ -126,17 +129,6 @@ impl ReadSet {
         }
     }
 
-    /// Proposal URIs already carrying **this replica's** `Local`
-    /// `resolved_as → "fired"` mark. Bookkeeping for [`pass`](super::pass), never an
-    /// input to the fold; a peer's `Shared` mark is not counted.
-    pub fn marked_proposals(&self) -> HashSet<String> {
-        self.proposals
-            .iter()
-            .filter(|p| marked_fired(&p.links))
-            .map(|p| p.uri.clone())
-            .collect()
-    }
-
     /// The same read-set with **every carried link's per-replica read view
     /// replaced by this replica's own** — the ingest seam of #1068.
     ///
@@ -155,9 +147,20 @@ impl ReadSet {
     ///
     /// This function is the one place either claim is answered.
     ///
-    /// Pure — [`DecoratedLinkExpression::verify_signature`] is SHA256 plus an
-    /// Ed25519 check against the author's own `did:key`: no store, no clock,
-    /// no network.
+    /// No store and no network — but not store-free: the check reads the
+    /// executor's key map and clock, through
+    /// [`DecoratedLinkExpression::verify_signature`]. A carried link gets the
+    /// same judgement as a live write, the live-write admission window
+    /// (`ADMIT_FRESHNESS`) included: a receipt is a value from another
+    /// replica, and containing a link is no evidence an honest executor
+    /// admitted it before a revocation. What keeps an honest old receipt
+    /// verifiable is the refresh every async caller runs first
+    /// ([`prepare_carried_signers`]): the store confirms the signers' heads
+    /// again, and a replica that cannot read them answers "not yet" — the
+    /// links judge `cantCheck` rather than counting on a stale head, and the
+    /// memo keeps no such refusal, so a later read verifies again. What the
+    /// held log says — a revocation, a listing past the trusted seq — still
+    /// decides.
     ///
     /// # Both sides run it, and that is the contract
     ///
@@ -173,13 +176,13 @@ impl ReadSet {
     /// carried link.
     ///
     /// The `status` half is **not** a no-op on the minting replica — it
-    /// discards real local marks. That is intended and is what keeps the two
+    /// discards real locality. That is intended and is what keeps the two
     /// sides folding the same input: a fold that read `status` would give the
     /// minter an answer no verifier could ever reproduce, since the verifier
-    /// has no locality to read. Nothing in [`fold_read_set`] reads `status`;
-    /// the one gate that does, [`atom::marked_fired`](super::atom::marked_fired), is bookkeeping for
-    /// [`pass`](super::pass) and is deliberately reached through the **raw** read-set, not
-    /// through this one.
+    /// has no locality to read. Nothing in [`fold_read_set`] reads `status`.
+    /// (The engine's own bookkeeping — recorded state and fired marks — is
+    /// not in the graph at all since #1424; see
+    /// [`replica_state`](super::replica_state).)
     ///
     /// # The three halves are treated differently, and each for a reason
     ///
@@ -190,17 +193,13 @@ impl ReadSet {
     ///   look at — and a proposal carries links from *every* author, so a
     ///   third party who writes a garbage link onto someone else's proposal
     ///   must not be able to make the whole receipt unverifiable.
-    /// - **Revocation tombstones only lose their locality claim.** They are
-    ///   plain [`LinkExpression`] — no verdict field a sender could set — and
-    ///   [`RoleGrantEvidence::resolve`] computes the verdict from the
-    ///   signature on every call
-    ///   ([`revocation_link_counts_for_did`](crate::perspectives::flow_evaluator)),
+    /// - **Role evidence only loses its locality claim.** Dating links and
+    ///   tombstones are plain [`LinkExpression`] — no verdict field a sender
+    ///   could set — and [`RoleGrantEvidence::resolve`] computes the verdict
+    ///   from the signature on every call
+    ///   ([`GrantDating`](super::roles::dating::GrantDating),
+    ///   [`revocation_link_counts_for_did`](crate::perspectives::flow_evaluator)),
     ///   so that call is the unskippable check.
-    /// - **Grant links are signature-FILTERED here**, because nothing
-    ///   downstream checks their signatures at all
-    ///   ([`grant_link_names_did`](crate::perspectives::flow_evaluator) —
-    ///   #1063). See [`reverified_history`] for why dropping one also
-    ///   suppresses the fallback dating.
     pub fn reverified(&self) -> ReadSet {
         ReadSet {
             instance_uri: self.instance_uri.clone(),
@@ -225,6 +224,40 @@ impl ReadSet {
                 })
                 .collect(),
         }
+    }
+
+    /// Every carried link whose signer a fold of this read-set trusts: the
+    /// proposal and vote links, and the grant links and revocation
+    /// tombstones behind each role grant — all three go through the same
+    /// live-window policy. [`crate::identity::prepare_link_signers`] takes
+    /// this list, so [`prepare_carried_signers`] refreshes the signers'
+    /// key logs before the read-set is re-judged.
+    pub fn carried_links(&self) -> Vec<LinkExpression> {
+        self.proposals
+            .iter()
+            .flat_map(|p| p.links.iter().cloned().map(LinkExpression::from))
+            .chain(self.role_grants.iter().flat_map(|e| {
+                e.instances.iter().flat_map(|i| {
+                    i.grant_links
+                        .iter()
+                        .cloned()
+                        .chain(i.revocation_links.iter().cloned())
+                })
+            }))
+            .collect()
+    }
+
+    /// Fills the key map for the signers of [`carried_links`](ReadSet::carried_links)
+    /// before the read-set is folded through [`reverified`](ReadSet::reverified)
+    /// — the step the pure fold cannot take itself. A mint or verify calls this
+    /// once per read-set, so a carried link is judged under the live admission
+    /// window against a head the store just confirmed; a replica that cannot
+    /// read the store leaves the links `cantCheck` rather than counting them on
+    /// a stale head. A receipt's read-set is bounded, so only its distinct
+    /// authors are prepared, under the resolver's own timeouts. Keep the returned hold until
+    /// the read-set is folded: a signer with no answer stays pending until then.
+    pub async fn prepare_carried_signers(&self) -> crate::identity::cache::PendingHold {
+        crate::identity::prepare_link_signers(&self.carried_links()).await
     }
 }
 
@@ -254,9 +287,9 @@ impl ReadSet {
 /// never `!= Some(Shared)`.** The two agree on `Some(Local)` and `Some(Shared)`
 /// and differ exactly on `None`, where the second form reads *unknown* as
 /// *local* — a fail-open wearing the shape of a fail-closed, the same trap
-/// [`link_counts`] documents one field over. Today's gates
-/// ([`atom::marked_fired`](super::atom::marked_fired), [`pass::local_cached_state`](super::pass)) both use the
-/// safe form.
+/// [`link_counts`] documents one field over. No gate in the flow engine reads
+/// locality today: the two that did (the fired mark and the cached state)
+/// moved out of the graph in #1424. A future one must use the safe form.
 ///
 /// This is only reachable because this PR made [`ReadSet`] travel; before
 /// that, every link in one had come off the local store.
@@ -278,52 +311,23 @@ fn link_counts(link: &DecoratedLinkExpression) -> bool {
     link.proof.valid == Some(true)
 }
 
-/// One role instance's carried history, re-verified.
+/// One role instance's carried history, stripped of its locality claims.
 ///
-/// # Dropping a grant link must not widen the window
-///
-/// Grant links are the one kind nothing downstream signature-checks (#1063),
-/// so the filter has to happen here. But filtering alone inverts:
-/// [`RoleGrantEvidence::resolve`] dates a grant from the earliest surviving
-/// grant link and, with none left, falls back to
-/// `asserted_instance_timestamp` — the instance's own creation, which is
-/// *earlier* than any assignment link. A forged grant link would then buy a
-/// **wider** window than a genuine one, which is the exact inversion #1065
-/// wrote the ordering rules to avoid.
-///
-/// So dropping any grant link also drops the fallback. With no dated grant
-/// link and no fallback, `resolve` fails closed — and an unresolvable
-/// candidate aborts the whole derivation ([`role_grant_views`]) rather than
-/// de-quorating one edge and letting the walk take a survivor contention
-/// would have held. A broken grant signature therefore **collapses** the
-/// eligibility window instead of widening it.
-///
-/// Tombstones are never dropped here, only stripped of their locality claim:
-/// dropping one could only widen a window, and `resolve` verifies them by
-/// construction
-/// ([`revocation_link_counts_for_did`](crate::perspectives::flow_evaluator)).
+/// Nothing is dropped here: [`RoleGrantEvidence::resolve`] recomputes every
+/// signature and applies every filter itself, and a link it rejects can only
+/// leave a grant undated, never dated earlier.
 ///
 /// A carried `produced_at` passes through untouched: it is a date, not a
 /// link, and there is nothing here to re-check it against. What it is worth
 /// to a reader of a serialised read-set is stated in
 /// [`grant`](super::grant) § *What a receipt of a gated flow proves*.
 fn reverified_history(history: &roles::RoleInstanceHistory) -> roles::RoleInstanceHistory {
-    let grant_links: Vec<LinkExpression> = history
-        .grant_links
-        .iter()
-        .filter(|l| l.compute_proof_valid())
-        .map(delocalized)
-        .collect();
-    let dropped_a_grant_link = grant_links.len() != history.grant_links.len();
+    let delocalized_all = |links: &[LinkExpression]| links.iter().map(delocalized).collect();
     roles::RoleInstanceHistory {
         instance_id: history.instance_id.clone(),
-        grant_links,
-        revocation_links: history.revocation_links.iter().map(delocalized).collect(),
-        asserted_instance_timestamp: if dropped_a_grant_link {
-            None
-        } else {
-            history.asserted_instance_timestamp.clone()
-        },
+        grant_links: delocalized_all(&history.grant_links),
+        grantees_own_links: delocalized_all(&history.grantees_own_links),
+        revocation_links: delocalized_all(&history.revocation_links),
         produced_at: history.produced_at.clone(),
     }
 }

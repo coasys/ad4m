@@ -1,152 +1,149 @@
 # AD4M monorepo — agent guide
 
-Canonical instructions for this directory. `CLAUDE.md` next to this file is a
-Claude Code entrypoint that contains only `@AGENTS.md` so Claude inlines this
-file. Edit this file; do not put unique rules in `CLAUDE.md`.
+Canonical instructions for this directory. Claude Code (v2.1.281 or later),
+Codex, Devin and Cursor read `AGENTS.md` files directly.
+
+Area detail lives in the `AGENTS.md` of the folder it describes. Read that file
+before you work there.
 
 ## Package map
 
-| Path | What | Language |
-|---|---|---|
-| `rust-executor/` | The AD4M runtime: WS RPC server, perspectives/graph store, languages runtime (Deno), Holochain conductor, AI service, MCP server. **Start at `rust-executor/AGENTS.md`.** | Rust |
-| `cli/` | `ad4m` CLI binary; wraps `rust-executor` (`ad4m-executor` subcommand) and `rust-client` | Rust |
-| `rust-client/` | Rust client for the executor's WS RPC | Rust |
-| `core/` | TypeScript SDK (`@coasys/ad4m`): `Ad4mClient`, types, model/SHACL decorators, generated RPC contracts (`src/generated/api/RpcMethods.ts`) | TS |
-| `connect/` | Browser/Node connection helper (`@coasys/ad4m-connect`) | TS |
-| `bootstrap-languages/` | The system Languages (agent, perspective-diff-sync, etc.) bundled into the executor | TS/Rust |
-| `ad4m-ldk/` | ALDK = AD4M Language Development Kit (Rust + JS crates for writing Languages) | Rust/TS |
-| `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK | TS |
-| `ui/` | Launcher UI (Tauri) | TS/Rust |
-| `dapp/` | Web dapp bundled into the executor (`dapp_server.rs`). Builds against the **published** `@coasys/ad4m` from npm, not `core/`: SDK changes reach it only after a release | TS |
-| `tests/js/` | Integration test suites run against a built `ad4m-executor` binary | TS |
-| `test-runner/` | Language test harness | TS |
-| `docs-src/` | Docs site sources + language interface specs (`language-interface-spec.md`, `host-contract.md`) | MD |
-| `planning/` | Dated design + refactoring specs. Current: `rust-executor-refactoring-spec-2026-09-04.md` | MD |
+| Path | Start at |
+|---|---|
+| `rust-executor/` | `rust-executor/AGENTS.md` (the runtime; the biggest package) |
+| `cli/`, `rust-client/` | `ad4m` CLI binary; Rust client for the executor's WS RPC |
+| `ad4m-literal/` | `Literal`, the `literal:` URL codec; pure Rust, builds for wasm32; `ad4m-client` re-exports it |
+| `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
+| `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
+| `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
+| `connect/` | `@coasys/ad4m-connect`, browser/Node connection helper |
+| `bootstrap-languages/` | `bootstrap-languages/AGENTS.md` (system Languages) |
+| `link-server/` | `link-server/AGENTS.md` (self-hosted link server) |
+| `ad4m-ldk/` | Language Development Kit (Rust + JS crates) |
+| `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK |
+| `ui/` | Launcher UI (Tauri) |
+| `dapp/` | Web dapp bundled into the executor; builds against the **published** `@coasys/ad4m`, so SDK changes reach it only after a release |
+| `tests/js/` | `tests/js/AGENTS.md` (integration suites) |
+| `test-runner/` | Language test harness |
+| `docs-src/` | Docs site and language interface specs (`language-interface-spec.md`, `host-contract.md`) |
+| `mental-models/` | `mental-models/README.md` (the mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code) |
+| `planning/` | Dated design specs |
 
-There is no `executor/` package any more: the JS executor was folded into
-`rust-executor/src/js_core` and then mostly rewritten in Rust. Ignore references to
-it in older docs.
+There is no `executor/` package any more: ignore references to it in older docs.
 
 ## Repo-wide rules
 
-- Package manager is `pnpm`, never `npm`. Test commands: `pnpm run test-main`
+- Package manager is `pnpm`, never `npm`. Tests: `pnpm run test-main`
   (integration), `cd rust-executor && pnpm test` (crate unit tests, serial).
 - JS/TS files embedded into the Deno snapshot (`rust-executor/src/js_core/*.js`
   and extension `.js` files) must be pure ASCII: non-ASCII fails const-eval in
   `ascii_str_include!`.
 - Commit messages: Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`).
-- **Do not edit `CHANGELOG` in a PR.** The changelog is written once, at release
-  time, from the merged PRs. Every PR that edits it conflicts with the next one
-  that does. Resolving that conflict is a push, and a push dismisses the PR's
-  approvals, so it costs a full CI run and a new review for a one-line text clash.
-  Put the release note in the PR description instead, under a `### Changelog`
-  heading: what changes for users, apps or operators, and **Breaking:** first
-  when it is. Internal-only PRs (tests, CI, refactors with no visible change)
-  write "none". If a branch already carries a `CHANGELOG` entry, leave it; do not
-  push only to remove it.
-- Design docs go to `planning/<topic>-<yyyy-mm-dd>.md`; delete stale ones rather
-  than leaving them beside current ones.
-- Per-directory agent docs: canonical file is `AGENTS.md`. Sibling `CLAUDE.md`
-  contains only `@AGENTS.md`.
+- **Do not edit `CHANGELOG` in a PR.** It is written at release time. Every
+  edit conflicts with the next PR's, and resolving it is a push that dismisses
+  approvals. Put the release note in the PR description under a `### Changelog` heading (what
+  changes for users, apps or operators; **Breaking:** first when it is; "none"
+  for internal-only PRs). If a branch already carries an entry, leave it.
+- Design docs go to `planning/<topic>-<yyyy-mm-dd>.md`; delete stale ones.
+- Per-directory agent docs live in `AGENTS.md` only. Do not add a `CLAUDE.md`:
+  Claude Code reads `AGENTS.md` only when no `CLAUDE.md`, `.claude/CLAUDE.md` or
+  `CLAUDE.local.md` sits in the working folder or above it, so one such file
+  stops every `AGENTS.md` below it from loading. To keep a personal
+  `CLAUDE.local.md`, set Claude Code's Project instructions to
+  `claude-md-and-agents-md` (`/config`).
+- **Keep `mental-models/` true in the same PR.** A change to how the system works
+  (a component, a flow, who decides what, where a rule lives, what a term means)
+  updates the page that owns that concept in the same PR. A change that only
+  touches internals no page describes updates nothing. Follow
+  `mental-models/CONVENTIONS.md`, and keep the update small:
+  - Change only the sentences the code makes untrue, with the fewest words, at
+    the level the change lives. A parent page changes only when its own model
+    changes; detail goes into the leaf page and its diagram.
+  - A new concept gets its own page under the right parent, plus one line in the
+    parent's Parts list. A removed concept loses its page and that line.
+  - State the code as it is after the PR: no plans, open questions, defects,
+    PR numbers or history. Relative links to code, no line numbers.
+  - Use the terms in `mental-models/GLOSSARY.md`; add a term there when a page
+    needs a new ADAM term (general technical terms get no entry).
+  - Before pushing, check that every relative link in the changed pages resolves.
 - **RPC contracts are generated.** Every executor method registers
-  `map.method::<Params, Result>(name, handler)` (`.read()` for idempotent reads,
-  `.long()` for calls that run for minutes); dispatch rejects params outside the
-  contract. `core`'s `ApiClient.call` takes its types from
-  `core/src/generated/api/RpcMethods.ts`. After changing a method or a type it
-  reaches, regenerate: `cd core && pnpm run generate:api-types`. A unit test fails
-  when the committed files are stale.
-- `connect/` tests (vitest + happy-dom) fail under Node 26 (`localStorage.clear`
-  undefined); run them under Node 24.
+  `map.method::<Params, Result>(name, handler)` (`.read()`, `.long()`). After
+  changing a method or a type it reaches, run `cd core && pnpm run generate:api-types`;
+  a unit test fails when the committed files are stale. Never hand-merge
+  `core/src/generated/api/*` or the guard table in `rust-executor/src/api/AGENTS.md`
+  (in a conflict too): rerun the generator.
+- **Events are typed and opt-in.** Every pushed event has a name in
+  `events_ws::events` and a payload type in `event_specs()` (generates
+  `Events.ts`). A socket gets no event until it sends `events.watch` naming it,
+  so a raw-WebSocket test client must send the watch and wait for its reply
+  before it triggers the event (see `tests/js/helpers/sfu/events.ts`).
+- **Tests wait for a signal, never for time.** No fixed sleep before an
+  assertion or before the action a test triggers. Wait for an event, a callback
+  or the reply of the call that set the state up (a subscribe reply works: the
+  executor registers the subscription before it computes the first result);
+  else poll at 100 ms or less. To prove something did not happen, cause a
+  sentinel event on the same channel, wait for it, then check; this holds only
+  where the channel keeps event order. For code that waits on time, use a test
+  override, `#[tokio::test(start_paused = true)]` or fake timers. Do not pause
+  the tokio clock in a test that talks to a real language runtime thread: that
+  thread has its own clock.
+- **A change ships the test that proves it.** A PR that adds or changes behaviour
+  adds a test that fails without the change, and the test asserts the result,
+  not only that the code ran. Reviewers ask for this more than for any other rule.
+- **A test fails when it cannot run.** A missing precondition (a fixture, a
+  built binary, a service the test needs) is a failure, not a skip. The only
+  skips are machine capabilities that CI provides by setting a flag, as
+  `SFU_BROWSERS_REQUIRED=1` does; with the flag set, the test fails instead.
+- **Reuse before you write.** Use the existing type, helper or function for the
+  same job; do not add a second one beside it. When the existing one does not
+  fit, change it.
+- **New code goes in the module that owns the concept.** Do not add a helper in
+  the caller's file when a module for that concept exists.
+- **Remove what the change leaves behind.** Delete the dead branch, the
+  unused helper and the duplicate path in the same PR.
+- **Docs move with the code.** A PR that changes behaviour, a name or a path
+  updates every doc and code comment that states it, in the same PR.
+- **Code comments do not cite PRs or issues.** A comment says why the code is
+  the way it is; the PR number lives in the commit and in `git blame`. A
+  workaround is the exception: it names the issue that will remove it.
+- **Split a file past about 1,000 lines** into parts along the concepts it
+  holds, in a PR of its own when the split is large.
+- **Commit only the change.** No review-reply notes, scratch files, logs or
+  local planning files. Design docs go to `planning/` (rule above).
+- `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24.
+- Run `scripts/fmt.sh` (and push) from the worktree's own top level, and
+  `scripts/fmt.sh --check` before a push. Not `cargo fmt --all` alone:
+  `rust-executor/src/lib.rs` pulls its crate roots in with `include!`, which
+  rustfmt does not follow, so `cargo fmt` skips every executor module and
+  still exits 0. In the main checkout the script changes nothing in a linked
+  worktree, so CI fails `fmt --check`.
 
-## Holochain DHT and GetStrategy
+## PR rules
 
-**Important**: Holochain currently only implements **full-arc (full-sync) DHT mode** where every node gossips and stores all data. This means:
+- A change the TS client can see needs integration tests under `tests/js` and
+  docs, not only Rust tests.
+- Zero unresolved CodeRabbit threads before the PR goes to a human reviewer.
+- **Run the nightly suites of the area you change before the merge.** The PR
+  pipeline does not run the nightly jobs, so a regression in them shows only
+  the night after the merge. A PR that changes code a nightly job covers runs
+  that job's suite on its head, updates the suite when the change alters what
+  it measures, and puts the result in the PR's test plan: pass or fail, and
+  the job's perf numbers next to the last nightly values. The map from code
+  to job and the commands are in `.circleci/AGENTS.md` ("Nightly suites
+  before a merge").
+- Bot commits and PRs carry no `Co-Authored-By: Claude` trailer and no
+  "Generated with" line.
 
-- `GetStrategy::Local` is the correct choice for DHT lookups because all nodes will eventually have all data once gossip completes
-- `GetStrategy::Network` is NOT needed until Holochain implements actual sharding/partial-arc storage
-- Flaky tests related to cross-agent data visibility are **gossip timing issues**, not strategy issues
-- The fix for such flaky tests is to add retry logic with appropriate timeouts, not to change from Local to Network strategy
+## Where the detail lives
 
-When debugging cross-agent communication issues:
-1. First check if it's a gossip timing issue (data not yet propagated)
-2. Add retry logic in tests rather than changing GetStrategy
-3. Ensure agent info exchange is working (K2 spaces must exist before adding agent infos)
-
-## Holochain K2 Spaces (Kitsune2)
-
-After the Holochain 0.7.0 update with PR #5550:
-- K2 spaces are only created by the `join` function
-- `add_agent_infos` will NOT create spaces - they must exist first
-- If trying to add agent info for a space that doesn't exist, you'll get `K2SpaceNotFound`
-- Retry logic should handle this by waiting for spaces to be created, then skipping if they truly don't exist (agent not in that DNA)
-
-## Running Integration Tests
-
-The integration tests are in `tests/js`. Four suites, one CI job each:
-
-| Script (in `tests/js`) | CI job | Executors |
-|---|---|---|
-| `pnpm run test-main` (= `test-main-local`) | `integration-tests-js` (required check) | single-executor suites + Alice/Bob on `bootstrap-languages/local/*`, `--run-holochain false` |
-| `pnpm run test-model`, then `pnpm run test-flow` | `integration-tests-model` | the `Ad4mModel` and flow suites. Not part of `test-main`, so a CI run does not run them twice. |
-| `pnpm run test-main-server-link` | `integration-tests-multi-node-server-link` | Alice + Bob on local languages, links over the server-link-language and a link-server the suite starts (`tests/js/tests/integration-server-link.test.ts`) |
-| `pnpm run test-main-multi-node-holochain` | `integration-tests-multi-node-holochain` | Alice + Bob with Holochain: agent language + p-diff-sync (`tests/js/tests/integration.test.ts`) |
-
-Where a two-executor test belongs: if it only needs one executor to see
-languages, neighbourhoods or agent profiles the other published, the local
-suite — `startExecutor` points the local language-language, neighbourhood store
-and agent-language of every executor at shared directories under
-`tests/js/tst-tmp` (`tests/js/utils/sharedStores.ts`). If it needs links to sync
-between executors, the server-link suite (and, for p-diff-sync itself, the
-Holochain suite); such suites take a `LinkLangConfig` (`utils/linkLangConfig.ts`)
-so the same file runs on both link languages.
-
-### Port Conflicts
-
-Sometimes an old `ad4m-executor` binary is still running from a previous test run, causing port conflicts. Before running tests, kill any lingering processes:
-
-```bash
-pkill -9 ad4m-executor
-```
-
-### Rebuild Requirements
-
-The integration tests use the `ad4m-executor` CLI binary. Depending on what code was changed, different rebuilds are required:
-
-| What Changed | Required Rebuild |
-|--------------|------------------|
-| Rust code in `cli/` | `cargo build --release` in `cli/` |
-| Rust code in `rust-executor/` | `cargo build --release` in `cli/` |
-| Deno JS (`js_core/*.js`, `*_extension.js`) | `pnpm build` in `rust-executor/` (rebuilds the Deno snapshot) |
-
-**Deno Snapshot**: Anything that changes the content of the Deno JS engine at startup (language bootstrap, `ad4m:host`, or `#[op2]` extension `.js` files) requires rebuilding the snapshot. `pnpm build` in `rust-executor/` does that; `cargo build --release` in `cli/` does not.
-
-## bootstrap-languages/*/esbuild.ts: the `@coasys/ad4m-ldk` relative path
-
-Every `bootstrap-languages/*/esbuild.ts` resolves `@coasys/ad4m-ldk` via a
-hardcoded relative path from the language's own directory. Inside this monorepo
-that path must be `../../ad4m-ldk/js/lib/index.js` (two levels up:
-`bootstrap-languages/<lang>/` → `bootstrap-languages/` → repo root →
-`ad4m-ldk/js/lib/index.js`) — this convention applies to all bootstrap-languages.
-Verify with:
-
-```bash
-grep -n "ad4m-ldk/js/lib" bootstrap-languages/*/esbuild.ts
-```
-
-If you copy/scaffold a language from a **standalone repo** (one developed as
-a sibling checkout next to `ad4m/`, e.g. via `ad4m-link-language-template`),
-its `esbuild.ts` and `tsconfig.json` `paths` will default to a sibling-repo
-path like `../ad4m/ad4m-ldk/js/lib/index.js` instead — that resolves to a
-nonexistent location once the language lives inside the monorepo and must be
-repointed to the `../../ad4m-ldk/...` form in both files before `build`/
-`typecheck` will work. (`bootstrap-languages/server-link-language` needed
-this fix when imported from its standalone repo.)
-
-## link-server and server-link-language
-
-`link-server/` (self-hosted Fastify/SQLite link-persistence server) and
-`bootstrap-languages/server-link-language/` (the AD4M link language that
-syncs through it) were imported from standalone repos as an alternative to
-the default Holochain-based `p-diff-sync` link language — see the README's
-"Link languages: Holochain or self-hosted" section. Each has its own
-AGENTS.md with build/test commands and architecture notes.
+- Integration suites, test lanes, port conflicts, rebuild requirements, AI, agent-scale and link-scale wind tunnels: `tests/js/AGENTS.md`
+- SFU wind tunnel (e2e, browsers, cascade), and the mesh signalling and presence
+  rules of `core/src/neighbourhood/` it pins: `tests/js/helpers/sfu/AGENTS.md`
+- CI, nightly `nightly-llm-e2e`, runner failures, K2 bootstrap-srv install: `.circleci/AGENTS.md`
+- Nightly performance history: `scripts/perf/AGENTS.md`
+- The SDK's client data mirror (entries, keyed caches, live queries, reconnect rules): `core/src/mirror/AGENTS.md`
+- Lib-test prerequisites, `CARGO_TARGET_DIR`: `rust-executor/AGENTS.md`
+- Runner disk check, the nightly trigger, `text file busy`: `.circleci/AGENTS.md`
+- Holochain DHT, `GetStrategy`, K2 spaces: `rust-executor/src/holochain_service/AGENTS.md`
+- `@coasys/ad4m-ldk` path in `esbuild.ts`: `bootstrap-languages/AGENTS.md`
+- Link languages (`link-server/`, `bootstrap-languages/server-link-language/`): their own `AGENTS.md`

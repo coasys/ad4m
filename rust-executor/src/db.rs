@@ -1,28 +1,43 @@
+use crate::rt::time::{SystemTime, UNIX_EPOCH};
+use crate::secret::Secret;
 use crate::types::{
-    AIModelLoadingStatus, EntanglementProof, ImportResult, LinkStatus, ModelInput,
-    NotificationInput, PerspectiveExpression, PerspectiveHandle, PerspectiveState, SentMessage,
+    AIPromptExamples, AITask, AiCapability, DateTime, Expression, ExpressionProof, Link,
+    LinkExpression, Model, ModelType, Notification, PerspectiveDiff, User, UserInfo,
+    UserStatistics,
 };
 use crate::types::{
-    AIPromptExamples, AITask, DateTime, Expression, ExpressionProof, Link, LinkExpression,
-    LocalModel, Model, ModelApi, ModelApiType, ModelType, Notification, PerspectiveDiff,
-    TokenizerSource, User, UserInfo, UserStatistics,
+    EntanglementProof, ImportResult, LinkStatus, ModelInput, NotificationInput,
+    PerspectiveExpression, PerspectiveHandle, PerspectiveState, SentMessage,
 };
 use crate::utils::constant_time_eq;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
-use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
-use url::Url;
 use uuid::Uuid;
+
+mod ai_sessions;
+mod commit_batches;
+mod endpoints;
+pub(crate) mod grants;
+mod identity;
+mod model_migration;
+mod rekey;
+mod tasks;
+pub use commit_batches::{commit_batches, split_off_commit_batch};
+pub use endpoints::InvalidEndpoint;
+pub use grants::{GrantKeyRow, GrantRow};
+pub(crate) use identity::set_operator_record_if_empty_in;
+#[cfg(test)]
+pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
+pub use identity::{JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy};
 
 #[derive(Serialize, Deserialize)]
 struct LinkSchema {
@@ -57,10 +72,41 @@ impl std::fmt::Display for InvalidDefaultModel {
 
 impl std::error::Error for InvalidDefaultModel {}
 
+/// `add_model` / `update_model` was given a model that names no endpoint, or no model on
+/// it: the caller's mistake, a bad request.
+#[derive(Debug)]
+pub struct InvalidModel(pub String);
+
+impl std::fmt::Display for InvalidModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidModel {}
+
+/// An update of an endpoint was asked to keep a stored provider key while moving
+/// to another base URL. The key goes only to the endpoint it was set for, so the caller
+/// sends it again (or an empty key) with the new URL. A caller's mistake: a bad request.
+#[derive(Debug)]
+pub struct ApiKeyNotResent;
+
+impl std::fmt::Display for ApiKeyNotResent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "A stored API key goes only to the base URL it was set for, and the base URL \
+             changed: send apiKey again (an empty string for none) with the new URL",
+        )
+    }
+}
+
+impl std::error::Error for ApiKeyNotResent {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentRequest {
     pub id: i64,
-    pub user_email: String,
+    /// The agent that asked to pay: the DID of a managed agent.
+    pub agent_did: String,
     pub amount_hot: String,
     pub proposal_action_hash: Option<String>,
     pub status: String,
@@ -80,10 +126,118 @@ pub struct ComputeLogEntry {
     pub credits_after: f64,
 }
 
+/// One `flow_replica_state` row. `current_state` is `None` for a row seeded
+/// at mint and not derived yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowReplicaStateRow {
+    pub instance: String,
+    pub current_state: Option<String>,
+    pub derived_at: Option<String>,
+}
+
+/// One agent's `flow_replica_state` row for one instance: the whole primary
+/// key, so a single index lookup.
+const FLOW_REPLICA_ROW_SQL: &str =
+    "SELECT instance, current_state, derived_at FROM flow_replica_state
+     WHERE perspective = ?1 AND agent_did = ?2 AND instance = ?3";
+
+/// One agent's rows on a perspective, ordered by instance: all of them
+/// (`instances: None`), or the `n` instances bound as `?3…` (`Some(n)`, n > 0).
+fn flow_replica_rows_sql(instances: Option<usize>) -> String {
+    let narrow = match instances {
+        None => String::new(),
+        Some(n) => {
+            let slots: Vec<String> = (3..3 + n).map(|i| format!("?{i}")).collect();
+            format!(" AND instance IN ({})", slots.join(", "))
+        }
+    };
+    format!(
+        "SELECT instance, current_state, derived_at FROM flow_replica_state
+         WHERE perspective = ?1 AND agent_did = ?2{narrow} ORDER BY instance"
+    )
+}
+
+fn flow_replica_row(row: &rusqlite::Row) -> rusqlite::Result<FlowReplicaStateRow> {
+    Ok(FlowReplicaStateRow {
+        instance: row.get(0)?,
+        current_state: row.get(1)?,
+        derived_at: row.get(2)?,
+    })
+}
+
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+
+/// The `models` columns [`model_from_row`] reads, in its order.
+const MODEL_COLUMNS: &str = "id, name, type, endpoint_id, remote_model, native_tools";
+
+/// A `models` row ([`MODEL_COLUMNS`]) as a [`Model`].
+fn model_from_row(row: &rusqlite::Row) -> rusqlite::Result<Model> {
+    let model_type: String = row.get(2)?;
+    Ok(Model {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        model_type: serde_json::from_str(&model_type).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        endpoint_id: row.get(3)?,
+        remote_model: row.get(4)?,
+        native_tools: row.get(5)?,
+    })
+}
 
 lazy_static! {
     static ref AD4M_DB_INSTANCE: Arc<Mutex<Option<Ad4mDb>>> = Arc::new(Mutex::new(None));
+}
+
+/// Queued diffs, oldest first, as the one diff a receiver can apply in their place.
+///
+/// A receiver applies a diff's removals, then its additions, and a removal matches
+/// one exact link expression ([`link_identity`]). Concatenating the rows would lose
+/// their order: `+x` then `-x` would arrive as "remove x, add x" and leave x with
+/// every peer. So only the last operation on each expression stays, in queue order
+/// and, within a row, removals before additions as the receiver reads a single row:
+/// an addition is dropped when a later operation adds or removes it, and a removal
+/// (kept otherwise: peers may hold the link from before) when a later one adds or
+/// removes it. The links that remain keep their order.
+pub fn merge_pending_diffs(diffs: Vec<PerspectiveDiff>) -> PerspectiveDiff {
+    let mut seen_later = HashSet::new();
+    let mut additions = Vec::new();
+    let mut removals = Vec::new();
+    // Newest operation first, so each one knows what follows it.
+    for diff in diffs.into_iter().rev() {
+        for addition in diff.additions.into_iter().rev() {
+            if seen_later.insert(link_identity(&addition)) {
+                additions.push(addition);
+            }
+        }
+        for removal in diff.removals.into_iter().rev() {
+            if seen_later.insert(link_identity(&removal)) {
+                removals.push(removal);
+            }
+        }
+    }
+    additions.reverse();
+    removals.reverse();
+    PerspectiveDiff {
+        additions,
+        removals,
+    }
+}
+
+/// What a removal matches a link by: author, timestamp, source, predicate, target.
+/// The predicate is normalised as the store keeps it: `Some("")` and `None` are
+/// one link (`remove_link` matches both against `""`).
+pub(crate) fn link_identity(
+    link: &LinkExpression,
+) -> (String, String, String, Option<String>, String) {
+    (
+        link.author.clone(),
+        link.timestamp.clone(),
+        link.data.source.clone(),
+        Ad4mDb::normalize_predicate(link.data.predicate.clone()),
+        link.data.target.clone(),
+    )
 }
 
 pub struct Ad4mDb {
@@ -101,8 +255,9 @@ impl Ad4mDb {
         AD4M_DB_INSTANCE.clone()
     }
 
-    fn new(db_path: &str) -> Ad4mDbResult<Self> {
+    pub(crate) fn new(db_path: &str) -> Ad4mDbResult<Self> {
         let conn = Connection::open(db_path)?;
+        Self::refuse_data_from_before_did_keys(&conn)?;
 
         // Create tables if they don't exist
 
@@ -230,7 +385,7 @@ impl Ad4mDb {
                 perspective_ids TEXT NOT NULL,
                 webhookUrl TEXT NOT NULL,
                 webhookAuth TEXT NOT NULL,
-                user_email TEXT
+                owner_did TEXT NOT NULL
              )",
             [],
         )?;
@@ -244,41 +399,13 @@ impl Ad4mDb {
                 prompt_examples TEXT NOT NULL,
                 metadata TEXT NULL,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                agent_did TEXT
              )",
             [],
         )?;
 
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS models (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                api_base_url TEXT,
-                api_key TEXT,
-                model TEXT,
-                api_type TEXT,
-                local_file_name TEXT,
-                local_tokenizer_repo TEXT,
-                local_tokenizer_revision TEXT,
-                local_tokenizer_file_name TEXT,
-                local_huggingface_repo TEXT,
-                local_revision TEXT,
-                type TEXT NOT NULL,
-                api_max_num_ctx INTEGER
-            )",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS model_status (
-                model TEXT PRIMARY KEY,
-                progress DOUBLE NOT NULL,
-                status TEXT NOT NULL,
-                downloaded BOOLEAN NOT NULL,
-                loaded BOOLEAN NOT NULL
-            )",
-            [],
-        )?;
+        conn.execute(model_migration::CREATE_MODELS, [])?;
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS default_models (
@@ -305,6 +432,11 @@ impl Ad4mDb {
              )",
             [],
         )?;
+
+        // The tokens the executor issued: see agent::grants.
+        Self::create_grants_table(&conn)?;
+        // The operator record and the identities local agents speak for: see identity::.
+        Self::create_identity_tables(&conn)?;
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS email_verifications (
@@ -373,9 +505,15 @@ impl Ad4mDb {
             }
         };
 
-        // Add user_email column to notifications table for multi-user support
-        // This column tracks which user created the notification (NULL for main agent)
-        alter_add_column("ALTER TABLE notifications ADD COLUMN user_email TEXT")?;
+        // Notifications used to name their owner by `user_email` (NULL for the main agent).
+        // `migrate_notification_owners` moves them to `owner_did` once the agent's DID is known.
+        alter_add_column("ALTER TABLE notifications ADD COLUMN owner_did TEXT")?;
+
+        // Owner of each AI task: the DID of the managed agent whose session created it. NULL
+        // marks a task of the main agent, which includes every row created before this
+        // column (a v0.12.0 data folder). Appended last so its `SELECT *` position matches a
+        // fresh table.
+        alter_add_column("ALTER TABLE tasks ADD COLUMN agent_did TEXT")?;
 
         // Add hosting columns to users table
         alter_add_column("ALTER TABLE users ADD COLUMN remaining_credits REAL DEFAULT 0")?;
@@ -389,10 +527,7 @@ impl Ad4mDb {
         )?;
         alter_add_column("ALTER TABLE users ADD COLUMN free_access BOOLEAN DEFAULT 0")?;
 
-        // Optional per-model context-window ceiling for API models (see
-        // ModelApi::max_num_ctx). Appended last so its SELECT * position is
-        // the same on a fresh table and on one migrated via ALTER.
-        alter_add_column("ALTER TABLE models ADD COLUMN api_max_num_ctx INTEGER")?;
+        endpoints::create_table(&conn)?;
 
         // Host rates table — stores per-item pricing used for credit deduction
         conn.execute_batch(
@@ -406,7 +541,7 @@ impl Ad4mDb {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS payment_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_email TEXT NOT NULL,
+                agent_did TEXT NOT NULL,
                 amount_hot TEXT NOT NULL,
                 proposal_action_hash TEXT UNIQUE,
                 status TEXT NOT NULL DEFAULT 'pending',
@@ -448,7 +583,7 @@ impl Ad4mDb {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS compute_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_email TEXT NOT NULL,
+                agent_did TEXT NOT NULL,
                 timestamp TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 operation TEXT NOT NULL,
                 summary TEXT,
@@ -456,57 +591,78 @@ impl Ad4mDb {
                 credits_after REAL NOT NULL
             )",
         )?;
+
+        // `users.did` is the key of a managed agent: one user per DID. Users without an agent
+        // (an empty DID) stay out of the index.
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_compute_log_user_time ON compute_log(user_email, timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_compute_log_agent_time ON compute_log(agent_did, timestamp);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_users_did ON users(did) WHERE did != '';",
         )?;
 
-        Ok(Self { conn })
+        // The flow engine's per-replica bookkeeping (#1424): what each agent's
+        // consensus pass last derived for an instance, and which proposals it
+        // has already recorded as fired. Never synced, never links, never an
+        // input to the fold — see `perspectives::flow_instance::replica_state`.
+        //
+        // `current_state` is NULL for a row seeded at mint ("minted by this
+        // agent here, not derived yet"): the row's presence is what makes the
+        // next pass an ordinary one rather than a silent catch-up.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS flow_replica_state (
+                perspective TEXT NOT NULL,
+                agent_did TEXT NOT NULL,
+                instance TEXT NOT NULL,
+                current_state TEXT,
+                derived_at TEXT,
+                PRIMARY KEY (perspective, agent_did, instance)
+            )",
+        )?;
+        // `instance` is not part of the key — a proposal belongs to exactly one
+        // instance — but it lets `flowFired` list one instance's history
+        // without walking the proposals' links.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS flow_fired_mark (
+                perspective TEXT NOT NULL,
+                agent_did TEXT NOT NULL,
+                proposal TEXT NOT NULL,
+                instance TEXT NOT NULL,
+                marked_at TEXT NOT NULL,
+                PRIMARY KEY (perspective, agent_did, proposal)
+            )",
+        )?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_flow_fired_mark_instance
+             ON flow_fired_mark(perspective, agent_did, instance)",
+        )?;
+
+        ai_sessions::create_ai_session_tables(&conn)?;
+
+        let db = Self { conn };
+        db.migrate_models_to_endpoints()?;
+        Ok(db)
     }
 
-    pub fn create_or_update_model_status(
-        &self,
-        model: &str,
-        progress: f64,
-        status: &str,
-        downloaded: bool,
-        loaded: bool,
-    ) -> Result<(), rusqlite::Error> {
-        let conn = &self.conn;
-        conn.execute(
-            "INSERT INTO model_status (model, progress, status, downloaded, loaded)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(model) DO UPDATE SET
-             progress = excluded.progress,
-             status = excluded.status,
-             downloaded = excluded.downloaded,
-             loaded = excluded.loaded",
-            params![model, progress, status, downloaded, loaded],
-        )?;
-        Ok(())
-    }
-
-    pub fn get_model_status(
-        &self,
-        model: &str,
-    ) -> Result<Option<AIModelLoadingStatus>, rusqlite::Error> {
-        let conn = &self.conn;
-        let mut stmt = conn.prepare(
-            "SELECT model, progress, status, downloaded, loaded FROM model_status WHERE model = ?1",
-        )?;
-        let mut rows = stmt.query(params![model])?;
-
-        if let Some(row) = rows.next()? {
-            let model = AIModelLoadingStatus {
-                model: row.get(0)?,
-                progress: row.get(1)?,
-                status: row.get(2)?,
-                downloaded: row.get(3)?,
-                loaded: row.get(4)?,
-            };
-            Ok(Some(model))
-        } else {
-            Ok(None)
+    /// Refuses a database that a `dev` build wrote before agents were keyed by DID (D16):
+    /// its billing tables name users by `user_email`. No migration exists, so it stops here
+    /// with a message instead of failing later on a missing `agent_did` column.
+    fn refuse_data_from_before_did_keys(conn: &Connection) -> Ad4mDbResult<()> {
+        for table in ["compute_log", "payment_requests"] {
+            let has_user_email: bool = conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = 'user_email'"
+                ),
+                [],
+                |row| row.get(0),
+            )?;
+            if has_user_email {
+                return Err(anyhow!(
+                    "This data folder was written by a dev build from before agents were keyed \
+                     by DID ({table}.user_email). It cannot be upgraded: start the executor with \
+                     a fresh data folder."
+                ));
+            }
         }
+        Ok(())
     }
 
     pub fn add_task(
@@ -516,13 +672,14 @@ impl Ad4mDb {
         system_prompt: String,
         prompt_examples: Vec<AIPromptExamples>,
         metadata: Option<String>,
+        agent_did: Option<&str>,
     ) -> Result<String, rusqlite::Error> {
         let created_at = chrono::Utc::now().to_string();
         let updated_at = created_at.clone();
         let id = uuid::Uuid::new_v4().to_string();
         self.conn.execute(
-            "INSERT INTO tasks (id, name, model_id, system_prompt, prompt_examples, metadata, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, name, model_id, system_prompt, serde_json::to_string(&prompt_examples).unwrap(), metadata, created_at, updated_at],
+            "INSERT INTO tasks (id, name, model_id, system_prompt, prompt_examples, metadata, created_at, updated_at, agent_did) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, name, model_id, system_prompt, serde_json::to_string(&prompt_examples).unwrap(), metadata, created_at, updated_at, agent_did],
         )?;
         Ok(id)
     }
@@ -763,7 +920,8 @@ impl Ad4mDb {
     pub fn add_notification(
         &self,
         notification: NotificationInput,
-        user_email: Option<String>,
+        owner_did: &str,
+        granted: bool,
     ) -> Result<String, rusqlite::Error> {
         // Validate the trigger query before storing
         if let Err(e) = Self::validate_notification_query(&notification.trigger) {
@@ -775,10 +933,10 @@ impl Ad4mDb {
 
         let id = uuid::Uuid::new_v4().to_string();
         self.conn.execute(
-            "INSERT INTO notifications (id, granted, description, appName, appUrl, appIconPath, trigger, perspective_ids, webhookUrl, webhookAuth, user_email) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO notifications (id, granted, description, appName, appUrl, appIconPath, trigger, perspective_ids, webhookUrl, webhookAuth, owner_did) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 id,
-                false,
+                granted,
                 notification.description,
                 notification.app_name,
                 notification.app_url,
@@ -786,122 +944,111 @@ impl Ad4mDb {
                 notification.trigger,
                 serde_json::to_string(&notification.perspective_ids).unwrap(),
                 notification.webhook_url,
-                notification.webhook_auth,
-                user_email,
+                // The database is where the executor keeps the credential.
+                notification.webhook_auth.expose(),
+                owner_did,
             ],
         )?;
         Ok(id)
     }
 
-    pub fn get_notifications(&self) -> Result<Vec<Notification>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare("SELECT * FROM notifications")?;
-        let notification_iter = stmt.query_map([], |row| {
-            Ok(Notification {
-                id: row.get(0)?,
-                granted: row.get(1)?,
-                description: row.get(2)?,
-                app_name: row.get(3)?,
-                app_url: row.get(4)?,
-                app_icon_path: row.get(5)?,
-                trigger: row.get(6)?,
-                perspective_ids: serde_json::from_str(&row.get::<_, String>(7)?).unwrap(),
-                webhook_url: row.get(8)?,
-                webhook_auth: row.get(9)?,
-                user_email: row.get(10)?,
-            })
-        })?;
-
-        let mut notifications = Vec::new();
-        for notification in notification_iter {
-            notifications.push(notification?);
-        }
-        Ok(notifications)
+    /// Reads a row of `NOTIFICATION_COLUMNS`, in that order.
+    fn notification_from_row(row: &rusqlite::Row) -> Result<Notification, rusqlite::Error> {
+        Ok(Notification {
+            id: row.get(0)?,
+            granted: row.get(1)?,
+            description: row.get(2)?,
+            app_name: row.get(3)?,
+            app_url: row.get(4)?,
+            app_icon_path: row.get(5)?,
+            trigger: row.get(6)?,
+            perspective_ids: serde_json::from_str(&row.get::<_, String>(7)?).unwrap(),
+            webhook_url: row.get(8)?,
+            webhook_auth: Secret::new(row.get::<_, String>(9)?),
+            owner_did: row.get(10)?,
+        })
     }
 
-    pub fn get_notifications_for_user(
+    const NOTIFICATION_COLUMNS: &str = "id, granted, description, appName, appUrl, appIconPath, trigger, perspective_ids, webhookUrl, webhookAuth, owner_did";
+
+    fn query_notifications(
         &self,
-        user_email: Option<String>,
+        filter: &str,
+        params: impl rusqlite::Params,
     ) -> Result<Vec<Notification>, rusqlite::Error> {
-        let notifications = if let Some(email) = user_email {
-            // Query for specific user's notifications
-            let mut stmt = self
-                .conn
-                .prepare("SELECT * FROM notifications WHERE user_email = ?1")?;
-            let notification_iter = stmt.query_map(params![email], |row| {
-                Ok(Notification {
-                    id: row.get(0)?,
-                    granted: row.get(1)?,
-                    description: row.get(2)?,
-                    app_name: row.get(3)?,
-                    app_url: row.get(4)?,
-                    app_icon_path: row.get(5)?,
-                    trigger: row.get(6)?,
-                    perspective_ids: serde_json::from_str(&row.get::<_, String>(7)?).unwrap(),
-                    webhook_url: row.get(8)?,
-                    webhook_auth: row.get(9)?,
-                    user_email: row.get(10)?,
-                })
-            })?;
+        self.conn
+            .prepare(&format!(
+                "SELECT {} FROM notifications WHERE owner_did IS NOT NULL {filter}",
+                Self::NOTIFICATION_COLUMNS
+            ))?
+            .query_map(params, Self::notification_from_row)?
+            .collect()
+    }
 
-            let mut result = Vec::new();
-            for notification in notification_iter {
-                result.push(notification?);
-            }
-            result
-        } else {
-            // Query for main agent's notifications (user_email IS NULL)
-            let mut stmt = self
-                .conn
-                .prepare("SELECT * FROM notifications WHERE user_email IS NULL")?;
-            let notification_iter = stmt.query_map([], |row| {
-                Ok(Notification {
-                    id: row.get(0)?,
-                    granted: row.get(1)?,
-                    description: row.get(2)?,
-                    app_name: row.get(3)?,
-                    app_url: row.get(4)?,
-                    app_icon_path: row.get(5)?,
-                    trigger: row.get(6)?,
-                    perspective_ids: serde_json::from_str(&row.get::<_, String>(7)?).unwrap(),
-                    webhook_url: row.get(8)?,
-                    webhook_auth: row.get(9)?,
-                    user_email: row.get(10)?,
-                })
-            })?;
+    pub fn get_notifications(&self) -> Result<Vec<Notification>, rusqlite::Error> {
+        self.query_notifications("", [])
+    }
 
-            let mut result = Vec::new();
-            for notification in notification_iter {
-                result.push(notification?);
-            }
-            result
-        };
-
-        Ok(notifications)
+    pub fn get_notifications_for_owner(
+        &self,
+        owner_did: &str,
+    ) -> Result<Vec<Notification>, rusqlite::Error> {
+        self.query_notifications("AND owner_did = ?1", params![owner_did])
     }
 
     pub fn get_notification(&self, id: String) -> Result<Option<Notification>, rusqlite::Error> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT * FROM notifications WHERE id = ?")?;
-        let mut rows = stmt.query(params![id])?;
+        Ok(self
+            .query_notifications("AND id = ?1", params![id])?
+            .into_iter()
+            .next())
+    }
 
-        if let Some(row) = rows.next()? {
-            Ok(Some(Notification {
-                id: row.get(0)?,
-                granted: row.get(1)?,
-                description: row.get(2)?,
-                app_name: row.get(3)?,
-                app_url: row.get(4)?,
-                app_icon_path: row.get(5)?,
-                trigger: row.get(6)?,
-                perspective_ids: serde_json::from_str(&row.get::<_, String>(7)?).unwrap(),
-                webhook_url: row.get(8)?,
-                webhook_auth: row.get(9)?,
-                user_email: row.get(10)?,
-            }))
-        } else {
-            Ok(None)
+    /// Gives every notification of an older executor an `owner_did`: a managed
+    /// user's DID from `users` for a `user_email`, else `main_agent_did`. Rows
+    /// of a user who no longer exists go: nobody owns them. Needs the main
+    /// agent's DID, so it runs once the agent has loaded. Until then
+    /// `query_notifications` skips rows without an owner.
+    pub fn migrate_notification_owners(&self, main_agent_did: &str) -> Result<(), AnyError> {
+        let has_user_email: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('notifications') WHERE name = 'user_email'",
+            [],
+            |row| row.get(0),
+        )?;
+        let tx = self.conn.unchecked_transaction()?;
+        if has_user_email {
+            tx.execute(
+                "UPDATE notifications SET owner_did = (SELECT NULLIF(did, '') FROM users WHERE username = user_email)
+                 WHERE owner_did IS NULL AND user_email IS NOT NULL",
+                [],
+            )?;
+            let ownerless: Vec<String> = tx
+                .prepare(
+                    "SELECT id FROM notifications WHERE owner_did IS NULL AND user_email IS NOT NULL",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            if !ownerless.is_empty() {
+                log::warn!(
+                    "Deleting {} notification(s) whose user no longer exists or has no DID: {:?}",
+                    ownerless.len(),
+                    ownerless
+                );
+            }
+            tx.execute(
+                "DELETE FROM notifications WHERE owner_did IS NULL AND user_email IS NOT NULL",
+                [],
+            )?;
         }
+        // Rows of executors from before `user_email` belong to the main agent.
+        tx.execute(
+            "UPDATE notifications SET owner_did = ?1 WHERE owner_did IS NULL",
+            params![main_agent_did],
+        )?;
+        if has_user_email {
+            tx.execute("ALTER TABLE notifications DROP COLUMN user_email", [])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn remove_notification(&self, id: String) -> Result<(), rusqlite::Error> {
@@ -923,8 +1070,10 @@ impl Ad4mDb {
             )));
         }
 
+        // The owner stays as stored: only a re-key moves it (`move_notification_owner`), and an
+        // update that read the owner before a re-key would otherwise write the retired DID back.
         let result = self.conn.execute(
-            "UPDATE notifications SET description = ?2, appName = ?3, appUrl = ?4, appIconPath = ?5, trigger = ?6, perspective_ids = ?7, webhookUrl = ?8, webhookAuth = ?9, granted = ?10, user_email = ?11 WHERE id = ?1",
+            "UPDATE notifications SET description = ?2, appName = ?3, appUrl = ?4, appIconPath = ?5, trigger = ?6, perspective_ids = ?7, webhookUrl = ?8, webhookAuth = ?9, granted = ?10 WHERE id = ?1",
             params![
                 id,
                 updated_notification.description,
@@ -934,9 +1083,9 @@ impl Ad4mDb {
                 updated_notification.trigger,
                 serde_json::to_string(&updated_notification.perspective_ids).unwrap(),
                 updated_notification.webhook_url,
-                updated_notification.webhook_auth,
+                // The database is where the executor keeps the credential.
+                updated_notification.webhook_auth.expose(),
                 updated_notification.granted,
-                updated_notification.user_email,
             ],
         )?;
         Ok(result > 0)
@@ -1275,6 +1424,47 @@ impl Ad4mDb {
         Ok(())
     }
 
+    /// Register `user_did` as a member of the neighbourhood at
+    /// `neighbourhood_url`.  Creates a synthetic perspective_handle if
+    /// none with that `shared_url` exists yet (needed by test harnesses
+    /// that use synthetic neighbourhood URLs).
+    ///
+    /// **Caller must enforce authorization.** This method trusts
+    /// that the caller already verified the DID matches the
+    /// authenticated identity (or holds admin privileges).
+    /// The `sfu.ensureMembership` WS handler allows only the executor's
+    /// operator (`RequestContext::is_operator`).
+    pub fn ensure_neighbourhood_member(
+        &self,
+        neighbourhood_url: &str,
+        user_did: &str,
+    ) -> Ad4mDbResult<()> {
+        let perspective_exists: bool = self
+            .conn
+            .prepare("SELECT EXISTS(SELECT 1 FROM perspective_handle WHERE shared_url = ?1)")?
+            .query_row([neighbourhood_url], |row| row.get(0))
+            .map_err(|e| anyhow!("Failed to check if perspective exists: {}", e))?;
+
+        if !perspective_exists {
+            let uuid = uuid::Uuid::new_v4().to_string();
+            let owners_json = serde_json::to_string(&vec![user_did])?;
+            self.conn.execute(
+                "INSERT INTO perspective_handle (name, uuid, neighbourhood, shared_url, state, owners)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+                params![
+                    format!("sfu-membership-{}", neighbourhood_url),
+                    uuid,
+                    neighbourhood_url,
+                    "\"Synced\"",
+                    owners_json,
+                ],
+            )?;
+            return Ok(());
+        }
+
+        self.add_owner_to_neighbourhood(neighbourhood_url, user_did)
+    }
+
     pub fn get_neighbourhood_owners(&self, neighbourhood_url: &str) -> Ad4mDbResult<Vec<String>> {
         let owners: Vec<String> = self
             .conn
@@ -1303,7 +1493,179 @@ impl Ad4mDb {
             [uuid],
         )?;
 
+        self.remove_flow_replica_rows(uuid)?;
+
         Ok(())
+    }
+
+    /// Every flow-bookkeeping row of `perspective`, for every agent. Part of
+    /// [`remove_perspective`](Self::remove_perspective); exposed for the flow
+    /// service's own `remove_perspective`.
+    pub fn remove_flow_replica_rows(&self, perspective: &str) -> Ad4mDbResult<()> {
+        self.conn.execute(
+            "DELETE FROM flow_replica_state WHERE perspective = ?1",
+            [perspective],
+        )?;
+        self.conn.execute(
+            "DELETE FROM flow_fired_mark WHERE perspective = ?1",
+            [perspective],
+        )?;
+        Ok(())
+    }
+
+    /// `agent_did`'s rows on `perspective`, optionally narrowed to
+    /// `instances`. A seeded row (minted here, not derived yet) comes back
+    /// with `current_state: None`.
+    ///
+    /// The narrowing is in the query (`instance IN (…)`), so a read of a few
+    /// instances costs a few key lookups, not a scan of every row the agent
+    /// has here.
+    pub fn get_flow_replica_states(
+        &self,
+        perspective: &str,
+        agent_did: &str,
+        instances: Option<&[String]>,
+    ) -> Ad4mDbResult<Vec<FlowReplicaStateRow>> {
+        if instances.is_some_and(<[String]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(&flow_replica_rows_sql(instances.map(<[String]>::len)))?;
+        let keys = [perspective, agent_did]
+            .into_iter()
+            .chain(instances.unwrap_or_default().iter().map(String::as_str));
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(keys), flow_replica_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// `agent_did`'s row for one instance — a primary-key lookup. `None`
+    /// when there is no row; `current_state: None` for a seeded one.
+    pub fn get_flow_replica_state(
+        &self,
+        perspective: &str,
+        agent_did: &str,
+        instance: &str,
+    ) -> Ad4mDbResult<Option<FlowReplicaStateRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                FLOW_REPLICA_ROW_SQL,
+                params![perspective, agent_did, instance],
+                flow_replica_row,
+            )
+            .optional()?)
+    }
+
+    /// Insert a NULL-state row unless one exists: "minted by this agent here".
+    /// Returns whether a row was inserted.
+    pub fn seed_flow_replica_state(
+        &self,
+        perspective: &str,
+        agent_did: &str,
+        instance: &str,
+    ) -> Ad4mDbResult<bool> {
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO flow_replica_state (perspective, agent_did, instance)
+             VALUES (?1, ?2, ?3)",
+            params![perspective, agent_did, instance],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Record one pass over one instance in a single transaction: set the
+    /// state (when `state` is `Some`) and add the fired marks. Returns the
+    /// row as it was before — `None` when there was no row at all — and the
+    /// marks this call inserted, in `fired` order. A mark already present is
+    /// not in that list: another pass recorded it first.
+    ///
+    /// One transaction, so a crash can never leave marks recorded with the
+    /// state not advanced: the next pass would see the marks, find nothing
+    /// new, and never report the edge.
+    pub fn record_flow_replica_pass(
+        &self,
+        perspective: &str,
+        agent_did: &str,
+        instance: &str,
+        state: Option<&str>,
+        fired: &[String],
+        at: &str,
+    ) -> Ad4mDbResult<(Option<FlowReplicaStateRow>, Vec<String>)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let before = tx
+            .query_row(
+                FLOW_REPLICA_ROW_SQL,
+                params![perspective, agent_did, instance],
+                flow_replica_row,
+            )
+            .optional()?;
+        if let Some(state) = state {
+            tx.execute(
+                "INSERT INTO flow_replica_state (perspective, agent_did, instance, current_state, derived_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (perspective, agent_did, instance)
+                 DO UPDATE SET current_state = excluded.current_state, derived_at = excluded.derived_at",
+                params![perspective, agent_did, instance, state, at],
+            )?;
+        }
+        let mut inserted = Vec::new();
+        for proposal in fired {
+            let added = tx.execute(
+                "INSERT OR IGNORE INTO flow_fired_mark (perspective, agent_did, proposal, instance, marked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![perspective, agent_did, proposal, instance, at],
+            )?;
+            if added > 0 {
+                inserted.push(proposal.clone());
+            }
+        }
+        tx.commit()?;
+        Ok((before, inserted))
+    }
+
+    /// The subset of `proposals` that `agent_did` has marked fired on
+    /// `perspective`.
+    pub fn get_flow_fired_among(
+        &self,
+        perspective: &str,
+        agent_did: &str,
+        proposals: &[String],
+    ) -> Ad4mDbResult<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM flow_fired_mark
+             WHERE perspective = ?1 AND agent_did = ?2 AND proposal = ?3",
+        )?;
+        let mut fired = HashSet::new();
+        for proposal in proposals {
+            if stmt.exists(params![perspective, agent_did, proposal])? {
+                fired.insert(proposal.clone());
+            }
+        }
+        Ok(fired)
+    }
+
+    /// For each of `instances`, in order, every proposal `agent_did` has
+    /// marked fired, sorted.
+    pub fn get_flow_fired_for_instances(
+        &self,
+        perspective: &str,
+        agent_did: &str,
+        instances: &[String],
+    ) -> Ad4mDbResult<Vec<Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT proposal FROM flow_fired_mark
+             WHERE perspective = ?1 AND agent_did = ?2 AND instance = ?3 ORDER BY proposal",
+        )?;
+        instances
+            .iter()
+            .map(|instance| {
+                stmt.query_map(params![perspective, agent_did, instance], |row| row.get(0))?
+                    .collect::<Result<Vec<String>, _>>()
+                    .map_err(Into::into)
+            })
+            .collect()
     }
 
     /// Helper function to normalize predicate values from the database.
@@ -1449,6 +1811,7 @@ impl Ad4mDb {
                         proof: ExpressionProof {
                             signature: row.get(6)?,
                             key: row.get(7)?,
+                            anchor: None,
                         },
                         author: row.get(4)?,
                         timestamp: row.get(5)?,
@@ -1487,6 +1850,7 @@ impl Ad4mDb {
                 proof: ExpressionProof {
                     signature: row.get(6)?,
                     key: row.get(7)?,
+                    anchor: None,
                 },
                 author: row.get(4)?,
                 timestamp: row.get(5)?,
@@ -1524,6 +1888,7 @@ impl Ad4mDb {
                 proof: ExpressionProof {
                     signature: row.get(6)?,
                     key: row.get(7)?,
+                    anchor: None,
                 },
                 author: row.get(4)?,
                 timestamp: row.get(5)?,
@@ -1561,6 +1926,7 @@ impl Ad4mDb {
                 proof: ExpressionProof {
                     signature: row.get(6)?,
                     key: row.get(7)?,
+                    anchor: None,
                 },
                 author: row.get(4)?,
                 timestamp: row.get(5)?,
@@ -1599,6 +1965,7 @@ impl Ad4mDb {
                 proof: ExpressionProof {
                     signature: row.get(6)?,
                     key: row.get(7)?,
+                    anchor: None,
                 },
                 author: row.get(4)?,
                 timestamp: row.get(5)?,
@@ -1676,72 +2043,131 @@ impl Ad4mDb {
         Ok(())
     }
 
+    /// The oldest `max_count` queued diffs as one diff, and their row ids. See
+    /// [`merge_pending_diffs`] for how the rows combine.
     pub fn get_pending_diffs(
         &self,
         perspective_uuid: &str,
         max_count: Option<usize>,
     ) -> Ad4mDbResult<(PerspectiveDiff, Vec<u64>)> {
+        let (diffs, ids) = self
+            .pending_diff_rows(perspective_uuid, max_count)?
+            .into_iter()
+            .unzip();
+        Ok((merge_pending_diffs(diffs), ids))
+    }
+
+    /// The ids of the oldest `max_count` queued rows, oldest first; no row is parsed.
+    pub fn pending_diff_ids(
+        &self,
+        perspective_uuid: &str,
+        max_count: usize,
+    ) -> Ad4mDbResult<Vec<u64>> {
         let mut stmt = self.conn.prepare(
-            "SELECT additions, removals, id FROM perspective_diff WHERE perspective = ?1 AND is_pending = ?2",
+            "SELECT id FROM perspective_diff WHERE perspective = ?1 AND is_pending = ?2 ORDER BY id LIMIT ?3",
         )?;
-        let diffs_iter = stmt.query_map(params![perspective_uuid, true], |row| {
-            let additions: Vec<LinkExpression> =
-                serde_json::from_str(&row.get::<_, String>(0).unwrap()).unwrap();
-            let removals: Vec<LinkExpression> =
-                serde_json::from_str(&row.get::<_, String>(1).unwrap()).unwrap();
-            let id = row.get::<_, u64>(2).unwrap();
-            Ok((
-                PerspectiveDiff {
-                    additions,
-                    removals,
-                },
-                id,
-            ))
-        })?;
-        let mut diffs = Vec::new();
-        let mut ids = Vec::new();
+        let ids = stmt
+            .query_map(params![perspective_uuid, true, max_count as i64], |row| {
+                row.get::<_, u64>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// The queued rows among `ids`, merged oldest first as in `get_pending_diffs`.
+    pub fn get_pending_diffs_among(
+        &self,
+        perspective_uuid: &str,
+        ids: &[u64],
+    ) -> Ad4mDbResult<PerspectiveDiff> {
+        if ids.is_empty() {
+            return Ok(merge_pending_diffs(Vec::new()));
+        }
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT additions, removals, id FROM perspective_diff WHERE perspective = ? AND is_pending = ? AND id IN ({placeholders}) ORDER BY id"
+        ))?;
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&perspective_uuid, &true];
+        values.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        let diffs = stmt
+            .query_map(values.as_slice(), Self::pending_diff_row)?
+            .map(|row| row.map(|(diff, _)| diff))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(merge_pending_diffs(diffs))
+    }
+
+    /// The oldest `max_count` queued rows, oldest first.
+    fn pending_diff_rows(
+        &self,
+        perspective_uuid: &str,
+        max_count: Option<usize>,
+    ) -> Ad4mDbResult<Vec<(PerspectiveDiff, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT additions, removals, id FROM perspective_diff WHERE perspective = ?1 AND is_pending = ?2 ORDER BY id",
+        )?;
+        let diffs_iter = stmt.query_map(params![perspective_uuid, true], Self::pending_diff_row)?;
+        let mut rows = Vec::new();
         for (count, diff_result) in diffs_iter.enumerate() {
-            let (diff, id) = diff_result?;
-            diffs.push(diff);
-            ids.push(id);
+            rows.push(diff_result?);
             if max_count.map(|max| count >= max - 1).unwrap_or(false) {
                 break;
             }
         }
-        // Assuming we want to concatenate all additions and removals from different diffs
-        let mut all_additions = Vec::new();
-        let mut all_removals = Vec::new();
-        for diff in diffs {
-            all_additions.extend(diff.additions);
-            all_removals.extend(diff.removals);
-        }
+        Ok(rows)
+    }
+
+    /// One `perspective_diff` row selected as `additions, removals, id`.
+    fn pending_diff_row(row: &rusqlite::Row) -> rusqlite::Result<(PerspectiveDiff, u64)> {
+        let additions: Vec<LinkExpression> =
+            serde_json::from_str(&row.get::<_, String>(0).unwrap()).unwrap();
+        let removals: Vec<LinkExpression> =
+            serde_json::from_str(&row.get::<_, String>(1).unwrap()).unwrap();
+        let id = row.get::<_, u64>(2).unwrap();
         Ok((
             PerspectiveDiff {
-                additions: all_additions,
-                removals: all_removals,
+                additions,
+                removals,
             },
-            ids,
+            id,
         ))
     }
 
+    /// The oldest queued rows (at most `initial_count`, 100 by default) whose merged diff
+    /// serializes to at most `max_bytes`, merged as in `get_pending_diffs`; the oldest row
+    /// alone when it does not fit. The rows are chosen by their stored length, so only the
+    /// chosen rows are parsed: a long queue of large rows is not read on every commit.
     pub fn get_pending_diffs_by_size(
         &self,
         perspective_uuid: &str,
         max_bytes: usize,
         initial_count: Option<usize>,
     ) -> Ad4mDbResult<(PerspectiveDiff, Vec<u64>)> {
-        let mut count = initial_count.unwrap_or(100); // Start with provided count or default to 100
-        loop {
-            let (diffs, ids) = self.get_pending_diffs(perspective_uuid, Some(count))?;
-
-            // Check serialized size
-            let serialized = serde_json::to_string(&diffs)?;
-            if serialized.len() <= max_bytes || count == 1 {
-                return Ok((diffs, ids));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, length(CAST(additions AS BLOB)) + length(CAST(removals AS BLOB)) FROM perspective_diff WHERE perspective = ?1 AND is_pending = ?2 ORDER BY id LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![perspective_uuid, true, initial_count.unwrap_or(100) as i64],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, usize>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ids = Vec::new();
+        let mut bytes = 0;
+        for (id, length) in rows {
+            bytes += length;
+            if bytes > max_bytes && !ids.is_empty() {
+                break;
             }
-
-            // Reduce count and try again
-            count /= 2;
+            ids.push(id);
+        }
+        // The stored lengths only estimate the merged diff's: drop the newest row
+        // until it fits.
+        loop {
+            let diff = self.get_pending_diffs_among(perspective_uuid, &ids)?;
+            if ids.len() <= 1 || serde_json::to_string(&diff)?.len() <= max_bytes {
+                return Ok((diff, ids));
+            }
+            ids.pop();
         }
     }
 
@@ -1760,6 +2186,79 @@ impl Ad4mDb {
             params![perspective_uuid],
         )?;
         Ok(())
+    }
+
+    /// Take diffs out of the pending queue without deleting them: the commit
+    /// loop no longer sends them, and the rows stay for inspection, export and
+    /// recovery.
+    pub fn park_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()> {
+        let id_list = ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<String>>()
+            .join(",");
+
+        self.conn.execute(
+            &format!(
+                "UPDATE perspective_diff SET is_pending = ?2 WHERE perspective = ?1 AND id IN ({})",
+                id_list
+            ),
+            params![perspective_uuid, false],
+        )?;
+        Ok(())
+    }
+
+    /// The additions of every diff of the perspective still in `perspective_diff`: queued
+    /// (`is_pending = 1`, the commit loop sends them) or parked (`is_pending = 0`, never
+    /// sent again). A sent diff's row is deleted. Their links stay in the store as
+    /// Shared, but the fallback sync must not send them: the queue owns them.
+    ///
+    /// An imported row is stored without a shape check. A row whose additions do not
+    /// read as links is skipped with a warning naming its id: failing the whole read
+    /// would stop the fallback sync on every attempt.
+    pub fn get_unsent_additions(
+        &self,
+        perspective_uuid: &str,
+    ) -> Ad4mDbResult<Vec<LinkExpression>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, additions FROM perspective_diff WHERE perspective = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![perspective_uuid], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)))
+        })?;
+        let mut additions = Vec::new();
+        for row in rows {
+            let (id, raw) = row?;
+            // Each addition on its own: one malformed entry must not take the row's
+            // readable links out of the exclusion set.
+            let elements = raw
+                .map_err(AnyError::from)
+                .and_then(|raw| Ok(serde_json::from_str::<Vec<serde_json::Value>>(&raw)?));
+            let elements = match elements {
+                Ok(elements) => elements,
+                Err(e) => {
+                    log::warn!(
+                        "perspective {}: skipping diff {}, its additions are not a list: {}",
+                        perspective_uuid,
+                        id,
+                        e
+                    );
+                    continue;
+                }
+            };
+            for element in elements {
+                match serde_json::from_value::<LinkExpression>(element) {
+                    Ok(link) => additions.push(link),
+                    Err(e) => log::warn!(
+                        "perspective {}: skipping an addition of diff {} that does not read as a link: {}",
+                        perspective_uuid,
+                        id,
+                        e
+                    ),
+                }
+            }
+        }
+        Ok(additions)
     }
 
     // Expression Methods
@@ -1789,204 +2288,76 @@ impl Ad4mDb {
         Ok(expression.map(|e| serde_json::from_str(&e).unwrap()))
     }
 
+    /// Refuses `model` unless its endpoint exists, and gives the endpoint the capability
+    /// the model's type needs when it lacks it: registering the model says the endpoint
+    /// serves it.
+    fn check_model_endpoint(&self, model: &ModelInput) -> Ad4mDbResult<()> {
+        let endpoint = self.get_endpoint(&model.endpoint_id)?.ok_or_else(|| {
+            InvalidModel(format!(
+                "Model {:?}: no AI endpoint has id {}",
+                model.name, model.endpoint_id
+            ))
+        })?;
+        if model.remote_model.trim().is_empty() {
+            return Err(InvalidModel(format!(
+                "Model {:?}: remoteModel names the model on its endpoint and cannot be empty",
+                model.name
+            ))
+            .into());
+        }
+        self.add_endpoint_capability(&endpoint, AiCapability::from(&model.model_type))
+    }
+
     pub fn add_model(&self, model: &ModelInput) -> Ad4mDbResult<String> {
+        self.check_model_endpoint(model)?;
         let id = uuid::Uuid::new_v4().to_string();
         self.conn.execute(
-            "INSERT INTO models (id, name, api_base_url, api_key, model, api_type, local_file_name, local_tokenizer_repo, local_tokenizer_revision, local_tokenizer_file_name, local_huggingface_repo, local_revision, type, api_max_num_ctx)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            &format!("INSERT INTO models ({MODEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
             params![
                 id,
                 model.name,
-                model.api.as_ref().map(|api| api.base_url.to_string()),
-                model.api.as_ref().map(|api| api.api_key.clone()),
-                model.api.as_ref().map(|api| api.model.clone()),
-                model.api.as_ref().map(|api| serde_json::to_string(&api.api_type).unwrap()),
-                model.local.as_ref().map(|local| local.file_name.clone()),
-                model.local.as_ref().and_then(|local| local.tokenizer_source.as_ref().map(|ts| ts.repo.clone())),
-                model.local.as_ref().and_then(|local| local.tokenizer_source.as_ref().map(|ts| ts.revision.clone())),
-                model.local.as_ref().and_then(|local| local.tokenizer_source.as_ref().map(|ts| ts.file_name.clone())),
-                model.local.as_ref().and_then(|local| local.huggingface_repo.clone()),
-                model.local.as_ref().and_then(|local| local.revision.clone()),
-                serde_json::to_string(&model.model_type).unwrap(),
-                model.api.as_ref().and_then(|api| api.max_num_ctx),
+                serde_json::to_string(&model.model_type)?,
+                model.endpoint_id,
+                model.remote_model,
+                model.native_tools,
             ],
         )?;
         Ok(id)
     }
 
     pub fn get_model(&self, model_id: String) -> Ad4mDbResult<Option<Model>> {
-        let mut stmt = self.conn.prepare("SELECT * FROM models WHERE id = ?1")?;
-        let model = stmt
-            .query_row(params![model_id], |row| {
-                let api = if let (Some(base_url), Some(api_key), Some(model), Some(api_type)) = (
-                    row.get::<_, Option<String>>(2)?.map(|s| s.to_string()),
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ) {
-                    Some(ModelApi {
-                        base_url: Url::parse(&base_url).unwrap(),
-                        api_key,
-                        model,
-                        api_type: ModelApiType::from_str(&api_type).unwrap(),
-                        max_num_ctx: row.get::<_, Option<u32>>(13)?,
-                    })
-                } else {
-                    None
-                };
-
-                let local: Option<LocalModel> = if let Some(file_name) =
-                    row.get::<_, Option<String>>(6)?
-                {
-                    let tokenizer_source = if let (Some(repo), Some(revision), Some(file_name)) = (
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, Option<String>>(9)?,
-                    ) {
-                        Some(TokenizerSource {
-                            repo,
-                            revision,
-                            file_name,
-                        })
-                    } else {
-                        None
-                    };
-
-                    Some(LocalModel {
-                        file_name,
-                        tokenizer_source,
-                        huggingface_repo: row.get::<_, Option<String>>(10)?,
-                        revision: row.get::<_, Option<String>>(11)?,
-                    })
-                } else {
-                    None
-                };
-
-                Ok(Model {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    api,
-                    local,
-                    model_type: serde_json::from_str(&row.get::<_, String>(12)?).unwrap(),
-                })
-            })
-            .optional()?;
-        Ok(model)
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {MODEL_COLUMNS} FROM models WHERE id = ?1"),
+                params![model_id],
+                model_from_row,
+            )
+            .optional()?)
     }
 
     pub fn get_models(&self) -> Ad4mDbResult<Vec<Model>> {
-        let mut stmt = self.conn.prepare("SELECT * FROM models")?;
-        let model_iter = stmt.query_map([], |row| {
-            let api = if let (Some(base_url), Some(api_key), Some(model), Some(api_type)) = (
-                row.get::<_, Option<String>>(2)?.map(|s| s.to_string()),
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-            ) {
-                Some(ModelApi {
-                    base_url: Url::parse(&base_url).unwrap(),
-                    api_key,
-                    model,
-                    api_type: ModelApiType::from_str(&api_type).unwrap(),
-                    max_num_ctx: row.get::<_, Option<u32>>(13)?,
-                })
-            } else {
-                None
-            };
-
-            let local: Option<LocalModel> =
-                if let Some(file_name) = row.get::<_, Option<String>>(6)? {
-                    let tokenizer_source = if let (Some(repo), Some(revision), Some(file_name)) = (
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, Option<String>>(9)?,
-                    ) {
-                        Some(TokenizerSource {
-                            repo,
-                            revision,
-                            file_name,
-                        })
-                    } else {
-                        None
-                    };
-
-                    Some(LocalModel {
-                        file_name,
-                        tokenizer_source,
-                        huggingface_repo: row.get::<_, Option<String>>(10)?,
-                        revision: row.get::<_, Option<String>>(11)?,
-                    })
-                } else {
-                    None
-                };
-
-            Ok(Model {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                api,
-                local,
-                model_type: serde_json::from_str(&row.get::<_, String>(12)?).unwrap(),
-            })
-        })?;
-
-        let mut models = Vec::new();
-        for model in model_iter {
-            models.push(model?);
-        }
-        Ok(models)
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {MODEL_COLUMNS} FROM models"))?;
+        let models = stmt.query_map([], model_from_row)?;
+        Ok(models.collect::<Result<_, _>>()?)
     }
 
+    /// Replaces the model's settings with `model`.
     pub fn update_model(&self, id: &str, model: &ModelInput) -> Ad4mDbResult<()> {
-        let api_base_url = model.api.as_ref().map(|api| api.base_url.to_string());
-        let api_key = model.api.as_ref().map(|api| api.api_key.clone());
-        let api_model = model.api.as_ref().map(|api| api.model.clone());
-        let api_type = model.api.as_ref().map(|api| api.api_type.to_string());
-        let api_max_num_ctx = model.api.as_ref().and_then(|api| api.max_num_ctx);
-        let local_file_name = model.local.as_ref().map(|local| local.file_name.clone());
-        let local_tokenizer = model
-            .local
-            .as_ref()
-            .and_then(|local| local.tokenizer_source.as_ref());
-        let local_huggingface_repo = model
-            .local
-            .as_ref()
-            .and_then(|local| local.huggingface_repo.clone());
-        let local_revision = model
-            .local
-            .as_ref()
-            .and_then(|local| local.revision.clone());
-
+        self.check_model_endpoint(model)?;
         self.conn.execute(
-            "UPDATE models SET 
-                name = ?1,
-                api_base_url = ?2,
-                api_key = ?3,
-                model = ?4,
-                api_type = ?5,
-                local_file_name = ?6,
-                local_tokenizer_repo = ?7,
-                local_tokenizer_revision = ?8,
-                local_tokenizer_file_name = ?9,
-                local_huggingface_repo = ?10,
-                local_revision = ?11,
-                type = ?12,
-                api_max_num_ctx = ?13
-             WHERE id = ?14",
+            "UPDATE models SET name = ?2, type = ?3, endpoint_id = ?4, remote_model = ?5,
+                native_tools = ?6
+             WHERE id = ?1",
             params![
+                id,
                 model.name,
-                api_base_url,
-                api_key,
-                api_model,
-                api_type,
-                local_file_name,
-                local_tokenizer.as_ref().map(|ts| ts.repo.clone()),
-                local_tokenizer.as_ref().map(|ts| ts.revision.clone()),
-                local_tokenizer.as_ref().map(|ts| ts.file_name.clone()),
-                local_huggingface_repo,
-                local_revision,
-                serde_json::to_string(&model.model_type).unwrap(),
-                api_max_num_ctx,
-                id
+                serde_json::to_string(&model.model_type)?,
+                model.endpoint_id,
+                model.remote_model,
+                model.native_tools,
             ],
         )?;
         Ok(())
@@ -2042,6 +2413,9 @@ impl Ad4mDb {
         }
     }
 
+    /// Runs `func` on the global instance. Tests only: executor code reaches the database
+    /// through `crate::db_backend::db_backend()`, so a shared-mode executor serves it too.
+    #[cfg(test)]
     pub fn with_global_instance<F, R>(func: F) -> R
     where
         F: FnOnce(&Ad4mDb) -> R,
@@ -2137,7 +2511,7 @@ impl Ad4mDb {
 
         // Export notifications
         let notifications: Vec<serde_json::Value> = self.conn.prepare(
-            "SELECT id, description, appName, appUrl, appIconPath, trigger, perspective_ids, webhookUrl, webhookAuth, granted, user_email FROM notifications"
+            "SELECT id, description, appName, appUrl, appIconPath, trigger, perspective_ids, webhookUrl, webhookAuth, granted, owner_did FROM notifications"
         )?.query_map([], |row| {
             Ok(serde_json::json!({
                 "id": row.get::<_, String>(0)?,
@@ -2150,7 +2524,7 @@ impl Ad4mDb {
                 "webhook_url": row.get::<_, String>(7)?,
                 "webhook_auth": row.get::<_, String>(8)?,
                 "granted": row.get::<_, bool>(9)?,
-                "user_email": row.get::<_, Option<String>>(10)?
+                "owner_did": row.get::<_, String>(10)?
             }))
         })?.collect::<Result<Vec<_>, _>>()?;
         export_data.insert(
@@ -2160,7 +2534,7 @@ impl Ad4mDb {
 
         // Export tasks
         let tasks: Vec<serde_json::Value> = self.conn.prepare(
-            "SELECT id, name, model_id, system_prompt, prompt_examples, metadata, created_at, updated_at FROM tasks"
+            "SELECT id, name, model_id, system_prompt, prompt_examples, metadata, created_at, updated_at, agent_did FROM tasks"
         )?.query_map([], |row| {
             Ok(serde_json::json!({
                 "id": row.get::<_, String>(0)?,
@@ -2170,32 +2544,30 @@ impl Ad4mDb {
                 "prompt_examples": serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(4)?).unwrap_or(serde_json::Value::Null),
                 "metadata": row.get::<_, Option<String>>(5)?,
                 "created_at": row.get::<_, String>(6)?,
-                "updated_at": row.get::<_, String>(7)?
+                "updated_at": row.get::<_, String>(7)?,
+                "agent_did": row.get::<_, Option<String>>(8)?
             }))
         })?.collect::<Result<Vec<_>, _>>()?;
         export_data.insert("tasks".to_string(), serde_json::to_value(tasks)?);
 
+        // Export AI endpoints, keys included as the database holds them.
+        export_data.insert("ai_endpoints".to_string(), self.export_endpoints()?.into());
+
         // Export models
-        let models: Vec<serde_json::Value> = self.conn.prepare(
-            "SELECT id, name, type, api_type, api_key, api_base_url, model, local_file_name, local_huggingface_repo, local_revision, local_tokenizer_repo, local_tokenizer_revision, local_tokenizer_file_name, api_max_num_ctx FROM models"
-        )?.query_map([], |row| {
-            Ok(serde_json::json!({
-                "id": row.get::<_, String>(0)?,
-                "name": row.get::<_, String>(1)?,
-                "model_type": row.get::<_, String>(2)?,
-                "api_type": row.get::<_, Option<String>>(3)?,
-                "api_key": row.get::<_, Option<String>>(4)?,
-                "api_base_url": row.get::<_, Option<String>>(5)?,
-                "model": row.get::<_, Option<String>>(6)?,
-                "local_file_name": row.get::<_, Option<String>>(7)?,
-                "local_huggingface_repo": row.get::<_, Option<String>>(8)?,
-                "local_revision": row.get::<_, Option<String>>(9)?,
-                "local_tokenizer_repo": row.get::<_, Option<String>>(10)?,
-                "local_tokenizer_revision": row.get::<_, Option<String>>(11)?,
-                "local_tokenizer_file_name": row.get::<_, Option<String>>(12)?,
-                "api_max_num_ctx": row.get::<_, Option<u32>>(13)?
-            }))
-        })?.collect::<Result<Vec<_>, _>>()?;
+        let models: Vec<serde_json::Value> = self
+            .get_models()?
+            .iter()
+            .map(|model| {
+                serde_json::json!({
+                    "id": model.id,
+                    "name": model.name,
+                    "model_type": serde_json::to_string(&model.model_type).unwrap_or_default(),
+                    "endpoint_id": model.endpoint_id,
+                    "remote_model": model.remote_model,
+                    "native_tools": model.native_tools,
+                })
+            })
+            .collect();
         export_data.insert("models".to_string(), serde_json::to_value(models)?);
 
         // Export default_models
@@ -2213,27 +2585,6 @@ impl Ad4mDb {
             "default_models".to_string(),
             serde_json::to_value(default_models)?,
         );
-
-        // Nah, we don't need to export model_status
-        // It's kinda transient, but in the DB so the model loading percentage is not lost over restarts
-        // but doesn't make sense to import it into another instance
-        // let model_status: Vec<serde_json::Value> = self
-        //     .conn
-        //     .prepare("SELECT model, progress, status, downloaded, loaded FROM model_status")?
-        //     .query_map([], |row| {
-        //         Ok(serde_json::json!({
-        //             "model": row.get::<_, String>(0)?,
-        //             "progress": row.get::<_, f64>(1)?,
-        //             "status": row.get::<_, String>(2)?,
-        //             "downloaded": row.get::<_, bool>(3)?,
-        //             "loaded": row.get::<_, bool>(4)?
-        //         }))
-        //     })?
-        //     .collect::<Result<Vec<_>, _>>()?;
-        // export_data.insert(
-        //     "model_status".to_string(),
-        //     serde_json::to_value(model_status)?,
-        // );
 
         // Export users
         let users: Vec<serde_json::Value> = self
@@ -2295,11 +2646,11 @@ impl Ad4mDb {
         // Export payment_requests
         let payment_requests: Vec<serde_json::Value> = self
             .conn
-            .prepare("SELECT id, user_email, amount_hot, proposal_action_hash, status, created_at, completed_at FROM payment_requests")?
+            .prepare("SELECT id, agent_did, amount_hot, proposal_action_hash, status, created_at, completed_at FROM payment_requests")?
             .query_map([], |row| {
                 Ok(serde_json::json!({
                     "id": row.get::<_, i64>(0)?,
-                    "user_email": row.get::<_, String>(1)?,
+                    "agent_did": row.get::<_, String>(1)?,
                     "amount_hot": row.get::<_, String>(2)?,
                     "proposal_action_hash": row.get::<_, Option<String>>(3)?,
                     "status": row.get::<_, String>(4)?,
@@ -2337,7 +2688,11 @@ impl Ad4mDb {
         Ok(serde_json::Value::Object(export_data))
     }
 
-    pub fn import_from_json(&self, data: serde_json::Value) -> Ad4mDbResult<ImportResult> {
+    pub fn import_from_json(
+        &self,
+        data: serde_json::Value,
+        main_agent_did: Option<&str>,
+    ) -> Ad4mDbResult<ImportResult> {
         log::info!("Importing DB data from JSON");
         let data = data
             .as_object()
@@ -2559,50 +2914,32 @@ impl Ad4mDb {
             }
         }
 
-        // Import notifications
-        if let Some(notifications) = data.get("notifications") {
-            match serde_json::from_value::<Vec<serde_json::Value>>(notifications.clone()) {
-                Ok(notifications) => {
-                    result.notifications.total = notifications.len() as i32;
-                    log::debug!("Importing {} notifications", notifications.len());
-                    for notification in notifications {
-                        let id = notification
-                            .get("id")
-                            .and_then(|id| id.as_str())
-                            .unwrap_or("<unknown>");
-                        match self.conn.execute(
-                            "INSERT INTO notifications (id, description, appName, appUrl, appIconPath, trigger, perspective_ids, webhookUrl, webhookAuth, granted, user_email)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                            params![
-                                notification["id"].as_str().unwrap_or(""),
-                                notification["description"].as_str().unwrap_or(""),
-                                notification["app_name"].as_str().unwrap_or(""),
-                                notification["app_url"].as_str().unwrap_or(""),
-                                notification["app_icon_path"].as_str().unwrap_or(""),
-                                notification["trigger"].as_str().unwrap_or(""),
-                                notification["perspective_ids"].as_str().unwrap_or(""),
-                                notification["webhook_url"].as_str().unwrap_or(""),
-                                notification["webhook_auth"].as_str().unwrap_or(""),
-                                notification["granted"].as_bool().unwrap_or(false),
-                                notification["user_email"].as_str()
-                            ],
-                        ) {
-                            Ok(_) => result.notifications.imported += 1,
-                            Err(e) => {
-                                result.notifications.failed += 1;
-                                result.notifications.errors.push(format!("Failed to import notification {}: {}", id, e));
-                                log::warn!("Failed to import notification {}: {}", id, e)
-                            }
+        // Import AI endpoints, before the models that name them
+        if let Some(endpoints) = data.get("ai_endpoints") {
+            match serde_json::from_value::<Vec<serde_json::Value>>(endpoints.clone()) {
+                Ok(endpoints) => {
+                    result.ai_endpoints.total = endpoints.len() as i32;
+                    for endpoint in endpoints {
+                        let name = endpoint["name"].as_str().unwrap_or("<unknown>").to_string();
+                        if let Err(e) = self.import_endpoint(&endpoint) {
+                            result.ai_endpoints.failed += 1;
+                            result
+                                .ai_endpoints
+                                .errors
+                                .push(format!("Failed to import AI endpoint {name}: {e}"));
+                            log::warn!("Failed to import AI endpoint {name}: {e}");
+                        } else {
+                            result.ai_endpoints.imported += 1;
                         }
                     }
                 }
                 Err(e) => {
-                    result.notifications.failed = 1;
+                    result.ai_endpoints.failed = 1;
                     result
-                        .notifications
+                        .ai_endpoints
                         .errors
-                        .push(format!("Failed to parse notifications: {}", e));
-                    log::warn!("Failed to parse notifications: {}", e)
+                        .push(format!("Failed to parse AI endpoints: {e}"));
+                    log::warn!("Failed to parse AI endpoints: {e}")
                 }
             }
         }
@@ -2614,56 +2951,17 @@ impl Ad4mDb {
                     result.models.total = models.len() as i32;
                     log::debug!("Importing {} models", models.len());
                     for model in models {
-                        let name = model
-                            .get("name")
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("<unknown>");
-                        // Missing or null in exports that predate the column;
-                        // a present value must be a usable num_ctx ceiling.
-                        let max_num_ctx = match &model["api_max_num_ctx"] {
-                            serde_json::Value::Null => None,
-                            v => match v.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                                Some(ctx) if ctx > 0 => Some(ctx),
-                                _ => {
-                                    result.models.failed += 1;
-                                    result.models.errors.push(format!(
-                                        "Failed to import model {}: invalid api_max_num_ctx {}",
-                                        name, v
-                                    ));
-                                    log::warn!(
-                                        "Failed to import model {}: invalid api_max_num_ctx {}",
-                                        name,
-                                        v
-                                    );
-                                    continue;
-                                }
-                            },
-                        };
-                        match self.conn.execute(
-                            "INSERT INTO models (id, name, type, api_type, api_key, api_base_url, model, local_file_name, local_huggingface_repo, local_revision, local_tokenizer_repo, local_tokenizer_revision, local_tokenizer_file_name, api_max_num_ctx) 
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                            params![
-                                model["id"].as_str().unwrap_or(""),
-                                model["name"].as_str().unwrap_or(""),
-                                model["model_type"].as_str().unwrap_or(""),
-                                model["api_type"].as_str(),
-                                model["api_key"].as_str(),
-                                model["api_base_url"].as_str(),
-                                model["model"].as_str(),
-                                model["local_file_name"].as_str(),
-                                model["local_huggingface_repo"].as_str(),
-                                model["local_revision"].as_str(),
-                                model["local_tokenizer_repo"].as_str(),
-                                model["local_tokenizer_revision"].as_str(),
-                                model["local_tokenizer_file_name"].as_str(),
-                                max_num_ctx
-                            ],
-                        ) {
-                            Ok(_) => result.models.imported += 1,
+                        let name = model["name"].as_str().unwrap_or("<unknown>").to_string();
+                        match self.import_model(&model) {
+                            Ok(true) => result.models.imported += 1,
+                            Ok(false) => result.models.omitted += 1,
                             Err(e) => {
                                 result.models.failed += 1;
-                                result.models.errors.push(format!("Failed to import model {}: {}", name, e));
-                                log::warn!("Failed to import model {}: {}", name, e)
+                                result
+                                    .models
+                                    .errors
+                                    .push(format!("Failed to import model {name}: {e}"));
+                                log::warn!("Failed to import model {name}: {e}")
                             }
                         }
                     }
@@ -2688,13 +2986,22 @@ impl Ad4mDb {
                     for default_model in default_models {
                         let model_type =
                             default_model["model_type"].as_str().unwrap_or("<unknown>");
+                        // Only a default whose model is here: a local model is left out.
                         match self.conn.execute(
-                            "INSERT INTO default_models (model_type, model_id) VALUES (?1, ?2)",
+                            "INSERT INTO default_models (model_type, model_id)
+                             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM models WHERE id = ?2)",
                             params![
                                 default_model["model_type"].as_str().unwrap_or(""),
                                 default_model["model_id"].as_str().unwrap_or("")
                             ],
                         ) {
+                            Ok(0) => {
+                                result.default_models.omitted += 1;
+                                log::warn!(
+                                    "Default {model_type} model of the import is not on this \
+                                     executor: it is left out"
+                                )
+                            }
                             Ok(_) => result.default_models.imported += 1,
                             Err(e) => {
                                 result.default_models.failed += 1;
@@ -2734,8 +3041,8 @@ impl Ad4mDb {
                             .and_then(|n| n.as_str())
                             .unwrap_or("<unknown>");
                         match self.conn.execute(
-                            "INSERT OR REPLACE INTO tasks (id, name, model_id, system_prompt, prompt_examples, metadata, created_at, updated_at) 
-                                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            "INSERT OR REPLACE INTO tasks (id, name, model_id, system_prompt, prompt_examples, metadata, created_at, updated_at, agent_did)
+                                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                             params![
                                 task["id"].as_str().unwrap_or(""),
                                 task["name"].as_str().unwrap_or(""),
@@ -2744,7 +3051,8 @@ impl Ad4mDb {
                                 task["prompt_examples"].to_string(),
                                 task["metadata"].as_str(),
                                 task["created_at"].as_str().unwrap_or(""),
-                                task["updated_at"].as_str().unwrap_or("")
+                                task["updated_at"].as_str().unwrap_or(""),
+                                task["agent_did"].as_str()
                             ],
                         ) {
                             Ok(_) => result.tasks.imported += 1,
@@ -2826,6 +3134,74 @@ impl Ad4mDb {
                         .errors
                         .push(format!("Failed to parse users: {}", e));
                     log::warn!("Failed to parse users: {}", e)
+                }
+            }
+        }
+
+        // Import notifications (after users: older exports name their owner by email)
+        if let Some(notifications) = data.get("notifications") {
+            match serde_json::from_value::<Vec<serde_json::Value>>(notifications.clone()) {
+                Ok(notifications) => {
+                    result.notifications.total = notifications.len() as i32;
+                    log::debug!("Importing {} notifications", notifications.len());
+                    for notification in notifications {
+                        let id = notification
+                            .get("id")
+                            .and_then(|id| id.as_str())
+                            .unwrap_or("<unknown>");
+                        // Exports of older executors name the owner by email (null: the main agent).
+                        let owner = match (
+                            notification["owner_did"].as_str(),
+                            notification["user_email"].as_str(),
+                        ) {
+                            (Some(did), _) => Some(did.to_string()),
+                            (None, Some(email)) => self
+                                .get_user(email)
+                                .ok()
+                                .map(|u| u.did)
+                                .filter(|d| !d.is_empty()),
+                            (None, None) => main_agent_did.map(str::to_string),
+                        };
+                        let Some(owner) = owner else {
+                            result.notifications.failed += 1;
+                            let error = format!("Failed to import notification {}: no owner", id);
+                            log::warn!("{}", error);
+                            result.notifications.errors.push(error);
+                            continue;
+                        };
+                        match self.conn.execute(
+                            "INSERT INTO notifications (id, description, appName, appUrl, appIconPath, trigger, perspective_ids, webhookUrl, webhookAuth, granted, owner_did)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                            params![
+                                notification["id"].as_str().unwrap_or(""),
+                                notification["description"].as_str().unwrap_or(""),
+                                notification["app_name"].as_str().unwrap_or(""),
+                                notification["app_url"].as_str().unwrap_or(""),
+                                notification["app_icon_path"].as_str().unwrap_or(""),
+                                notification["trigger"].as_str().unwrap_or(""),
+                                notification["perspective_ids"].as_str().unwrap_or(""),
+                                notification["webhook_url"].as_str().unwrap_or(""),
+                                notification["webhook_auth"].as_str().unwrap_or(""),
+                                notification["granted"].as_bool().unwrap_or(false),
+                                owner,
+                            ],
+                        ) {
+                            Ok(_) => result.notifications.imported += 1,
+                            Err(e) => {
+                                result.notifications.failed += 1;
+                                result.notifications.errors.push(format!("Failed to import notification {}: {}", id, e));
+                                log::warn!("Failed to import notification {}: {}", id, e)
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    result.notifications.failed = 1;
+                    result
+                        .notifications
+                        .errors
+                        .push(format!("Failed to parse notifications: {}", e));
+                    log::warn!("Failed to parse notifications: {}", e)
                 }
             }
         }
@@ -2963,14 +3339,22 @@ impl Ad4mDb {
                 log::debug!("Importing {} payment_requests", requests.len());
                 for req in requests {
                     if let Err(e) = self.conn.execute(
-                        "INSERT OR IGNORE INTO payment_requests (user_email, amount_hot, proposal_action_hash, status, created_at, completed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        // Exports from before agents were keyed by DID name the user by
+                        // email; `users` was imported above, so it resolves to the agent.
+                        "INSERT OR IGNORE INTO payment_requests (agent_did, amount_hot, proposal_action_hash, status, created_at, completed_at)
+                         SELECT did, ?2, ?3, ?4, ?5, ?6 FROM (
+                             SELECT ?1 AS did WHERE ?1 IS NOT NULL
+                             UNION ALL
+                             SELECT NULLIF(did, '') FROM users WHERE ?1 IS NULL AND username = ?7
+                         ) WHERE did IS NOT NULL",
                         params![
-                            req["user_email"].as_str().unwrap_or(""),
+                            req["agent_did"].as_str(),
                             req["amount_hot"].as_str().unwrap_or("0"),
                             req["proposal_action_hash"].as_str(),
                             req["status"].as_str().unwrap_or("pending"),
                             req["created_at"].as_str().unwrap_or(""),
-                            req["completed_at"].as_str()
+                            req["completed_at"].as_str(),
+                            req["user_email"].as_str()
                         ],
                     ) {
                         log::warn!("Failed to import payment_request: {}", e);
@@ -3084,12 +3468,22 @@ impl Ad4mDb {
     pub fn get_username_by_did(&self, did: &str) -> Ad4mDbResult<Option<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT username FROM users WHERE did = ?1")?;
+            .prepare("SELECT username FROM users WHERE did = ?1 AND did != ''")?;
         match stmt.query_row([did], |row| row.get::<_, String>(0)) {
             Ok(username) => Ok(Some(username)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Points the user `username` at the agent `did` (tests build stale or mismatched rows).
+    #[cfg(test)]
+    pub fn set_user_did(&self, username: &str, did: &str) -> Ad4mDbResult<()> {
+        self.conn.execute(
+            "UPDATE users SET did = ?2 WHERE username = ?1",
+            params![username, did],
+        )?;
+        Ok(())
     }
 
     pub fn update_user_last_seen(&self, email: &str) -> Ad4mDbResult<()> {
@@ -3099,6 +3493,34 @@ impl Ad4mDb {
             params![timestamp, email],
         )?;
         Ok(())
+    }
+
+    /// Records that the managed agent `agent_did` was just active (its account's last_seen).
+    pub fn update_agent_last_seen(&self, agent_did: &str) -> Ad4mDbResult<()> {
+        let timestamp = chrono::Utc::now().timestamp();
+        self.conn.execute(
+            "UPDATE users SET last_seen = ?1 WHERE did = ?2 AND did != ''",
+            params![timestamp, agent_did],
+        )?;
+        Ok(())
+    }
+
+    /// The account that owns the managed agent `agent_did`.
+    pub fn get_user_by_did(&self, agent_did: &str) -> Ad4mDbResult<Option<UserInfo>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT username, did, last_seen FROM users WHERE did = ?1 AND did != ''",
+                [agent_did],
+                |row| {
+                    Ok(UserInfo {
+                        username: row.get(0)?,
+                        did: row.get(1)?,
+                        last_seen: row.get(2).ok(),
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub fn list_users(&self) -> Ad4mDbResult<Vec<UserInfo>> {
@@ -3221,6 +3643,21 @@ impl Ad4mDb {
         Self::require_user_row(rows, email)
     }
 
+    /// Adds credits to the account that owns the agent `agent_did`; returns the account's email.
+    pub fn add_agent_credits(&self, agent_did: &str, amount: f64) -> Ad4mDbResult<String> {
+        Self::validate_credit_amount(amount)?;
+        let rows = self.conn.execute(
+            "UPDATE users SET remaining_credits = COALESCE(remaining_credits, 0) + ?1 WHERE did = ?2 AND did != ''",
+            params![amount, agent_did],
+        )?;
+        Self::require_user_row(rows, agent_did)?;
+        Ok(self.conn.query_row(
+            "SELECT username FROM users WHERE did = ?1",
+            [agent_did],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn deduct_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()> {
         Self::validate_credit_amount(amount)?;
         let rows = self.conn.execute(
@@ -3254,106 +3691,138 @@ impl Ad4mDb {
         Ok(())
     }
 
-    /// Atomically deduct credits AND insert a compute log entry in a single transaction.
-    /// Returns the credits_after value on success.
+    /// [`Ad4mDb::deduct_user_credits_if_available`] for the account that owns the agent
+    /// `agent_did`; returns the account's email.
+    pub fn deduct_agent_credits_if_available(
+        &self,
+        agent_did: &str,
+        amount: f64,
+    ) -> Ad4mDbResult<String> {
+        let email = self
+            .get_username_by_did(agent_did)?
+            .filter(|_| !agent_did.is_empty())
+            .ok_or_else(|| anyhow!("User not found: {}", agent_did))?;
+        self.deduct_user_credits_if_available(&email, amount)?;
+        Ok(email)
+    }
+
+    /// Atomically deduct credits from the account that owns the agent `agent_did` AND insert a
+    /// compute log entry for the agent, in a single transaction.
+    /// Returns the log row id, the credits left, and the account's email (whose hosting info
+    /// changed).
     pub fn deduct_credits_and_log(
         &self,
-        email: &str,
+        agent_did: &str,
         amount: f64,
         operation: &str,
         summary: Option<&str>,
-    ) -> Ad4mDbResult<(i64, f64)> {
+    ) -> Ad4mDbResult<(i64, f64, String)> {
         Self::validate_credit_amount(amount)?;
         let tx = self.conn.unchecked_transaction()?;
 
         // Deduct credits, clamped to 0 (never negative).
         // Any user with credits > 0 is charged; the balance floors at 0.
         let rows = tx.execute(
-            "UPDATE users SET remaining_credits = MAX(remaining_credits - ?1, 0) WHERE username = ?2 AND COALESCE(remaining_credits, 0) > 0",
-            params![amount, email],
+            "UPDATE users SET remaining_credits = MAX(remaining_credits - ?1, 0) WHERE did = ?2 AND did != '' AND COALESCE(remaining_credits, 0) > 0",
+            params![amount, agent_did],
         )?;
         if rows == 0 {
             let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
-                [email],
+                "SELECT EXISTS(SELECT 1 FROM users WHERE did = ?1 AND did != '')",
+                [agent_did],
                 |row| row.get(0),
             )?;
             // tx is dropped here → auto-rollback
             if !exists {
-                return Err(anyhow!("User not found: {}", email));
+                return Err(anyhow!("User not found: {}", agent_did));
             }
             return Err(anyhow!("Insufficient compute credits"));
         }
 
         // Read the resulting balance within the same transaction
-        let credits_after: f64 = tx.query_row(
-            "SELECT COALESCE(remaining_credits, 0) FROM users WHERE username = ?1",
-            [email],
-            |row| row.get(0),
+        let (credits_after, email): (f64, String) = tx.query_row(
+            "SELECT COALESCE(remaining_credits, 0), username FROM users WHERE did = ?1",
+            [agent_did],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
 
         // Insert the audit log entry
         tx.execute(
-            "INSERT INTO compute_log (user_email, operation, summary, cost, credits_after) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![email, operation, summary, amount, credits_after],
+            "INSERT INTO compute_log (agent_did, operation, summary, cost, credits_after) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![agent_did, operation, summary, amount, credits_after],
         )?;
         let row_id = tx.last_insert_rowid();
 
         tx.commit()?;
-        Ok((row_id, credits_after))
+        Ok((row_id, credits_after, email))
+    }
+
+    /// The credits of the account that owns the agent `agent_did`.
+    pub fn get_agent_credits(&self, agent_did: &str) -> Ad4mDbResult<f64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(remaining_credits, 0) FROM users WHERE did = ?1 AND did != ''",
+            [agent_did],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether the account that owns the agent `agent_did` computes for free.
+    pub fn get_agent_free_access(&self, agent_did: &str) -> Ad4mDbResult<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(free_access, 0) FROM users WHERE did = ?1 AND did != ''",
+            [agent_did],
+            |row| row.get(0),
+        )?)
     }
 
     // ── Compute activity log ────────────────────────────────────────────
 
-    /// Insert a compute log entry after a billing event.
+    /// Insert a compute log entry after a billing event of the agent `agent_did`.
     pub fn insert_compute_log(
         &self,
-        email: &str,
+        agent_did: &str,
         operation: &str,
         summary: Option<&str>,
         cost: f64,
         credits_after: f64,
     ) -> Ad4mDbResult<i64> {
         self.conn.execute(
-            "INSERT INTO compute_log (user_email, operation, summary, cost, credits_after) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![email, operation, summary, cost, credits_after],
+            "INSERT INTO compute_log (agent_did, operation, summary, cost, credits_after) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![agent_did, operation, summary, cost, credits_after],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Query compute log entries for a user, ordered newest-first.
+    /// The columns of a `ComputeLogEntry`. `userEmail` names the account that owns the agent,
+    /// for display; the row itself names the agent by DID.
+    const COMPUTE_LOG_SELECT: &'static str = "SELECT c.id, COALESCE(u.username, c.agent_did), c.timestamp, c.operation, c.summary, c.cost, c.credits_after FROM compute_log c LEFT JOIN users u ON u.did = c.agent_did";
+
+    fn compute_log_entry(row: &rusqlite::Row) -> rusqlite::Result<ComputeLogEntry> {
+        Ok(ComputeLogEntry {
+            id: row.get(0)?,
+            user_email: row.get(1)?,
+            timestamp: row.get(2)?,
+            operation: row.get(3)?,
+            summary: row.get(4)?,
+            cost: row.get(5)?,
+            credits_after: row.get(6)?,
+        })
+    }
+
+    /// Query compute log entries of the agent `agent_did`, ordered newest-first.
     /// If `since` is provided (ISO 8601), only entries after that timestamp are returned.
     pub fn get_compute_log(
         &self,
-        email: &str,
+        agent_did: &str,
         since: Option<&str>,
         limit: i64,
     ) -> Ad4mDbResult<Vec<ComputeLogEntry>> {
-        let (sql, params_vec): (&str, Vec<Box<dyn rusqlite::types::ToSql>>) = match since {
-            Some(ts) => (
-                "SELECT id, user_email, timestamp, operation, summary, cost, credits_after FROM compute_log WHERE user_email = ?1 AND timestamp > ?2 ORDER BY id DESC LIMIT ?3",
-                vec![Box::new(email.to_string()), Box::new(ts.to_string()), Box::new(limit)],
-            ),
-            None => (
-                "SELECT id, user_email, timestamp, operation, summary, cost, credits_after FROM compute_log WHERE user_email = ?1 ORDER BY id DESC LIMIT ?2",
-                vec![Box::new(email.to_string()), Box::new(limit)],
-            ),
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let params_refs: Vec<&dyn rusqlite::types::ToSql> =
-            params_vec.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = self.conn.prepare(&format!(
+            "{} WHERE c.agent_did = ?1 AND (?2 IS NULL OR c.timestamp > ?2) ORDER BY c.id DESC LIMIT ?3",
+            Self::COMPUTE_LOG_SELECT
+        ))?;
         let entries = stmt
-            .query_map(params_refs.as_slice(), |row| {
-                Ok(ComputeLogEntry {
-                    id: row.get(0)?,
-                    user_email: row.get(1)?,
-                    timestamp: row.get(2)?,
-                    operation: row.get(3)?,
-                    summary: row.get(4)?,
-                    cost: row.get(5)?,
-                    credits_after: row.get(6)?,
-                })
-            })?
+            .query_map(params![agent_did, since, limit], Self::compute_log_entry)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(entries)
     }
@@ -3364,31 +3833,12 @@ impl Ad4mDb {
         since: Option<&str>,
         limit: i64,
     ) -> Ad4mDbResult<Vec<ComputeLogEntry>> {
-        let (sql, params_vec): (&str, Vec<Box<dyn rusqlite::types::ToSql>>) = match since {
-            Some(ts) => (
-                "SELECT id, user_email, timestamp, operation, summary, cost, credits_after FROM compute_log WHERE timestamp > ?1 ORDER BY id DESC LIMIT ?2",
-                vec![Box::new(ts.to_string()), Box::new(limit)],
-            ),
-            None => (
-                "SELECT id, user_email, timestamp, operation, summary, cost, credits_after FROM compute_log ORDER BY id DESC LIMIT ?1",
-                vec![Box::new(limit)],
-            ),
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let params_refs: Vec<&dyn rusqlite::types::ToSql> =
-            params_vec.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = self.conn.prepare(&format!(
+            "{} WHERE (?1 IS NULL OR c.timestamp > ?1) ORDER BY c.id DESC LIMIT ?2",
+            Self::COMPUTE_LOG_SELECT
+        ))?;
         let entries = stmt
-            .query_map(params_refs.as_slice(), |row| {
-                Ok(ComputeLogEntry {
-                    id: row.get(0)?,
-                    user_email: row.get(1)?,
-                    timestamp: row.get(2)?,
-                    operation: row.get(3)?,
-                    summary: row.get(4)?,
-                    cost: row.get(5)?,
-                    credits_after: row.get(6)?,
-                })
-            })?
+            .query_map(params![since, limit], Self::compute_log_entry)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(entries)
     }
@@ -3488,13 +3938,13 @@ impl Ad4mDb {
 
     pub fn create_payment_request(
         &self,
-        email: &str,
+        agent_did: &str,
         amount_hot: &str,
         action_hash: &str,
     ) -> Ad4mDbResult<i64> {
         let rows = self.conn.execute(
-            "INSERT OR IGNORE INTO payment_requests (user_email, amount_hot, proposal_action_hash) VALUES (?1, ?2, ?3)",
-            params![email, amount_hot, action_hash],
+            "INSERT OR IGNORE INTO payment_requests (agent_did, amount_hot, proposal_action_hash) VALUES (?1, ?2, ?3)",
+            params![agent_did, amount_hot, action_hash],
         )?;
         if rows > 0 {
             Ok(self.conn.last_insert_rowid())
@@ -3529,13 +3979,13 @@ impl Ad4mDb {
         action_hash: &str,
     ) -> Ad4mDbResult<Option<PaymentRequest>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, user_email, amount_hot, proposal_action_hash, status, created_at, completed_at FROM payment_requests WHERE proposal_action_hash = ?1",
+            "SELECT id, agent_did, amount_hot, proposal_action_hash, status, created_at, completed_at FROM payment_requests WHERE proposal_action_hash = ?1",
         )?;
         let mut requests = stmt
             .query_map(params![action_hash], |row| {
                 Ok(PaymentRequest {
                     id: row.get(0)?,
-                    user_email: row.get(1)?,
+                    agent_did: row.get(1)?,
                     amount_hot: row.get(2)?,
                     proposal_action_hash: row.get(3)?,
                     status: row.get(4)?,
@@ -3549,13 +3999,13 @@ impl Ad4mDb {
 
     pub fn get_pending_payment_requests(&self) -> Ad4mDbResult<Vec<PaymentRequest>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, user_email, amount_hot, proposal_action_hash, status, created_at, completed_at FROM payment_requests WHERE status = 'pending'",
+            "SELECT id, agent_did, amount_hot, proposal_action_hash, status, created_at, completed_at FROM payment_requests WHERE status = 'pending'",
         )?;
         let requests = stmt
             .query_map([], |row| {
                 Ok(PaymentRequest {
                     id: row.get(0)?,
-                    user_email: row.get(1)?,
+                    agent_did: row.get(1)?,
                     amount_hot: row.get(2)?,
                     proposal_action_hash: row.get(3)?,
                     status: row.get(4)?,
@@ -3648,7 +4098,7 @@ impl Ad4mDb {
     /// Get all payment requests (for transaction history display)
     pub fn get_all_payment_requests(&self) -> Ad4mDbResult<Vec<(String, String, String, String)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT user_email, amount_hot, status, created_at FROM payment_requests ORDER BY created_at DESC",
+            "SELECT agent_did, amount_hot, status, created_at FROM payment_requests ORDER BY created_at DESC",
         )?;
         let requests = stmt
             .query_map([], |row| {
@@ -3658,13 +4108,17 @@ impl Ad4mDb {
         Ok(requests)
     }
 
-    pub fn get_user_by_hot_wallet_address(&self, address: &str) -> Ad4mDbResult<Option<String>> {
+    /// The account whose mHOT wallet is `address`: its email and its agent's DID.
+    pub fn get_user_by_hot_wallet_address(
+        &self,
+        address: &str,
+    ) -> Ad4mDbResult<Option<(String, String)>> {
         let result = self
             .conn
             .query_row(
-                "SELECT username FROM users WHERE hot_wallet_address = ?1",
+                "SELECT username, did FROM users WHERE hot_wallet_address = ?1",
                 [address],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         Ok(result)
@@ -4016,16 +4470,13 @@ impl Ad4mDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{Endpoint, EndpointKind, ExpressionProof, Link, LinkExpression, ModelType};
     use crate::types::{PerspectiveHandle, PerspectiveState};
-    use crate::{
-        types::{ExpressionProof, Link, LinkExpression, ModelApiType, ModelType},
-        types::{LocalModelInput, ModelApiInput, TokenizerSourceInput},
-    };
     use chrono::Utc;
     use fake::{Fake, Faker};
     use uuid::Uuid;
 
-    fn construct_dummy_link_expression(status: LinkStatus) -> LinkExpression {
+    pub(super) fn construct_dummy_link_expression(status: LinkStatus) -> LinkExpression {
         LinkExpression {
             data: Link {
                 source: Faker.fake::<String>(),
@@ -4035,6 +4486,7 @@ mod tests {
             proof: ExpressionProof {
                 signature: "signature".to_string(),
                 key: "key".to_string(),
+                anchor: None,
             },
             author: "did:test:key".to_string(),
             timestamp: Utc::now().to_rfc3339(),
@@ -4080,6 +4532,7 @@ mod tests {
                 key: "test-key".to_string(),
                 valid: None,
                 invalid: None,
+                anchor: None,
             },
         };
 
@@ -4122,9 +4575,11 @@ mod tests {
             trigger: "SELECT * FROM link WHERE predicate = 'test://trigger'".to_string(),
             perspective_ids: vec![perspective1.uuid.clone()],
             webhook_url: "http://test.webhook".to_string(),
-            webhook_auth: "test-auth".to_string(),
+            webhook_auth: "test-auth".into(),
         };
-        let notification_id = db.add_notification(notification, None).unwrap();
+        let notification_id = db
+            .add_notification(notification, "did:key:main", false)
+            .unwrap();
 
         // Add tasks
         let task = AIPromptExamples {
@@ -4138,22 +4593,26 @@ mod tests {
                 "test system prompt".to_string(),
                 vec![task],
                 Some("test metadata".to_string()),
+                Some("did:key:task-owner"),
             )
             .unwrap();
 
-        // Add models — Ollama with a non-default ceiling, so the export
-        // must carry api_max_num_ctx for it to survive the round trip.
+        // An endpoint with a key and a non-default ceiling, and a model on it: the export
+        // carries both, the key and the ceiling with the endpoint.
+        let mut ollama = Endpoint::for_test(
+            "ollama",
+            EndpointKind::Ollama,
+            "http://localhost:11434",
+            "test-key",
+        );
+        ollama.max_num_ctx = Some(16_384);
+        db.insert_endpoint(&ollama).unwrap();
         let model_input = ModelInput {
             name: "Test Model".to_string(),
             model_type: ModelType::Llm,
-            api: Some(ModelApiInput {
-                base_url: "http://localhost:11434".to_string(),
-                api_key: "test-key".to_string(),
-                model: "qwen3:32b".to_string(),
-                api_type: ModelApiType::Ollama.to_string(),
-                max_num_ctx: Some(16_384),
-            }),
-            local: None,
+            endpoint_id: ollama.id.clone(),
+            remote_model: "qwen3:32b".to_string(),
+            native_tools: Some(true),
         };
         let model_id = db.add_model(&model_input).unwrap();
 
@@ -4169,7 +4628,7 @@ mod tests {
         let import_db = Ad4mDb::new(":memory:").unwrap();
 
         // 4. Import the data
-        import_db.import_from_json(exported_data).unwrap();
+        import_db.import_from_json(exported_data, None).unwrap();
 
         // 5. Verify imported data
         // Verify trusted agents
@@ -4197,6 +4656,11 @@ mod tests {
         let imported_task = tasks.first().unwrap();
         assert_eq!(imported_task.task_id, task_id);
         assert_eq!(imported_task.name, "Test Task");
+        // Without the owner, a restore would hand the user's task to the operator.
+        assert_eq!(
+            import_db.get_task_owner(&task_id).unwrap(),
+            Some(Some("did:key:task-owner".to_string()))
+        );
 
         // Verify models
         let models = import_db.get_models().unwrap();
@@ -4204,9 +4668,13 @@ mod tests {
         let imported_model = models.first().unwrap();
         assert_eq!(imported_model.id, model_id);
         assert_eq!(imported_model.name, "Test Model");
-        let imported_api = imported_model.api.as_ref().unwrap();
-        assert_eq!(imported_api.api_type, ModelApiType::Ollama);
-        assert_eq!(imported_api.max_num_ctx, Some(16_384));
+        assert_eq!(imported_model.endpoint_id, ollama.id);
+        assert_eq!(imported_model.remote_model, "qwen3:32b");
+        assert_eq!(imported_model.native_tools, Some(true));
+        let imported_endpoint = import_db.get_endpoint(&ollama.id).unwrap().unwrap();
+        assert_eq!(imported_endpoint.kind, EndpointKind::Ollama);
+        assert_eq!(imported_endpoint.max_num_ctx, Some(16_384));
+        assert!(imported_endpoint.api_key.expose_for_compare("test-key"));
 
         // Verify default model mapping was imported
         let imported_default_model = import_db.get_default_model(ModelType::Llm).unwrap();
@@ -4256,62 +4724,56 @@ mod tests {
         assert_eq!(imported_links2[0], (link2, LinkStatus::Local));
     }
 
+    // An export written before endpoints: its API models get an endpoint as the migration
+    // gives one, its local models and the defaults that name them are left out.
     #[test]
-    fn import_rejects_invalid_max_num_ctx() {
+    fn an_export_from_before_endpoints_imports_its_api_models_onto_endpoints() {
+        let data = serde_json::json!({
+            "models": [
+                {
+                    "id": "m1", "name": "qwen", "model_type": "\"LLM\"",
+                    "api_type": "\"OLLAMA\"", "api_key": "", "api_base_url": "http://localhost:11434",
+                    "model": "qwen3:8b", "api_max_num_ctx": 8192
+                },
+                {
+                    "id": "m2", "name": "bert", "model_type": "\"EMBEDDING\"",
+                    "local_file_name": "bert"
+                }
+            ],
+            "default_models": [
+                { "model_type": "\"LLM\"", "model_id": "m1" },
+                { "model_type": "\"EMBEDDING\"", "model_id": "m2" }
+            ]
+        });
         let db = Ad4mDb::new(":memory:").unwrap();
-        db.add_model(&ModelInput {
-            name: "Ollama".to_string(),
-            model_type: ModelType::Llm,
-            api: Some(ModelApiInput {
-                base_url: "http://localhost:11434".to_string(),
-                api_key: String::new(),
-                model: "qwen3:32b".to_string(),
-                api_type: ModelApiType::Ollama.to_string(),
-                max_num_ctx: None,
-            }),
-            local: None,
-        })
-        .unwrap();
-        let exported = db.export_all_to_json().unwrap();
-
-        // Import the exported model with api_max_num_ctx replaced by `ctx`
-        // (None = field removed, as in exports that predate the column).
-        let import_with = |ctx: Option<serde_json::Value>| {
-            let mut data = exported.clone();
-            let model = data["models"][0].as_object_mut().unwrap();
-            match ctx {
-                Some(v) => model.insert("api_max_num_ctx".to_string(), v),
-                None => model.remove("api_max_num_ctx"),
-            };
-            let import_db = Ad4mDb::new(":memory:").unwrap();
-            let result = import_db.import_from_json(data).unwrap();
-            let models = import_db.get_models().unwrap();
-            (result.models, models)
-        };
-
-        for invalid in [
-            serde_json::json!(0),
-            serde_json::json!(1u64 << 32),
-            serde_json::json!(-1),
-            serde_json::json!(1.5),
-            serde_json::json!("8192"),
-        ] {
-            let (stats, models) = import_with(Some(invalid.clone()));
-            assert_eq!((stats.imported, stats.failed), (0, 1), "{}", invalid);
-            assert!(stats.errors[0].contains("api_max_num_ctx"), "{}", invalid);
-            assert!(models.is_empty(), "{}", invalid);
-        }
-
-        for (ctx, expected) in [
-            (None, None),
-            (Some(serde_json::Value::Null), None),
-            (Some(serde_json::json!(8192)), Some(8192)),
-            (Some(serde_json::json!(u32::MAX)), Some(u32::MAX)),
-        ] {
-            let (stats, models) = import_with(ctx);
-            assert_eq!((stats.imported, stats.failed), (1, 0));
-            assert_eq!(models[0].api.as_ref().unwrap().max_num_ctx, expected);
-        }
+        let result = db.import_from_json(data, None).unwrap();
+        assert_eq!(
+            (
+                result.models.imported,
+                result.models.omitted,
+                result.models.failed
+            ),
+            (1, 1, 0)
+        );
+        let models = db.get_models().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].remote_model, "qwen3:8b");
+        let endpoint = db.get_endpoint(&models[0].endpoint_id).unwrap().unwrap();
+        assert_eq!(endpoint.kind, EndpointKind::Ollama);
+        assert_eq!(endpoint.max_num_ctx, Some(8192));
+        assert_eq!(
+            db.get_default_model(ModelType::Llm).unwrap().as_deref(),
+            Some("m1")
+        );
+        // The default that named the left-out local model is left out with it.
+        assert_eq!(db.get_default_model(ModelType::Embedding).unwrap(), None);
+        assert_eq!(
+            (
+                result.default_models.imported,
+                result.default_models.omitted
+            ),
+            (1, 1)
+        );
     }
 
     #[test]
@@ -4516,6 +4978,356 @@ mod tests {
         assert_eq!(diff.removals.len(), 0);
     }
 
+    /// The merged diff, applied as a receiver does (removals, then additions),
+    /// leaves what the rows applied one by one leave: the last operation on an
+    /// expression wins, and the other links keep their order.
+    #[test]
+    fn pending_diffs_merge_to_their_net_effect_in_queue_order() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let p_uuid = Uuid::new_v4().to_string();
+        let x = construct_dummy_link_expression(LinkStatus::Shared);
+        let y = construct_dummy_link_expression(LinkStatus::Shared);
+        let a = construct_dummy_link_expression(LinkStatus::Shared);
+        let b = construct_dummy_link_expression(LinkStatus::Shared);
+        let diff =
+            |additions: Vec<&LinkExpression>, removals: Vec<&LinkExpression>| PerspectiveDiff {
+                additions: additions.into_iter().cloned().collect(),
+                removals: removals.into_iter().cloned().collect(),
+            };
+        // +x, +a, -y, -x, +y, +b
+        for row in [
+            diff(vec![&x], vec![]),
+            diff(vec![&a], vec![]),
+            diff(vec![], vec![&y]),
+            diff(vec![], vec![&x]),
+            diff(vec![&y], vec![]),
+            diff(vec![&b], vec![]),
+        ] {
+            db.add_pending_diff(&p_uuid, &row).unwrap();
+        }
+
+        let (merged, ids) = db.get_pending_diffs(&p_uuid, None).unwrap();
+        assert_eq!(ids.len(), 6);
+        assert_eq!(merged, diff(vec![&a, &y, &b], vec![&x]));
+
+        // Only the rows asked for.
+        let among = db.get_pending_diffs_among(&p_uuid, &ids[3..]).unwrap();
+        assert_eq!(among, diff(vec![&y, &b], vec![&x]));
+
+        // One row that removes and adds x is read removals first: x stays.
+        assert_eq!(
+            merge_pending_diffs(vec![diff(vec![&x], vec![&x])]),
+            diff(vec![&x], vec![])
+        );
+    }
+
+    /// `get_pending_diffs_among` reads only the queued rows among the ids it is
+    /// given: a row parked since (`is_pending = 0`) is never sent again, even
+    /// when its id is asked for.
+    #[test]
+    fn get_pending_diffs_among_skips_parked_rows() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let p_uuid = Uuid::new_v4().to_string();
+        let a = construct_dummy_link_expression(LinkStatus::Shared);
+        let parked_addition = construct_dummy_link_expression(LinkStatus::Shared);
+        let parked_removal = construct_dummy_link_expression(LinkStatus::Shared);
+        let c = construct_dummy_link_expression(LinkStatus::Shared);
+        for row in [
+            PerspectiveDiff {
+                additions: vec![a.clone()],
+                removals: vec![],
+            },
+            PerspectiveDiff {
+                additions: vec![parked_addition.clone()],
+                removals: vec![parked_removal.clone()],
+            },
+            PerspectiveDiff {
+                additions: vec![c.clone()],
+                removals: vec![],
+            },
+        ] {
+            db.add_pending_diff(&p_uuid, &row).unwrap();
+        }
+        let (_, ids) = db.get_pending_diffs(&p_uuid, None).unwrap();
+        assert_eq!(ids.len(), 3);
+
+        db.park_pending_diffs(&p_uuid, vec![ids[1]]).unwrap();
+
+        let among = db.get_pending_diffs_among(&p_uuid, &ids).unwrap();
+        assert!(!among.additions.contains(&parked_addition));
+        assert!(!among.removals.contains(&parked_removal));
+        assert_eq!(
+            among,
+            PerspectiveDiff {
+                additions: vec![a, c],
+                removals: vec![],
+            }
+        );
+    }
+
+    /// A repeated operation on one expression (a failed batch stored as one row
+    /// with `remove_link` called twice, or duplicates across rows) is sent once:
+    /// only the last operation on each expression stays.
+    #[test]
+    fn repeated_operations_on_a_link_merge_to_the_last_one() {
+        let x = construct_dummy_link_expression(LinkStatus::Shared);
+        let add = || PerspectiveDiff {
+            additions: vec![x.clone()],
+            removals: vec![],
+        };
+        let remove = || PerspectiveDiff {
+            additions: vec![],
+            removals: vec![x.clone()],
+        };
+
+        assert_eq!(merge_pending_diffs(vec![add(), add()]), add());
+        assert_eq!(merge_pending_diffs(vec![remove(), remove()]), remove());
+        assert_eq!(
+            merge_pending_diffs(vec![add(), remove(), remove()]),
+            remove()
+        );
+        // Within one row, too.
+        assert_eq!(
+            merge_pending_diffs(vec![PerspectiveDiff {
+                additions: vec![],
+                removals: vec![x.clone(), x.clone()],
+            }]),
+            remove()
+        );
+    }
+
+    /// The store keeps no predicate as `""` and reads it back as `None`, and
+    /// `remove_link` matches either: an addition with `Some("")` and a removal
+    /// with `None` are one link, so the removal cancels the addition.
+    #[test]
+    fn an_empty_predicate_and_no_predicate_are_one_link_in_the_merge() {
+        let mut added = construct_dummy_link_expression(LinkStatus::Shared);
+        added.data.predicate = Some(String::new());
+        let mut removed = added.clone();
+        removed.data.predicate = None;
+
+        assert_eq!(
+            merge_pending_diffs(vec![
+                PerspectiveDiff {
+                    additions: vec![added],
+                    removals: vec![],
+                },
+                PerspectiveDiff {
+                    additions: vec![],
+                    removals: vec![removed.clone()],
+                },
+            ]),
+            PerspectiveDiff {
+                additions: vec![],
+                removals: vec![removed],
+            }
+        );
+    }
+
+    /// An imported row is stored without a shape check, so one parked row may not
+    /// parse. It must not hide the readable parked rows: the fallback sync reads
+    /// them on every attempt and gives up when the read fails.
+    #[test]
+    fn an_unreadable_parked_row_does_not_hide_the_readable_ones() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let p_uuid = Uuid::new_v4().to_string();
+        db.conn
+            .execute(
+                "INSERT INTO perspective_diff (perspective, additions, removals, is_pending) VALUES (?1, ?2, ?3, ?4)",
+                params![p_uuid, "{\"not\": \"a list of links\"}", "[]", false],
+            )
+            .unwrap();
+        let parked = construct_dummy_link_expression(LinkStatus::Shared);
+        db.add_pending_diff(
+            &p_uuid,
+            &PerspectiveDiff {
+                additions: vec![parked.clone()],
+                removals: vec![],
+            },
+        )
+        .unwrap();
+        let (_, ids) = db.get_pending_diffs(&p_uuid, None).unwrap();
+        db.park_pending_diffs(&p_uuid, ids).unwrap();
+
+        assert_eq!(db.get_unsent_additions(&p_uuid).unwrap(), vec![parked]);
+    }
+
+    #[test]
+    fn a_malformed_addition_does_not_hide_the_readable_links_of_its_row() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let p_uuid = Uuid::new_v4().to_string();
+        let good = construct_dummy_link_expression(LinkStatus::Shared);
+        let additions = serde_json::to_string(&vec![
+            serde_json::to_value(&good).unwrap(),
+            serde_json::json!({"not": "a link"}),
+        ])
+        .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO perspective_diff (perspective, additions, removals, is_pending) VALUES (?1, ?2, ?3, ?4)",
+                params![p_uuid, additions, "[]", false],
+            )
+            .unwrap();
+
+        assert_eq!(db.get_unsent_additions(&p_uuid).unwrap(), vec![good]);
+    }
+
+    /// The notifications table of executors that named the owner by email.
+    fn legacy_notifications_db() -> Ad4mDb {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.conn
+            .execute_batch(
+                "DROP TABLE notifications;
+                 CREATE TABLE notifications (
+                    id TEXT PRIMARY KEY, granted BOOLEAN NOT NULL, description TEXT NOT NULL,
+                    appName TEXT NOT NULL, appUrl TEXT NOT NULL, appIconPath TEXT,
+                    trigger TEXT NOT NULL, perspective_ids TEXT NOT NULL,
+                    webhookUrl TEXT NOT NULL, webhookAuth TEXT NOT NULL, user_email TEXT,
+                    owner_did TEXT);
+                 INSERT INTO users (username, did, password_hash) VALUES ('alice@test', 'did:key:alice', 'x');
+                 INSERT INTO users (username, did, password_hash) VALUES ('nodid@test', '', 'x');
+                 INSERT INTO notifications VALUES ('main', 1, '', '', '', '', '', '[]', '', '', NULL, NULL);
+                 INSERT INTO notifications VALUES ('alice', 1, '', '', '', '', '', '[]', '', '', 'alice@test', NULL);
+                 INSERT INTO notifications VALUES ('gone', 1, '', '', '', '', '', '[]', '', '', 'gone@test', NULL);
+                 INSERT INTO notifications VALUES ('nodid', 1, '', '', '', '', '', '[]', '', '', 'nodid@test', NULL);",
+            )
+            .unwrap();
+        db
+    }
+
+    fn owners(db: &Ad4mDb) -> Vec<(String, String)> {
+        let mut owners: Vec<_> = db
+            .get_notifications()
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.id, n.owner_did))
+            .collect();
+        owners.sort();
+        owners
+    }
+
+    #[test]
+    fn migration_moves_notification_owners_from_email_to_did() {
+        let db = legacy_notifications_db();
+        db.migrate_notification_owners("did:key:main").unwrap();
+        assert_eq!(
+            owners(&db),
+            vec![
+                ("alice".to_string(), "did:key:alice".to_string()),
+                ("main".to_string(), "did:key:main".to_string()),
+            ],
+            "a user's row takes the user's DID, a NULL email the main agent's; rows of a deleted user or one without a DID go"
+        );
+
+        // The email column is gone, so a second run changes nothing.
+        db.migrate_notification_owners("did:key:other").unwrap();
+        assert_eq!(owners(&db).len(), 2);
+        assert_eq!(owners(&db)[1].1, "did:key:main");
+    }
+
+    /// A data folder from a `dev` build before D16 names billing rows by `user_email`. No
+    /// migration exists: start-up stops with a message that says so, not with a missing
+    /// column error from a later statement.
+    #[test]
+    fn a_data_folder_from_before_did_keys_is_refused_with_a_message() {
+        for table in ["compute_log", "payment_requests"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ad4m.db");
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY, user_email TEXT NOT NULL)"
+                ))
+                .unwrap();
+            let err = Ad4mDb::new(path.to_str().unwrap())
+                .err()
+                .expect(table)
+                .to_string();
+            assert!(
+                err.contains("fresh data folder") && err.contains(table),
+                "{table}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_did_names_one_user() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.add_user("a@test", "did:key:same", "pw").unwrap();
+        assert!(db.add_user("b@test", "did:key:same", "pw").is_err());
+        // Users without an agent are not indexed.
+        db.add_user("c@test", "", "pw").unwrap();
+        db.add_user("d@test", "", "pw").unwrap();
+    }
+
+    #[test]
+    fn migration_gives_rows_from_before_user_email_to_the_main_agent() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.conn
+            .execute_batch(
+                "DROP TABLE notifications;
+                 CREATE TABLE notifications (
+                    id TEXT PRIMARY KEY, granted BOOLEAN NOT NULL, description TEXT NOT NULL,
+                    appName TEXT NOT NULL, appUrl TEXT NOT NULL, appIconPath TEXT,
+                    trigger TEXT NOT NULL, perspective_ids TEXT NOT NULL,
+                    webhookUrl TEXT NOT NULL, webhookAuth TEXT NOT NULL, owner_did TEXT);
+                 INSERT INTO notifications VALUES ('old', 1, '', '', '', '', '', '[]', '', '', NULL);",
+            )
+            .unwrap();
+        assert_eq!(owners(&db), vec![], "a row without an owner is never read");
+        db.migrate_notification_owners("did:key:main").unwrap();
+        assert_eq!(
+            owners(&db),
+            vec![("old".to_string(), "did:key:main".to_string())]
+        );
+    }
+
+    #[test]
+    fn import_names_legacy_notification_owners_by_did() {
+        // A migrated table, whose `owner_did` column accepts NULL.
+        let db = legacy_notifications_db();
+        db.conn.execute("DELETE FROM notifications", []).unwrap();
+        db.migrate_notification_owners("did:key:main").unwrap();
+        let notification = |id: &str, owner: serde_json::Value| {
+            let mut n = serde_json::json!({
+                "id": id, "description": "", "app_name": "", "app_url": "", "app_icon_path": "",
+                "trigger": "", "perspective_ids": "[]", "webhook_url": "", "webhook_auth": "",
+                "granted": true,
+            });
+            n.as_object_mut()
+                .unwrap()
+                .extend(owner.as_object().unwrap().clone());
+            n
+        };
+        let data = serde_json::json!({
+            "users": [{ "username": "alice@test", "did": "did:key:alice", "password_hash": "x" }],
+            "notifications": [
+                notification("current", serde_json::json!({ "owner_did": "did:key:bob" })),
+                notification("alice", serde_json::json!({ "user_email": "alice@test" })),
+                notification("main", serde_json::json!({ "user_email": null })),
+                notification("gone", serde_json::json!({ "user_email": "gone@test" })),
+            ],
+        });
+        let result = db.import_from_json(data, Some("did:key:main")).unwrap();
+        assert_eq!(
+            result.notifications.failed, 1,
+            "nobody owns the deleted user's row"
+        );
+        let stored: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM notifications", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, 3, "the ownerless row is not stored");
+        assert_eq!(
+            owners(&db),
+            vec![
+                ("alice".to_string(), "did:key:alice".to_string()),
+                ("current".to_string(), "did:key:bob".to_string()),
+                ("main".to_string(), "did:key:main".to_string()),
+            ]
+        );
+    }
+
     #[test]
     fn can_handle_notifications() {
         let db = Ad4mDb::new(":memory:").unwrap();
@@ -4529,11 +5341,13 @@ mod tests {
             trigger: "SELECT * FROM link WHERE predicate = 'test://trigger'".to_string(),
             perspective_ids: vec!["Test Perspective ID".to_string()],
             webhook_url: "Test Webhook URL".to_string(),
-            webhook_auth: "Test Webhook Auth".to_string(),
+            webhook_auth: "Test Webhook Auth".into(),
         };
 
         // Add the test notification
-        let notification_id = db.add_notification(notification, None).unwrap();
+        let notification_id = db
+            .add_notification(notification, "did:key:main", false)
+            .unwrap();
         // Get all notifications
         let notifications = db.get_notifications().unwrap();
 
@@ -4558,7 +5372,9 @@ mod tests {
             vec!["Test Perspective ID".to_string()]
         );
         assert_eq!(test_notification.webhook_url, "Test Webhook URL");
-        assert_eq!(test_notification.webhook_auth, "Test Webhook Auth");
+        assert!(test_notification
+            .webhook_auth
+            .expose_for_compare("Test Webhook Auth"));
 
         // Modify the test notification
         let updated_notification = Notification {
@@ -4571,8 +5387,8 @@ mod tests {
             trigger: "SELECT * FROM link WHERE predicate = 'test://updated'".to_string(),
             perspective_ids: vec!["Test Perspective ID".to_string()],
             webhook_url: "Test Webhook URL".to_string(),
-            webhook_auth: "Test Webhook Auth".to_string(),
-            user_email: None,
+            webhook_auth: "Test Webhook Auth".into(),
+            owner_did: "did:key:main".to_string(),
         };
 
         // Update the test notification
@@ -4614,10 +5430,10 @@ mod tests {
             trigger: "SELECT * FROM link WHERE data = 'DELETE this'".to_string(),
             perspective_ids: vec!["test".to_string()],
             webhook_url: "".to_string(),
-            webhook_auth: "".to_string(),
+            webhook_auth: "".into(),
         };
 
-        let result1 = db.add_notification(notification1, None);
+        let result1 = db.add_notification(notification1, "did:key:main", false);
         assert!(result1.is_ok(), "Should allow DELETE inside string literal");
 
         // Should reject: actual DELETE operation
@@ -4629,10 +5445,10 @@ mod tests {
             trigger: "DELETE FROM link WHERE id = 123".to_string(),
             perspective_ids: vec!["test".to_string()],
             webhook_url: "".to_string(),
-            webhook_auth: "".to_string(),
+            webhook_auth: "".into(),
         };
 
-        let result2 = db.add_notification(notification2, None);
+        let result2 = db.add_notification(notification2, "did:key:main", false);
         assert!(result2.is_err(), "Should reject actual DELETE operation");
         assert!(result2.unwrap_err().to_string().contains("DELETE"));
 
@@ -4645,10 +5461,10 @@ mod tests {
             trigger: r#"SELECT * FROM link WHERE data = "Don\'t DELETE this""#.to_string(),
             perspective_ids: vec!["test".to_string()],
             webhook_url: "".to_string(),
-            webhook_auth: "".to_string(),
+            webhook_auth: "".into(),
         };
 
-        let result3 = db.add_notification(notification3, None);
+        let result3 = db.add_notification(notification3, "did:key:main", false);
         assert!(result3.is_ok(), "Should allow DELETE inside escaped string");
     }
 
@@ -4671,6 +5487,7 @@ mod tests {
                 model_id.clone(),
                 system_prompt.clone(),
                 prompt_examples.clone(),
+                None,
                 None,
             )
             .unwrap();
@@ -4701,417 +5518,100 @@ mod tests {
     #[test]
     fn test_models_crud() {
         let db = Ad4mDb::new(":memory:").unwrap();
+        let id = db
+            .add_model(&model_on(&db, "Test Model", ModelType::Llm))
+            .unwrap();
 
-        // Create a test model with ModelApi
-        let test_model_api = ModelInput {
-            name: "Test Model API".to_string(),
-            api: Some(ModelApiInput {
-                base_url: "https://api.example.com".to_string(),
-                api_key: "test_api_key".to_string(),
-                model: "llama3".to_string(),
-                api_type: ModelApiType::OpenAi.to_string(),
-                max_num_ctx: None,
-            }),
-            local: None,
-            model_type: ModelType::Llm,
-        };
-
-        // Create a test model with LocalModel
-        let test_model_local = ModelInput {
-            name: "Test Model Local".to_string(),
-            api: None,
-            local: Some(LocalModelInput {
-                file_name: "test_model.bin".to_string(),
-                tokenizer_source: Some(TokenizerSourceInput {
-                    repo: "test_repo".to_string(),
-                    revision: "main".to_string(),
-                    file_name: "tokenizer.json".to_string(),
-                }),
-                huggingface_repo: Some("huggingface/test".to_string()),
-                revision: Some("main".to_string()),
-            }),
-            model_type: ModelType::Llm,
-        };
-
-        // Add the test models
-        let id_model_api = db.add_model(&test_model_api).unwrap();
-        let id_model_local = db.add_model(&test_model_local).unwrap();
-
-        // Get all models
         let models = db.get_models().unwrap();
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        assert_eq!(model.id, id);
+        assert_eq!(model.name, "Test Model");
+        assert_eq!(model.model_type, ModelType::Llm);
+        assert_eq!(model.remote_model, "Test Model-remote");
+        assert_eq!(model.native_tools, None);
+        assert_eq!(db.get_model(id.clone()).unwrap().as_ref(), Some(model));
 
-        // Ensure the test models are in the list of models and have all properties set
-        let retrieved_model_api = models.iter().find(|m| m.name == "Test Model API").unwrap();
-        assert_eq!(retrieved_model_api.id, id_model_api);
-        assert_eq!(retrieved_model_api.name, "Test Model API");
-        assert!(retrieved_model_api.api.is_some());
-        assert!(retrieved_model_api.local.is_none());
-        assert_eq!(
-            retrieved_model_api.api.as_ref().unwrap().base_url,
-            Url::parse("https://api.example.com").unwrap()
-        );
-        assert_eq!(
-            retrieved_model_api.api.as_ref().unwrap().api_key,
-            "test_api_key"
-        );
-        assert_eq!(retrieved_model_api.api.as_ref().unwrap().model, "llama3");
-        assert_eq!(
-            retrieved_model_api.api.as_ref().unwrap().api_type,
-            ModelApiType::OpenAi
-        );
-        assert_eq!(retrieved_model_api.model_type, ModelType::Llm);
+        db.remove_model(&id).unwrap();
+        assert!(db.get_models().unwrap().is_empty());
+    }
 
-        let retrieved_model_local = models.iter().find(|m| m.id == id_model_local).unwrap();
-        assert_eq!(retrieved_model_local.name, "Test Model Local");
-        assert!(retrieved_model_local.api.is_none());
-        assert!(retrieved_model_local.local.is_some());
-        assert_eq!(
-            retrieved_model_local.local.as_ref().unwrap().file_name,
-            "test_model.bin"
+    /// Model `name` of `model_type` on a new endpoint, known there as `<name>-remote`.
+    fn model_on(db: &Ad4mDb, name: &str, model_type: ModelType) -> ModelInput {
+        let endpoint = Endpoint::for_test(
+            &format!("{name}-endpoint"),
+            EndpointKind::Vllm,
+            &format!(
+                "http://127.0.0.1:{}",
+                8000 + db.get_endpoints().unwrap().len()
+            ),
+            "",
         );
-        assert_eq!(
-            retrieved_model_local
-                .local
-                .as_ref()
-                .unwrap()
-                .tokenizer_source
-                .as_ref()
-                .unwrap()
-                .repo,
-            "test_repo"
-        );
-        assert_eq!(
-            retrieved_model_local
-                .local
-                .as_ref()
-                .unwrap()
-                .huggingface_repo
-                .as_ref()
-                .unwrap(),
-            "huggingface/test"
-        );
-        assert_eq!(retrieved_model_local.model_type, ModelType::Llm);
-
-        // Remove the test models
-        db.remove_model(&id_model_api).unwrap();
-        db.remove_model(&id_model_local).unwrap();
-
-        // Ensure the test models are removed
-        let models_after_removal = db.get_models().unwrap();
-        assert!(models_after_removal
-            .iter()
-            .all(|m| m.name != "Test Model API" && m.name != "Test Model Local"));
+        db.insert_endpoint(&endpoint).unwrap();
+        ModelInput {
+            name: name.to_string(),
+            model_type,
+            endpoint_id: endpoint.id,
+            remote_model: format!("{name}-remote"),
+            native_tools: None,
+        }
     }
 
     #[test]
     fn test_update_model() {
         let db = Ad4mDb::new(":memory:").unwrap();
-
-        // Create initial model
-        let initial_model = ModelInput {
-            name: "Test Model".to_string(),
-            api: Some(ModelApiInput {
-                base_url: "https://api.example.com".to_string(),
-                api_key: "test_key".to_string(),
-                model: "llama3".to_string(),
-                api_type: ModelApiType::OpenAi.to_string(),
-                max_num_ctx: None,
-            }),
-            local: None,
-            model_type: ModelType::Llm,
-        };
-
-        // Add model and get its ID
-        let model_id = db.add_model(&initial_model).unwrap();
-
-        // Create updated model
-        let updated_model = ModelInput {
-            name: "Updated Model".to_string(),
-            api: Some(ModelApiInput {
-                base_url: "https://api.example.org".to_string(),
-                api_key: "test_key".to_string(),
-                model: "llama4".to_string(),
-                api_type: ModelApiType::OpenAi.to_string(),
-                max_num_ctx: None,
-            }),
-            local: None,
-            model_type: ModelType::Embedding,
-        };
-
-        // Update the model
-        db.update_model(&model_id, &updated_model).unwrap();
-
-        // Retrieve and verify the updated model
-        let retrieved_model = db.get_model(model_id.clone()).unwrap().unwrap();
-
-        assert_eq!(retrieved_model.name, "Updated Model");
-        assert!(retrieved_model.api.is_some());
-        assert!(retrieved_model.local.is_none());
-
-        let api = retrieved_model.api.unwrap();
-        assert_eq!(api.base_url, Url::parse("https://api.example.org").unwrap());
-        assert_eq!(api.api_key, "test_key");
-        assert_eq!(api.model, "llama4");
-        assert_eq!(api.api_type, ModelApiType::OpenAi);
-
-        // Clean up
-        db.remove_model(&model_id).unwrap();
-    }
-
-    #[test]
-    fn max_num_ctx_survives_the_model_roundtrip() {
-        let db = Ad4mDb::new(":memory:").unwrap();
-
-        let mut model = ModelInput {
-            name: "Capped Ollama".to_string(),
-            api: Some(ModelApiInput {
-                base_url: "http://localhost:11434".to_string(),
-                api_key: "".to_string(),
-                model: "qwen3:32b".to_string(),
-                api_type: ModelApiType::Ollama.to_string(),
-                max_num_ctx: Some(32_768),
-            }),
-            local: None,
-            model_type: ModelType::Llm,
-        };
-
-        // A set cap comes back from both read paths.
-        let id = db.add_model(&model).unwrap();
-        let loaded = db.get_model(id.clone()).unwrap().unwrap();
-        assert_eq!(loaded.api.unwrap().max_num_ctx, Some(32_768));
-        let listed = db
-            .get_models()
-            .unwrap()
-            .into_iter()
-            .find(|m| m.id == id)
-            .unwrap();
-        assert_eq!(listed.api.unwrap().max_num_ctx, Some(32_768));
-
-        // Updating with the cap cleared clears it in the store.
-        model.api.as_mut().unwrap().max_num_ctx = None;
-        db.update_model(&id, &model).unwrap();
-        let reloaded = db.get_model(id.clone()).unwrap().unwrap();
-        assert_eq!(reloaded.api.unwrap().max_num_ctx, None);
-
-        // An unset cap stays unset.
-        let id_unset = db.add_model(&model).unwrap();
-        let unset = db.get_model(id_unset).unwrap().unwrap();
-        assert_eq!(unset.api.unwrap().max_num_ctx, None);
-
-        db.remove_model(&id).unwrap();
-    }
-
-    #[test]
-    fn test_model_status() {
-        let db = Ad4mDb::new(":memory:").unwrap();
-
-        // Create three models of different types
-        let model_llm = ModelInput {
-            name: "Test LLM Model".to_string(),
-            api: Some(ModelApiInput {
-                base_url: "https://api.example.com".to_string(),
-                api_key: "llm_key".to_string(),
-                model: "llama".to_string(),
-                api_type: ModelApiType::OpenAi.to_string(),
-                max_num_ctx: None,
-            }),
-            local: None,
-            model_type: ModelType::Llm,
-        };
-
-        let model_embedding = ModelInput {
-            name: "Test Embedding Model".to_string(),
-            local: Some(LocalModelInput {
-                file_name: "embedding.bin".to_string(),
-                tokenizer_source: Some(TokenizerSourceInput {
-                    repo: "test_repo".to_string(),
-                    revision: "main".to_string(),
-                    file_name: "tokenizer.json".to_string(),
-                }),
-                huggingface_repo: Some("huggingface/test".to_string()),
-                revision: Some("main".to_string()),
-            }),
-            api: None,
-            model_type: ModelType::Embedding,
-        };
-
-        let model_transcription = ModelInput {
-            name: "Test Transcription Model".to_string(),
-            api: Some(ModelApiInput {
-                base_url: "https://api.transcribe.com".to_string(),
-                api_key: "transcribe_key".to_string(),
-                model: "llama".to_string(),
-                api_type: ModelApiType::OpenAi.to_string(),
-                max_num_ctx: None,
-            }),
-            local: None,
-            model_type: ModelType::Transcription,
-        };
-
-        // Add first model and test its status
-        db.add_model(&model_llm).unwrap();
-        db.create_or_update_model_status(&model_llm.name, 1.0, "ready", true, true)
-            .unwrap();
-        assert!(
-            db.get_model_status(&model_llm.name)
-                .unwrap()
-                .unwrap()
-                .loaded
-        );
-
-        // Add second model and test both statuses
-        db.add_model(&model_embedding).unwrap();
-        db.create_or_update_model_status(&model_embedding.name, 1.0, "ready", false, false)
-            .unwrap();
-        assert!(
-            db.get_model_status(&model_llm.name)
-                .unwrap()
-                .unwrap()
-                .loaded
-        );
-        assert!(
-            !db.get_model_status(&model_embedding.name)
-                .unwrap()
-                .unwrap()
-                .loaded
-        );
-
-        // Add third model and test all statuses
-        db.add_model(&model_transcription).unwrap();
-        db.create_or_update_model_status(&model_transcription.name, 1.0, "ready", true, true)
-            .unwrap();
-        assert!(
-            db.get_model_status(&model_llm.name)
-                .unwrap()
-                .unwrap()
-                .loaded
-        );
-        assert!(
-            !db.get_model_status(&model_embedding.name)
-                .unwrap()
-                .unwrap()
-                .loaded
-        );
-        assert!(
-            db.get_model_status(&model_transcription.name)
-                .unwrap()
-                .unwrap()
-                .loaded
-        );
-
-        // Update some statuses and verify all still work
-        db.create_or_update_model_status(&model_transcription.name, 1.0, "ready", false, false)
-            .unwrap();
-        db.create_or_update_model_status(&model_embedding.name, 1.0, "ready", true, true)
+        let model_id = db
+            .add_model(&model_on(&db, "Test Model", ModelType::Llm))
             .unwrap();
 
-        assert!(
-            db.get_model_status(&model_llm.name)
-                .unwrap()
-                .unwrap()
-                .loaded
-        );
-        assert!(
-            db.get_model_status(&model_embedding.name)
-                .unwrap()
-                .unwrap()
-                .loaded
-        );
-        assert!(
-            !db.get_model_status(&model_transcription.name)
-                .unwrap()
-                .unwrap()
-                .loaded
-        );
+        let mut updated = model_on(&db, "Updated Model", ModelType::Embedding);
+        updated.native_tools = Some(true);
+        db.update_model(&model_id, &updated).unwrap();
 
-        // Clean up
-        db.remove_model(&model_llm.name).unwrap();
-        db.remove_model(&model_embedding.name).unwrap();
-        db.remove_model(&model_transcription.name).unwrap();
+        let retrieved = db.get_model(model_id.clone()).unwrap().unwrap();
+        assert_eq!(retrieved.name, "Updated Model");
+        assert_eq!(retrieved.model_type, ModelType::Embedding);
+        assert_eq!(retrieved.endpoint_id, updated.endpoint_id);
+        assert_eq!(retrieved.remote_model, "Updated Model-remote");
+        assert_eq!(retrieved.native_tools, Some(true));
+
+        // Clearing the flag clears it in the store.
+        updated.native_tools = None;
+        db.update_model(&model_id, &updated).unwrap();
+        assert_eq!(db.get_model(model_id).unwrap().unwrap().native_tools, None);
     }
 
     #[test]
     fn can_set_and_get_default_model() {
         let db = Ad4mDb::new(":memory:").unwrap();
+        let model_id = db
+            .add_model(&model_on(&db, "test-model", ModelType::Llm))
+            .unwrap();
+        assert!(db.get_default_model(ModelType::Llm).unwrap().is_none());
 
-        // Create a test model
-        let model = ModelInput {
-            name: "test-model".to_string(),
-            api: Some(ModelApiInput {
-                base_url: "https://api.test.com".to_string(),
-                api_key: "test-key".to_string(),
-                model: "llama".to_string(),
-                api_type: ModelApiType::OpenAi.to_string(),
-                max_num_ctx: None,
-            }),
-            local: None,
-            model_type: ModelType::Llm,
-        };
-
-        // Add model to DB
-        let model_id = db.add_model(&model).unwrap();
-
-        // Initially no default model set
-        let default = db.get_default_model(ModelType::Llm).unwrap();
-        assert!(default.is_none());
-
-        // Set default model
         db.set_default_model(ModelType::Llm, &model_id).unwrap();
+        assert_eq!(
+            db.get_default_model(ModelType::Llm).unwrap().as_deref(),
+            Some(model_id.as_str())
+        );
 
-        // Verify default model is set correctly
-        let default = db.get_default_model(ModelType::Llm).unwrap();
-        assert!(default.is_some());
-        let retrieved_default_model = db
-            .get_model(default.unwrap())
-            .expect("to get added model")
-            .expect("to get added model");
-        assert_eq!(retrieved_default_model.name, "test-model");
-
-        // Update default model
-        let model2 = ModelInput {
-            name: "test-model-2".to_string(),
-            api: None,
-            local: Some(LocalModelInput {
-                file_name: "model.bin".to_string(),
-                tokenizer_source: Some(TokenizerSourceInput {
-                    repo: "test_repo".to_string(),
-                    revision: "main".to_string(),
-                    file_name: "tokenizer.json".to_string(),
-                }),
-                huggingface_repo: Some("huggingface/test".to_string()),
-                revision: Some("main".to_string()),
-            }),
-            model_type: ModelType::Transcription,
-        };
-        let model2_id = db.add_model(&model2).unwrap();
+        let model2_id = db
+            .add_model(&model_on(&db, "test-model-2", ModelType::Transcription))
+            .unwrap();
         db.set_default_model(ModelType::Transcription, &model2_id)
             .unwrap();
-
-        // Verify default was updated
-        let default = db.get_default_model(ModelType::Transcription).unwrap();
-        assert_eq!(default, Some(model2_id));
-
-        // Clean up
-        db.remove_model(&model.name).unwrap();
-        db.remove_model(&model2.name).unwrap();
+        assert_eq!(
+            db.get_default_model(ModelType::Transcription).unwrap(),
+            Some(model2_id)
+        );
     }
 
     #[test]
     fn default_model_must_exist_have_its_type_and_go_with_it() {
         let db = Ad4mDb::new(":memory:").unwrap();
-        let llm = ModelInput {
-            name: "an-llm".to_string(),
-            api: Some(ModelApiInput {
-                base_url: "https://api.test.com".to_string(),
-                api_key: "test-key".to_string(),
-                model: "llama".to_string(),
-                api_type: ModelApiType::OpenAi.to_string(),
-                max_num_ctx: None,
-            }),
-            local: None,
-            model_type: ModelType::Llm,
-        };
-        let llm_id = db.add_model(&llm).unwrap();
+        let llm_id = db
+            .add_model(&model_on(&db, "an-llm", ModelType::Llm))
+            .unwrap();
 
         // Both refusals are the caller's mistake, which the API answers as a bad request.
         let refused = |r: Ad4mDbResult<()>| {
@@ -5191,6 +5691,39 @@ mod tests {
         assert_eq!(full_ids.len(), 10);
         assert_eq!(full_diffs.additions.len(), 50); // 10 diffs * 5 additions
         assert_eq!(full_diffs.removals.len(), 50); // 10 diffs * 5 removals
+    }
+
+    /// The size pick takes the longest run of oldest rows that fits, and it and the id
+    /// read parse only the rows they return: a row past them that does not parse (a
+    /// panic in the row reader) is never read.
+    #[test]
+    fn the_size_pick_and_the_id_read_parse_only_the_rows_they_return() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let p_uuid = Uuid::new_v4().to_string();
+        for _ in 0..10 {
+            let diff = PerspectiveDiff {
+                additions: vec![construct_dummy_link_expression(LinkStatus::Shared)],
+                removals: vec![],
+            };
+            db.add_pending_diff(&p_uuid, &diff).unwrap();
+        }
+        let ids = db.pending_diff_ids(&p_uuid, 10).unwrap();
+        assert_eq!(ids.len(), 10);
+        let three = serde_json::to_string(&db.get_pending_diffs_among(&p_uuid, &ids[..3]).unwrap())
+            .unwrap()
+            .len();
+        db.conn
+            .execute(
+                "INSERT INTO perspective_diff (perspective, additions, removals, is_pending) VALUES (?1, ?2, ?3, ?4)",
+                params![p_uuid, "{\"not\": \"a list of links\"}", "[]", true],
+            )
+            .unwrap();
+
+        let (diff, picked) = db.get_pending_diffs_by_size(&p_uuid, three, None).unwrap();
+        assert_eq!(picked, ids[..3].to_vec());
+        assert_eq!(diff.additions.len(), 3);
+        assert_eq!(db.pending_diff_ids(&p_uuid, 100).unwrap().len(), 11);
+        assert_eq!(db.pending_diff_ids(&p_uuid, 2).unwrap(), ids[..2].to_vec());
     }
 
     #[test]
@@ -5554,14 +6087,14 @@ mod tests {
 
         // Create payment request
         let id = db
-            .create_payment_request("alice@example.com", "100.5", "uhCAkABC123")
+            .create_payment_request("did:test:alice", "100.5", "uhCAkABC123")
             .unwrap();
         assert!(id > 0);
 
         // Should appear in pending list
         let pending = db.get_pending_payment_requests().unwrap();
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].user_email, "alice@example.com");
+        assert_eq!(pending[0].agent_did, "did:test:alice");
         assert_eq!(pending[0].amount_hot, "100.5");
         assert_eq!(
             pending[0].proposal_action_hash.as_deref(),
@@ -5602,7 +6135,13 @@ mod tests {
 
         // Should find alice
         let result = db.get_user_by_hot_wallet_address("uhCAkXYZ").unwrap();
-        assert_eq!(result, Some("alice@example.com".to_string()));
+        assert_eq!(
+            result,
+            Some((
+                "alice@example.com".to_string(),
+                "did:test:alice".to_string()
+            ))
+        );
 
         // Bob's wallet not set
         let result = db.get_user_by_hot_wallet_address("uhCAkOther").unwrap();
@@ -5619,11 +6158,11 @@ mod tests {
             .unwrap();
 
         // Create multiple requests
-        db.create_payment_request("alice@example.com", "50", "hash1")
+        db.create_payment_request("did:test:alice", "50", "hash1")
             .unwrap();
-        db.create_payment_request("alice@example.com", "75", "hash2")
+        db.create_payment_request("did:test:alice", "75", "hash2")
             .unwrap();
-        db.create_payment_request("alice@example.com", "100", "hash3")
+        db.create_payment_request("did:test:alice", "100", "hash3")
             .unwrap();
 
         let pending = db.get_pending_payment_requests().unwrap();
@@ -5639,5 +6178,98 @@ mod tests {
             .all(|r| r.proposal_action_hash.as_deref() != Some("hash2")));
 
         println!("✅ Multiple payment requests tests passed");
+    }
+
+    /// SQLite's plan for `sql`, one detail line per step.
+    fn query_plan(db: &Ad4mDb, sql: &str, keys: &[&str]) -> Vec<String> {
+        let mut stmt = db
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        stmt.query_map(rusqlite::params_from_iter(keys), |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    /// The pass reads one instance's row per instance it sweeps. Those reads,
+    /// and the narrowed batch read, must be key lookups on `instance` too:
+    /// filtering after a read of every row the agent has here made one sweep
+    /// O(instances²) (Marvin, #1425).
+    #[test]
+    fn flow_replica_reads_look_up_the_instance_by_key() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let key = "(perspective=? AND agent_did=? AND instance=?)";
+        // Control: the read of every row the agent has here — the statement
+        // both one-instance reads ran before — plans without `instance=?`,
+        // so the checks below tell the two shapes apart.
+        let all = query_plan(&db, &flow_replica_rows_sql(None), &["p", "a"]);
+        assert!(
+            !all.iter().any(|step| step.contains(key)),
+            "the unnarrowed read scans the agent's rows: {all:?}"
+        );
+        let one = query_plan(&db, FLOW_REPLICA_ROW_SQL, &["p", "a", "i"]);
+        assert!(
+            one.len() == 1 && one[0].starts_with("SEARCH") && one[0].contains(key),
+            "the one-instance read is a primary-key lookup: {one:?}"
+        );
+        let some = query_plan(&db, &flow_replica_rows_sql(Some(2)), &["p", "a", "i", "j"]);
+        assert!(
+            some.iter().any(|step| step.contains(key)),
+            "the narrowed read looks each instance up: {some:?}"
+        );
+    }
+
+    #[test]
+    fn flow_replica_reads_return_only_the_named_instances() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        for (agent, instance, state) in [
+            ("alice", "a", Some("x")),
+            ("alice", "b", None),
+            ("alice", "c", Some("z")),
+            ("bob", "a", Some("y")),
+        ] {
+            db.seed_flow_replica_state("p", agent, instance).unwrap();
+            if let Some(state) = state {
+                db.record_flow_replica_pass("p", agent, instance, Some(state), &[], "t")
+                    .unwrap();
+            }
+        }
+        db.seed_flow_replica_state("q", "alice", "a").unwrap();
+
+        let row = |instance: &str, state: Option<&str>| FlowReplicaStateRow {
+            instance: instance.to_string(),
+            current_state: state.map(str::to_string),
+            derived_at: state.map(|_| "t".to_string()),
+        };
+        assert_eq!(
+            db.get_flow_replica_state("p", "alice", "a").unwrap(),
+            Some(row("a", Some("x")))
+        );
+        assert_eq!(
+            db.get_flow_replica_state("p", "alice", "b").unwrap(),
+            Some(row("b", None)),
+            "a seeded row is a row, with no state"
+        );
+        assert_eq!(db.get_flow_replica_state("p", "alice", "zz").unwrap(), None);
+        assert_eq!(db.get_flow_replica_state("p", "carol", "a").unwrap(), None);
+
+        let named = ["c".to_string(), "a".into(), "zz".into(), "a".into()];
+        assert_eq!(
+            db.get_flow_replica_states("p", "alice", Some(&named))
+                .unwrap(),
+            vec![row("a", Some("x")), row("c", Some("z"))],
+            "ordered by instance, each once, unknown names skipped"
+        );
+        assert_eq!(
+            db.get_flow_replica_states("p", "alice", Some(&[])).unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            db.get_flow_replica_states("p", "alice", None).unwrap(),
+            vec![row("a", Some("x")), row("b", None), row("c", Some("z"))]
+        );
     }
 }

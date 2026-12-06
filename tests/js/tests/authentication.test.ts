@@ -63,7 +63,8 @@ describe("Authentication integration tests", () => {
 
         function expectRefusal(result: { exited: boolean, code: number | null, output: string }) {
             expect(result.exited, `executor kept running:\n${result.output.slice(-2000)}`).to.be.true;
-            expect(result.code).to.not.equal(0);
+            // 78: a refused start, which a supervisor does not retry.
+            expect(result.code).to.equal(78);
             expect(result.output).to.contain("no admin credential");
             // The message names both ways out.
             expect(result.output).to.contain("--admin-credential");
@@ -81,12 +82,12 @@ describe("Authentication integration tests", () => {
         it("an empty credential is refused, naming the flag or the variable", async () => {
             const flag = await runWithoutCredential(["--admin-credential", ""]);
             expect(flag.exited, `executor kept running:\n${flag.output.slice(-2000)}`).to.be.true;
-            expect(flag.code).to.not.equal(0);
+            expect(flag.code).to.equal(78);
             expect(flag.output).to.contain("--admin-credential needs a value");
 
             const variable = await runWithoutCredential([], { AD4M_ADMIN_CREDENTIAL: "" });
             expect(variable.exited, `executor kept running:\n${variable.output.slice(-2000)}`).to.be.true;
-            expect(variable.code).to.not.equal(0);
+            expect(variable.code).to.equal(78);
             expect(variable.output).to.contain("AD4M_ADMIN_CREDENTIAL is set but empty");
         })
 
@@ -152,9 +153,9 @@ describe("Authentication integration tests", () => {
         before(async () => {
             [apiPort, hcAdminPort, hcAppPort] = await getFreePorts(3);
             registerPorts([apiPort, hcAdminPort, hcAppPort]);
-            if (!fs.existsSync(appDataPath)) {
-                fs.mkdirSync(appDataPath, { recursive: true });
-            }
+            // rmSync with force also clears a dangling symlink, which existsSync reports as missing.
+            fs.rmSync(appDataPath, { recursive: true, force: true });
+            fs.mkdirSync(appDataPath, { recursive: true });
 
             executorProcess = await startExecutor(appDataPath, bootstrapSeedPath,
                 apiPort, hcAdminPort, hcAppPort);
@@ -180,6 +181,14 @@ describe("Authentication integration tests", () => {
                     lastErr = null
                     break
                 } catch (e) {
+                    // agent.generate refuses an already-initialised agent: a
+                    // reply lost to the flaky socket below lands exactly here —
+                    // the first call still ran to completion server-side.
+                    const status = await ad4mClient.agent.status().then(undefined, () => null)
+                    if (status?.isInitialized) {
+                        lastErr = null
+                        break
+                    }
                     lastErr = e
                     console.log(`agent.generate attempt ${attempt}/3 failed, retrying:`, e)
                     await sleep(1000)
@@ -239,9 +248,9 @@ describe("Authentication integration tests", () => {
         before(async () => {
             [apiPort, hcAdminPort, hcAppPort] = await getFreePorts(3);
             registerPorts([apiPort, hcAdminPort, hcAppPort]);
-            if (!fs.existsSync(appDataPath)) {
-                fs.mkdirSync(appDataPath, { recursive: true });
-            }
+            // rmSync with force also clears a dangling symlink, which existsSync reports as missing.
+            fs.rmSync(appDataPath, { recursive: true, force: true });
+            fs.mkdirSync(appDataPath, { recursive: true });
 
             executorProcess = await startExecutor(appDataPath, bootstrapSeedPath,
                 apiPort, hcAdminPort, hcAppPort, false, "123");
@@ -424,8 +433,12 @@ describe("Authentication integration tests", () => {
             let authenticatedAppAd4mClient = new Ad4mClient(baseUrl(apiPort), jwt)
             expect((await authenticatedAppAd4mClient!.agent.status()).isUnlocked).to.be.true;
 
+            // The executor closes the revoked token's socket. The client serves its stored
+            // values until that close arrives, which can be after the admin's reply.
+            const refused = new Promise<string>(resolve => authenticatedAppAd4mClient.onAuthFailed(resolve))
             let oldApps = await adminAd4mClient!.agent.getApps();
             let newApps = await adminAd4mClient!.agent.revokeToken(requestId);
+            expect(await refused).to.include("Unauthorized access");
             // revoking token should not change the number of apps
             expect(newApps.length).to.be.equal(oldApps.length);
             newApps.forEach((app, i) => {
@@ -444,9 +457,9 @@ describe("Authentication integration tests", () => {
         it("requesting a capability toke should trigger a CapabilityRequested exception", async () => {
             let excpetions: EventMap['exception-occurred']['exception'][] = [];
             adminAd4mClient!.on('exception-occurred', ({ exception }) => { excpetions.push(exception) })
-            // Subscription-init delay: the subscription registered with the
-            // callback does not wait for the server, and exceptions are not redelivered.
-            await sleep(1000);
+            // Exceptions are not redelivered. The admin's watch goes out ahead of this call, so the
+            // executor applied it before the other client acts.
+            await adminAd4mClient!.agent.status();
 
             let requestId = await unAuthenticatedAppAd4mClient!.agent.requestCapability({
                 appName: "demo-app",

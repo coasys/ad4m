@@ -1,3 +1,4 @@
+#[cfg(not(target_arch = "wasm32"))]
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -13,6 +14,8 @@ pub enum ApiError {
     NotFound(String),
     NotImplemented(String),
     Internal(String),
+    /// The executor cannot answer yet (its wallet is locked); the caller should retry.
+    Unavailable(String),
 }
 
 #[derive(Serialize)]
@@ -21,6 +24,7 @@ struct ErrorResponse {
     code: u16,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
@@ -30,6 +34,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             ApiError::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg),
             ApiError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+            ApiError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
         };
 
         let body = ErrorResponse {
@@ -47,8 +52,8 @@ impl From<String> for ApiError {
     }
 }
 
-impl From<deno_core::error::AnyError> for ApiError {
-    fn from(e: deno_core::error::AnyError) -> Self {
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
         ApiError::Internal(e.to_string())
     }
 }

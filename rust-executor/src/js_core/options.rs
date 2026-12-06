@@ -43,7 +43,7 @@ pub fn language_main_module_url() -> Url {
 /// misaligns the op registry.
 ///
 /// The wallet extension no longer appears here. It exposed `globalThis.WALLET` — the
-/// node's main private key, keystore export and lock — to every language, which no
+/// main agent's private key, keystore export and lock — to every language, which no
 /// language uses. Languages sign through `signature_service` / `agent_service` instead,
 /// and `agent_service` carries no unlock, lock, reload or profile-write op.
 pub fn ad4m_language_extensions() -> Vec<deno_core::Extension> {
@@ -57,6 +57,14 @@ pub fn ad4m_language_extensions() -> Vec<deno_core::Extension> {
         language_service::init(),
     ]
 }
+
+/// The most V8 heap one language's isolate may use. Past it the isolate is stopped and the
+/// language fails (`JsCore::out_of_memory`), and the executor and the other languages go on.
+/// Without a limit V8 sizes the heap from the machine's memory, and an isolate that reaches
+/// it aborts the whole process. 1 GiB is far above what a language holds in normal use (its
+/// KV store lives in SQLite, not in the heap) and low enough that a few failing languages
+/// cannot take the host's memory.
+pub const LANGUAGE_HEAP_LIMIT: usize = 1024 * 1024 * 1024;
 
 /// Create worker options for language-specific runtimes.
 /// These runtimes have the same Rust service extensions but minimal JS bootstrap.
@@ -86,6 +94,9 @@ pub fn language_worker_options() -> WorkerOptions {
         #[cfg(not(feature = "generate_snapshot"))]
         residual_lazy_js_sources: super::residual_lazy::RESIDUAL_LAZY_JS_SOURCES,
         extensions: ad4m_language_extensions(),
+        create_params: Some(
+            deno_core::v8::Isolate::create_params().heap_limits(0, LANGUAGE_HEAP_LIMIT),
+        ),
         ..Default::default()
     }
 }
@@ -94,7 +105,7 @@ pub fn language_worker_options() -> WorkerOptions {
 mod tests {
     use super::ad4m_language_extensions;
 
-    /// The wallet extension exposed the node's main private key and keystore export to
+    /// The wallet extension exposed the main agent's private key and keystore export to
     /// every language. No language uses it, so the runtime must not register it.
     #[test]
     fn the_language_runtime_does_not_expose_the_wallet() {
@@ -129,11 +140,11 @@ mod tests {
         assert!(signature.contains("object"), "SIGNATURE is {signature}");
     }
 
-    /// `AGENT.unlock` let any language probe the node's passphrase, `AGENT.lock` lock the
-    /// node under a passphrase of its choosing, `AGENT.load` reload the keystore, and
-    /// `AGENT.save_agent_profile` overwrite the node's profile. Signing stays.
+    /// `AGENT.unlock` let any language probe the executor's passphrase, `AGENT.lock` lock the
+    /// executor under a passphrase of its choosing, `AGENT.load` reload the keystore, and
+    /// `AGENT.save_agent_profile` overwrite the main agent's profile. Signing stays.
     #[tokio::test]
-    async fn a_language_runtime_cannot_unlock_lock_reload_or_rewrite_the_node() {
+    async fn a_language_runtime_cannot_unlock_lock_reload_or_rewrite_the_executor() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = crate::languages::language_runtime::LanguageRuntime::new(
             "agent-ops-check".to_string(),
@@ -155,6 +166,56 @@ mod tests {
         assert!(sign.contains("function"), "AGENT.sign is {sign}");
     }
 
+    /// A language's console goes to the executor's log at the level of its method, not to
+    /// stdout: per-poll `console.log` chatter filled the operator's info log.
+    #[tokio::test]
+    async fn a_language_console_logs_at_the_level_of_its_method() {
+        use crate::js_core::utils_extension::CONSOLE_LINES;
+        use log::Level;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::languages::language_runtime::LanguageRuntime::new(
+            "console-check".to_string(),
+            dir.path().to_path_buf(),
+            false,
+        );
+        runtime.init().await.unwrap();
+        runtime
+            .execute(
+                "(() => { console.log('console-check log', { n: 1 }); \
+                 console.debug('console-check debug'); console.info('console-check info'); \
+                 console.warn('console-check warn'); console.error('console-check error'); \
+                 console.trace('console-check trace'); return true; })()",
+            )
+            .await
+            .unwrap();
+        let lines: Vec<(Level, String)> = CONSOLE_LINES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, line)| line.starts_with("console-check"))
+            .cloned()
+            .collect();
+        // A trace (Deno console level 4) is a stack for debugging, not an error.
+        let trace: Vec<Level> = CONSOLE_LINES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, line)| line.starts_with("Trace: console-check trace"))
+            .map(|(level, _)| *level)
+            .collect();
+        assert_eq!(trace, vec![Level::Debug]);
+        assert_eq!(
+            lines,
+            vec![
+                (Level::Debug, "console-check log { n: 1 }".to_string()),
+                (Level::Debug, "console-check debug".to_string()),
+                (Level::Info, "console-check info".to_string()),
+                (Level::Warn, "console-check warn".to_string()),
+                (Level::Error, "console-check error".to_string()),
+            ]
+        );
+    }
+
     /// The legitimate signing path stays: languages sign through signature_service and
     /// act as their agent through agent_service.
     #[test]
@@ -165,5 +226,23 @@ mod tests {
             .collect();
         assert!(names.contains(&"signature_service"), "{names:?}");
         assert!(names.contains(&"agent_service"), "{names:?}");
+    }
+
+    /// deno_core hands every extension's JS to V8 as a one-byte external string, and a debug build
+    /// asserts it is ASCII: one non-ASCII character, even in a comment, panics every language
+    /// runtime a debug test starts. A release build skips the check, so CI does not see it.
+    #[test]
+    fn every_extension_source_is_ascii() {
+        for ext in ad4m_language_extensions() {
+            for file in ext.esm_files.iter().chain(ext.js_files.iter()) {
+                let code = file.load().unwrap();
+                let line = code
+                    .as_str()
+                    .lines()
+                    .position(|line| !line.is_ascii())
+                    .map(|index| index + 1);
+                assert_eq!(line, None, "{} holds a non-ASCII character", file.specifier);
+            }
+        }
     }
 }

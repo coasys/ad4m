@@ -6,10 +6,14 @@ use crate::types::{
     LinkInput, LinkMutations, ModelType,
 };
 
-// Re-export for use in handler files
-pub use crate::agent::capabilities::user_email_from_token;
-
 // ── Agent ──
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AgentsByDidsRequest {
+    pub dids: Vec<String>,
+}
 
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +66,12 @@ pub struct PublicPerspectiveInput {
 #[ts(export)]
 pub struct RequestCapabilityRequest {
     pub auth_info: AuthInfoInput,
+    // The agent the app asks to act as (#1399): a managed user's email or an agent's DID.
+    // Absent: the executor's main agent. (A plain comment: ts-rs copies doc comments into
+    // the generated type with trailing whitespace.)
+    #[serde(default)]
+    #[ts(optional)]
+    pub agent: Option<String>,
 }
 
 #[derive(Deserialize, TS)]
@@ -248,6 +258,23 @@ pub struct ExpressionManyRequest {
     pub urls: Vec<String>,
 }
 
+/// The error `expression.get` fails with, reported per URL by `expression.getMany`.
+#[derive(Serialize, Deserialize, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct ExpressionLookupError {
+    pub code: u16,
+    pub message: String,
+}
+
+/// One `expression.getMany` entry (`null` when `expression.get` returns `null`).
+#[derive(Serialize, Deserialize, TS)]
+#[serde(untagged)]
+#[ts(export)]
+pub enum ExpressionManyEntry {
+    Failed(ExpressionLookupError),
+    Found(crate::types::ExpressionRendered),
+}
+
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -319,12 +346,15 @@ pub struct ExportRequest {
 }
 
 #[derive(Deserialize, TS)]
+#[ts(optional_fields)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ImportRequest {
     #[serde(rename = "type")]
     pub import_type: String,
     pub file_path: String,
+    // Required when `type` is "perspective": the perspective to load into.
+    pub perspective_uuid: Option<String>,
 }
 
 #[derive(Deserialize, TS)]
@@ -413,8 +443,31 @@ pub struct NotificationInput {
     pub trigger: String,
     pub perspective_ids: Vec<String>,
     pub webhook_url: String,
-    pub webhook_auth: String,
-    pub granted: Option<bool>,
+    /// Sent as the bearer credential to `webhookUrl`. Results and events say only
+    /// whether one is set (`hasWebhookAuth`).
+    #[ts(type = "string")]
+    pub webhook_auth: crate::secret::Secret,
+}
+
+/// `NotificationInput` for `runtime.updateNotification`. Clients see only `hasWebhookAuth`,
+/// so the credential is optional here.
+#[derive(Deserialize, TS)]
+#[ts(optional_fields)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationUpdateInput {
+    pub description: String,
+    pub app_name: String,
+    pub app_url: String,
+    pub app_icon_path: Option<String>,
+    pub trigger: String,
+    pub perspective_ids: Vec<String>,
+    pub webhook_url: String,
+    /// Without it the update keeps the stored credential, and fails if `webhookUrl`
+    /// changes too, because a credential goes only to the webhook it was set for. An empty
+    /// string clears it.
+    #[serde(default)]
+    #[ts(as = "Option<String>")]
+    pub webhook_auth: Option<crate::secret::Secret>,
 }
 
 /// Grant/revoke a notification (partial update for grant status only)
@@ -425,29 +478,7 @@ pub struct NotificationGrantRequest {
     pub granted: bool,
 }
 
-// ── SDNA / Commands / Subjects ──
-
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct AddSdnaRequest {
-    pub name: String,
-    pub sdna_code: Option<String>,
-    pub sdna_type: String,
-    pub shacl_json: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct ExecuteCommandsRequest {
-    pub commands: String,
-    pub expression: String,
-    pub parameters: Option<String>,
-    pub batch_id: Option<String>,
-}
+// ── Commands / Subjects ──
 
 // ── Hosting ──
 
@@ -530,15 +561,15 @@ pub struct RunInterpretationRequest {
     #[serde(default)]
     #[ts(optional, type = "any")]
     pub existing_scope: Option<crate::perspectives::model_query::types::Scope>,
-    /// Optional parent-scope target for newly minted instances: when set,
-    /// every base URI the pass CREATES is additionally linked as a child of
-    /// `mintScope.id` via the scope's predicate. Upserts of pre-existing
-    /// instances are NOT linked (would multi-parent unrelated graph state).
-    /// Must be the `Raw` variant of `Scope` (id + predicate). Same semantics
-    /// as `AutoProcessorConfig.mintScope`.
+    /// Parent-scope targets for newly minted instances: every base URI the
+    /// pass CREATES is additionally linked from each scope's `id` via that
+    /// scope's predicate, in the same commit as the record. Upserts of
+    /// pre-existing instances are NOT linked (would multi-parent unrelated
+    /// graph state). Every entry must be the `Raw` variant of `Scope` (id +
+    /// predicate). Same semantics as `AutoProcessorConfig.mintScopes`.
     #[serde(default)]
-    #[ts(optional, type = "any")]
-    pub mint_scope: Option<crate::perspectives::model_query::types::Scope>,
+    #[ts(optional, type = "any[]")]
+    pub mint_scopes: Vec<crate::perspectives::model_query::types::Scope>,
     /// Opt into live observability for this one-shot pass, under an id the
     /// **caller** chooses.
     ///
@@ -665,14 +696,14 @@ pub struct CommitBatchRequest {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct SubscribeQueryRequest {
-    pub query: String,
+pub struct DiscardBatchRequest {
+    pub batch_id: String,
 }
 
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct KeepAliveQueryRequest {
+pub struct ResyncSubscriptionRequest {
     pub subscription_id: String,
 }
 
@@ -681,17 +712,6 @@ pub struct KeepAliveQueryRequest {
 #[ts(export)]
 pub struct DisposeQueryRequest {
     pub subscription_id: String,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct CreateSubjectRequest {
-    pub subject_class: String,
-    pub expression_address: String,
-    pub initial_values: Option<String>,
-    pub batch_id: Option<String>,
 }
 
 #[derive(Deserialize, TS)]

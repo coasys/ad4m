@@ -1,0 +1,1109 @@
+# `did:scid:coasys:1` — format 1 of the Coasys key log
+
+Status: draft for review.
+Reference implementation: `ad4m-identity-core` on `ad4m-hash-chain`. Test vectors:
+`ad4m-identity-core/vectors/*.json`. Every build of the core (native, `wasm32`, with and
+without features) must give the answers the vectors hold.
+
+The spec has three parts, each binding a different party:
+
+- **Part A — Format** (sections 1–12) is normative for every verifier and resolver: the
+  identifier, the events, the hashes and proofs, the replay rules, key validity, resolution of
+  a DID URL and the DID document. A party that implements Part A can verify and resolve any
+  `did:scid:coasys:1` identity without trusting the host it read the log from.
+- **Part B — Host profile** (sections 13–14) is normative for hosts: the HTTPS route a host
+  serves logs on. Which logs a host admits is host policy; a verifier never checks it.
+- **Part C — Wallet profile** (sections 15–17) is informative: how a Coasys wallet derives
+  master keys from the 12 words, the signing domains of the rest of the system, and the
+  sealed messages and records between a person's devices. A verifier of a log needs none of
+  it; it lets wallets and apps interoperate.
+
+The DID method is did:scid (ToIP DID SCID Method Specification, Working Draft 03,
+27 April 2025) with the format code `coasys` and version `1`. Documents and metadata follow
+W3C DID Core v1.0.
+
+# Part A — Format (normative for every verifier)
+
+## 1. Why a new format
+
+An identity here is one person with one master key that several apps may hold, and many device
+keys that the master adds through an offer and a claim. KERI has the rules this needs (a current
+key and a committed next key, so the current key alone cannot rotate), and did:webvh has the
+encoding the web already reads (JCS, SHA-256 multihash in base58btc, multikeys, Data Integrity
+proofs). Neither format carries both: KERI's encodings are its own, and did:webvh has no
+device keys added by offer and no committed next key held by the words alone. `coasys/1` is
+KERI's rules in did:webvh's encoding, with no witnesses, no consensus and no service endpoints.
+
+## 2. Identifier and encodings
+
+| Item | Encoding |
+|---|---|
+| Identity | `did:scid:coasys:1:<scid>` |
+| SCID, event hash | base58btc of a SHA-256 multihash (`0x12 0x20` + 32 bytes), no multibase prefix (`Qm…`) |
+| Signing key | multikey `z` + base58btc(`0xed 0x01` + 32-byte Ed25519 public key) (`z6Mk…`) |
+| Encryption key | multikey `z` + base58btc(`0xec 0x01` + 32-byte X25519 public key) (`z6LS…`) |
+| Passkey key (reserved) | multikey `0x80 0x24` + 33-byte P-256 key (`zDn…`); format 1 refuses it |
+| Device key as an author | `did:key:<signing multikey>` |
+| Key id | `m<n>` for master key *n*; `d<n>` for device keys, in order of addition, never reused |
+| Verification method | `<did>#<keyId>` |
+| Proof value | `z` + base58btc(64-byte Ed25519 signature) |
+| Salt in a commitment | base58btc of 16 bytes, no multibase prefix |
+
+An encryption key is the canonical u-coordinate of RFC 7748: the top bit of its last byte is
+clear and its little-endian value is below 2^255 − 19. Any other 32 bytes name a point that a
+canonical value also names, so they are no encryption key: not in a log (K9), as a recovery key
+or as the recipient of a seal. One key so has one multikey, and equal texts mean equal keys.
+
+Canonical form: RFC 8785 (JCS) for every object that is hashed or signed. A hashed or signed
+object holds no floating-point number and no integer at or above 2^53.
+
+## 3. Events
+
+A log is a list of JSON objects, one per event, in `seq` order. Every event has exactly these
+members, and no others:
+
+| Member | Type | Meaning |
+|---|---|---|
+| `format` | string | `"coasys/1"` |
+| `scid` | string | the SCID of the log |
+| `seq` | integer | 0 for the first event, then +1 |
+| `prev` | string or null | the hash of the event before; `null` at seq 0 |
+| `op` | string | one of `incept`, `add`, `revoke`, `unlink`, `rotate`, `scope` |
+| *op members* | | below |
+| `proof` | array | Data Integrity proofs; left out only on an unsigned event, never empty |
+
+| `op` | Members | Signed by |
+|---|---|---|
+| `incept` | `kind: "human"`, `master` (signing multikey), `next` (commitment), `add` (one or more device keys, no bot key) | master #0 and each listed device key |
+| `add` | `add` (exactly one device key), `offer` (offer id), `coSig` (the claim co-signature of device linking) | the current master key |
+| `revoke` | `revoke` (one or more device key ids), `since` (integer ms since the epoch; left out when absent) | the current master key |
+| `unlink` | `unlink` (one device key id) | the current master key, or the named key itself |
+| `rotate` | `master` (the revealed key), `salt`, `next` (commitment or `null`), `revoke` (device key ids; left out when empty) | the revealed key |
+| `scope` | `key` (a bot key id), `can`, `expires` | the current master key |
+
+A device key has one of two flat forms, and no other member:
+
+```json
+{ "id": "d1", "sign": "z6Mk…", "enc": "z6LS…" }
+{ "id": "d2", "sign": "z6Mk…", "enc": "z6LS…", "kind": "bot", "can": ["read"], "expires": 1750000000 }
+```
+
+The first is a standing key, valid until an event ends it. The second is a bot key with its
+actions (`read`, `write`, `join`) and its expiry (unix seconds). Only a bot key expires: a
+bot grant is meant to lapse, while a device key's validity over time comes from the log's
+ordered events, never from a reader's clock. A log holds nothing else: no names, device
+models, addresses, endpoints, emails or free text. The private record, kept outside the log,
+holds names. `fold` does not read `offer` or
+`coSig`; the store checks them against the claim (the claim check, listed in
+`identity-store/AGENTS.md`).
+
+## 4. Hashes, the SCID and proofs
+
+- **Event hash**: `multihash_b58(sha256(JCS(event without "proof")))`. A receiver always computes
+  it itself.
+- **SCID** (did:webvh's method): build event #0 with `"scid": "{SCID}"` and no `proof`;
+  `scid = multihash_b58(sha256(JCS(event)))`; put the value into `scid`. Event #0's hash then
+  covers the final value. Every later event repeats it.
+- **Proof** (`eddsa-jcs-2022`): `{ type: "DataIntegrityProof", cryptosuite: "eddsa-jcs-2022",
+  verificationMethod: "<did>#<keyId>", proofPurpose: "assertionMethod", domain: "coasys:kel",
+  proofValue }`. The key signs `sha256(JCS(proof without proofValue)) ‖ sha256(JCS(event without
+  proof))` with Ed25519; the verifier uses strict verification. A proof has no other member.
+- **Next-key commitment**: `next = multihash_b58(sha256(JCS({"key": master_n, "salt":
+  base58btc(salt_n)})))`.
+
+## 5. Replay rules
+
+A verifier replays a log from #0 and refuses the whole log at the first event that breaks a
+rule. Each rule names the error that the reference implementation returns
+(`ChainError` from the hash-chain module, or `ChainError::Policy(FoldError)`).
+
+**Parsing** (an event given as JSON):
+
+- **P1** No floating-point number (`Format(Float)`) and no integer at or above 2^53
+  (`Format(BigInteger)`) anywhere in the event.
+- **P2** `format` is `"coasys/1"` (`Format(Version)`).
+- **P3** `op` is one of the five (`Format(UnknownOp)`); the event holds only the members of section 3
+  for its op (`Format(UnknownField)`); each member has its type (`Format(Missing)`,
+  `Format(Type)`).
+- **P4** A device key holds only `id`, `sign`, `enc`, `kind`, `can`, `expires`
+  (`Format(UnknownField)`); `can` without `kind: "bot"` fails (`CanWithoutBotMark`), and so
+  does `expires` without it (`ExpiresWithoutBotMark`); `kind` is
+  `bot` or absent (`Format(UnsupportedKind)`); a bot key carries `can` and `expires`.
+- **P5** `kind` of an `incept` is `human`; `group` is reserved (`Format(UnsupportedKind)`).
+- **P6** The event serialises back to exactly the JSON it came from: an empty `proof` or an
+  empty `revoke` on `rotate` is left out, never written as `[]` (`Format(NotCanonical)`).
+  Without this, a receiver's hash could differ from the sender's. The event's text is I-JSON
+  (RFC 7493): no object in it names a member twice (`Format(DuplicateMember)`), checked on the
+  text before it is parsed into a value, since a parser keeping the first of two members and one
+  keeping the last would read two different events from the same bytes.
+- **P7** The canonical JSON text of the event (section 4), proofs included, is at most
+  65 536 bytes (`Format(TooLarge)`). `offer`, `coSig` and `can` have no length limit of their
+  own (`salt` has: K13), so this limit stops one signed event from growing without bound.
+
+**Order and links** (the hash-chain module, before any rule below):
+
+- **L1** The log is not empty (`Empty`). Every event has a canonical form (`Malformed`).
+- **L2** #0 has `seq: 0` and `prev: null` (`Seq`, `Malformed`). Each later event has `seq` = the
+  previous + 1 (`Seq`), `prev` = the previous event's hash (`Prev`) and the log's `scid`
+  (`WrongChain`).
+
+**Event #0**:
+
+- **K1** It is an `incept` (`Format(NotIncept)`), and its `scid` is the SCID of section 4
+  (`Format(Scid)`).
+- **K2** `master` is an Ed25519 signing key (`UnsupportedKeyType`); `next` is a SHA-256
+  multihash (`Format(BadHash)`); `add` lists at least one key (`Format(EmptyAdd)`).
+- **K3** No listed key carries the bot mark (`BotInIncept`).
+- **K4** It carries one proof by `m0` and one by each listed key, and no other
+  (`MissingProof`, `BadProof`).
+
+**Every event**:
+
+- **K5** Nothing follows a `rotate` with `next: null` (`Ended`).
+- **K6** `format` is `coasys/1` (`Format(Version)`); an `incept` appears only at #0
+  (`Format(InceptAfterGenesis)`).
+- **K7** Key ids: device keys take `d1`, `d2`, … in order of addition across the whole log
+  (`KeyIdOrder`); masters take `m0`, `m1`, … in order of rotation. No id returns.
+- **K8** One key, one place: a signing multikey appears at most once in a log, as a master or a
+  device key, revoked or not (`DuplicateKey`).
+- **K9** Key types: every `sign` and `master` is an Ed25519 signing multikey, every `enc` an
+  X25519 multikey (section 2) that is not a small-order point (`UnsupportedKeyType`). A full check also
+  refuses an `enc` that any key of the log has held, standing or ended (`DuplicateKey`). Whoever
+  held an ended key may still hold its X25519 secret, so a new reader with that `enc` would let
+  them open every later record. A device that is linked again (a custody service included)
+  makes a new X25519 key for the new link. A log that already shares an `enc` between keys
+  fails a full replay (`DuplicateKey`); only a host that replays its own stored log reads it
+  ("Replay of stored events"). Revoking and linking again adds events and does not remove the
+  event that shares the `enc`, and this specification defines no repair yet. A record write is
+  refused while a standing reader's `enc` is shared.
+- **K10** Proofs: each required signer has exactly one proof naming `<did>#<keyId>`, with
+  `proofPurpose: "assertionMethod"`, domain `coasys:kel` and a valid signature by its key
+  (`MissingProof(id)` when absent, `BadProof(id)` otherwise). A proof by any other key fails
+  (`BadProof`). A device key signs its own identity's log after #0 only to `unlink` itself (K16).
+
+**Per op**:
+
+- **K11** `add` lists exactly one key (`AddNotOne`) and is signed by the current master only.
+- **K12** `revoke` names at least one key (`Format(EmptyRevoke)`), each a device key of this
+  log (`UnknownKey`) that no earlier revoke ended (`RevokedKey`); an unlinked key may be
+  revoked. Signed by the current master. `since`, when present, is an integer below 2^53.
+  The log does not read it (the core reads no clock); a store that appends the event checks it
+  (K17).
+- **K13** `rotate`: `salt` is base58btc of 16 bytes (`Format(BadSalt)`); `master` and `salt`
+  hash to the stored `next` (`NextMismatch`); the revealed key signs as `m<n+1>`; its `revoke`
+  follows K12; `next` is a multihash or `null`.
+- **K14** `scope` names a device key (`UnknownKey`) that no event ended (`RevokedKey`) and that
+  carries the bot mark (`NotABot`); signed by the current master.
+- **K16** `unlink` names one device key of this log (`UnknownKey`: a master key is not one)
+  that no event ended: not revoked (`RevokedKey`), not unlinked (`UnlinkedKey`). It is signed
+  by the current master or by the named key itself, with exactly one proof (K10): a proof by
+  any other key fails. A key that is unlinked signs nothing new; a `scope` of it is refused
+  (`UnlinkedKey`).
+- **K17** The time of a `revoke`'s `since` is the store's, not the event's: the store that
+  appends a `revoke` refuses a `since` later than its own append time of the event, or before
+  its append time of the `add` of any key the event names (there is no other lower bound). Omitted, `since` means the append time of the revoke. `since` is
+  the time from which the person no longer trusts the key; a reader uses it for links it
+  received at or after that time (the executor's link rules), and for a private record the store
+  accepted at or after it (section 17).
+- **K15** A bot scope (in `add` or `scope`) names at least one action (`EmptyScope`), each one of
+  `read`, `write`, `join` (`Format(UnknownAction)`). `expires` is checked only as an integer
+  below 2^53; the core reads no clock.
+
+**Effects**:
+
+- `incept`: master #0 and the listed keys take effect at seq 0; `next` is stored.
+- `add`: the key takes effect at its seq; a bot key's scope is recorded at that seq.
+- `revoke`: each key stops at its seq, unless an `unlink` stopped it earlier.
+- `unlink`: the key stops at its seq: valid below it, as for a revoke.
+- `rotate`: master *n* stops and master *n*+1 starts at its seq; listed keys stop; `next` is
+  replaced. With `next: null` the log ends: every key stops at that seq.
+- `scope`: the bot key's scope is replaced from its seq.
+
+## 6. Key validity
+
+`fold` gives the state after the head: every master and device key with the seq that added it
+and the seq that ended it, the bot scopes per seq, `next`, and `ended`.
+
+- `key_valid_at(k, s)`: `k` (a key id or a signing multikey) was added at or before `s` and not
+  revoked, replaced, unlinked or ended at or before `s`. A key revoked or unlinked at *N* stays
+  valid below *N*.
+- `key_valid_at_time(k, s, t)`: `key_valid_at(k, s)`, and for a bot key `t < expires` of the
+  scope in force at `s`. `t` is the caller's trusted time. For every other key it equals
+  `key_valid_at(k, s)`.
+- The current master is the last master, until the log ends.
+
+## 7. The `coasys:kel` domain
+
+Every signature names its domain and every verifier states the domain it expects. Log events
+sign with the Data Integrity proof of section 4 under `coasys:kel`. A verifier of a log needs
+no other domain: a log proof under any other domain fails (K10), and a signature under
+`coasys:kel` never verifies in another domain. The other domains of the system are listed in
+Part C (section 16).
+
+## 8. Resolution
+
+A DID URL of this format is the DID followed by optional DID parameters and an optional
+fragment: `did:scid:coasys:1:<scid>[?<params>][#<keyId>]`. The resolver reads two
+parameters: `src` (where to look) and `versionId` (which version). The DID itself is the part
+before `?` and `#`; it is what the document's `id` holds, whatever `src` the URL carried.
+
+1. **Sources.** The resolver takes the sources in this order: the `src` of the DID URL, then
+   each `src` the caller supplies, then the resolver's configured hosts. A parameter value is
+   percent-decoded first.
+   - A `src` without a scheme is an HTTPS base URL with its `https://` left out:
+     `store.example` is `https://store.example`, and `store.example:8443/logs` is
+     `https://store.example:8443/logs`. A `src` has a scheme when it starts with an RFC 3986
+     scheme and a `:` that is not followed by a port number (digits, then `/` or the end).
+   - `https:` is the HTTPS base URL as written.
+   - Any other scheme names an adapter (another DID method, a peer-to-peer transport). The
+     resolver uses only the adapters it has; a source with an unsupported scheme is skipped,
+     as if it held no log, and the resolver tries the next one.
+2. **Retrieval over HTTPS.** For an HTTPS base `B` (without a trailing `/`), the resolver
+   requests `GET B/v1/logs/<scid>?from=0`, then pages with `from` = the seq after the last
+   event it received, until a page holds no more events. The response body is a `LogPage`
+   (section 13). `404` means the source holds no log. Any other status, or a body that is not a
+   `LogPage`, means the source gave no valid log. A resolver bounds the pages and bytes it
+   reads from one source.
+3. **Verification.** The resolver folds the events with the rules of section 5, each event
+   parsed as JSON under P1–P7. Event #0 must give the SCID of the DID. Any failure means the
+   source gave no valid log: the resolver skips it and tries the next source. It may stop at
+   the first source that gives a valid log or read further sources for a longer one. Of two
+   valid logs where one is a prefix of the other, it keeps the longer. Two valid logs that
+   differ at one seq are a fork: the resolver keeps the log it held first, whichever is longer,
+   and reports the fork in the DID resolution metadata (`coasys:fork`: the seq and the two
+   event hashes). Both must be valid: the competing event must replay on the prefix below it,
+   proofs included. A different event there that does not is no fork (anyone can write one
+   without a key); the source gave no valid log and is skipped.
+   A source that answers less than the resolver holds (a head below its own, or no log) is no
+   fork by itself: a host restored from a backup does so. Its head is compared with the held
+   log at the head's own seq. The same hash there: the source is behind on the held branch; the
+   resolver keeps its log, records nothing and tries the source again later. Another hash: a
+   head names a hash, not an event, so the resolver reads the source's events up to that seq;
+   one that differs from the held log and replays on the prefix below it is a fork (reported
+   with that seq and the two event hashes). Without such an event the source is skipped as
+   conflicting, and nothing is recorded.
+4. **The DID document.** The resolver derives the DID document (section 9) from the state
+   after the head. With `versionId=<seq>`, it derives it from the state after that seq.
+   DID Core defines `versionId` only as an identifier of a version of the DID document and
+   leaves its form to the method. In this method a version is a seq of the log: version *n*
+   is the DID document of the state after event *n*, so every event makes one version, and
+   versions are ordered as the log is. A
+   `versionId` that is not a decimal integer is `invalidDidUrl`; a seq past the head of the
+   log the resolver holds is `notFound`. A fragment `#<keyId>` dereferences the verification
+   method with that id in the chosen document: `?versionId=4#d3` is `#d3` as of seq 4, which is
+   what a signature anchored at seq 4 needs.
+5. **Metadata.** DID document metadata holds `versionId`, the seq of the version used;
+   `nextVersionId`, the seq after it when the log holds one; and `deactivated`, true when the
+   log has ended (a `rotate` with `next: null`). `deactivated` describes the DID, not the
+   version: an earlier version of an ended log still lists its keys, with `deactivated: true`.
+   DID Core makes `versionId` and `nextVersionId` strings, so seq 4 is `"4"`. The log holds no
+   time, so the resolver does not support `versionTime` and refuses it with `invalidDidUrl`;
+   `created` and `updated` are absent for the same reason. A host's `appendedAt` is the host's
+   claim, not part of the verifiable history.
+6. **What a host can do.** A host can withhold events or serve an older head, signed or not (a
+   signed head proves the host held it, not that it is the latest, section 13). It cannot forge
+   an event: every event carries proofs by keys the state before it names, and event #0 hashes to
+   the SCID in the DID. The resolver must not trust a host for anything except the bytes it
+   returns, and checks every byte itself.
+
+## 9. DID document
+
+The DID document of a log at seq *s* is a pure function of the state after *s* and of the
+`src` list the resolver's caller gives, which fills only `alsoKnownAs`. It reads no clock: a bot scope's expiry is a property of its verification method, never a filter, and a
+verifier compares it with its own trusted time (`key_valid_at_time`, section 6). The
+reference is `ad4m_identity_core::did_document`.
+
+| Log item at *s* | DID document | Why |
+|---|---|---|
+| Standing device key `dN` valid at *s* (`key_valid_at`) | `verificationMethod` `#dN`: `Multikey`, `publicKeyMultibase` = its `sign`. Listed in `authentication` and `assertionMethod` | devices sign as the person: links, records, logins |
+| Bot key valid at *s* | `verificationMethod` `#dN` with `"coasys:bot": {"can": […], "expires": …}`, the scope in force at *s*. Listed only in `capabilityInvocation`, never in `authentication` or `assertionMethod` | a bot acts within a scope, not as the person: a generic verifier must not take a bot's statement as the person's |
+| The `enc` key of each standing key | `verificationMethod` `#dN-enc`: `Multikey`, `publicKeyMultibase` = its `enc`. Listed in `keyAgreement` | where messages to the person are sealed. A bot's `enc` key is absent: a bot has no inbox, and a message to the person must not reach one |
+| A key revoked, replaced, unlinked or ended at or before *s* | absent | a document describes one state; a document of an earlier version lists it |
+| Masters `mN` | absent | masters control the log, not the subject's statements; the log never lets them sign for the person |
+| Next-key commitment | absent | a log parameter, not a key |
+| Ended log | no verification methods, every relationship empty; metadata `deactivated: true` | DID Core's deactivation |
+| `id`, `controller`, each method's `controller` | the DID | self-controlled |
+| `alsoKnownAs` | the DID URLs with `src` the caller gives (other hosts of this DID) | where else to look |
+
+A content signature by the person (a link, a record, a login) is valid only under a device key.
+A master key signs log events and offers only, so a verifier that finds the signer of content
+must not accept a master key (`KeyState::device_key_id_of`, not `key_id_of`).
+
+Methods are listed in key order (`d1`, `d2`, …, by number), each key's signing method before
+its `-enc` method. Method ids are relative DID URLs (`#d1`), resolved against `id`. The
+JSON-LD form has `@context` first, then `id`, `controller`, `verificationMethod`,
+`authentication`, `assertionMethod`, `keyAgreement`, `capabilityInvocation` (each written even
+when empty) and `alsoKnownAs` (left out when empty). A method has `id`, `type`, `controller`,
+`publicKeyMultibase`, then `coasys:bot` on a bot key.
+
+Example: the log of `vectors/log.json` at `versionId=3` (`vectors/document.json`):
+
+```json
+{
+  "@context": [
+    "https://www.w3.org/ns/did/v1",
+    "https://w3id.org/security/multikey/v1",
+    "https://coasys.id/ns/did-scid-coasys/v1"
+  ],
+  "id": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
+  "controller": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
+  "verificationMethod": [
+    {
+      "id": "#d1",
+      "type": "Multikey",
+      "controller": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
+      "publicKeyMultibase": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
+    },
+    {
+      "id": "#d1-enc",
+      "type": "Multikey",
+      "controller": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
+      "publicKeyMultibase": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz"
+    },
+    {
+      "id": "#d3",
+      "type": "Multikey",
+      "controller": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
+      "publicKeyMultibase": "z6Mkmu4QQQajcBEcm7r2iumaUyNZ45t5tUuojTUUSzdX3kYr",
+      "coasys:bot": { "can": ["read"], "expires": 1900000000 }
+    }
+  ],
+  "authentication": ["#d1"],
+  "assertionMethod": ["#d1"],
+  "keyAgreement": ["#d1-enc"],
+  "capabilityInvocation": ["#d3"],
+  "alsoKnownAs": [
+    "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c?src=store.example"
+  ]
+}
+```
+
+Its metadata: `{"versionId": "3", "nextVersionId": "4", "deactivated": true}` (the log of
+the vectors ends at seq 6).
+
+The context `https://coasys.id/ns/did-scid-coasys/v1` defines the extension property. The
+identity site serves the file `docs-src/identity/did-scid-coasys-v1.jsonld` of the AD4M
+repository, unchanged, at that URL (media type `application/ld+json`):
+
+```json
+{
+  "@context": {
+    "@version": 1.1,
+    "@protected": true,
+    "coasys": "https://coasys.id/ns/did-scid-coasys/v1#",
+    "coasys:bot": {
+      "@id": "coasys:bot",
+      "@context": {
+        "@protected": true,
+        "can": { "@id": "coasys:can", "@container": "@set" },
+        "expires": {
+          "@id": "coasys:expires",
+          "@type": "http://www.w3.org/2001/XMLSchema#integer"
+        }
+      }
+    }
+  }
+}
+```
+
+`coasys:bot` is a bot key's scope: `can` (actions from `read`, `write`, `join`) and `expires`
+(unix seconds, the IRI `coasys:expires`). No other method carries an expiry.
+
+## 10. Where `src` goes
+
+Signed or long-lived data carries the bare DID, never `src`: log events, proofs, link anchors,
+agent records, expressions. A `src` there would disclose one host choice in every copy of the
+data and freeze it in signed bytes, so a later move of the log would leave stale hints that
+nobody can correct. A DID URL with `src` is for telling a reader where to look: a shared link,
+a QR code, a profile card, the `alsoKnownAs` of the DID document. A resolver that gets a bare
+DID uses its caller's sources and its configured hosts.
+
+### Anchors
+
+A content anchor is one integer that a signed piece of content (an agent record, a link)
+carries with its signature: the seq of the signer's identity log that the signer knew when it
+signed. It places the signature at a position in the log, so revocation is checked without
+clocks.
+
+- A signature by a device key `k` of identity X, anchored at seq `s`, holds only when X's log
+  lists `k` and `key_valid_at(k, s)` (section 6). A key revoked or unlinked at *N* signs
+  nothing valid anchored at or after *N*; content anchored below *N* stays valid.
+- An anchor past the head of the log the verifier holds is refused.
+- The signer picks the anchor, so the anchor alone cannot stop a holder of a revoked key from
+  backdating new content to a seq below *N*. A host that admits signed content can order
+  arrivals, as host policy (section 14): when the content arrives it also checks `k` listed
+  and valid at the head of the log it holds, and refuses the content otherwise, whatever
+  anchor it names. The Coasys identity store does so for agent records. A revoked key so
+  cannot backdate new content past such a host; readers check at the anchor and may rely on
+  its admission for arrival order. Admission never changes whether a signature holds.
+- A reader that first sees a signature after the key's revocation, anchored before it, and
+  did not get it through such a host, may flag it. That is the reader's policy; the signature
+  holds.
+
+The anchor carries no DID, key id or hash. The identity is known from the content: a record is
+keyed by its did:scid, and a link's author key maps to its identity through a key lookup that
+the verifier confirms against the log (a key enters a log only with its own co-signature). The
+key id is read from the log, which lists the signing key. A hash would only tell forked
+branches apart, and a fork is only detected, never resolved (sections 8 and 11): the store
+keeps the branch it held, and a fork by the current master freezes the identity there until a
+`rotate` (section 14), so a hash would add bytes to every record and link and enable no check.
+
+The anchor is not a parameter of the signer's `did:key`. A `did:key` has one fixed DID
+document, so a version of it means nothing, and the `did:key` method defines no DID parameters.
+The anchor is a version of the identity's log. As a DID URL it is
+`did:scid:coasys:1:<scid>?versionId=<s>#<keyId>`: the signing key's verification method in the
+DID document at version *s* (section 8). That is the DID URL a W3C Data Integrity proof names
+in `verificationMethod`, so a system that verifies signatures by DID URL gets the same check.
+Content carries only the integer, inside the signed bytes. A verifier or an exporter derives the
+DID URL from the identity, the anchor and the key id that the log lists for the signing key.
+
+## 11. Security and privacy
+
+- A store can withhold events but cannot add one: every event carries proofs by keys the state
+  before it names. A verifier re-checks everything a store serves.
+- Forks (two valid events at one seq) are detected, never resolved, by the hash-chain module;
+  a shorter peer log never truncates a held one, and is no fork unless it holds a valid
+  different event at a seq both hold.
+- Only the words make master *n*+1, so whoever holds master *n* cannot rotate alone.
+- `fold` refuses unknown fields so that no personal data enters a log by accident. `offer` and
+  `coSig` are opaque to `fold`.
+- Revocation burns a key for good. Rule K8 refuses a key that the log ever held, revoked or
+  not, so a revoked key can never return to this identity. A host that requires one key per
+  identity (section 14) also refuses it in every other log, so it can never speak for another
+  identity there either.
+- The match code (6 base32 characters, 30 bits) is for a person comparing two screens, not an
+  authentication against grinding: someone who could claim an offer could try device keys
+  offline until one shows the code the person expects. What keeps a stranger's key out of a
+  link is the offer secret, which only the offer string or the sealed ticket carries, the
+  single claim an offer takes, and, for a scanned device string, the offer bound to that
+  device's key; the match code catches a claim by another device than the one in front of
+  the person.
+- The core reads no clock. Expiries are compared with the caller's trusted time. The window a
+  host accepts for a new `expires` is host policy (section 14).
+- A generic DID Core verifier ignores `coasys:bot`. Bot keys sit outside `authentication` and
+  `assertionMethod`, so such a verifier never takes a bot's signature as the person's, and
+  every key it does use is valid without a clock.
+- A `src` fetched from untrusted data is a request to an address someone else chose. A
+  resolver on a server limits it (HTTPS only, public addresses only, no redirect to another
+  host).
+- A key lookup (section 13, "Key lookup") is a hint, never proof. A host that answers "this
+  signing key belongs to `did:scid:coasys:1:<scid>`" may be wrong or hostile. A resolver that
+  uses the answer resolves that DID's log and accepts the answer only when the log lists the
+  key.
+- A log listing a key does not prove that the key's holder agreed. An `incept` carries a
+  signature by every key it lists (rule K4), so replay proves their consent. An `add` is
+  signed by the master key only: its `coSig` covers the claim, which holds the offer secret and
+  a private hint that never enter the log, so replay cannot check it (`fold` does not read it,
+  section 3). Only the host that admitted the `add` checked the claim (section 14). So a
+  controller can write a log that replays correctly and lists another person's device key. A
+  resolver therefore takes a key lookup only from a host whose admission it trusts (one that
+  checks each claim and holds every key in one log), and confirms the answer against the log.
+  For the same reason, a verifier that maps a signing key to a person reads that person's log
+  from such a host: a log fetched from any other `src` can show the person's keys, but does not
+  prove that a key it lists speaks for that person.
+
+## 12. Test vectors
+
+| File | Holds |
+|---|---|
+| `log.json` | a valid log with every op and every key life: events, SCID, DID, hashes, the folded state, `key_valid_at` and `key_valid_at_time` for every key, seq and two times |
+| `fold.json` | one invalid log per rule with the pinned error `{code, reason, format}`; in `textCases` the events are JSON text (a duplicate member name, P6) |
+| `proofs.json` | every proof of `log.json` with its proof config, config hash, signing input and event hash; a tampered body, a wrong key, another domain |
+| `commitment.json` | entropy, words, seed, masters 0–3 with path, key, salt and commitment, and the recovery public key |
+| `pow.json` | proofs at 8, 12 and 16 bits for the SCID of `log.json`, with their hashes |
+| `domains.json` | the registry and the labels; one domain-field signature per domain, which verifies only under its own domain; the refused names |
+| `link.json` | device linking: the offer commit, the claim and offer signing bytes, the match code, the offer and device strings, and the `add` events that spend a claim |
+| `document.json` | the log of `log.json` with a fixed `alsoKnownAs`, the DID document and metadata at the head and after every seq, and a version past the head refused (`VersionPastHead`) |
+| `devices.json` | section 17: a pre-join address and its hash input, an inbox payload and its signing bytes, an HPKE seal with fixed keys and RNG stream, a pre-join read, a private record sealed to two device keys and a recovery key (not to the log's bot key) with its AAD, its signing bytes, the recovery key's attestation bytes and a store receipt with its envelope hash input and signing bytes, and a request body |
+
+The vectors are regenerated by
+`AD4M_IDENTITY_WRITE_VECTORS=1 cargo test -p ad4m-identity-core --all-features --test vectors_fresh`;
+a changed hash in `log.json` or `proofs.json` is a format change.
+
+# Part B — Host profile (normative for hosts)
+
+A host stores logs and answers resolution requests. A host that serves logs over HTTPS follows
+section 13. A host may also answer key lookups (section 13, "Key lookup"). Everything else it
+offers (appending, signed heads, feeds) is outside this profile.
+
+## 13. Retrieval over HTTPS
+
+```
+GET /v1/logs/<scid>?from=<n>
+  200 application/json   LogPage
+  404                    the host holds no log for <scid>
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=31536000, immutable   a full page that ends below the head
+  Cache-Control: public, max-age=10                    the page that holds the head
+```
+
+- `LogPage` is a JSON object with at least these members:
+  - `events`: at most 256 events from seq `n`, in seq order, each exactly as appended. A `from`
+    past the head gives an empty `events`.
+  - `head`: the host's head `{scid, seq, hash, …}`. A host may sign it (the Coasys identity
+    store signs it under `coasys:head` with `time`, `store` and `sig`); a resolver that does
+    not trust the host's key reads it only as a hint of how far to page. A signed head proves
+    authenticity, not freshness: its `time` is when the host stored that head, not when it was
+    read, so a host (or anyone replaying its answer) can serve an older signed head, and with
+    the prefix of the log it covers it verifies as well as the current one. A reader that
+    trusts the key learns that the host held at least that log, never that the log ends there;
+    it reads over an authenticated channel (HTTPS) and never takes a head below one it holds. A
+    signed head below the reader's, over the event the reader holds at that seq, shows the host
+    behind (restored from a backup, or not caught up), not a fork (section 8, step 3).
+  - `appendedAt`: one unix time per event, when the host stored it. It is the host's claim
+    and no part of the verifiable history.
+
+  A host may add members; a resolver ignores members it does not know.
+- The route allows cross-origin reads, so a browser resolves with no server of its own.
+- A full page (256 events) that ends below the head never changes, because a host never
+  replaces a stored event: it may be cached as immutable. The page that holds the head changes
+  with every append and is cached briefly.
+
+### Key lookup (optional)
+
+A device signs as its `did:key`. A reader that holds only that key finds the person through a
+host's key index:
+
+```
+GET /v1/keys/<signing multikey>?wait=<0..8>
+  200 application/json   { did, keyId, … }   the DID whose log lists the key, and its id there
+  404                    the host knows no log that lists the key
+```
+
+- The answer is a hint (section 11). A resolver asks only a host whose admission it trusts,
+  and confirms the answer against the named DID's log.
+- A host that requires one key per identity (section 14) gives one answer per key. A host that
+  does not may know several logs for one key, and then answers none (`404`), so a lookup never
+  picks between identities.
+- `wait` holds the request open up to that many seconds for a key that is not listed yet, so a
+  device that just claimed an offer learns its identity as soon as the `add` lands.
+
+## 14. Admission (host policy)
+
+Which logs and events a host accepts is host policy. A verifier never checks it, and a host may
+choose otherwise without breaking verification. A host re-runs `fold` on every append. The
+Coasys identity store adds these checks:
+
+- **One key per identity.** A host may require that a signing key appears in at most one log
+  it holds (rule K8 already holds within one log). Revoked keys count: a log that ever listed
+  the key keeps it, so a revoked key can never enter another log on that host.
+- **Signers valid at the head.** The store takes an agent record only when its signing key is
+  valid at the head of the log it holds when the record arrives (section 10, anchors).
+- **Expiry window.** The store refuses a bot scope's `expires` in the past or more than 400
+  days ahead.
+- **Forks by the current master freeze.** An append whose event sits at a seq the store holds,
+  differs from the stored event and replays on the events before it is a fork (section 11).
+  The store keeps a fork as evidence with the competing event, one per signing master (a
+  further competing event by a master that already has a recorded fork is answered with that
+  fork), answers it with the fork, and serves the log it held. The identity is frozen only
+  while the competing event's signing master is the current master at the head of the held
+  log; a competing `rotate` is signed by the master it names, so it freezes once the held log
+  rotates onto that master, until a further `rotate`. A fork signed by a master the held
+  log has rotated away from (at the fork's seq or later) freezes nothing: rotation is the remedy
+  for a stolen master, and a retired master must not be able to lock the identity out. While
+  frozen the store takes no signed request and one kind of append only: a `rotate`, which the
+  committed next key signs (a holder of the current master alone cannot). Once it is appended
+  the competing event's signer is no longer current, so the freeze ends by the same rule. The
+  store derives the freeze from the recorded fork and the held log; it stores no flag. Against
+  someone who holds the 12 words (the recovery secret, and so the committed next key) a freeze
+  lasts only until they append that `rotate` themselves; this is inherent to pre-rotation, where
+  whoever holds the next key is the owner as far as the log can tell.
+- **Length cap.** The store holds at most 16 384 events per log (seqs 0 to 16 383), the most
+  the executor's resolver reads (64 pages of 256 events, section 13), and refuses an append
+  whose last event would lie past it (`400 log-full`). A log that reaches the cap can take no
+  further event, a `rotate` included.
+- **Per-log budget.** Events differ a hundredfold in the state they add (a `scope` may name its
+  actions any number of times within the event size limit), so the length cap does not bound
+  what a log costs a host to hold or replay. The budget (default 16 MiB, configurable; a log
+  of 16 384 rotations takes under 7 MB) has two bounds on the replayed state of the log in
+  memory: its live part, the state without the records of keys revoked at the head (device
+  keys revoked, masters replaced by a `rotate`), may take at most the budget, and the whole
+  state, revoked keys included, at most twice it. The store refuses an append after which
+  either bound would be passed, and stores none of the append's events (`400 log-too-large`).
+  A log that reaches the budget may still take an event small enough to fit. Revoking keys
+  frees the live part: someone holding a stolen master can pad the live part to the budget,
+  and once the owner rotates and revokes the keys that padded it, the owner appends again, up
+  to the whole bound. A log stolen and padded twice can reach the whole bound and then takes
+  no event but a `rotate`. A `rotate` is never refused by the budget: an append whose events are
+  all `rotate`s is not measured. Rotation is the recovery from a stolen master, and someone
+  holding the current master could otherwise pad the log up to the budget and lock the
+  owner's `rotate` out. A `rotate` adds one master key to the state, and the length cap
+  bounds how many there are. An append with any other event is measured, a `rotate` in it
+  included, so a wallet sends a recovery `rotate` on its own.
+- **Replay of stored events.** A host checks every event in full (`fold`, every proof) before
+  it stores it. When it replays a log from its own storage, it may leave out checks that only
+  refuse an event: the proofs' signatures (which proofs an event carries is still checked), the
+  duplicate-key checks (a signing key, a master on `rotate`: K8; an `enc`: K9) and the
+  small-order check of K9. A stored event passed them when the host took it, or was taken
+  before the host applied the check, and the log must stay readable to its owner. Every other
+  rule runs, the key encodings (section 2) included, and the state is the same. This trusts the
+  host's own storage only; events from anyone else are always checked in full.
+- **Signed before read.** Before it replays a stored log for an append, the store checks the
+  first event's proof against the key that signs at its seq, from its key index at the head
+  (the master current there; for a `rotate`, the key the stored next-key commitment names).
+  Someone without a master key of the log cannot make the store replay it.
+- **Proof of work for a log with no vouching note**, below.
+
+### Proof of work for a log with no vouching note
+
+A 16-byte `nonce` such that `sha256("coasys:pow" ‖ scid ‖ nonce)` has at least `bits` leading
+zero bits, with `scid` as its UTF-8 text. On the wire: `{ "nonce": base58btc(16 bytes), "bits" }`;
+the store checks against its own `bits` (or `previousBits` for 10 minutes after a change),
+never the proof's. The proof binds to the SCID, which covers master #0, the commitment and every
+listed key, so one proof admits one log.
+
+# Part C — Wallet profile (informative)
+
+A verifier needs none of this part. It fixes how Coasys wallets make keys and what the rest
+of the system signs, so that wallets and apps interoperate.
+
+## 15. The words and master keys
+
+- 12 BIP-39 English words (128 bits of entropy); the BIP-39 seed with an empty passphrase.
+- Master key *n*: SLIP-0010 Ed25519 at the hardened path `m/7133'/0'/n'` (provisional until
+  this spec is accepted).
+- `salt_n = HKDF-SHA256(ikm = seed, salt = "coasys/1", info = "next-salt/" ‖ n)[0..16]`, with *n*
+  in decimal ASCII (`next-salt/1`).
+- #0 commits to master 1 with `salt_1`; the rotation to master *n* reveals master *n* and
+  `salt_n` and commits to master *n*+1 with `salt_{n+1}`. The words alone reproduce every
+  commitment; no device stores the next key or its salt.
+- The private record's recovery key: `HKDF-SHA256(ikm = seed, salt = "coasys/1", info =
+  "record-recovery")`, 32 bytes, as an X25519 secret, so the words alone recover the private
+  record.
+- Device keys and their X25519 keys come from random bytes, never from the words.
+
+## 16. Other signing domains
+
+Every domain other than `coasys:kel` (section 7) signs `JCS(value + {"domain": domain})` with
+Ed25519 (the value is an object without a `domain` member). The registry is
+`ad4m_identity_core::domain::SIGNING_DOMAINS`:
+`coasys:kel`, `coasys:link`, `coasys:agent-record`, `coasys:store-request`, `coasys:head`,
+`coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:pause`, `coasys:inbox`, `coasys:inbox-read`,
+`coasys:private-record`, `coasys:recovery-key`, `coasys:record-receipt`, `coasys:session`, `coasys:account`, `coasys:room-key`, `coasys:bot-grant`. These labels enter a hash or a key
+derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
+`coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:wrap:1`, `coasys:auth:1`,
+`coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`
+prefix: `coasys:offer` (the offer commit) and `coasys:inbox` (the inbox seal, section 17).
+
+## 17. The device inbox, the private record and the request box
+
+Messages between a person's own devices, kept by a host beside the log and never in it. A host
+keeps only ciphertext and the outer fields named here, except a request body, which is signed
+and unencrypted; every receiver checks the inner signature against its own copy of the log.
+
+**Seals.** One construction for every sealed value: HPKE (RFC 9180) base mode, single shot,
+DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD. A sealed text is
+`base64url(enc ‖ ciphertext)` without padding (32-byte encapsulated key, then the ciphertext
+with its 16-byte tag). The recipient is an X25519 key: a device key's `enc` in the log (for a
+desktop computer whose custody service may keep the master key, an X25519 key the custody service
+makes for that link, never one an earlier key of the log held (K9); for any other executor's key, the Montgomery form of its Ed25519 key), or the recovery key
+(section 15). A sender refuses a recipient that is not an encryption key of section 2: HPKE
+binds the recipient's bytes, so its holder could not open a seal to another encoding of it.
+
+**Inbox addresses.** Before a device joins, its device string gives the pre-join address
+`base58btc(sha256(JCS({"domain": "coasys:inbox-address", "r": r, "sign": sign})))` (raw digest), written
+`pre:<address>`; after, the device's key id: `<scid>/<keyId>`. A key with the bot mark has no
+inbox. The device string's `r` (16 random bytes) is the secret that the QR code carries from the
+device to the holder that scans it: it enters the pre-join seal (below) and, on this path, the match code
+both devices show (`match_input` adds `"r"`; vector `link.json` `matchDeviceString`), and a
+device never sends it to a host.
+
+**Inbox payloads.** The plaintext of a message is `JCS(InboxPayload)`:
+
+```
+InboxPayload { to, body, sentAt, by: {keyId, kelSeq, kelHash}, sig }
+body = { type: "offer-ticket", store, scid, offerId, s, signedOffer }
+     | { type: "master", did, index, secret }          // secret: base58btc of the 32-byte Ed25519 secret
+sig  = a master key over signing_bytes("coasys:inbox", {to, body, sentAt, by})
+```
+
+It is sealed to the receiving key with `info = "coasys:inbox" ‖ 0x00 ‖ address` (the address
+text above) for a joined inbox, and `info = "coasys:inbox" ‖ 0x00 ‖ "pre:" address ‖ 0x00 ‖ r`
+for a pre-join inbox, so a message sealed for one inbox does not open at another, and only a
+sender that has the device string's `r` (the holder that scanned it, not the host nor anyone who
+saw only the address or the device key) makes a pre-join message that opens. The receiver accepts
+it only when `to` is its own signing key; `by.keyId` names a master key of the identity that is
+valid at `by.kelSeq`, a position its log holds with hash `by.kelHash`; and the signature
+verifies. An offer ticket's `signedOffer` must verify against the log at the head, name the
+ticket's offer, be signed by the same master key, be bound to `to`, and commit to `s`. A
+`master` body's `secret` must be the key `masters[index]` of the log of `did`; when `index` is
+not the current master the message is stale: the device acknowledges it and drops it. A payload
+has no single-use mark, so a host can deliver an exact copy again and, while its master is
+current and `sentAt` is recent enough, the copy passes these checks: a device acts on a message
+idempotently. A payload signed at a `by.kelSeq` past the receiver's log head cannot be judged
+yet (the receiver's copy of the log is behind): the receiver leaves the message in the inbox,
+reads the log again and judges it then. This holds until the payload's time to live ends.
+
+Each body kind has a time to live: 86 400 s (24 hours) for `master`, the one secret the inbox
+carries that does not expire by itself, and 30 days for `offer-ticket`. A sender writes the
+message with that `ttl` (below), and the receiver refuses a payload whose `sentAt` plus its
+kind's time to live is before its own clock, whatever the host kept.
+
+**Pre-join reads.** A device whose key is in no log yet reads its pre-join inbox with
+`PreInboxAuth { address, sign, store, method, path, nonce, expires, sig }`, `sig` by `sign`
+over `signing_bytes("coasys:inbox-read", every field but sig)`. It carries no `r`, so a host
+cannot check that `address` is the pre-join address of `sign`: it keeps each pre-join message
+under the key its writer's offer is bound to (`bind.sign`) and serves and acknowledges to a
+reader only the messages bound to the reader's `sign`. `store` is the `did:key` of the host's store key, as in a signed store
+request: a host refuses a read signed for another store (`403 store`), so a read cannot be
+replayed to a second host. A host checks the store, the method, the path (without the query),
+`expires` (at most 5 minutes ahead) and that the nonce is new.
+
+**Spent nonces.** A signed store request or pre-join read whose checks pass, the nonce's included,
+spends its nonce, whatever the host then answers: a write refused for room, rate or version, an
+acknowledgement of a message that is not there (`404`). The refused request changes nothing else,
+and a host refuses the same nonce for 10 minutes (`403 signer`), so a client signs again to retry.
+
+**Inbox reads.** A host answers a read with messages in a rising `seq` order after the
+`after` cursor (query, not signed), within a 4 MiB serialized page and with at least one
+message. The reader acknowledges what it handled and continues from the last `seq` until a page
+is empty.
+
+**Inbox room.** A host keeps sealed texts of at most 8 KiB that are base64url without padding
+and decode to more than 48 bytes (the encapsulated key and the tag), `400` otherwise. A write is `{sealed, ttl?}` (a
+pre-join write adds `bind`), `ttl` in whole seconds, at least 1 (`400`). A joined inbox holds at
+most 16 messages, each for `ttl` and at most 30 days (30 days with no `ttl`). A pre-join message
+lives until its offer leaves `open` (at most 5 minutes), or for a shorter `ttl`. A pre-join address holds at most 2 messages per writing identity, and one offer backs
+at most 2 pre-join messages over every address. The room at an address is counted per identity
+because any identity with an open offer bound to the device key may write there: the holder
+that scanned the device string delivers its ticket while its offer is open, whatever another
+identity that learned the string writes (such a write does not open without `r`). The
+room is counted per offer as well because an offer binds only the device key `sign`, while the
+address also depends on `r`, which the host never sees: one offer could otherwise back 2 messages at each of many
+addresses. An identity holds at most 5 open offers, so it holds at most 10 pre-join messages
+(80 KiB) at a time over every address; one address holds 2 per identity with an open offer
+bound to its key.
+
+**The private details record.** `SealedRecord { version, wrapped, keyHash, recoveryKey?,
+recoveryAttestation?, nonce, ciphertext, signer, sig }`. The record (`PrivateRecord { devices, wordsCheckedAt, pendingRevocations,
+safeguards }`, no other field: person settings stay per device) is encrypted with
+XChaCha20-Poly1305 under a fresh 32-byte record key for every version, nonce 24 bytes
+(base58btc), `aad = JCS({"scid": scid, "version": version, "recoveryKey": recoveryKey or
+null, "keyHash": keyHash})`, ciphertext in base64url. `keyHash` is the hash (section 4) of the
+32-byte record key: a reader refuses a wrap that holds any other key, so a writer cannot wrap
+different keys to different readers and give them different plaintexts under one envelope (the
+cipher's tag does not commit to its key). The writer signs the whole envelope: `signer` is its key id,
+a device key without the bot mark valid at the head or the current master, and `sig` (base58btc
+multibase) is that key over `signing_bytes("coasys:private-record", {scid, version, wrapped,
+keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer})`, an absent `recoveryKey` or
+`recoveryAttestation` as `null`. A host checks the signature against the log at its head before
+it keeps a write: anyone can seal to the log's public keys, so an unsigned or wrongly signed
+envelope, or one by a key revoked, replaced or with the bot mark, is refused. A host also
+refuses an envelope with no reader (no wrap and no recovery key), a ciphertext of 16 bytes or
+less, a wrap that does not decode to 80 bytes (32-byte key, 32-byte record key, 16-byte tag), a
+reader's key (the recovery key included) that is also the `enc` of another key the log has ever
+held, standing or ended (the holder of that key could open the record), and
+one whose canonical JSON exceeds the 64 KiB event limit: a record with many devices can be
+too large to seal (`too-large`).
+
+When a host keeps a write it signs a receipt with its store key, the key that signs its heads:
+`RecordReceipt { scid, version, envelope, seq, kelHash, time, store, sig }`, where `envelope` is the hash
+(section 4) of `JCS({scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce,
+ciphertext, signer, sig})` (the signed envelope with its signature), `seq` is the log's head
+the host checked the write against, `kelHash` is the hash of the log's event at `seq`, `time` is the host's clock when it accepted the write (unix
+seconds), `store` is the `did:key` of the store key, and `sig` (base58btc multibase) is that key
+over `signing_bytes("coasys:record-receipt", {scid, version, envelope, seq, kelHash, time, store})`. The host keeps the receipt beside the record, answers a write with
+`{version, receipt}` and a read with `{record, receipt}`. A reader checks, before it uses any
+field, that the receipt names this identity, the record's version and this envelope, that a
+store key it trusts for heads signed it, that its log has reached `seq` (else it reads
+the log first) and that its log's event at `seq` has the hash `kelHash` (else the store admitted
+the write on another branch of the log, and the reader refuses it); then that the envelope's `signer` was a device key without the bot mark or the
+master key valid at `seq`, and signed it, and that no `revoke` of a writing device key names a
+`since` (K17, in ms) with `floor(since / 1000) <= time`: from `since` on the person does not
+trust the key, so what the host accepted from it then does not count. A `revoke` that omits
+`since` adds nothing here, and a master key has none. So a record a device wrote before its revocation, or
+the old master before a rotation, still opens for every reader the record is wrapped to; a key
+revoked at or before `seq` does not count. A new write is always checked at the head, so a
+revoked key cannot write again by naming an old seq: the host names the seq. The receipt is a
+statement by the store about when it admitted a record that is not in the log, so it extends
+the trust a reader already gives the store for heads: a dishonest trusted store could sign an
+older `seq` and `time` for a fresh envelope signed by a key revoked since. A reader limits this
+with the highest receipt `seq` it has accepted for the record: when the `signer` is not a writer
+at the reader's head (revoked, unlinked, replaced, or a rotated master) and the receipt's `seq`
+is below that mark, the reader refuses the record. A reader with no mark, or with a mark at or
+below the signed `seq`, cannot tell such a receipt from a true one.
+
+The recovery key needs the master's authority, since a device key can sign an envelope:
+`recoveryAttestation = {keyId, n, sig}` is present exactly when `recoveryKey` is, and `sig` is master
+key `keyId` over `signing_bytes("coasys:recovery-key", {scid, recoveryKey, keyId, n})`. `n` is the
+master's counter: each new attestation by one master takes a higher `n` than the last (the first
+is 1). A reader keeps the highest `n` it has accepted per identity and master, and refuses a record
+whose attestation by that master has a lower one, so a host cannot put an earlier recovery key of
+the same master back. A copy of an attestation keeps its `n`. A recovery
+key counts only while `keyId` is the log's current master and the signature verifies. A host
+refuses a write whose attestation does not (`400 attestation`). A device-signed write copies the
+stored record's counting recovery key and attestation unchanged, or carries none when it has
+none (`400 recovery-key`). Only a master-signed write installs, replaces or drops it, so a
+device cannot put back a key the master replaced. After a rotation the old master's attestation
+no longer counts. A host refuses a write that carries it. A device writer drops the recovery key
+until the new master attests it again. A reader still opens a record written before the
+rotation (its receipt names a seq where the writer was valid), but does not trust its recovery
+key. A reader refuses outright a record whose attestation no master of the log signed. So a
+rotation is followed promptly by a master-signed write that attests the recovery key with the
+new master and rewraps the record to the log's readers at the new head; until then the words
+still open the stored record, but no writer copies its recovery key. The record
+key is sealed (above) with `info = "coasys:record" ‖ 0x00 ‖ scid` to the `enc` key of every
+device key valid at the head without the bot mark (`wrapped[keyId]`), and to `recoveryKey` when
+set (`wrapped["recovery"]`). A writer reads the `enc` keys from the log. A later version is not
+sealed to a device key the log has revoked. It is still sealed to the recovery key when one
+counts. `version` rises by one with each write (a host refuses any
+other than the stored version plus one; with no record stored the version is 0, so the first write
+is version 1; a write of the envelope the host already holds, a retry after a lost response, is
+answered `200` with the stored receipt); a reader refuses a version lower than one it has read. A host can serve back an
+older version with its valid receipt, so the high-water marks are the reader's own state: per
+identity a reader keeps a `Seen`: the highest version and receipt `seq` it has accepted and the
+highest attestation `n` per master. `open_record`, and `decrypt_record` for a record key unwrapped
+elsewhere, take it: they refuse a lower version, a lower `n` of the same master, and a writer the
+log's head no longer lets write under a receipt `seq` below the accepted one, and they raise the
+marks only when the record opens. The core functions store none: the client library keeps each
+identity's `Seen` in its vault and writes over no record that falls below the marks, a refused
+writer's included. A record write also refuses a log that does not hold what the app used the
+master key at or signed with it (below, "The holder's side"): such a log could seal the record
+key to a device revoked since. The check runs after the write's last read and right before the
+put, so a revoke that another flow of the app makes while the write waits is not missed. A receipt past the head of the log read makes the library read
+the log once more before it judges the writer. It also raises them from its own write, to the version, the receipt `seq` and
+the attestation `n`, so a receipt backdated under that `seq` is refused with no read in between.
+It does so only when the answer proves the write: it names the version written, and its receipt
+passes the reader's checks above for the envelope written (the answer to `identity.recordPut`
+carries the envelope's `sig`, which the executor made). Any other answer is an error and raises no
+mark.
+
+When the newest version's writer is refused (a `since` at or before its receipt's `time`), no
+reader uses it. A writer still writes the version after it: the host keeps only the newest
+version and takes only that one plus one, so the record would take no write again. The writer
+builds that version on content it trusts and takes nothing from the refused one. A writer that
+keeps no record content starts from an empty record that lists its own device, and carries the
+recovery key and attestation that count (a device-signed write must copy them). With no record
+stored, such a writer starts the first version in the same way, from a record that lists its own
+device.
+
+A device entry's `holdsMaster` is `false`, `"offered"` or
+`true`; a pending revocation's `reason` is `left-host` or `account-deleted`. A device entry's
+`operator` is absent, `null` or a bare `did:scid`, never a DID URL: a writer seals no record
+with another value, and a reader refuses to open one.
+
+**The request box.** A device key without the bot mark posts `{body, expires}` with `body`
+`{kind: "send-master"}` or `{kind: "confirm-revoke", keyIds, rotate}`; `expires` lies at most 7
+days ahead. A poster sends the post as `JCS({body, expires})`, the bytes its signed store
+request's `bodyHash` covers; a host refuses any other bytes (`400 canonical`), even when they
+hash to the `bodyHash`, so the hash a reader computes is the poster's. The host keeps the post
+with the signed store request it came with, so a reader checks the poster itself
+(`verify_posted` in the core): the request names the identity, `POST /v1/requests/<scid>`,
+the poster's key id as `keyId` and the hash of `JCS({body, expires})` as `bodyHash`; its
+`kelSeq` and `kelHash` name a position of the reader's log (a reader whose log has not
+reached `kelSeq` reads the log first); the poster is a device key without the bot mark valid
+at `kelSeq` and at the reader's head, so a request of a key revoked since does not count, as
+the host drops it with the revocation; and its `coasys:store-request` signature verifies. The
+store request's own `expires` and `store` are not read. A host keeps at most 16 open requests
+per identity and 4 per posting key, so one device key cannot fill the box and keep the
+identity's other device keys out. A request changes no key and no log event by itself.
+
+**Write limits.** Offer opens (section 12), inbox writes, record writes and request posts of one
+identity share a token bucket: 10 writes at once, then one per 60 seconds. Inside it each writing
+key has its own bucket of 6, refilled one per 120 seconds, so one key cannot drain the identity's
+bucket and keep the master and the other devices from writing. A write takes a token from both;
+with either empty a host answers `429 {"scope": "identity"}` with `Retry-After`. A refused write
+takes none. A host may set other numbers: a key's share is 6/10 of the burst (at least 1) at half
+the refill rate.
+
+**An executor as a device.** An AD4M executor is a device whose key is its wallet key. It
+reads its joined inbox when it starts, when its wallet unlocks, when its key joins an
+identity, and every 15 minutes, one read at a time. It reads a pre-join inbox only while a
+device string it showed is valid (until `exp`, five minutes), at most once a second; showing
+a new string, `identity.endPrepared`, `identity.acceptJoin` or a claim that needs no accept
+ends the read. A claim held for accept (below) does not end it.
+
+- A master key is the only body a joined inbox carries. An executor started without the
+  custody channel (a server, a host) keeps no master key: it deletes each message of its
+  joined inbox unopened and logs an error. Its claims never say `canKeepMaster`.
+- On an executor with the custody channel (the desktop app's) whose claim carried the custody
+  service's `enc` (`prepareDevice {enc}`, or `claimOffer` with `enc`), the device key's `enc` in the
+  log is an X25519 key the custody service made for that link (a new one for every link: K9
+  refuses an `enc` the log has held), so the executor cannot open a joined message
+  and never tries. It leaves each message at the host and tells the operator on its machine of
+  a new one once (`inbox-message {id}`, never a body). Its custody service then calls
+  `identity.inboxSealed`, which answers each joined message as the host holds it, oldest first:
+  `{id, sealed, scid, keyId, storedAt, expires}`. The custody service opens each with its own
+  key, checks it against its copy of the log as above, stores a current master key and drops
+  a stale one. A message stays until the custody service acknowledges it
+  (`identity.inboxAck`, which on such an executor only the custody credential may call). Only
+  the custody credential (which only the
+  custody service holds) on a loopback listener of an executor started with
+  `--custody-channel` gets this answer. The custody service hands the executor that
+  credential as the first line of its stdin at start, and the executor keeps it in memory
+  only: never in its environment or on its command line, which other processes of the user
+  can read (`/proc/<pid>/environ`), as can the admin credential, which reads host files. An
+  executor with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set refuses to
+  start, and so does one given a custody credential shorter than 32 bytes. A network listener
+  answers the custody credential as any wrong token. The admin credential, an app,
+  a device-key login and an operator without a credential are refused (403
+  `no-custody-channel`). The executor never opens a master key sealed to the custody service's
+  key, so a master key a holder sends after the join is never in the executor's memory. A
+  desktop linked before its log listed the custody service's key cannot open what was sealed
+  to its old key: it is revoked and linked again.
+- A master key in a pre-join inbox is dropped: a master key never travels before the device
+  joined. A valid offer ticket is claimed under the executor's first-link rule (a record
+  naming another identity refuses it; so does no record, except on a desktop's first run: an
+  executor with the custody channel, no record and no identity may claim any offer, and records
+  an identity as operator, `FirstRun`, only when its main agent joins it: the holder confirmed
+  the match code, the add listing the device key is in the log and the operator on this
+  machine accepted the claim; until then it may claim again, for the same or another
+  identity), with `canKeepMaster` and the custody service's key as the claim's `enc` exactly
+  when the custody service showed the device string with that key (`identity.prepareDevice
+  {enc}`, the custody credential only); otherwise with the wallet's key and without
+  `canKeepMaster`. Only a
+  claim made shows the device string, the identity and the match code (`link-ticket`). The
+  ticket is deleted either way; one whose log cannot be read now, or whose claim failed with a
+  rate limit or an unavailable store, waits for the next read.
+- Anyone who sees the device string can deliver a ticket, so a first-run claim is held:
+  `link-ticket` and `identity.claimOffer` answer `needsAccept: true`, and
+  `identity.joinStatus` answers `awaiting-accept` (the main agent is not bound, no record is
+  written) while the claim is claimed or spent and not accepted. The person at the computer
+  compares the identity and the match code and calls `identity.acceptJoin {offerId}` →
+  `{accepted: true}`, before or after the holder confirms; the next `joinStatus` that reads
+  `spent` binds the main agent and records `FirstRun`. A claim that sets no operator record
+  (the record already names the identity) has `needsAccept: false` and binds on `spent`
+  without accept. So that a ticket from someone else who saw the device string does not stop
+  the person's own, the read goes on after a held claim, with at most 3 of its claims held at
+  once: each is announced with its own match code, and further tickets wait at the host until
+  a held claim is cancelled or its offer ends unspent. `acceptJoin` ends the read and cancels
+  every other held claim the executor's reads made. One claim is accepted at a time:
+  `acceptJoin` answers 409 `another-accepted`, naming the offer, while an accepted claim's
+  offer is not `expired`, `cancelled`, `superseded`, `contested` or gone at the store (also
+  when the store cannot answer), until `cancelJoin` cancels that claim. An accepted claim
+  whose offer the store reports ended is cancelled at that check, so it never binds, even if
+  the store later serves its offer as `spent`. A held claim whose
+  identity the main agent joined already cannot be cancelled: when that identity is not the
+  accepted claim's, `acceptJoin` answers 409 `already-joined`. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
+  it never binds, even if the holder confirms later, `joinStatus` answers `cancelled`, and a
+  later accept is refused (409 `cancelled`). Both calls are the operator's on this machine
+  (Operator, local only: an app, a network listener and a device-key login get 403), the
+  custody credential included; both repeat as no-ops. 404 when the executor holds no claim
+  on the offer (for `acceptJoin`: none awaiting accept); `cancelJoin` after the claim bound
+  answers 409 `already-joined`. The executor does not tell the store of a cancel: the
+  holder's add may still land in the log, listing a device key that never speaks for the
+  identity until the holder revokes it.
+- The decision on a claim holds on every path. A repeated `identity.claimOffer` (or ticket)
+  for the same offer keeps the claim as it is: it answers `needsAccept` as the claim stands,
+  a cancelled claim is refused (409 `cancelled`) and the offer named for another identity
+  is refused (409 `offer-conflict`), both before the store is asked. `identity.publish` of
+  the holder's add (or its replay after a 409) binds the main agent only as `joinStatus`
+  would: the add names the offer it spent, and while this executor's claim on that offer is
+  held or cancelled the head is answered but nothing is bound; an accepted first-run claim
+  binds and records `FirstRun` in one write. A key the main agent's own incept lists, and
+  the refresh of an identity it already speaks for, bind as before.
+- The executor never opens the private record. It passes the record and request-box calls
+  with a store request the caller signed with the master key, or signs one with its own key
+  (always for a post). These calls speak for the device, so for the main agent only the
+  operator and the custody service may make them, never an app; a managed user makes them
+  for their own agent. The desktop's custody service opens the record key of its device's
+  entry of `wrapped` with its own X25519 key when the log lists that key for the device. Where
+  the log lists the executor's own `enc` key (a device that may not keep the master key), the
+  operator there may have the executor open the record key of its own entry of `wrapped`
+  (`identity.unwrapRecordKey`, local only). The app decrypts the record with that key after
+  it verified the envelope's signature and the recovery key's attestation against the log.
+  That app's writes are its device's: it seals
+  the envelope naming the device key as `signer` with an empty `sig`, and the executor signs
+  it with the device key before the put (it refuses an unsigned envelope naming any other
+  key). A device write copies the recovery key and its attestation that still count, unchanged.
+
+**The holder's side.** An app that holds the current master key:
+
+- *Uses the master key only on a log that is not behind.* The log it reads comes from an
+  executor that may be a host's, which can serve an older, valid prefix in which a key revoked
+  since still stands, and, holding a device key, can add an event of its own after that prefix
+  (that key's `unlink` of itself) so that it is as long as the log with the revoke. The app
+  keeps, per identity, a mark: the seq and event hash of the highest log head it was served or
+  published for a use of the master key. It does not use the key on a log whose head is below
+  the mark's seq, or whose event at that seq has another hash. Before it publishes an event the
+  master key signed, it keeps that event, which counts the same way until a served log holds it
+  at its seq: an answer that is lost does not lower the mark. The keep is a compare-and-set:
+  when another flow of the app already kept or marked another event at that seq or past it (the
+  kept event chosen for replacement excepted), the keep is refused and nothing is published.
+  Raising the mark is a compare-and-set too: when the mark already holds another hash at that
+  seq, or when a higher head's log does not hold the mark, it does not change, and the app
+  does not use the key (this stops a `revoke` or `unlink` as well).
+  Apps or devices with separate stores are not covered: there the store takes one event per
+  seq. A served log that ends under the
+  kept event's seq gets it published again first, unless a publish of it was answered with a
+  refusal of the event itself (400). The app records that with the kept event and does not send
+  it again: the store takes later some of what it refused once (a `since` ahead of its clock),
+  and the refused event would then take the seq of the one the person signs instead. It stays
+  kept, since the refusal comes from the executor and does not prove the event never landed.
+  When the app cannot read that record, it does not send the kept event either; the event
+  stays kept.
+  The kept event cannot land when it was refused so, when the executor refuses that publish for
+  good, or when the served log holds another event at its seq (a
+  device's `unlink` of itself, or another holder of the master key, was first; the event hash
+  leaves out the proof, so a device's `unlink` of itself is the same event as a kept `unlink`
+  of its key, which then counts as shown). Then a kept event with nothing left to do is
+  forgotten: an `add` (it ends no key), a `revoke` whose every key the served log already
+  revokes (the log takes one `revoke` per key, so the kept one could never land, and its
+  `since` goes with it), and an `unlink` whose key is no longer valid at the served head. A
+  key's `unlink` of itself does not make a kept `revoke` of it done: a `revoke` also ends what
+  the key signed after `since`. Any other kept `revoke` or `unlink` may be replaced only by one
+  the master key signs on the served head that ends every key it has left to end, at least as far
+  (a key the log already revokes is not named again; an `unlink` does not replace a `revoke`, and
+  a `revoke` without `since` does not replace one with a `since`); until then the key stays unused on that log. The mark
+  has no such exit. The app forgets a kept event only after the served log passed these checks
+  and the mark was raised to its head, and it forgets only that event, named by its seq and
+  hash: a publish answer that arrives late leaves a newer kept event. No signature by the
+  master key follows a wait without these checks made again. A broken app store never stops the app from ending a key: a `revoke` or
+  `unlink` is signed and published also when the app cannot keep the event, raise the mark or
+  read either, since whatever head it is built on it only ends keys. Everything that hands out
+  trust (an offer and its ticket, list requests, an `add`, the master key to a device) is
+  refused then. An app that has not used the key has no such mark, and a
+  revocation made elsewhere is unknown to it until it is served. A revocation that races a push
+  cannot be closed beyond the `since` rule (K17).
+- *Links with the holder scanning.* It reads a device string, refuses one past its `exp` or
+  naming another host, opens an offer bound to the string's `sign`, and puts the offer ticket,
+  signed by the master key and sealed to the string's `enc`, at the string's pre-join address
+  with `bind {scid, offerId, sign, r}`. Then it waits for the claim and confirms with the match
+  code as for any link.
+- *Gives the master key to a device that keeps it*, only to a device key valid at the head
+  that the log lets keep it: a standing key of the `incept`, or a standing key whose `add`
+  carries a co-signature over a claim that said `canKeepMaster: true` (the co-signature covers
+  the flag, so the log proves it; at a link, only on a `device` offer). A key the log does not
+  list, or a revoked one, gets nothing. The offer's kind counts only at the link: an `add`
+  that spent a `node` offer, whose claim said `canKeepMaster` (an executor with the custody
+  channel claimed it), lets the key keep the master key, so a later yes of the person (sending
+  it, or answering its `send-master` request) gives the master key to that node device. That
+  is by design: the device's co-signature said its custody service may keep it, and each send
+  is the holder's own decision. The record's device kind decides nothing here: any
+  linked device can write the record, so its kind is shown to people and grants nothing. After
+  the `add`, the master key seals itself into a `master` body, signed by itself, to the `enc` key the log
+  lists for the device key, and writes it to the device's joined inbox. Before the write the
+  app keeps the push on a retry list of its own; it forgets it once the host takes it, or when
+  the host refuses it for good, or when the device key has left the log. Every failure before
+  the write (the log, the app's own store, a master key that is not the log's current one, an
+  expired unlock) keeps it on the list. The app retries what is left at each start and unlock.
+  A key goes only to a device the record lists: before each send the app makes sure of that,
+  and sends nothing when it cannot. The holder marks the device `holdsMaster: "offered"`; the
+  device marks itself `true` once its vault keeps the key, and acknowledges the message only
+  after the record says so, so a failed write is made on a later take. An `"offered"` never replaces
+  `true`: the holder writes it only on a version where the device's entry is not `true`, and
+  checks again on every newer version it reads after a stale one, so a device that took the
+  key before the holder's write landed stays `true`. At a first link the device's entry
+  (`false`) is written before the push, so a device that takes the key at once finds its
+  entry to mark; that write too never replaces an entry that says `true`.
+- *Delivers at least once.* A push whose answer was lost stays on the retry list and is put
+  again, so a device may find the same master key in two messages; a request answered whose
+  delete failed stays in the box and may be answered again. Both sides act idempotently: a
+  device keeps a master key it already keeps without change, writes no record that says
+  `true` already, and acknowledges each message,
+  and the holder refuses a `confirm-revoke` naming a key no longer valid at the head before
+  it signs anything.
+- *Writes the record* by reading the newest version, applying its own changes (a device's
+  entry, a name, `holdsMaster`, a pending revocation), dropping the entries of keys no
+  longer valid at the head and the pending revocations of keys that are revoked (an `unlink`
+  leaves a pending revocation), sealing the result as the next version to every reader of the
+  log, and writing it. When the host answers a stale version, or that the readers changed, it
+  reads and merges again. The holder writes after each link and each revocation.
+- *Answers the request box* only on the person's yes, after checking that the device named
+  posted the request (its signed store request, by that device key at a position the log
+  holds, covers `JCS({body, expires})`) and that it still holds (not past `expires`; a
+  `confirm-revoke` names keys valid at the head): `send-master` as above, `confirm-revoke` with a
+  `revoke` signed by the master key (one with `rotate` needs the 12 words). It then deletes the
+  request with a store request the master key signs. A deletion that fails (an unlock that
+  expired by then signs none) does not undo the answer: the app reports both, and the request
+  stays in the box.

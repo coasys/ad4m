@@ -7,15 +7,14 @@ use ts_rs::TS;
 
 use crate::agent::capabilities::*;
 use crate::languages::LanguageController;
+use crate::logging::span;
 use crate::types::*;
 
+use super::guards::Guard;
 use super::types::*;
 use super::ws_handler::{HandlerMap, ParamExt, WsRpcError};
 
-async fn list_languages(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_capability(&ctx.capabilities, &LANGUAGE_READ_CAPABILITY)
-        .map_err(|e| WsRpcError::forbidden(e))?;
-
+async fn list_languages(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let filter = params.opt_str("filter");
     let controller = LanguageController::global_instance();
     let refs = controller.get_installed_languages(filter.as_deref()).await;
@@ -41,10 +40,7 @@ async fn list_languages(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     Ok(serde_json::to_value(handles)?)
 }
 
-async fn get_language(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_capability(&ctx.capabilities, &LANGUAGE_READ_CAPABILITY)
-        .map_err(|e| WsRpcError::forbidden(e))?;
-
+async fn get_language(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let address = params.require_str("address")?;
     let controller = LanguageController::global_instance();
 
@@ -93,10 +89,7 @@ async fn get_language(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
     )))
 }
 
-async fn get_language_meta(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_capability(&ctx.capabilities, &LANGUAGE_READ_CAPABILITY)
-        .map_err(|e| WsRpcError::forbidden(e))?;
-
+async fn get_language_meta(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let address = params.require_str("address")?;
     let controller = LanguageController::global_instance();
     let meta = controller
@@ -112,10 +105,10 @@ async fn get_language_meta(params: Value, ctx: Arc<RequestContext>) -> Result<Va
     Ok(serde_json::to_value(meta)?)
 }
 
-async fn get_language_source(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_capability(&ctx.capabilities, &LANGUAGE_READ_CAPABILITY)
-        .map_err(|e| WsRpcError::forbidden(e))?;
-
+async fn get_language_source(
+    params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
     let address = params.require_str("address")?;
     let controller = LanguageController::global_instance();
     let source = controller
@@ -131,10 +124,7 @@ async fn get_language_source(params: Value, ctx: Arc<RequestContext>) -> Result<
     Ok(Value::String(source))
 }
 
-async fn publish_language(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_capability(&ctx.capabilities, &LANGUAGE_CREATE_CAPABILITY)
-        .map_err(|e| WsRpcError::forbidden(e))?;
-
+async fn publish_language(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: PublishLanguageRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
@@ -143,8 +133,9 @@ async fn publish_language(params: Value, ctx: Arc<RequestContext>) -> Result<Val
     let bundle = std::fs::read_to_string(&body.language_path)
         .map_err(|e| WsRpcError::internal(format!("Failed to read language bundle: {}", e)))?;
 
-    let (hash, _bundle_path) = controller
-        .save_language_bundle(&bundle, None)
+    let hash = crate::content_hash::content_hash(&bundle);
+    controller
+        .save_language_bundle(&hash, &bundle, None)
         .map_err(|e| WsRpcError::internal(format!("Failed to save language bundle: {}", e)))?;
 
     let meta = LanguageMeta {
@@ -196,9 +187,7 @@ async fn publish_language(params: Value, ctx: Arc<RequestContext>) -> Result<Val
 }
 
 async fn apply_template(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_capability(&ctx.capabilities, &LANGUAGE_CREATE_CAPABILITY)
-        .map_err(|e| WsRpcError::forbidden(e))?;
-
+    let _total = span("applyTemplate");
     let body: ApplyTemplateRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
@@ -226,11 +215,14 @@ async fn apply_template(params: Value, ctx: Arc<RequestContext>) -> Result<Value
 
     let input_name = input.meta.name.clone();
 
-    let (hash, _bundle_path) = controller
-        .save_language_bundle(&input.bundle, None)
+    let saving = span("applyTemplate.saveBundle");
+    let hash = input.meta.address.clone();
+    controller
+        .save_language_bundle(&hash, &input.bundle, None)
         .map_err(|e| {
             WsRpcError::internal(format!("Failed to save templated language bundle: {}", e))
         })?;
+    drop(saving);
 
     let language_language_address = {
         let sys = controller.system_addresses.lock().await;
@@ -242,22 +234,26 @@ async fn apply_template(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     let content = serde_json::to_value(&input)
         .map_err(|e| WsRpcError::internal(format!("Failed to serialize language input: {}", e)))?;
 
-    let agent_context = crate::agent::AgentContext::main_agent();
+    // Users template link languages to create neighbourhoods, so this call stays open to
+    // them. A user session publishes as the user, never as the main agent.
+    let publishing = span("applyTemplate.publish");
     controller
-        .expression_create(&language_language_address, content, &agent_context)
+        .expression_create(&language_language_address, content, &ctx.acts_as())
         .await
         .map_err(|e| WsRpcError::internal(format!("Failed to publish language: {}", e)))?;
+    drop(publishing);
 
-    let bundle_on_disk = crate::utils::languages_directory()
-        .join(&hash)
-        .join("bundle.js");
-    if bundle_on_disk.exists() {
-        if let Err(e) = controller.load_language(bundle_on_disk, false).await {
+    // Loading it starts a runtime and, for a Holochain link language, installs
+    // and joins its app. Nothing here needs it loaded, so the caller gets the
+    // address now; whatever uses the language next (a publish attaching it, a
+    // `language.get`) waits for this install rather than starting another.
+    controller.set_language_name(&hash, &input_name).await;
+    let address = hash.clone();
+    tokio::spawn(async move {
+        if let Err(e) = LanguageController::install_language(address).await {
             log::warn!("Failed to load templated language into runtime: {}", e);
         }
-    }
-
-    controller.set_language_name(&hash, &input_name).await;
+    });
 
     Ok(serde_json::to_value(LanguageRef {
         address: hash,
@@ -265,10 +261,65 @@ async fn apply_template(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     })?)
 }
 
-async fn remove_language(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_capability(&ctx.capabilities, &LANGUAGE_DELETE_CAPABILITY)
-        .map_err(|e| WsRpcError::forbidden(e))?;
+/// `language.applyTemplate` minus the publish: the template data may hold a
+/// secret (an Acorn project passphrase), so nothing is written to the language
+/// language — the templated language is saved and loaded on this machine only.
+async fn apply_template_local(
+    params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let _total = span("applyTemplateLocal");
+    let body: ApplyTemplateRequest = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
+    let controller = LanguageController::global_instance();
+
+    let template_map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&body.template_data)
+            .map_err(|e| WsRpcError::bad_request(format!("Invalid template_data JSON: {}", e)))?;
+
+    let declared_name = template_map
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let address = controller
+        .apply_template_local(&body.source_language_hash, template_map)
+        .await
+        .map_err(|e| match e {
+            crate::languages::error::LanguageError::NotFound { .. } => {
+                WsRpcError::bad_request(e.to_string())
+            }
+            other => WsRpcError::internal(other.to_string()),
+        })?;
+
+    let name = match declared_name {
+        Some(name) => {
+            controller.set_language_name(&address, &name).await;
+            name
+        }
+        None => {
+            let source_name = controller
+                .get_language_name(&body.source_language_hash)
+                .await;
+            if !source_name.is_empty() {
+                source_name
+            } else {
+                // The load cached the templated bundle's own `name` export.
+                let own_name = controller.get_language_name(&address).await;
+                if own_name.is_empty() {
+                    "templated".to_string()
+                } else {
+                    own_name
+                }
+            }
+        }
+    };
+
+    Ok(serde_json::to_value(LanguageRef { address, name })?)
+}
+
+async fn remove_language(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let address = params.require_str("address")?;
     let mut controller = LanguageController::global_instance();
     controller
@@ -279,10 +330,7 @@ async fn remove_language(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     Ok(Value::Bool(true))
 }
 
-async fn write_settings(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_capability(&ctx.capabilities, &LANGUAGE_UPDATE_CAPABILITY)
-        .map_err(|e| WsRpcError::forbidden(e))?;
-
+async fn write_settings(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let address = params.require_str("address")?;
     let body: LanguageSettingsWrapper = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -311,20 +359,40 @@ async fn write_settings(params: Value, ctx: Arc<RequestContext>) -> Result<Value
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
+    // The executor's installed languages, which users read too.
     map.method::<LanguageListParams, Vec<LanguageHandle>>("language.all", list_languages)
-        .read();
+        .read()
+        .guard(Guard::Cap(LANGUAGE_READ_CAPABILITY.clone()));
     map.method::<LanguageAddressParams, LanguageHandle>("language.get", get_language)
-        .read();
+        .read()
+        .guard(Guard::Cap(LANGUAGE_READ_CAPABILITY.clone()));
     map.method::<LanguageAddressParams, LanguageMeta>("language.meta", get_language_meta)
-        .read();
+        .read()
+        .guard(Guard::Cap(LANGUAGE_READ_CAPABILITY.clone()));
     map.method::<LanguageAddressParams, String>("language.source", get_language_source)
-        .read();
+        .read()
+        .guard(Guard::Cap(LANGUAGE_READ_CAPABILITY.clone()));
+    // Reads `languagePath` from any path on the host and publishes the file signed by the
+    // executor's main agent.
     map.method::<PublishLanguageRequest, LanguageMeta>("language.publish", publish_language)
-        .long();
+        .long()
+        .guard(Guard::Executor(LANGUAGE_CREATE_CAPABILITY.clone()));
     map.method::<ApplyTemplateRequest, LanguageRef>("language.applyTemplate", apply_template)
-        .long();
-    map.method::<LanguageAddressParams, bool>("language.remove", remove_language);
-    map.method::<LanguageWriteSettingsParams, bool>("language.writeSettings", write_settings);
+        .long()
+        .guard(Guard::Cap(LANGUAGE_CREATE_CAPABILITY.clone()));
+    // The local twin of applyTemplate: same templating, nothing published, so a
+    // secret in the template data stays on this machine.
+    map.method::<ApplyTemplateRequest, LanguageRef>(
+        "language.applyTemplateLocal",
+        apply_template_local,
+    )
+    .long()
+    .guard(Guard::Cap(LANGUAGE_CREATE_CAPABILITY.clone()));
+    // Installed languages and their settings are shared by every user of the executor.
+    map.method::<LanguageAddressParams, bool>("language.remove", remove_language)
+        .guard(Guard::Executor(LANGUAGE_DELETE_CAPABILITY.clone()));
+    map.method::<LanguageWriteSettingsParams, bool>("language.writeSettings", write_settings)
+        .guard(Guard::Executor(LANGUAGE_UPDATE_CAPABILITY.clone()));
 }
 
 // ── Contracts ──

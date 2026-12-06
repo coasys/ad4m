@@ -27,6 +27,20 @@ const requireCjs = createRequire(path.join(pkgDir, "bundle.test.ts"));
 let bundle: any;
 let bundleSource: string;
 
+/**
+ * The parts of the executor client a live query uses, with `perspective.subscribe` answering
+ * as `subscribe` says.
+ */
+function liveClient(subscribe: () => Promise<unknown>) {
+  return {
+    subscribe: vi.fn(subscribe),
+    onQueryUpdate: vi.fn(() => () => {}),
+    onReconnect: vi.fn(() => () => {}),
+    disposeQuerySubscription: vi.fn(() => Promise.resolve(true)),
+    resyncSubscription: vi.fn(() => Promise.resolve()),
+  };
+}
+
 describe("shipped bundle", () => {
   beforeAll(() => {
     // Build here rather than relying on a prior `npm run build`: a stale dist
@@ -40,23 +54,14 @@ describe("shipped bundle", () => {
     const { WakerSubscriptionManager } = bundle;
     expect(typeof WakerSubscriptionManager).toBe("function");
 
-    const proxy = {
-      initialized: Promise.resolve(),
-      subscribe: vi.fn(() =>
-        Promise.reject(new Error("RPC error 403: main key not found")),
-      ),
-      dispose: vi.fn(),
-      onResult: vi.fn(),
-    };
-
     const manager = new WakerSubscriptionManager({
       perspectiveClient: {
+        ...liveClient(() =>
+          Promise.reject(new Error("RPC error 403: main key not found")),
+        ),
         querySparql: vi.fn(() => Promise.resolve({ results: { bindings: [] } })),
       },
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-      QuerySubscriptionProxy: vi.fn(function () {
-        return proxy;
-      }),
       debounceMs: 10,
       onWake: () => {},
       onPersist: () => {},
@@ -70,7 +75,13 @@ describe("shipped bundle", () => {
         type: "mention",
         perspective: "fake-uuid",
         channel: "",
-        query: "SELECT * FROM link",
+        // What get_mention_waker_config returns.
+        className: "ad4m://TextContent",
+        query: "{}",
+        terms: ["Data", "did:key:zAgent"],
+        did: "did:key:zAgent",
+        mentionClass: "ad4m://Mentioning",
+        mentionQuery: "{}",
       }),
     ).rejects.toThrow(/main key not found/);
 
@@ -81,22 +92,13 @@ describe("shipped bundle", () => {
 
   it("ships a manager that times out a hung handshake and keeps it pending (#1016)", async () => {
     const { WakerSubscriptionManager } = bundle;
-    const proxy = {
-      initialized: Promise.resolve(),
-      // The executor accepted the socket but never answers the subscribe RPC.
-      subscribe: vi.fn(() => new Promise<void>(() => {})),
-      dispose: vi.fn(),
-      onResult: vi.fn(),
-    };
-
     const manager = new WakerSubscriptionManager({
       perspectiveClient: {
+        // The executor accepted the socket but never answers the subscribe RPC.
+        ...liveClient(() => new Promise(() => {})),
         querySparql: vi.fn(() => Promise.resolve({ results: { bindings: [] } })),
       },
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-      QuerySubscriptionProxy: vi.fn(function () {
-        return proxy;
-      }),
       debounceMs: 10,
       subscribeTimeoutMs: 50,
       retryPendingMs: 60_000,
@@ -112,12 +114,56 @@ describe("shipped bundle", () => {
         type: "mention",
         perspective: "fake-uuid",
         channel: "",
-        query: "SELECT * FROM link",
+        // What get_mention_waker_config returns.
+        className: "ad4m://TextContent",
+        query: "{}",
+        terms: ["Data", "did:key:zAgent"],
+        did: "did:key:zAgent",
+        mentionClass: "ad4m://Mentioning",
+        mentionQuery: "{}",
       }),
     ).rejects.toThrow(/timed out after 50ms/);
 
     expect(manager.getActive()).toHaveLength(0);
     expect(manager.getPending().map((s: any) => s.id)).toEqual(["bundle-hang"]);
+    manager.disposeAll();
+  });
+
+  it("ships a manager that opens a class's model query through perspective.subscribe", async () => {
+    // Mention and children subscriptions are model queries over a class
+    // (#1446). A client that dropped the class sent the JSON as SPARQL, which
+    // the executor rejects.
+    const { WakerSubscriptionManager } = bundle;
+    const client = liveClient(() =>
+      Promise.resolve({
+        subscriptionId: "sub-1",
+        revision: 0,
+        result: { instances: [], totalCount: 0 },
+      }),
+    );
+    const manager = new WakerSubscriptionManager({
+      perspectiveClient: client,
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      debounceMs: 10,
+      onWake: () => {},
+      onPersist: () => {},
+    });
+    const queryJson = '{"where":{"id":"test://call"}}';
+    await manager.subscribe({
+      id: "bundle-class",
+      type: "channel-messages",
+      perspective: "perspective-uuid",
+      channel: "test://call",
+      query: queryJson,
+      className: "ad4m://Container",
+    });
+
+    expect(client.subscribe).toHaveBeenCalledWith(
+      "perspective-uuid",
+      { className: "ad4m://Container", queryJson },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(manager.has("bundle-class")).toBe(true);
     manager.disposeAll();
   });
 

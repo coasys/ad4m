@@ -7,7 +7,9 @@ pub mod auth;
 pub mod errors;
 pub mod event_interest;
 pub mod events_ws;
+pub mod guards;
 pub mod internal;
+pub mod metrics;
 pub mod openai_compat;
 pub mod types;
 pub mod ws_rpc;
@@ -16,14 +18,21 @@ pub mod ws_rpc;
 mod tests;
 
 // ── WS-native handler modules ──
+pub mod agent_session_ws;
 pub mod agent_ws;
+pub mod ai_sessions_ws;
 pub mod ai_ws;
+pub mod config_ws;
 pub mod expressions_ws;
 pub mod hosting_ws;
+pub mod identity_ws;
+pub mod key_login_ws;
 pub mod languages_ws;
 pub mod neighbourhoods_ws;
+pub mod perspective_instances_ws;
 pub mod perspectives_ws;
 pub mod runtime_ws;
+pub mod sfu_ws;
 pub mod users_ws;
 pub mod ws_handler;
 
@@ -35,12 +44,13 @@ use axum::{
     http::Method,
     response::Json,
     routing::{get, post},
+    serve::{Listener, ListenerExt, TapIo},
     Extension, Router,
 };
+use axum_server::{accept::NoDelayAcceptor, tls_rustls::RustlsAcceptor};
 use deno_core::error::AnyError;
 use serde_json::json;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -86,19 +96,19 @@ pub fn api_router(state: AppState) -> Router {
             }),
         )
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        // Resource counters in the Prometheus text format, for the operator only
+        .route("/metrics", get(metrics::metrics))
         // Internal platform → executor endpoint (INTERNAL_API_TOKEN auth)
         .route("/internal/shutdown", post(internal::internal_shutdown));
 
-    // Build the WS handler map once at startup
-    let handler_map = Arc::new(ws_handler::build_handler_map());
+    // The WS handler map, shared with the MCP tools that wrap an RPC method.
+    let handler_map = ws_handler::shared_handler_map();
 
     root.nest(
         "/api/v1",
         Router::new()
             // ── WebSocket RPC (primary client transport) ──
             .route("/ws", get(ws_rpc::ws_rpc))
-            // ── WebSocket Events (event stream) ──
-            .route("/ws/events", get(events_ws::events_ws))
             // ── HTTP-only: binary transcription feed (can't go through WS JSON) ──
             .route(
                 "/ai/transcription/feed",
@@ -139,16 +149,29 @@ pub fn listener_router(
             "API on {addr} is reachable from the network and no --admin-credential is set. \
              Callers there without a token can only request a capability, check whether \
              multi-user mode is on and sign up and log in when it is; they are not the operator. Set an admin credential to \
-             administer this node remotely."
+             administer this executor remotely."
         );
     }
     Ok(api_router(state).layer(Extension(reach)))
 }
 
+/// The API's cleartext listener: Nagle's algorithm is off on every connection it accepts
+/// (`send_at_once`).
+pub(crate) type ApiTcpListener = TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)>;
+
+/// Turns Nagle's algorithm off on an accepted connection. The WebSocket writes small frames
+/// back to back (an `events.watch` reply, then the next call's reply); with the algorithm on,
+/// the second waits for the client's delayed ACK of the first, about 40 ms on Linux.
+fn send_at_once(stream: &mut tokio::net::TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        log::warn!("API: could not set TCP_NODELAY on a connection: {e}");
+    }
+}
+
 /// The API's listeners, bound, each with the router marked from its own socket.
 pub(crate) struct ApiListeners {
     /// Cleartext HTTP and WebSocket.
-    pub http: (tokio::net::TcpListener, Router),
+    pub http: (ApiTcpListener, Router),
     /// HTTPS and WSS, when TLS is configured and its port could be bound.
     pub https: Option<(std::net::TcpListener, Router)>,
 }
@@ -194,7 +217,7 @@ pub(crate) async fn bind_api_listeners(
     };
 
     Ok(ApiListeners {
-        http: (listener, app),
+        http: (listener.tap_io(send_at_once), app),
         https,
     })
 }
@@ -207,12 +230,8 @@ pub async fn start_server(config: Ad4mConfig) -> Result<(), AnyError> {
     let port = config
         .port
         .ok_or_else(|| deno_core::anyhow::anyhow!("API port not configured"))?;
-    let admin_credential = config.admin_credential.clone();
-    let auto_permit = config.auto_permit_cap_requests.unwrap_or(false);
-
     let state = AppState {
-        admin_credential,
-        auto_permit_cap_requests: auto_permit,
+        admin_credential: config.admin_credential.clone(),
     };
 
     // A bad certificate or key is not fatal: the API keeps serving on 127.0.0.1,
@@ -256,7 +275,14 @@ pub async fn start_server(config: Ad4mConfig) -> Result<(), AnyError> {
             .as_ref()
             .and(config.tls.as_ref().map(|tls| tls.tls_port)),
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        // Exit 80: a supervisor picks another port and starts the executor again.
+        crate::exit::StartRefused::new(
+            crate::exit::ExitReason::BindFailed,
+            format!("The API cannot listen on port {port}: {e}"),
+        )
+    })?;
 
     // The listeners are bound before these lines. Test harnesses (tests/js startExecutor) take
     // the cleartext "API server starting on" line as the server being ready, so it is logged
@@ -269,8 +295,11 @@ pub async fn start_server(config: Ad4mConfig) -> Result<(), AnyError> {
         );
 
         tokio::spawn(async move {
-            axum_server::from_tcp_rustls(tls_listener, rustls_config)
-                .serve(tls_app.into_make_service())
+            // `NoDelayAcceptor` under TLS: Nagle's algorithm off, as `send_at_once` does
+            // for the cleartext listener.
+            axum_server::from_tcp(tls_listener)
+                .acceptor(RustlsAcceptor::new(rustls_config).acceptor(NoDelayAcceptor::new()))
+                .serve(tls_app.into_make_service_with_connect_info::<SocketAddr>())
                 .await
                 // Same reasoning as the MCP HTTPS listener: the cleartext API
                 // below is bound to 127.0.0.1 because TLS is *configured*, not
@@ -292,7 +321,12 @@ pub async fn start_server(config: Ad4mConfig) -> Result<(), AnyError> {
         listener.local_addr()?
     );
 
-    axum::serve(listener, app.into_make_service()).await?;
+    // The peer address reaches `ws_rpc`: `user.sessionChallenge` budgets by it.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

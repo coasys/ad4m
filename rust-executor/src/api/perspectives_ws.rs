@@ -7,18 +7,25 @@ use std::time::Duration;
 use ts_rs::TS;
 
 use crate::agent::capabilities::*;
-use crate::agent::AgentContext;
-use crate::db::Ad4mDb;
 use crate::helpers::can_access_perspective_with_did;
+use crate::perspectives::flow_instance::refusal::FlowError;
+use crate::perspectives::model_query::QueryClasses;
+use crate::perspectives::perspective_instance::{
+    is_sparql_query, model_query_sends_cursor, result_json, SubscriptionIdTaken,
+    MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED, PROLOG_LIVE_QUERY_UNSUPPORTED,
+};
 use crate::perspectives::{
     add_perspective, get_perspective,
-    perspective_instance::{PerspectiveInstance, SdnaType},
-    remove_perspective, update_perspective,
+    perspective_instance::{PerspectiveInstance, RegisterResult, ShapeSummary},
+    remove_perspective,
+    shacl_parser::SHACLShape,
+    update_perspective_with,
     utils::prolog_resolution_to_string,
 };
 use crate::pubsub::mark_credits_dirty;
 use crate::types::*;
 
+use super::guards::Guard;
 use super::types::*;
 use super::ws_handler::{HandlerMap, NoParams, ParamExt, WsRpcError};
 
@@ -29,7 +36,7 @@ use super::ws_handler::{HandlerMap, NoParams, ParamExt, WsRpcError};
 /// `SharedDb`. Running it directly on the async request thread stalls the
 /// tokio runtime for the whole RPC round-trip. Wrap it in
 /// `spawn_blocking` so only a blocking-pool worker waits on the network.
-async fn get_perspective_or_404(uuid: &str) -> Result<PerspectiveInstance, WsRpcError> {
+pub(crate) async fn get_perspective_or_404(uuid: &str) -> Result<PerspectiveInstance, WsRpcError> {
     if let Some(p) = get_perspective(uuid) {
         return Ok(p);
     }
@@ -39,7 +46,7 @@ async fn get_perspective_or_404(uuid: &str) -> Result<PerspectiveInstance, WsRpc
     if config.db_backend.as_deref() == Some("shared") {
         let uuid_owned = uuid.to_string();
         let rehydrated =
-            tokio::task::spawn_blocking(move || rehydrate_perspective_from_backend(&uuid_owned))
+            crate::rt::spawn_blocking(move || rehydrate_perspective_from_backend(&uuid_owned))
                 .await
                 .map_err(|e| WsRpcError::internal(format!("rehydrate task join: {}", e)))?;
         if let Ok(Some(perspective)) = rehydrated {
@@ -47,10 +54,12 @@ async fn get_perspective_or_404(uuid: &str) -> Result<PerspectiveInstance, WsRpc
         }
     }
 
-    Err(WsRpcError::not_found(format!(
-        "Perspective {} not found",
-        uuid
-    )))
+    Err(perspective_not_found(uuid))
+}
+
+/// What a missing perspective answers, and one the caller may not reach: the same 404.
+fn perspective_not_found(uuid: &str) -> WsRpcError {
+    WsRpcError::not_found(format!("Perspective {} not found", uuid))
 }
 
 /// Fetch perspective metadata from the shared backend, create it locally, and populate links.
@@ -86,11 +95,7 @@ fn rehydrate_perspective_from_backend(uuid: &str) -> Result<Option<PerspectiveIn
     };
 
     // Store in local DB
-    Ad4mDb::global_instance()
-        .lock()
-        .expect("Couldn't get write lock on Ad4mDb")
-        .as_ref()
-        .expect("Ad4mDb not initialized")
+    crate::db_backend::db_backend()
         .add_perspective(&handle)
         .map_err(|e| e.to_string())?;
 
@@ -101,40 +106,54 @@ fn rehydrate_perspective_from_backend(uuid: &str) -> Result<Option<PerspectiveIn
     crate::perspectives::register_perspective(uuid.to_string(), p.clone());
 
     // Start background tasks
-    tokio::task::spawn(p.clone().start_background_tasks());
+    crate::rt::spawn(p.clone().start_background_tasks());
 
     Ok(Some(p))
 }
 
-async fn get_perspective_with_access(
+/// The perspective `uuid` if the session may reach it: the operator every one; a session on
+/// a managed agent those its agent owns; a grant on the main agent the main agent's and the
+/// unowned ones; an anonymous caller none. Missing and not the caller's are both 404 (D6), so
+/// a caller cannot learn which perspectives exist. `Guard::Owns` runs it before every
+/// perspective method's handler.
+pub(crate) async fn get_perspective_with_access(
     uuid: &str,
     ctx: &RequestContext,
 ) -> Result<PerspectiveInstance, WsRpcError> {
     let perspective = get_perspective_or_404(uuid).await?;
 
-    if !ctx.is_admin_credential {
-        let handle = perspective.persisted.lock().await.clone();
-        if !can_access_perspective_with_did(&ctx.user_did, &handle) {
-            return Err(WsRpcError::forbidden(
-                "Access denied: You don't have permission to access this perspective",
-            ));
+    if !ctx.is_operator() {
+        let handle = perspective.persisted.snapshot();
+        if !ctx.session.is_authenticated()
+            || !can_access_perspective_with_did(ctx.user_did(), &handle)
+        {
+            return Err(perspective_not_found(uuid));
         }
     }
 
     Ok(perspective)
 }
 
-fn check_credits(user_email: &Option<String>) -> Result<(), WsRpcError> {
-    let global_free =
-        Ad4mDb::with_global_instance(|db| db.get_free_hosting_enabled()).unwrap_or(true);
+/// Refuses a request (a perspective write, an AI call) whose managed agent's account has no
+/// credits left. `agent_did` is the managed agent the request acts as; a caller without a
+/// managed agent (the main agent, the operator, an app) pays nothing.
+pub(super) fn check_credits(agent_did: Option<&str>) -> Result<(), WsRpcError> {
+    if agent_did.is_none() {
+        return Ok(());
+    }
+    let global_free = crate::db_backend::db_backend()
+        .get_free_hosting_enabled()
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
     if global_free {
         return Ok(());
     }
-    if let Some(ref email) = user_email {
-        let free = Ad4mDb::with_global_instance(|db| db.get_user_free_access(email))
+    if let Some(did) = agent_did {
+        let free = crate::db_backend::db_backend()
+            .get_agent_free_access(did)
             .map_err(|e| WsRpcError::internal(e.to_string()))?;
         if !free {
-            let credits = Ad4mDb::with_global_instance(|db| db.get_user_credits(email))
+            let credits = crate::db_backend::db_backend()
+                .get_agent_credits(did)
                 .map_err(|e| WsRpcError::internal(e.to_string()))?;
             if credits <= 0.0 {
                 return Err(WsRpcError::forbidden("Insufficient compute credits"));
@@ -144,25 +163,31 @@ fn check_credits(user_email: &Option<String>) -> Result<(), WsRpcError> {
     Ok(())
 }
 
-fn reserve_credits(user_email: &Option<String>, amount: f64) -> Result<(), WsRpcError> {
-    let global_free =
-        Ad4mDb::with_global_instance(|db| db.get_free_hosting_enabled()).unwrap_or(true);
+pub(super) fn reserve_credits(agent_did: Option<&str>, amount: f64) -> Result<(), WsRpcError> {
+    if agent_did.is_none() {
+        return Ok(());
+    }
+    let global_free = crate::db_backend::db_backend()
+        .get_free_hosting_enabled()
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
     if global_free {
         return Ok(());
     }
-    if let Some(ref email) = user_email {
-        let free = Ad4mDb::with_global_instance(|db| db.get_user_free_access(email))
+    if let Some(did) = agent_did {
+        let free = crate::db_backend::db_backend()
+            .get_agent_free_access(did)
             .map_err(|e| WsRpcError::internal(e.to_string()))?;
         if !free {
-            Ad4mDb::with_global_instance(|db| db.deduct_user_credits_if_available(email, amount))
+            let email = crate::db_backend::db_backend()
+                .deduct_agent_credits_if_available(did, amount)
                 .map_err(|e| WsRpcError::internal(e.to_string()))?;
-            mark_credits_dirty(email);
+            mark_credits_dirty(&email);
         }
     }
     Ok(())
 }
 
-const DEFAULT_LINK_WRITE: f64 = 0.25;
+pub(super) const DEFAULT_LINK_WRITE: f64 = 0.25;
 
 /// Adapter that implements the harness's `CreditGate` trait against the
 /// per-user credit ledger. Each `check()` (a) refuses if the ledger says
@@ -177,13 +202,13 @@ const DEFAULT_LINK_WRITE: f64 = 0.25;
 /// fire-and-forget deduction that logs on `InsufficientCredits` but
 /// doesn't halt the loop. A pass that ends with zero bases used to be
 /// free regardless of how many completions it burned.
-struct WsHarnessCreditGate {
-    user_email: Option<String>,
+pub(crate) struct WsHarnessCreditGate {
+    agent_did: Option<String>,
 }
 
 impl WsHarnessCreditGate {
-    fn new(user_email: Option<String>) -> Self {
-        Self { user_email }
+    pub(crate) fn new(agent_did: Option<String>) -> Self {
+        Self { agent_did }
     }
 }
 
@@ -192,33 +217,33 @@ impl crate::ai_service::harness::CreditGate for WsHarnessCreditGate {
     async fn check(&self) -> anyhow::Result<()> {
         // Pre-check: cheap "credits > 0" gate. Free hosting / free-access
         // paths short-circuit inside `check_credits`.
-        check_credits(&self.user_email).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        check_credits(self.agent_did.as_deref()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         // Reserve the per-completion opportunity cost. Fire-and-forget
         // wrt success — the ledger deduction happens atomically and any
         // downstream `InsufficientCredits` will fail the NEXT `check`.
-        reserve_credits(&self.user_email, DEFAULT_LINK_WRITE)
+        reserve_credits(self.agent_did.as_deref(), DEFAULT_LINK_WRITE)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok(())
     }
 }
 
-fn parse_link_status(s: Option<&str>) -> LinkStatus {
+/// The `status` of a link write: `shared` or `local` in any casing, `Shared` when absent.
+/// Any other value is refused (400) rather than read as Local: a mistyped status would keep
+/// a link meant for the neighbourhood on this executor, with no error.
+pub(crate) fn parse_link_status(s: Option<&str>) -> Result<LinkStatus, WsRpcError> {
     match s {
-        Some("shared" | "SHARED") => LinkStatus::Shared,
-        Some(_) => LinkStatus::Local,
-        None => LinkStatus::Shared,
+        None => Ok(LinkStatus::Shared),
+        Some(v) if v.eq_ignore_ascii_case("shared") => Ok(LinkStatus::Shared),
+        Some(v) if v.eq_ignore_ascii_case("local") => Ok(LinkStatus::Local),
+        Some(v) => Err(WsRpcError::bad_request(format!(
+            "Unknown link status {v:?}: expected \"shared\" or \"local\" (any casing)"
+        ))),
     }
 }
 
 // ── Handlers ──
 
 async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![WILD_CARD.to_string()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     // In shared mode, rehydrate any backend perspectives not yet loaded
     // locally. Both `DbBackend::list` (network) and
     // `rehydrate_perspective_from_backend` (network + DB writes) are
@@ -227,7 +252,7 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
     // responds. Wrap the whole scan in `spawn_blocking`.
     let config = crate::config::get_global_config();
     if config.db_backend.as_deref() == Some("shared") {
-        tokio::task::spawn_blocking(|| {
+        crate::rt::spawn_blocking(|| {
             let backend = crate::db_backend::db_backend();
             if let Ok(remote_perspectives) = backend.list("shared:platform", "perspectives") {
                 for meta in remote_perspectives {
@@ -247,18 +272,26 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
     let all: Vec<PerspectiveInstance> = crate::perspectives::all_perspectives();
 
     // Admin sees everything; regular users see only their own perspectives
-    if ctx.is_admin_credential {
+    if ctx.is_operator() {
         let mut handles: Vec<PerspectiveHandle> = Vec::new();
         for p in all {
-            handles.push(p.persisted.lock().await.clone());
+            handles.push(p.persisted.snapshot());
         }
         return Ok(serde_json::to_value(handles)?);
     }
 
+    // The guard admitted the caller for holding perspective READ on some pointer; when that
+    // is narrower than `*` — a session scoped to one perspective — the answer narrows to the
+    // pointers it names. `None` is `*`: every perspective, as before.
+    let readable = pointers_covered(&ctx.session.capabilities(), PERSPECTIVE, READ);
     let mut filtered: Vec<PerspectiveHandle> = Vec::new();
     for p in all {
-        let handle = p.persisted.lock().await.clone();
-        if can_access_perspective_with_did(&ctx.user_did, &handle) {
+        let handle = p.persisted.snapshot();
+        if can_access_perspective_with_did(ctx.user_did(), &handle)
+            && readable
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&handle.uuid))
+        {
             filtered.push(handle);
         }
     }
@@ -266,80 +299,54 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
     Ok(serde_json::to_value(filtered)?)
 }
 
+/// The perspective a guarded handler acts on, by its `uuid` param
+/// ([`crate::api::guards::UUID_PARAM`], read as the guard reads it). The method's
+/// `Guard::Owns` has already checked the caller's capability and access, so this only fetches
+/// it: 404 if it went away since (`null` for a method flagged `.or_null()`).
+pub(crate) async fn guarded_perspective(params: &Value) -> Result<PerspectiveInstance, WsRpcError> {
+    get_perspective_or_404(&crate::api::guards::UUID_PARAM.require(&params)?).await
+}
+
 async fn get_perspective_handler(
     params: Value,
-    ctx: Arc<RequestContext>,
+    _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    // Return null (via 404, caught by client) if perspective doesn't exist or user can't access it
-    let perspective = match get_perspective_with_access(&uuid, &ctx).await {
-        Ok(p) => p,
-        Err(e) if e.code == 403 || e.code == 404 => return Ok(Value::Null),
-        Err(e) => return Err(e),
-    };
-    let handle = perspective.persisted.lock().await.clone();
+    let perspective = guarded_perspective(&params).await?;
+    let handle = perspective.persisted.snapshot();
     Ok(serde_json::to_value(handle)?)
 }
 
 async fn get_snapshot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    // Return null if perspective doesn't exist or user can't access it
-    let perspective = match get_perspective_with_access(&uuid, &ctx).await {
-        Ok(p) => p,
-        Err(e) if e.code == 403 || e.code == 404 => return Ok(Value::Null),
-        Err(e) => return Err(e),
-    };
+    let perspective = guarded_perspective(&params).await?;
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let links = perspective
-        .get_links(&LinkQuery {
-            source: None,
-            target: None,
-            predicate: None,
-            from_date: None,
-            until_date: None,
-            limit: None,
-        })
+        .get_links_shown_stopped(
+            &gate.stop(),
+            &LinkQuery {
+                source: None,
+                target: None,
+                predicate: None,
+                from_date: None,
+                until_date: None,
+                limit: None,
+                include_unverified: None,
+            },
+        )
         .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+        .map_err(query_eval_error_ws)?;
     Ok(serde_json::to_value(crate::types::domain::Perspective {
         links,
     })?)
 }
 
-async fn publish_snapshot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let _perspective = get_perspective_with_access(&uuid, &ctx).await?;
+async fn publish_snapshot(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     Err(WsRpcError::not_implemented(
         "publish_snapshot not yet implemented",
     ))
 }
 
 async fn query_links(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
+    let perspective = guarded_perspective(&params).await?;
 
     let query = LinkQuery {
         source: params.opt_str("source"),
@@ -355,23 +362,22 @@ async fn query_links(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             .get("limit")
             .and_then(|v| v.as_i64())
             .map(|v| v as i32),
+        include_unverified: params.get("includeUnverified").and_then(|v| v.as_bool()),
     };
 
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let links = perspective
-        .get_links(&query)
+        .get_links_shown_stopped(&gate.stop(), &query)
         .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+        .map_err(query_eval_error_ws)?;
     Ok(serde_json::to_value(links)?)
 }
 
 async fn create_perspective(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_capability(&ctx.capabilities, &PERSPECTIVE_CREATE_CAPABILITY)
-        .map_err(|e| WsRpcError::forbidden(e))?;
-
     let body: CreatePerspectiveRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let owner_did = ctx.user_did.clone();
+    let owner_did = ctx.user_did().map(str::to_string);
 
     let handle = if let Some(owner) = &owner_did {
         PerspectiveHandle::new_with_owner(body.name.clone(), owner.clone())
@@ -388,64 +394,42 @@ async fn create_perspective(params: Value, ctx: Arc<RequestContext>) -> Result<V
 
 async fn update_perspective_handler(
     params: Value,
-    ctx: Arc<RequestContext>,
+    _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     let body: UpdatePerspectiveRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let mut handle = perspective.persisted.lock().await.clone();
-    handle.name = Some(body.name);
-    update_perspective(&handle)
+    let perspective = guarded_perspective(&params).await?;
+    let handle = update_perspective_with(&perspective.uuid, |h| h.name = Some(body.name))
         .await
         .map_err(|e| WsRpcError::internal(e))?;
 
     Ok(serde_json::to_value(handle)?)
 }
 
-async fn delete_perspective(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_delete_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let _perspective = get_perspective_with_access(&uuid, &ctx).await?;
+async fn delete_perspective(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let uuid = crate::api::guards::UUID_PARAM.require(&params)?;
     remove_perspective(&uuid).await;
     Ok(Value::Bool(true))
 }
 
 async fn add_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    check_credits(&ctx.user_email)?;
+    check_credits(ctx.user_did())?;
 
     let body: AddLinkRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
 
-    let status = parse_link_status(body.status.as_deref());
+    let status = parse_link_status(body.status.as_deref())?;
 
     let result = perspective
         .add_link(Link::from(body.link), status, body.batch_id, &agent_context)
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
-    if let Err(e) = reserve_credits(&ctx.user_email, DEFAULT_LINK_WRITE) {
+    if let Err(e) = reserve_credits(ctx.user_did(), DEFAULT_LINK_WRITE) {
         // KEEP AT warn (Nico + CodeRabbit, PR #942 round 2): money-losing
         // credit-ledger failures at debug hide ledger inconsistency. The
         // link write already committed, so this is not fatal to the
@@ -461,21 +445,15 @@ async fn add_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRp
 }
 
 async fn add_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    check_credits(&ctx.user_email)?;
+    check_credits(ctx.user_did())?;
 
     let body: AddLinksBulkRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
 
-    let status = parse_link_status(body.status.as_deref());
+    let status = parse_link_status(body.status.as_deref())?;
 
     let mutations = LinkMutations {
         additions: body.links,
@@ -489,7 +467,7 @@ async fn add_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Value
 
     let count = diff.additions.len();
     if count > 0 {
-        if let Err(e) = reserve_credits(&ctx.user_email, count as f64 * DEFAULT_LINK_WRITE) {
+        if let Err(e) = reserve_credits(ctx.user_did(), count as f64 * DEFAULT_LINK_WRITE) {
             log::warn!(
                 "Credit deduction failed for bulk add (operation already committed): {}",
                 e
@@ -501,18 +479,11 @@ async fn add_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Value
 }
 
 async fn remove_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     let body: RemoveLinksBulkRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
 
     if let Some(batch_id) = body.batch_id {
         let mut removals = Vec::with_capacity(body.links.len());
@@ -543,21 +514,15 @@ async fn remove_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Va
 }
 
 async fn link_mutations(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    check_credits(&ctx.user_email)?;
+    check_credits(ctx.user_did())?;
 
     let body: LinkMutationsRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
 
-    let status = parse_link_status(body.status.as_deref());
+    let status = parse_link_status(body.status.as_deref())?;
 
     let diff = perspective
         .link_mutations(body.mutations, status, &agent_context)
@@ -566,7 +531,7 @@ async fn link_mutations(params: Value, ctx: Arc<RequestContext>) -> Result<Value
 
     let total = diff.additions.len() + diff.removals.len();
     if total > 0 {
-        if let Err(e) = reserve_credits(&ctx.user_email, total as f64 * DEFAULT_LINK_WRITE) {
+        if let Err(e) = reserve_credits(ctx.user_did(), total as f64 * DEFAULT_LINK_WRITE) {
             log::warn!(
                 "Credit deduction failed for mutations (operation already committed): {}",
                 e
@@ -582,27 +547,21 @@ async fn link_mutations(params: Value, ctx: Arc<RequestContext>) -> Result<Value
 }
 
 async fn add_link_expression(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    check_credits(&ctx.user_email)?;
+    check_credits(ctx.user_did())?;
 
     let body: AddLinkExpressionRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
+    let mut perspective = guarded_perspective(&params).await?;
 
-    let status = parse_link_status(body.status.as_deref());
+    let status = parse_link_status(body.status.as_deref())?;
 
     let result = perspective
         .add_link_expression(body.link, status, body.batch_id)
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
-    if let Err(e) = reserve_credits(&ctx.user_email, DEFAULT_LINK_WRITE) {
+    if let Err(e) = reserve_credits(ctx.user_did(), DEFAULT_LINK_WRITE) {
         log::warn!(
             "Credit deduction failed (operation already committed): {}",
             e
@@ -612,18 +571,11 @@ async fn add_link_expression(params: Value, ctx: Arc<RequestContext>) -> Result<
 }
 
 async fn update_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     let body: UpdateLinkRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
 
     let result = perspective
         .update_link(
@@ -638,18 +590,11 @@ async fn update_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     Ok(serde_json::to_value(result)?)
 }
 
-async fn remove_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
+async fn remove_link(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: RemoveLinkRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
+    let mut perspective = guarded_perspective(&params).await?;
 
     let link_expr = LinkExpression::from_input_without_proof(body.link);
     perspective
@@ -661,16 +606,9 @@ async fn remove_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
 }
 
 async fn query_prolog(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     let query = params.require_str("query")?;
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
 
     let res = perspective
         .prolog_query_with_context(query, &agent_context)
@@ -679,8 +617,27 @@ async fn query_prolog(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
     Ok(serde_json::to_value(prolog_resolution_to_string(res))?)
 }
 
-/// Server-side timeout for SPARQL queries (seconds).
-const SPARQL_QUERY_TIMEOUT_SECS: u64 = 30;
+/// The wire answer for a stopped evaluation: a cancelled one is 499, the
+/// same as `ws_rpc` gives a raced call; one that hit the query deadline is
+/// 504 and its message says which deadline passed. Other errors are 500.
+fn query_eval_error_ws(e: anyhow::Error) -> WsRpcError {
+    let msg = e.to_string();
+    if msg.contains("query cancelled") {
+        WsRpcError {
+            data: None,
+            code: 499,
+            message: "Request cancelled by client".to_string(),
+        }
+    } else if msg.contains("SPARQL deadline") {
+        WsRpcError {
+            data: None,
+            code: 504,
+            message: msg,
+        }
+    } else {
+        WsRpcError::internal(msg)
+    }
+}
 
 /// Timeout for `run_interpretation` — an LLM interpretation pass includes
 /// prompt build + model call + planning + writes. Longer than the SPARQL
@@ -699,75 +656,27 @@ const RUN_INTERPRETATION_TIMEOUT_SECS: u64 = 300;
 const RUN_INTERPRETATION_HARNESS_TIMEOUT_SECS: u64 = 1200;
 
 async fn query_sparql(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     let query = params.require_str("query")?;
     let engine = params
         .opt_str("engine")
         .unwrap_or_else(|| "sparql".to_string());
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
+    let perspective = guarded_perspective(&params).await?;
 
     match engine.as_str() {
         "sparql" => {
-            // Run the synchronous SPARQL query on a blocking thread with a
-            // hard timeout (so the executor doesn't hang indefinitely on
-            // a pathological query) and a soft cancellation token (so the
-            // client can abort with `request.cancel`).
-            //
-            // When `ctx.cancel_token` is present (always true under the
-            // WS dispatcher), we use `sparql_query_cancellable` which
-            // races the eval against `cancel.cancelled()`.  When it's
-            // None (internal callers / tests), fall back to the
-            // historical timeout + spawn_blocking shape.
-            let timeout = Duration::from_secs(SPARQL_QUERY_TIMEOUT_SECS);
-            let result = if let Some(cancel) = ctx.cancel_token.clone() {
-                tokio::time::timeout(timeout, perspective.sparql_query_cancellable(query, cancel))
-                    .await
-            } else {
-                let join = tokio::task::spawn_blocking(move || perspective.sparql_query(query));
-                tokio::time::timeout(timeout, async move {
-                    join.await
-                        .map_err(|e| deno_core::anyhow::anyhow!("Task join error: {}", e))?
-                })
+            // One gate per call: the configured query deadline, the
+            // request's cancel (`request.cancel`, or the connection closing
+            // — the call tokens are children of the connection's), one of
+            // the connection's running-query slots, and a stop the eval
+            // itself watches. Dropping the gate stops the eval too, so a
+            // call given up on does not keep its evaluation running.
+            let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+            match perspective
+                .sparql_query_cancellable(gate.stop(), query)
                 .await
-            };
-
-            match result {
-                Ok(Ok(json)) => Ok(serde_json::to_value(json)?),
-                Ok(Err(e)) => {
-                    // Surface client cancellation as 499 so the dispatcher
-                    // doesn't have to special-case it — same wire shape as
-                    // the racing branch in `ws_rpc::handle_ws`.  Other
-                    // errors (anyhow string, including "query cancelled")
-                    // surface as 500 unless we recognise the cancel marker.
-                    let msg = e.to_string();
-                    if msg.contains("query cancelled") {
-                        Err(WsRpcError {
-                            code: 499,
-                            message: "Request cancelled by client".to_string(),
-                        })
-                    } else {
-                        Err(WsRpcError::internal(msg))
-                    }
-                }
-                Err(_) => {
-                    log::warn!(
-                        "SPARQL query timed out after {}s",
-                        SPARQL_QUERY_TIMEOUT_SECS
-                    );
-                    Err(WsRpcError {
-                        code: 408,
-                        message: format!(
-                            "SPARQL query timed out after {}s",
-                            SPARQL_QUERY_TIMEOUT_SECS
-                        ),
-                    })
-                }
+            {
+                Ok(json) => Ok(serde_json::to_value(json)?),
+                Err(e) => Err(query_eval_error_ws(e)),
             }
         }
         other => Err(WsRpcError::bad_request(format!(
@@ -777,133 +686,40 @@ async fn query_sparql(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
     }
 }
 
-async fn add_sdna(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
-
-    // Batch mode: entries array present
-    if let Some(entries_val) = params.get("entries") {
-        let entries: Vec<AddSdnaRequest> = serde_json::from_value(entries_val.clone())
-            .map_err(|e| WsRpcError::bad_request(format!("Invalid entries: {}", e)))?;
-
-        let batch: Vec<(String, String, SdnaType, Option<String>)> = entries
-            .into_iter()
-            .map(|entry| {
-                let sdna_type = SdnaType::from_string(&entry.sdna_type)
-                    .map_err(|e| WsRpcError::bad_request(format!("Invalid SDNA type: {}", e)))?;
-                Ok((
-                    entry.name,
-                    entry.sdna_code.unwrap_or_default(),
-                    sdna_type,
-                    entry.shacl_json,
-                ))
-            })
-            .collect::<Result<Vec<_>, WsRpcError>>()?;
-
-        let results = perspective
-            .add_sdna_batch(batch, &agent_context)
-            .await
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-        Ok(serde_json::to_value(results)?)
-    } else {
-        // Single-entry mode (backward compatible)
-        let body: AddSdnaRequest = serde_json::from_value(params.clone())
-            .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-        let sdna_type = SdnaType::from_string(&body.sdna_type)
-            .map_err(|e| WsRpcError::bad_request(format!("Invalid SDNA type: {}", e)))?;
-
-        let result = perspective
-            .add_sdna(
-                body.name,
-                body.sdna_code.unwrap_or_default(),
-                sdna_type,
-                body.shacl_json,
-                &agent_context,
-            )
-            .await
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-        Ok(Value::Bool(result))
-    }
-}
-
-async fn execute_commands(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let body: ExecuteCommandsRequest = serde_json::from_value(params.clone())
+async fn register_shapes(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: PerspectiveRegisterShapesParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
-
-    let commands: Vec<crate::perspectives::perspective_instance::Command> =
-        serde_json::from_str(&body.commands)
-            .map_err(|e| WsRpcError::bad_request(format!("Invalid commands JSON: {}", e)))?;
-    let parameters: Vec<crate::perspectives::perspective_instance::Parameter> = body
-        .parameters
-        .as_ref()
-        .map(|json| {
-            serde_json::from_str(json)
-                .map_err(|e| WsRpcError::bad_request(format!("Invalid parameters JSON: {}", e)))
-        })
-        .transpose()?
-        .unwrap_or_default();
-
+    let mut perspective = guarded_perspective(&params).await?;
     let result = perspective
-        .execute_commands(
-            commands,
-            body.expression.clone(),
-            parameters,
-            body.batch_id.clone(),
-            &agent_context,
-        )
+        .register_shapes(body.shapes, &ctx.acts_as())
         .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
+        .map_err(|e| WsRpcError::bad_request(format!("{e:#}")))?;
     Ok(serde_json::to_value(result)?)
 }
 
-async fn create_batch(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
+async fn shapes(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: PerspectiveShapesParams = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let perspective = guarded_perspective(&params).await?;
+    let shapes = perspective
+        .shapes(body.names)
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    Ok(serde_json::to_value(shapes)?)
+}
 
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
+async fn create_batch(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let perspective = guarded_perspective(&params).await?;
     let batch_id = perspective.create_batch().await;
 
     Ok(Value::String(batch_id))
 }
 
 async fn commit_batch(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     let body: CommitBatchRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
 
     let diff = perspective
         .commit_batch(body.batch_id.clone(), &agent_context)
@@ -917,150 +733,184 @@ async fn commit_batch(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
     })?)
 }
 
-async fn subscribe_query(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let body: SubscribeQueryRequest = serde_json::from_value(params.clone())
+/// `perspective.discardBatch` → `true` if the batch was open and is now
+/// dropped, `false` if it was already committed, discarded or timed out.
+async fn discard_batch(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: DiscardBatchRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
+    let perspective = guarded_perspective(&params).await?;
+    Ok(Value::Bool(perspective.discard_batch(&body.batch_id).await))
+}
 
-    let (subscription_id, result) = perspective
-        .subscribe_and_query(body.query, ctx.user_email.clone())
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+/// `perspective.subscribe { uuid, subscriptionId, model | sparql }`: opens a live query,
+/// a model query or a SPARQL query, and replies with its first result.
+async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: PerspectiveSubscribeParams = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let subscription_id = client_subscription_id(body.subscription_id)?;
+    let connection_id = connection_id(&ctx)?;
+    match (body.model, body.sparql) {
+        (Some(model), None) => {
+            let classes = classes_of(model.class_name, model.class_names)?;
+            crate::call_diag::model::query(&body.uuid, classes.names(), &model.query_json);
+            // A subscription re-runs one query; cursor paging is `modelQuery`'s.
+            if model_query_sends_cursor(&model.query_json) {
+                return Err(WsRpcError::bad_request(
+                    MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED,
+                ));
+            }
+            let perspective = guarded_perspective(&params).await?;
+            let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+            let opened = perspective
+                .model_subscribe_and_query(
+                    &gate.stop(),
+                    classes,
+                    model.query_json,
+                    subscription_id,
+                    connection_id.clone(),
+                    subscriber(&ctx),
+                )
+                .await;
+            subscribed(&perspective, &ctx, &connection_id, opened).await
+        }
+        (None, Some(sparql)) => {
+            // Live queries are SPARQL; Prolog live queries were removed.
+            if !is_sparql_query(&sparql) {
+                return Err(WsRpcError::bad_request(PROLOG_LIVE_QUERY_UNSUPPORTED));
+            }
+            let perspective = guarded_perspective(&params).await?;
+            let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+            let opened = perspective
+                .subscribe_and_query(
+                    &gate.stop(),
+                    sparql,
+                    subscription_id,
+                    connection_id.clone(),
+                    subscriber(&ctx),
+                )
+                .await;
+            subscribed(&perspective, &ctx, &connection_id, opened).await
+        }
+        _ => Err(WsRpcError::bad_request(
+            "Pass exactly one of 'model' and 'sparql'",
+        )),
+    }
+}
 
-    Ok(serde_json::to_value(PerspectiveSubscribeQueryResult {
+/// The RPC connection a subscription belongs to; a call without one (REST)
+/// cannot subscribe.
+fn connection_id(ctx: &RequestContext) -> Result<String, WsRpcError> {
+    ctx.connection_id.clone().ok_or_else(|| {
+        WsRpcError::bad_request("Subscriptions need a WebSocket connection (/api/v1/ws)")
+    })
+}
+
+/// The id a client minted for the live query it opens. It is a map key, and it appears
+/// in logs, errors and updates, so it must be a short id: 1 to 64 characters of
+/// `[A-Za-z0-9-]` (the SDK sends a UUID).
+fn client_subscription_id(id: String) -> Result<String, WsRpcError> {
+    let valid =
+        (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if valid {
+        Ok(id)
+    } else {
+        Err(WsRpcError::bad_request(
+            "subscriptionId must be 1 to 64 characters of [A-Za-z0-9-]",
+        ))
+    }
+}
+
+/// The agent a subscription runs as, whose sessions alone get its updates: the
+/// managed agent the caller acts as, `None` for the main agent.
+fn subscriber(ctx: &RequestContext) -> Option<String> {
+    ctx.user_did().map(str::to_string)
+}
+
+/// The reply to a call that opened a live query.
+///
+/// A taken id is a 409. A call cancelled while it opened is ended here: the client that
+/// cancelled it disposes the id next, and that dispose may have found nothing yet, so the
+/// subscription would stay with nobody holding it. The cancel reached the executor before
+/// the dispose, so a dispose that ran before the subscription was registered left the call
+/// cancelled by now.
+async fn subscribed(
+    perspective: &PerspectiveInstance,
+    ctx: &RequestContext,
+    connection_id: &str,
+    opened: Result<(String, u64, String), anyhow::Error>,
+) -> Result<Value, WsRpcError> {
+    let (subscription_id, revision, result) = opened.map_err(|e| {
+        if e.downcast_ref::<SubscriptionIdTaken>().is_some() {
+            WsRpcError::conflict(e.to_string())
+        } else {
+            query_eval_error_ws(e)
+        }
+    })?;
+    if ctx.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+        perspective
+            .dispose_query_subscription(&subscription_id, connection_id)
+            .await;
+        return Err(WsRpcError {
+            data: None,
+            code: 499,
+            message: "Request cancelled by client".to_string(),
+        });
+    }
+    crate::call_diag::model::results(&result);
+    Ok(serde_json::to_value(PerspectiveSubscribed {
         subscription_id,
-        result,
+        result: result_json(&result),
+        revision,
     })?)
 }
 
-async fn subscribe_sparql_query(
-    params: Value,
-    ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let _ = get_perspective_with_access(&uuid, &ctx).await?;
-    Err(WsRpcError::not_implemented(
-        "subscribe_sparql_query not yet implemented",
-    ))
-}
-
-async fn keep_alive_query(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let body: KeepAliveQueryRequest = serde_json::from_value(params.clone())
+/// `perspective.resyncSubscription { uuid, subscriptionId }` →
+/// `{ revision, result }`: the current state of one of the caller's
+/// subscriptions. A client that sees a revision gap (an update whose
+/// `revision` is not the previous one + 1) replaces its copy with `result`
+/// and applies the updates after `revision`. 404 unless this connection
+/// opened the subscription.
+async fn resync_subscription(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: ResyncSubscriptionRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    perspective
-        .keepalive_query(body.subscription_id)
+    let connection_id = connection_id(&ctx)?;
+    let perspective = guarded_perspective(&params).await?;
+    match perspective
+        .subscription_state(&body.subscription_id, &connection_id)
         .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(Value::Bool(true))
+    {
+        Some((revision, result)) => Ok(serde_json::to_value(PerspectiveResynced {
+            revision,
+            result: result_json(&result),
+        })?),
+        None => Err(WsRpcError::not_found(format!(
+            "No subscription {} on this perspective",
+            body.subscription_id
+        ))),
+    }
 }
 
 async fn dispose_query(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     let body: DisposeQueryRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    perspective
-        .dispose_query_subscription(body.subscription_id)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(Value::Bool(true))
-}
-
-async fn create_subject(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let body: CreateSubjectRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
-
-    let (resolved_class_name, parsed_initial_values) =
-        match serde_json::from_str::<serde_json::Value>(&body.subject_class) {
-            Ok(obj) if obj.is_object() && obj.get("className").is_some() => {
-                let cn = obj["className"]
-                    .as_str()
-                    .unwrap_or(&body.subject_class)
-                    .to_string();
-                let iv = obj.get("initialValues").cloned();
-                (cn, iv)
-            }
-            _ => (body.subject_class.clone(), None),
-        };
-
-    let subject_class = crate::perspectives::perspective_instance::SubjectClassOption {
-        class_name: Some(resolved_class_name),
-        query: None,
-    };
-    let initial_values: Option<serde_json::Value> = body
-        .initial_values
-        .as_ref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .or(parsed_initial_values);
-    perspective
-        .create_subject(
-            subject_class,
-            body.expression_address.clone(),
-            initial_values,
-            body.batch_id.clone(),
-            &agent_context,
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(Value::Bool(true))
+    let connection_id = connection_id(&ctx)?;
+    let perspective = guarded_perspective(&params).await?;
+    Ok(Value::Bool(
+        perspective
+            .dispose_query_subscription(&body.subscription_id, &connection_id)
+            .await,
+    ))
 }
 
 async fn get_subject_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     let body: GetSubjectDataRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
 
     let subject_class = crate::perspectives::perspective_instance::SubjectClassOption {
         class_name: Some(body.subject_class.clone()),
@@ -1082,13 +932,6 @@ async fn subject_classes_of_handler(
     params: Value,
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     // A malformed element cannot be dropped here. The result map omits URIs that
     // matched no class, so a silently discarded input would be indistinguishable
     // from a URI that is simply not a subject instance — the caller would read a
@@ -1105,69 +948,49 @@ async fn subject_classes_of_handler(
         })?,
     };
 
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
+    let perspective = guarded_perspective(&params).await?;
 
-    // Classification is synchronous SPARQL plus in-memory containment over every
-    // class × every URI, so it runs on a blocking thread with the same timeout as
-    // the other store-backed queries rather than holding a runtime worker.
-    let result = tokio::time::timeout(
-        Duration::from_secs(SPARQL_QUERY_TIMEOUT_SECS),
-        tokio::task::spawn_blocking(move || perspective.subject_classes_of(&uris)),
-    )
-    .await;
+    // The same gate every query call gets: deadline, cancel, connection
+    // close, one of the connection's running-query slots. Classification is
+    // synchronous SPARQL plus in-memory containment over every class × every
+    // URI, so it runs on a blocking thread under a clone of the gate's stop —
+    // a timeout here now ends the evaluation, not just the wait for it.
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+    let stop = gate.stop();
+    let result =
+        crate::rt::spawn_blocking(move || perspective.subject_classes_of_stopped(&stop, &uris))
+            .await;
 
     match result {
-        Ok(Ok(Ok(map))) => {
-            serde_json::to_value(map).map_err(|e| WsRpcError::internal(e.to_string()))
-        }
-        Ok(Ok(Err(e))) => Err(WsRpcError::internal(e.to_string())),
-        Ok(Err(e)) => Err(WsRpcError::internal(format!("Task join error: {}", e))),
-        Err(_) => {
-            log::warn!(
-                "Subject classification timed out after {}s",
-                SPARQL_QUERY_TIMEOUT_SECS
-            );
-            Err(WsRpcError {
-                code: 408,
-                message: format!(
-                    "Subject classification timed out after {}s",
-                    SPARQL_QUERY_TIMEOUT_SECS
-                ),
-            })
-        }
+        Ok(Ok(map)) => serde_json::to_value(map).map_err(|e| WsRpcError::internal(e.to_string())),
+        Ok(Err(e)) => Err(query_eval_error_ws(e)),
+        Err(e) => Err(WsRpcError::internal(format!("Task join error: {}", e))),
     }
 }
 
 async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let class_name = params.require_str("class_name")?;
+    let classes = query_classes(&params)?;
     let query_json = params.require_str("query_json")?;
+    crate::call_diag::model::query(
+        &crate::api::guards::UUID_PARAM.require(&params)?,
+        classes.names(),
+        &query_json,
+    );
 
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
+    let perspective = guarded_perspective(&params).await?;
 
-    // Run async model query with timeout
-    let result = tokio::time::timeout(
-        Duration::from_secs(SPARQL_QUERY_TIMEOUT_SECS),
-        perspective.model_query(&class_name, &query_json),
-    )
-    .await;
-
-    match result {
-        Ok(Ok(json)) => Ok(Value::String(json)),
-        Ok(Err(e)) => Err(WsRpcError::internal(e.to_string())),
-        Err(_) => {
-            log::warn!("Model query timed out after {}s", SPARQL_QUERY_TIMEOUT_SECS);
-            Err(WsRpcError {
-                code: 408,
-                message: format!("Model query timed out after {}s", SPARQL_QUERY_TIMEOUT_SECS),
-            })
+    // The same gate every query call gets: deadline, cancel, connection
+    // close, one of the connection's running-query slots.
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+    match perspective
+        .model_query_classes_stopped(&gate.stop(), &classes, &query_json)
+        .await
+    {
+        Ok(json) => {
+            crate::call_diag::model::results(&json);
+            Ok(Value::String(json))
         }
+        Err(e) => Err(query_eval_error_ws(e)),
     }
 }
 
@@ -1175,13 +998,6 @@ async fn evaluate_getters_handler(
     params: Value,
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     let class_name = params.require_str("class_name")?;
 
     // Parse instance_ids array
@@ -1205,84 +1021,43 @@ async fn evaluate_getters_handler(
                 .collect()
         });
 
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
+    let perspective = guarded_perspective(&params).await?;
 
-    // Run synchronous getter evaluation on a blocking thread with timeout
-    // to avoid blocking the async runtime.
-    let result = tokio::time::timeout(
-        Duration::from_secs(SPARQL_QUERY_TIMEOUT_SECS),
-        tokio::task::spawn_blocking(move || {
-            perspective.evaluate_getters(&class_name, &instance_ids, property_names.as_deref())
-        }),
-    )
+    // The same gate every query call gets. The eval runs on a blocking
+    // thread under a clone of its stop, which the gate still owns: a
+    // cancel, the deadline, or this call's future dropped ends the eval.
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+    let stop = gate.stop();
+    let result = crate::rt::spawn_blocking(move || {
+        perspective.evaluate_getters_stopped(
+            &stop,
+            &class_name,
+            &instance_ids,
+            property_names.as_deref(),
+        )
+    })
     .await;
 
     match result {
-        Ok(Ok(Ok(json))) => Ok(Value::String(json)),
-        Ok(Ok(Err(e))) => Err(WsRpcError::internal(e.to_string())),
-        Ok(Err(e)) => Err(WsRpcError::internal(format!("Task join error: {}", e))),
-        Err(_) => {
-            log::warn!(
-                "Getter evaluation timed out after {}s",
-                SPARQL_QUERY_TIMEOUT_SECS
-            );
-            Err(WsRpcError {
-                code: 408,
-                message: format!(
-                    "Getter evaluation timed out after {}s",
-                    SPARQL_QUERY_TIMEOUT_SECS
-                ),
-            })
-        }
+        Ok(Ok(json)) => Ok(Value::String(json)),
+        Ok(Err(e)) => Err(query_eval_error_ws(e)),
+        Err(e) => Err(WsRpcError::internal(format!("Task join error: {}", e))),
     }
-}
-
-async fn model_subscribe_handler(
-    params: Value,
-    ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let class_name = params.require_str("class_name")?;
-    let query_json = params.require_str("query_json")?;
-
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
-
-    let user_email = ctx.user_email.clone();
-    let (subscription_id, result_string) = perspective
-        .model_subscribe_and_query(class_name, query_json, user_email)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(serde_json::to_value(PerspectiveModelSubscribeResult {
-        subscription_id,
-        result: result_string,
-    })?)
 }
 
 async fn run_interpretation_handler(
     params: Value,
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    check_credits(&ctx.user_email)?;
+    let uuid = crate::api::guards::UUID_PARAM.require(&params)?;
+    check_credits(ctx.user_did())?;
 
     let body: RunInterpretationRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
-    // Interpretation writes via `create_subject`, so link status derives from each
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
+    // Interpretation writes through the instance writers, so link status derives from each
     // class's SDNA `local` flags (same rule as app code) — there is no caller-facing
     // link-status knob on this path.
 
@@ -1292,8 +1067,7 @@ async fn run_interpretation_handler(
     let class_names = match &body.classes {
         Some(sel) if !sel.is_empty() => sel.clone(),
         _ => perspective
-            .get_subject_classes_from_shacl()
-            .await
+            .class_names()
             .map_err(|e| WsRpcError::internal(e.to_string()))?,
     };
     let mut shapes = Vec::with_capacity(class_names.len());
@@ -1337,25 +1111,9 @@ async fn run_interpretation_handler(
         })
         .collect();
 
-    // Pre-pass snapshot of every instance URI the target classes already
-    // know about — used below to filter mint-scope linking to freshly
-    // created bases only. Skipped entirely when mint_scope is absent so
-    // one-shot callers not using mint-scope pay nothing. Matches the
-    // watcher's approach (`auto_processor::watcher::pass::run_pass`).
-    let pre_existing_uris: std::collections::HashSet<String> = if body.mint_scope.is_some() {
-        crate::perspectives::interpretation::existing_instance_context(
-            &mut perspective,
-            &shapes,
-            None,
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?
-        .into_values()
-        .flat_map(|instances| instances.into_iter().map(|i| i.id))
-        .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
+    // Refuse a scope that is not `Raw` before the model runs, not after.
+    crate::perspectives::interpretation::mint_scope_parents(&body.mint_scopes)
+        .map_err(|e| WsRpcError::bad_request(format!("runInterpretation: {e:#}")))?;
 
     /*
        Live observability for a one-shot pass (#903 follow-up).
@@ -1416,7 +1174,7 @@ async fn run_interpretation_handler(
     // `model_query_handler` / `evaluate_getters_handler`, but with a longer
     // budget appropriate for the interpretation pass (see
     // `RUN_INTERPRETATION_TIMEOUT_SECS`).
-    let bases = match tokio::time::timeout(
+    let bases = match crate::rt::time::timeout(
         Duration::from_secs(RUN_INTERPRETATION_TIMEOUT_SECS),
         crate::perspectives::interpretation::run_interpretation_observed(
             &mut perspective,
@@ -1431,6 +1189,8 @@ async fn run_interpretation_handler(
             // pre-scope default that #883 originally added the plumbing for.
             body.existing_scope.as_ref(),
             emit_ctx.as_ref(),
+            // Written in the commit of the records they point at.
+            &body.mint_scopes,
         ),
     )
     .await
@@ -1461,6 +1221,7 @@ async fn run_interpretation_handler(
                 .await;
             }
             return Err(WsRpcError {
+                data: None,
                 code: 408,
                 message: format!(
                     "runInterpretation timed out after {}s",
@@ -1470,30 +1231,8 @@ async fn run_interpretation_handler(
         }
     };
 
-    // Mint-scope child links: same rule as AutoProcessor — only freshly
-    // created bases get an extra `mintScope.id --predicate--> new_base` edge
-    // so upserts of pre-existing instances don't get re-parented into the
-    // caller's scope. Written outside the interpretation batch (the watcher
-    // takes the same approach): if this write fails the base is orphaned,
-    // but a subsequent call will upsert by identity and re-attempt.
-    if let Some(mint_scope) = body.mint_scope.as_ref() {
-        let created = crate::perspectives::auto_processor::watcher::partition_created(
-            &bases,
-            &pre_existing_uris,
-        );
-        crate::perspectives::auto_processor::watcher::write_mint_scope_links(
-            &mut perspective,
-            mint_scope,
-            &created,
-            &agent_context,
-            "runInterpretation",
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    }
-
     if !bases.is_empty() {
-        if let Err(e) = reserve_credits(&ctx.user_email, bases.len() as f64 * DEFAULT_LINK_WRITE) {
+        if let Err(e) = reserve_credits(ctx.user_did(), bases.len() as f64 * DEFAULT_LINK_WRITE) {
             log::warn!(
                 "Credit deduction failed for runInterpretation (operation already committed): {}",
                 e
@@ -1501,9 +1240,7 @@ async fn run_interpretation_handler(
         }
     }
 
-    // Emitted after the mint-scope links are written, not before: `Processed` carries the bases,
-    // and a consumer that reads it as "these records exist and are attached" would be reading it
-    // half a write early if it fired the moment interpretation returned.
+    // `Processed` carries the bases; the mint-scope links are in the commit that wrote them.
     if let Some((id, did)) = observe {
         emit_one_shot_bases(&uuid, id, did, &bases).await;
         emit_one_shot_phase(
@@ -1530,13 +1267,8 @@ async fn run_interpretation_with_harness_handler(
     params: Value,
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    check_credits(&ctx.user_email)?;
+    let uuid = crate::api::guards::UUID_PARAM.require(&params)?;
+    check_credits(ctx.user_did())?;
 
     let body: RunInterpretationWithHarnessRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -1551,8 +1283,8 @@ async fn run_interpretation_with_harness_handler(
         ));
     }
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
 
     // Class resolution mirrors `run_interpretation_handler`: explicit
     // selection if provided, otherwise every registered subject class in
@@ -1562,8 +1294,7 @@ async fn run_interpretation_with_harness_handler(
     let class_names = match &body.classes {
         Some(sel) if !sel.is_empty() => sel.clone(),
         _ => perspective
-            .get_subject_classes_from_shacl()
-            .await
+            .class_names()
             .map_err(|e| WsRpcError::internal(e.to_string()))?,
     };
     let mut shapes = Vec::with_capacity(class_names.len());
@@ -1604,17 +1335,10 @@ async fn run_interpretation_with_harness_handler(
         })
         .collect();
 
-    // Thread the caller's auth token into the harness so `Ad4mMcpHandler`'s
-    // tool dispatch executes with the caller's capabilities — same
-    // principle as the `/v1` openai-compat path. Empty string means an
-    // unauthenticated caller: don't propagate that as a phantom token
-    // (Ad4mMcpHandler treats `None` as "no user session; fall back to
-    // admin credential if configured").
-    let auth_token = if ctx.auth_token.is_empty() {
-        None
-    } else {
-        Some(ctx.auth_token.clone())
-    };
+    // The harness's `Ad4mMcpHandler` dispatches its tools as the caller's
+    // session, so the pass reaches what the caller reaches — same principle
+    // as the `/v1` openai-compat path (`interpretation::run::pass_mcp_context`).
+    let caller = Some(ctx.session.clone());
 
     // Live-debug event surface: same shape as the classic single-shot
     // handler. `observation_id` names both `processor_id` and `batch_key`
@@ -1652,10 +1376,10 @@ async fn run_interpretation_with_harness_handler(
     // exit accounting uses for each landed base) so the accounting
     // stays proportional to the mid-loop opportunity cost.
     let credit_gate: Option<std::sync::Arc<dyn crate::ai_service::harness::CreditGate>> = Some(
-        std::sync::Arc::new(WsHarnessCreditGate::new(ctx.user_email.clone())),
+        std::sync::Arc::new(WsHarnessCreditGate::new(ctx.user_did().map(str::to_string))),
     );
 
-    let bases = match tokio::time::timeout(
+    let bases = match crate::rt::time::timeout(
         Duration::from_secs(RUN_INTERPRETATION_HARNESS_TIMEOUT_SECS),
         crate::perspectives::interpretation::run_interpretation_with_harness_and_model(
             &mut perspective,
@@ -1667,7 +1391,7 @@ async fn run_interpretation_with_harness_handler(
             body.existing_scope.as_ref(),
             None,
             body.max_tool_calls,
-            auth_token,
+            caller,
             emit_ctx.as_ref(),
             // WS-RPC is the one-shot path — dedup-on-drain stays off; the
             // caller reaches for the harness specifically to trust the LLM
@@ -1679,6 +1403,8 @@ async fn run_interpretation_with_harness_handler(
             // `flows` request field can narrow this later (per-run flow
             // targeting, Nico 2026-09-04 — processor configs already have it).
             None,
+            // The harness request carries no mint scopes.
+            &[],
         ),
     )
     .await
@@ -1693,6 +1419,7 @@ async fn run_interpretation_with_harness_handler(
                 RUN_INTERPRETATION_HARNESS_TIMEOUT_SECS
             );
             return Err(WsRpcError {
+                data: None,
                 code: 408,
                 message: format!(
                     "runInterpretationWithHarness timed out after {}s",
@@ -1703,7 +1430,7 @@ async fn run_interpretation_with_harness_handler(
     };
 
     if !bases.is_empty() {
-        if let Err(e) = reserve_credits(&ctx.user_email, bases.len() as f64 * DEFAULT_LINK_WRITE) {
+        if let Err(e) = reserve_credits(ctx.user_did(), bases.len() as f64 * DEFAULT_LINK_WRITE) {
             log::warn!(
                 "Credit deduction failed for runInterpretationWithHarness (operation already committed): {}",
                 e
@@ -1819,13 +1546,6 @@ async fn add_auto_processor_handler(
 ) -> Result<Value, WsRpcError> {
     use crate::perspectives::auto_processor::config::{write_processor, AutoProcessorConfig};
 
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
     let body: PerspectiveAddAutoProcessorParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
@@ -1865,9 +1585,12 @@ async fn add_auto_processor_handler(
     if body.max_wait_ms.is_some_and(|w| w < 0) {
         return Err(WsRpcError::bad_request("`maxWaitMs` must be >= 0 when set"));
     }
+    // A scope that is not `Raw` would fail the pass every time it runs: refuse it before the write.
+    crate::perspectives::interpretation::mint_scope_parents(&body.mint_scopes)
+        .map_err(|e| WsRpcError::bad_request(format!("addAutoProcessor: {e:#}")))?;
 
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
 
     let emit_debug_events_write = body.emit_debug_events;
     let cfg = AutoProcessorConfig {
@@ -1884,7 +1607,7 @@ async fn add_auto_processor_handler(
         dedup_strategy_json: body.dedup_strategy_json,
         source_window_ms: body.source_window_ms,
         existing_scope: body.existing_scope,
-        mint_scope: body.mint_scope,
+        mint_scopes: body.mint_scopes,
         max_tool_calls: body.max_tool_calls,
         emit_debug_events: emit_debug_events_write.unwrap_or(false),
     };
@@ -1924,14 +1647,8 @@ async fn remove_auto_processor_handler(
 
     let body: PerspectiveRemoveAutoProcessorParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![body.uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let mut perspective = get_perspective_with_access(&body.uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
     let removed = remove_processor(&mut perspective, &body.processor_id, &agent_context)
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
@@ -1949,14 +1666,8 @@ async fn accept_interpretation_handler(
 
     let body: PerspectiveResolveInterpretationParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![body.uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let mut perspective = get_perspective_with_access(&body.uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
     accept_interpretation(
         &mut perspective,
         &body.base,
@@ -1978,14 +1689,8 @@ async fn reject_interpretation_handler(
 
     let body: PerspectiveResolveInterpretationParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![body.uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let mut perspective = get_perspective_with_access(&body.uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
     reject_interpretation(
         &mut perspective,
         &body.base,
@@ -1998,22 +1703,36 @@ async fn reject_interpretation_handler(
 }
 
 /// `perspective.interpretationOverlays` — pending overlay suggestions in the
-/// perspective (read-only), for a UI to surface human accept/reject.
+/// perspective (read-only), for a UI to surface human accept/reject. With a
+/// `scope` (`{ id, predicate }`), only the overlays on the records the links
+/// `<id> <predicate> ?` point to; without, every overlay. A scope of another
+/// shape, or with a predicate that is not an IRI, is a 400.
 async fn interpretation_overlays_handler(
     params: Value,
-    ctx: Arc<RequestContext>,
+    _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     use crate::perspectives::interpretation::overlay::list_overlays;
+    use crate::perspectives::model_query::types::Scope;
 
-    let body: PerspectiveUuidParams = serde_json::from_value(params.clone())
+    let body: InterpretationOverlaysParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![body.uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    let perspective = get_perspective_with_access(&body.uuid, &ctx).await?;
-    let overlays = list_overlays(&perspective)
+    match &body.scope {
+        None => {}
+        Some(Scope::Raw { predicate, .. })
+            if crate::perspectives::model_query::utils::emittable_iri(predicate) => {}
+        Some(Scope::Raw { predicate, .. }) => {
+            return Err(WsRpcError::bad_request(format!(
+                "Invalid scope: predicate `{predicate}` is not a valid IRI"
+            )))
+        }
+        Some(_) => {
+            return Err(WsRpcError::bad_request(
+                "Invalid scope: interpretationOverlays takes a raw scope { id, predicate }",
+            ))
+        }
+    }
+    let perspective = guarded_perspective(&params).await?;
+    let overlays = list_overlays(&perspective, body.scope.as_ref())
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
     Ok(serde_json::to_value(overlays)?)
@@ -2021,26 +1740,34 @@ async fn interpretation_overlays_handler(
 
 // ── Flow consensus accept / reject ──
 
+/// The RPC error of a flow call. A refusal is 409 with the
+/// [`FlowRefusal`](crate::perspectives::flow_instance::refusal::FlowRefusal) as `data`,
+/// like the 422 of `instance_error`. A failure is 500.
+fn flow_error(error: FlowError) -> WsRpcError {
+    match error {
+        FlowError::Refused(refusal) => WsRpcError {
+            code: 409,
+            message: refusal.to_string(),
+            data: Some(serde_json::to_value(&refusal).unwrap_or(Value::Null)),
+        },
+        FlowError::Failed(error) => WsRpcError::internal(error.to_string()),
+    }
+}
+
 async fn accept_flow_proposal_handler(
     params: Value,
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
     let proposal_uri = params.require_str("proposalUri")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
     let fired = crate::perspectives::flow_instance::accept::accept_flow_proposal(
         &mut perspective,
         &proposal_uri,
         &agent_context,
     )
     .await
-    .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    .map_err(flow_error)?;
     Ok(serde_json::to_value(fired)?)
 }
 
@@ -2048,22 +1775,16 @@ async fn reject_flow_proposal_handler(
     params: Value,
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
     let proposal_uri = params.require_str("proposalUri")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
     let retracted = crate::perspectives::flow_instance::accept::reject_flow_proposal(
         &mut perspective,
         &proposal_uri,
         &agent_context,
     )
     .await
-    .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    .map_err(flow_error)?;
     // How many of OUR links went, not a bare `true`: withdrawing one vote and
     // retracting a proposal we opened are different events on the same call.
     Ok(serde_json::to_value(PerspectiveRejectFlowProposalResult {
@@ -2075,7 +1796,6 @@ async fn propose_flow_transition_handler(
     params: Value,
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
     let instance_uri = params.require_str("instanceUri")?;
     let to_state = params.require_str("toState")?;
     let rationale = params
@@ -2095,13 +1815,8 @@ async fn propose_flow_transition_handler(
                 ))
             })?,
         };
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
     // A `ProposeOutcome`, not a bare outcome list: an empty list cannot say
     // whether the click queued a live proposal, re-pressed one this agent had
     // already voted on, or landed on a stalled instance — and those want
@@ -2115,20 +1830,14 @@ async fn propose_flow_transition_handler(
         &agent_context,
     )
     .await
-    .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    .map_err(flow_error)?;
     Ok(serde_json::to_value(outcome)?)
 }
 
 async fn verify_flow_receipt_handler(
     params: Value,
-    ctx: Arc<RequestContext>,
+    _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
     // The receipt travels as its stored JSON body. Anything that does not
     // parse as one is a bad request, not an "unverified receipt" — the
     // three-kind verdict is reserved for material that could be examined.
@@ -2139,7 +1848,7 @@ async fn verify_flow_receipt_handler(
             })?,
             None => return Err(WsRpcError::bad_request("`receipt` is required".to_string())),
         };
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
+    let perspective = guarded_perspective(&params).await?;
     let verdict =
         crate::perspectives::flow_instance::produced::verify_flow_receipt(&perspective, &receipt)
             .await
@@ -2165,17 +1874,11 @@ pub(crate) fn flow_valid_outputs_state(params: &Value) -> Result<Option<String>,
 
 async fn flow_valid_outputs_handler(
     params: Value,
-    ctx: Arc<RequestContext>,
+    _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
     let flow = params.require_str("flow")?;
     let state = flow_valid_outputs_state(&params)?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
+    let perspective = guarded_perspective(&params).await?;
     let outputs = crate::perspectives::flow_instance::produced::flow_valid_outputs(
         &perspective,
         &flow,
@@ -2186,19 +1889,64 @@ async fn flow_valid_outputs_handler(
     Ok(serde_json::to_value(outputs)?)
 }
 
+/// The calling agent's DID, for the per-agent flow bookkeeping reads. The
+/// session's agent, never one named in the params: these rows are private to
+/// the agent whose pass wrote them (#1424).
+fn flow_bookkeeping_agent(ctx: &RequestContext) -> Result<String, WsRpcError> {
+    crate::agent::did_for_context(&ctx.acts_as())
+        .map_err(|e| WsRpcError::internal(format!("resolving the calling agent: {e}")))
+}
+
+async fn flow_states_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let instances: Option<Vec<String>> = params
+        .opt_str_set("instances")?
+        .map(|set| set.into_iter().collect());
+    let perspective = guarded_perspective(&params).await?;
+    let agent_did = flow_bookkeeping_agent(&ctx)?;
+    let entries = crate::perspectives::flow_instance::replica_state::FlowReplicaState::entries(
+        &perspective.uuid,
+        &agent_did,
+        instances.as_deref(),
+    )
+    .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    Ok(serde_json::to_value(entries)?)
+}
+
+/// Most instances one `perspective.flowFired` call may name: their marks are
+/// read under one database lock.
+pub(crate) const MAX_FLOW_FIRED_INSTANCES: usize = 200;
+
+/// `perspective.flowFired { instances }`: more than
+/// [`MAX_FLOW_FIRED_INSTANCES`] instances → 400.
+async fn flow_fired_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let perspective = guarded_perspective(&params).await?;
+    let body: PerspectiveFlowFiredParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {e}")))?;
+    if body.instances.len() > MAX_FLOW_FIRED_INSTANCES {
+        return Err(WsRpcError::bad_request(format!(
+            "`instances` holds {} entries; the limit is {}",
+            body.instances.len(),
+            MAX_FLOW_FIRED_INSTANCES
+        )));
+    }
+    let agent_did = flow_bookkeeping_agent(&ctx)?;
+    let fired =
+        crate::perspectives::flow_instance::replica_state::FlowReplicaState::fired_for_instances(
+            &perspective.uuid,
+            &agent_did,
+            &body.instances,
+        )
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    Ok(serde_json::to_value(fired)?)
+}
+
 async fn mint_flow_receipt_handler(
     params: Value,
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
     let instance_uri = params.require_str("instanceUri")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_update_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-    let mut perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let agent_context = AgentContext::from_auth_token(ctx.auth_token.clone());
+    let mut perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
     let receipt = crate::perspectives::flow_instance::produced::mint_flow_receipt(
         &mut perspective,
         &instance_uri,
@@ -2215,558 +1963,236 @@ async fn mint_flow_receipt_handler(
     }))
 }
 
-// ── SHACL resolution endpoints ──
-//
-// These handlers move SHACL shape resolution from the TypeScript SDK (which paid
-// N×M queryLinks round trips per shape) into the executor, where link reads hit
-// the local SQLite store directly.  A perspective with 26 shapes that previously
-// generated ~261 WS-RPC round trips now resolves in a single call to
-// `perspective.getAllShacl`.
-
-/// Hard cap on the number of shapes `perspective.getAllShacl` will serialise
-/// in a single response. The endpoint returns the entire shape corpus in one
-/// WS message with no pagination — fine for the 26-shape WE dataset that
-/// motivates this PR, but a perspective with a few hundred shapes at ~10
-/// properties each is a multi-MB response inside one WS frame that either
-/// fails at the transport limit or (worse) silently truncates on some
-/// clients. Fail loudly at this ceiling until a paginated variant lands.
-/// See PR #935 review comment r3897752009.
-pub(crate) const MAX_SHACL_SHAPES_PER_RESPONSE: usize = 500;
-
-/// Helper: build a LinkQuery with only `source` and optionally `predicate` set.
-pub(crate) fn shacl_link_query(source: &str, predicate: Option<&str>) -> LinkQuery {
-    LinkQuery {
-        source: Some(source.to_string()),
-        predicate: predicate.map(|p| p.to_string()),
-        ..Default::default()
-    }
-}
-
-/// Simplified link triple returned by SHACL resolution endpoints.
-/// Matches the `{source, predicate, target}` shape that
-/// `SHACLShape.fromLinks()` in the TypeScript SDK expects.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS)]
-#[ts(export)]
-pub struct ShaclLinkTriple {
-    pub source: String,
-    pub predicate: String,
-    pub target: String,
-}
-
-/// Extract a SHACL shape name from a `has_shacl` link target.
-///
-/// The `has_shacl` target is a `literal:string:` URL. The TypeScript SDK
-/// writes it as `literal:string:shacl://<Name>` verbatim (via
-/// `Literal.fromUrl(...).toUrl()`), but the SPARQL store canonicalises
-/// every `literal:string:` target through the typed-literal round-trip
-/// — the payload lands as a URL-decoded `xsd:string` and is re-encoded
-/// on read (`storage_term_to_target_string`). That flips the wire form
-/// to `literal:string:shacl%3A%2F%2F<Name>`, so a plain
-/// `strip_prefix("literal:string:shacl://")` misses every entry.
-///
-/// Accept both shapes so this helper survives store canonicalisation and
-/// any future SDK write path that uses the un-encoded form directly.
-pub(crate) fn shape_name_from_has_shacl_target(target: &str) -> Option<String> {
-    let body = target.strip_prefix("literal:string:")?;
-    // Fast path: raw form, no encoding.
-    if let Some(name) = body.strip_prefix("shacl://") {
-        return Some(name.to_string());
-    }
-    // Canonicalised form: percent-decode then re-check the scheme prefix.
-    let decoded = percent_encoding::percent_decode_str(body)
-        .decode_utf8()
-        .ok()?;
-    decoded
-        .strip_prefix("shacl://")
-        .map(|name| name.to_string())
-}
-
-/// Enumerate every SHACL shape name registered on `ad4m://self` via
-/// `ad4m://has_shacl` links. Extracted so both the WS handler and the
-/// in-crate integration tests exercise the exact same walk.
-pub(crate) async fn resolve_shacl_names(
-    perspective: &PerspectiveInstance,
-) -> Result<Vec<String>, WsRpcError> {
-    let query = shacl_link_query("ad4m://self", Some("ad4m://has_shacl"));
-    let links = perspective
-        .get_links(&query)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let mut seen = std::collections::HashSet::new();
-    let names: Vec<String> = links
-        .iter()
-        .filter_map(|link| shape_name_from_has_shacl_target(&link.data.target))
-        .filter(|name| seen.insert(name.clone()))
-        .collect();
-    Ok(names)
-}
-
-/// Resolve a shape name to its `sh://targetClass` URI (or `None` when the
-/// name is unknown, or the shape has no target class). Returned as
-/// `Option` so callers can pin the wire representation (JSON `null` vs
-/// absent) at their own boundary.
-pub(crate) async fn resolve_shacl_target_class(
-    perspective: &PerspectiveInstance,
-    name: &str,
-) -> Result<Option<String>, WsRpcError> {
-    let literal_url = format!("literal:string:shacl://{}", name);
-    let uri_links = perspective
-        .get_links(&shacl_link_query(
-            &literal_url,
-            Some("ad4m://shacl_shape_uri"),
-        ))
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let shape_uri = match uri_links.first() {
-        Some(link) => link.data.target.clone(),
-        None => return Ok(None),
-    };
-
-    let shape_links = perspective
-        .get_links(&shacl_link_query(&shape_uri, None))
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let target_class = shape_links
-        .iter()
-        .find(|l| l.data.predicate.as_deref() == Some("sh://targetClass"))
-        .map(|l| l.data.target.clone());
-
-    Ok(target_class)
-}
-
-/// List the names of every SHACL shape stored in a perspective.
-/// Equivalent to the SDK's `PerspectiveProxy.getShaclNames()` but resolved
-/// in-process — one handler call replaces one `queryLinks` round trip, plus
-/// deduplication happens server-side.
-async fn get_shacl_names(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let names = resolve_shacl_names(&perspective).await?;
-    Ok(serde_json::to_value(names)?)
-}
-
-/// Resolve a shape's `sh:targetClass` by name without fetching its properties.
-/// Equivalent to the SDK's `PerspectiveProxy.getShaclTargetClass(name)` — two
-/// in-process link reads instead of two WS-RPC round trips.
-async fn get_shacl_target_class(
-    params: Value,
-    ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    let name = params.require_str("name")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
-    let target_class = resolve_shacl_target_class(&perspective, &name).await?;
-    // `null` when the shape (or its `sh://targetClass`) is absent — pins
-    // the wire contract the TS client already relies on
-    // (`PerspectiveProxy.getShaclTargetClass` maps this null to
-    // `undefined` at the proxy boundary).
-    Ok(serde_json::to_value(target_class)?)
-}
-
-/// Collect all link triples that define a shape and its property sub-shapes.
-/// Used by both `get_shacl` and `get_all_shacl` to avoid duplicating the
-/// multi-step resolution logic.
-pub(crate) async fn resolve_shacl_links(
-    perspective: &PerspectiveInstance,
-    name: &str,
-) -> Result<Option<(String, Vec<ShaclLinkTriple>)>, WsRpcError> {
-    // Step 1: name → shapeUri
-    let literal_url = format!("literal:string:shacl://{}", name);
-    let uri_links = perspective
-        .get_links(&shacl_link_query(
-            &literal_url,
-            Some("ad4m://shacl_shape_uri"),
-        ))
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let shape_uri = match uri_links.first() {
-        Some(link) => link.data.target.clone(),
-        None => {
-            // Diagnostic for the race Nico flagged in review r3897752007:
-            // the caller enumerated this name from `has_shacl` but the
-            // `shacl_shape_uri` edge is gone by the time we resolve it
-            // (concurrent unlink between the two reads). Debug-level:
-            // expected-in-race behaviour, not a bug — the caller's
-            // returned list simply omits the vanished shape.
-            log::debug!(
-                "🔎 🔗 shacl: name={name} resolved to no shape uri, skipping (concurrent unlink?)"
-            );
-            return Ok(None);
-        }
-    };
-
-    // Step 2: get all links from the shape node (targetClass, properties, etc.)
-    let shape_links = perspective
-        .get_links(&shacl_link_query(&shape_uri, None))
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    // Step 3: find property shape URIs
-    let prop_uris: Vec<String> = shape_links
-        .iter()
-        .filter(|l| l.data.predicate.as_deref() == Some("sh://property"))
-        .map(|l| l.data.target.clone())
-        .collect();
-
-    // Step 4: fetch links from each property sub-shape. These reads are
-    // independent, so we drive them concurrently with `try_join_all` (the
-    // old TypeScript client used `Promise.all` for the same reason; the
-    // first cut of this handler regressed to sequential `.await`s and
-    // paid one round trip per property in serial). See PR #935 review
-    // (r3897752002).
-    //
-    // The queries are materialised into an owned Vec first so each future
-    // borrows a value that outlives the join; borrowing a temporary
-    // built inside `.map(|_| ...)` would fail E0515.
-    let prop_queries: Vec<LinkQuery> = prop_uris
-        .iter()
-        .map(|prop_uri| shacl_link_query(prop_uri, None))
-        .collect();
-    let all_prop_links: Vec<DecoratedLinkExpression> =
-        futures::future::try_join_all(prop_queries.iter().map(|q| perspective.get_links(q)))
-            .await
-            .map_err(|e| WsRpcError::internal(e.to_string()))?
-            .into_iter()
-            .flatten()
-            .collect();
-
-    // Step 5: merge shape links + property links, deduplicate
-    let mut seen = std::collections::HashSet::new();
-    let mut triples = Vec::new();
-    for link in shape_links.iter().chain(all_prop_links.iter()) {
-        let source = link.data.source.clone();
-        let predicate = link.data.predicate.clone().unwrap_or_default();
-        let target = link.data.target.clone();
-        let key = format!("{} {} {}", source, predicate, target);
-        if seen.insert(key) {
-            triples.push(ShaclLinkTriple {
-                source,
-                predicate,
-                target,
-            });
-        }
-    }
-
-    Ok(Some((shape_uri, triples)))
-}
-
-/// Retrieve a single SHACL shape by name.  Returns the shape URI and all link
-/// triples needed to reconstruct the shape via `SHACLShape.fromLinks()`.
-/// Equivalent to the SDK's `PerspectiveProxy.getShacl(name)` — one handler
-/// call replaces 3+N `queryLinks` round trips.
-async fn get_shacl(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    let name = params.require_str("name")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
-
-    match resolve_shacl_links(&perspective, &name).await? {
-        Some((shape_uri, links)) => {
-            Ok(serde_json::to_value(PerspectiveShacl { shape_uri, links })?)
-        }
-        None => Ok(Value::Null),
-    }
-}
-
-/// Retrieve all SHACL shapes in one call.  Returns an array of
-/// `{name, shapeUri, links}` objects — the client reconstructs each shape
-/// with `SHACLShape.fromLinks(entry.links, entry.shapeUri)`.  Equivalent to
-/// the SDK's `PerspectiveProxy.getAllShacl()` — one handler call replaces
-/// 1 + N×(3+M) `queryLinks` round trips (N shapes, M properties each).
-async fn get_all_shacl(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let uuid = params.require_str("uuid")?;
-    check_capability(
-        &ctx.capabilities,
-        &perspective_query_capability(vec![uuid.clone()]),
-    )
-    .map_err(|e| WsRpcError::forbidden(e))?;
-
-    let perspective = get_perspective_with_access(&uuid, &ctx).await?;
-
-    // Step 1: get all shape names
-    let query = shacl_link_query("ad4m://self", Some("ad4m://has_shacl"));
-    let name_links = perspective
-        .get_links(&query)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let mut seen_names = std::collections::HashSet::new();
-    let names: Vec<String> = name_links
-        .iter()
-        .filter_map(|link| shape_name_from_has_shacl_target(&link.data.target))
-        .filter(|name| seen_names.insert(name.clone()))
-        .collect();
-
-    // Step 2: resolve each shape's full link set. Concurrent per-shape
-    // walk — each `resolve_shacl_links` call is independent, so we let
-    // them race and preserve original name order after joining. Recovers
-    // the concurrency the old TS client had via `Promise.all` (review
-    // r3897752002).
-    // Cheap fail-loud gate before the fan-out: if the name enumeration
-    // already exceeds the response cap there's no point resolving every
-    // shape only to reject the serialisation. Post-walk check below
-    // catches the race where extra names arrive between enumeration and
-    // response (e.g. via subscription).
-    if names.len() > MAX_SHACL_SHAPES_PER_RESPONSE {
-        return Err(WsRpcError::bad_request(format!(
-            "getAllShacl exceeds MAX_SHACL_SHAPES_PER_RESPONSE ({} > {}), use paginated variant (TODO: not yet implemented)",
-            names.len(),
-            MAX_SHACL_SHAPES_PER_RESPONSE,
-        )));
-    }
-
-    let resolved = futures::future::try_join_all(
-        names
-            .iter()
-            .map(|name| resolve_shacl_links(&perspective, name)),
-    )
-    .await?;
-
-    let mut results: Vec<PerspectiveNamedShacl> = Vec::with_capacity(names.len());
-    for (name, maybe) in names.iter().zip(resolved.into_iter()) {
-        match maybe {
-            Some((shape_uri, links)) => results.push(PerspectiveNamedShacl {
-                name: name.clone(),
-                shape_uri,
-                links,
-            }),
-            None => {
-                // `resolve_shacl_links` already logged the specific
-                // per-name drop at debug level; nothing to add here —
-                // this arm is just the filter that keeps the bulk
-                // response array clean.
-            }
-        }
-    }
-
-    if results.len() > MAX_SHACL_SHAPES_PER_RESPONSE {
-        return Err(WsRpcError::bad_request(format!(
-            "getAllShacl exceeds MAX_SHACL_SHAPES_PER_RESPONSE ({} > {}), use paginated variant (TODO: not yet implemented)",
-            results.len(),
-            MAX_SHACL_SHAPES_PER_RESPONSE,
-        )));
-    }
-
-    Ok(serde_json::to_value(results)?)
-}
-
 // ── Registration ──
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     use crate::perspectives::flow_instance::{
-        pass::FireOutcome, produced::ValidOutput, propose::ProposeOutcome,
+        pass::FireOutcome,
+        produced::ValidOutput,
+        propose::ProposeOutcome,
+        replica_state::{FlowFiredEntry, FlowStateEntry},
     };
     use crate::perspectives::interpretation::overlay::OverlayView;
+    let query = || Guard::perspective(perspective_query_capability);
+    let update = || Guard::perspective(perspective_update_capability);
 
+    // Neither names one perspective: `all` lists the ones the caller may read (a caller
+    // holding READ on some pointers gets only those), `create` makes one that the caller's
+    // user owns (no owner for the operator and apps).
     map.method::<NoParams, Vec<PerspectiveHandle>>("perspective.all", list_perspectives)
-        .read();
+        .read()
+        .guard(Guard::CapAnyPointer(perspective_query_capability(vec![
+            WILD_CARD.to_string(),
+        ])));
     map.method::<PerspectiveUuidParams, Option<PerspectiveHandle>>(
         "perspective.get",
         get_perspective_handler,
     )
-    .read();
+    .read()
+    .or_null()
+    .guard(query());
     map.method::<CreatePerspectiveRequest, PerspectiveHandle>(
         "perspective.create",
         create_perspective,
-    );
+    )
+    .guard(Guard::Cap(PERSPECTIVE_CREATE_CAPABILITY.clone()));
     map.method::<PerspectiveUpdateParams, PerspectiveHandle>(
         "perspective.update",
         update_perspective_handler,
-    );
-    map.method::<PerspectiveUuidParams, bool>("perspective.remove", delete_perspective);
+    )
+    .guard(update());
+    map.method::<PerspectiveUuidParams, bool>("perspective.remove", delete_perspective)
+        .guard(Guard::perspective(perspective_delete_capability));
     map.method::<PerspectiveUuidParams, Option<crate::types::domain::Perspective>>(
         "perspective.snapshot",
         get_snapshot,
     )
-    .read();
+    .read()
+    .or_null()
+    .guard(query());
     // Always answers 501; the result type is the snapshot URL it would return.
-    map.method::<PerspectiveUuidParams, String>("perspective.publishSnapshot", publish_snapshot);
+    map.method::<PerspectiveUuidParams, String>("perspective.publishSnapshot", publish_snapshot)
+        .guard(query());
     map.method::<PerspectiveQueryLinksParams, Vec<DecoratedLinkExpression>>(
         "perspective.queryLinks",
         query_links,
     )
-    .read();
+    .read()
+    .guard(query());
     map.method::<PerspectiveAddLinkParams, DecoratedLinkExpression>(
         "perspective.addLink",
         add_link,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveAddLinkExpressionParams, DecoratedLinkExpression>(
         "perspective.addLinkExpression",
         add_link_expression,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveAddLinksParams, Vec<DecoratedLinkExpression>>(
         "perspective.addLinks",
         add_links_bulk,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveUpdateLinkParams, DecoratedLinkExpression>(
         "perspective.updateLink",
         update_link,
-    );
-    map.method::<PerspectiveRemoveLinkParams, bool>("perspective.removeLink", remove_link);
+    )
+    .guard(update());
+    map.method::<PerspectiveRemoveLinkParams, bool>("perspective.removeLink", remove_link)
+        .guard(update());
     map.method::<PerspectiveRemoveLinksParams, Vec<DecoratedLinkExpression>>(
         "perspective.removeLinks",
         remove_links_bulk,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveLinkMutationsParams, PerspectiveLinkDiff>(
         "perspective.linkMutations",
         link_mutations,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveQueryParams, String>("perspective.queryProlog", query_prolog)
-        .read();
+        .read()
+        .guard(query());
     map.method::<PerspectiveSparqlParams, String>("perspective.querySparql", query_sparql)
-        .read();
-    map.method::<PerspectiveAddSdnaParams, PerspectiveAddSdnaResult>(
-        "perspective.addSdna",
-        add_sdna,
-    );
-    map.method::<PerspectiveExecuteCommandsParams, ()>(
-        "perspective.executeCommands",
-        execute_commands,
-    );
-    map.method::<PerspectiveCreateSubjectParams, bool>("perspective.createSubject", create_subject);
+        .read()
+        .guard(query());
+    map.method::<PerspectiveRegisterShapesParams, RegisterResult>(
+        "perspective.registerShapes",
+        register_shapes,
+    )
+    .guard(update());
+    map.method::<PerspectiveShapesParams, Vec<ShapeSummary>>("perspective.shapes", shapes)
+        .read()
+        .guard(query());
     map.method::<PerspectiveGetSubjectDataParams, String>(
         "perspective.getSubjectData",
         get_subject_data,
     )
-    .read();
-    map.method::<PerspectiveUuidParams, String>("perspective.createBatch", create_batch);
+    .read()
+    .guard(query());
+    map.method::<PerspectiveUuidParams, String>("perspective.createBatch", create_batch)
+        .guard(update());
     map.method::<PerspectiveCommitBatchParams, PerspectiveLinkDiff>(
         "perspective.commitBatch",
         commit_batch,
-    );
-    map.method::<PerspectiveQueryParams, PerspectiveSubscribeQueryResult>(
-        "perspective.subscribeQuery",
-        subscribe_query,
-    );
-    map.method::<PerspectiveSubscriptionParams, bool>(
-        "perspective.keepAliveQuery",
-        keep_alive_query,
-    );
-    map.method::<PerspectiveSubscriptionParams, bool>("perspective.disposeQuery", dispose_query);
-    // Always answers 501; the result type mirrors `perspective.subscribeQuery`.
-    map.method::<PerspectiveQueryParams, PerspectiveSubscribeQueryResult>(
-        "perspective.subscribeSparql",
-        subscribe_sparql_query,
-    );
-    map.method::<PerspectiveSubscriptionParams, bool>(
-        "perspective.keepAliveSparql",
-        keep_alive_query,
-    );
-    map.method::<PerspectiveSubscriptionParams, bool>("perspective.disposeSparql", dispose_query);
+    )
+    .guard(update());
+    map.method::<PerspectiveDiscardBatchParams, bool>("perspective.discardBatch", discard_batch)
+        .guard(update());
+    map.method::<PerspectiveSubscribeParams, PerspectiveSubscribed>(
+        "perspective.subscribe",
+        subscribe,
+    )
+    .opens()
+    .guard(query());
+    map.method::<PerspectiveSubscriptionParams, PerspectiveResynced>(
+        "perspective.resyncSubscription",
+        resync_subscription,
+    )
+    .guard(query());
+    map.method::<PerspectiveSubscriptionParams, bool>("perspective.disposeQuery", dispose_query)
+        .guard(query());
     map.method::<PerspectiveModelQueryParams, String>(
         "perspective.modelQuery",
         model_query_handler,
     )
-    .read();
+    .read()
+    .guard(query());
     map.method::<PerspectiveSubjectClassesOfParams, std::collections::HashMap<String, Vec<String>>>(
         "perspective.subjectClassesOf",
         subject_classes_of_handler,
     )
-    .read();
-    map.method::<PerspectiveModelQueryParams, PerspectiveModelSubscribeResult>(
-        "perspective.modelSubscribe",
-        model_subscribe_handler,
-    );
+    .read()
+    .guard(query());
     map.method::<PerspectiveEvaluateGettersParams, String>(
         "perspective.evaluateGetters",
         evaluate_getters_handler,
     )
-    .read();
+    .read()
+    .guard(query());
     map.method::<RunInterpretationRequest, Vec<String>>(
         "perspective.runInterpretation",
         run_interpretation_handler,
     )
-    .long();
+    .long()
+    .guard(update());
     map.method::<RunInterpretationWithHarnessRequest, Vec<String>>(
         "perspective.runInterpretationWithHarness",
         run_interpretation_with_harness_handler,
     )
-    .long();
+    .long()
+    .guard(update());
     map.method::<PerspectiveAddAutoProcessorParams, String>(
         "perspective.addAutoProcessor",
         add_auto_processor_handler,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveRemoveAutoProcessorParams, bool>(
         "perspective.removeAutoProcessor",
         remove_auto_processor_handler,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveResolveInterpretationParams, bool>(
         "perspective.acceptInterpretation",
         accept_interpretation_handler,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveResolveInterpretationParams, bool>(
         "perspective.rejectInterpretation",
         reject_interpretation_handler,
-    );
-    map.method::<PerspectiveUuidParams, Vec<OverlayView>>(
+    )
+    .guard(update());
+    map.method::<InterpretationOverlaysParams, Vec<OverlayView>>(
         "perspective.interpretationOverlays",
         interpretation_overlays_handler,
     )
-    .read();
+    .read()
+    .guard(query());
     map.method::<PerspectiveFlowProposalParams, Vec<FireOutcome>>(
         "perspective.acceptFlowProposal",
         accept_flow_proposal_handler,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveFlowProposalParams, PerspectiveRejectFlowProposalResult>(
         "perspective.rejectFlowProposal",
         reject_flow_proposal_handler,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveProposeFlowTransitionParams, ProposeOutcome>(
         "perspective.proposeFlowTransition",
         propose_flow_transition_handler,
-    );
+    )
+    .guard(update());
     map.method::<PerspectiveVerifyFlowReceiptParams, PerspectiveFlowReceiptVerdict>(
         "perspective.verifyFlowReceipt",
         verify_flow_receipt_handler,
     )
-    .read();
+    .read()
+    .guard(query());
     map.method::<PerspectiveFlowValidOutputsParams, Vec<ValidOutput>>(
         "perspective.flowValidOutputs",
         flow_valid_outputs_handler,
     )
-    .read();
+    .read()
+    .guard(query());
     map.method::<PerspectiveMintFlowReceiptParams, PerspectiveMintFlowReceiptResult>(
         "perspective.mintFlowReceipt",
         mint_flow_receipt_handler,
-    );
-    map.method::<PerspectiveUuidParams, Vec<String>>("perspective.getShaclNames", get_shacl_names)
-        .read();
-    map.method::<PerspectiveShaclNameParams, Option<String>>(
-        "perspective.getShaclTargetClass",
-        get_shacl_target_class,
     )
-    .read();
-    map.method::<PerspectiveShaclNameParams, Option<PerspectiveShacl>>(
-        "perspective.getShacl",
-        get_shacl,
+    .guard(update());
+    map.method::<PerspectiveFlowStatesParams, Vec<FlowStateEntry>>(
+        "perspective.flowStates",
+        flow_states_handler,
     )
-    .read();
-    map.method::<PerspectiveUuidParams, Vec<PerspectiveNamedShacl>>(
-        "perspective.getAllShacl",
-        get_all_shacl,
+    .read()
+    .guard(query());
+    map.method::<PerspectiveFlowFiredParams, Vec<FlowFiredEntry>>(
+        "perspective.flowFired",
+        flow_fired_handler,
     )
-    .read();
+    .read()
+    .guard(query());
 }
 
 // ── Contracts ──
@@ -2804,6 +2230,10 @@ pub struct PerspectiveQueryLinksParams {
     pub until_date: Option<String>,
     #[ts(optional, type = "number")]
     pub limit: Option<i64>,
+    /// The read leaves out links whose verdict is `invalid`; `true` returns them too,
+    /// each with its verdict.
+    #[ts(optional)]
+    pub include_unverified: Option<bool>,
 }
 
 #[derive(Deserialize, TS)]
@@ -2878,6 +2308,34 @@ pub struct PerspectiveQueryParams {
     pub query: String,
 }
 
+/// `perspective.subscribe`: a live query on a perspective, a model query or a SPARQL query
+/// (exactly one of `model` and `sparql`). The subscription id is the client's, so it can end
+/// the subscription without the reply (after a timeout or an abort).
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct PerspectiveSubscribeParams {
+    pub uuid: String,
+    pub subscription_id: String,
+    #[ts(optional)]
+    pub model: Option<ModelLiveParams>,
+    #[ts(optional)]
+    pub sparql: Option<String>,
+}
+
+/// The model query of a `perspective.subscribe`: [`PerspectiveModelQueryParams`] without the
+/// perspective. Exactly one of `className` and `classNames`.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ModelLiveParams {
+    #[ts(optional)]
+    pub class_name: Option<String>,
+    #[ts(optional)]
+    pub class_names: Option<Vec<String>>,
+    pub query_json: String,
+}
+
 #[derive(Deserialize, TS)]
 #[ts(export)]
 pub struct PerspectiveSparqlParams {
@@ -2888,45 +2346,12 @@ pub struct PerspectiveSparqlParams {
     pub engine: Option<String>,
 }
 
-/// One SDNA entry (`entries` absent) or a batch of them.
-#[derive(Deserialize, TS)]
-#[serde(untagged)]
-#[ts(export)]
-pub enum PerspectiveAddSdnaParams {
-    Batch {
-        uuid: String,
-        entries: Vec<AddSdnaRequest>,
-    },
-    Single {
-        uuid: String,
-        #[serde(flatten)]
-        entry: AddSdnaRequest,
-    },
-}
-
-/// One flag per entry for a batch; one flag for a single entry.
-#[derive(Deserialize, TS)]
-#[serde(untagged)]
-#[ts(export)]
-pub enum PerspectiveAddSdnaResult {
-    Batch(Vec<bool>),
-    Single(bool),
-}
-
+/// The shapes to register, each as the class of its target class.
 #[derive(Deserialize, TS)]
 #[ts(export)]
-pub struct PerspectiveExecuteCommandsParams {
+pub struct PerspectiveRegisterShapesParams {
     pub uuid: String,
-    #[serde(flatten)]
-    pub body: ExecuteCommandsRequest,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveCreateSubjectParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: CreateSubjectRequest,
+    pub shapes: Vec<SHACLShape>,
 }
 
 #[derive(Deserialize, TS)]
@@ -2945,12 +2370,50 @@ pub struct PerspectiveCommitBatchParams {
     pub body: CommitBatchRequest,
 }
 
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct PerspectiveDiscardBatchParams {
+    pub uuid: String,
+    #[serde(flatten)]
+    pub body: DiscardBatchRequest,
+}
+
+/// `names` restricts the reply to those classes, each named by its name
+/// (every class of that name) or its target class IRI; unknown ones are left
+/// out.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct PerspectiveShapesParams {
+    pub uuid: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub names: Option<Vec<String>>,
+}
+
+/// Reply to `perspective.subscribe`:
+/// the first result, as JSON, at its revision (0 unless a change was
+/// published while it was computed).
 #[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct PerspectiveSubscribeQueryResult {
+pub struct PerspectiveSubscribed {
     pub subscription_id: String,
-    pub result: String,
+    #[ts(type = "any")]
+    pub result: Value,
+    #[ts(type = "number")]
+    pub revision: u64,
+}
+
+/// Reply to `perspective.resyncSubscription`: the subscription's current
+/// revision and the result it describes.
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PerspectiveResynced {
+    #[ts(type = "number")]
+    pub revision: u64,
+    #[ts(type = "any")]
+    pub result: Value,
 }
 
 #[derive(Deserialize, TS)]
@@ -2962,20 +2425,51 @@ pub struct PerspectiveSubscriptionParams {
 }
 
 /// Wire names stay snake_case, as the handlers read them.
+///
+/// Exactly one of `class_name` and `class_names`: one class, or one query over
+/// the union of several (#1238), whose rows carry `__subjectClass` and
+/// `__subjectClasses`.
 #[derive(Deserialize, TS)]
 #[ts(export)]
 pub struct PerspectiveModelQueryParams {
     pub uuid: String,
-    pub class_name: String,
+    #[ts(optional)]
+    pub class_name: Option<String>,
+    #[ts(optional)]
+    pub class_names: Option<Vec<String>>,
     pub query_json: String,
 }
 
-/// Wire names stay snake_case, as the SDK reads them.
-#[derive(Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveModelSubscribeResult {
-    pub subscription_id: String,
-    pub result: String,
+/// The classes a `modelQuery` call names: `class_name` or
+/// `class_names`, never both and never neither.
+fn query_classes(params: &Value) -> Result<QueryClasses, WsRpcError> {
+    let one = params.opt_str("class_name");
+    let many: Option<Vec<String>> = match params.get("class_names") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
+            WsRpcError::bad_request(format!(
+                "Invalid parameter 'class_names': expected string[]: {e}"
+            ))
+        })?),
+    };
+    classes_of(one, many)
+}
+
+/// `class_name` or `class_names`, never both and never neither.
+fn classes_of(one: Option<String>, many: Option<Vec<String>>) -> Result<QueryClasses, WsRpcError> {
+    match (one, many) {
+        (Some(name), None) => Ok(QueryClasses::One(name)),
+        (None, Some(names)) if !names.is_empty() => Ok(QueryClasses::union(names)),
+        (None, Some(_)) => Err(WsRpcError::bad_request(
+            "Parameter 'class_names' must name at least one class".to_string(),
+        )),
+        (Some(_), Some(_)) => Err(WsRpcError::bad_request(
+            "Pass 'class_name' or 'class_names', not both".to_string(),
+        )),
+        (None, None) => Err(WsRpcError::bad_request(
+            "Missing required parameter: 'class_name' (or 'class_names')".to_string(),
+        )),
+    }
 }
 
 #[derive(Deserialize, TS)]
@@ -3036,8 +2530,8 @@ pub struct PerspectiveAddAutoProcessorParams {
     #[ts(optional, type = "any")]
     pub existing_scope: Option<crate::perspectives::model_query::types::Scope>,
     #[serde(default)]
-    #[ts(optional, type = "any")]
-    pub mint_scope: Option<crate::perspectives::model_query::types::Scope>,
+    #[ts(optional, type = "any[]")]
+    pub mint_scopes: Vec<crate::perspectives::model_query::types::Scope>,
     #[serde(default)]
     #[ts(optional)]
     pub max_tool_calls: Option<u32>,
@@ -3052,6 +2546,18 @@ pub struct PerspectiveAddAutoProcessorParams {
 pub struct PerspectiveRemoveAutoProcessorParams {
     pub uuid: String,
     pub processor_id: String,
+}
+
+/// `scope` limits the list to the overlays on the targets of `<scope.id>
+/// <scope.predicate> ?`; omit it for every overlay of the perspective. Only the
+/// raw `{ id, predicate }` form is accepted.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct InterpretationOverlaysParams {
+    pub uuid: String,
+    #[serde(default)]
+    #[ts(optional, type = "{ id: string; predicate: string }")]
+    pub scope: Option<crate::perspectives::model_query::types::Scope>,
 }
 
 /// `property` scopes the resolution to one predicate; omit it for the whole base.
@@ -3126,6 +2632,26 @@ pub struct PerspectiveFlowReceiptVerdict {
     pub voters: Option<Vec<String>>,
 }
 
+/// `perspective.flowStates`: the calling agent's recorded state of each flow
+/// instance (#1424). Instances it has not derived yet are absent.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct PerspectiveFlowStatesParams {
+    pub uuid: String,
+    /// Narrow to these instance URIs; all of the agent's instances if absent.
+    #[ts(optional)]
+    pub instances: Option<Vec<String>>,
+}
+
+/// `perspective.flowFired`: for each of `instances`, in order, the proposals
+/// the calling agent's pass has recorded as fired, sorted.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct PerspectiveFlowFiredParams {
+    pub uuid: String,
+    pub instances: Vec<String>,
+}
+
 #[derive(Deserialize, TS)]
 #[ts(export)]
 pub struct PerspectiveFlowValidOutputsParams {
@@ -3154,26 +2680,23 @@ pub struct PerspectiveMintFlowReceiptResult {
     pub receipt: Value,
 }
 
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveShaclNameParams {
-    pub uuid: String,
-    pub name: String,
-}
+#[cfg(test)]
+mod credit_check_tests {
+    use super::*;
 
-#[derive(Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct PerspectiveShacl {
-    pub shape_uri: String,
-    pub links: Vec<ShaclLinkTriple>,
-}
-
-#[derive(Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct PerspectiveNamedShacl {
-    pub name: String,
-    pub shape_uri: String,
-    pub links: Vec<ShaclLinkTriple>,
+    // On dev a closed database panicked these checks, so the write failed. The read error
+    // must not count as free hosting: the write would go through unchecked and uncharged.
+    #[test]
+    fn a_closed_database_is_not_free_hosting() {
+        let _closed = crate::test_utils::DbClosed::now();
+        let did = Some("did:key:z6MkClosedDbWriter");
+        assert!(check_credits(did).is_err(), "check_credits");
+        assert!(
+            reserve_credits(did, DEFAULT_LINK_WRITE).is_err(),
+            "reserve_credits"
+        );
+        // The main agent pays nothing and reads no setting.
+        assert!(check_credits(None).is_ok());
+        assert!(reserve_credits(None, DEFAULT_LINK_WRITE).is_ok());
+    }
 }

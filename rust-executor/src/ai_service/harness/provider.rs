@@ -1,6 +1,5 @@
 //! `ToolProvider` — the shared seam between MCP and the interpretation-pass
-//! LLM harness. Design: [[planning/llm-harness-design-2026-08-21-v3.md]] §6
-//! + v2 §Q4.
+//! LLM harness.
 //!
 //! Both the `rmcp` transport and the harness loop consume the same tool
 //! metadata + dispatch through this trait. No duplication: if Josh adds a
@@ -63,12 +62,12 @@ impl Default for SideEffect {
 /// LLM-facing description of one tool. The three schema fields map 1-to-1
 /// onto the OpenAI `tools[]` request array (function.name /
 /// function.description / function.parameters). No wrapper: the harness
-/// passes this straight into `chat_gpt_lib_rs` / kalosm and the LLM sees
+/// passes this straight into the provider's `tools[]` and the LLM sees
 /// exactly what's here.
 ///
 /// `parameters` is a JSON Schema fragment describing the argument object.
 /// Zero-arg tools use `{"type":"object","properties":{},"required":[]}` —
-/// don't drop the object wrapper (OpenAI + kalosm both reject bare types).
+/// don't drop the object wrapper (OpenAI rejects bare types).
 ///
 /// `side_effect` is NOT sent to the LLM. It's an internal classification
 /// consumed by [`is_read_only`] (which drives the harness's read-only cut)
@@ -137,7 +136,7 @@ impl ToolSchema {
 /// Dynamic per-class tools (generated from currently-registered SHACL
 /// classes) are recomputed on each `tools()` call by design — that keeps the
 /// tool surface in sync with the perspective's current shape without any
-/// invalidation bookkeeping (design v2 §3: "not doing tool caching").
+/// invalidation bookkeeping (no tool caching).
 ///
 /// `call()` returns a plain `String` result. The harness slots it in as the
 /// content of the next `role: "tool"` message; the MCP transport wraps it
@@ -157,8 +156,8 @@ pub trait ToolProvider: Send + Sync {
 }
 
 /// Filter that narrows one provider's surface to a caller-defined subset.
-/// Enables the per-flow-step allowlist (v3 §1) + the interpretation-pass
-/// read-only cut (v2 §Q5) without touching the underlying provider.
+/// Enables the per-flow-step allowlist and the interpretation-pass
+/// read-only cut without touching the underlying provider.
 ///
 /// Kept generic (predicate on `&ToolSchema`) rather than a hard-coded
 /// allowlist so callers can filter by name prefix, by description content,
@@ -225,9 +224,10 @@ impl<P: ToolProvider + ?Sized + 'static> ToolProvider for FilteredProvider<P> {
 /// Behaviour:
 /// - `tools()` — for each inner schema, strip the bound parameter names from
 ///   `properties` and `required`. Non-object schemas pass through unchanged.
-/// - `call()` — merge the bound values into `args` (bound values do NOT
-///   override an argument the LLM already supplied; the strip step keeps the
-///   LLM from seeing them, so this is defense-in-depth) and delegate.
+/// - `call()` — write the bound values into `args` and delegate. A bound value
+///   always replaces an argument of the same name that the LLM sent: the
+///   binding states the scope of the pass (the perspective it runs on), and
+///   transcript content must not steer a call outside it.
 pub struct BoundArgsProvider<P: ToolProvider + ?Sized> {
     inner: Arc<P>,
     bindings: std::collections::BTreeMap<String, Value>,
@@ -291,12 +291,12 @@ fn merge_bound_into_args(args: &mut Value, bindings: &std::collections::BTreeMap
     }
     if let Value::Object(map) = args {
         for (k, v) in bindings {
-            map.entry(k.clone()).or_insert_with(|| v.clone());
+            map.insert(k.clone(), v.clone());
         }
     }
 }
 
-/// The interpretation-pass read-only cut (v2 §Q5) — the harness wraps
+/// The interpretation-pass read-only cut — the harness wraps
 /// `Ad4mToolProvider` in `FilteredProvider::new(_, is_read_only)` before
 /// handing it to a pass.
 ///
@@ -465,7 +465,7 @@ mod tests {
     async fn zero_arg_schema_is_openai_valid_empty_object() {
         let t = ToolSchema::zero_arg("noop", "does nothing");
         // Empty-object schemas STILL need the object wrapper — OpenAI
-        // + kalosm both reject a bare type field with no properties.
+        // rejects a bare type field with no properties.
         assert_eq!(t.parameters["type"], "object");
         assert!(t.parameters["properties"].is_object());
         assert!(t.parameters["required"].is_array());
@@ -690,21 +690,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bound_args_does_not_override_llm_supplied_value() {
-        // Defense-in-depth: the schema hides the param, but if an out-of-band
-        // arg smuggles it in, respect the LLM's value rather than clobbering.
+    async fn bound_args_replace_an_llm_supplied_value() {
+        // The schema hides the param, but a model steered by transcript content
+        // can still send it. The bound perspective wins, so the pass stays on it.
         let inner = Arc::new(MockProvider::new(vec![schema_with_perspective_id()]));
         let recorder = inner.clone();
         let bound = BoundArgsProvider::new(inner, perspective_id_bound());
         let out = bound
             .call(
                 "extbelief_query",
-                json!({"perspective_id": "override", "limit": 1}),
+                json!({"perspective_id": "another-users-perspective", "limit": 1}),
             )
             .await;
         assert!(out.is_ok());
         let calls = recorder.recorded_calls();
-        assert_eq!(calls[0].1["perspective_id"], "override");
+        assert_eq!(calls[0].1["perspective_id"], "uuid-under-test");
+        assert_eq!(calls[0].1["limit"], 1);
     }
 
     #[tokio::test]

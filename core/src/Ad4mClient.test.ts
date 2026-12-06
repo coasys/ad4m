@@ -1,5 +1,6 @@
 import { Ad4mClient } from './Ad4mClient';
-import { ApiClient } from './apiClient';
+import { ApiClient, RpcError } from './apiClient';
+import type { FlowRefusal } from './generated/api';
 import { Perspective } from './perspectives/Perspective';
 import { LinkQuery } from './perspectives/LinkQuery';
 import type { EventMap, EventName } from './generated/api/Events';
@@ -34,19 +35,37 @@ const originalWebSocket = (global as any).WebSocket;
 
 type RpcHandler = unknown | ((params: Record<string, unknown>) => unknown);
 
+/** A handler result under this key is sent as the reply's `error` member instead of `result`. */
+const RPC_ERROR = '__rpcError';
+
 const MOCK_RESPONSES: Record<string, RpcHandler> = {
     // ── Agent ──
-    'agent.get': { did: 'did:test:123', perspective: new Perspective(), directMessageLanguage: 'lang://dm' },
-    'agent.status': { did: 'did:test:123', didDocument: 'doc', isInitialized: true, isUnlocked: true },
+    'agent.get': { did: 'did:test:123', perspective: new Perspective(), directMessageLanguage: 'lang://dm', identity: 'did:scid:coasys:1:QmTest' },
+    'agent.status': { did: 'did:test:123', didDocument: 'doc', isInitialized: true, isUnlocked: true, identity: 'did:scid:coasys:1:QmTest' },
+    // ── Identity ──
+    'identity.status': { did: 'did:scid:coasys:1:QmTest', deviceKey: 'z6MkTest', deviceEnc: 'z6LSTest', keyId: 'd1', revoked: null, head: null, fork: null, storeBehind: null, store: { url: 'https://store.ad4m.dev', trusted: true } },
+    'identity.claimOffer': (p: Record<string, unknown>) => ({ did: 'did:scid:coasys:1:QmTest', offerId: 'offer', matchCode: 'R7K Q2M', kind: 'node', expires: 1, needsAccept: false, echo: p }),
+    'identity.acceptJoin': { accepted: true },
+    'identity.cancelJoin': { cancelled: true },
+    'identity.endPrepared': { state: 'ended', cancelled: ['offer'] },
+    'identity.log': (p: Record<string, unknown>) => ({ did: p.did, events: [], head: null, fork: null }),
+    'identity.devices': [],
+    'identity.rekey': { sign: 'did:key:z6MkNew', enc: 'z6LSNew' },
+    'identity.custodyStatus': { sign: 'did:key:z6MkTest', enc: 'z6LSTest' },
+    'identity.resolve': (p: Record<string, unknown>) => ({
+        didDocument: { '@context': ['https://www.w3.org/ns/did/v1'], id: p.didUrl, controller: p.didUrl, verificationMethod: [], authentication: [], assertionMethod: [], keyAgreement: [], capabilityInvocation: [] },
+        didDocumentMetadata: { versionId: '2', deactivated: false },
+        didResolutionMetadata: { contentType: 'application/did+ld+json', 'coasys:source': 'cache', 'coasys:headTrusted': true },
+    }),
     'agent.generate': { did: 'did:test:generated', didDocument: 'doc', isInitialized: true, isUnlocked: true },
     'agent.lock': { did: 'did:test:123', isInitialized: true, isUnlocked: false },
     'agent.unlock': { did: 'did:test:123', isInitialized: true, isUnlocked: true },
-    'agent.import': { did: 'did:test:imported', isInitialized: true, isUnlocked: true },
-    'agent.byDid': (p: Record<string, unknown>) => ({ did: p.did, perspective: new Perspective() }),
+    'agent.byDIDs': (p: Record<string, unknown>) => (p.dids as string[]).map(did => ({ did, perspective: new Perspective() })),
     'agent.updateProfile': { did: 'did:test:123', perspective: new Perspective(), directMessageLanguage: 'lang://dm' },
     'agent.sign': 'signed-message-data',
     'agent.isLocked': false,
-    'agent.requestCapability': 'request-id-123',
+    'agent.requestCapability': (p: Record<string, unknown>) =>
+        'agent' in p ? `request-for-${p.agent}` : 'request-id-123',
     'agent.permitCapability': 'permitted-token',
     'agent.generateJwt': 'jwt-token-abc',
     'agent.getApps': [{ requestId: 'app1', auth: {}, token: 'tok', revoked: false }],
@@ -75,7 +94,6 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'perspective.snapshot': {
         links: [{ author: 'did:test:123', timestamp: '2024-01-01', data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true } }],
     },
-    'perspective.publishSnapshot': 'Qm123',
     'perspective.queryLinks': [
         { author: 'did:test:123', timestamp: '2024-01-01', data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true } },
     ],
@@ -100,16 +118,32 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
         data: { source: 'new-s', predicate: 'p', target: 't' }, proof: { valid: true },
     },
     'perspective.removeLink': true,
-    'perspective.queryProlog': JSON.stringify([{ X: 'test' }]),
     'perspective.querySparql': JSON.stringify([{ id: '1' }]),
-    'perspective.addSdna': true,
-    'perspective.executeCommands': true,
-    'perspective.createSubject': true,
+    'perspective.registerShapes': { unchanged: [], written: ['test://TestClass'], generation: 1 },
+    // A `colour` property is refused as the executor refuses an unknown property: 422 with the
+    // InstanceError as data.
+    'perspective.mutate': (p: Record<string, unknown>) =>
+        (p.ops as { values?: Record<string, unknown> }[]).some(o => o.values?.colour !== undefined)
+            ? { [RPC_ERROR]: {
+                code: 422,
+                message: "Validation failed for class 'Task': colour (unknownProperty)",
+                data: { kind: 'validation', className: 'Task', errors: [{
+                    property: 'colour', problem: { kind: 'unknownProperty', class: 'Task', available: ['title'] },
+                    expectedType: null, cardinality: null, allowedValues: null, received: 'red', item: null,
+                }] },
+            } }
+            : { ids: (p.ops as { id?: string }[]).map(o => o.id ?? 'ad4m://obj/new') },
+    // A move to `nowhere` is refused as the executor refuses it: 409 with the FlowRefusal as data.
+    'perspective.proposeFlowTransition': () => ({ [RPC_ERROR]: {
+        code: 409,
+        message: '`nowhere` is not reachable from `identified` - no proposal written',
+        data: { kind: 'not-reachable', from: 'identified', to: 'nowhere' },
+    } }),
     'perspective.getSubjectData': '{"name":"test"}',
     'perspective.createBatch': 'batch-id-1',
     'perspective.commitBatch': { additions: [], removals: [] },
-    'perspective.subscribeQuery': true,
-    'perspective.keepAliveQuery': true,
+    'perspective.subscribe': { subscriptionId: 'sub-1', result: [{ s: 'a' }], revision: 0 },
+    'perspective.resyncSubscription': { revision: 3, result: [{ s: 'c' }] },
     'events.watch': true,
     'perspective.disposeQuery': true,
 
@@ -124,7 +158,6 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
         templateAppliedParams: null, possibleTemplateParams: null, sourceCodeLink: null,
     },
     'language.source': 'source-code-here',
-    'language.writeSettings': true,
     'language.applyTemplate': { name: 'applied-lang', address: 'lang://applied' },
     'language.publish': {
         name: 'published-lang', address: 'lang://published', description: 'Published',
@@ -146,6 +179,9 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'neighbourhood.otherAgents': ['did:other:1', 'did:other:2'],
     'neighbourhood.hasTelepresence': true,
     'neighbourhood.onlineAgents': [{ did: 'did:test:1', status: new Perspective() }],
+    'sfu.status': { reachability: 'nat', isPublic: false, bindAddress: '127.0.0.1:9000', detail: 'nat', loopIterations: 0, datagramsSent: 0 },
+    'sfu.servesAllMembers': true,
+    'neighbourhood.ownOnlineStatus': null,
     'neighbourhood.setOnlineStatus': true,
     'neighbourhood.sendSignal': true,
     'neighbourhood.sendBroadcast': true,
@@ -159,10 +195,10 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
         };
     },
     'expression.getMany': (p: Record<string, unknown>) => {
-        // Return one result per URL (aligned by index), matching real API behavior
+        // One entry per URL, in order: what `expression.get` answers for it.
         const urls = (p.urls || []) as string[];
-        return urls.map((url: string) => ({
-            author: 'did:test:1', timestamp: '2023-01-01', data: { type: 'test' },
+        return urls.map(() => ({
+            author: 'did:test:123', timestamp: '2024-01-01', data: '{"content":"hello"}',
             language: { address: 'lang://test' }, proof: { valid: true },
         }));
     },
@@ -171,7 +207,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'expression.interact': 'interaction-result',
 
     // ── Runtime ──
-    'runtime.info': { ad4mExecutorVersion: '0.1.0', isUnlocked: true, isInitialized: true },
+    'runtime.info': { ad4mExecutorVersion: '0.1.0', ad4mExecutorCommit: null, isUnlocked: true, isInitialized: true },
     'runtime.tlsDomain': 'test.domain.com',
     'runtime.quit': true,
     'runtime.openLink': true,
@@ -190,22 +226,28 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'runtime.grantNotification': true,
     'runtime.deleteNotification': true,
     'runtime.setStatus': true,
-    'runtime.linkLanguageTemplates': ['lang://template1'],
+    'runtime.linkLanguageTemplates': [{ address: 'template1', name: 'Template 1', possibleTemplateParams: ['uid', 'name'] }],
     'runtime.addLinkLanguageTemplates': ['lang://template1', 'lang://template2'],
     'runtime.removeLinkLanguageTemplates': ['lang://template1'],
     'runtime.hcAgentInfos': ['hc-agent-info-1', 'hc-agent-info-2'],
     'runtime.addHcAgentInfos': true,
     'runtime.networkMetrics': 'metrics-data',
     'runtime.restartHolochain': true,
+    'runtime.restart': true,
+    'runtime.logTail': (p: Record<string, unknown>) => ({ lines: [`asked ${p.lines}`] }),
+    'runtime.setLogFilter': (p: Record<string, unknown>) => ({ startupFilter: 'rust_executor=info', overrideFilter: p.filter, revertsAt: '2026-11-20T01:00:00+00:00' }),
+    'runtime.logFilter': { startupFilter: 'rust_executor=info', overrideFilter: null, revertsAt: null },
+    'runtime.config': { values: { mcp_port: 3001 }, keys: [{ key: 'mcp_port', class: 'restart' }, { key: 'port', class: 'machine', pinned: 'config' }], restartPending: false, file: '/data/adam/config.json' },
+    'runtime.setConfig': (p: Record<string, unknown>) => ({ restartPending: true, refused: p.unset ? [{ key: 'port', reason: 'local-only' }] : [] }),
     'runtime.verifySignature': true,
     'runtime.exportData': true,
-    'runtime.importData': { success: true, count: 5 },
+    'runtime.importData': { imported: 5, skipped: 0 },
     'runtime.freeHostingEnabled': false,
     'runtime.setFreeHostingEnabled': true,
     'runtime.computeLog': [],
 
     // ── AI ──
-    'ai.models': [{ id: 'model-1', name: 'GPT-Test', modelType: 'LLM', api: 'openai' }],
+    'ai.models': [{ id: 'model-1', name: 'GPT-Test', modelType: 'LLM', endpointId: 'e1', remoteModel: 'gpt-5', status: { state: 'READY' } }],
     'ai.addModel': 'model-new-id',
     'ai.updateModel': true,
     'ai.removeModel': true,
@@ -216,12 +258,27 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'ai.updateTask': { taskId: 'task-1', name: 'updated', modelId: 'model-1', systemPrompt: 'Updated', promptExamples: [] },
     'ai.removeTask': true,
     'ai.prompt': 'This is the AI response',
-    'ai.modelLoadingStatus': { model: 'model-1', progress: 100, status: 'loaded' },
+    'ai.modelStatus': { state: 'READY' },
+    'ai.discoverModels': [{ id: 'qwen3:8b', capabilities: ['chat'] }],
 
     // ── Users (unauthenticated on server — empty token allowed) ──
     'user.create': { success: true, did: 'did:test:new-user' },
     'user.login': 'login-jwt-token',
     'user.verifyEmail': 'verified-token',
+    'user.logout': true,
+    'user.revokeAllSessions': true,
+    'user.sessionChallenge': (() => {
+        let n = 0
+        return () => ({ challenge: `challenge-${++n}`.padEnd(43, 'x'), executor: 'did:key:z6MkExecutor', expiresAt: 1060 })
+    })(),
+    'user.loginWithKey': { token: 'key-jwt', expiresAt: 4600, grantId: 'grant-1', role: 'operator', did: 'did:key:z6MkMain', scid: 'did:scid:coasys:1:QmS' },
+    'user.renewSession': { token: 'renewed-jwt', expiresAt: 8200 },
+    'user.currentSession': { role: 'operator', did: 'did:key:z6MkMain', scid: 'did:scid:coasys:1:QmS', keyId: 'd2', grantId: 'grant-1', expiresAt: 4600, operatorSource: 'key' },
+    'user.endAllSessions': { ended: 2 },
+    'agent.signSessionStatement': (p: Record<string, unknown>) => ({
+        statement: { ...(p.statement as object), scid: 'did:scid:coasys:1:QmS', key: 'z6MkDevice' },
+        sig: 'zSig',
+    }),
     'user.requestVerification': { success: true, message: 'Verification email sent', requiresPassword: false, isExistingUser: true },
     'user.list': [{ email: 'user@test.com', credits: 100, freeAccess: false }],
     'user.multiUserEnabled': false,
@@ -319,7 +376,8 @@ class MockWebSocket {
                 : handler;
 
             const reply = (value: unknown) => setTimeout(() => {
-                this.onmessage?.({ data: JSON.stringify({ id, result: value }) });
+                const error = (value as Record<string, unknown> | null)?.[RPC_ERROR];
+                this.onmessage?.({ data: JSON.stringify(error ? { id, error } : { id, result: value }) });
             }, 0);
             if (result instanceof Promise) result.then(reply);
             else reply(result);
@@ -375,12 +433,11 @@ function wireHandle(uuid: string): PerspectiveHandle {
     return { uuid, name: 'test-perspective', neighbourhood: null, sharedUrl: null, state: 'SYNCED', owners: null };
 }
 
-const OWNER = 'did:test:123';
-const linkAdded = (perspectiveUuid: string, source: string) => event('link-added', { perspectiveUuid, owner: OWNER, link: wireLink(source) });
-const linkRemoved = (perspectiveUuid: string, source: string) => event('link-removed', { perspectiveUuid, owner: OWNER, link: wireLink(source) });
+const linkAdded = (perspectiveUuid: string, source: string) => event('link-added', { perspectiveUuid, link: wireLink(source) });
+const linkRemoved = (perspectiveUuid: string, source: string) => event('link-removed', { perspectiveUuid, link: wireLink(source) });
 const linkUpdated = (perspectiveUuid: string, oldSource: string, newSource: string) =>
-    event('link-updated', { perspectiveUuid, owner: OWNER, oldLink: wireLink(oldSource), newLink: wireLink(newSource) });
-const perspectiveAdded = (uuid: string) => event('perspective-added', { perspectiveUuid: uuid, owner: OWNER, perspective: wireHandle(uuid) });
+    event('link-updated', { perspectiveUuid, oldLink: wireLink(oldSource), newLink: wireLink(newSource) });
+const perspectiveAdded = (uuid: string) => event('perspective-added', { perspectiveUuid: uuid, perspective: wireHandle(uuid) });
 
 // ===================== TEST SETUP =====================
 
@@ -413,12 +470,17 @@ afterAll(() => {
 
 afterEach(closeClients);
 
-beforeEach(() => {
+beforeEach(async () => {
+    // A new client has a new mirror: no value of an earlier test is read. Its status entry
+    // is read first, with the perspective list and the hosting info, so the client has watched
+    // its events before a test looks at the last call.
+    ad4m.close();
+    ad4m = new Ad4mClient('http://127.0.0.1:12000', 'test-token');
+    await ad4m.agent.status();
+    await ad4m.perspective.all();
+    await ad4m.agent.hostingUserInfo();
     lastRpcCall = null;
     MockWebSocket.instances = [];
-    // Clear caches to prevent cross-test interference
-    ad4m.agent.clearByDidCache();
-    ad4m.expression.clearCache();
 });
 
 // ===================== AGENT TESTS =====================
@@ -427,6 +489,8 @@ describe('AgentClient', () => {
         const agent = await ad4m.agent.me();
         expect(agent.did).toBe('did:test:123');
         expect(agent.directMessageLanguage).toBe('lang://dm');
+        // agent.get's identity reaches the Agent, as IdentityClient documents.
+        expect(agent.identity).toBe('did:scid:coasys:1:QmTest');
     });
 
     test('status() returns agent status', async () => {
@@ -454,16 +518,9 @@ describe('AgentClient', () => {
         expect(status.isUnlocked).toBe(true);
     });
 
-    test('import() imports a DID keystore', async () => {
-        const status = await ad4m.agent.import({
-            did: 'did:test:import', didDocument: 'doc', keystore: 'ks', passphrase: 'pass',
-        });
-        expect(lastRpcCall!.params.did).toBe('did:test:import');
-        expect(status.did).toBe('did:test:imported');
-    });
-
     test('byDID() fetches agent by DID', async () => {
         const agent = await ad4m.agent.byDID('did:test:other');
+        expect(lastRpcCall!.params.dids).toEqual(['did:test:other']);
         expect(agent.did).toBe('did:test:other');
     });
 
@@ -496,6 +553,13 @@ describe('AgentClient', () => {
     test('requestCapability() returns request ID', async () => {
         const id = await ad4m.agent.requestCapability({ appName: 'test', appDesc: 'test', appDomain: 'test', appUrl: 'test', capabilities: [] } as any);
         expect(id).toBe('request-id-123');
+    });
+
+    // #1399: the request names the agent the app asks to act as; without one, no `agent`
+    // param goes out (the executor's main agent).
+    test('requestCapability() passes the requested agent', async () => {
+        const id = await ad4m.agent.requestCapability({ appName: 'test', appDesc: 'test', appDomain: 'test', appUrl: 'test', capabilities: [] } as any, 'alice@example.org');
+        expect(id).toBe('request-for-alice@example.org');
     });
 
     test('permitCapability() returns token', async () => {
@@ -540,7 +604,7 @@ describe('AgentClient', () => {
         const callback = jest.fn();
         freshClient.on('agent-status-changed', ({ agent }) => callback(agent));
 
-        const status = { did: 'did:test:status', didDocument: null, error: null, isInitialized: true, isUnlocked: false };
+        const status = { did: 'did:test:status', didDocument: null, error: null, isInitialized: true, isUnlocked: false, identity: null };
         lastOf(MockWebSocket.instances).emit(event('agent-status-changed', { agent: status }));
 
         expect(callback.mock.calls).toEqual([[status]]);
@@ -618,6 +682,52 @@ describe('PerspectiveClient', () => {
         expect(lastRpcCall!.params.batchId).toBe('batch-id-1');
     });
 
+    test('mutate() sends the ops and options next to uuid and returns the ids', async () => {
+        const result = await ad4m.perspective.mutate('uuid-1', [
+            { op: 'create', class: 'Task', values: { title: 'Write' } },
+            { op: 'update', class: 'Task', id: 'ad4m://obj/t', set: { status: 'doing' } },
+            { op: 'delete', class: 'Task', id: 'ad4m://obj/u' },
+        ], { batch: 'batch-1' });
+        expect(lastRpcCall).toEqual({
+            type: 'perspective.mutate',
+            params: {
+                uuid: 'uuid-1',
+                ops: [
+                    { op: 'create', class: 'Task', values: { title: 'Write' } },
+                    { op: 'update', class: 'Task', id: 'ad4m://obj/t', set: { status: 'doing' } },
+                    { op: 'delete', class: 'Task', id: 'ad4m://obj/u' },
+                ],
+                batch: 'batch-1',
+            },
+        });
+        expect(result.ids).toEqual(['ad4m://obj/new', 'ad4m://obj/t', 'ad4m://obj/u']);
+    });
+
+    test('a refused instance write rejects with the validation errors as RpcError.data', async () => {
+        const error = await ad4m.perspective
+            .mutate('uuid-1', [{ op: 'create', class: 'Task', values: { title: 't', colour: 'red' } }])
+            .then(() => null, (e: unknown) => e);
+        expect(error).toBeInstanceOf(RpcError);
+        const rpcError = error as RpcError;
+        expect(rpcError.status).toBe(422);
+        const data = rpcError.data as { kind: string; errors: { property: string; problem: { kind: string } }[] };
+        expect(data.kind).toBe('validation');
+        expect(data.errors[0].property).toBe('colour');
+        expect(data.errors[0].problem.kind).toBe('unknownProperty');
+    });
+
+    test('a refused flow move rejects with the FlowRefusal as RpcError.data', async () => {
+        const error = await ad4m.perspective
+            .proposeFlowTransition('uuid-1', 'ad4m://flow/instance/1', 'nowhere')
+            .then(() => null, (e: unknown) => e);
+        expect(error).toBeInstanceOf(RpcError);
+        const rpcError = error as RpcError;
+        expect(rpcError.status).toBe(409);
+        const data = rpcError.data as FlowRefusal;
+        expect(data.kind).toBe('not-reachable');
+        expect(data).toEqual({ kind: 'not-reachable', from: 'identified', to: 'nowhere' });
+    });
+
     test('updateLink() updates a link', async () => {
         const link = await ad4m.perspective.updateLink('uuid-1',
             { author: 'a', timestamp: 't', data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true } } as any,
@@ -643,23 +753,15 @@ describe('PerspectiveClient', () => {
         expect(result.additions).toHaveLength(1);
     });
 
-    test('addSdna() adds SDNA', async () => {
-        const result = await ad4m.perspective.addSdna('uuid-1', 'TestClass', 'code', 'subject_class');
-        expect(result).toBe(true);
+    test('registerShapes() registers shapes', async () => {
+        const result = await ad4m.perspective.registerShapes('uuid-1', [{ target_class: 'test://TestClass', properties: [] }]);
+        expect(result).toEqual({ unchanged: [], written: ['test://TestClass'], generation: 1 });
     });
 
-    test('queryProlog() runs prolog query', async () => {
-        const result = await ad4m.perspective.queryProlog('uuid-1', 'test(X)');
-        expect(result).toEqual([{ X: 'test' }]);
-    });
-
-    test('subscribeToQueryUpdates() routes through the WebSocket endpoint', async () => {
+    test('the last unsubscribe closes the socket', async () => {
         const freshClient = newClient();
-        const callback = jest.fn();
-        const unsubscribe = freshClient.perspective.subscribeToQueryUpdates('sub-1', callback);
+        const unsubscribe = freshClient.perspective.onQueryUpdate(jest.fn());
         const ws = lastOf(MockWebSocket.instances);
-
-        expect(ws.url).toBe('ws://127.0.0.1:12000/api/v1/ws?token=test-token');
 
         unsubscribe();
         expect(ws.closed).toBe(true);
@@ -705,25 +807,27 @@ describe('PerspectiveClient', () => {
         expect(linkUpdatedCallback).toHaveBeenCalledWith({ oldLink: wireLink('test://updated-old'), newLink: wireLink('test://updated-new') });
     });
 
-    test('subscribeToQueryUpdates() ignores unrelated events and parses the result', async () => {
+    test('onQueryUpdate() gets every live query update and lag signal on the socket', async () => {
         const freshClient = newClient();
         const callback = jest.fn();
-        const unsubscribe = freshClient.perspective.subscribeToQueryUpdates('sub-1', callback);
+        const unsubscribe = freshClient.perspective.onQueryUpdate(callback);
         const ws = lastOf(MockWebSocket.instances);
-        const update = (subscriptionId: string, result: unknown) => event('query-subscription-update', {
-            perspectiveUuid: 'uuid-1', uuid: 'uuid-1', subscriptionId, result: JSON.stringify(result),
-        });
+        const update = {
+            perspectiveUuid: 'uuid-1', uuid: 'uuid-1', subscriptionId: 'sub-1', revision: 1,
+            added: [{ id: 'community://1' }], removed: [],
+        };
 
         ws.emit(perspectiveAdded('uuid-ignored'));
-        ws.emit(update('sub-2', { ignored: true }));
         expect(callback).not.toHaveBeenCalled();
 
-        ws.emit(update('sub-1', [{ id: 'community://1', name: 'REST Smoke Community' }]));
-        expect(callback).toHaveBeenCalledWith([{ id: 'community://1', name: 'REST Smoke Community' }]);
+        ws.emit(event('query-subscription-update', update));
+        ws.emit(event('query-subscription-update', { lagged: true }));
+        expect(callback).toHaveBeenNthCalledWith(1, expect.objectContaining(update));
+        expect(callback).toHaveBeenNthCalledWith(2, expect.objectContaining({ lagged: true }));
 
         unsubscribe();
-        ws.emit(update('sub-1', [{ id: 'community://2', name: 'Should not arrive' }]));
-        expect(callback).toHaveBeenCalledTimes(1);
+        ws.emit(event('query-subscription-update', { ...update, revision: 2 }));
+        expect(callback).toHaveBeenCalledTimes(2);
     });
 
     test('a client asks the executor for the events its listeners need', async () => {
@@ -775,27 +879,6 @@ describe('PerspectiveClient', () => {
         expect(ws.rpc.slice(2).map(c => c.type)).toEqual(['events.watch', 'perspective.snapshot']);
     });
 
-    test('watchApplied() settles only after the events.watch reply', async () => {
-        const watchReply = MOCK_RESPONSES['events.watch'];
-        let acceptWatch!: (ok: boolean) => void;
-        MOCK_RESPONSES['events.watch'] = () => new Promise<boolean>(r => { acceptWatch = r; });
-        const api = new ApiClient('http://127.0.0.1:12000', 'test-token');
-        clients.push({ close: () => api.closeAll() });
-        try {
-            api.on('link-added', () => {}, { perspective: 'A' });
-            let settled = false;
-            const waiting = api.watchApplied().then(() => { settled = true; });
-            await new Promise(r => setTimeout(r, 20));
-            expect(lastOf(MockWebSocket.instances).rpc.map(c => c.type)).toEqual(['events.watch']);
-            expect(settled).toBe(false);
-
-            acceptWatch(true);
-            await waiting;
-        } finally {
-            MOCK_RESPONSES['events.watch'] = watchReply;
-        }
-    });
-
     test('a failed events.watch is sent again, a bounded number of times', async () => {
         jest.useFakeTimers();
         const watchReply = MOCK_RESPONSES['events.watch'];
@@ -844,7 +927,8 @@ describe('PerspectiveClient', () => {
         const syncState = jest.fn();
         freshClient.on('sync-state-change', ({ state }) => syncState(state), { perspective: 'A' });
         const signal = jest.fn();
-        await freshClient.neighbourhood.addSignalHandler('A', signal);
+        freshClient.neighbourhood.addSignalHandler('A', signal);
+        await freshClient.perspective.snapshotByUUID('A');
         const ws = lastOf(MockWebSocket.instances);
         expect(lastOf(ws.rpc.filter(c => c.type === 'events.watch')).params)
             .toEqual({ 'signal': ['A'], 'sync-state-change': ['A'] });
@@ -861,9 +945,36 @@ describe('PerspectiveClient', () => {
         expect(signal).toHaveBeenCalledTimes(1);
     });
 
-    test('publishSnapshotByUUID() publishes a snapshot', async () => {
-        const hash = await ad4m.perspective.publishSnapshotByUUID('uuid-1');
-        expect(hash).toBe('Qm123');
+    test('a live query applies updates and resyncs on a revision gap', async () => {
+        const freshClient = newClient();
+        const subscription = await freshClient.perspective.byUUID('uuid-1')
+            .then(p => p!.liveSparql('SELECT ?s WHERE { ?s ?p ?o }', { keepAliveMs: 0 }));
+        expect(await subscription.first).toEqual([{ s: 'a' }]);
+        const results: unknown[] = [];
+        subscription.subscribe(snapshot => results.push(snapshot.data));
+        const ws = lastOf(MockWebSocket.instances);
+        // A listener added after the first result gets it at once.
+        expect(results).toEqual([[{ s: 'a' }]]);
+        results.length = 0;
+        const current = () => subscription.getSnapshot().data;
+
+        ws.emit({ type: 'perspective-added', perspective: { uuid: 'uuid-ignored' } });
+        ws.emit({ type: 'query-subscription-update', subscriptionId: 'sub-2', revision: 1, added: [{ s: 'x' }], removed: [] });
+        ws.emit({ type: 'query-subscription-update', subscriptionId: 'sub-1', revision: 1, added: [{ s: 'b' }], removed: [{ s: 'a' }] });
+        expect(results).toEqual([[{ s: 'b' }]]);
+
+        // Revision 2 never arrives: the client asks for the current state.
+        ws.emit({ type: 'query-subscription-update', subscriptionId: 'sub-1', revision: 3, added: [{ s: 'z' }], removed: [] });
+        await new Promise(r => setTimeout(r, 10));
+        expect(lastRpcCall).toEqual({ type: 'perspective.resyncSubscription', params: { uuid: 'uuid-1', subscriptionId: 'sub-1' } });
+        expect(current()).toEqual([{ s: 'c' }]);
+
+        ws.emit({ type: 'query-subscription-update', subscriptionId: 'sub-1', revision: 4, added: [{ s: 'd' }], removed: [] });
+        expect(current()).toEqual([{ s: 'c' }, { s: 'd' }]);
+
+        subscription.dispose();
+        await new Promise(r => setTimeout(r, 10));
+        expect(lastRpcCall).toEqual({ type: 'perspective.disposeQuery', params: { uuid: 'uuid-1', subscriptionId: 'sub-1' } });
     });
 
     test('createBatch() creates a batch', async () => {
@@ -885,11 +996,6 @@ describe('LanguageClient', () => {
         expect(langs[0].name).toBe('test-lang');
     });
 
-    test('byFilter() filters languages', async () => {
-        await ad4m.languages.byFilter('test');
-        expect(lastRpcCall!.params.filter).toBe('test');
-    });
-
     test('byAddress() returns a language handle', async () => {
         const lang = await ad4m.languages.byAddress('lang://test');
         expect(lang.name).toBe('test-lang');
@@ -904,12 +1010,6 @@ describe('LanguageClient', () => {
     test('source() returns source code', async () => {
         const source = await ad4m.languages.source('lang://test');
         expect(source).toBe('source-code-here');
-    });
-
-    test('writeSettings() writes language settings', async () => {
-        const result = await ad4m.languages.writeSettings('lang://test', '{"key":"value"}');
-        expect(result).toBe(true);
-        expect(lastRpcCall!.params.settings).toBe('{"key":"value"}');
     });
 
     test('applyTemplateAndPublish() applies a template', async () => {
@@ -976,6 +1076,48 @@ describe('NeighbourhoodClient', () => {
         expect(result).toBe(true);
         expect(lastRpcCall!.params.loopback).toBe(true);
     });
+
+    test('ownOnlineStatus() returns null when the agent has set none', async () => {
+        expect(await ad4m.neighbourhood.ownOnlineStatus('uuid-1')).toBeNull();
+        expect(lastRpcCall!.type).toBe('neighbourhood.ownOnlineStatus');
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
+    });
+
+    test('sfuServesAllMembers() asks the executor about the perspective', async () => {
+        expect(await ad4m.neighbourhood.sfuServesAllMembers('uuid-1')).toBe(true);
+        expect(lastRpcCall!.type).toBe('sfu.servesAllMembers');
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
+    });
+
+    test('SFU event subscriptions get only their events and are watched before the next call', async () => {
+        const freshClient = newClient();
+        const offers = jest.fn();
+        const migrations = jest.fn();
+        const data = jest.fn();
+        const releaseOffers = freshClient.neighbourhood.subscribeSfuCallRenegotiationOffer('did:me', offers);
+        freshClient.neighbourhood.subscribeSfuMigrateEvent('did:me', migrations);
+        freshClient.neighbourhood.subscribeSfuDataChannel(data);
+        await freshClient.runtime.sfuStatus();
+        const ws = lastOf(MockWebSocket.instances);
+        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'sfu.status']);
+        expect(ws.rpc[0].params).toEqual({ 'sfu-call-renegotiation-offer': null, 'sfu-data': null, 'sfu-migrate': null });
+
+        const room = { neighbourhoodUrl: 'neighbourhood://n', roomName: 'r' };
+        ws.emit(event('sfu-call-renegotiation-offer', { targetDid: 'did:other', participantId: 'P2', offerId: 'o2', ...room, sdpOffer: '{}' }));
+        ws.emit(event('sfu-call-renegotiation-offer', { targetDid: 'did:me', participantId: 'P1', offerId: 'o1', ...room, sdpOffer: '{"x":1}' }));
+        ws.emit(event('sfu-migrate', { targetDid: 'did:me', ...room, migrateToDid: 'did:node' }));
+        const message = { senderDid: 'did:other', senderParticipantId: 'P2', ...room, channelLabel: 'chat', binary: false, data: 'hi' };
+        ws.emit(event('sfu-data', message));
+
+        expect(offers).toHaveBeenCalledTimes(1);
+        expect(offers).toHaveBeenCalledWith({ targetDid: 'did:me', participantId: 'P1', offerId: 'o1', ...room, sdpOffer: '{"x":1}', trackMapping: undefined });
+        expect(migrations).toHaveBeenCalledWith({ targetDid: 'did:me', ...room, migrateToDid: 'did:node' });
+        expect(data).toHaveBeenCalledWith(expect.objectContaining(message));
+
+        releaseOffers();
+        ws.emit(event('sfu-call-renegotiation-offer', { targetDid: 'did:me', participantId: 'P1', offerId: 'o3', ...room, sdpOffer: '{}' }));
+        expect(offers).toHaveBeenCalledTimes(1);
+    });
 });
 
 // ===================== EXPRESSION TESTS =====================
@@ -988,8 +1130,18 @@ describe('ExpressionClient', () => {
     test('getMany() returns multiple expressions', async () => {
         const exprs = await ad4m.expression.getMany(['url1', 'url2']);
         expect(exprs).toHaveLength(2);
-        expect(exprs[0].author).toBe('did:test:1');
-        expect(exprs[1].author).toBe('did:test:1');
+        expect(exprs[0].author).toBe('did:test:123');
+        expect(exprs[1].author).toBe('did:test:123');
+    });
+
+    test('getMany() sends at most 200 URLs per expression.getMany call', async () => {
+        const freshClient = newClient();
+        const urls = Array.from({ length: 201 }, (_, i) => `lang://test/Qm${i}`);
+        const exprs = await freshClient.expression.getMany(urls);
+        expect(exprs).toHaveLength(201);
+        const calls = lastOf(MockWebSocket.instances).rpc.filter(c => c.type === 'expression.getMany');
+        expect(calls.map(c => (c.params.urls as string[]).length)).toEqual([200, 1]);
+        expect(calls.flatMap(c => c.params.urls as string[])).toEqual(urls);
     });
 
     test('getRaw() returns raw expression', async () => {
@@ -1063,9 +1215,9 @@ describe('RuntimeClient', () => {
         expect(result).toEqual(['did:trusted:1']);
     });
 
-    test('knownLinkLanguageTemplates() returns templates', async () => {
+    test('knownLinkLanguageTemplates() returns each template with its meta', async () => {
         const templates = await ad4m.runtime.knownLinkLanguageTemplates();
-        expect(templates).toEqual(['lang://template1']);
+        expect(templates.map(t => [t.address, t.possibleTemplateParams])).toEqual([['template1', ['uid', 'name']]]);
     });
 
     test('hcAgentInfos() returns agent infos list', async () => {
@@ -1111,6 +1263,22 @@ describe('RuntimeClient', () => {
         expect(notifications).toEqual([]);
     });
 
+    test('updateNotification() without webhookAuth sends none, so the stored one stays', async () => {
+        const result = await ad4m.runtime.updateNotification('notif-1', {
+            description: 'd',
+            appName: 'a',
+            appUrl: 'https://app.test',
+            appIconPath: '',
+            trigger: 'SELECT ?s WHERE { ?s ?p ?o }',
+            perspectiveIds: ['p1'],
+            webhookUrl: 'https://webhook.test',
+        });
+        expect(result).toBe(true);
+        expect(lastRpcCall!.type).toBe('runtime.updateNotification');
+        expect(lastRpcCall!.params.id).toBe('notif-1');
+        expect('webhookAuth' in lastRpcCall!.params).toBe(false);
+    });
+
     test('grantNotification() grants a notification', async () => {
         const result = await ad4m.runtime.grantNotification('notif-1');
         expect(result).toBe(true);
@@ -1135,6 +1303,132 @@ describe('RuntimeClient', () => {
         const result = await ad4m.runtime.restartHolochain();
         expect(result).toBe(true);
     });
+
+    test('restart() calls runtime.restart', async () => {
+        expect(await ad4m.runtime.restart()).toBe(true);
+        expect(lastRpcCall!.type).toBe('runtime.restart');
+    });
+
+    test('logTail() sends the number of lines', async () => {
+        const tail = await ad4m.runtime.logTail(20);
+        expect(lastRpcCall!.params).toMatchObject({ lines: 20 });
+        expect(tail.lines).toEqual(['asked 20']);
+    });
+
+    test('setLogFilter() sends the filter and the ttl', async () => {
+        const status = await ad4m.runtime.setLogFilter('ws_rpc=debug,sfu=debug', 600);
+        expect(lastRpcCall!.type).toBe('runtime.setLogFilter');
+        expect(lastRpcCall!.params).toEqual({ filter: 'ws_rpc=debug,sfu=debug', ttlSeconds: 600 });
+        expect(status.overrideFilter).toBe('ws_rpc=debug,sfu=debug');
+        expect(status.revertsAt).toBe('2026-11-20T01:00:00+00:00');
+    });
+
+    test('setLogFilter() leaves the ttl to the executor when not given', async () => {
+        await ad4m.runtime.setLogFilter('ws_rpc=debug');
+        expect(lastRpcCall!.params).toEqual({ filter: 'ws_rpc=debug' });
+    });
+
+    test('logFilter() reads the filter in force', async () => {
+        const status = await ad4m.runtime.logFilter();
+        expect(lastRpcCall!.type).toBe('runtime.logFilter');
+        expect(status).toEqual({ startupFilter: 'rust_executor=info', overrideFilter: null, revertsAt: null });
+    });
+
+    test('config() returns the keys with their classes', async () => {
+        const config = await ad4m.runtime.config();
+        expect(lastRpcCall!.type).toBe('runtime.config');
+        expect(config.keys.find(k => k.key === 'port')?.class).toBe('machine');
+        expect(config.keys.find(k => k.key === 'port')?.pinned).toBe('config');
+        expect(config.file).toBe('/data/adam/config.json');
+    });
+
+    test('setConfig() sends set and unset and returns the refusals', async () => {
+        const result = await ad4m.runtime.setConfig({ mcp_port: 3005 }, ['port']);
+        expect(lastRpcCall!.type).toBe('runtime.setConfig');
+        expect(lastRpcCall!.params).toMatchObject({ set: { mcp_port: 3005 }, unset: ['port'] });
+        expect(result.restartPending).toBe(true);
+        expect(result.refused).toEqual([{ key: 'port', reason: 'local-only' }]);
+    });
+});
+
+// ===================== IDENTITY TESTS =====================
+describe('IdentityClient', () => {
+    test('status() calls identity.status', async () => {
+        const status = await ad4m.identity.status();
+        expect(lastRpcCall!.type).toBe('identity.status');
+        expect(status.did).toBe('did:scid:coasys:1:QmTest');
+        expect(status.keyId).toBe('d1');
+        expect(status.store).toEqual({ url: 'https://store.ad4m.dev', trusted: true });
+    });
+
+    test('claimOffer() sends the offer and the hint', async () => {
+        const claimed = await ad4m.identity.claimOffer('coasys:offer:1:abc', 'server');
+        expect(lastRpcCall!.type).toBe('identity.claimOffer');
+        expect(lastRpcCall!.params.offer).toBe('coasys:offer:1:abc');
+        expect(lastRpcCall!.params.hint).toBe('server');
+        expect(claimed.matchCode).toBe('R7K Q2M');
+        expect(claimed.needsAccept).toBe(false);
+    });
+
+    test('acceptJoin() and cancelJoin() send the offer id', async () => {
+        const accepted = await ad4m.identity.acceptJoin('offer');
+        expect(lastRpcCall!.type).toBe('identity.acceptJoin');
+        expect(lastRpcCall!.params).toEqual({ offerId: 'offer' });
+        expect(accepted).toEqual({ accepted: true });
+        const cancelled = await ad4m.identity.cancelJoin('offer');
+        expect(lastRpcCall!.type).toBe('identity.cancelJoin');
+        expect(lastRpcCall!.params).toEqual({ offerId: 'offer' });
+        expect(cancelled).toEqual({ cancelled: true });
+    });
+
+    test('endPrepared() sends the device string and answers how its link ended', async () => {
+        const ended = await ad4m.identity.endPrepared('coasys:device:1:abc');
+        expect(lastRpcCall!.type).toBe('identity.endPrepared');
+        expect(lastRpcCall!.params).toEqual({ device: 'coasys:device:1:abc' });
+        expect(ended).toEqual({ state: 'ended', cancelled: ['offer'] });
+    });
+
+    test('log() sends the did, from and fresh', async () => {
+        await ad4m.identity.log('did:scid:coasys:1:QmTest', 2, true);
+        expect(lastRpcCall!.params).toMatchObject({ did: 'did:scid:coasys:1:QmTest', from: 2, fresh: true });
+    });
+
+    test('resolve() sends the DID URL and fresh, and returns the resolution result', async () => {
+        const url = 'did:scid:coasys:1:QmTest?src=store.example&versionId=2';
+        const result = await ad4m.identity.resolve(url, { fresh: true });
+        expect(lastRpcCall!.type).toBe('identity.resolve');
+        expect(lastRpcCall!.params).toMatchObject({ didUrl: url, fresh: true });
+        expect(result.didDocument!.id).toBe(url);
+        expect(result.didDocumentMetadata.versionId).toBe('2');
+        expect(result.didResolutionMetadata['coasys:source']).toBe('cache');
+        expect(result.didResolutionMetadata['coasys:headTrusted']).toBe(true);
+    });
+
+    test('resolve() without options leaves fresh unset', async () => {
+        await ad4m.identity.resolve('did:key:z6MkTest');
+        expect(lastRpcCall!.type).toBe('identity.resolve');
+        expect(lastRpcCall!.params.didUrl).toBe('did:key:z6MkTest');
+        expect(lastRpcCall!.params.fresh).toBeUndefined();
+    });
+
+    test('rekey() calls identity.rekey and returns the new device keys', async () => {
+        const keys = await ad4m.identity.rekey();
+        expect(lastRpcCall!.type).toBe('identity.rekey');
+        expect(keys).toEqual({ sign: 'did:key:z6MkNew', enc: 'z6LSNew' });
+    });
+
+    test('custodyStatus() calls identity.custodyStatus', async () => {
+        const keys = await ad4m.identity.custodyStatus();
+        expect(lastRpcCall!.type).toBe('identity.custodyStatus');
+        expect(keys.enc).toBe('z6LSTest');
+    });
+
+    test('agent.status() carries the identity beside the device did', async () => {
+        // A new client: `ad4m` keeps the status its earlier generate() and import() tests returned.
+        const status = await newClient().agent.status();
+        expect(status.did).toBe('did:test:123');
+        expect(status.identity).toBe('did:scid:coasys:1:QmTest');
+    });
 });
 
 // ===================== AI TESTS =====================
@@ -1145,19 +1439,26 @@ describe('AIClient', () => {
         expect(models[0].name).toBe('GPT-Test');
     });
 
-    test('addModel() adds a model', async () => {
-        const id = await ad4m.ai.addModel({ name: 'New Model', modelType: 'LLM' } as any);
+    test('addModel() adds a model on an endpoint', async () => {
+        const model = { name: 'New Model', modelType: 'LLM' as const, endpointId: 'e1', remoteModel: 'qwen3:8b' };
+        const id = await ad4m.ai.addModel(model);
         expect(id).toBe('model-new-id');
-        expect(lastRpcCall!.params.model).toBeDefined();
-        expect((lastRpcCall!.params.model as any).type).toBe('LLM');
-        expect((lastRpcCall!.params.model as any).modelType).toBeUndefined();
+        expect(lastRpcCall!.params).toEqual({ model });
     });
 
     test('updateModel() updates a model', async () => {
-        const result = await ad4m.ai.updateModel('model-1', { name: 'Updated', modelType: 'EMBEDDING' } as any);
+        const model = { name: 'Updated', modelType: 'EMBEDDING' as const, endpointId: 'e1', remoteModel: 'nomic-embed-text' };
+        const result = await ad4m.ai.updateModel('model-1', model);
         expect(result).toBe(true);
-        expect((lastRpcCall!.params.model as any).type).toBe('EMBEDDING');
-        expect((lastRpcCall!.params.model as any).modelType).toBeUndefined();
+        expect(lastRpcCall!.params).toEqual({ id: 'model-1', model });
+    });
+
+    test('discoverModels() lists a saved endpoint or a server by its kind and URL', async () => {
+        const models = await ad4m.ai.discoverModels({ endpointId: 'e1' });
+        expect(models[0].id).toBe('qwen3:8b');
+        expect(lastRpcCall!.params).toEqual({ endpointId: 'e1' });
+        await ad4m.ai.discoverModels({ kind: 'OLLAMA', baseUrl: 'http://127.0.0.1:11434' });
+        expect(lastRpcCall!.params).toEqual({ kind: 'OLLAMA', baseUrl: 'http://127.0.0.1:11434' });
     });
 
     test('removeModel() removes a model', async () => {
@@ -1187,9 +1488,10 @@ describe('AIClient', () => {
         expect(lastRpcCall!.params.prompt).toBe('Hello AI');
     });
 
-    test('modelLoadingStatus() returns status', async () => {
-        const status = await ad4m.ai.modelLoadingStatus('model-1');
-        expect(status.progress).toBe(100);
+    test('modelStatus() returns where the model stands', async () => {
+        const status = await ad4m.ai.modelStatus('model-1');
+        expect(status.state).toBe('READY');
+        expect(lastRpcCall!.params).toEqual({ id: 'model-1' });
     });
 
     test('setDefaultModel() sets default', async () => {
@@ -1213,6 +1515,68 @@ describe('User and Auth', () => {
     test('verifyEmailCode() returns token', async () => {
         const token = await ad4m.agent.verifyEmailCode('test@test.com', '123456', 'login');
         expect(token).toBe('verified-token');
+    });
+
+    test('logout() revokes the session token', async () => {
+        expect(await ad4m.agent.logout()).toBe(true);
+        expect(lastRpcCall).toEqual({ type: 'user.logout', params: {} });
+    });
+
+    test('revokeAllSessions() revokes the caller\'s sessions when no email is given', async () => {
+        expect(await ad4m.agent.revokeAllSessions()).toBe(true);
+        expect(lastRpcCall).toEqual({ type: 'user.revokeAllSessions', params: {} });
+    });
+
+    test('revokeAllSessions(email) names the user', async () => {
+        expect(await ad4m.agent.revokeAllSessions('test@test.com')).toBe(true);
+        expect(lastRpcCall).toEqual({ type: 'user.revokeAllSessions', params: { email: 'test@test.com' } });
+    });
+
+    test('a key login: challenge, the executor signs the statement, login, renew', async () => {
+        const challenge = await ad4m.agent.sessionChallenge();
+        expect(challenge.executor).toBe('did:key:z6MkExecutor');
+        expect(lastRpcCall).toEqual({ type: 'user.sessionChallenge', params: {} });
+
+        const unsigned = {
+            v: 1, purpose: 'login' as const, executor: challenge.executor, audience: 'http://127.0.0.1:12000', challenge: challenge.challenge,
+            client: { kind: 'native' as const }, issuedAt: 1000,
+        };
+        const proof = await ad4m.agent.signSessionStatement(unsigned);
+        expect(lastRpcCall).toEqual({ type: 'agent.signSessionStatement', params: { statement: unsigned } });
+        expect(proof.statement.key).toBe('z6MkDevice');
+
+        const app = { appName: 'phone', appDesc: 'the phone app', appDomain: 'coasys.org', capabilities: [] };
+        const session = await ad4m.agent.loginWithKey(proof, app);
+        expect(lastRpcCall).toEqual({ type: 'user.loginWithKey', params: { proof, app } });
+        expect(session.role).toBe('operator');
+        expect(session.grantId).toBe('grant-1');
+
+        // A renewal proves with a fresh challenge and a `renew` statement naming the grant,
+        // not the login proof again.
+        const renewalChallenge = await ad4m.agent.sessionChallenge();
+        expect(renewalChallenge.challenge).not.toBe(challenge.challenge);
+        const unsignedRenewal = {
+            v: 1, purpose: 'renew' as const, executor: renewalChallenge.executor,
+            audience: 'http://127.0.0.1:12000', challenge: renewalChallenge.challenge,
+            client: { kind: 'native' as const }, grant: session.grantId, issuedAt: 2000,
+        };
+        const renewalProof = await ad4m.agent.signSessionStatement(unsignedRenewal);
+        expect(renewalProof.statement.grant).toBe('grant-1');
+        expect((await ad4m.agent.renewSession(renewalProof)).token).toBe('renewed-jwt');
+        expect(lastRpcCall).toEqual({ type: 'user.renewSession', params: { proof: renewalProof } });
+    });
+
+    test('currentSession() answers the caller\'s own session', async () => {
+        const info = await ad4m.agent.currentSession();
+        expect(info.operatorSource).toBe('key');
+        expect(lastRpcCall).toEqual({ type: 'user.currentSession', params: {} });
+    });
+
+    test('endAllSessions() sends keepCurrent, and before only when given', async () => {
+        expect((await ad4m.agent.endAllSessions(true)).ended).toBe(2);
+        expect(lastRpcCall).toEqual({ type: 'user.endAllSessions', params: { keepCurrent: true } });
+        await ad4m.agent.endAllSessions(false, 1700);
+        expect(lastRpcCall).toEqual({ type: 'user.endAllSessions', params: { keepCurrent: false, before: 1700 } });
     });
 
     test('hostingUserInfo() returns user info', async () => {
@@ -1386,7 +1750,7 @@ describe('Ad4mClient', () => {
             agentUpdated: jest.fn(), agentStatus: jest.fn(), apps: jest.fn(),
             hosting: jest.fn(),
             added: jest.fn(), updated: jest.fn(), removed: jest.fn(),
-            message: jest.fn(), exception: jest.fn(), notification: jest.fn(),
+            exception: jest.fn(), notification: jest.fn(),
         };
         freshClient.on('agent-updated', ({ agent }) => handlers.agentUpdated(agent));
         freshClient.on('agent-status-changed', ({ agent }) => handlers.agentStatus(agent));
@@ -1395,7 +1759,6 @@ describe('Ad4mClient', () => {
         freshClient.on('perspective-added', ({ perspective }) => handlers.added(perspective));
         freshClient.on('perspective-updated', ({ perspective }) => handlers.updated(perspective));
         freshClient.on('perspective-removed', ({ perspectiveUuid }) => handlers.removed(perspectiveUuid));
-        freshClient.on('message-received', ({ message }) => handlers.message(message));
         freshClient.on('exception-occurred', ({ exception }) => handlers.exception(exception));
         freshClient.on('notification-triggered', ({ notification }) => handlers.notification(notification));
         await freshClient.agent.me(); // wait for the socket to open
@@ -1404,25 +1767,21 @@ describe('Ad4mClient', () => {
         const notification = {
             notification: {
                 id: 'n-1', granted: true, description: 'd', appName: 'a', appUrl: 'u', appIconPath: 'i',
-                trigger: 'q', perspectiveIds: ['uuid-a'], webhookUrl: '', webhookAuth: '', userEmail: null,
+                trigger: 'q', perspectiveIds: ['uuid-a'], webhookUrl: '', hasWebhookAuth: false, ownerDid: 'did:key:owner',
             },
             perspectiveId: 'uuid-a', triggerMatch: '[]',
         };
         const ws = lastOf(MockWebSocket.instances);
         ws.emit(event('agent-updated', { agent: { did: 'did:test:upd', directMessageLanguage: null, perspective: null } }));
-        ws.emit(event('agent-status-changed', { agent: { did: 'did:test:upd', didDocument: null, error: null, isInitialized: true, isUnlocked: true } }));
+        ws.emit(event('agent-status-changed', { agent: { did: 'did:test:upd', didDocument: null, error: null, isInitialized: true, isUnlocked: true, identity: 'did:scid:coasys:1:QmTest' } }));
         ws.emit(event('apps-changed', {
             requestId: 'app1', token: 'tok', revoked: null,
             auth: { appName: 'a', appDesc: 'd', appDomain: null, appUrl: null, appIconPath: null, capabilities: null, userEmail: null },
         }));
         ws.emit(event('hosting-user-info-changed', { email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
         ws.emit(perspectiveAdded('uuid-a'));
-        ws.emit(event('perspective-updated', { perspectiveUuid: 'uuid-a', owner: OWNER, perspective: wireHandle('uuid-a') }));
-        ws.emit(event('perspective-removed', { perspectiveUuid: 'uuid-a', uuid: 'uuid-a', owner: OWNER }));
-        ws.emit(event('message-received', { message: {
-            author: 'did:test:1', timestamp: '2024-01-01T00:00:00.000Z', data: { links: [] },
-            proof: { key: 'k', signature: 's', valid: true, invalid: false },
-        } }));
+        ws.emit(event('perspective-updated', { perspectiveUuid: 'uuid-a', perspective: wireHandle('uuid-a') }));
+        ws.emit(event('perspective-removed', { perspectiveUuid: 'uuid-a', uuid: 'uuid-a' }));
         ws.emit(event('exception-occurred', { exception }));
         ws.emit(event('notification-triggered', { perspectiveUuid: 'uuid-a', notification }));
 

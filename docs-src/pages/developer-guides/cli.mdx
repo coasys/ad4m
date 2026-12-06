@@ -2,7 +2,7 @@
 
 AD4M provides two command-line tools that enable developers to work with AD4M in headless and scripting scenarios:
 
-- `ad4m-executor`: A full AD4M node implementation (similar to the Launcher but without UI)
+- `ad4m-executor`: A full AD4M executor (similar to the Launcher but without UI)
 - `ad4m`: A client tool for interacting with any AD4M executor
 
 ## Installation
@@ -11,7 +11,7 @@ For build and installation instructions, please refer to the [CLI README](https:
 
 ## The AD4M Executor
 
-The `ad4m-executor` binary runs a complete AD4M node, making it ideal for:
+The `ad4m-executor` binary runs a complete AD4M executor, making it ideal for:
 - Server deployments
 - Automated testing
 - CI/CD pipelines
@@ -127,13 +127,18 @@ The `ad4m` client tool provides a complete interface to interact with a running 
 
 2. For a fresh installation, generate a new agent:
 ```bash
-ad4m agent generate
+ad4m -a "$(cat <admin-credential-file>)" agent generate
 ```
-This will prompt you for a password to encrypt your agent's keys.
+This will prompt you for a password to encrypt your agent's keys. On an agent
+that is already initialised the command is refused (409) — it never replaces the
+existing keys and DID; use `agent unlock` instead.
+
+`agent generate`, `agent unlock` and `agent lock` send no stored capability
+token, so on an executor with an admin credential they need `-a` as above.
 
 3. On subsequent starts, unlock your agent:
 ```bash
-ad4m agent unlock
+ad4m -a "$(cat <admin-credential-file>)" agent unlock
 ```
 
 4. View your agent's information:
@@ -148,10 +153,10 @@ Perspectives are semantic spaces where you can store and query linked data.
 
 1. Create a new perspective:
 ```bash
-ad4m perspectives create
+ad4m perspectives add <name>
 ```
 
-2. List all perspectives:
+2. Pick a perspective interactively:
 ```bash
 ad4m perspectives
 ```
@@ -235,7 +240,7 @@ ad4m neighbourhoods join <neighbourhood-url>
 
 ### Runtime Management
 
-Monitor and manage your AD4M node:
+Monitor and manage your AD4M executor:
 
 1. View runtime information:
 ```bash

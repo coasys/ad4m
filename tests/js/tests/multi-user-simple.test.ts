@@ -1,23 +1,44 @@
 import path from "path";
-import { Ad4mClient, Ad4mModel, ExpressionProof, Link, LinkExpression, LinkInput, Model, Perspective, PerspectiveUnsignedInput, Property } from "@coasys/ad4m";
+import { Ad4mClient, Ad4mModel, ExpressionProof, Link, LinkExpression, LinkInput, Model, Perspective, PerspectiveProxy, PerspectiveUnsignedInput, Property } from "@coasys/ad4m";
 import fs from "fs-extra";
 import { fileURLToPath } from 'url';
 import * as chai from "chai";
 import chaiAsPromised from "chai-as-promised";
-import { baseUrl, pollUntil, startExecutor, runHcLocalServices, gracefulShutdown, sleep } from "../utils/utils";
+import { baseUrl, listenForSignals, pollUntil, startExecutor, runHcLocalServices, gracefulShutdown, sleep } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
+import { joinCall } from "../helpers/call-session.js";
 import { ChildProcess } from 'node:child_process';
 import { LinkQuery } from "@coasys/ad4m";
 import { v4 as uuidv4 } from 'uuid';
 import { NotificationInput, TriggeredNotification } from '@coasys/ad4m';
 import sinon from 'sinon';
+import { linkLanguagesAttached } from './test-context';
 
 const expect = chai.expect;
 chai.use(chaiAsPromised);
 
+/** Exchange two executors' Holochain agent infos until `met()` holds. An
+ *  exchange reaches only cells that exist (wait for `linkLanguagesAttached`
+ *  first), and peers learn of each other on their own schedule, so each
+ *  check exchanges again. */
+async function exchangeAgentInfosUntil(
+    [a, b]: [Ad4mClient, Ad4mClient],
+    met: () => Promise<boolean>,
+    label: string,
+) {
+    await pollUntil(async () => {
+        const [aInfos, bInfos] = await Promise.all([a.runtime.hcAgentInfos(), b.runtime.hcAgentInfos()]);
+        await Promise.all([a.runtime.hcAddAgentInfos(bInfos), b.runtime.hcAddAgentInfos(aInfos)]);
+        return met();
+    }, { timeoutMs: 120000, intervalMs: 500, label });
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DIFF_SYNC_OFFICIAL = fs.readFileSync("./scripts/perspective-diff-sync-hash").toString();
+/** The admin credentials of the multi-user executors (node 1 and node 2). */
+const ADMIN_CREDENTIAL = "multi-user-simple-admin";
+const NODE2_ADMIN_CREDENTIAL = "multi-user-simple-node2-admin";
 
 describe("Multi-User Simple integration tests", () => {
     const TEST_DIR = path.join(`${__dirname}/../tst-tmp`);
@@ -44,9 +65,9 @@ describe("Multi-User Simple integration tests", () => {
     before(async () => {
         [apiPort, hcAdminPort, hcAppPort] = await getFreePorts(3);
         registerPorts([apiPort, hcAdminPort, hcAppPort]);
-        if (!fs.existsSync(appDataPath)) {
-            fs.mkdirSync(appDataPath, { recursive: true });
-        }
+        // rmSync with force also clears a dangling symlink, which existsSync reports as missing.
+        fs.rmSync(appDataPath, { recursive: true, force: true });
+        fs.mkdirSync(appDataPath, { recursive: true });
 
         // Start local Holochain services
         let localServices = await runHcLocalServices();
@@ -55,10 +76,12 @@ describe("Multi-User Simple integration tests", () => {
         localServicesProcess = localServices.process;
 
         // Start executor with local services
+        // Multi-user mode needs an admin credential: without one a caller with no token is
+        // the operator, which a multi-user executor must not have.
         executorProcess = await startExecutor(appDataPath, bootstrapSeedPath,
-            apiPort, hcAdminPort, hcAppPort, false, undefined, proxyUrl!, bootstrapUrl!);
+            apiPort, hcAdminPort, hcAppPort, false, ADMIN_CREDENTIAL, proxyUrl!, bootstrapUrl!);
 
-        adminAd4mClient = new Ad4mClient(baseUrl(apiPort))
+        adminAd4mClient = new Ad4mClient(baseUrl(apiPort), ADMIN_CREDENTIAL)
 
         // Generate initial admin agent (needed for JWT signing)
         await adminAd4mClient.agent.generate("passphrase")
@@ -305,8 +328,8 @@ describe("Multi-User Simple integration tests", () => {
             const user1Payload = JSON.parse(atob(user1Token.split('.')[1]));
             const user2Payload = JSON.parse(atob(user2Token.split('.')[1]));
 
-            expect(user1Payload.sub).to.equal("alice@example.com");
-            expect(user2Payload.sub).to.equal("bob@example.com");
+            expect(user1Payload.sub).to.equal(user1Result.did);
+            expect(user2Payload.sub).to.equal(user2Result.did);
         })
 
         it("should return correct user DID in agent.me", async () => {
@@ -366,6 +389,52 @@ describe("Multi-User Simple integration tests", () => {
             await expect(call()).to.be.rejectedWith(/User not found/);
         })
     })
+
+    describe("Resource metrics", () => {
+        after(cleanupAllMainExecutorPerspectives);
+
+        async function getMetrics(token?: string) {
+            const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+            const response = await fetch(`${baseUrl(apiPort)}/metrics`, { headers });
+            return { status: response.status, body: await response.text() };
+        }
+
+        it("counts a user's links and queries and shows them to the admin only", async () => {
+            await createTestUser("metrics@example.com", "password");
+            const token = await adminAd4mClient!.agent.loginUser("metrics@example.com", "password");
+            const client = new Ad4mClient(baseUrl(apiPort), token);
+            const did = (await client.agent.me()).did;
+
+            const perspective = await client.perspective.add("Metrics Perspective");
+            await perspective.add(new Link({ source: "ad4m://self", predicate: "ad4m://has", target: "literal://string:one" }));
+            await perspective.add(new Link({ source: "ad4m://self", predicate: "ad4m://has", target: "literal://string:two" }));
+            const links = await perspective.get(new LinkQuery({ source: "ad4m://self" }));
+            expect(links.length).to.equal(2);
+
+            const admin = await getMetrics(ADMIN_CREDENTIAL);
+            expect(admin.status).to.equal(200);
+            const lines = admin.body.split("\n");
+            const value = (prefix: string) => {
+                const line = lines.find((l) => l.startsWith(prefix));
+                expect(line, `${prefix} in /metrics`).to.not.be.undefined;
+                return Number(line!.split(" ").pop());
+            };
+            expect(value(`ad4m_perspective_links_added_total{perspective="${perspective.uuid}"}`)).to.equal(2);
+            expect(value(`ad4m_perspective_queries_total{perspective="${perspective.uuid}"}`)).to.be.at.least(1);
+            // At least: signing up may write links (a profile) on the user's behalf.
+            expect(value(`ad4m_user_links_written_total{user="${did}"}`)).to.be.at.least(2);
+            expect(value(`ad4m_user_queries_total{user="${did}"}`)).to.be.at.least(1);
+            expect(value(`ad4m_user_perspectives{user="${did}"}`)).to.be.at.least(1);
+
+            // Per-user labels are personal data: a user and an anonymous caller get nothing.
+            const asUser = await getMetrics(token);
+            expect(asUser.status).to.equal(403);
+            expect(asUser.body).to.not.contain("ad4m_");
+            const anonymous = await getMetrics();
+            expect(anonymous.status).to.equal(403);
+            expect(anonymous.body).to.not.contain("ad4m_");
+        });
+    });
 
     describe("Perspective Isolation", () => {
         after(cleanupAllMainExecutorPerspectives);
@@ -475,7 +544,9 @@ describe("Multi-User Simple integration tests", () => {
                 expect.fail("User 2 should not be able to add links to User 1's perspective");
             } catch (error) {
                 const errorMessage = error instanceof Error ? error.message : String(error);
-                expect(errorMessage).to.include("Access denied");
+                // Not yours answers as missing does (404), so a user cannot learn which
+                // perspectives exist.
+                expect(errorMessage).to.include(`Perspective ${perspective1.uuid} not found`);
                 console.log("✅ Cross-user perspective access properly denied");
             }
         });
@@ -541,13 +612,13 @@ describe("Multi-User Simple integration tests", () => {
         
         before(async () => {
             // Import necessary decorators and classes
-            const { Model, Property } = await import("@coasys/ad4m");
+            const { Ad4mModel, Model, Property } = await import("@coasys/ad4m");
 
             // Define a proper subject class with decorators
             @Model({
                 name: "TestSubject"
             })
-            class TestSubjectClass {
+            class TestSubjectClass extends Ad4mModel {
                 @Property({
                     through: "test://name",
                     initial: "test://initial",
@@ -574,12 +645,12 @@ describe("Multi-User Simple integration tests", () => {
             // User 1 creates perspective and ensures SDNA subject class
             const p1 = await client1.perspective.add("User 1 Subject Test Perspective");
             
-            // User 1 ensures SDNA subject class
-            await p1.ensureSDNASubjectClass(TestSubject);
+            // User 1 registers the subject class
+            await p1.registerShapes([TestSubject.generateSHACL().shape]);
 
 
             // User 1 creates a subject instance
-            await p1.createSubject(new TestSubject(), "test://subject1", {name: "Test Subject 1"});
+            await p1.mutate([{ op: "create", class: TestSubject.generateSHACL().shape.targetClass, id: "test://subject1", values: { name: "Test Subject 1" } }]);
 
             // Get all links from the perspective to check authors
             const links1 = await p1.get(new LinkQuery({}));
@@ -596,11 +667,11 @@ describe("Multi-User Simple integration tests", () => {
             // User 2 creates perspective and does similar operations
             const p2 = await client2.perspective.add("User 2 Subject Test Perspective");
             
-            // User 2 ensures the same SDNA subject class
-            await p2.ensureSDNASubjectClass(TestSubject);
+            // User 2 registers the same subject class
+            await p2.registerShapes([TestSubject.generateSHACL().shape]);
 
             // User 2 creates a subject instance
-            await p2.createSubject(new TestSubject(), "test://subject2", {name: "Test Subject 2"});
+            await p2.mutate([{ op: "create", class: TestSubject.generateSHACL().shape.targetClass, id: "test://subject2", values: { name: "Test Subject 2" } }]);
 
             // Get all links from user2's perspective
             const links2 = await p2.get(new LinkQuery({}));
@@ -694,6 +765,9 @@ describe("Multi-User Simple integration tests", () => {
             expect(user1Status.didDocument).to.be.a('string');
             expect(user2Status.didDocument).to.be.a('string');
             expect(user1Status.didDocument).to.not.equal(user2Status.didDocument);
+            // #1229: a managed user's DID document carries no private key.
+            expect(user1Status.didDocument).not.to.include('privateKey');
+            expect(user2Status.didDocument).not.to.include('privateKey');
 
             // Parse and validate DID documents
             const user1DidDoc = JSON.parse(user1Status.didDocument!);
@@ -824,12 +898,14 @@ describe("Multi-User Simple integration tests", () => {
             console.log("User 1 DID:", user1Agent.did);
             console.log("User 2 DID:", user2Agent.did);
 
-            // Poll until agents are published and retrievable by DID
+            // Poll until agents are published and retrievable by DID. user.create replies
+            // before the publish (which queues behind other agents' publishes on the
+            // agent language), so this wait covers it: 30 s, the RPC timeout it used to get.
             await pollUntil(async () => {
                 const r1 = await adminAd4mClient!.agent.byDID(user1Agent.did);
                 const r2 = await adminAd4mClient!.agent.byDID(user2Agent.did);
                 return r1 !== null && r2 !== null;
-            }, { timeoutMs: 10000, label: "agents published and retrievable by DID" });
+            }, { timeoutMs: 30000, label: "agents published and retrievable by DID" });
 
             // Retrieve the users from the agent language by their DIDs
             try {
@@ -1347,15 +1423,11 @@ describe("Multi-User Simple integration tests", () => {
             }
 
 
-            console.log("Ensuring User 1 model...");
-            await perspective1.ensureSDNASubjectClass(User1Model);
-            console.log("User 1 model ensured");
+            const classNames = async (p: PerspectiveProxy) => (await p.shapes()).map((s) => s.name);
 
-            // Poll until SDNA subject class is available
-            await pollUntil(async () => {
-                const classes = await perspective1.subjectClasses();
-                return classes.some((c: any) => c === "User1Model" || c.name === "User1Model");
-            }, { timeoutMs: 10000, label: "User1Model SDNA class available" });
+            // Registration answers once the class is usable: no polling.
+            await User1Model.register(perspective1);
+            expect(await classNames(perspective1)).to.deep.equal(["User1Model"]);
 
             let user1Model = new User1Model(perspective1);
             user1Model.user1Property = "User1 created this";
@@ -1393,16 +1465,8 @@ describe("Multi-User Simple integration tests", () => {
                 user2Property: string = "";
             }
 
-            console.log("Ensuring User 2 model...");
-            await user2SharedPerspective!.ensureSDNASubjectClass(User2Model);
-            console.log("User 2 model ensured");
-
-
-            // Poll until User2Model SDNA class is available
-            await pollUntil(async () => {
-                const classes = await user2SharedPerspective!.subjectClasses();
-                return classes.some((c: any) => c === "User2Model" || c.name === "User2Model");
-            }, { timeoutMs: 10000, label: "User2Model SDNA class available" });
+            await User2Model.register(user2SharedPerspective!);
+            expect(await classNames(user2SharedPerspective!)).to.include("User2Model");
 
             let user2Model = new User2Model(user2SharedPerspective!);
             user2Model.user2Property = "User2 created this";
@@ -1413,18 +1477,11 @@ describe("Multi-User Simple integration tests", () => {
             console.log("Testing prolog pool isolation...");
 
             // Poll until both users see both SDNA classes (shared neighbourhood sync)
-            await pollUntil(async () => {
-                const c1 = await perspective1.subjectClasses();
-                return c1.length >= 2;
-            }, { timeoutMs: 15000, label: "User 1 sees both SDNA classes" });
+            await pollUntil(async () => (await classNames(perspective1)).length >= 2,
+                { timeoutMs: 15000, label: "User 1 sees both SDNA classes" });
 
-            let classesSeenByUser1 = await perspective1.subjectClasses()
-            console.log("User 1 sees classes:", classesSeenByUser1);
-            expect(classesSeenByUser1.length).to.equal(2);
-
-            let classesSeenByUser2 = await user2SharedPerspective!.subjectClasses()
-            console.log("User 2 sees classes:", classesSeenByUser2);
-            expect(classesSeenByUser2.length).to.equal(2);
+            expect(await classNames(perspective1)).to.deep.equal(["User1Model", "User2Model"]);
+            expect(await classNames(user2SharedPerspective!)).to.deep.equal(["User1Model", "User2Model"]);
 
             console.log("✅ Prolog pool working correctly - both users see shared SDNA classes");
         });
@@ -1486,7 +1543,7 @@ describe("Multi-User Simple integration tests", () => {
 
             // Set up signal listener for User 2
             const user2ReceivedSignals: any[] = [];
-            await user2Neighbourhood!.addSignalHandler((signal: any) => {
+            await listenForSignals(user2Neighbourhood!, (signal: any) => {
                 //console.log("User 2 received signal:", signal);
                 user2ReceivedSignals.push(signal);
             });
@@ -1499,13 +1556,11 @@ describe("Multi-User Simple integration tests", () => {
 
             // Set up signal listener for User 1 to verify they DON'T receive User 2's signals
             const user1ReceivedSignals: any[] = [];
-            await user1Neighbourhood!.addSignalHandler((signal) => {
+            await listenForSignals(user1Neighbourhood!, (signal) => {
                 //console.log("User 1 received signal:", signal);
                 user1ReceivedSignals.push(signal);
             });
 
-            // addSignalHandler resolves once the executor applied the watch, so no
-            // signal sent from here on is missed.
             console.log("User 1 signal listener set up");
 
             // User 1 sends a signal to User 2
@@ -1669,12 +1724,12 @@ describe("Multi-User Simple integration tests", () => {
             const user1ReceivedSignals: any[] = [];
             const user2ReceivedSignals: any[] = [];
 
-            await user1Neighbourhood!.addSignalHandler((signal) => {
+            await listenForSignals(user1Neighbourhood!, (signal) => {
                 console.log("✉️ User 1 received signal:", JSON.stringify(signal, null, 2));
                 user1ReceivedSignals.push(signal);
             });
 
-            await user2Neighbourhood!.addSignalHandler((signal) => {
+            await listenForSignals(user2Neighbourhood!, (signal) => {
                 console.log("✉️ User 2 received signal:", JSON.stringify(signal, null, 2));
                 user2ReceivedSignals.push(signal);
             });
@@ -1810,11 +1865,11 @@ describe("Multi-User Simple integration tests", () => {
             const mainAgentReceivedSignals: any[] = [];
             const userReceivedSignals: any[] = [];
 
-            await mainAgentNH!.addSignalHandler((signal: any) => {
+            await listenForSignals(mainAgentNH!, (signal: any) => {
                 console.log("✉️ Main agent received signal:", JSON.stringify(signal));
                 mainAgentReceivedSignals.push(signal);
             });
-            await userNH!.addSignalHandler((signal: any) => {
+            await listenForSignals(userNH!, (signal: any) => {
                 console.log("✉️ Managed user received signal:", JSON.stringify(signal));
                 userReceivedSignals.push(signal);
             });
@@ -1862,6 +1917,94 @@ describe("Multi-User Simple integration tests", () => {
 
             console.log("✅ Signal exchange between main agent and managed user works correctly");
         });
+
+        // Two users of one executor, both in a fresh neighbourhood whose link
+        // language is installed.
+        async function twoCoLocatedUsers(tag: string) {
+            await adminAd4mClient!.runtime.setMultiUserEnabled(true);
+            const login = async (n: number) => {
+                const email = `${tag}${n}@example.com`;
+                await createTestUser(email, `password${n}`);
+                return new Ad4mClient(baseUrl(apiPort), await adminAd4mClient!.agent.loginUser(email, `password${n}`));
+            };
+            const client1 = await login(1);
+            const client2 = await login(2);
+            const did1 = (await client1.agent.status()).did!;
+            const did2 = (await client2.agent.status()).did!;
+
+            const perspective1 = await client1.perspective.add(`${tag} neighbourhood`);
+            const linkLanguage = await client1.languages.applyTemplateAndPublish(DIFF_SYNC_OFFICIAL, JSON.stringify({ uid: uuidv4(), name: tag }));
+            const neighbourhoodUrl = await client1.neighbourhood.publishFromPerspective(perspective1.uuid, linkLanguage.address, new Perspective([]));
+            await client2.neighbourhood.joinFromUrl(neighbourhoodUrl);
+            const perspective2 = (await client2.perspective.all()).find(p => p.sharedUrl === neighbourhoodUrl)!;
+            await pollUntil(async () => {
+                const ready = ["LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED", "SYNCED"];
+                const s1 = (await client1.perspective.all()).find(p => p.uuid === perspective1.uuid)?.state;
+                const s2 = (await client2.perspective.all()).find(p => p.uuid === perspective2.uuid)?.state;
+                return ready.includes(s1 as string) && ready.includes(s2 as string);
+            }, { timeoutMs: 30000, label: "link language installed for both users" });
+            return { client1, client2, did1, did2, perspective1, perspective2 };
+        }
+
+        // Two users of one hosted executor start a call with default options
+        // (`auto`, which goes mesh without a public SFU). The mesh roster comes
+        // from presence, so each must see the other's in-call status through
+        // `onlineAgents`.
+        it("two users on one executor find each other in a call session", async function () {
+            this.timeout(120000);
+            const { client1, did1, did2, perspective1, perspective2 } = await twoCoLocatedUsers("call");
+
+            const call1 = await joinCall(await perspective1.getNeighbourhoodProxy(), "co-located-room");
+            const call2 = await joinCall(await perspective2.getNeighbourhoodProxy(), "co-located-room");
+            try {
+                await pollUntil(() => call1.roster.has(did2) && call2.roster.has(did1), {
+                    timeoutMs: 30000, label: "each user's call roster lists the other",
+                });
+                // Every member is hosted here, so `auto` may use this executor's SFU.
+                expect(await client1.neighbourhood.sfuServesAllMembers(perspective1.uuid)).to.be.true;
+            } finally {
+                await call1.session.destroy();
+                await call2.session.destroy();
+            }
+        });
+
+        // A call adds its presence link to the agent's status and takes it out
+        // again on leave: the app's own status links survive the call, and the
+        // others' rosters drop the agent that left.
+        it("a call keeps the app's own status and its end reaches the other user", async function () {
+            this.timeout(120000);
+            const { did1, did2, perspective1, perspective2 } = await twoCoLocatedUsers("leave");
+            const proxy1 = await perspective1.getNeighbourhoodProxy();
+            const proxy2 = await perspective2.getNeighbourhoodProxy();
+            await proxy1.setOnlineStatusU(new PerspectiveUnsignedInput([
+                { source: did1, predicate: "test://app/mood", target: "literal:string:busy" },
+            ]));
+            const predicatesOf = async (did: string) =>
+                ((await proxy2.onlineAgents()).find(a => a.did === did)?.status?.data?.links ?? [])
+                    .map((l: any) => l.data.predicate);
+
+            const call1 = await joinCall(proxy1, "leave-room");
+            const call2 = await joinCall(proxy2, "leave-room");
+            try {
+                await pollUntil(() => call1.roster.has(did2) && call2.roster.has(did1), {
+                    timeoutMs: 30000, label: "each user's call roster lists the other",
+                });
+                expect(await predicatesOf(did1)).to.include.members(["test://app/mood", "ad4m://session/in-call"]);
+
+                await call2.session.leave();
+                await pollUntil(() => call1.left.has(did2), {
+                    timeoutMs: 30000, label: "user 1's session sees user 2 leave",
+                });
+
+                await call1.session.leave();
+                const after = await predicatesOf(did1);
+                expect(after).to.include("test://app/mood");
+                expect(after).to.not.include("ad4m://session/in-call");
+            } finally {
+                await call1.session.destroy();
+                await call2.session.destroy();
+            }
+        });
     });
 
     describe("Multi-Node Multi-User Integration", () => {
@@ -1905,14 +2048,17 @@ describe("Multi-User Simple integration tests", () => {
                 node2HcAdminPort,
                 node2HcAppPort,
                 false,
-                undefined,
+                NODE2_ADMIN_CREDENTIAL,
                 proxyUrl!,
                 bootstrapUrl!
             );
 
-            node2AdminClient = new Ad4mClient(baseUrl(node2GqlPort));
+            node2AdminClient = new Ad4mClient(baseUrl(node2GqlPort), NODE2_ADMIN_CREDENTIAL);
             await node2AdminClient.agent.generate("passphrase");
             await node2AdminClient.runtime.setMultiUserEnabled(true);
+
+            // Already on when the whole file runs; needed when this block runs alone (--grep).
+            await adminAd4mClient!.runtime.setMultiUserEnabled(true);
 
             console.log("\n=== Creating users on Node 1 ===");
             // Create and login 2 users on node 1
@@ -1998,130 +2144,35 @@ describe("Multi-User Simple integration tests", () => {
             console.log("Published neighbourhood:", neighbourhoodUrl);
 
             // All other users join the neighbourhood
-            console.log("Node 1 User 2 joining...");
-            await node1User2Client!.neighbourhood.joinFromUrl(neighbourhoodUrl);
-            await sleep(2000); // K2 space initialization after DNA install
-
-            console.log("Node 2 User 1 joining...");
-            await node2User1Client!.neighbourhood.joinFromUrl(neighbourhoodUrl);
-            await sleep(2000); // K2 space initialization after DNA install
-
-            console.log("Node 2 User 2 joining...");
-            await node2User2Client!.neighbourhood.joinFromUrl(neighbourhoodUrl);
-            await sleep(2000); // K2 space initialization after DNA install
-
-            // Re-exchange agent infos with retry to handle K2 space initialization
-            // delays (Holochain 0.7.0). After users join and link language installs,
-            // new DNA/K2 spaces get created. Repeated exchanges (not breaking on
-            // first success) push additional K2 agent info that the DHT needs to
-            // gossip peer keys across nodes. The inter-attempt sleep also serves as
-            // propagation time — there is no observable "K2 ready" state to poll for.
-            console.log("Re-exchanging agent infos for K2 space readiness...");
-            for (let attempt = 1; attempt <= 5; attempt++) {
-                try {
-                    console.log(`Agent info exchange attempt ${attempt}/5`);
-                    const node1AgentInfos = await adminAd4mClient!.runtime.hcAgentInfos();
-                    const node2AgentInfos = await node2AdminClient!.runtime.hcAgentInfos();
-                    await adminAd4mClient!.runtime.hcAddAgentInfos(node2AgentInfos);
-                    await node2AdminClient!.runtime.hcAddAgentInfos(node1AgentInfos);
-                    console.log(`✅ Agent info exchange attempt ${attempt} successful`);
-                } catch (error) {
-                    console.log(`⚠️ Agent info exchange attempt ${attempt} failed:`, error);
-                }
-                if (attempt < 5) {
-                    await sleep(3000);
-                }
+            const members: [Ad4mClient, string, string][] = [[node1User1Client!, perspective.uuid, node1User1Did]];
+            for (const [client, did] of [[node1User2Client!, node1User2Did], [node2User1Client!, node2User1Did], [node2User2Client!, node2User2Did]] as const) {
+                members.push([client, (await client.neighbourhood.joinFromUrl(neighbourhoodUrl)).uuid, did]);
             }
+            await linkLanguagesAttached(members.map(([client, uuid]) => [client, uuid]));
+            const proxies = await Promise.all(members.map(async ([client, uuid]) =>
+                (await client.perspective.byUUID(uuid))!.getNeighbourhoodProxy()));
 
-            // DHT gossip propagation: the K2 network needs time to distribute
-            // agent keys and owners lists across nodes after the exchanges above.
-            // No observable state exists to poll — otherAgents() IS that poll,
-            // and it needs this preceding propagation window.
-            console.log("Waiting for neighbourhood sync and owners list updates...");
-            await sleep(15000);
+            // Each user sees the other three
+            const others: string[][] = [];
+            await exchangeAgentInfosUntil([adminAd4mClient!, node2AdminClient!], async () => {
+                others.splice(0, others.length, ...await Promise.all(proxies.map(p => p.otherAgents())));
+                return members.every(([, , did], i) => members.every(([, , other]) => other === did || others[i].includes(other)));
+            }, "every user sees the other three");
 
-            // Get neighbourhood proxies for each user
-            const node1User1Perspectives = await node1User1Client!.perspective.all();
-            const node1User1Neighbourhood = node1User1Perspectives.find(p => p.sharedUrl === neighbourhoodUrl);
-            expect(node1User1Neighbourhood).to.not.be.undefined;
-            const node1User1Proxy = await node1User1Neighbourhood!.getNeighbourhoodProxy();
-
-            const node1User2Perspectives = await node1User2Client!.perspective.all();
-            const node1User2Neighbourhood = node1User2Perspectives.find(p => p.sharedUrl === neighbourhoodUrl);
-            expect(node1User2Neighbourhood).to.not.be.undefined;
-            const node1User2Proxy = await node1User2Neighbourhood!.getNeighbourhoodProxy();
-
-            const node2User1Perspectives = await node2User1Client!.perspective.all();
-            const node2User1Neighbourhood = node2User1Perspectives.find(p => p.sharedUrl === neighbourhoodUrl);
-            expect(node2User1Neighbourhood).to.not.be.undefined;
-            const node2User1Proxy = await node2User1Neighbourhood!.getNeighbourhoodProxy();
-
-            const node2User2Perspectives = await node2User2Client!.perspective.all();
-            const node2User2Neighbourhood = node2User2Perspectives.find(p => p.sharedUrl === neighbourhoodUrl);
-            expect(node2User2Neighbourhood).to.not.be.undefined;
-            const node2User2Proxy = await node2User2Neighbourhood!.getNeighbourhoodProxy();
-
-            // Check 'others()' for each user - should see all other users' DIDs
-            // Poll with retries to account for DHT gossip delays
-            console.log("\nChecking 'others()' for each user:");
-
-            // Helper function to poll until all expected DIDs are seen
-            const pollUntilAllSeen = async (proxy: any, expectedDids: string[], userLabel: string) => {
-                let others: string[] = [];
-                await pollUntil(async () => {
-                    others = await proxy.otherAgents();
-                    const allFound = expectedDids.every((did: string) => others.includes(did));
-                    if (!allFound) console.log(`${userLabel} waiting for DHT gossip... sees ${others.length}/${expectedDids.length} DIDs`);
-                    else console.log(`✅ ${userLabel} sees all expected users!`);
-                    return allFound;
-                }, { timeoutMs: 150000, intervalMs: 2000, label: `${userLabel} sees all expected DIDs` });
-                return others;
+            // A DID in `others()` that is no member names itself here: the executors'
+            // main agents are the first suspects (a node's main agent is the Holochain
+            // cell's agent, and the cell's DID links decide what the language reports).
+            const mainDids = {
+                node1Main: (await adminAd4mClient!.agent.me()).did,
+                node2Main: (await node2AdminClient!.agent.me()).did,
             };
-
-            const node1User1Others = await pollUntilAllSeen(
-                node1User1Proxy!,
-                [node1User2Did, node2User1Did, node2User2Did],
-                "Node 1 User 1"
-            );
-            expect(node1User1Others).to.include(node1User2Did, "Node 1 User 1 should see Node 1 User 2");
-            expect(node1User1Others).to.include(node2User1Did, "Node 1 User 1 should see Node 2 User 1");
-            expect(node1User1Others).to.include(node2User2Did, "Node 1 User 1 should see Node 2 User 2");
-            expect(node1User1Others).to.have.lengthOf(3, "Node 1 User 1 should see exactly 3 other users");
-
-            const node1User2Others = await pollUntilAllSeen(
-                node1User2Proxy!,
-                [node1User1Did, node2User1Did, node2User2Did],
-                "Node 1 User 2"
-            );
-            console.log("Node 1 User 2 sees others:", node1User2Others);
-            expect(node1User2Others).to.include(node1User1Did, "Node 1 User 2 should see Node 1 User 1");
-            expect(node1User2Others).to.include(node2User1Did, "Node 1 User 2 should see Node 2 User 1");
-            expect(node1User2Others).to.include(node2User2Did, "Node 1 User 2 should see Node 2 User 2");
-            expect(node1User2Others).to.have.lengthOf(3, "Node 1 User 2 should see exactly 3 other users");
-
-            const node2User1Others = await pollUntilAllSeen(
-                node2User1Proxy!,
-                [node1User1Did, node1User2Did, node2User2Did],
-                "Node 2 User 1"
-            );
-            console.log("Node 2 User 1 sees others:", node2User1Others);
-            expect(node2User1Others).to.include(node1User1Did, "Node 2 User 1 should see Node 1 User 1");
-            expect(node2User1Others).to.include(node1User2Did, "Node 2 User 1 should see Node 1 User 2");
-            expect(node2User1Others).to.include(node2User2Did, "Node 2 User 1 should see Node 2 User 2");
-            expect(node2User1Others).to.have.lengthOf(3, "Node 2 User 1 should see exactly 3 other users");
-
-            const node2User2Others = await pollUntilAllSeen(
-                node2User2Proxy!,
-                [node1User1Did, node1User2Did, node2User1Did],
-                "Node 2 User 2"
-            );
-            console.log("Node 2 User 2 sees others:", node2User2Others);
-            expect(node2User2Others).to.include(node1User1Did, "Node 2 User 2 should see Node 1 User 1");
-            expect(node2User2Others).to.include(node1User2Did, "Node 2 User 2 should see Node 1 User 2");
-            expect(node2User2Others).to.include(node2User1Did, "Node 2 User 2 should see Node 2 User 1");
-            expect(node2User2Others).to.have.lengthOf(3, "Node 2 User 2 should see exactly 3 other users");
-
-            console.log("\n✅ All users correctly see all other users via others()");
+            members.forEach(([, , did], i) => {
+                const expected = members.map(([, , d]) => d).filter(d => d !== did).sort();
+                expect(
+                    [...others[i]].sort(),
+                    `others() of ${did}; members ${JSON.stringify(members.map(([, , d]) => d))}; main agents ${JSON.stringify(mainDids)}`,
+                ).to.deep.equal(expected);
+            });
         });
 
         it("should route p2p signals correctly between users across nodes", async function() {
@@ -2147,18 +2198,17 @@ describe("Multi-User Simple integration tests", () => {
 
             // Set up signal handlers
             const node2User1ReceivedSignals: any[] = [];
-            await node2User1Proxy!.addSignalHandler((signal) => {
+            await listenForSignals(node2User1Proxy!, (signal) => {
                 console.log("Node 2 User 1 received signal from:", signal.author);
                 node2User1ReceivedSignals.push(signal);
             });
 
             const node2User2ReceivedSignals: any[] = [];
-            await node2User2Proxy!.addSignalHandler((signal) => {
+            await listenForSignals(node2User2Proxy!, (signal) => {
                 console.log("Node 2 User 2 received signal from:", signal.author);
                 node2User2ReceivedSignals.push(signal);
             });
 
-            // The handlers are registered (addSignalHandler waited for the executor).
             // The cross-node signal below also needs node 1 to know node 2's user.
             await pollUntil(
                 async () => (await node1User1Proxy!.otherAgents()).includes(node2User1Did),
@@ -2216,14 +2266,10 @@ describe("Multi-User Simple integration tests", () => {
 
             // Now test the reverse: Node 2 User 1 sends to Node 1 User 1
             const node1User1ReceivedSignals: any[] = [];
-            node1User1Proxy!.addSignalHandler((signal) => {
+            await listenForSignals(node1User1Proxy!, (signal) => {
                 console.log("Node 1 User 1 received signal from:", signal.author);
                 node1User1ReceivedSignals.push(signal);
             });
-
-            // Subscription-init delay: addSignalHandler() does not wait for the
-            // server to register the subscription, and signals are not redelivered.
-            await sleep(1500);
 
             console.log(`\nNode 2 User 1 (${node2User1Did.substring(0, 20)}...) sending signal to Node 1 User 1 (${node1User1Did.substring(0, 20)}...)`);
             await node2User1Proxy!.sendSignalU(node1User1Did, new PerspectiveUnsignedInput([
@@ -2421,6 +2467,55 @@ describe("Multi-User Simple integration tests", () => {
 
             console.log("\n✅ Cross-node link synchronization works correctly");
         });
+
+        // Two users share node 1, a third is on node 2. Node 1's link language
+        // holds one status for the node, so node 2 must still see both node 1
+        // users in the call, and each node 1 user must see the other one and
+        // node 2's user.
+        it("users on a shared node and a remote node all find each other in a call session", async function () {
+            this.timeout(300000);
+            const perspective = await node1User1Client!.perspective.add("Mixed Call Neighbourhood");
+            const linkLanguage = await node1User1Client!.languages.applyTemplateAndPublish(
+                DIFF_SYNC_OFFICIAL, JSON.stringify({ uid: uuidv4(), name: "Mixed Call" }));
+            const neighbourhoodUrl = await node1User1Client!.neighbourhood.publishFromPerspective(
+                perspective.uuid, linkLanguage.address, new Perspective([]));
+            const joined: [Ad4mClient, string][] = [[node1User1Client!, perspective.uuid]];
+            for (const client of [node1User2Client!, node2User1Client!]) {
+                joined.push([client, (await client.neighbourhood.joinFromUrl(neighbourhoodUrl)).uuid]);
+            }
+            await linkLanguagesAttached(joined);
+            const [aliceProxy, bobProxy, carolProxy] = await Promise.all(joined.map(async ([client, uuid]) =>
+                (await client.perspective.byUUID(uuid))!.getNeighbourhoodProxy()));
+
+            // The two executors know each other before anyone joins the call.
+            await exchangeAgentInfosUntil([adminAd4mClient!, node2AdminClient!], async () =>
+                (await aliceProxy.otherAgents()).includes(node2User1Did) &&
+                (await carolProxy.otherAgents()).includes(node1User1Did),
+                "node 1 and node 2 users see each other");
+
+            const alice = await joinCall(aliceProxy, "mixed-room");
+            const bob = await joinCall(bobProxy, "mixed-room");
+            const carol = await joinCall(carolProxy, "mixed-room");
+            const sees = (call: { roster: Set<string> }, dids: string[]) => dids.every(d => call.roster.has(d));
+            try {
+                await pollUntil(() =>
+                    sees(alice, [node1User2Did, node2User1Did]) &&
+                    sees(bob, [node1User1Did, node2User1Did]) &&
+                    sees(carol, [node1User1Did, node1User2Did]),
+                {
+                    timeoutMs: 180000,
+                    label: "every call roster lists the other two",
+                });
+                // Carol is on node 2, so `auto` must not use node 1's SFU.
+                const perspective1 = (await node1User1Client!.perspective.all()).find(p => p.sharedUrl === neighbourhoodUrl)!;
+                expect(await node1User1Client!.neighbourhood.sfuServesAllMembers(perspective1.uuid)).to.be.false;
+            } finally {
+                console.log("rosters:", { alice: [...alice.roster], bob: [...bob.roster], carol: [...carol.roster] });
+                await alice.session.destroy();
+                await bob.session.destroy();
+                await carol.session.destroy();
+            }
+        });
     });
 
     // The isolation tests below check that user 1 does NOT get user 2's event.
@@ -2428,8 +2523,10 @@ describe("Multi-User Simple integration tests", () => {
     // topic's events to a WebSocket in publish order, so once user 1 receives
     // its own barrier event (published after user 2's action), a leaked user 2
     // event would already have arrived. User 2's own event is the barrier for
-    // the reverse direction. The subscription-init sleep stays: subscribe*()
-    // does not wait for the server, and there is no state to poll for it.
+    // the reverse direction. Each client's `events.watch` goes out ahead of its
+    // next call and the executor applies it before reading that call, so the
+    // cheap call each test makes after the `on()`s means both watches are
+    // applied before either user acts: a leaked event would be delivered.
     describe("Perspective Subscriptions", () => {
         after(cleanupAllMainExecutorPerspectives);
 
@@ -2463,8 +2560,7 @@ describe("Multi-User Simple integration tests", () => {
                 user2Events.push(perspective);
             });
 
-            // Subscription-init delay (see comment above this describe)
-            await sleep(1000);
+            await Promise.all([client1.agent.status(), client2.agent.status()]);
 
             // User 1 creates a perspective
             console.log("\nUser 1 creating perspective...");
@@ -2530,8 +2626,7 @@ describe("Multi-User Simple integration tests", () => {
                 user2UpdateEvents.push(perspective);
             });
 
-            // Subscription-init delay (see comment above this describe)
-            await sleep(1000);
+            await Promise.all([client1.agent.status(), client2.agent.status()]);
 
             // User 1 updates their perspective metadata (name)
             console.log("\nUser 1 updating their perspective name...");
@@ -2599,8 +2694,7 @@ describe("Multi-User Simple integration tests", () => {
                 user2LinkEvents.push(link);
             }, { perspective: user2Perspective.uuid });
 
-            // Subscription-init delay (see comment above this describe)
-            await sleep(1000);
+            await Promise.all([client1.agent.status(), client2.agent.status()]);
 
             // User 1 adds a link to their perspective
             console.log("\nUser 1 adding link to their perspective...");
@@ -2695,8 +2789,7 @@ describe("Multi-User Simple integration tests", () => {
                 user2RemoveEvents.push(uuid);
             });
 
-            // Subscription-init delay (see comment above this describe)
-            await sleep(1000);
+            await Promise.all([client1.agent.status(), client2.agent.status()]);
 
             // User 1 removes their perspective
             console.log("\nUser 1 removing their perspective...");
@@ -2970,7 +3063,9 @@ describe("Multi-User Simple integration tests", () => {
                 await managedClient.runtime.grantNotification(notificationId);
                 expect.fail("Managed user should not be able to call grantNotification");
             } catch (error: any) {
-                expect(error.message).to.include("Permission denied");
+                // runtime.grantNotification is Guard::Operator: only the admin credential.
+                expect(error.message).to.include("403");
+                expect(error.message).to.include("Admin credential required");
                 console.log("✅ Managed user correctly blocked from calling grantNotification");
             }
         });
@@ -3107,32 +3202,11 @@ describe("Multi-User Simple integration tests", () => {
             expect(remoteNH).to.not.be.undefined;
             const remoteProxy = await remoteNH!.getNeighbourhoodProxy();
 
-            // Exchange agent infos and poll until the two main agents discover each other
-            console.log("Exchanging agent infos and waiting for main agents to sync...");
-            const pollUntilSeen = async (proxy: any, expectedDids: string[], label: string, timeoutMs = 100000) => {
-                let others: string[] = [];
-                await pollUntil(async () => {
-                    others = await proxy.otherAgents();
-                    return expectedDids.every((did: string) => others.includes(did));
-                }, { timeoutMs, intervalMs: 2000, label: `${label} sees expected agents` });
-                console.log(`${label} sees all expected agents`);
-                return others;
-            };
-
-            await pollUntil(async () => {
-                try {
-                    const localInfos = await adminAd4mClient!.runtime.hcAgentInfos();
-                    const remoteInfos = await node3MainClient!.runtime.hcAgentInfos();
-                    await adminAd4mClient!.runtime.hcAddAgentInfos(remoteInfos);
-                    await node3MainClient!.runtime.hcAddAgentInfos(localInfos);
-                } catch (error) {
-                    console.log("Agent info exchange failed:", error);
-                }
-                const localOthers = await localMainProxy!.otherAgents();
-                const remoteOthers = await remoteProxy!.otherAgents();
-                return localOthers.includes(remoteMainAgentDid) && remoteOthers.includes(localMainAgentDid);
-            }, { timeoutMs: 120000, intervalMs: 3000, label: "main agents see each other after info exchange" });
-            console.log("Main agents synced and see each other.");
+            await linkLanguagesAttached([[adminAd4mClient!, localMainNH!.uuid], [node3MainClient!, remoteNH!.uuid]]);
+            await exchangeAgentInfosUntil([adminAd4mClient!, node3MainClient!], async () =>
+                (await localMainProxy!.otherAgents()).includes(remoteMainAgentDid) &&
+                (await remoteProxy!.otherAgents()).includes(localMainAgentDid),
+                "main agents see each other");
 
             // Step 3: NOW create the managed user (simulating late signup in Flux)
             // This is the critical difference: the managed user does not exist yet
@@ -3149,29 +3223,14 @@ describe("Multi-User Simple integration tests", () => {
 
             // Step 4: Managed user joins the neighbourhood
             console.log("Managed user joining neighbourhood (late joiner)...");
-            await localManagedUserClient!.neighbourhood.joinFromUrl(neighbourhoodUrl);
+            const localManagedNH = await localManagedUserClient!.neighbourhood.joinFromUrl(neighbourhoodUrl);
+            await linkLanguagesAttached([[localManagedUserClient!, localManagedNH.uuid]]);
+            const localManagedProxy = await (await localManagedUserClient!.perspective.byUUID(localManagedNH.uuid))!.getNeighbourhoodProxy();
 
-            // Get managed user's neighbourhood proxy
-            const localManagedPerspectives = await localManagedUserClient!.perspective.all();
-            const localManagedNH = localManagedPerspectives.find(p => p.sharedUrl === neighbourhoodUrl);
-            expect(localManagedNH).to.not.be.undefined;
-            const localManagedProxy = await localManagedNH!.getNeighbourhoodProxy();
-
-            // Re-exchange agent infos and poll until managed user is discovered
-            console.log("Re-exchanging agent infos and waiting for managed user DID gossip...");
-            await pollUntil(async () => {
-                try {
-                    const localInfos = await adminAd4mClient!.runtime.hcAgentInfos();
-                    const remoteInfos = await node3MainClient!.runtime.hcAgentInfos();
-                    await adminAd4mClient!.runtime.hcAddAgentInfos(remoteInfos);
-                    await node3MainClient!.runtime.hcAddAgentInfos(localInfos);
-                } catch (error) {
-                    console.log("Post-managed-join agent info exchange failed:", error);
-                }
-                const remoteOthers = await remoteProxy!.otherAgents();
-                const managedOthers = await localManagedProxy!.otherAgents();
-                return remoteOthers.includes(localManagedUserDid) && managedOthers.includes(remoteMainAgentDid);
-            }, { timeoutMs: 120000, intervalMs: 3000, label: "managed user and remote agent discover each other" });
+            await exchangeAgentInfosUntil([adminAd4mClient!, node3MainClient!], async () =>
+                (await remoteProxy!.otherAgents()).includes(localManagedUserDid) &&
+                (await localManagedProxy!.otherAgents()).includes(remoteMainAgentDid),
+                "managed user and remote agent discover each other");
 
             // Remote main agent should see the managed user
             const remoteOthers = await remoteProxy!.otherAgents();
@@ -3190,21 +3249,19 @@ describe("Multi-User Simple integration tests", () => {
             const remoteReceivedSignals: any[] = [];
             const localMainReceivedSignals: any[] = [];
 
-            localManagedProxy!.addSignalHandler((signal: any) => {
+            // listenForSignals returns once the executor has applied the subscription.
+            await listenForSignals(localManagedProxy!, (signal: any) => {
                 console.log("  [RECV] Managed user got signal from:", signal.author);
                 managedReceivedSignals.push(signal);
             });
-            remoteProxy!.addSignalHandler((signal: any) => {
+            await listenForSignals(remoteProxy!, (signal: any) => {
                 console.log("  [RECV] Remote main agent got signal from:", signal.author);
                 remoteReceivedSignals.push(signal);
             });
-            localMainProxy!.addSignalHandler((signal: any) => {
+            await listenForSignals(localMainProxy!, (signal: any) => {
                 console.log("  [RECV] Local main agent got signal from:", signal.author);
                 localMainReceivedSignals.push(signal);
             });
-            // Subscription-init delay: addSignalHandler() does not wait for the
-            // server to register the subscription, and signals are not redelivered.
-            await sleep(3000);
 
             // A miss must not throw here: the A-E summary below decides.
             const waitForSignal = async (signals: any[], label: string) => {
