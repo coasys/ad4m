@@ -49,10 +49,13 @@ export const agentGetAllLocalUserDids = notAvailable('agentGetAllLocalUserDids (
 export const agentCreateSignedExpressionForUser = notAvailable('agentCreateSignedExpressionForUser (managed agents)')
 export const agentDidForUser = notAvailable('agentDidForUser (managed agents)')
 
-// Holochain (spec 7.2): the web executor runs no conductor.
-export const holochainRegisterDnas = notAvailable('Holochain')
-export const holochainCall = notAvailable('Holochain')
-export const holochainCallAsync = notAvailable('Holochain')
+// Holochain (spec 7.2): the HWC zero-arc conductor in the Worker
+// (web-executor/js/hwc). The calls are async.
+export const holochainRegisterDnas = (dnas) => host().holochainRegisterDnas(dnas)
+export const holochainCall = (nick, zome, fn, args) => host().holochainCall(nick, zome, fn, args)
+export const holochainCallAsync = (nick, zome, fn, args) =>
+    host().holochainCallAsync(nick, zome, fn, args)
+export const holochainAppInfo = (nick) => host().holochainAppInfo(nick)
 
 // HTTP fetch (spec 7.2b)
 export const httpFetch = (url, method, headers, body, maxBytes) =>

@@ -13,6 +13,7 @@
 import type { WebExecutorCore } from './worker.ts'
 import type { LanguageHost, HostedLanguage } from './language-host.ts'
 import { currentWorkerAssets } from './worker-assets.ts'
+import { getConductor } from './hwc/conductor.ts'
 
 /** What the page is given to load one local language. */
 export interface LocalLanguageSpec {
@@ -107,7 +108,7 @@ const storageDir = (settingsJson: string): string | null => {
     }
 }
 
-function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
+function makeHost(core: WebExecutorCore, languageHost: LanguageHost, address: string, settingsJson = '{}') {
     const storage = new Map<string, string>()
     const root = storageDir(settingsJson)
     const scopedStoragePath = (path: string): string => {
@@ -175,6 +176,16 @@ function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
                 JSON.stringify(payload),
                 recipientDid ?? null,
             ),
+        // Holochain (the HWC zero-arc bridge): the lazy getConductor means
+        // a language that never calls these never spawns the ribosome worker.
+        holochainRegisterDnas: (dnas: { nick: string; bundle: string }[]) =>
+            getConductor(core, languageHost).registerDnas(address, dnas),
+        holochainCall: (nick: string, zome: string, fn: string, args: unknown) =>
+            getConductor(core, languageHost).callZome(address, nick, zome, fn, args),
+        holochainCallAsync: (nick: string, zome: string, fn: string, args: unknown) =>
+            getConductor(core, languageHost).callZome(address, nick, zome, fn, args),
+        holochainAppInfo: (nick: string) =>
+            getConductor(core, languageHost).appInfo(address, nick),
     }
 }
 
@@ -194,7 +205,7 @@ export async function loadLocalLanguage(
                 `a reload would reuse its cached module — reload the Worker instead`,
         )
     }
-    hosts().set(key, makeHost(core, spec.address))
+    hosts().set(key, makeHost(core, languageHost, spec.address))
     try {
         const module = (await import(spec.bundleUrl)) as LanguageModule & HostedLanguage
         // The module is cached from here on: whatever happens below, the key
@@ -298,7 +309,7 @@ export async function loadFetchedLanguage(
     const rewritten =
         source.replace(HOST_SPECIFIER, JSON.stringify(shimUrl)) +
         `\n// ad4m install attempt ${attempt}`
-    hosts().set(address, makeHost(core, address, settingsJson))
+    hosts().set(address, makeHost(core, languageHost, address, settingsJson))
     try {
         const module = (await importSource(rewritten)) as LanguageModule & HostedLanguage
         // Registering before `init` runs is what makes a diff emitted
@@ -359,6 +370,12 @@ export function localLanguageCalls(core: WebExecutorCore, languageHost: Language
         },
         async 'linkLanguage.detach'({ perspectiveUuid }: { perspectiveUuid: string }) {
             await core.detach_link_language(perspectiveUuid)
+            return null
+        },
+        // Point the HWC bridge at an h2hc-linker before any language's
+        // holochainRegisterDnas runs.
+        async 'holochain.configure'(opts: { linkerUrl: string; linkerWsUrl?: string }) {
+            await getConductor(core, languageHost).configure(opts)
             return null
         },
     }
