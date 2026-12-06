@@ -57,6 +57,13 @@ grep -q "is not a directory" "$TMP/absent-err" || {
 }
 [ ! -e "$missing" ]
 
+# The cases above refuse or no-op before sudo. The rest bind-mount, which
+# needs passwordless sudo. On a dev box that prompts, skip instead of failing.
+if ! sudo -n true >/dev/null 2>&1; then
+  echo "with-release-root tests: skipped bind-mount cases (sudo -n true failed; passwordless sudo is required)"
+  exit 0
+fi
+
 src=$TMP/src-tree
 dst=$TMP/dst-tree
 mkdir -p "$src/target/release" "$dst"
