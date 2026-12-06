@@ -310,8 +310,9 @@ async fn publish_from_seed<R: ExecutorRpc>(
 }
 
 /// Stores `master` as master #0 of `scid`. The custody epoch the store moved to and the
-/// owed mark for it (read before the store; the receipt is written once the device has a key
-/// id, [`master::commit_own`]); `None` where the vault keeps a newer key.
+/// owed mark for it (read before the store; kept in memory only: no note is written here, and
+/// the receipt is the first one persisted, once the device has a key id,
+/// [`master::commit_own`]); `None` where the vault keeps a newer key.
 fn install(
     vault: &dyn Vault,
     scid: &str,

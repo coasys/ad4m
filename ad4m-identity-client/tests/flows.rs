@@ -7120,6 +7120,78 @@ async fn a_repair_after_a_failed_promote_mark_proves_the_holder_fact() {
     assert_eq!(fact_of(&a, &did, "d1").await, proven);
 }
 
+/// A refresh promotes the staged key, and its own mark fails at the unlock: the vault keeps
+/// #1 with no proven fact, and the custody note says the receipt landed. The holder's next
+/// refresh repairs the mark by itself ([`Refreshed::Repaired`]): it must prove the fact with
+/// the master it unlocks, as `complete_pending_mark` does. Else the record keeps the old fact
+/// naming #0, the receipt is cleared, and no later refresh repairs it: the device is never a
+/// verified holder of #1.
+#[tokio::test]
+async fn the_automatic_repair_after_a_failed_promote_mark_proves_the_holder_fact() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 50).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let words = words::from_entropy(&[50; 16]);
+    let cut = ViaExecutor::new(CutOffAfterPublish {
+        inner: a.rpc(),
+        published: Cell::new(false),
+    });
+    tokio::select! {
+        rotated = rotate(&cut, &vault, &did, &words, &[], &SystemClock, &OsRandom) => {
+            panic!("the rotation was not cut off: {rotated:?}")
+        }
+        _ = async {
+            while !cut.rpc().published.get() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    let refusing = RefusingVault(vault, &["unlock"]);
+    let Refreshed::Promoted { index: 1, record } =
+        refresh_master(&a, &refusing, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap()
+    else {
+        panic!("expected the staged master #1 promoted");
+    };
+    assert!(matches!(record, Err(ClientError::Vault(_))), "{record:?}");
+    let vault = refusing.0;
+    assert_eq!(
+        vault.holder_fact(&scid).unwrap(),
+        None,
+        "nothing proved yet"
+    );
+
+    let repaired = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let Refreshed::Repaired { index: 1, record } = repaired else {
+        panic!("expected the repair, got {repaired:?}");
+    };
+    record.unwrap();
+    let proven = vault
+        .holder_fact(&scid)
+        .unwrap()
+        .expect("the repair proved the fact");
+    assert!(proven.master_index == Some(1) && proven.master_sig.is_some());
+    let chain = chain_of(&a, &did).await;
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(
+        record_core::held_master(&chain, "d1", &opened.record.devices["d1"]),
+        Some(1),
+        "the record names no proven holder of #1: {:?}",
+        opened.record.devices["d1"]
+    );
+    assert_eq!(fact_of(&a, &did, "d1").await, proven);
+    // The repair is done: the receipt is gone and the next refresh owes nothing.
+    let again = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(matches!(again, Refreshed::Current), "{again:?}");
+}
+
 /// An executor whose `identity.publish` is held until `release` is set: before it reaches the
 /// store (`before`), or after the store took it and before the answer comes back. `held` says
 /// the publish reached the hold.
