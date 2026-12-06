@@ -10,6 +10,7 @@
 
 import { closeReason, CLOSE_DEAD, type FromWorker, type ToWorker } from './protocol.ts'
 import { createLanguageHost, testLanguageFixture, TEST_FIXTURE_LANGUAGE } from './language-host.ts'
+import { localLanguageCalls } from './local-language.ts'
 
 /** The wasm-bindgen exports of the `web-executor` crate this file uses. */
 export interface WebExecutorCore {
@@ -22,6 +23,21 @@ export interface WebExecutorCore {
   ): void
   registerLanguage(address: string, exports: string[]): void
   isLanguageRegistered(address: string): boolean
+  unregisterLanguage(address: string): void
+  host_agent_did(): string
+  host_agent_signing_key_id(): string
+  host_agent_sign_string_hex(payload: string): string
+  host_agent_open_sealed(sealedJson: string): string
+  host_hash(data: string): string
+  language_emit_perspective_diff(language: string, diffJson: string): void
+  language_emit_sync_state(language: string, state: string): void
+  language_emit_telepresence_signal(
+    language: string,
+    payloadJson: string,
+    recipientDid: string | null,
+  ): void
+  attach_link_language(uuid: string, linkLanguage: string, creator: boolean): Promise<void>
+  detach_link_language(uuid: string): Promise<void>
 }
 
 export interface CoreConnection {
@@ -42,6 +58,7 @@ export interface ServedCore {
 
 export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
   const connections = new Map<number, CoreConnection>()
+  let calls: Record<string, (args: never) => Promise<unknown>> | null = null
   let booted = false
   let deadReason: string | null = null
   let panicMessage: string | null = null
@@ -99,6 +116,24 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
         connection?.close()
       }); break
       case 'panic-for-test': guarded(() => core.panic_for_test(message.message)); break
+      case 'call': {
+        // A worker op (localLanguage.load, linkLanguage.attach, ...): the reply
+        // goes back once it resolves; a missing op or a throw answers the error.
+        const { id, call, args } = message
+        const op = calls?.[call]
+        if (!op) {
+          port.post({ op: 'reply', id, ok: false, error: `unknown call op: ${call}` })
+          break
+        }
+        void op(args as never).then(
+          (result) => port.post({ op: 'reply', id, ok: true, result }),
+          (error) => {
+            const text = String((error as Error)?.message ?? error)
+            if (!fatal(error)) port.post({ op: 'reply', id, ok: false, error: text })
+          },
+        )
+        break
+      }
     }
   }
 
@@ -115,6 +150,9 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
         core.register_language_host((language, exportName, argsJson) =>
           languageHost.call(language, exportName, argsJson),
         )
+        // The worker ops the page calls (`localLanguage.load`, `linkLanguage.attach`):
+        // local-language.ts answers them through the language host and the core.
+        calls = localLanguageCalls(core, languageHost)
         if (message.testFixture) {
           languageHost.register(TEST_FIXTURE_LANGUAGE, testLanguageFixture(core))
         }

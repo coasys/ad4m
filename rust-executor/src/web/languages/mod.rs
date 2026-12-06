@@ -21,16 +21,16 @@
 //! queued, and a request whose caller has gone is never started — the
 //! semantics of `languages::language_runtime_handle`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::channel::{mpsc, oneshot};
-use futures::future::Either;
 use futures::StreamExt;
 use serde_json::Value as JsonValue;
+use tokio::sync::Notify;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
@@ -74,20 +74,34 @@ type RunningCall = Arc<Mutex<Option<(u64, TimerInstant)>>>;
 /// What `call` holds across its await: the running-call record it watches and
 /// the deadline, all `Send` — the callers' futures go into `Send` task sets
 /// (`perspective_instance`'s query futures). The sender sent already; the
-/// receiver and the host function stay on the owner task's side.
+/// receiver and the host function stay on the owner task's side. `closed`
+/// and `closed_wake` are this queue's generation's end: `unregister_language`
+/// sets them so a still-queued caller errors at once instead of waiting for
+/// a request the old owner must never serve.
 struct CallSide {
     running: RunningCall,
     deadline: Duration,
+    closed: Arc<AtomicBool>,
+    closed_wake: Arc<Notify>,
 }
 
 /// One language's queue: the owner task takes requests off `receiver` in send
 /// order and keeps `running`; the callers keep `requests`. `deadline` is
-/// `LANGUAGE_CALL_DEADLINE` but for a test's language.
+/// `LANGUAGE_CALL_DEADLINE` but for a test's language. `closed`/`closed_wake`
+/// end this generation on `unregister_language`: a re-register starts a new
+/// queue with its own, so the old owner's drain never reaches it.
 struct LanguageQueue {
     requests: mpsc::UnboundedSender<HostRequest>,
     receiver: RefCell<Option<mpsc::UnboundedReceiver<HostRequest>>>,
     running: RunningCall,
     deadline: Duration,
+    closed: Arc<AtomicBool>,
+    closed_wake: Arc<Notify>,
+    /// Requests admitted onto `requests` so far. A call the pre-enqueue busy
+    /// check refuses never counts, so a test can tell "was queued, then the
+    /// deadline hit" from "failed the busy check on arrival" — the two read
+    /// the same otherwise.
+    enqueued: Cell<u64>,
 }
 
 impl LanguageQueue {
@@ -96,6 +110,8 @@ impl LanguageQueue {
         CallSide {
             running: self.running.clone(),
             deadline: self.deadline,
+            closed: self.closed.clone(),
+            closed_wake: self.closed_wake.clone(),
         }
     }
 }
@@ -173,6 +189,9 @@ pub fn register_language_with_deadline(
                     receiver: RefCell::new(Some(rx)),
                     running: Arc::new(Mutex::new(None)),
                     deadline,
+                    closed: Arc::new(AtomicBool::new(false)),
+                    closed_wake: Arc::new(Notify::new()),
+                    enqueued: Cell::new(0),
                 }
             });
     });
@@ -233,6 +252,21 @@ pub fn is_registered(address: &str) -> bool {
     REGISTERED.with(|set| set.borrow().contains(address))
 }
 
+/// The requests `language`'s queue has admitted so far — the test seam for
+/// queue admission: a call refused at the pre-enqueue busy check is never
+/// counted, and an admitted one is, so "queued, then the running call's
+/// deadline hit" reads differently from "failed the busy check on arrival"
+/// only through here.
+pub fn enqueued_calls(language: &str) -> u64 {
+    QUEUES.with(|queues| {
+        queues
+            .borrow()
+            .get(language)
+            .map(|queue| queue.enqueued.get())
+            .unwrap_or(0)
+    })
+}
+
 /// Starts the language's owner task, when a host is registered and the task is
 /// not running yet: `receiver` is the task's own end, so a taken one means the
 /// task runs.
@@ -240,17 +274,26 @@ fn maybe_spawn_owner(address: &str) {
     let Some(call) = HOST_CALL.with(|slot| slot.borrow().clone()) else {
         return;
     };
-    let Some((mut requests, running)) = QUEUES.with(|queues| {
+    let Some((mut requests, running, closed)) = QUEUES.with(|queues| {
         let queues = queues.borrow();
         let queue = queues.get(address)?;
         let receiver = queue.receiver.borrow_mut().take()?;
-        Some((receiver, queue.running.clone()))
+        Some((receiver, queue.running.clone(), queue.closed.clone()))
     }) else {
         return;
     };
     let language = address.to_string();
     wasm_bindgen_futures::spawn_local(async move {
         while let Some(request) = requests.next().await {
+            // The language was unregistered: this generation is over, so the
+            // request — and each still buffered behind it — fails instead of
+            // being served into whatever registered under this address next
+            // (two owners for one address). The receiver drains until the
+            // dropped sender ends it, and the task ends with it.
+            if closed.load(Ordering::Acquire) {
+                let _ = request.reply.send(Err(unregistered_error(&language)));
+                continue;
+            }
             // A request whose caller has gone is never started: nobody would
             // get the result, and the caller may have queued the work again.
             // Native drops it under the running lock; here the check and the
@@ -303,7 +346,10 @@ pub async fn call(
                     args,
                     reply,
                 })
-                .map(|()| queue.call_side())
+                .map(|()| {
+                    queue.enqueued.set(queue.enqueued.get() + 1);
+                    queue.call_side()
+                })
                 .map_err(|_| unavailable(language))
         })
     });
@@ -327,14 +373,22 @@ pub async fn call(
 
 /// Waits for the call's answer, as native's `wait_for_call`: the caller of the
 /// running call waits until it ends, but a caller whose call is still queued
-/// gets the busy error once the running call has run for the deadline.
+/// gets the busy error once the running call has run for the deadline — and a
+/// caller whose language's generation closed (`unregister_language`) gets the
+/// unregistered error at once, not when the running call happens to end.
 async fn wait_for_call(
     language: &str,
     queue: &CallSide,
     id: u64,
     mut answer: oneshot::Receiver<Result<JsonValue, String>>,
 ) -> Result<JsonValue, String> {
+    // Created before the flag is read so a close between the two still wakes.
+    let mut closed = std::pin::pin!(queue.closed_wake.notified());
     loop {
+        if queue.closed.load(Ordering::Acquire) {
+            drop(answer);
+            return Err(unregistered_error(language));
+        }
         let check_at = match *queue.running.lock().unwrap() {
             // Our call is the running one: it runs until it ends.
             Some((running_id, _)) if running_id == id => break,
@@ -347,11 +401,13 @@ async fn wait_for_call(
             Some((_, since)) => since + queue.deadline,
             None => TimerInstant::now() + queue.deadline,
         };
-        match futures::future::select(&mut answer, sleep_until(check_at)).await {
-            Either::Left((response, _timer)) => {
+        // Any wake re-checks the flag and the running call's deadline.
+        tokio::select! {
+            response = &mut answer => {
                 return response.unwrap_or_else(|_| Err(dropped_reply(language)))
             }
-            Either::Right(_) => {}
+            _ = sleep_until(check_at) => {}
+            _ = closed.as_mut() => {}
         }
     }
     answer
@@ -380,6 +436,12 @@ fn busy_error(language: &str, since: TimerInstant, deadline: Duration) -> String
 /// The answer channel is gone: the owner task ended with the request unserved.
 fn dropped_reply(language: &str) -> String {
     format!("the language host dropped the call to {language} without answering")
+}
+
+/// The error a still-queued call gets when its language's generation closes:
+/// the request never runs — it is not served into the next registration.
+fn unregistered_error(language: &str) -> String {
+    format!("language {language} was unregistered")
 }
 
 /// One request through the host: `call` invoked once, its answer sent once.
@@ -415,4 +477,142 @@ fn describe_error(error: JsValue) -> String {
     } else {
         format!("{error:?}")
     }
+}
+
+// ── `ad4m:host` host functions ──
+//
+// The synchronous half of `ad4m:host` (host-contract.md §7): what the JS shim
+// module (`web-executor/js/ad4m-host-shim.mjs`) delegates to. These are
+// synchronous wasm-bindgen exports — a language calls them in any state of
+// its own calls, mid-`perspectiveCommit` included, as native's ops answer a
+// language runtime under any lock (`share_links_mutex` included, which the
+// pending-diff retry and the publish push hold across `commit`,
+// perspective_instance.rs). They run on the JS event loop the owner task
+// lives on, so they never wait on the language's queue — no re-entry (a
+// language call that needed its own queue first would deadlock it).
+//
+// Agent calls act as the main agent: the page is the operator and the
+// language is in-process, beside the Wasm core.
+//
+// `PerspectiveDiff`/`PerspectiveExpression`/`PerspectiveState` are the wire
+// shapes from `crate::types`; the emit functions are fire-and-forget by
+// contract (§7.5 of the spec): a language emitting mid-call never waits on
+// its own queue. The diff and sync-state emits enqueue their event and
+// answer before the handler's spawned task does anything. The telepresence
+// emit is different: on a routing-cache hit it verifies and publishes its
+// signal synchronously in the caller (perspectives/mod.rs), still without
+// touching the language's queue.
+
+/// `ad4m:host`'s `agentDid`: the main agent's DID, an error before
+/// `agent.generate` writes it.
+pub fn host_agent_did() -> Result<String, String> {
+    crate::agent::did_for_context(&crate::agent::AgentContext::main_agent())
+        .map_err(|e| e.to_string())
+}
+
+/// `agentSigningKeyId`: the DID with the key-id fragment, the `kid` of every
+/// signature proof the executor answers (`agent.sign` in api/agent_ws.rs).
+pub fn host_agent_signing_key_id() -> Result<String, String> {
+    crate::agent::signing_key_id_for_context(&crate::agent::AgentContext::main_agent())
+        .map_err(|e| e.to_string())
+}
+
+/// `agentSignStringHex`: ed25519 over SHA-256 of the message, hex — as the
+/// native `agent_sign_string_hex` op answers (agent/signatures.rs
+/// `hash_message` is inside `sign_string_hex`). A link-server challenge signs
+/// the digest it got — the only payload server-link-language signs; its
+/// commits carry the link expressions the executor already signed.
+pub fn host_agent_sign_string_hex(payload: String) -> Result<String, String> {
+    crate::agent::sign_string_hex(payload).map_err(|e| e.to_string())
+}
+
+/// `agentOpenSealed`: opens a `SealedBox` (agent/sealed_box.rs: x25519 +
+/// hkdf "ad4m:sealed-box:v1" + aes-gcm) sealed to the main agent's DID; the
+/// opened bytes as hex, the shape `agent_open_sealed` in
+/// js_core/agent_extension.rs returns. server-link-language opens the room's
+/// E2E key through it (`openRoomKey` in its `e2e.ts`).
+pub fn host_agent_open_sealed(sealed_json: String) -> Result<String, String> {
+    let sealed: crate::agent::sealed_box::SealedBox =
+        serde_json::from_str(&sealed_json).map_err(|e| format!("sealed box: {e}"))?;
+    crate::agent::sealed_box::open_sealed_for_context(
+        &sealed,
+        &crate::agent::AgentContext::main_agent(),
+    )
+    .map(hex::encode)
+    .map_err(|e| e.to_string())
+}
+
+/// `hash`: CIDv1 of `data` (sha2-256 multihash over the bytes, codec 0,
+/// base58btc, `Qm` prefix) — the algorithm `utils_extension::hash` computes
+/// (js_core/utils_extension.rs), which `calculate_language_hash`
+/// (languages/mod.rs) duplicates for language addresses.
+pub fn host_hash(data: String) -> String {
+    use cid::Cid;
+    use multibase::Base;
+    use multihash_codetable::{Code, MultihashDigest};
+
+    let multihash = Code::Sha2_256.digest(data.as_bytes());
+    let cid = Cid::new_v1(0x00, multihash);
+    let encoded = multibase::encode(Base::Base58Btc, cid.to_bytes());
+    format!("Qm{encoded}")
+}
+
+// ── The language's callbacks into the core (fire-and-forget) ──
+
+/// `emitPerspectiveDiff`: a diff the link language received. Goes to the
+/// perspectives registry, which routes it by language address to the
+/// perspectives attached to that address and ingests it on a spawned task —
+/// the export answers without the ingest's result.
+pub fn language_emit_perspective_diff(language: String, diff_json: String) -> Result<(), String> {
+    let diff: crate::types::PerspectiveDiff =
+        serde_json::from_str(&diff_json).map_err(|e| format!("perspective diff: {e}"))?;
+    crate::perspectives::handle_perspective_diff_from_link_language(diff, language);
+    Ok(())
+}
+
+/// `emitSyncStateChange`: the link language's read of the room's sync state,
+/// on the same routing path as a diff.
+pub fn language_emit_sync_state(language: String, state: String) -> Result<(), String> {
+    let state: crate::types::PerspectiveState =
+        serde_json::from_value(JsonValue::String(state)).map_err(|e| format!("sync state: {e}"))?;
+    crate::perspectives::handle_sync_state_changed_from_link_language(state, language);
+    Ok(())
+}
+
+/// `emitTelepresenceSignal`: `recipient_did` names the one agent the signal
+/// goes to; a null goes to every owner, as
+/// `handle_telepresence_signal_from_link_language` routes it.
+pub fn language_emit_telepresence_signal(
+    language: String,
+    payload_json: String,
+    recipient_did: Option<String>,
+) -> Result<(), String> {
+    let signal: crate::types::PerspectiveExpression =
+        serde_json::from_str(&payload_json).map_err(|e| format!("telepresence signal: {e}"))?;
+    crate::perspectives::handle_telepresence_signal_from_link_language(
+        signal,
+        language,
+        recipient_did,
+    );
+    Ok(())
+}
+
+/// Drops a language's registration: `is_registered` and `language_by_address`
+/// answer for it no more, its queue generation closes (a still-queued caller
+/// gets the unregistered error at once, and the owner task answers each
+/// buffered request with it instead of serving it into the next
+/// registration, then ends), and a later registration starts a fresh queue.
+/// Calls already answered keep their reply; a request in flight keeps its
+/// caller's channel, which the dropped host answers or the close answers.
+pub fn unregister_language(address: &str) {
+    REGISTERED.with(|set| set.borrow_mut().remove(address));
+    QUEUES.with(|queues| {
+        if let Some(queue) = queues.borrow_mut().remove(address) {
+            queue.closed.store(true, Ordering::Release);
+            queue.closed_wake.notify_waiters();
+            // `queue` drops here: its sender goes, so the owner task's
+            // receiver ends once the buffered requests are failed.
+        }
+    });
+    capability::remove_capabilities(address);
 }

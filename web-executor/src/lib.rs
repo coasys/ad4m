@@ -189,3 +189,110 @@ fn panic_hook(info: &std::panic::PanicHookInfo<'_>) {
 pub fn panic_for_test(message: String) {
     wasm_bindgen_futures::spawn_local(async move { panic!("{message}") });
 }
+
+// ── `ad4m:host` host functions and the local-language surface ──
+//
+// `js/ad4m-host-shim.mjs` is the `ad4m:host` module a local language bundle
+// links against; its functions delegate to these exports. They are
+// synchronous because a language calls them in any state of its own calls —
+// mid-`perspectiveCommit` under `share_links_mutex` included — and they never
+// wait on the language's own queue (no re-entry: rust_executor/web/languages
+// mod.rs). The emit exports are fire-and-forget: each hands its event to the
+// perspectives registry and answers before the handler's task runs.
+
+/// `ad4m:host`'s `agentDid`: the main agent's DID. Throws before `agent.generate`.
+#[wasm_bindgen]
+pub fn host_agent_did() -> Result<String, JsValue> {
+    rust_executor::language_host::host_agent_did().map_err(|e| JsValue::from_str(&e))
+}
+
+/// `ad4m:host`'s `agentSigningKeyId`: the DID with the key-id fragment.
+#[wasm_bindgen]
+pub fn host_agent_signing_key_id() -> Result<String, JsValue> {
+    rust_executor::language_host::host_agent_signing_key_id().map_err(|e| JsValue::from_str(&e))
+}
+
+/// `ad4m:host`'s `agentSignStringHex`: ed25519 over SHA-256 of the message, hex.
+#[wasm_bindgen]
+pub fn host_agent_sign_string_hex(payload: String) -> Result<String, JsValue> {
+    rust_executor::language_host::host_agent_sign_string_hex(payload)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// `ad4m:host`'s `agentOpenSealed`: `sealed_json` is the serialized
+/// `SealedBox`; the answer is the opened bytes as hex.
+#[wasm_bindgen]
+pub fn host_agent_open_sealed(sealed_json: String) -> Result<String, JsValue> {
+    rust_executor::language_host::host_agent_open_sealed(sealed_json)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// `ad4m:host`'s `hash`: the CIDv1 (`Qm…`) of `data`.
+#[wasm_bindgen]
+pub fn host_hash(data: String) -> String {
+    rust_executor::language_host::host_hash(data)
+}
+
+/// `emitPerspectiveDiff`: a link language's received diff, routed by its
+/// address to the attached perspectives. Answers without the ingest's result.
+#[wasm_bindgen]
+pub fn language_emit_perspective_diff(language: String, diff_json: String) -> Result<(), JsValue> {
+    rust_executor::language_host::language_emit_perspective_diff(language, diff_json)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// `emitSyncStateChange`: the link language's read of the room's sync state.
+#[wasm_bindgen]
+pub fn language_emit_sync_state(language: String, state: String) -> Result<(), JsValue> {
+    rust_executor::language_host::language_emit_sync_state(language, state)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// `emitTelepresenceSignal`: `recipient_did` names the one agent, or is absent
+/// for a broadcast to every owner.
+#[wasm_bindgen]
+pub fn language_emit_telepresence_signal(
+    language: String,
+    payload_json: String,
+    recipient_did: Option<String>,
+) -> Result<(), JsValue> {
+    rust_executor::language_host::language_emit_telepresence_signal(
+        language,
+        payload_json,
+        recipient_did,
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Drops a language's registration: `isLanguageRegistered` answers `false`,
+/// its call queue ends, a later registration starts fresh.
+#[wasm_bindgen(js_name = unregisterLanguage)]
+pub fn unregister_language(address: String) {
+    rust_executor::language_host::unregister_language(&address);
+}
+
+/// `neighbourhood.publish`/`join` on the web executor: gives `uuid` a
+/// neighbourhood over the already-registered `link_language` address.
+/// `creator` is the publish path: the perspective's shared links go out once
+/// the language attaches.
+#[wasm_bindgen]
+pub fn attach_link_language(uuid: String, link_language: String, creator: bool) -> js_sys::Promise {
+    wasm_bindgen_futures::future_to_promise(async move {
+        boot::attach_link_language(&uuid, &link_language, creator)
+            .await
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(JsValue::NULL)
+    })
+}
+
+/// Refused: a link language, once attached in this Worker, stays until the
+/// perspective is torn down (reload the Worker to change it).
+#[wasm_bindgen]
+pub fn detach_link_language(uuid: String) -> js_sys::Promise {
+    wasm_bindgen_futures::future_to_promise(async move {
+        boot::detach_link_language(&uuid)
+            .await
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(JsValue::NULL)
+    })
+}
