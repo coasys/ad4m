@@ -231,6 +231,7 @@ pub async fn create_from_seed<R: ExecutorRpc>(
             random,
         )
         .await
+        .map(|(version, _)| version)
     }
     .await;
     created.record = Some(written);

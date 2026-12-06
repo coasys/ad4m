@@ -233,7 +233,8 @@ master key for the person.
   check, and before the vault forgets the key. The removal first reserves
   (`Vault::reserve_removal`), so a holder mark or a proof in flight on the computer stops;
   `remove_master`'s doc lists the interleavings. A stop or a failure between these steps leaves
-  the key in the vault, and the caller calls `remove_master` again. Only an app whose adapter
+  the key in the vault, and the caller calls `remove_master` again, as after the
+  `CustodyMoved` it answers for a key stored since its reservation. Only an app whose adapter
   is `WithEncKey` can tell a message's kind, so the custody service does the removal of a key
   that it keeps. A key that a holder sends after the removal is a new delivery.
 - The match code (30 bits) is for the person to compare two screens, not an authentication:

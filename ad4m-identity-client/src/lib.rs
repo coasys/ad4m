@@ -219,8 +219,9 @@ pub enum ClientError {
     RecordBusy,
     /// Custody of the master key moved on this computer under a flow (another app stored,
     /// promoted or removed it, or reserved its removal), and the flow stopped: a holder mark
-    /// that finds the same key kept writes nothing, and a take whose proof the vault refused
-    /// leaves its message, so the next take proves it again.
+    /// that finds the same key kept writes nothing, a take whose proof the vault refused
+    /// leaves its message, so the next take proves it again, and a removal that found a key
+    /// stored since its reservation keeps that key, so the caller removes it again.
     #[error("custody of the master key changed meanwhile")]
     CustodyMoved,
     /// The proven holder fact this device keeps is older than a fact of this device that says

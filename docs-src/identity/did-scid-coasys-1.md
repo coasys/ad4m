@@ -1206,18 +1206,20 @@ current master key:
   app without the custody channel signs no fact in its removal, and there such a mark can say
   "held" until the forget, after which the removal marks again). A proof for a key stored
   before the reservation is not kept after it. A key stored after the reservation is not
-  forgotten.
+  forgotten: the app marks the device from it, reports that custody moved, and the person
+  removes it again.
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0 and its
   `holderFact`, so it
   counts as a copy and a rotation on another device sends it the new master key.
 - *Chooses who gets a rotated master by its own word, on a log read last.* After a rotation the
-  app writes the record, then reads the log again and sends master *n*+1 only to the devices
+  app writes the record, then reads the log and the record again and sends master *n*+1 only
+  to the devices
   that stand at that head, that the log lets keep it, that the record lists with `holdsMaster`
   `true` or `"offered"` and whose own `holderFact` counts (above): a mark another device wrote,
   and a device whose fact says it keeps none, get nothing. A device that was offered the key and
-  never kept one has no such fact, so it asks with `send-master`. A key ended during the write
-  gets nothing. Each push checks the mark again before
+  never kept one has no such fact, so it asks with `send-master`. A key ended, or a device
+  that removed its master key, during the write gets nothing. Each push checks the mark again before
   it seals. When the app's vault cannot say which key it keeps after the rotation, the record is
   not written and nothing is sent; the rotation stands and reports it.
 - *Keeps a rotated master key before the rotation is public.* A rotation (from the 12 words,
@@ -1247,19 +1249,24 @@ current master key:
 - *Locks out every device in a restore unless the person unticks it.* The person sees each
   device key valid at the head with what the log says of it (its key id, the seq that added it,
   whether it may keep the master key) beside the record's name and kind, and every one starts
-  ticked: a stolen device that can write the record could otherwise call itself a server.
+  ticked: a stolen device that can write the record could otherwise call itself a server. It
+  reports apart the picked keys that another `revoke` had already ended with another `since`
+  than the person's.
 - *Restores only where it can enrol.* A restore on an executor that speaks for another
-  identity is refused before anything is published. The enrolment's link is signed with the new
+  identity, or whose own key the log ended, is refused before anything is published. The
+  enrolment's link is signed with the new
   master derived from the words, without an unlock of the vault.
 - *Finishes a restore without the words again.* A restore whose rotation landed but whose
   enrolment (the vault's promotion, the link of this device) failed reports the rotation as
   standing with the failure; the restore finishes from the master key it already holds, without a second
-  rotation.
+  rotation. When the log already lists the device key and its executor records no identity, the
+  app publishes the listing event again, which the host already holds, so the executor records it.
 - *Refreshes a replaced master key* by taking the current one from its joined inbox, else
   asking a holder with `send-master` and then forgetting its own key, so a request that fails
   to post is made again at the next refresh. It forgets its key only when
   the vault can tell the key's index (authenticated with the key, not a note beside it) and
-  that index is behind the log's current master; a key whose index it cannot tell is kept.
+  that index is behind the log's current master; a key whose index it cannot tell is kept. Once
+  the identity ended no master key is current: it forgets the kept key and asks for none.
 - *Delivers at least once.* Delivery of a master key is at least once: a push whose answer
   was lost stays on the retry list and is put again, so a device may find the same master
   key in two messages, or take an older one after a newer one is already kept; a request
@@ -1279,7 +1286,7 @@ current master key:
   posted the request (its signed store request, by that device key at a position the log
   holds, covers `JCS({body, expires})`) and that it still holds (not past `expires`; a
   `confirm-revoke` names keys valid at the head): `send-master` as above, `confirm-revoke` with a
-  `revoke` signed by the master key that carries the `since` the person names, if any (one with `rotate` needs the 12 words: a `rotate` that unlinks the keys to revoke that are still valid comes first, so the log itself shows them ended at the rotation (a key already unlinked ended earlier), then the `revoke` of all of them signed by master *n*+1 (a revoke wins over an unlink), so a log a rival event froze, which accepts only a `rotate`, recovers; the keys being revoked are not sent master *n*+1. A rotation that landed with the `revoke` failed is reported as such (the master is replaced, the keys are not revoked), and a separate resume publishes only the revoke, signed by the master that rotation made current, with a `since` the caller may correct; once the log moved to another master the resume is refused and a new revoke-with-rotation starts over. A restore's device is enrolled only after its lock-out is revoked). It then deletes the
+  `revoke` signed by the master key that carries the `since` the person names, if any (one with `rotate` needs the 12 words: a `rotate` that unlinks the keys to revoke that are still valid comes first, so the log itself shows them ended at the rotation (a key already unlinked ended earlier), then the `revoke` of all of them signed by master *n*+1 (a revoke wins over an unlink), so a log a rival event froze, which accepts only a `rotate`, recovers; the keys being revoked are not sent master *n*+1. A rotation that landed with the `revoke` failed, or with the log moved to another master before it, is reported as such (the master is replaced, the keys are not revoked), and a separate resume publishes only the revoke, signed by the master that rotation made current, with a `since` the caller may correct; once the log moved to another master the resume is refused and a new revoke-with-rotation starts over. A restore's device is enrolled only after its lock-out is revoked). It then deletes the
   request with a store request the master key signs (after a rotation, master *n*+1). A deletion
   that fails (an unlock that expired by then signs none) does not undo the answer: the app
   reports both, and the request stays in the box. After a rotation that landed with the `revoke`

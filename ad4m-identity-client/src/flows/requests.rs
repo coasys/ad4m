@@ -25,7 +25,7 @@
 //! [`ask_confirm_revoke`].
 
 use ad4m_hash_chain::{decode_proof_value, hash_bytes};
-use ad4m_identity_core::{verify_signed, KelChain, REQUEST_DOMAIN};
+use ad4m_identity_core::{verify_signed, KelChain, KeyId, REQUEST_DOMAIN};
 use ad4m_ldk::identity::{DeviceRequest, DeviceRequestBody, PostedRequest};
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
@@ -34,8 +34,8 @@ use crate::flows::revoke::{finish_revoke, revoke_and_rotate, revoke_with, Pendin
 use crate::flows::rotate::{master_of, Rotated};
 use crate::record::device_key_id;
 use crate::request::{
-    body_bytes, chain_of, check_used, master_at_head, master_log_ending, master_log_of,
-    master_request, scid_of, store_of, Ending, MasterLog, MasterPosition,
+    body_bytes, chain_of, check_used, master_at_head, master_log_ending, master_request, scid_of,
+    store_of, Ending, MasterLog, MasterPosition,
 };
 use crate::vault::{MasterSigner, MasterUse, Vault};
 use crate::{ClientError, Clock, Random};
@@ -261,22 +261,17 @@ pub async fn answer_with_words<R: ExecutorRpc>(
     let rotated =
         revoke_and_rotate(executor, vault, did, key_ids, since, words, clock, random).await?;
     // The rotation is public from here: a failed delete is reported with it, not as an error.
-    let deleted = async {
-        let signer = master_of(&ad4m_identity_core::words::seed(words), rotated.index)?;
-        let store = store_of(executor, did).await?;
-        // The last await before the deletion is signed, so this read's check covers it.
-        let (_, chain) = master_log_of(executor, vault, did).await?;
-        delete(
-            executor,
-            &store,
-            &chain,
-            &signer,
-            &request.id,
-            clock,
-            random,
-        )
-        .await
-    }
+    let deleted = delete_rotated(
+        executor,
+        vault,
+        did,
+        words,
+        rotated.index,
+        key_ids,
+        &request.id,
+        clock,
+        random,
+    )
     .await;
     Ok(Answered::Rotated { rotated, deleted })
 }
@@ -297,24 +292,40 @@ pub async fn finish_answer<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<(Revoked, Result<(), ClientError>), ClientError> {
     let revoked = finish_revoke(executor, vault, did, words, pending, since, clock, random).await?;
-    let deleted = async {
-        let signer = master_of(&ad4m_identity_core::words::seed(words), pending.index)?;
-        let store = store_of(executor, did).await?;
-        // The last await before the deletion is signed, so this read's check covers it.
-        let (_, chain) = master_log_of(executor, vault, did).await?;
-        delete(
-            executor,
-            &store,
-            &chain,
-            &signer,
-            &request.id,
-            clock,
-            random,
-        )
-        .await
-    }
+    let deleted = delete_rotated(
+        executor,
+        vault,
+        did,
+        words,
+        pending.index,
+        &pending.key_ids,
+        &request.id,
+        clock,
+        random,
+    )
     .await;
     Ok((revoked, deleted))
+}
+
+/// Deletes request `id`, answered by revoking `ended`, with master `index` of `words`. Still
+/// the path that ends keys: a broken vault does not stop the deletion.
+#[allow(clippy::too_many_arguments)]
+async fn delete_rotated<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    words: &ad4m_identity_core::words::Words,
+    index: u32,
+    ended: &[KeyId],
+    id: &str,
+    clock: &dyn Clock,
+    random: &dyn Random,
+) -> Result<(), ClientError> {
+    let signer = master_of(&ad4m_identity_core::words::seed(words), index)?;
+    let store = store_of(executor, did).await?;
+    // The last await before the deletion is signed, so this read's check covers it.
+    let log = master_log_ending(executor, vault, did, ended, Ending::Revoke).await?;
+    delete(executor, &store, &log.chain, &signer, id, clock, random).await
 }
 
 /// The device's side: asks a holder for the current master key (a `send-master` request,

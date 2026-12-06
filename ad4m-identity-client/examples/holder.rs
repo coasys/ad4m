@@ -346,6 +346,7 @@ async fn main() {
                             "index": index,
                             "record": written(&record),
                         })),
+                        Refreshed::Ended => Ok(json!({ "refreshed": "ended" })),
                         Refreshed::Unknown => Ok(json!({ "refreshed": "unknown" })),
                         Refreshed::Taken(taken) => Ok(json!({
                             "refreshed": "taken",
@@ -408,6 +409,7 @@ async fn main() {
                         "seq": restored.head.seq,
                         "tries": restored.tries,
                         "revoked": restored.revoked,
+                        "revokedBefore": restored.revoked_before,
                     });
                     match &restored.enrolled {
                         Ok(enrolled) => {

@@ -14,8 +14,8 @@
 //!    vault that refuses leaves nothing public. The vault keeps the `rotate`, then it is
 //!    published through the executor (`request::publish_by_master`): no later use of the master
 //!    key accepts a log without it. **A `409`** (another event landed on the head first) reads
-//!    the log again and builds the rotation again on the new head, at most [`MAX_TRIES`] times,
-//!    then stops with [`ClientError::LogBusy`]. Each rebuild takes *n* from the new head (after
+//!    the log again and builds the rotation again on the new head, at most [`MAX_TRIES`] builds
+//!    in all, then stops with [`ClientError::LogBusy`]. Each rebuild takes *n* from the new head (after
 //!    a rotation by another app with the same words, the words derive the next master on), and
 //!    unlinks only the listed keys still valid there. A rotation that landed while its answer
 //!    was lost is found in the log by its hash and not published again. A kept `rotate` that did
@@ -41,8 +41,8 @@
 //! 4. The record's master-signed write comes first: it re-attests the recovery key with
 //!    master *n*+1 — until it lands, the stored attestation is stale and every device write
 //!    would be refused rather than seal the record without it — and lists this device.
-//!    Who gets the new master is then decided on a log read after that write, so a device ended
-//!    meanwhile is sent nothing.
+//!    Who gets the new master is then decided on a log and a record read after that write, so a
+//!    device that ended, or removed its master key, meanwhile is sent nothing.
 //! 5. Master *n*+1 goes (except to keys the caller excludes, as a revoke-with-rotation's targets) to every other device that kept the master key: each device the record
 //!    lists as holding it (`true` or `"offered"`), valid at the head, that the log after the
 //!    rotation lets keep it ([`ad4m_identity_core::link::may_keep_master`]; the record's device
@@ -52,9 +52,7 @@
 
 use ad4m_identity_core::build::{rotate as rotate_event, Signer};
 use ad4m_identity_core::link::may_keep_master;
-use ad4m_identity_core::record::{
-    held_master, DeviceEntry, HoldsMaster, PrivateRecord, RecordError,
-};
+use ad4m_identity_core::record::{held_master, DeviceEntry, HoldsMaster, PrivateRecord};
 use ad4m_identity_core::words::{self, Seed, Words};
 use ad4m_identity_core::{event_hash, x25519_multikey_of, Event, KelChain, KeyId, Multikey};
 use ad4m_ldk::identity::SignedHead;
@@ -401,8 +399,9 @@ pub(crate) struct ThisDevice {
 /// this device's holder fact before that write ([`master::prove_custody`]). The write marks
 /// `this` as the vault's custody, fenced by the custody epoch ([`master::write_custody`]); where
 /// the vault refused the proof and keeps the key with none, it lists `this` as holding none.
-/// Then master `signer` (now current) to every kept holder, then the pushes' marks. Answers
-/// the pushes and the last record write.
+/// Then master `signer` (now current) to every kept holder of the log and record read after
+/// that write, then the pushes' marks. Answers the pushes and the last record write; a read that
+/// fails sends nothing and is that answer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hand_over<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -421,17 +420,6 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
 ) {
     let scid = match scid_of(did) {
         Ok(scid) => scid,
-        Err(e) => return (Vec::new(), Err(e)),
-    };
-    // Read after the rotation landed: the keeper check sees the post-rotation log.
-    let (events, mut chain) = match master_log_of(executor, vault, did).await {
-        Ok(log) => log,
-        Err(e) => return (Vec::new(), Err(e)),
-    };
-    let opened = match record::read_as(executor, vault, did, &mut chain, reader, random).await {
-        Ok(opened) => opened,
-        // A distrusted writer's record names no holders; the write below goes over it.
-        Err(ClientError::Record(RecordError::Distrusted(_))) => None,
         Err(e) => return (Vec::new(), Err(e)),
     };
     let index = signer.index();
@@ -472,20 +460,23 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         unproven,
         random,
     )
-    .await;
+    .await
+    .map(|(version, _)| version);
     if written.is_err() {
         return (Vec::new(), written);
     }
-    // The log may have moved under the write: who is sent the key is decided on a log read
-    // after it, so a holder ended meanwhile gets nothing and no mark. Where that read fails,
-    // the pushes go on the first one, and `master::push` refuses to seal on a log behind the
-    // vault's mark.
-    let (events, chain) = master_log_of(executor, vault, did)
-        .await
-        .unwrap_or((events, chain));
-    let holders = opened
-        .map(|o| kept_holders(&o.record, &events, &chain, Some(&own), exclude))
-        .unwrap_or_default();
+    // Who is sent the key is decided on a log and a record read after the write: a holder
+    // ended or gone while it ran gets nothing and no mark.
+    let (events, mut chain) = match master_log_of(executor, vault, did).await {
+        Ok(log) => log,
+        Err(e) => return (Vec::new(), Err(e)),
+    };
+    let holders = match record::read_as(executor, vault, did, &mut chain, reader, random).await {
+        Ok(opened) => opened
+            .map(|o| kept_holders(&o.record, &events, &chain, Some(&own), exclude))
+            .unwrap_or_default(),
+        Err(e) => return (Vec::new(), Err(e)),
+    };
     let mut pushes = Vec::new();
     let mut marks = Vec::new();
     for key_id in holders {
