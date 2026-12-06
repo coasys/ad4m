@@ -67,9 +67,9 @@ impl PrologService {
         Err(not_available())
     }
 
-    /// Nothing to remove.
+    /// There are no pools: nothing to remove. Same answer as native when the pool is absent.
     pub async fn _remove_perspective_pool(&self, _perspective_id: String) -> Result<(), Error> {
-        Err(not_available())
+        Ok(())
     }
 
     pub async fn run_query_sdna(
@@ -105,11 +105,6 @@ impl PrologService {
         _owner_did: Option<String>,
     ) -> Result<(), Error> {
         Err(not_available())
-    }
-
-    /// There are no pools: nothing to remove.
-    pub async fn _remove_perspective_pool(&self, _perspective_id: String) -> Result<(), Error> {
-        Ok(())
     }
 
     /// There are no pools.
@@ -158,7 +153,7 @@ mod tests {
             .ensure_perspective_pool(id.clone(), None)
             .await
             .is_err());
-        assert!(service._remove_perspective_pool(id.clone()).await.is_err());
+        assert!(service._remove_perspective_pool(id.clone()).await.is_ok());
         assert!(service
             .update_perspective_links(id.clone(), "m".to_string(), vec![], None, None)
             .await
