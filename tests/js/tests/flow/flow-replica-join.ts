@@ -243,6 +243,10 @@ export default function flowReplicaJoinTests(
           "events after the catch-up are ordinary",
         ).to.equal(true);
         if (between.length === 0) {
+          expect(
+            first.to,
+            "an empty replay is valid only when the catch-up itself marked Begin",
+          ).to.equal("Mid");
           expect(history, "Begin was marked during the catch-up, so nothing was replayed").to.have.lengthOf(
             2,
           );
