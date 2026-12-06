@@ -525,6 +525,16 @@ check "heavy jobs ended in seconds, steps unread: halted, new pipeline" 0 'succe
   FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 logged "$RUN_URL" "no pipeline for heavy jobs that ended seconds in"
 statuses pending pending success
+# CodeRabbit on #2114: a slow checkout before the gate can take two minutes.
+# A heavy job that halted after 200 s with its steps unread is still a halt.
+fx_reset
+event ready_for_review false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:498 rust-tests:11:success:200 integration-tests-js:12:success:190)"
+new_pipeline "$NEW_RAN" running
+check "heavy jobs halted after a slow checkout, steps unread: new pipeline" 0 'success: .*pipeline 4242' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+logged "$RUN_URL" "no pipeline for heavy jobs that halted after a slow checkout"
 # An empty steps list is not a cached verdict either: a job still running reads
 # unread, and its real steps decide once they can be read.
 fx_reset

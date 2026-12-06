@@ -176,16 +176,18 @@ ONLY_JOB="" # when set, workflow_state and look read only the job of this name
 # checkout and the gate come before it — so it ends the job seconds in (about
 # ten seconds on this project's halted jobs); the suites take minutes. A heavy
 # job, or the job ONLY_JOB names, that ran GATE_HALT_MAX_SECS or more cannot be
-# a halt: ran. A shorter finished one is a halt guess ("dhalted"): a fast suite
+# a halt: "dran", a ran guess. A shorter finished one is a halt guess ("dhalted"): a fast suite
 # can fall under the bound (rust-client-tests runs in under a minute) and then
 # starts a pipeline it did not need — cheap against the other direction, a
 # success posted for suites that never ran, so the bound sits far above the
-# observed halt. Other names are the light jobs: their duration says nothing
+# observed halt: five minutes, so a slow checkout before a gate halt (CircleCI
+# has taken two minutes) still reads as a halt. Neither guess is cached; a
+# readable v1.1 answer on a later poll replaces it. Other names are the light jobs: their duration says nothing
 # about the heavy gate, so they stay "light" (a stacked PR's build runs minutes
 # while every heavy job halts). An absent or unparseable timestamp — a running
 # or blocked job — stays unread, as any unreadable read does.
-GATE_HALT_MAX_SECS=120
-dur_state() { # <name> <started_at> <stopped_at>: echoes light|ran|dhalted|unread
+GATE_HALT_MAX_SECS=300
+dur_state() { # <name> <started_at> <stopped_at>: echoes light|dran|dhalted|unread
   case "$1" in
     "$ONLY_JOB"|rust-*|integration-tests-*) ;;
     *) echo light; return ;;
@@ -194,7 +196,7 @@ dur_state() { # <name> <started_at> <stopped_at>: echoes light|ran|dhalted|unrea
   [ -n "$2" ] && [ -n "$3" ] || { echo unread; return; }
   a="$(date -d "$2" +%s 2>/dev/null)" || { echo unread; return; }
   z="$(date -d "$3" +%s 2>/dev/null)" || { echo unread; return; }
-  [ $(( z - a )) -ge "$GATE_HALT_MAX_SECS" ] && echo ran || echo dhalted
+  [ $(( z - a )) -ge "$GATE_HALT_MAX_SECS" ] && echo dran || echo dhalted
 }
 
 # workflow_state <workflow id> <workflow status>: ran, halted, waiting or stopped.
@@ -215,13 +217,13 @@ workflow_state() {
       js="$(cci_job "$num" | jq -r --arg p "$GATE_PREFIX" --arg o "$override" "$JOB_STATE" 2>/dev/null)" || js=""
       case "$js" in light|ran|halted|gate) ;; *) js="$(dur_state "$name" "$jstart" "$jstop")" ;; esac
       case "$js" in
-        unread|dhalted) ;;
+        unread|dran|dhalted) ;;
         *) case "$st" in running|queued|not_running|on_hold) ;; *) echo "$js" > "$cache/$num" ;; esac ;;
       esac
     fi
     case "$js" in
       halted) echo halted; return ;;
-      ran) ran=1 ;;
+      ran|dran) ran=1 ;;
       dhalted) dhalted=1 ;;
       unread) unread=1 ;;
     esac
