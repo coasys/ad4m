@@ -22,6 +22,7 @@ let socket: WebSocket | null = null
 let opening: Promise<WebSocket> | null = null
 let nextId = 0
 let releaseStorage: (() => void) | null = null
+let opfsHolder: Worker | null = null
 const pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
 
 function open(): Promise<WebSocket> {
@@ -158,6 +159,47 @@ const e2e = {
     })
   },
   releaseStorageLock() { releaseStorage?.(); releaseStorage = null },
+  /**
+   * Holds sync access handles on every file of the executor's OPFS pool from another Worker,
+   * as a previous executor Worker that has not ended would. Resolves with the number held.
+   */
+  holdOpfs(name = 'ad4m-e2e') {
+    const directory = executorNames(name).database
+    const source = `
+      const handles = []
+      const walk = async (dir) => {
+        for await (const [, handle] of dir.entries()) {
+          if (handle.kind === 'directory') await walk(handle)
+          else handles.push(await handle.createSyncAccessHandle())
+        }
+      }
+      onmessage = async (event) => {
+        if (event.data === 'release') { for (const h of handles) h.close(); postMessage('released'); return }
+        const root = await navigator.storage.getDirectory()
+        await walk(await root.getDirectoryHandle(${JSON.stringify(directory)}))
+        postMessage(handles.length)
+      }`
+    opfsHolder = new Worker(URL.createObjectURL(new Blob([source], { type: 'text/javascript' })))
+    return new Promise<number>((resolve) => {
+      opfsHolder!.onmessage = (event) => resolve(event.data)
+      opfsHolder!.postMessage('hold')
+    })
+  },
+  releaseOpfs() {
+    return new Promise<void>((resolve) => {
+      opfsHolder!.onmessage = () => { opfsHolder!.terminate(); opfsHolder = null; resolve() }
+      opfsHolder!.postMessage('release')
+    })
+  },
+  /** `single`, but answers the start's error instead of throwing it. */
+  async trySingle(files: string | null = 'ad4m-e2e') {
+    try {
+      return { ok: true, ...(await e2e.single(files)) }
+    } catch (error) {
+      return { ok: false, error: String((error as Error)?.message ?? error) }
+    }
+  },
+  async stopSingle() { await executor?.terminate(); executor = null; Socket = null; socket = null },
   /** Writes one file into the executor's IndexedDB file store, as its owner's flush would. */
   async putStoredFile(path: string, text: string, name = 'ad4m-e2e') {
     const store = await indexedDbFileStore(executorNames(name).files)

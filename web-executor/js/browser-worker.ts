@@ -46,44 +46,53 @@ installBrotliShim(globalThis as never, async () => {
   return brotli as never
 })
 
+/** How long a Worker waits for the previous one's storage lock before its boot fails. */
+const STORAGE_WAIT_MS = 30_000
+
 /**
- * One Worker at a time opens a store (OPFS SAHPool: one owner). The Worker holds this lock
- * until it is gone; the browser lets go of it only when the Worker ended, and with it its OPFS
- * handles. The next leader's Worker waits for it here, so it never opens the pool while the
- * previous Worker still holds it, whatever the tab lock did.
+ * One Worker at a time opens a store (OPFS SAHPool: one owner; the file store: one snapshot
+ * writer). The Worker holds this lock until it is gone; the browser lets go of it only when the
+ * Worker ended, and with it its OPFS handles. The next leader's Worker waits for it here, so it
+ * never opens the store while the previous Worker still holds it, whatever the tab lock did.
  *
- * On a leader takeover (multitab.ts) the previous Worker's page may be frozen: it was asked to
- * step down over its own BroadcastChannel, but if it did not close within `stealAfterMs` this
- * Worker steals the storage lock and goes ahead anyway — the SAHPool's own ownership still
- * keeps the old Worker the only writer until it ends (this one then falls back to the file
- * store, so there are never two writers on the pool).
+ * It is never stolen: a steal does not stop the previous Worker or release its handles, so the
+ * new one would boot beside a live writer. On a takeover (multitab.ts) the previous Worker is
+ * asked to step down over its own BroadcastChannel; it quiesces, flushes and closes, which
+ * releases the lock. If it has not after `waitMs` (a frozen page whose Worker cannot run), this
+ * boot fails with that reason — the executor reports unavailable rather than serving a fresh
+ * database beside the old one.
  */
-async function holdStorageLock(lockName: string, stealAfterMs = 4000): Promise<void> {
+async function holdStorageLock(lockName: string, waitMs = STORAGE_WAIT_MS): Promise<void> {
   const locks = (globalThis as { navigator?: { locks?: { request: Function } } }).navigator?.locks
   if (!locks) return
+  const abort = new AbortController()
   let granted = false
-  let grant!: () => void
-  const got = new Promise<void>((resolve) => { grant = resolve })
-  const request = (steal: boolean, signal?: AbortSignal) => {
-    // `signal` and `steal` exclude each other (Web Locks): the steal request is unabortable.
-    const opts = steal ? { mode: 'exclusive', steal: true } : { mode: 'exclusive', signal }
-    void locks.request(lockName, opts, () => {
-      // The plain grant may have landed while the steal request queued: never hold two.
-      if (granted) return
+  const got = new Promise<void>((resolve, reject) => {
+    void locks.request(lockName, { mode: 'exclusive', signal: abort.signal }, () => {
       granted = true
-      grant()
+      resolve()
       return new Promise<never>(() => {})
-    }).catch(() => {})
+    }).catch(reject)
+  })
+  const warn = setTimeout(() => {
+    if (!granted) console.warn('[ad4m boot] waiting for the previous executor to release its storage')
+  }, 4000)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      abort.abort()
+      reject(new Error(
+        `the executor's storage is still held by a previous Worker after ${Math.round(waitMs / 1000)} s ` +
+        '(a frozen or unresponsive tab?): not opening a second writer',
+      ))
+    }, waitMs)
+  })
+  try {
+    await Promise.race([got, timedOut])
+  } finally {
+    clearTimeout(timer)
+    clearTimeout(warn)
   }
-  const plain = new AbortController()
-  request(false, plain.signal)
-  const deadline = Date.now() + stealAfterMs
-  while (!granted && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50))
-  if (!granted) {
-    plain.abort()
-    request(true)
-  }
-  await got
 }
 
 // The agent file's path on the core's virtual fs (rust-executor `web::boot`'s

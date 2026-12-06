@@ -302,18 +302,26 @@ export function serveCore(
   })
 
   async function bootWith(message: Extract<ToWorker, { op: 'boot' }>) {
+    let store: FileStore | null = null
     try {
       progress({ phase: 'files' })
-      const store = files ? await files() : null
+      store = files ? await files() : null
       if (store) await core.restore_files(store)
       // Phase A2: where the database lives (OPFS, IndexedDB, a snapshot in the file store,
       // else memory), chosen after the files are back (the snapshot is one) and before boot.
       // No file store means the page asked for memory: the database stays there too (the
       // core's default, so the boot stays synchronous).
       progress({ phase: 'storage' })
-      if (store) await core.open_storage(true)
     } catch (error) {
       die(`web executor files did not load: ${String((error as Error)?.message ?? error)}`)
+      return
+    }
+    try {
+      // Rejects when the OPFS database stays held by another Worker: the boot ends with that
+      // reason rather than serving an empty in-memory database beside the real one.
+      if (store) await core.open_storage(true)
+    } catch (error) {
+      die(`web executor storage did not open: ${String((error as Error)?.message ?? error)}`)
       return
     }
     try {

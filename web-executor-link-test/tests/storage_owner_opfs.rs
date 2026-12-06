@@ -30,7 +30,7 @@ extern "C" {
 #[wasm_bindgen_test]
 async fn a_database_recorded_in_opfs_is_not_replaced_by_a_snapshot() {
     fs::restore(fake_store()).await.unwrap();
-    let opened = db::open_storage(true).await;
+    let opened = db::open_storage(true).await.expect("open_storage");
     assert_eq!(opened.backend, db::Backend::Memory, "{:?}", opened.skipped);
     let reasons: Vec<String> = opened
         .skipped
