@@ -172,6 +172,7 @@ fn emit_progress(
     language: Option<String>,
     status: Option<&str>,
     error: Option<String>,
+    detail: Option<String>,
 ) {
     let (index, total) = language
         .as_ref()
@@ -186,6 +187,7 @@ fn emit_progress(
         total,
         pending: Some(pending_installs()),
         error,
+        detail,
     };
     LAST_PROGRESS.with(|slot| *slot.borrow_mut() = Some(progress.clone()));
     if let Ok(payload) = serde_json::to_value(&progress) {
@@ -202,6 +204,13 @@ fn emit_progress(
             }
         }
     });
+}
+
+/// A boot phase that is no language install — a stored perspective's restore, `done` —
+/// through the same channel as the language updates. `detail` is a free-form line the
+/// worker logs as `[ad4m boot] …` next to its `phase <phase> took …` line.
+pub(crate) fn emit_phase(phase: &str, detail: Option<String>) {
+    emit_progress(phase, None, None, None, detail);
 }
 
 /// An `events.watch` that names `boot-progress` (unscoped — the event has
@@ -289,7 +298,13 @@ fn ensure_install(address: &str, pipeline: Pipeline) -> Arc<InstallRecord> {
         let record = record.clone();
         let address = address.to_string();
         crate::rt::spawn(async move {
-            emit_progress("languages", Some(address.clone()), Some("installing"), None);
+            emit_progress(
+                "languages",
+                Some(address.clone()),
+                Some("installing"),
+                None,
+                None,
+            );
             let result = run_pipeline(&address, pipeline).await;
             let error = result.as_ref().err().cloned();
             let prev = {
@@ -313,6 +328,7 @@ fn ensure_install(address: &str, pipeline: Pipeline) -> Arc<InstallRecord> {
                 Some(address.clone()),
                 Some(if error.is_none() { "loaded" } else { "failed" }),
                 error,
+                None,
             );
         });
     }
@@ -583,7 +599,7 @@ async fn run_system_load_inner() -> Result<(), String> {
         .language_language_only
         .unwrap_or(false);
     if language_language_only {
-        emit_progress("done", None, None, None);
+        emit_phase("done", None);
         return Ok(());
     }
 
@@ -613,7 +629,7 @@ async fn run_system_load_inner() -> Result<(), String> {
             log::error!("system language {address} failed to install: {error}");
         }
     }
-    emit_progress("done", None, None, None);
+    emit_phase("done", None);
     Ok(())
 }
 
