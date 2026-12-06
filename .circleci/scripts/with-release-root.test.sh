@@ -58,11 +58,38 @@ grep -q "is not a directory" "$TMP/absent-err" || {
 [ ! -e "$missing" ]
 
 # The cases above refuse or no-op before sudo. The rest bind-mount, which
-# needs passwordless sudo. On a dev box that prompts, skip instead of failing.
+# needs passwordless sudo. A dev box that prompts skips. CI sets
+# RELEASE_ROOT_SUDO_REQUIRED so a runner without sudo fails this step.
 if ! sudo -n true >/dev/null 2>&1; then
+  if [ -n "${RELEASE_ROOT_SUDO_REQUIRED:-}" ]; then
+    echo "with-release-root tests: sudo -n true failed and RELEASE_ROOT_SUDO_REQUIRED is set" >&2
+    exit 1
+  fi
   echo "with-release-root tests: skipped bind-mount cases (sudo -n true failed; passwordless sudo is required)"
   exit 0
 fi
+
+# Passwordless sudo is present, so prove both outcomes with a sudo that fails.
+fake=$(mktemp -d)
+trap 'rm -rf "$TMP" "$fake"' EXIT
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$fake/sudo"
+chmod +x "$fake/sudo"
+skip_out=$(PATH="$fake:$PATH" bash "$0") || {
+  echo "dev-box skip exited $?: $skip_out" >&2
+  exit 1
+}
+printf '%s\n' "$skip_out" | grep -q "skipped bind-mount cases" || {
+  echo "dev-box skip did not report the skip: $skip_out" >&2
+  exit 1
+}
+set +e
+req_out=$(PATH="$fake:$PATH" RELEASE_ROOT_SUDO_REQUIRED=1 bash "$0" 2>&1)
+req_rc=$?
+set -e
+[ "$req_rc" -ne 0 ] || {
+  echo "RELEASE_ROOT_SUDO_REQUIRED treated a sudo failure as success: $req_out" >&2
+  exit 1
+}
 
 src=$TMP/src-tree
 dst=$TMP/dst-tree

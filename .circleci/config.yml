@@ -772,8 +772,9 @@ jobs:
       - run:
           # No Rust compile. The recorded build path is bind-mounted only for
           # the command, and only when it is one of this host's workdirs.
+          # RELEASE_ROOT_SUDO_REQUIRED fails the step when passwordless sudo is missing.
           name: Test with-release-root.sh
-          command: bash .circleci/scripts/with-release-root.test.sh
+          command: RELEASE_ROOT_SUDO_REQUIRED=1 bash .circleci/scripts/with-release-root.test.sh
       - run:
           # Fake snapshot script, then rustc on the stubs. No snapshot compile.
           name: Test clippy-snapshot.sh
