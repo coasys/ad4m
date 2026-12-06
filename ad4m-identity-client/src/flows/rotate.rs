@@ -195,13 +195,17 @@ pub(crate) struct Published {
     pub tries: usize,
 }
 
+/// A caller's own condition on the log a rotation is built on, asked of each build before its
+/// master is staged: a rotation that already landed is not asked about.
+pub(crate) type Admit<'a> = &'a dyn Fn(&KelChain) -> Result<(), ClientError>;
+
 /// Builds the rotation of `did` to the master after its current one, unlinking those of
 /// `unlink` valid at the head (a key already revoked or unlinked is left out), and publishes it
 /// (`request::publish_by_master`: kept in `vault` first, then the head mark, though the words
 /// sign it); a `409`, or an answer that never came, reads the log and builds it again, at most
 /// [`MAX_TRIES`] times. `revokes` are the keys the caller revokes after it, as far as `how`: the
 /// rotation may replace a kept `revoke` of them that cannot land and does not end them further
-/// (`request::master_log_for`).
+/// (`request::master_log_for`). A build on a log `admit` refuses publishes nothing.
 ///
 /// **Custody before publish**: each build stages its master *n*+1 in `vault` (for `scid`)
 /// before the publish, so a vault that refuses leaves nothing public. On `Ok` the staged key is
@@ -221,6 +225,7 @@ pub(crate) async fn publish_rotation<R: ExecutorRpc>(
     unlink: &[KeyId],
     revokes: &[KeyId],
     how: Ending,
+    admit: Admit<'_>,
     random: &dyn Random,
 ) -> Result<Published, ClientError> {
     let mut attempt = Attempt {
@@ -237,6 +242,7 @@ pub(crate) async fn publish_rotation<R: ExecutorRpc>(
         unlink,
         revokes,
         how,
+        admit,
         &mut attempt,
     )
     .await;
@@ -271,6 +277,7 @@ async fn publish_staged<R: ExecutorRpc>(
     unlink: &[KeyId],
     revokes: &[KeyId],
     how: Ending,
+    admit: Admit<'_>,
     attempt: &mut Attempt,
 ) -> Result<Published, ClientError> {
     let mut sent: Vec<(Event, Vec<KeyId>, u32)> = Vec::new();
@@ -316,6 +323,7 @@ async fn publish_staged<R: ExecutorRpc>(
             // Another rotation reached the log between the two reads.
             continue;
         }
+        admit(&chain)?;
         let salt = bs58::encode(words::salt(seed, index)).into_string();
         let (next, _) = words::next_commitment(seed, index + 1)?;
         let state = chain.state();
@@ -555,18 +563,27 @@ pub async fn rotate<R: ExecutorRpc>(
 
 /// The vault keeps master `index` of `seed` for `scid` once the log made it current: promoted
 /// from the stage, or, with nothing staged at `index` (another app's refresh promoted it
-/// first, or its rotation re-staged the slot), stored from the words, which make the same key,
-/// under the vault's never-go-back rule ([`Vault::store_master`]; a later key another app kept
-/// meanwhile wins). Answers the index the vault keeps (this one, or a later one) and, when
-/// this call installed `index`, the custody epoch it moved to.
+/// first, its rotation re-staged the slot, or an earlier call of this flow promoted it),
+/// stored from the words, which make the same key, under the vault's never-go-back rule
+/// ([`Vault::store_master`]; a later key another app kept meanwhile wins). The same key is
+/// stored again so this call has a custody epoch to prove it under. Where the vault keeps no
+/// master at `index` or later, it is stored only while the custody epoch is still `before`,
+/// read before the publish: custody that moved and left none may be a removal, which a store
+/// would undo ([`VaultError::NotFound`]). Answers the index the vault keeps (this one, or a
+/// later one) and, when this call installed `index`, the custody epoch it moved to.
 pub(crate) fn keep(
     vault: &dyn Vault,
     scid: &str,
     seed: &Seed,
     index: u32,
+    before: Option<u64>,
 ) -> Result<(u32, Option<u64>), ClientError> {
     let stored = match vault.promote_master(scid, index) {
         Err(VaultError::NotFound) => {
+            let keeps = vault.master_index(scid)?.is_some_and(|kept| kept >= index);
+            if !keeps && before != Some(vault.custody_epoch(scid)?) {
+                return Err(VaultError::NotFound.into());
+            }
             let key = words::master_key(seed, index)?;
             vault.store_master(scid, index, Secret::new(key.to_bytes()))?
         }
@@ -614,13 +631,24 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
         ));
     }
     current_index(&chain, &seed)?;
+    // The custody the promote below may fill: a removal during the publish moves it on.
+    let before = vault.custody_epoch(&scid).ok();
     let published = publish_rotation(
-        executor, vault, &scid, did, &seed, unlink, exclude, how, random,
+        executor,
+        vault,
+        &scid,
+        did,
+        &seed,
+        unlink,
+        exclude,
+        how,
+        &|_| Ok(()),
+        random,
     )
     .await?;
     let index = published.signer.index();
     // The rotation is public from here: what fails after it is reported, not returned.
-    let (kept, installed) = match keep(vault, &scid, &seed, index) {
+    let (kept, installed) = match keep(vault, &scid, &seed, index, before) {
         Ok((kept, installed)) => (Ok(kept), installed),
         Err(e) => (Err(e), None),
     };

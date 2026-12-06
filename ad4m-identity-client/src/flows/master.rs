@@ -81,8 +81,8 @@ use ad4m_ldk::identity::InboxWrite;
 use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
 use crate::record::{self, Change, Reader};
 use crate::request::{
-    body_bytes, chain_of, check_used, log_of, master_at_head, master_log_of, master_request,
-    scid_of, store_of, MasterPosition,
+    body_bytes, chain_of, check_used, log_of, master_at_head, master_log_accepting, master_log_of,
+    master_request, scid_of, store_of, MasterPosition,
 };
 use crate::vault::{
     Forgot, KeySigner, MasterSigner, MasterUse, PendingPush, Stored, Unlocked, Vault, VaultError,
@@ -555,17 +555,14 @@ pub async fn take_master<R: ExecutorRpc>(
             _ => Err(ClientError::Inbox(InboxError::Master(taken.index))),
         }
     };
-    // Checked before the vault's mark moves: a log that does not list the key notes nothing, as
-    // the mark never gives way.
-    check(&chain_of(executor, &taken.did).await?)?;
-    // Noted before the key is kept, though the take may never use it: a later `refresh_master`
-    // compares against the mark before it forgets the key.
-    let (_, chain) = master_log_of(executor, vault, &taken.did).await?;
-    check(&chain)?;
     let key_id =
         executor.status().await?.key_id.ok_or_else(|| {
             ClientError::Protocol("the executor's device key is in no log".into())
         })?;
+    // Noted before the key is kept, though the take may never use it: a later `refresh_master`
+    // compares against the mark before it forgets the key. Nothing is asked of the executor
+    // between this read and the install, so a head another flow noted meanwhile is checked.
+    let (_, chain) = master_log_accepting(executor, vault, &taken.did, &check).await?;
     // Another app sharing the vault may keep a newer master already (its own take or promote
     // landed while this take was in flight): the older key never replaces it, and the answer
     // and the record name the index the vault keeps.
@@ -887,6 +884,9 @@ async fn mark_by_master<R: ExecutorRpc>(
     let unlocked = vault.unlock(&scid, MasterUse::Record, clock.now())?;
     let mut unproven = None;
     if let Some(epoch) = installed {
+        // Read first, for the highest fact `n` seen of this device. A record that does not
+        // read fails the write below.
+        let _ = record::read(executor, vault, did).await;
         // Custody that moved on keeps nothing, and the mark below follows the vault.
         let master = unlocked.signer(clock.now())?;
         if !prove_custody(executor, vault, &scid, &key_id, master, epoch).await? {
@@ -973,14 +973,16 @@ pub enum Refreshed {
 /// 1. A key staged by a rotation on this computer (cut off between its publish and its
 ///    promote, or whose publish answer was lost), by its master index against the log's
 ///    current one: **equal**, promoted ([`Refreshed::Promoted`]; a promote another app on the
-///    computer made first counts); **ahead**, left staged (a publish may still be on its way,
+///    computer made first counts), once the log passed the vault's used-head mark and kept
+///    event; **ahead**, left staged (a publish may still be on its way,
 ///    in this app or another one sharing the vault); **behind**, or the identity ended,
 ///    discarded (a later rotation superseded it, or its publish was refused long ago). The
 ///    promotion goes by index only: the words derive the key at each index, and the staged key
 ///    is not checked against the log's commitment. The `holdsMaster` write that follows is
-///    fenced by the custody epoch ([`hold_mark`]) and goes as the device, or — when the
-///    record's recovery pair went stale with the rotation — as the promoted master itself,
-///    which re-attests it and proves the holder fact.
+///    fenced by the custody epoch ([`hold_mark`]). Where this call installed the key, the
+///    master itself writes it, proves the holder fact and re-attests the recovery key. Where
+///    another app promoted first, it goes as the device, or — when the
+///    record's recovery pair went stale with the rotation — as the kept master.
 /// 2. The vault keeps the current master: [`Refreshed::Current`].
 /// 3. The identity has ended: no master is current, so none is taken and none asked for (the
 ///    store takes no request). The vault forgets the key it keeps ([`Refreshed::Ended`]).
@@ -1015,8 +1017,27 @@ pub async fn refresh_master<R: ExecutorRpc>(
     match vault.staged_index(&scid)? {
         // The rotation to it landed: promote (or another app on this computer did first).
         Some(staged) if live && staged == current => {
+            // The promote replaces the kept key and takes the stage: only on a log the vault's
+            // mark and kept event allow, one that still has the staged index current.
+            let listed = state.masters.len();
+            master_log_accepting(executor, vault, did, &|chain: &KelChain| {
+                let state = chain.state();
+                match state.current_master().is_some() && state.masters.len() == listed {
+                    true => Ok(()),
+                    false => Err(ClientError::Protocol(
+                        "the log changed while the staged key was checked: nothing was promoted"
+                            .into(),
+                    )),
+                }
+            })
+            .await?;
             let (mut index, installed) = super::rotate::promote(vault, &scid, staged)?;
             let record = async {
+                // This call installed the key: the master itself writes the mark, so the
+                // holder fact is proven while it is in hand.
+                if installed.is_some() {
+                    return mark_by_master(executor, vault, did, installed, clock, random).await;
+                }
                 let key_id = executor.status().await?.key_id.ok_or_else(|| {
                     ClientError::Protocol("the executor's device key is in no log".into())
                 })?;
@@ -1033,10 +1054,10 @@ pub async fn refresh_master<R: ExecutorRpc>(
                 {
                     // The record's recovery pair went stale with the rotation that made this
                     // key current: a device write is refused rather than seal the record
-                    // without it, so the promoted master signs the fenced mark that
-                    // re-attests it and lands it.
+                    // without it, so the master signs the fenced mark that re-attests it and
+                    // lands it.
                     Err(ClientError::RecoveryNeedsReattest) => {
-                        mark_by_master(executor, vault, did, installed, clock, random).await
+                        mark_by_master(executor, vault, did, None, clock, random).await
                     }
                     other => other,
                 }
@@ -1132,6 +1153,11 @@ pub async fn refresh_master<R: ExecutorRpc>(
 /// vault installed since, the same one included, is never removed. Answers the record
 /// version written.
 ///
+/// A [`Vault::master_index`] of `None` is no key, or a key whose index the vault cannot tell:
+/// nothing is forgotten and the answer is [`ClientError::Protocol`], with the retry list and
+/// any staged key where they were. The record says already that this device keeps none. A
+/// removal over a vault that keeps no key of `did` answers the same.
+///
 /// # Against a holder mark and a proof on the same computer
 ///
 /// A holder mark ([`hold_mark`]) reads the custody epoch, then what the vault keeps, then the
@@ -1189,7 +1215,7 @@ pub async fn remove_master<R: ExecutorRpc>(
         },
         Change::HolderFact { kept: None },
     ];
-    let version = record::write_if(executor, vault, did, &changes, &check, random).await?;
+    record::write_if(executor, vault, did, &changes, &check, random).await?;
     // After the only-copy check, which the write carries, and before the forget: a stop here
     // leaves the key in the vault, never a removed key waiting to be taken again.
     for id in executor.waiting_masters().await? {
@@ -1197,20 +1223,22 @@ pub async fn remove_master<R: ExecutorRpc>(
     }
     // Compare-and-delete on the epoch the reservation moved to: a key another
     // app sharing the vault installed since (a duplicate delivery of the same master taken, a
-    // promote) is never removed, whatever its index, since the check did not see it; an
-    // unknown index (`None`) forgets nothing.
-    let mut version = version;
-    if vault.master_index(&scid)?.is_some() {
-        let forgot = vault.forget_master_at(&scid, reserved)?;
-        // A holder mark that read the custody before this forget (between the write above and
-        // here) may have written `true` back, and a copy installed since the reservation (a
-        // take, a promote) is kept: mark again from what the vault keeps now.
-        (version, _) =
-            hold_mark_as(executor, vault, did, &scid, &own, &Reader::Executor, random).await?;
-        if let Forgot::Kept(_) = forgot {
-            // Nothing was forgotten: the person removes again.
-            return Err(ClientError::CustodyMoved);
-        }
+    // promote) is never removed, whatever its index, since the check did not see it. An
+    // unknown index (`None`) forgets nothing, and is no removal either: a key may be kept.
+    if vault.master_index(&scid)?.is_none() {
+        return Err(ClientError::Protocol(
+            "the vault cannot tell which master key it keeps, if any: none was forgotten".into(),
+        ));
+    }
+    let forgot = vault.forget_master_at(&scid, reserved)?;
+    // A holder mark that read the custody before this forget (between the write above and
+    // here) may have written `true` back, and a copy installed since the reservation (a
+    // take, a promote) is kept: mark again from what the vault keeps now.
+    let (version, _) =
+        hold_mark_as(executor, vault, did, &scid, &own, &Reader::Executor, random).await?;
+    if let Forgot::Kept(_) = forgot {
+        // Nothing was forgotten: the person removes again.
+        return Err(ClientError::CustodyMoved);
     }
     // A stage at or behind the log would be promoted or kept by the next refresh, bringing back
     // the key the person just removed. One ahead is a rotation in flight: its owner decides.

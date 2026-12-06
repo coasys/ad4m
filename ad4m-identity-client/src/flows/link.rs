@@ -101,6 +101,11 @@ pub struct LinkFlow<'a, R: ExecutorRpc> {
 }
 
 impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
+    /// The offer is past its expiry: it ended, whatever the unlock says.
+    pub(crate) fn expired(&self) -> bool {
+        self.clock.now() >= self.offer.expires
+    }
+
     /// Opens an offer of `kind` (`Node` for an executor) for the identity `did`, whose store
     /// is at `store_url`, and makes its link. With `device` (a device string the holder scanned)
     /// the offer is bound to its signing key: only that key may claim it, its
@@ -371,8 +376,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         // state as it is and later ones wait for the claim.
         let mut wait = 0;
         loop {
-            // Past the offer's expiry the offer ended, whatever the unlock says.
-            if self.clock.now() >= self.offer.expires {
+            if self.expired() {
                 return Err(ClientError::OfferEnded("expired".into()));
             }
             // Another flow may have used the master key at a later head during the wait.
