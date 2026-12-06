@@ -236,6 +236,26 @@ const HOST_SPECIFIER = /(['"`])ad4m:host\1/g
 const fetchedAttempts = new Map<string, number>()
 
 /**
+ * Imports a module from its source text. In a browser it goes through a `blob:` URL, which an
+ * app's CSP allows with `script-src blob:` (the Worker already needs it); a `data:` module would
+ * need `script-src data:`, which no app should have to grant. Node cannot import `blob:` URLs, so
+ * there (the tests) it stays a `data:` URL. The blob URL is revoked once the import settles: the
+ * module is evaluated and cached by then.
+ */
+async function importSource(source: string): Promise<unknown> {
+    const isNode = typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node === 'string'
+    if (isNode || typeof URL.createObjectURL !== 'function') {
+        return import(`data:text/javascript;charset=utf-8,${encodeURIComponent(source)}`)
+    }
+    const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
+    try {
+        return await import(/* @vite-ignore */ url)
+    } finally {
+        URL.revokeObjectURL(url)
+    }
+}
+
+/**
  * Loads a bundle the install path fetched and verified. The core calls this
  * through `register_language_loader` only after the address's hash — and, for
  * a user-named address, the meta's proof and author — checked, so what runs
@@ -273,9 +293,7 @@ export async function loadFetchedLanguage(
         `\n// ad4m install attempt ${attempt}`
     hosts().set(address, makeHost(core, address, settingsJson))
     try {
-        const module = (await import(
-            `data:text/javascript;charset=utf-8,${encodeURIComponent(rewritten)}`
-        )) as LanguageModule & HostedLanguage
+        const module = (await importSource(rewritten)) as LanguageModule & HostedLanguage
         // Registering before `init` runs is what makes a diff emitted
         // during `init` routable.
         languageHost.register(address, module)

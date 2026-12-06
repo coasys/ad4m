@@ -82,6 +82,8 @@ async function build() {
   await copyFile(path.join(root, 'web-executor/js/node_modules/brotli-wasm/pkg.web/brotli_wasm_bg.wasm'),
     path.join(out, 'brotli_wasm_bg.wasm'));
   await copyFile(path.join(root, 'web-executor/js/ad4m-host-shim.mjs'), path.join(out, 'ad4m-host-shim.mjs'));
+  // The mainnet bootstrap seed: Connect fetches this same-origin at boot (W0).
+  await copyFile(path.join(root, 'rust-executor/src/mainnet_seed.json'), path.join(out, 'mainnet_seed.json'));
   // The Connect app (case 5), when connect/'s deps are installed. `@coasys/ad4m-executor/browser`
   // is the web executor's page side (connect/scripts/webExecutorPlugin.js does the same).
   if (existsSync(path.join(root, 'connect/node_modules/lit'))) {
