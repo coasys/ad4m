@@ -16,6 +16,9 @@ const { agent, client, tab, startTabExecutor } = vi.hoisted(() => {
   const tab = {
     WorkerSocket: class {},
     role: 'leader',
+    leader: null as null | { id: string | null; version: string | null; commit: string | null; unresponsive: boolean },
+    onLeaderChange: null as null | ((leader: unknown) => void),
+    takeover: vi.fn(),
     call: vi.fn(),
     close: vi.fn(),
     leading: new Promise<void>(() => {}) as Promise<void>,
@@ -176,6 +179,8 @@ describe('Run ADAM in this browser', () => {
     localStorage.clear();
     vi.clearAllMocks();
     tab.role = 'leader';
+    tab.leader = null;
+    tab.onLeaderChange = null;
     tab.leading = new Promise<void>(() => {});
     tab.onRoleChange = null;
     tab.call.mockImplementation(async (name: string) =>
@@ -1038,6 +1043,56 @@ describe('Run ADAM in this browser', () => {
       const s = await core.browserStatus();
       expect(s!.agent).toEqual({ initialized: true, unlocked: false, did: 'did:key:z1' });
       expect(s!.perspectives).toBeNull();
+    });
+
+    it('a follower reports the leader it sees: build, unresponsive, the mismatch flag', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      tab.role = 'follower';
+      tab.leader = { id: 'tab-a', version: '0.10.2-staging.3', commit: 'abc', unresponsive: false };
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+
+      const s = await core.browserStatus();
+      expect(s!.leader).toBe(false);
+      expect(s!.leaderInfo).toEqual({ id: 'tab-a', version: '0.10.2-staging.3', commit: 'abc', unresponsive: false });
+      expect(s!.buildMismatch).toBe(false);
+    });
+
+    it('a leader on another build is flagged; a frozen one reports unresponsive', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      tab.role = 'follower';
+      tab.leader = { id: 'tab-a', version: '0.10.2-staging.99', commit: null, unresponsive: true };
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+
+      const s = await core.browserStatus();
+      expect(s!.leaderInfo?.unresponsive).toBe(true);
+      expect(s!.buildMismatch).toBe(true);
+    });
+
+    it('a leading tab reports no leaderInfo and no mismatch', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      const s = await core.browserStatus();
+      expect(s!.leader).toBe(true);
+      expect(s!.leaderInfo).toBeNull();
+      expect(s!.buildMismatch).toBe(false);
+    });
+
+    it('a leader change announces browserleaderchange; takeoverBrowserTab takes the lock over', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+
+      const seen: unknown[] = [];
+      core.addEventListener('browserleaderchange', (e: any) => seen.push(e.detail));
+      const leader = { id: 'tab-a', version: '0.10.2-staging.3', commit: 'abc', unresponsive: true };
+      tab.onLeaderChange!(leader);
+      expect(seen).toEqual([leader]);
+
+      core.takeoverBrowserTab();
+      expect(tab.takeover).toHaveBeenCalledOnce();
     });
   });
 

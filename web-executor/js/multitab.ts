@@ -10,6 +10,20 @@
 //   so `new Ad4mClient(url, '', { webSocketImpl: tab.WorkerSocket })` is unchanged. In the
 //   leader a socket is a plain Worker connection; in a follower it is a connection the leader
 //   opens on its Worker for that follower and relays over the channel (messages below).
+// - Liveness: while it follows, a tab pings the lock holder every `pingMs` and takes any
+//   leader-sourced traffic (the pong, a frame, a call reply, progress) as the leader being
+//   alive. `silentMs` without traffic — a leader whose page is frozen or bfcached answers
+//   nothing — shows up as `tab.leader.unresponsive` (what Connect's status panel reports).
+// - Takeover: `takeoverMs` of silence (or `tab.takeover()`) and the follower posts 'stepdown'
+//   — the leader's Worker listens on its own BroadcastChannel, so even a dead page's Worker
+//   hears it, flushes and closes, letting go of the storage lock and the OPFS handles — and
+//   steals the tab lock (`{steal: true}`: a frozen page cannot release it itself). Its own
+//   Worker then boots; the queued worker ops are re-issued on it and the follower sockets
+//   close 1012, so the clients redial.
+// - A leader whose lock was stolen never learns it from the lock itself (the callback's
+//   promise never settles): it learns it from the usurper's 'stepdown' or 'leader' message,
+//   verified against `locks.query` (a stale announce must not depose a live leader). It then
+//   stops its Worker — still one store writer — and follows the new leader.
 // - Leader change: the follower's open sockets close with 1012 ("service restart"); the
 //   client's reconnect then dials again, lands on the new leader (or on its own Worker, if
 //   this tab won the lock), and replays its `events.watch` and its reconnect callbacks there.
@@ -19,8 +33,7 @@
 //
 // Limits:
 // - A leader kept in the bfcache (`pagehide` with `persisted`) or frozen keeps the lock and the
-//   role: the followers' sockets and calls wait until it resumes or the browser evicts it. The
-//   lock is not stolen from it (stealing would run two Workers on one store).
+//   role for `takeoverMs`; after that a follower takes it over (above).
 // - `tab.call` and socket frames have no timeout of their own (see `call`).
 // - The stop at a planned close is complete (flush, closed ack, terminate); at `pagehide` it is
 //   best effort, and a crash has none.
@@ -30,14 +43,19 @@
 //
 // Channel messages (every tab sees every message; `to` / `from` address them):
 //   follower -> leader: {t:'hello', tab}                     who leads? (sent at start)
+//                       {t:'ping', tab}                      are you alive? (every `pingMs`)
+//                       {t:'stepdown', from}                 give the lock up: I take it over
 //                       {t:'connect'|'close', tab, cid}      open / end connection `cid`
 //                       {t:'send', tab, cid, text}           one client frame
 //                       {t:'call', tab, id, call, args}      a worker op (flush, status)
 //                       {t:'gone', tab}                      the follower closes: end its connections
-//   leader -> follower: {t:'leader', from, progress}         I lead (on taking the lock, on
-//                                                            hello); `progress` is the Worker's
-//                                                            latest boot progress, or absent
-//                       {t:'bye', from}                      I stop leading (tab close)
+//   leader -> follower: {t:'leader', from, progress,         I lead (on taking the lock, on
+//                          version, commit}                    hello); `progress` is the Worker's
+//                                                            latest boot progress, `version`/
+//                                                            `commit` its build (`executor.status`)
+//                       {t:'pong', from, to, progress,       I hold the lock — leader or still
+//                          version, commit}                    booting (the leader's proof of life)
+//                       {t:'bye', from}                      I stop leading (tab close, stepdown)
 //                       {t:'progress', from, progress}       one boot-progress update (all tabs)
 //                       {t:'frame', from, to, cid, text}
 //                       {t:'closed', from, to, cid, code, reason}
@@ -64,8 +82,10 @@ export interface ChannelLike {
 }
 
 export interface LocksLike {
-  request(name: string, options: { mode?: 'exclusive'; signal?: AbortSignal },
+  request(name: string, options: { mode?: 'exclusive'; steal?: boolean; signal?: AbortSignal },
     callback: (lock: unknown) => Promise<void>): Promise<unknown>
+  /** The lock table — a leader checks it still holds the lock before believing a 'leader' claim. */
+  query?(): Promise<{ held: { name: string; clientId: string }[]; pending: { name: string }[] }>
 }
 
 export interface TabOptions {
@@ -80,6 +100,13 @@ export interface TabOptions {
   lockName?: string
   /** The BroadcastChannel name (default `ad4m-web`, `identity.ts`). */
   channelName?: string
+  /** How often a follower pings the lock holder (default 2000 ms). */
+  pingMs?: number
+  /** Silence past this flags the leader `unresponsive` (default 3000 ms). */
+  silentMs?: number
+  /** Silence past this takes the lock over (default 6000 ms); `autoTakeover: false` keeps it manual. */
+  takeoverMs?: number
+  autoTakeover?: boolean
   /** Injected for tests; default `navigator.locks`. */
   locks?: LocksLike
   /** Injected for tests; default `BroadcastChannel`. */
@@ -87,6 +114,17 @@ export interface TabOptions {
 }
 
 export type TabRole = 'follower' | 'leader' | 'closed'
+
+/** What a follower knows of the tab that leads (`tab.leader`, `onLeaderChange`). */
+export interface LeaderInfo {
+  /** The leader tab's id; null while none has answered yet (still searching, or none alive). */
+  id: string | null
+  /** The leader's executor build (its `executor.status`); null until it announces one. */
+  version: string | null
+  commit: string | null
+  /** No pong or other leader traffic inside `silentMs`: the leader's page is likely frozen. */
+  unresponsive: boolean
+}
 
 export interface Tab {
   /** A WebSocket class for `Ad4mClient`: in this tab's Worker or in the leader's. */
@@ -98,16 +136,23 @@ export interface Tab {
   readonly role: TabRole
   /** Resolves once this tab leads and its Worker booted; rejects if that boot failed. */
   leading: Promise<void>
+  /** The leader this tab follows, or null once this tab leads (or is closed). */
+  readonly leader: LeaderInfo | null
+  /** Runs when `leader` changes: a new leader, its build arriving, `unresponsive` flipping. */
+  onLeaderChange: ((leader: LeaderInfo | null) => void) | null
   /**
    * A worker op (`files.flush`, `storage.status`), here or relayed to the leader. No timeout:
-   * it settles with the reply, a leader change, or `close()`. A frozen leader (below) leaves it
-   * pending; race it with a timer if that matters.
+   * it settles with the reply, a leader change, or `close()`. A frozen leader (above) leaves it
+   * pending until the takeover re-issues it on the new leader — race it with a timer if that
+   * is not soon enough.
    */
   call(name: string, args?: unknown): Promise<unknown>
   /** In the leader: the number of connections it serves for followers. */
   readonly served: number
   /** Called after each role change. */
   onRoleChange: ((role: TabRole) => void) | null
+  /** Take the leader lock over now: the holder is asked to step down, the lock is stolen. */
+  takeover(): void
   /** Ends this tab's part: lets go of the lock (a leader stops its Worker), ends its sockets. */
   close(): void
 }
@@ -115,11 +160,16 @@ export interface Tab {
 const newId = (): string =>
   (globalThis.crypto as Crypto | undefined)?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`
 
+type CallTarget = { call(name: string, args: unknown): Promise<unknown> }
+
 /** A follower's backend: connections relayed to whichever tab leads now. */
 class RemoteBackend implements SocketBackend {
   #tab: string
   #post: (message: object) => void
   #leader: string | null = null
+  #leaderBuild: { version: string | null; commit: string | null } = { version: null, commit: null }
+  /** The last time any traffic came from a lock holder — a pong, a frame, a reply, progress. */
+  #lastHeard = Date.now()
   #sockets = new Map<number, { end: SocketEnd; connected: boolean; queue: string[] }>()
   #calls = new Map<number, { call: string; args: unknown; sent: boolean; resolve: (r: unknown) => void; reject: (e: Error) => void }>()
   #nextCid = 0
@@ -129,6 +179,8 @@ class RemoteBackend implements SocketBackend {
   progress: BootProgress | null = null
   /** Runs on every boot-progress update the leader relays. */
   onProgress: ((progress: BootProgress) => void) | null = null
+  /** Runs when the known leader changes: id, its build, or it went away. */
+  onLeader: (() => void) | null = null
 
   constructor(tab: string, post: (message: object) => void) {
     this.#tab = tab
@@ -137,6 +189,22 @@ class RemoteBackend implements SocketBackend {
 
   get deadReason(): string | null { return this.#endedReason }
   get deadCode(): number { return CLOSE_LEADER_CHANGED }
+  /** The announced leader's id, or null while none is known. */
+  get leaderId(): string | null { return this.#leader }
+  get leaderVersion(): string | null { return this.#leaderBuild.version }
+  get leaderCommit(): string | null { return this.#leaderBuild.commit }
+  /** Milliseconds since a lock holder last answered or sent anything. */
+  get silentMs(): number { return this.#endedReason === null ? Date.now() - this.#lastHeard : 0 }
+
+  /** This tab led and now follows again (it was taken over): followable state back. */
+  reset(): void {
+    this.#leader = null
+    this.#leaderBuild = { version: null, commit: null }
+    this.#lastHeard = Date.now()
+    this.#endedReason = null
+  }
+
+  #heard(): void { this.#lastHeard = Date.now() }
 
   _open(end: SocketEnd): number | null {
     if (this.#endedReason !== null) return null
@@ -173,25 +241,30 @@ class RemoteBackend implements SocketBackend {
   receive(m: any): void {
     if (this.#endedReason !== null) return
     switch (m.t) {
-      case 'leader':
-        if (m.from === this.#leader) return
-        if (this.#leader !== null) this.#lost('the leader tab changed')
-        this.#leader = m.from
-        if (m.progress) this.#progress(m.progress as BootProgress)
-        for (const cid of this.#sockets.keys()) this.#connect(cid)
-        for (const id of this.#calls.keys()) this.#sendCall(id)
+      case 'leader': this.#heard(); this.#sawLeader(m); return
+      case 'pong':
+        if (m.to !== this.#tab) return
+        this.#heard()
+        // A pong is a leadership claim too (the booting leader answers before its first
+        // announce). While a leader is known it is only the proof it still lives — and the
+        // repair of a 'connect' its boot may have dropped.
+        if (this.#leader === null || m.from === this.#leader) this.#sawLeader(m)
         return
       case 'bye':
         if (m.from === this.#leader) {
+          this.#heard()
           this.#lost('the leader tab closed')
           this.#leader = null
+          this.#leaderBuild = { version: null, commit: null }
+          this.onLeader?.()
         }
         return
       case 'progress':
-        if (m.from === this.#leader) this.#progress(m.progress as BootProgress)
+        if (m.from === this.#leader) { this.#heard(); this.#progress(m.progress as BootProgress) }
         return
     }
     if (m.from !== this.#leader || m.to !== this.#tab) return
+    this.#heard()
     switch (m.t) {
       case 'frame': this.#sockets.get(m.cid)?.end.deliver(m.text); break
       case 'closed': this.#sockets.get(m.cid)?.end.ended(m.code, m.reason, true); break
@@ -206,28 +279,61 @@ class RemoteBackend implements SocketBackend {
     }
   }
 
+  /**
+   * One claim to lead. An announce from another id replaces the leader (the old one's sockets
+   * and sent calls close); a pong or a repeated announce of the same one re-issues each
+   * 'connect' — the leader's boot may have dropped it, and the server dedups by key.
+   */
+  #sawLeader(m: any): void {
+    if (m.version !== undefined || m.commit !== undefined) {
+      const version = m.version ?? null
+      const commit = m.commit ?? null
+      if (version !== this.#leaderBuild.version || commit !== this.#leaderBuild.commit) {
+        this.#leaderBuild = { version, commit }
+        this.onLeader?.()
+      }
+    }
+    if (m.from === this.#leader) {
+      if (m.progress) this.#progress(m.progress as BootProgress)
+      for (const cid of this.#sockets.keys()) this.#connect(cid)
+      return
+    }
+    if (this.#leader !== null) this.#lost('the leader tab changed')
+    this.#leader = m.from
+    if (m.progress) this.#progress(m.progress as BootProgress)
+    for (const cid of this.#sockets.keys()) this.#connect(cid)
+    for (const id of this.#calls.keys()) this.#sendCall(id)
+    this.onLeader?.()
+  }
+
   /** Ends every socket and call: this tab stops following (it leads now, or it closes). */
-  end(code: number, reason: string): void {
+  end(code: number, reason: string, reroute?: CallTarget): void {
     if (this.#endedReason !== null) return
     this.#endedReason = reason
     if (code === CLOSE_GOING_AWAY && this.#leader !== null) this.#post({ t: 'gone', tab: this.#tab })
-    this.#endAll(code, reason)
+    this.#endAll(code, reason, { reroute })
   }
 
   // The connections and calls of the old leader are gone with it: close the sockets (the
   // client redials), fail the calls that went out. Sockets opened from now on wait for the
   // next leader.
   #lost(reason: string): void {
-    this.#endAll(CLOSE_LEADER_CHANGED, reason, true)
+    this.#endAll(CLOSE_LEADER_CHANGED, reason, { onlySent: true })
   }
 
-  #endAll(code: number, reason: string, onlySent = false): void {
+  #endAll(code: number, reason: string, options?: { onlySent?: boolean; reroute?: CallTarget }): void {
     for (const socket of [...this.#sockets.values()]) socket.end.ended(code, reason, true)
     this.#sockets.clear()
     for (const [id, pending] of [...this.#calls]) {
-      if (onlySent && !pending.sent) continue
+      if (options?.onlySent && !pending.sent) continue
       this.#calls.delete(id)
-      pending.reject(new Error(reason))
+      // A call that never went out is re-issued on the new backend (this tab's own Worker when
+      // it just took over), not failed: it was queued, not lost.
+      if (!pending.sent && options?.reroute) {
+        options.reroute.call(pending.call, pending.args).then(pending.resolve, pending.reject)
+      } else {
+        pending.reject(new Error(reason))
+      }
     }
   }
 
@@ -256,6 +362,8 @@ class FollowerServer {
   #host: WorkerHost
   #post: (message: object) => void
   #conns = new Map<string, number>()
+  /** This Worker's `executor.status`, announced so a follower can compare builds. */
+  build: { version: string | null; commit: string | null } | null = null
 
   constructor(id: string, host: WorkerHost, post: (message: object) => void) {
     this.#id = id
@@ -265,10 +373,15 @@ class FollowerServer {
 
   get served(): number { return this.#conns.size }
 
-  announce(): void { this.#post({ t: 'leader', from: this.#id, progress: this.#host.progress }) }
+  announce(): void {
+    this.#post({
+      t: 'leader', from: this.#id, progress: this.#host.progress,
+      version: this.build?.version, commit: this.build?.commit,
+    })
+  }
 
   receive(m: any): void {
-    const key = `${m.tab}\u0000${m.cid}`
+    const key = `${m.tab} ${m.cid}`
     switch (m.t) {
       case 'hello': this.announce(); break
       case 'connect': {
@@ -302,7 +415,7 @@ class FollowerServer {
         break
       }
       case 'gone': {
-        const prefix = `${m.tab}\u0000`
+        const prefix = `${m.tab} `
         for (const [k, local] of [...this.#conns]) {
           if (!k.startsWith(prefix)) continue
           this.#conns.delete(k)
@@ -334,6 +447,9 @@ export function startTab(options: TabOptions): Tab {
   const lockName = options.lockName ?? executorNames().lock
   const locks = options.locks ?? (globalThis.navigator as unknown as { locks: LocksLike }).locks
   const makeChannel = options.makeChannel ?? ((name: string) => new BroadcastChannel(name) as unknown as ChannelLike)
+  const pingMs = options.pingMs ?? 2000
+  const silentMs = options.silentMs ?? 3000
+  const takeoverMs = options.takeoverMs ?? 6000
   const id = newId()
   const channel = makeChannel(options.channelName ?? executorNames().channel)
   const post = (message: object) => { if (role !== 'closed') channel.postMessage(message) }
@@ -344,7 +460,15 @@ export function startTab(options: TabOptions): Tab {
   let leader: Leader | null = null
   let server: FollowerServer | null = null
   let releaseLock: (() => void) | null = null
-  const abort = new AbortController()
+  /** True while our lock request's callback runs: we hold it (or, if stolen, think we do). */
+  let holdingLock = false
+  /** The clientId the lock table records for our grant; a 'leader' claim checks against it. */
+  let myClientId: string | null = null
+  let stealing = false
+  /** A steal grant that landed after a live leader announced: to hand back, not to boot on. */
+  let stealCancelled = false
+  let lockAbort = new AbortController()
+  let unresponsive = false
   let leadingHooks!: { resolve: () => void; reject: (e: Error) => void }
   const leading = new Promise<void>((resolve, reject) => { leadingHooks = { resolve, reject } })
   leading.catch(() => {})
@@ -376,42 +500,6 @@ export function startTab(options: TabOptions): Tab {
     },
   }
 
-  const tab: Tab = {
-    WorkerSocket: makeWorkerSocket(switching),
-    get progress() { return leader ? leader.host.progress : remote.progress },
-    onProgress: null,
-    get role() { return role },
-    leading,
-    call(name, args = {}) {
-      if (role === 'closed') return Promise.reject(new Error('this tab closed its web executor'))
-      return leader ? leader.host.call(name, args) : remote.call(name, args)
-    },
-    get served() { return server?.served ?? 0 },
-    onRoleChange: null,
-    close() {
-      if (role === 'closed') return
-      server?.stop()
-      remote.end(CLOSE_GOING_AWAY, 'this tab closed its web executor')
-      const stopping = leader
-      role = 'closed'
-      channel.close()
-      abort.abort()
-      leadingHooks.reject(new Error('this tab closed before it led'))
-      // The lock goes only after the Worker stopped: the next leader must not open the store
-      // (OPFS SAHPool: one owner) while this Worker still holds it.
-      const release = releaseLock
-      if (stopping) void Promise.resolve().then(() => stopping.stop()).catch(() => {}).finally(() => release?.())
-      else release?.()
-      notify()
-    },
-  }
-
-  channel.onmessage = (event) => {
-    if (role === 'closed') return
-    if (server) server.receive(event.data)
-    else remote.receive(event.data)
-  }
-
   // A listener bug must not decide the lock: its error is reported, as `WorkerSocket` does.
   const report = (error: unknown) => {
     const raise = (globalThis as { reportError?: (error: unknown) => void }).reportError
@@ -434,18 +522,195 @@ export function startTab(options: TabOptions): Tab {
   }
   remote.onProgress = progress
 
+  const tab: Tab = {
+    WorkerSocket: makeWorkerSocket(switching),
+    get progress() { return leader ? leader.host.progress : remote.progress },
+    onProgress: null,
+    get role() { return role },
+    leading,
+    get leader() {
+      if (role !== 'follower') return null
+      return {
+        id: remote.leaderId,
+        version: remote.leaderVersion,
+        commit: remote.leaderCommit,
+        unresponsive,
+      }
+    },
+    onLeaderChange: null,
+    call(name, args = {}) {
+      if (role === 'closed') return Promise.reject(new Error('this tab closed its web executor'))
+      return leader ? leader.host.call(name, args) : remote.call(name, args)
+    },
+    get served() { return server?.served ?? 0 },
+    onRoleChange: null,
+    takeover() { takeOver() },
+    close() {
+      if (role === 'closed') return
+      server?.stop()
+      remote.end(CLOSE_GOING_AWAY, 'this tab closed its web executor')
+      const stopping = leader
+      role = 'closed'
+      channel.close()
+      clearInterval(liveness)
+      lockAbort.abort()
+      leadingHooks.reject(new Error('this tab closed before it led'))
+      // The lock goes only after the Worker stopped: the next leader must not open the store
+      // (OPFS SAHPool: one owner) while this Worker still holds it.
+      const release = releaseLock
+      if (stopping) void Promise.resolve().then(() => stopping.stop()).catch(() => {}).finally(() => release?.())
+      else release?.()
+      notify()
+      leaderChanged()
+    },
+  }
+
+  const leaderChanged = () => {
+    // We were stealing while another tab announced: it won — queue again, as a follower.
+    // (`holdingLock`: our own steal already granted and is booting — it is not to abort.)
+    if (stealing && role === 'follower' && !holdingLock && remote.leaderId !== null) {
+      stealing = false
+      // A steal request takes no signal, so it cannot be aborted: if its grant still lands,
+      // `becomeLeader` hands it straight back (see stealCancelled).
+      stealCancelled = true
+      lockAbort.abort()
+      lockAbort = new AbortController()
+      requestLock(false)
+    }
+    try {
+      tab.onLeaderChange?.(tab.leader)
+    } catch (error) {
+      report(error)
+    }
+  }
+  remote.onLeader = leaderChanged
+
+  const requestLock = (steal: boolean) => {
+    // `signal` and `steal` are mutually exclusive in the Web Locks spec (a steal is
+    // unabortable — `stealCancelled` is the release path for a grant that comes too late).
+    const opts = steal
+      ? { mode: 'exclusive' as const, steal: true }
+      : { mode: 'exclusive' as const, signal: lockAbort.signal }
+    void locks.request(lockName, opts, becomeLeader).catch(() => { if (steal) stealing = false })
+  }
+
+  /** Post 'stepdown' (the old Worker's own channel hears it even with the page frozen), then steal. */
+  const takeOver = () => {
+    if (role !== 'follower' || stealing || holdingLock) return
+    stealing = true
+    post({ t: 'stepdown', from: id })
+    lockAbort.abort()
+    lockAbort = new AbortController()
+    requestLock(true)
+  }
+
+  /** Is the lock held at all — the announced leader, or a holder that never announced? */
+  const lockHeld = async (): Promise<boolean> => {
+    if (remote.leaderId !== null) return true
+    // No `query` to check with: steal grants at once on a free lock, so going ahead is safe.
+    if (!locks.query) return true
+    try {
+      return (await locks.query()).held.some((lock) => lock.name === lockName)
+    } catch {
+      return false
+    }
+  }
+
+  // The leader's sign of life, and the takeover: a follower pings; silence past `takeoverMs`
+  // while the lock is held elsewhere steals it. A lock that is free (the leader closed, a
+  // zombie page's release the browser already ran) just grants our pending request.
+  const liveness = setInterval(() => {
+    if (role !== 'follower') return
+    post({ t: 'ping', tab: id })
+    const silent = remote.silentMs > silentMs
+    if (silent !== unresponsive) {
+      unresponsive = silent
+      leaderChanged()
+    }
+    if (!silent || remote.silentMs <= takeoverMs || options.autoTakeover === false || stealing || holdingLock) return
+    void lockHeld().then((held) => {
+      if (held) {
+        takeOver()
+      } else if (role === 'follower' && remote.leaderId === null && remote.silentMs > takeoverMs) {
+        // No lock holder and no grant: our request may have been dropped — ask again.
+        lockAbort.abort()
+        lockAbort = new AbortController()
+        requestLock(false)
+      }
+    })
+  }, pingMs)
+
+  /** We led; a 'stepdown' or a verified 'leader' claim ends it: stop the Worker, then follow. */
+  const demote = (reason: string) => {
+    if (role !== 'leader') return
+    const stopping = leader
+    server?.stop()
+    server = null
+    leader = null
+    holdingLock = false
+    const release = releaseLock
+    releaseLock = null
+    role = 'follower'
+    stealing = false
+    unresponsive = false
+    remote.reset()
+    backend = remote
+    notify()
+    leaderChanged()
+    // Its Worker stopped — still one writer on the store — and its 'dead' closes our sockets,
+    // so this tab's clients redial and land on the new leader.
+    if (stopping) {
+      void Promise.resolve().then(() => stopping.stop()).catch(() => {})
+      // 'dead' usually ends the host's sockets; if the Worker died without its post landing
+      // yet, end them ourselves after a moment so the clients can redial.
+      setTimeout(() => {
+        if (stopping.host.deadReason === null) stopping.host.shutDown(reason)
+      }, 3000)
+    }
+    release?.()
+    post({ t: 'hello', tab: id })
+    lockAbort = new AbortController()
+    requestLock(false)
+  }
+
+  /** Another tab announced while we lead: depose us only if the lock really left our hands. */
+  const confirmLoss = async () => {
+    if (role !== 'leader') return
+    const heldByUs = await locks.query?.().then(
+      (q) => q.held.find((l) => l.name === lockName)?.clientId === myClientId,
+      () => true,
+    ) ?? false
+    if (role !== 'leader') return
+    if (heldByUs) server?.announce()   // a stale claim: assert we still lead
+    else demote('another tab took the leader lock over')
+  }
+
   const becomeLeader = async (): Promise<void> => {
     if (role === 'closed') return
+    if (stealCancelled) {
+      // The steal request granted after another tab already announced: handing the grant back
+      // releases the lock at once — booting on it would be two leaders (the announcer holds
+      // nothing yet and confirms the table, but we must not rip its lock away).
+      stealCancelled = false
+      return
+    }
+    holdingLock = true
+    myClientId = await locks.query?.().then(
+      (q) => q.held.find((l) => l.name === lockName)?.clientId ?? null,
+      () => null,
+    ) ?? null
     let started: Leader
     try {
       started = await options.startLeader(progress)
     } catch (error) {
       // No Worker here: give the lock up, so another tab may try; this tab keeps following.
+      holdingLock = false
       leadingHooks.reject(error instanceof Error ? error : new Error(String(error)))
       return
     }
     if (role !== 'follower') {
       // Closed while booting: the lock goes only once this Worker stopped (one store owner).
+      holdingLock = false
       await Promise.resolve().then(() => started.stop()).catch(() => {})
       return
     }
@@ -453,23 +718,68 @@ export function startTab(options: TabOptions): Tab {
     // then finds `releaseLock` set and lets the lock go after the stop.
     const held = new Promise<void>((resolve) => { releaseLock = resolve })
     leader = started
-    // Our follower sockets talked to the old leader (or waited for one): close them so the
-    // clients redial, now on this tab's own Worker.
-    remote.end(CLOSE_LEADER_CHANGED, 'this tab now leads the web executor')
     backend = started.host
+    // Our follower sockets talked to the old leader (or waited for one): close them so the
+    // clients redial, now on this tab's own Worker. Calls that never went out are re-issued
+    // on it — they were queued, not lost.
+    remote.end(CLOSE_LEADER_CHANGED, 'this tab now leads the web executor', started.host)
     started.host.onProgress = (update) => {
       post({ t: 'progress', from: id, progress: update })
       progress(update)
     }
+    // The build a follower compares its own against; missing on an executor that predates the
+    // op, so the announce goes out without it then.
+    let build: { version: string | null; commit: string | null } | null = null
+    try {
+      const status = await started.host.call('executor.status') as { version?: string; commit?: string } | undefined
+      build = { version: status?.version ?? null, commit: status?.commit ?? null }
+    } catch {}
+    if (role !== 'follower') {
+      await held
+      holdingLock = false
+      return
+    }
     server = new FollowerServer(id, started.host, post)
+    server.build = build
     role = 'leader'
+    stealing = false
     server.announce()
     leadingHooks.resolve()
     notify()
+    leaderChanged()
     await held
+    holdingLock = false
   }
 
-  locks.request(lockName, { mode: 'exclusive', signal: abort.signal }, becomeLeader).catch(() => {})
+  channel.onmessage = (event) => {
+    if (role === 'closed') return
+    const m = event.data
+    if (m?.t === 'ping') {
+      // Only a lock holder answers — serving leader or still booting: the pong is what the
+      // follower takes as proof of life.
+      if (holdingLock) {
+        post({
+          t: 'pong', from: id, to: m.tab,
+          progress: leader?.host.progress ?? null,
+          version: server?.build?.version ?? null,
+          commit: server?.build?.commit ?? null,
+        })
+      }
+      return
+    }
+    if (m?.t === 'stepdown' && role === 'leader') {
+      demote('this tab was told to step down')
+      return
+    }
+    if (m?.t === 'leader' && role === 'leader' && m.from !== id) {
+      void confirmLoss()
+      return
+    }
+    if (server) server.receive(m)
+    else remote.receive(m)
+  }
+
+  requestLock(false)
   post({ t: 'hello', tab: id })
   return tab
 }

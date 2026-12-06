@@ -62,6 +62,16 @@ const opened = (socket) => new Promise((resolve, reject) => {
 const nextMessage = (socket) => new Promise((resolve) => socket.addEventListener('message', (e) => resolve(e.data), { once: true }));
 const closeOf = (socket) => new Promise((resolve) => socket.addEventListener('close', resolve));
 
+/** Polls `check` (the only deterministic signal some states have), 10 ms or less between tries. */
+const untilTrue = async (check, ms, what) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await check()) return;
+    await tick(10);
+  }
+  fail(`no ${what} within ${ms} ms`);
+};
+
 const cases = [];
 const test = (name, fn) => cases.push([name, fn]);
 
@@ -245,6 +255,238 @@ test('a throw in onRoleChange does not release the lock around a live Worker', a
   } finally {
     globalThis.reportError = savedReport;
   }
+});
+
+// --- Fakes for the takeover cases ----------------------------------------------------------
+// Node's navigator.locks has no `steal` and no `clientId` on the lock object, and a real
+// BroadcastChannel cannot freeze one member — the frozen-leader cases inject both.
+
+/**
+ * A `LocksLike` stand-in: exclusive grants in request order, `steal` rips the current grant
+ * away and jumps the queue, `query` reports `clientId`s — Chromium's real semantics.
+ */
+function fakeLocks() {
+  const held = new Map();   // name -> { clientId }
+  const waits = new Map();  // name -> [{ clientId, signal, callback, resolve, reject }]
+  let seq = 0;
+  const grant = (name, clientId, callback, resolve, reject) => {
+    held.set(name, { clientId });
+    const release = () => {
+      if (held.get(name)?.clientId !== clientId) return;  // a steal already took it over
+      held.delete(name);
+      drain(name);
+    };
+    try {
+      Promise.resolve(callback({ name, clientId })).then(
+        (value) => { release(); resolve(value); },
+        (error) => { release(); reject(error); },
+      );
+    } catch (error) { release(); reject(error); }
+  };
+  const drain = (name) => {
+    if (held.has(name)) return;
+    const q = waits.get(name) ?? [];
+    while (q.length) {
+      const job = q.shift();
+      if (job.signal?.aborted) { job.reject(new DOMException('The request was aborted.', 'AbortError')); continue; }
+      grant(name, job.clientId, job.callback, job.resolve, job.reject);
+      return;
+    }
+  };
+  return {
+    request(name, options, callback) {
+      const clientId = `client-${++seq}`;
+      return new Promise((resolve, reject) => {
+        if (options?.signal?.aborted) return reject(new DOMException('The request was aborted.', 'AbortError'));
+        // Web Locks spec: `signal` and `steal` exclude each other — a steal is unabortable.
+        if (options?.steal && options?.signal) {
+          return reject(new DOMException("The 'signal' and 'steal' options cannot be used together.", 'NotSupportedError'));
+        }
+        if (options?.steal) {
+          held.delete(name);  // the holder finds out through `query` (or its release), not here
+          grant(name, clientId, callback, resolve, reject);
+          return;
+        }
+        const job = { name, clientId, signal: options?.signal, callback, resolve, reject };
+        job.signal?.addEventListener('abort', () => {
+          const q = waits.get(name) ?? [];
+          const i = q.indexOf(job);
+          if (i !== -1) { q.splice(i, 1); job.reject(new DOMException('The request was aborted.', 'AbortError')); }
+        }, { once: true });
+        (waits.get(name) ?? waits.set(name, []).get(name)).push(job);
+        drain(name);
+      });
+    },
+    query: async () => ({
+      held: [...held.entries()].map(([name, lock]) => ({ name, clientId: lock.clientId })),
+      pending: [...waits.values()].flat().map((job) => ({ name: job.name, clientId: job.clientId })),
+    }),
+  };
+}
+
+/**
+ * A hub of fake BroadcastChannels, one per `startTab` call in creation order
+ * (`channels[0]` is the first tab's). `muted` models a frozen page: every message to it
+ * queues, and `unmute` drains them — as a thawed page's event loop does.
+ */
+function fakeChannelHub() {
+  const channels = [];
+  const deliver = (channel, message) => {
+    if (channel.closed) return;
+    if (channel.muted) { channel.queued.push(message); return; }
+    queueMicrotask(() => channel.onmessage?.({ data: message }));
+  };
+  const makeChannel = () => {
+    const channel = {
+      onmessage: null,
+      muted: false,
+      closed: false,
+      queued: [],
+      postMessage: (message) => {
+        for (const other of channels) if (other !== channel) deliver(other, message);
+      },
+      close() { channel.closed = true; channel.queued.length = 0; },
+    };
+    channels.push(channel);
+    return channel;
+  };
+  const unmute = (channel) => {
+    channel.muted = false;
+    for (const message of channel.queued.splice(0)) queueMicrotask(() => channel.onmessage?.({ data: message }));
+  };
+  return { channels, makeChannel, unmute };
+}
+
+test('frozen leader: flagged unresponsive, lock stolen, leader demotes as it drains', async () => {
+  const n = names();
+  const locks = fakeLocks();
+  const hub = fakeChannelHub();
+  // Short knobs: the silence-to-steal span must fit the `within` budgets.
+  const opts = { ...n, locks, makeChannel: hub.makeChannel, pingMs: 30, silentMs: 90, takeoverMs: 250, startLeader: echoLeader };
+  const a = startTab(opts);
+  await within(2000, a.leading, 'leader A');
+  const b = startTab(opts);
+  await untilTrue(() => b.leader?.id !== null, 2000, 'B knowing the leader');
+  hub.channels[0].muted = true;   // freeze A: it keeps the lock, answers nothing
+  await untilTrue(() => b.leader?.unresponsive === true, 3000, 'unresponsive flag');
+  const before = boots;
+  await within(4000, b.leading, 'B leading after the takeover');
+  if (b.role !== 'leader') fail(`B is ${b.role}`);
+  if (boots !== before + 1) fail('B did not boot its own Worker');
+  // The frozen page still believes it leads — it cannot have processed the stepdown yet.
+  if (a.role !== 'leader') fail(`frozen A is ${a.role}`);
+  // A thaws: the queued 'stepdown' and B's announce drain; the lock table says A lost, so A
+  // stops its Worker and follows B.
+  hub.unmute(hub.channels[0]);
+  await untilTrue(() => a.role === 'follower', 3000, 'A demoted after the drain');
+  await untilTrue(() => a.leader?.id !== null && a.leader.unresponsive === false, 2000, 'A following B');
+  const socket = new a.WorkerSocket('ws://x');
+  await within(2000, opened(socket), 'A socket on the new leader');
+  socket.send('via-b');
+  const reply = await within(2000, nextMessage(socket), 'echo');
+  if (reply !== `echo:${boots}:via-b`) fail(`reply ${reply}, want echo:${boots}:via-b (B's Worker)`);
+  a.close(); b.close();
+});
+
+test('a follower that joins under a frozen leader: its queued call lands on its own Worker', async () => {
+  const n = names();
+  const locks = fakeLocks();
+  const hub = fakeChannelHub();
+  const opts = { ...n, locks, makeChannel: hub.makeChannel, pingMs: 30, silentMs: 90, takeoverMs: 250, startLeader: echoLeader };
+  const a = startTab(opts);
+  await within(2000, a.leading, 'leader A');
+  hub.channels[0].muted = true;   // freeze before B joins: B never hears an announce
+  const b = startTab(opts);
+  const queuedCall = b.call('storage.status');   // no leader known yet: queued, unsent
+  await untilTrue(() => b.leader?.unresponsive === true, 3000, 'unresponsive without a known leader');
+  await within(4000, b.leading, 'B leading');
+  // The call was never sent to the dead leader: the takeover re-issues it on B's own Worker.
+  const result = await within(2000, queuedCall, 'queued call');
+  if (result.call !== 'storage.status' || result.boot !== boots) {
+    fail(`queued call answered by ${JSON.stringify(result)}, want boot ${boots}`);
+  }
+  a.close(); b.close();
+});
+
+test('manual takeover(): a live leader steps down, stops, follows the new leader', async () => {
+  const n = names();
+  const locks = fakeLocks();
+  const hub = fakeChannelHub();
+  const opts = { ...n, locks, makeChannel: hub.makeChannel, pingMs: 30, silentMs: 90, takeoverMs: 250, startLeader: echoLeader };
+  const a = startTab(opts);
+  await within(2000, a.leading, 'leader A');
+  const b = startTab(opts);
+  await untilTrue(() => b.leader?.id !== null, 2000, 'B knowing the leader');
+  b.takeover();
+  await within(4000, b.leading, 'B leading');
+  await untilTrue(() => a.role === 'follower', 2000, 'A demoted on stepdown');
+  await untilTrue(() => a.leader?.id !== null && a.leader.unresponsive === false, 2000, 'A following B');
+  const socket = new a.WorkerSocket('ws://x');
+  await within(2000, opened(socket), 'A socket on B');
+  socket.send('again');
+  const reply = await within(2000, nextMessage(socket), 'echo');
+  if (reply !== `echo:${boots}:again`) fail(`reply ${reply}, want echo:${boots}:again`);
+  a.close(); b.close();
+});
+
+test("a stale 'leader' announce does not depose the lock holder", async () => {
+  const n = names();
+  const locks = fakeLocks();
+  const hub = fakeChannelHub();
+  const opts = { ...n, locks, makeChannel: hub.makeChannel, pingMs: 30, silentMs: 90, takeoverMs: 250, startLeader: echoLeader };
+  const a = startTab(opts);
+  await within(2000, a.leading, 'leader A');
+  const b = startTab(opts);
+  await untilTrue(() => b.leader?.id !== null, 2000, 'B knowing the leader');
+  // A claim with no lock behind it: the leader checks the lock table, stays, re-announces.
+  const ghost = hub.makeChannel();
+  ghost.postMessage({ t: 'leader', from: 'ghost' });
+  await tick(100);
+  if (a.role !== 'leader') fail(`a stale announce made A ${a.role}`);
+  // A's re-announce puts B back on the real leader.
+  await untilTrue(() => b.leader?.id !== null && b.leader.id !== 'ghost', 2000, 'B back on A');
+  a.close(); b.close();
+});
+
+// The Worker's own stop (worker.ts `served.stop`): the stepdown path's other half. It flushes
+// the database, closes every connection, posts `dead` and calls the entry's `closed` (which
+// ends the Worker — the storage lock and OPFS handles go with it).
+test("the Worker's stop: flush, connections closed, 'dead' then the close callback", async () => {
+  const { serveCore } = await import(path.join(root, 'web-executor/js/worker.ts'));
+  const events = [];
+  const closedConns = [];
+  const core = {
+    on_panic: () => {},
+    boot: () => {},
+    flush_database: async () => { events.push('flush'); },
+    connect: (onFrame, onClosed) => ({
+      send: () => true,
+      close: () => { closedConns.push(true); onClosed(); },
+    }),
+    register_language_host: () => {},
+    register_language_loader: () => {},
+    register_boot_progress: () => {},
+  };
+  let handler;
+  let closeWorker;
+  const closed = new Promise((resolve) => { closeWorker = resolve; });
+  const served = serveCore(core, {
+    post: (message) => events.push(message.op),
+    listen: (h) => { handler = h; },
+  }, undefined, closeWorker);
+  handler({ op: 'boot', config: '{}' });
+  await untilTrue(() => events.includes('ready'), 2000, 'boot');
+  handler({ op: 'connect', cid: 7 });
+  await tick(20);
+  await served.stop('the leader tab was taken over');
+  if (closedConns.length !== 1) fail(`connections closed: ${closedConns.length}`);
+  const order = events.join(',');
+  if (!/ready.*flush.*closed.*dead/.test(order)) fail(`event order ${order}`);
+  await within(2000, closed, 'the entry close callback');
+  // A connection after the stop closes at once with the stop's reason.
+  handler({ op: 'connect', cid: 8 });
+  const dead = events.lastIndexOf('dead');
+  if (!events.slice(dead).includes('closed')) fail('a late connect was not refused');
 });
 
 // The browser entry's stop (browser.ts), on a fake `Worker` global: a planned stop flushes the

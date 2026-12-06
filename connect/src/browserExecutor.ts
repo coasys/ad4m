@@ -117,6 +117,17 @@ export interface BrowserProgress {
   error?: string;
 }
 
+/** What a follower tab knows of the tab that leads it (web-executor's `LeaderInfo`). */
+export interface BrowserLeaderInfo {
+  /** The leader tab's id; null while none has answered yet. */
+  id: string | null;
+  /** The leader's executor build (`executor.status`); null until it announces one. */
+  version: string | null;
+  commit: string | null;
+  /** The leader answered no ping for the follower's silence window — its page is likely frozen. */
+  unresponsive: boolean;
+}
+
 /** The part of `web-executor/js/multitab.ts`'s `Tab` Connect uses. */
 export interface BrowserTab {
   WorkerSocket: new (url: string, protocols?: string | string[]) => WebSocket;
@@ -132,6 +143,12 @@ export interface BrowserTab {
   leading?: Promise<void>;
   /** Called after each role change (this tab took over, or closed). */
   onRoleChange?: ((role: 'follower' | 'leader' | 'closed') => void) | null;
+  /** The leader this tab follows, or null once this tab leads. */
+  readonly leader?: BrowserLeaderInfo | null;
+  /** Runs when `leader` changes: a new leader, its build arriving, `unresponsive` flipping. */
+  onLeaderChange?: ((leader: BrowserLeaderInfo | null) => void) | null;
+  /** Take the leader lock over now: the holder is asked to step down, the lock is stolen. */
+  takeover?(): void;
   call(name: string, args?: unknown): Promise<unknown>;
   close(): void;
 }
@@ -180,6 +197,10 @@ export interface BrowserStatus {
   mode: 'browser';
   /** This tab runs the Worker; a follower relays to the tab that does. */
   leader: boolean;
+  /** The leader this tab follows, or null once this tab leads. */
+  leaderInfo: BrowserLeaderInfo | null;
+  /** The leader's announced build differs from this tab's (`unresponsive` likely means stale). */
+  buildMismatch: boolean;
   /** The latest boot phase ('done' once it finished), null before the first update. */
   phase: string | null;
   agent: { initialized: boolean; unlocked: boolean; did: string | null } | null;
@@ -188,6 +209,18 @@ export interface BrowserStatus {
   storage: BrowserStorage | null;
   /** Bytes of this origin's storage in use (the browser's estimate), when it says. */
   storageUsage: number | null;
+}
+
+/**
+ * Does the leader's announced build differ from this tab's? A snapshot build compares commits
+ * (`AD4M_EXECUTOR_SNAPSHOT`), a release build the package version. An unanswered announce is no
+ * mismatch — a leader that says nothing predates the field.
+ */
+export function leaderBuildMismatch(info: BrowserLeaderInfo | null | undefined): boolean {
+  if (!info) return false;
+  return SNAPSHOT !== undefined
+    ? (info.commit != null && info.commit !== SNAPSHOT)
+    : (info.version != null && info.version !== version);
 }
 
 /** The executor's version, commit and languages; `null` when the Worker does not answer. */

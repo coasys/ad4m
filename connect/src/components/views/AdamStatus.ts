@@ -116,6 +116,12 @@ export class AdamStatus extends LitElement {
         word-break: break-all;
       }
 
+      .warn-note {
+        font-size: 11px;
+        color: #ffc107;
+        word-break: break-all;
+      }
+
       .actions {
         display: flex;
         gap: 8px;
@@ -136,6 +142,17 @@ export class AdamStatus extends LitElement {
 
   private copy() {
     this.dispatchEvent(new CustomEvent("copy", { bubbles: true, composed: true }));
+  }
+
+  private takeover() {
+    this.dispatchEvent(new CustomEvent("takeover", { bubbles: true, composed: true }));
+  }
+
+  private leaderBuild(): string {
+    const info = this.status?.leaderInfo;
+    if (!info?.id) return "…";
+    if (!info.version && !info.commit) return "unknown build";
+    return `v${info.version ?? "?"}${info.commit ? ` (${info.commit})` : ""}`;
   }
 
   private short(address: string): string {
@@ -188,6 +205,23 @@ export class AdamStatus extends LitElement {
             ? `v${s.executor.version}${s.executor.commit ? ` (${s.executor.commit})` : ""}`
             : "…"}</span>
         </div>
+        ${s && !s.leader ? html`
+          <div class="row">
+            <span class="label">Leader</span>
+            <span class="value" data-testid="adam-leader">${this.leaderBuild()}</span>
+          </div>
+          ${s.leaderInfo?.unresponsive ? html`
+            <div class="warn-note" data-testid="adam-leader-down">
+              ADAM's leader tab is not responding — it may be frozen or asleep. This tab can
+              take over and run the executor itself.
+            </div>
+          ` : ""}
+          ${s.buildMismatch ? html`
+            <div class="warn-note" data-testid="adam-build-mismatch">
+              The leader tab runs a different build of ADAM (${this.leaderBuild()}) — reload that tab.
+            </div>
+          ` : ""}
+        ` : ""}
         ${agent?.did ? html`
           <div class="row">
             <span class="label">Agent</span>
@@ -239,6 +273,11 @@ export class AdamStatus extends LitElement {
         </div>
 
         <div class="actions">
+          ${s && !s.leader ? html`
+            <button class="secondary" type="button" data-testid="adam-takeover" @click=${this.takeover}>
+              Run ADAM in this tab
+            </button>
+          ` : ""}
           <button class="secondary" type="button" ?disabled=${this.refreshing} @click=${this.refresh}>
             ${this.refreshing ? "…" : "Refresh"}
           </button>

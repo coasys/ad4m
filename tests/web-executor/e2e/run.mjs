@@ -145,14 +145,22 @@ async function build() {
 const EXECUTOR_FILES = ['worker.js', 'web_executor_bg.wasm', 'brotli_wasm_bg.wasm', 'ad4m-host-shim.mjs', 'mainnet_seed.json'];
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm' };
+// `?coi=1` asks for a cross-origin-isolated document (SharedArrayBuffer, for the blocked
+// leader's release flag). Same-origin subresources load under it unchanged.
+const COI_HEADERS = {
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-embedder-policy': 'require-corp',
+};
 function serve(headers = {}) {
   const server = createServer(async (req, res) => {
-    const file = path.join(out, path.normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)));
+    const url = new URL(req.url, 'http://x');
+    const file = path.join(out, path.normalize(decodeURIComponent(url.pathname)));
     if (!file.startsWith(out)) { res.writeHead(403).end(); return; }
     try {
       const target = (await stat(file)).isDirectory() ? path.join(file, 'index.html') : file;
       const body = await readFile(target);
-      res.writeHead(200, { ...headers, 'content-type': TYPES[path.extname(target)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+      const coi = url.searchParams.has('coi') ? COI_HEADERS : {};
+      res.writeHead(200, { ...headers, ...coi, 'content-type': TYPES[path.extname(target)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
       res.end(body);
     } catch {
       res.writeHead(404).end();
@@ -175,7 +183,7 @@ async function diskContext() {
 }
 
 const logs = [];
-async function openPage(context, label) {
+async function openPage(context, label, coi = false) {
   const page = await context.newPage();
   page.on('console', (msg) => {
     if (process.env.E2E_VERBOSE === '1') console.log(`  [${label}] ${msg.type()} ${msg.text()}`);
@@ -186,7 +194,7 @@ async function openPage(context, label) {
     page.on('requestfailed', (r) => console.log(`  [${label}] request failed ${r.method()} ${r.url()} ${r.failure()?.errorText}`));
   }
   page.on('pageerror', (err) => logs.push(`[${label}] pageerror ${err.message}`));
-  await page.goto(`${origin}/?log=${process.env.E2E_CORE_LOG ?? 'error'}`);
+  await page.goto(`${origin}/?log=${process.env.E2E_CORE_LOG ?? 'error'}${coi ? '&coi=1' : ''}`);
   await page.waitForFunction(() => document.title.endsWith('ready'));
   return page;
 }
@@ -298,6 +306,74 @@ const cases = [
       if (JSON.stringify(got) !== JSON.stringify(wantTargets))
         fail(`link targets ${JSON.stringify(got)}, want ${JSON.stringify(wantTargets)}`);
       return `follower wrote 3 links via leader; handover ${tookOver} ms; new leader backend ${storageText(s2)}; same DID, 4 links (incl. post-flush write) intact, targets verified`;
+    } finally {
+      await context.close();
+    }
+  }],
+
+  ['blocked leader: a frozen tab is flagged, stolen and demoted; usable <10 s, data intact', async () => {
+    const context = await diskContext();
+    try {
+      // Fast takeover knobs, so the <10 s usability budget leaves room for the Worker boot.
+      const knobs = { pingMs: 300, silentMs: 900, takeoverMs: 2500 };
+      const tab1 = await openPage(context, 'frozen-leader', true);   // ?coi=1: the block needs a SharedArrayBuffer
+      await e(tab1, (k) => globalThis.e2e.startTab('ad4m-e2e', k), knobs);
+      if (await e(tab1, () => globalThis.e2e.leading()) !== 'leader') fail('tab 1 does not lead');
+      const { did } = await rpc(tab1, 'agent.generate', { passphrase: PASS });
+      const { uuid } = await rpc(tab1, 'perspective.create', { name: 'a5-blocked' });
+      await rpc(tab1, 'perspective.addLink', { uuid, link: link('blocked', 0) });
+      await call(tab1, 'files.flush');
+
+      // Freeze tab 1's main thread for up to 180 s: a real busy block — the channel gets no
+      // delivery, the pongs stop, the leader lock stays held (the bfcached/stuck tab of the
+      // bug report). The armed release ends the block early once the takeover landed.
+      if (await e(tab1, () => globalThis.e2e.armBlock()) !== 'armed') {
+        fail('tab 1 could not arm its block: it is not cross-origin-isolated (?coi=1 missing)');
+      }
+      // Handled at once (not only at its await below): a failure after this line closes the
+      // context in `finally`, and the rejected evaluate must not mask that failure.
+      const blocked = e(tab1, (s) => globalThis.e2e.block(s), 180)
+        .then((result) => result, (error) => `evaluate failed: ${error.message}`);
+      // The freeze is real only if a probe evaluate cannot get through.
+      const frozen = await Promise.race([
+        e(tab1, () => 'answered').then(() => 'answered', () => 'answered'),
+        new Promise((resolve) => setTimeout(() => resolve('frozen'), 2000)),
+      ]);
+      if (frozen !== 'frozen') fail('tab 1 still ran JavaScript after block()');
+
+      const openedAt = Date.now();
+      const tab2 = await openPage(context, 'takeover');
+      await e(tab2, (k) => globalThis.e2e.startTab('ad4m-e2e', k), knobs);
+      // The silence shows up as `unresponsive` on what the follower knows of its leader...
+      await waitFor('leader flagged unresponsive',
+        async () => (await e(tab2, () => globalThis.e2e.leader()))?.unresponsive === true, 15000);
+      // ...then stepdown + lock steal + the Worker boot: tab 2 leads and answers RPCs.
+      await waitFor('tab 2 leads', () => e(tab2, () => globalThis.e2e.role() === 'leader'), 30000);
+      await e(tab2, () => globalThis.e2e.leading());
+      const status = await rpc(tab2, 'agent.status');
+      const usableIn = Date.now() - openedAt;
+      if (usableIn >= 10000) fail(`tab 2 usable only after ${usableIn} ms (want <10000)`);
+      if (status.did !== did) fail(`did ${status.did}, want ${did}`);
+      if (status.isUnlocked) fail('agent unlocked without a passphrase after the takeover');
+      const s2 = await call(tab2, 'storage.status');
+      if (s2.backend !== 'opfs') fail(`new leader backend ${storageText(s2)}`);
+      if (s2.skipped.some(([, reason]) => /held/.test(reason))) fail(`held fallback: ${storageText(s2)}`);
+      await rpc(tab2, 'agent.unlock', { passphrase: PASS, holochain: false });
+      await rpc(tab2, 'perspective.addLink', { uuid, link: link('blocked', 1) });
+      await call(tab2, 'files.flush');
+
+      // End the 180 s block early: tab 1 drains the queued 'stepdown' and 'leader' messages,
+      // verifies against the lock table, stops its Worker and joins tab 2 as a follower.
+      await e(tab2, () => globalThis.e2e.releaseBlock());
+      await waitFor('tab 1 back as follower', async () =>
+        (await e(tab1, () => globalThis.e2e.role())) === 'follower' &&
+        (await e(tab1, () => globalThis.e2e.leader()))?.id !== null, 30000);
+      if (await blocked !== 'unblocked') fail('the block never returned');
+      // Through tab 1 — a follower relaying to tab 2's Worker now — the data is intact.
+      const links = await rpc(tab1, 'perspective.queryLinks', { uuid, query: { source: 'test://a5/blocked' } });
+      if (links.length !== 2) fail(`${links.length} links after the drain (want 2)`);
+      return `tab 2 usable in ${usableIn} ms (detect + steal + boot), backend ${storageText(s2)}; ` +
+        'tab 1 drained to follower; same DID, 2 links read back through its relay';
     } finally {
       await context.close();
     }

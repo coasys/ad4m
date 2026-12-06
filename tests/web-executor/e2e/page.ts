@@ -3,10 +3,13 @@
 // `page.evaluate`. JSON-RPC frames go over the executor's WorkerSocket ({id, type, params} →
 // {id, result | error}), the frames `Ad4mClient` sends; the core/lib build is not needed.
 
-import { startWebExecutor, startTabExecutor, type WebExecutor } from '../../../web-executor/js/browser.ts'
+import { startWebExecutor, startTabExecutor, type WebExecutor, type TabExecutorOptions } from '../../../web-executor/js/browser.ts'
 import type { Tab } from '../../../web-executor/js/multitab.ts'
 
 const WORKER_URL = new URL('./worker.js', location.href)
+// A cross-origin-isolated document (`?coi=1`) only runs a Worker whose script response
+// carries COEP too; the server adds the COI headers on requests that keep the marker.
+if (globalThis.crossOriginIsolated) WORKER_URL.searchParams.set('coi', '1')
 // The core's console log level: `?log=debug` (run.mjs passes E2E_CORE_LOG).
 const LOG_LEVEL = new URLSearchParams(location.search).get('log') ?? 'error'
 
@@ -69,6 +72,12 @@ async function opfsEntries(): Promise<string[]> {
   return out
 }
 
+// The release side of `block`: a blocked page cannot hear a BroadcastChannel, so the block's
+// worker listens for this name and flips the shared flag the busy loop polls.
+const RELEASE_CHANNEL = 'ad4m-e2e-release'
+let releaseFlag: Int32Array | null = null
+let releaseWorker: Worker | null = null
+
 const e2e = {
   /** One executor in this tab (`startWebExecutor`). */
   async single(files: string | null = 'ad4m-e2e') {
@@ -77,13 +86,58 @@ const e2e = {
     return { storage: executor.storage, persistent: executor.persistent }
   },
   /** The shared executor of the origin (`startTabExecutor`): leader or follower. */
-  startTab(files: string | null = 'ad4m-e2e') {
-    tab = startTabExecutor({ files, workerUrl: WORKER_URL, logLevel: LOG_LEVEL })
+  startTab(files: string | null = 'ad4m-e2e', options?: TabExecutorOptions) {
+    tab = startTabExecutor({ files, workerUrl: WORKER_URL, logLevel: LOG_LEVEL, ...options })
     Socket = tab.WorkerSocket as any
     return tab.role
   },
   role: () => tab?.role ?? null,
   leading: () => tab!.leading.then(() => tab!.role),
+  /** The leader this tab follows (`{id, version, commit, unresponsive}`), or null. */
+  leader: () => tab?.leader ?? null,
+  /** `tab.takeover()`: ask the leader to step down and steal the lock. */
+  takeover: () => tab?.takeover(),
+  /**
+   * Arm `block`: the release path must exist BEFORE the main thread freezes — a Worker
+   * does not start while the page busy-loops — so this awaits the worker's handshake.
+   * Needs cross-origin isolation (run.mjs serves `?coi=1` with COOP+COEP) for the
+   * SharedArrayBuffer flag it watches.
+   */
+  async armBlock(): Promise<string> {
+    if (typeof SharedArrayBuffer === 'undefined') return 'no-shared-array-buffer'
+    const flag = new Int32Array(new SharedArrayBuffer(4))
+    const source = `
+      let flag = null
+      onmessage = (event) => { flag = new Int32Array(event.data); postMessage('ready') }
+      new BroadcastChannel(${JSON.stringify(RELEASE_CHANNEL)}).onmessage = () => {
+        if (flag) Atomics.store(flag, 0, 1)
+      }`
+    releaseWorker = new Worker(URL.createObjectURL(new Blob([source], { type: 'text/javascript' })))
+    await new Promise<void>((resolve, reject) => {
+      releaseWorker!.onmessage = () => resolve()
+      releaseWorker!.onerror = (event) => reject(new Error(event.message))
+      releaseWorker!.postMessage(flag.buffer)
+    })
+    releaseFlag = flag
+    return 'armed'
+  },
+  /**
+   * A real main-thread block for up to `seconds` (as a frozen or bfcached page looks to the
+   * other tabs: no channel delivery, no pongs, the Web Lock stays held). Another tab's
+   * `releaseBlock` ends it early — `armBlock` must have armed it first.
+   */
+  block(seconds: number): string {
+    const flag = releaseFlag
+    if (!flag) return 'not-armed'
+    const until = Date.now() + seconds * 1000
+    while (Date.now() < until && Atomics.load(flag, 0) === 0) { /* frozen */ }
+    releaseWorker?.terminate()
+    releaseWorker = null
+    releaseFlag = null
+    return 'unblocked'
+  },
+  /** Ends another tab's `block` early (the broadcast reaches its block worker, not the page). */
+  releaseBlock: () => new BroadcastChannel(RELEASE_CHANNEL).postMessage('go'),
   /** A worker op (`storage.status`, `files.flush`, `localLanguage.load`, ...). */
   call: (name: string, args?: unknown) => (tab ? tab.call(name, args) : executor!.host.call(name, args)),
   rpc,

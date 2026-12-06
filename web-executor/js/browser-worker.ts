@@ -51,16 +51,39 @@ installBrotliShim(globalThis as never, async () => {
  * until it is gone; the browser lets go of it only when the Worker ended, and with it its OPFS
  * handles. The next leader's Worker waits for it here, so it never opens the pool while the
  * previous Worker still holds it, whatever the tab lock did.
+ *
+ * On a leader takeover (multitab.ts) the previous Worker's page may be frozen: it was asked to
+ * step down over its own BroadcastChannel, but if it did not close within `stealAfterMs` this
+ * Worker steals the storage lock and goes ahead anyway — the SAHPool's own ownership still
+ * keeps the old Worker the only writer until it ends (this one then falls back to the file
+ * store, so there are never two writers on the pool).
  */
-async function holdStorageLock(lockName: string): Promise<void> {
+async function holdStorageLock(lockName: string, stealAfterMs = 4000): Promise<void> {
   const locks = (globalThis as { navigator?: { locks?: { request: Function } } }).navigator?.locks
   if (!locks) return
-  await new Promise<void>((granted) => {
-    void locks.request(lockName, { mode: 'exclusive' }, () => {
-      granted()
+  let granted = false
+  let grant!: () => void
+  const got = new Promise<void>((resolve) => { grant = resolve })
+  const request = (steal: boolean, signal?: AbortSignal) => {
+    // `signal` and `steal` exclude each other (Web Locks): the steal request is unabortable.
+    const opts = steal ? { mode: 'exclusive', steal: true } : { mode: 'exclusive', signal }
+    void locks.request(lockName, opts, () => {
+      // The plain grant may have landed while the steal request queued: never hold two.
+      if (granted) return
+      granted = true
+      grant()
       return new Promise<never>(() => {})
-    })
-  })
+    }).catch(() => {})
+  }
+  const plain = new AbortController()
+  request(false, plain.signal)
+  const deadline = Date.now() + stealAfterMs
+  while (!granted && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50))
+  if (!granted) {
+    plain.abort()
+    request(true)
+  }
+  await got
 }
 
 // The agent file's path on the core's virtual fs (rust-executor `web::boot`'s
@@ -175,6 +198,20 @@ const served = serveCore(glue as unknown as WebExecutorCore, {
   },
   'executor.status': async () => JSON.parse(glue.executor_status()),
   'log.tail': async () => ({ lines: logTail.slice() }),
+})
+
+// The takeover path of multitab.ts: a follower that steals the tab lock posts 'stepdown' on
+// the executor's channel first. The page this Worker belongs to may be frozen — unable to run
+// its own stepdown — but this Worker's channel still delivers, so the store's writer gets out
+// of the way: it flushes, ends every connection and closes, letting go of the storage lock
+// and the OPFS handles. (The page must not pong back on this channel; the follower would
+// read it as the leader being alive.)
+const takeover = typeof BroadcastChannel === 'function' ? new BroadcastChannel(names.channel) : null
+let steppingDown = false
+takeover?.addEventListener('message', (event) => {
+  if (steppingDown || (event.data as { t?: string })?.t !== 'stepdown') return
+  steppingDown = true
+  void served.stop('the leader tab was taken over')
 })
 
 // A trap in a task of the core surfaces as an uncaught error or rejection of the Worker.
