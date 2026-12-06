@@ -50,6 +50,8 @@
 //! [`RestoreFlow::enrol`] retries it on the same flow, without the words typed again and
 //! without another rotation.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::link::{may_keep_master, OfferKind};
 use ad4m_identity_core::record::{DeviceEntry, DeviceKind, PrivateRecord};
@@ -58,7 +60,8 @@ use ad4m_identity_core::{Event, KelChain, KeyId};
 use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
-use crate::flows::link::LinkFlow;
+use crate::flows::link::{Claimed, LinkFlow};
+use crate::flows::master::unanswered;
 use crate::flows::revoke::{chain_head, check_since, publish_pending, unfinished, PendingRevoke};
 use crate::flows::rotate::{
     current_index, hand_over, keep, master_of, publish_rotation, recovery_key_of, ThisDevice,
@@ -131,6 +134,9 @@ pub struct RestoreFlow<'a, R: ExecutorRpc> {
     rotated: Option<u32>,
     /// The lock-out whose revoke is not published yet, after a published rotation.
     pending: Option<LockOut>,
+    /// The offer of this computer's link whose claim was accepted here and whose confirm did
+    /// not get through: a first-run executor accepts no other claim while its offer runs.
+    accepted: Mutex<Option<(LinkFlow<'a, R>, Claimed)>>,
 }
 
 /// A lock-out waiting for its revoke.
@@ -249,6 +255,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             record_error,
             rotated: None,
             pending: None,
+            accepted: Mutex::new(None),
         })
     }
 
@@ -316,6 +323,10 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         let scid = scid_of(&self.did)?;
         // The rotation unlinks the lock-out (those still valid at the head), so the log shows
         // them ended at the rotation and never sent the new master; the revoke follows.
+        // The custody the enrolment below may fill: a removal during the publish moves it on.
+        let before = self.vault.custody_epoch(&scid).ok();
+        // Each build is on a log that still lets this executor's key join.
+        let admit = |chain: &KelChain| own_key(chain, &status.device_key, &self.did).map(drop);
         let published = publish_rotation(
             self.executor,
             self.vault,
@@ -325,12 +336,14 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             lock_out,
             lock_out,
             Ending::revoking(since),
+            &admit,
             self.random,
         )
         .await?;
         let index = published.signer.index();
         self.rotated = Some(index);
         let revoke = PendingRevoke {
+            did: self.did.clone(),
             index,
             key_ids: lock_out.to_vec(),
         };
@@ -338,7 +351,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             revoke: revoke.clone(),
             tries: published.tries,
         });
-        self.lock_out_and_enrol(published.head, since, this_device)
+        self.lock_out_and_enrol(published.head, since, this_device, before)
             .await
             .map_err(|e| unfinished(&revoke, e))
     }
@@ -353,13 +366,17 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         since: Option<u64>,
         this_device: DeviceEntry,
     ) -> Result<Restored, ClientError> {
-        if self.pending.is_none() {
+        let Some(revoke) = self.pending.as_ref().map(|lock| lock.revoke.clone()) else {
             return Err(ClientError::Protocol(
                 "this restore has no lock-out waiting for its revoke".into(),
             ));
-        }
-        let head = chain_head(self.executor, &self.did).await?;
-        self.lock_out_and_enrol(head, since, this_device).await
+        };
+        let before = self.vault.custody_epoch(&scid_of(&self.did)?).ok();
+        let head = chain_head(self.executor, &self.did)
+            .await
+            .map_err(|e| unfinished(&revoke, e))?;
+        self.lock_out_and_enrol(head, since, this_device, before)
+            .await
     }
 
     /// Publishes the pending revoke (the new master, from the words, signs it), then enrols.
@@ -368,6 +385,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         head: SignedHead,
         since: Option<u64>,
         this_device: DeviceEntry,
+        before: Option<u64>,
     ) -> Result<Restored, ClientError> {
         let index = self.rotated.ok_or_else(|| {
             ClientError::Protocol("this restore has published no rotation yet".into())
@@ -396,7 +414,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         // The rotation and the revoke are public from here: what fails after them is reported,
         // not returned. The record write of the enrolment drops the revoked devices, and the
         // hand-over sends the new master to none of them.
-        let enrolled = self.enrol_excluding(this_device, &lock_out).await;
+        let enrolled = self.enrol_excluding(this_device, &lock_out, before).await;
         let revoked = lock_out
             .into_iter()
             .filter(|id| !revoked_before.iter().any(|(before, _)| before == id))
@@ -425,7 +443,8 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         if self.pending.is_some() {
             return Err(pending_revoke());
         }
-        self.enrol_excluding(this_device, &[]).await
+        let before = self.vault.custody_epoch(&scid_of(&self.did)?).ok();
+        self.enrol_excluding(this_device, &[], before).await
     }
 
     /// [`RestoreFlow::enrol`] that sends the new master to none of `exclude` (the lock-out).
@@ -433,6 +452,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         &self,
         this_device: DeviceEntry,
         exclude: &[KeyId],
+        before: Option<u64>,
     ) -> Result<Enrolled, ClientError> {
         let index = self.rotated.ok_or_else(|| {
             ClientError::Protocol("this restore has published no rotation yet".into())
@@ -445,7 +465,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             )));
         }
         // The new master is current in the log: the vault keeps it, or a later one ([`keep`]).
-        let (_, installed) = keep(self.vault, &scid, &self.seed, index)?;
+        let (_, installed) = keep(self.vault, &scid, &self.seed, index, before)?;
         let key_id = self
             .link_this(&this_device, master_of(&self.seed, index)?)
             .await?;
@@ -480,6 +500,12 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         })
     }
 
+    /// The slot for [`RestoreFlow::accepted`].
+    fn accepted_offer(&self) -> MutexGuard<'_, Option<(LinkFlow<'a, R>, Claimed)>> {
+        // Taken and put whole, so a panic elsewhere leaves nothing half-written.
+        self.accepted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// This executor's device key in the log: its id when the log lists it, else a link of
     /// it, with an offer bound to it that this executor claims and `master` (the new master,
     /// from the words: the vault is not unlocked) signs.
@@ -501,46 +527,63 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         if let Some(other) = status.did {
             return Err(ClientError::HasIdentity(other));
         }
-        let store_url = status
-            .store
-            .map(|s| s.url)
-            .ok_or_else(|| ClientError::Protocol("the executor has no identity store".into()))?;
-        let flow = LinkFlow::open_bound(
-            self.executor,
-            self.vault,
-            &self.did,
-            OfferKind::Device,
-            Some(&status.device_key),
-            None,
-            None,
-            Some(master),
-            &store_url,
-            self.clock,
-            self.random,
-        )
-        .await?;
-        // The restored device holds the new master: the claim says it may keep it, so the log
-        // lets it (`may_keep_master`): sent later rotations, a keeper, another copy.
-        let made = self
-            .executor
-            .claim_offer(&flow.offer_string(), Some(&this_device.name), true)
-            .await?;
-        let claimed = flow.wait_for_claim().await?;
-        if claimed.device_key != status.device_key {
-            return Err(ClientError::Protocol(
-                "the claim is not this executor's device key".into(),
-            ));
-        }
-        // A desktop's first claim is held until the person here accepts it, and the person here
-        // typed the 12 words. Accepted before the `add`, so the publish that spends the claim
-        // also binds the main agent and records the operator, in one write.
-        if made.needs_accept {
-            self.executor.accept_join(&made.offer_id).await?;
-        }
+        // An accepted offer an earlier enrol could not confirm is confirmed, while it runs:
+        // another one could not be accepted.
+        let held = self.accepted_offer().take();
+        let (flow, claimed, accepted) = match held.filter(|(flow, _)| !flow.expired()) {
+            Some((flow, claimed)) => (flow, claimed, true),
+            None => {
+                let store_url = status.store.map(|s| s.url).ok_or_else(|| {
+                    ClientError::Protocol("the executor has no identity store".into())
+                })?;
+                let flow = LinkFlow::open_bound(
+                    self.executor,
+                    self.vault,
+                    &self.did,
+                    OfferKind::Device,
+                    Some(&status.device_key),
+                    None,
+                    None,
+                    Some(master),
+                    &store_url,
+                    self.clock,
+                    self.random,
+                )
+                .await?;
+                // The restored device holds the new master: the claim says it may keep it, so
+                // the log lets it (`may_keep_master`): sent later rotations, a keeper,
+                // another copy.
+                let made = self
+                    .executor
+                    .claim_offer(&flow.offer_string(), Some(&this_device.name), true)
+                    .await?;
+                let claimed = flow.wait_for_claim().await?;
+                if claimed.device_key != status.device_key {
+                    return Err(ClientError::Protocol(
+                        "the claim is not this executor's device key".into(),
+                    ));
+                }
+                // A desktop's first claim is held until the person here accepts it, and the
+                // person here typed the 12 words. Accepted before the `add`, so the publish
+                // that spends the claim also binds the main agent and records the operator,
+                // in one write.
+                if made.needs_accept {
+                    self.executor.accept_join(&made.offer_id).await?;
+                }
+                (flow, claimed, made.needs_accept)
+            }
+        };
         // The link's own record write cannot open the record yet (the newest version is not
         // wrapped to this device); the restore writes it next with the recovery key.
-        let linked = flow.confirm(&claimed, this_device.clone(), false).await?;
-        Ok(linked.key_id)
+        match flow.confirm(&claimed, this_device.clone(), false).await {
+            Ok(linked) => Ok(linked.key_id),
+            Err(e) => {
+                if accepted && unanswered(&e) {
+                    *self.accepted_offer() = Some((flow, claimed));
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Publishes again the event at seq `added`, which listed this executor's key and which the

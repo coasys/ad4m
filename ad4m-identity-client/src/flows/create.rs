@@ -17,8 +17,12 @@
 //!    words alone opens it and shows the devices by name. It lists this device (`d1`) as
 //!    the surface names it, `holdsMaster: true` with `masterIndex` 0, and with the holder fact
 //!    of that custody, which the custody channel signs and master #0 proves while the words
-//!    are in hand. Only that proven fact counts the creator as a copy of master #0
-//!    (`remove_master` on another holder) and has a rotation elsewhere send it the new master.
+//!    are in hand. The proof is fenced by the custody epoch of this call's own store of master
+//!    #0, never one read after the publish, so a removal that reserved meanwhile gets no newer
+//!    proof over it. A `finish` of a kept incept stores master #0 again before its publish,
+//!    where the vault still keeps it (and no key where it does not). Only that proven fact
+//!    counts the creator as a copy of master #0 (`remove_master` on another holder) and has a
+//!    rotation elsewhere send it the new master.
 //!    When custody moved before the vault could keep that fact and it still keeps master #0, the
 //!    record lists this device as holding none.
 
@@ -27,13 +31,14 @@ use ad4m_identity_core::record::DeviceEntry;
 use ad4m_identity_core::words::{self, Seed, Words};
 use ad4m_identity_core::{DeviceKey, Event, KeyLife, Op};
 use ad4m_ldk::identity::SignedHead;
+use ed25519_dalek::SigningKey;
 
 use crate::executor::{ExecutorRpc, IdentityStatus, ViaExecutor};
 use crate::flows::master;
 use crate::flows::rotate::{master_of, recovery_key_of};
 use crate::record::{Change, Reader};
 use crate::secret::Secret;
-use crate::vault::Vault;
+use crate::vault::{Stored, Vault};
 use crate::{fold, ClientError, Clock, Random};
 
 /// What the surface shows at each step.
@@ -182,18 +187,18 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<Created, ClientError> {
-    let mut created = publish_from_seed(seed, executor, vault).await?;
+    let (mut created, installed) = publish_from_seed(seed, executor, vault).await?;
     // The first version installs the recovery key: a master-signed write (only the master
     // attests a recovery key), which master #0 signs. Master #0 also proves this device's
-    // holder fact, while the words are in hand. The `holdsMaster` mark is read from the vault
-    // after the publish and fenced by the custody epoch. The identity is public from here, so
-    // what fails is reported on the record; no mark is written without its fence.
+    // holder fact, while the words are in hand, for the custody this call stored and no later
+    // one. The `holdsMaster` mark is read from the vault after the publish. The identity is
+    // public from here, so what fails is reported on the record; no mark is written without
+    // its fence.
     let written = async {
-        let epoch = vault.custody_epoch(&created.scid)?;
         let kept = vault.master_index(&created.scid)?;
         let master = master_of(seed, 0)?;
         let mut unproven = None;
-        if kept == Some(0) {
+        if let (Some(epoch), Some(0)) = (installed, kept) {
             // Custody that moved on since keeps nothing, and the mark follows the vault.
             let proven = master::prove_custody(
                 executor,
@@ -238,12 +243,13 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     Ok(created)
 }
 
-/// Steps 3 to 5.
+/// Steps 3 to 5. Beside the identity, the custody epoch this call's store of master #0 moved to
+/// ([`install`]); `None` where it stored none.
 async fn publish_from_seed<R: ExecutorRpc>(
     seed: &Seed,
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
-) -> Result<Created, ClientError> {
+) -> Result<(Created, Option<u64>), ClientError> {
     let status = executor.status().await?;
     let master = words::master_key(seed, 0)?;
     let (next, _) = words::next_commitment(seed, 1)?;
@@ -260,7 +266,14 @@ async fn publish_from_seed<R: ExecutorRpc>(
                 &pending.scid,
             )));
         }
-        return publish_kept(executor, vault, &status, pending).await;
+        // The words are in hand again: master #0 is stored again, so this call proves custody
+        // it installed. Only over a kept #0: a removed key stays removed.
+        let installed = match vault.master_index(&pending.scid)? {
+            Some(0) => install(vault, &pending.scid, &master)?,
+            _ => None,
+        };
+        let created = publish_kept(executor, vault, &status, pending).await?;
+        return Ok((created, installed));
     }
     if let Some(did) = status.did {
         return Err(ClientError::HasIdentity(did));
@@ -278,9 +291,21 @@ async fn publish_from_seed<R: ExecutorRpc>(
         ));
     }
     // Custody first: nothing is public until the vault holds the master key and the incept.
-    vault.store_master(&cosigned.scid, 0, Secret::new(master.to_bytes()))?;
+    let installed = install(vault, &cosigned.scid, &master)?;
     vault.store_pending_incept(&cosigned)?;
-    publish_kept(executor, vault, &status, cosigned).await
+    let created = publish_kept(executor, vault, &status, cosigned).await?;
+    Ok((created, installed))
+}
+
+/// Stores `master` as master #0 of `scid`. The custody epoch the store moved to; `None` where
+/// the vault keeps a newer key.
+fn install(vault: &dyn Vault, scid: &str, master: &SigningKey) -> Result<Option<u64>, ClientError> {
+    Ok(
+        match vault.store_master(scid, 0, Secret::new(master.to_bytes()))? {
+            Stored::Stored { epoch } => Some(epoch),
+            Stored::AlreadyNewer { .. } => None,
+        },
+    )
 }
 
 /// Finishes a `create` whose publish failed or went unanswered: publishes the incept the vault

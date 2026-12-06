@@ -159,6 +159,7 @@ pub async fn revoke_and_rotate<R: ExecutorRpc>(
         return Ok(rotated);
     }
     let pending = PendingRevoke {
+        did: did.to_string(),
         index: rotated.index,
         key_ids,
     };
@@ -176,6 +177,8 @@ pub async fn revoke_and_rotate<R: ExecutorRpc>(
 /// master that rotation made current, which must sign it, and the keys to revoke.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingRevoke {
+    /// The identity: a master index and key ids repeat from one identity to the next.
+    pub did: String,
     pub index: u32,
     pub key_ids: Vec<KeyId>,
 }
@@ -186,7 +189,8 @@ pub struct PendingRevoke {
 /// before a key's add; `None` is the revoke's append time). No second rotation. Then the record
 /// is written without the revoked devices, as in [`revoke_and_rotate`].
 ///
-/// Refused before anything is published when `since` is later than now, when the words do not
+/// Refused before anything is published when `pending` is of another identity than `did`, when
+/// `since` is later than now, when the words do not
 /// derive the current master, and when that master is not `pending.index` (the log moved on:
 /// start a new [`revoke_and_rotate`]). A key revoked meanwhile is left out; with none left the
 /// head is answered. A log that does not read, and a failure of the revoke itself, are
@@ -221,6 +225,12 @@ pub(crate) async fn publish_pending<R: ExecutorRpc>(
     since: Option<u64>,
     clock: &dyn Clock,
 ) -> Result<(SignedHead, Vec<(KeyId, Option<u64>)>), ClientError> {
+    if pending.did != did {
+        return Err(ClientError::Protocol(format!(
+            "the pending revoke is of {}, not of {did}",
+            pending.did
+        )));
+    }
     check_since(since, clock)?;
     // The rotation is public: a log that does not read leaves its revoke pending.
     let chain = chain_of(executor, did)
