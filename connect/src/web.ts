@@ -279,6 +279,7 @@ export class Ad4mConnectElement extends LitElement {
       this.refreshBrowserStorage();
       void this.refreshAdamStatus();
     });
+    this.core.addEventListener('browserleaderchange', () => void this.refreshAdamStatus());
     this.core.addEventListener('browsersaveerror', () => this.requestUpdate());
     this.core.addEventListener('browserprogress', (e: any) => {
       this.browserProgress = e.detail as BrowserProgress;
@@ -833,6 +834,7 @@ export class Ad4mConnectElement extends LitElement {
                   .copyState=${this.adamCopyState}
                   @refresh=${this.refreshAdamStatus}
                   @copy=${this.copyAdamDiagnostics}
+                  @takeover=${() => this.core.takeoverBrowserTab()}
                 ></adam-status>
               ` : ''}
             </main>
