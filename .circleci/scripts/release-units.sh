@@ -27,6 +27,15 @@
 # executor rlib is not scanned when its `.rmeta` is present; the rmeta holds
 # the same dependency hashes.
 #
+# That closure is the target profile only. A build script and a proc-macro
+# link the host profile of the same crate (`opt-level` 0), which is a second
+# extra filename. The target rmeta does not name it, so a restore that omits
+# it makes `cargo test --release` compile the host graph, rerun every build
+# script, and compile the executor again. Fingerprint json records each
+# dependency as a u64. The unit file (`lib-*`, `build-script-build-*`) is
+# that u64, 16 hex digits, little-endian. `save` follows those edges and
+# packs the unit, its `deps/` artifacts and its `build/` directory.
+#
 # Fingerprints and build-script sidecars record this workdir's absolute path
 # (dep-info for `dapp/dist` and `ai-wind-tunnel`, `root-output`, `rerun-if-changed`).
 # Cargo does not rebase a path that is already absolute, so a unit restored on
@@ -162,7 +171,7 @@ collect() {
 # Prints every path that should be in the archive (the seeds included).
 add_registry_closure() {
   python3 - "$1" << 'PY'
-import os, re, sys
+import json, os, re, sys
 
 seeds_path = sys.argv[1]
 seeds = []
@@ -269,6 +278,143 @@ while queued:
             add_tree(fp_root, name, extras)
         for name in build_names or ():
             add_tree(build_root, name, extras)
+
+def unit_u64(path):
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return None
+    if len(data) != 16:
+        return None
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if any(c not in hexdigits for c in text):
+        return None
+    return int.from_bytes(bytes.fromhex(text), "little")
+
+def meta_of(dirname):
+    if len(dirname) >= 17 and dirname[-17] == "-" and all(c in hexdigits for c in dirname[-16:]):
+        return dirname[-16:]
+    return None
+
+by_u64 = {}
+if os.path.isdir(fp_root):
+    for name in os.listdir(fp_root):
+        directory = os.path.join(fp_root, name)
+        if not os.path.isdir(directory):
+            continue
+        try:
+            filenames = os.listdir(directory)
+        except OSError:
+            continue
+        for filename in filenames:
+            if filename.endswith(".json") or filename.startswith("dep-") or filename == "invoked.timestamp":
+                continue
+            digest = unit_u64(os.path.join(directory, filename))
+            if digest is not None:
+                by_u64.setdefault(digest, []).append(name)
+
+def add_hashed_name(root, name):
+    rel = os.path.join(root, name)
+    if root == deps:
+        if rel in seen or not os.path.isfile(rel):
+            return
+        seen.add(rel)
+        extras.append(rel)
+        if rel not in scanned and should_scan(rel):
+            scanned.add(rel)
+            queued.append(rel)
+    else:
+        add_tree(root, name, extras)
+
+def add_unit_dir(dirname):
+    add_tree(fp_root, dirname, extras)
+    digest = meta_of(dirname)
+    if digest is None:
+        return
+    for name in deps_by_hash.get(digest, ()):
+        add_hashed_name(deps, name)
+    for name in build_by_hash.get(digest, ()):
+        add_hashed_name(build_root, name)
+
+def drain_hashes():
+    global used_hash
+    while queued:
+        path = queued.pop()
+        try:
+            found = hashes_in(path)
+        except OSError as exc:
+            print(f"release-units: cannot read {path}: {exc}", file=sys.stderr)
+            continue
+        for digest in found:
+            if digest in seen_hash:
+                continue
+            seen_hash.add(digest)
+            names = deps_by_hash.get(digest)
+            fp_names = fp_by_hash.get(digest)
+            build_names = build_by_hash.get(digest)
+            if not names and not fp_names and not build_names:
+                continue
+            used_hash += 1
+            for name in names or ():
+                add_hashed_name(deps, name)
+            for name in fp_names or ():
+                add_tree(fp_root, name, extras)
+                # A host rmeta names further hashes. Their fingerprint json is
+                # not in `seen_dirs` until this pass records the directory.
+                seen_dirs.add(name)
+            for name in build_names or ():
+                add_tree(build_root, name, extras)
+
+# The loop above already drained `queued` once. Host units are reached from
+# fingerprint json, not from those bytes, and a host rmeta then names more
+# hashes. Alternate until neither pass adds a file.
+seen_dirs = set()
+for rel in list(seeds) + list(extras):
+    parts = rel.split("/")
+    if len(parts) >= 4 and parts[2] == ".fingerprint":
+        seen_dirs.add(parts[3])
+
+def walk_units():
+    pending = list(seen_dirs)
+    while pending:
+        dirname = pending.pop()
+        directory = os.path.join(fp_root, dirname)
+        if not os.path.isdir(directory):
+            continue
+        try:
+            filenames = os.listdir(directory)
+        except OSError:
+            continue
+        for filename in filenames:
+            if not filename.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(directory, filename), encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            for dep in data.get("deps") or []:
+                if not isinstance(dep, list) or len(dep) < 4 or not isinstance(dep[3], int):
+                    continue
+                for other in by_u64.get(dep[3], ()):
+                    if other in seen_dirs:
+                        continue
+                    seen_dirs.add(other)
+                    add_unit_dir(other)
+                    pending.append(other)
+
+for _ in range(10000):
+    before = len(extras)
+    dirs_before = len(seen_dirs)
+    drain_hashes()
+    walk_units()
+    if len(extras) == before and len(seen_dirs) == dirs_before and not queued:
+        break
+else:
+    raise SystemExit("release-units: host-graph walk did not finish")
 
 print(
     f"release-units: registry closure {len(extras)} files from {used_hash} hashes "

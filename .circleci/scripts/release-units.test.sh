@@ -70,6 +70,51 @@ echo OTHER > target/release/deps/libnot_selected.rlib
 touch -d '2019-01-01' target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib
 touch -d '2019-06-01' target/release/deps/libad4m_ldk.rlib
 
+# Host profile. The included serde unit's json names a build-script unit by
+# the little-endian u64 of its 16-hex unit file, and that unit names a host
+# serde the same way. The host rmeta then names another fingerprint, whose
+# json names a further rlib that contains no `-HASH` text. The byte scan
+# cannot see that rlib. An unrelated host rlib must stay out.
+python3 - << 'PY'
+import json
+from pathlib import Path
+
+def u64(text):
+    return int.from_bytes(bytes.fromhex(text), "little")
+
+def unit(directory, filename, text):
+    path = Path("target/release/.fingerprint") / directory
+    path.mkdir(parents=True, exist_ok=True)
+    (path / filename).write_bytes(text.encode("ascii"))
+
+unit("serde-1111111111111111", "build-script-build-script-build", "0011223344556677")
+unit("serde-2222222222222222", "lib-serde", "8899aabbccddeeff")
+unit("serde-5555555555555555", "lib-serde", "aabbccddeeff0011")
+parent = Path("target/release/.fingerprint/serde-abcdef0123456789")
+parent.mkdir(parents=True, exist_ok=True)
+(parent / "run-build-script-build-script-build.json").write_text(
+    json.dumps({"deps": [[1, "build_script_build", False, u64("0011223344556677")]]})
+)
+build = Path("target/release/.fingerprint/serde-1111111111111111")
+(build / "build-script-build-script-build.json").write_text(
+    json.dumps({"deps": [[2, "serde", False, u64("8899aabbccddeeff")]]})
+)
+hop = Path("target/release/.fingerprint/serde-4444444444444444")
+hop.mkdir(parents=True, exist_ok=True)
+(hop / "lib-serde.json").write_text(
+    json.dumps({"deps": [[3, "serde", False, u64("aabbccddeeff0011")]]})
+)
+Path("target/release/deps/libserde-2222222222222222.rlib").write_bytes(b"HOSTSERDE")
+Path("target/release/deps/libserde-2222222222222222.rmeta").write_bytes(
+    b"host-meta -4444444444444444\n"
+)
+Path("target/release/deps/libserde-5555555555555555.rlib").write_bytes(b"NOHASH5555")
+Path("target/release/deps/libserde-3333333333333333.rlib").write_bytes(b"OTHERHOST")
+out = Path("target/release/build/serde-1111111111111111")
+out.mkdir(parents=True, exist_ok=True)
+(out / "output").write_text("BSOUT")
+PY
+
 tar=$TMP/units.tar
 bash "$SCRIPT" save "$tar"
 
@@ -108,6 +153,14 @@ if grep -q '0123456789abcdef' "$TMP/list"; then
 fi
 if grep -q '9999999999999999' "$TMP/list"; then
   echo "an unrelated registry rlib was saved" >&2
+  exit 1
+fi
+grep -q 'libserde-2222222222222222.rlib' "$TMP/list"
+grep -q 'serde-1111111111111111/build-script-build-script-build' "$TMP/list"
+grep -q 'build/serde-1111111111111111/output' "$TMP/list"
+grep -q 'libserde-5555555555555555.rlib' "$TMP/list"
+if grep -q '3333333333333333' "$TMP/list"; then
+  echo "an unrelated host rlib was saved" >&2
   exit 1
 fi
 got=$(tar -xOf "$tar" release-units.root)
