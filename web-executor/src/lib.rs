@@ -233,6 +233,16 @@ pub fn register_language_loader(call: js_sys::Function) -> Result<(), JsValue> {
     rust_executor::language_host::register_language_loader(call).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Registers the page's boot-progress sink: `call(progressJson)` runs once
+/// per emitted update — the worker posts it to the host (Connect's boot
+/// view, follower tabs) while the same update goes to `boot-progress`
+/// watchers on the RPC sockets.
+#[wasm_bindgen]
+pub fn register_boot_progress(call: js_sys::Function) -> Result<(), JsValue> {
+    rust_executor::language_host::install::register_progress_sink(call)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
 /// Registers one language: `exports` are its flat export names
 /// (`expressionGet`, `perspectiveCommit`, ...); an unknown name throws. The
 /// synchronous host function a language callback may call mid-call; the JS

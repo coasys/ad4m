@@ -64,6 +64,7 @@ const queue = (event: MessageEvent) => queued.push(event)
 scope.addEventListener('message', queue)
 
 try {
+  scope.postMessage({ op: 'progress', progress: { phase: 'wasm' } })
   await init({ module_or_path: assets.url(EXECUTOR_WASM_FILE, () => new URL(EXECUTOR_WASM_FILE, import.meta.url)) })
 } catch (error) {
   scope.postMessage({ op: 'dead', reason: `web executor did not load: ${String((error as Error)?.message ?? error)}`.slice(0, 120) })

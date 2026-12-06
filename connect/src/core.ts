@@ -100,6 +100,8 @@ export default class Ad4mConnect extends EventTarget {
 
   /** The in-tab executor, once "Run ADAM in this browser" started it. */
   browserTab?: BrowserTab;
+  /** Its latest boot-progress update, for the "Starting ADAM" view and apps that ask. */
+  browserProgress: import('./browserExecutor').BrowserProgress | null = null;
   /** Its agent: `initialized` false means the user must create one first. */
   browserAgent: { initialized: boolean; did?: string } | null = null;
   /** Set when the new in-tab agent could not be written to the browser's storage. */
@@ -478,6 +480,13 @@ export default class Ad4mConnect extends EventTarget {
       removeLocal('ad4m-token');
       this.adoptClient(new Ad4mClient(window.location.origin, '', { webSocketImpl: tab.WorkerSocket }));
       this.browserBootFailed = this.watchBrowserBoot(tab);
+      // Boot progress: the Worker's own messages on this tab, or the leader's relayed ones.
+      this.browserProgress = tab.progress ?? null;
+      tab.onProgress = (update) => {
+        if (this.browserTab !== tab) return;
+        this.browserProgress = update;
+        this.dispatchEvent(new CustomEvent('browserprogress', { detail: update }));
+      };
       tab.onRoleChange = (role) => {
         if (this.browserTab !== tab) return;
         this.dispatchEvent(new CustomEvent('browserrolechange', { detail: role }));
@@ -577,10 +586,12 @@ export default class Ad4mConnect extends EventTarget {
   /** Stop this tab's part of the in-tab executor; the stored choice stays. */
   private leaveBrowserTab(): void {
     this.browserAgent = null;
+    this.browserProgress = null;
     this.releaseBrowserStatus?.();
     this.releaseBrowserStatus = undefined;
     if (!this.browserTab) return;
     this.browserTab.onRoleChange = null;
+    this.browserTab.onProgress = null;
     if (this.ad4mClient) {
       this.ad4mClient.close?.();
       this.ad4mClient = undefined;

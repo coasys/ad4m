@@ -92,10 +92,31 @@ export function resolveSeedUrl(
   return source.kind === 'dir' ? new URL('mainnet_seed.json', source.url) : null;
 }
 
+/**
+ * One boot-progress update of the in-tab executor (web-executor's `BootProgress`; the
+ * `boot-progress` RPC event carries the same payload): `phase` walks
+ * wasm → files → storage → boot → ready, then `languages` — one update per language
+ * install — until `done`. `index`/`total` is the seed's "n of m" plan; `pending` the
+ * addresses still installing; `error` a failed step's reason.
+ */
+export interface BrowserProgress {
+  phase: string;
+  language?: string;
+  status?: string;
+  index?: number;
+  total?: number;
+  pending?: string[];
+  error?: string;
+}
+
 /** The part of `web-executor/js/multitab.ts`'s `Tab` Connect uses. */
 export interface BrowserTab {
   WorkerSocket: new (url: string, protocols?: string | string[]) => WebSocket;
   readonly role: 'follower' | 'leader' | 'closed';
+  /** The leader's latest boot-progress update, or null before the first. */
+  readonly progress?: BrowserProgress | null;
+  /** Runs on every boot-progress update of the current leader. */
+  onProgress?: ((progress: BrowserProgress) => void) | null;
   /**
    * Resolves once this tab leads and its Worker booted; rejects when that boot failed (missing
    * Wasm, CSP, a store that would not open). A healthy follower never settles it.

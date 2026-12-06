@@ -12,7 +12,8 @@ JS calls and sends the core's `log` records to the console.
   test); `on_panic(callback)` (the panic message, before the module aborts); `panic_for_test`;
   the language host channel: `register_language_host(call)` (the page's host, once),
   `register_language_loader(call)` (the install path's loader — `local-language.ts`'s
-  `loadFetchedLanguage`), `registerLanguage(address, exports)` and
+  `loadFetchedLanguage`), `register_boot_progress(call)` (the boot's `boot-progress`
+  events, replayed from the latest), `registerLanguage(address, exports)` and
   `isLanguageRegistered(address)` (synchronous host functions a language callback may
   re-enter mid-call).
 - `js/` (erasable TypeScript: Node runs it as it is; a bundler builds the browser side):
@@ -41,8 +42,10 @@ JS calls and sends the core's `log` records to the console.
   gives a store language its shared dir). `languageLanguageBundle` is the trust root,
   evaluated directly at the system-language load and never fetched; the seed's system
   addresses (`agentLanguage`, `neighbourhoodLanguage`, `perspectiveLanguage`) and
-  `knownLinkLanguages` install by address through it at boot. `agent.generate` waits out
-  the system load; `languageLanguageOnly` scopes it to the language language alone. A boot
+  `knownLinkLanguages` install by address through it at boot, in the background, each on
+  its own install record — `agent.generate`/`unlock` do not wait on the load; a call that
+  needs one language waits on that language's record (`wait_language_ready`, timed).
+  `languageLanguageOnly` scopes it to the language language alone. A boot
   with no seed: no system languages, and install-by-address errors when asked.
 - The web RPC surface (`rust-executor/src/api/mod_wasm.rs`): `agent.*`, `perspective.*`,
   `language.get` (the only `language.*`: install-by-address — `languages_ws` points at
