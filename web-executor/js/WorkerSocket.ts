@@ -9,7 +9,7 @@
 // (decision 6). As a real socket, it opens on a later task (the client sets its handlers
 // first), and closes on a later task too.
 
-import { CLOSE_DEAD, type FromWorker, type ToWorker } from './protocol.ts'
+import { CLOSE_DEAD, type BootProgress, type FromWorker, type ToWorker } from './protocol.ts'
 
 type Listener = (event: any) => void
 
@@ -41,6 +41,10 @@ export class WorkerHost implements SocketBackend {
   readonly ready: Promise<void>
   /** A WebSocket class whose sockets are connections to this Worker's core. */
   readonly WorkerSocket: new (url: string, protocols?: string | string[]) => WebSocket
+  /** The latest boot-progress update the Worker posted, or null before the first. */
+  progress: BootProgress | null = null
+  /** Runs on every boot-progress update (assign, or pass at start). */
+  onProgress: ((progress: BootProgress) => void) | null = null
 
   #post: (message: ToWorker) => void
   #sockets = new Map<number, SocketEnd>()
@@ -75,6 +79,11 @@ export class WorkerHost implements SocketBackend {
   receive(message: FromWorker): void {
     switch (message.op) {
       case 'ready': this.#readyHooks.resolve(); break
+      case 'progress': {
+        this.progress = message.progress
+        try { this.onProgress?.(message.progress) } catch {}
+        break
+      }
       case 'frame': this.#sockets.get(message.cid)?.deliver(message.text); break
       case 'closed': this.#sockets.get(message.cid)?.ended(message.code, message.reason, true); break
       case 'dead': this.died(message.reason); break

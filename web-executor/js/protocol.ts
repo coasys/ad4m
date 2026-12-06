@@ -16,11 +16,31 @@
 //                                    `id` matches its `reply`
 // Worker -> host:
 //   {op: 'ready'}                    the core booted
+//   {op: 'progress', progress}       where boot stands (BootProgress); the core's
+//                                    `boot-progress` RPC event carries the same payload
 //   {op: 'frame', cid, text}         one frame the core sent on `cid` (reply, pong, event)
 //   {op: 'closed', cid, code, reason} the core ended `cid`
 //   {op: 'dead', reason}             the core cannot go on (a panic, a failed boot): every
 //                                    socket is closed, and none opens any more
 //   {op: 'reply', id, ok, result|error} the answer of a `call` op
+
+/**
+ * Where boot stands: `phase` walks wasm -> files -> storage -> boot -> ready, then
+ * `languages` — one update per language install, `status` 'installing' | 'loaded' |
+ * 'failed', the address in `language`, and for a language the seed's plan names the
+ * `index`/`total` ("n of m") — until `done`. `pending` lists the addresses still
+ * installing; `error` carries a failed step's reason. The same payload is the
+ * `boot-progress` RPC event (core's generated `BootProgressEvent`).
+ */
+export interface BootProgress {
+  phase: 'wasm' | 'files' | 'storage' | 'boot' | 'ready' | 'languages' | 'done'
+  language?: string
+  status?: 'installing' | 'loaded' | 'failed'
+  index?: number
+  total?: number
+  pending?: string[]
+  error?: string
+}
 
 export type ToWorker =
   | { op: 'boot'; config: string; logLevel?: string; testFixture?: boolean }
@@ -32,6 +52,7 @@ export type ToWorker =
 
 export type FromWorker =
   | { op: 'ready' }
+  | { op: 'progress'; progress: BootProgress }
   | { op: 'frame'; cid: number; text: string }
   | { op: 'closed'; cid: number; code: number; reason: string }
   | { op: 'dead'; reason: string }

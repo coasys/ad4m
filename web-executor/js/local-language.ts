@@ -306,8 +306,12 @@ export async function loadFetchedLanguage(
     try {
         const module = (await importSource(rewritten)) as LanguageModule & HostedLanguage
         // Registering before `init` runs is what makes a diff emitted
-        // during `init` routable.
+        // during `init` routable. A loop step between the import and `init`
+        // keeps an install's synchronous stretches off the worker's message
+        // loop for longer than one task — queued RPC frames and the other
+        // installs' steps run in between.
         languageHost.register(address, module)
+        await new Promise((resolve) => setTimeout(resolve, 0))
         try {
             await module.init?.()
         } catch (error) {
