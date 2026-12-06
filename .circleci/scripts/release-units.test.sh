@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # release-units.sh against a fake target/: the newest non-test unit is saved,
 # an older rlib and a cfg(test) unit are not, and restore moves mtimes forward.
+# Fixtures that have no start marker set RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER.
+# Without that opt-out, save refuses and writes no archive.
 # No Rust build. Run: bash .circleci/scripts/release-units.test.sh
 set -euo pipefail
 
@@ -8,6 +10,11 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SCRIPT="$ROOT/.circleci/scripts/release-units.sh"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+
+# The caller's marker must not change these fixtures. The opt-out is what
+# lets a fixture with no marker save. A positive marker still filters.
+unset RELEASE_UNITS_SINCE
+export RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER=1
 
 cd "$TMP"
 mkdir -p target/release/.fingerprint target/release/deps target/release/build target/release/examples
@@ -362,6 +369,100 @@ if grep -q '1111111111111111' "$TMP/marked.list"; then
 fi
 if grep -q '2222222222222222' "$TMP/marked.list"; then
   echo "a pre-marker slot nothing links was saved" >&2
+  exit 1
+fi
+
+# No positive marker: save fails and does not publish an archive. The opt-out
+# above is what the other fixtures use. A unit is present, so the old
+# newest-slot path would have written a tar.
+nomark=$TMP/nomark
+mkdir -p "$nomark/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$nomark/target/release/deps"
+echo NEW > "$nomark/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor"
+echo NEWRLIB > "$nomark/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+out=$TMP/nomark.tar
+rm -f "$out"
+: > "$TMP/nomark.err"
+if ( cd "$nomark" && env -u RELEASE_UNITS_SINCE -u RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER \
+     bash "$SCRIPT" save "$out" ) >"$TMP/nomark.out" 2>>"$TMP/nomark.err"; then
+  echo "save with no marker exited 0" >&2
+  exit 1
+fi
+if [ -e "$out" ]; then
+  echo "save with no marker wrote $out" >&2
+  exit 1
+fi
+if compgen -G "$TMP/release-units.tar.*" > /dev/null; then
+  echo "save with no marker left a partial archive" >&2
+  exit 1
+fi
+if ! grep -q 'positive start marker' "$TMP/nomark.err"; then
+  echo "save with no marker did not name the missing marker" >&2
+  cat "$TMP/nomark.err" >&2
+  exit 1
+fi
+for bad in 0 -1; do
+  if ( cd "$nomark" && env -u RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER \
+       RELEASE_UNITS_SINCE="$bad" bash "$SCRIPT" save "$out" ) \
+       >"$TMP/nomark.out" 2>>"$TMP/nomark.err"; then
+    echo "save with RELEASE_UNITS_SINCE=$bad exited 0" >&2
+    exit 1
+  fi
+  if [ -e "$out" ]; then
+    echo "save with RELEASE_UNITS_SINCE=$bad wrote $out" >&2
+    exit 1
+  fi
+done
+
+# Same whole second as the marker. The unit from earlier in that second, and
+# one stamped at the marker itself, stay out. The unit from later in that
+# second is archived. Whole-second mtimes cannot tell these apart.
+same=$TMP/same-second
+mkdir -p "$same/target/release/.fingerprint/ad4m-identity-core-1111111111111111" \
+  "$same/target/release/.fingerprint/ad4m-literal-cccccccccccccccc" \
+  "$same/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$same/target/release/deps"
+echo EARLY > "$same/target/release/.fingerprint/ad4m-identity-core-1111111111111111/lib-ad4m_identity_core"
+echo EXACT > "$same/target/release/.fingerprint/ad4m-literal-cccccccccccccccc/lib-ad4m_literal"
+echo LATE > "$same/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor"
+echo LATEBIN > "$same/target/release/ad4m-executor"
+echo EARLYRLIB > "$same/target/release/deps/libad4m_identity_core-1111111111111111.rlib"
+echo LATERLIB > "$same/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+touch -d '2020-01-01 00:00:00.100000000' \
+  "$same/target/release/.fingerprint/ad4m-identity-core-1111111111111111/lib-ad4m_identity_core" \
+  "$same/target/release/deps/libad4m_identity_core-1111111111111111.rlib"
+touch -d '2020-01-01 00:00:00.500000000' \
+  "$same/target/release/.release-units-since" \
+  "$same/target/release/.fingerprint/ad4m-literal-cccccccccccccccc/lib-ad4m_literal"
+touch -d '2020-01-01 00:00:00.900000000' \
+  "$same/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor" \
+  "$same/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib" \
+  "$same/target/release/ad4m-executor"
+( cd "$same" && env -u RELEASE_UNITS_SINCE bash "$SCRIPT" save "$TMP/same.tar" )
+tar -tf "$TMP/same.tar" > "$TMP/same.list"
+grep -q 'bbbbbbbbbbbbbbbb' "$TMP/same.list"
+grep -q 'target/release/ad4m-executor$' "$TMP/same.list"
+if grep -q '1111111111111111' "$TMP/same.list"; then
+  echo "a unit from earlier in the marker second was saved" >&2
+  exit 1
+fi
+if grep -q 'cccccccccccccccc' "$TMP/same.list"; then
+  echo "a unit stamped at the marker instant was saved" >&2
+  exit 1
+fi
+
+# The env var carries the same sub-second instant and wins over the file.
+frac=$(LC_ALL=C stat -c %.Y "$same/target/release/.release-units-since")
+( cd "$same" && RELEASE_UNITS_SINCE="$frac" bash "$SCRIPT" save "$TMP/same-env.tar" )
+tar -tf "$TMP/same-env.tar" > "$TMP/same-env.list"
+grep -q 'bbbbbbbbbbbbbbbb' "$TMP/same-env.list"
+grep -q 'target/release/ad4m-executor$' "$TMP/same-env.list"
+if grep -q '1111111111111111' "$TMP/same-env.list"; then
+  echo "RELEASE_UNITS_SINCE let a unit from earlier in its second through" >&2
+  exit 1
+fi
+if grep -q 'cccccccccccccccc' "$TMP/same-env.list"; then
+  echo "RELEASE_UNITS_SINCE kept a unit stamped at the marker instant" >&2
   exit 1
 fi
 

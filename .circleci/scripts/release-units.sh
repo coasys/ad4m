@@ -62,11 +62,16 @@
 # here, so leaving the stamp off would mark every path crate dirty: the
 # test job checks out before it restores. `build` writes
 # `target/release/.release-units-since` before it compiles (and
-# `RELEASE_UNITS_SINCE`, the same instant, for a later step). `save` ignores
-# unit files older than that marker. The dependency closure still packs
-# older files those units link, including an rlib this build reused and the
-# registry crates it names, so an incremental build does not make the test
-# job recompile them. With no marker, `save` keeps the newest-slot choice.
+# `RELEASE_UNITS_SINCE`, that same instant at sub-second precision, for a
+# later step). `save` keeps a unit file only when `find -newer` says it is
+# strictly newer than that marker, so a unit from earlier in the marker's
+# second is not archived. The dependency closure still packs older files
+# those units link, including an rlib this build reused and the registry
+# crates it names, so an incremental build does not make the test job
+# recompile them. With no positive marker, `save` exits 1 and writes no
+# archive. Newest-slot selection is how a warm runner's other feature set
+# was archived. `RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER=1` is the test-only
+# opt-out for fixtures that have no marker. CI does not set it.
 #
 # A missing archive fails the job. Building from scratch here would compile
 # the release executor a second time, which is what this split exists to stop,
@@ -102,20 +107,76 @@ is_unit_file() {
   esac
 }
 
+# Set by prepare_marker. marker_tmp is the temp file for RELEASE_UNITS_SINCE.
+# It is never the workdir's marker file.
+marker_file=
+marker_tmp=
+
+# A positive epoch instant: digits, one optional fraction, not zero.
+positive_timestamp() {
+  local s=${1:-} digits
+  [[ "$s" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+  digits=${s//./}
+  [[ "$digits" =~ [^0] ]]
+}
+
+# RELEASE_UNITS_SINCE wins over the file: a retried build step keeps the
+# instant the job first recorded, instead of moving the marker past units
+# that compile already wrote. The value is sub-second (`stat -c %.Y`).
+# Empty marker_file means the test-only opt-out, and newest-slot selection.
+prepare_marker() {
+  local raw=""
+  if [ -n "$marker_tmp" ]; then
+    rm -f "$marker_tmp"
+    marker_tmp=
+  fi
+  marker_file=
+  if [ -n "${RELEASE_UNITS_SINCE:-}" ]; then
+    raw=$RELEASE_UNITS_SINCE
+  elif [ -f target/release/.release-units-since ]; then
+    marker_file=target/release/.release-units-since
+    raw=$(LC_ALL=C stat -c %.Y "$marker_file")
+  fi
+  if ! positive_timestamp "$raw"; then
+    marker_file=
+    if [ "${RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER:-}" = 1 ]; then
+      echo "release-units: RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER=1, no positive start marker; keeping the newest slot" >&2
+      return 0
+    fi
+    echo "release-units: refusing to save without a positive start marker (target/release/.release-units-since or RELEASE_UNITS_SINCE)" >&2
+    return 1
+  fi
+  if [ -n "${RELEASE_UNITS_SINCE:-}" ]; then
+    marker_tmp=$(mktemp)
+    if ! touch -d "@${raw}" "$marker_tmp"; then
+      rm -f "$marker_tmp"
+      marker_tmp=
+      marker_file=
+      echo "release-units: cannot apply start marker ${raw}" >&2
+      return 1
+    fi
+    marker_file=$marker_tmp
+  fi
+}
+
+# Strictly newer than the start marker. No marker: the test opt-out, every file counts.
+unit_is_current() {
+  [ -z "$marker_file" ] && return 0
+  [ -n "$(find "$1" -prune -newer "$marker_file" -print -quit)" ]
+}
+
+# $1 > $2. Both are `stat -c %.Y` (seconds with a fraction).
+ts_gt() {
+  LC_ALL=C awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'
+}
+
 # Newest fingerprint directory of each non-test unit, then the deps and build
 # outputs named with that directory's hash.
 collect() {
   local pkg dir base hash name slot mtime prev_m
-  local since=0 skipped=0
+  local skipped=0
   local fp=target/release/.fingerprint
-  # RELEASE_UNITS_SINCE wins over the file: a retried build step keeps the
-  # instant the job first recorded, instead of moving the marker past units
-  # that compile already wrote.
-  if [ -n "${RELEASE_UNITS_SINCE:-}" ]; then
-    since=$RELEASE_UNITS_SINCE
-  elif [ -f target/release/.release-units-since ]; then
-    since=$(stat -c %Y target/release/.release-units-since)
-  fi
+  prepare_marker || return 1
   declare -A newest_m newest_dir
   for pkg in "${packages[@]}"; do
     for dir in "$fp/$pkg"-*; do
@@ -130,16 +191,17 @@ collect() {
         # The unit file's mtime, not the directory's. Rewriting a unit in
         # place does not change the directory mtime, and a directory created
         # later for an older feature set would otherwise win.
-        mtime=$(stat -c %Y "$slot")
-        # Older than the marker means this build did not write it. The newest
-        # such slot is how a warm runner's other feature set gets archived.
-        if [ "$since" -gt 0 ] && [ "$mtime" -lt "$since" ]; then
+        # Not strictly newer than the marker means this build did not write
+        # it. Whole-second mtime would let a unit from earlier in the
+        # marker's second through; find -newer keeps the fraction.
+        if ! unit_is_current "$slot"; then
           skipped=$((skipped + 1))
           continue
         fi
+        mtime=$(LC_ALL=C stat -c %.Y "$slot")
         slot=$(basename "$slot")
         prev_m=${newest_m[$pkg:$slot]:-}
-        if [[ -z "$prev_m" || "$mtime" -gt "$prev_m" ]]; then
+        if [[ -z "$prev_m" ]] || ts_gt "$mtime" "$prev_m"; then
           newest_m[$pkg:$slot]=$mtime
           newest_dir[$pkg:$slot]=$dir
         fi
@@ -193,22 +255,20 @@ collect() {
     esac
   done
 
-  if [ "$since" -gt 0 ]; then
-    echo "release-units: start marker $since, skipped $skipped unit files older than it" >&2
+  if [ -n "$marker_file" ]; then
+    echo "release-units: start marker $(LC_ALL=C stat -c %.Y "$marker_file"), skipped $skipped unit files not newer than it" >&2
   fi
 
-  local bin bin_m
+  local bin
   for bin in ad4m ad4m-executor identity-store examples/holder; do
-    if [ -e "target/release/$bin" ]; then
-      if [ "$since" -gt 0 ]; then
-        bin_m=$(stat -c %Y "target/release/$bin")
-        if [ "$bin_m" -lt "$since" ]; then
-          continue
-        fi
-      fi
+    if [ -e "target/release/$bin" ] && unit_is_current "target/release/$bin"; then
       echo "target/release/$bin"
     fi
   done
+  if [ -n "$marker_tmp" ]; then
+    rm -f "$marker_tmp"
+    marker_tmp=
+  fi
 }
 
 # Append the registry closure of the path-crate artifacts listed in $1.
@@ -486,8 +546,19 @@ save() {
   local dest=$1 list seeds
   list=$(mktemp)
   seeds=$(mktemp)
-  # shellcheck disable=SC2312
-  collect > "$seeds"
+  # A missing marker fails here, before the archive is created.
+  if ! collect > "$seeds"; then
+    rm -f "$seeds" "$list"
+    if [ -n "$marker_tmp" ]; then
+      rm -f "$marker_tmp"
+      marker_tmp=
+    fi
+    exit 1
+  fi
+  if [ -n "$marker_tmp" ]; then
+    rm -f "$marker_tmp"
+    marker_tmp=
+  fi
   add_registry_closure "$seeds" | sort -u > "$list"
   rm -f "$seeds"
   if [ ! -s "$list" ]; then
