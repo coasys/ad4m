@@ -130,6 +130,39 @@ enum Domain {
     },
 }
 
+/// The capability token for `domain`. `--admin-credential` wins, then
+/// `--no-capability`. `lock`, `unlock`, and `generate` send a stored token
+/// when there is one, and an empty token when there is not.
+fn command_token(
+    domain: &Domain,
+    admin_credential: Option<&str>,
+    no_capability: bool,
+    stored: Option<&str>,
+    loopback: bool,
+    executor_url: &str,
+) -> Result<String> {
+    if let Some(admin_credential) = admin_credential {
+        return Ok(admin_credential.to_string());
+    }
+    if no_capability {
+        return Ok(String::new());
+    }
+    match domain {
+        Domain::Log | Domain::Login { .. } => Ok(String::new()),
+        Domain::Agent {
+            command:
+                AgentFunctions::Lock | AgentFunctions::Unlock { .. } | AgentFunctions::Generate { .. },
+        } => Ok(stored.unwrap_or("").to_string()),
+        _ => match stored {
+            Some(token) => Ok(token.to_string()),
+            None if loopback => Ok(String::new()),
+            None => {
+                bail!("No token stored for {executor_url}. Run `ad4m login {executor_url}`.")
+            }
+        },
+    }
+}
+
 async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<Ad4mClient> {
     let executor_url = normalize_base_url(&if let Some(custom_url) = args.executor_url.clone() {
         custom_url
@@ -141,29 +174,23 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<Ad4mClient> 
     // same function. Every command, including `tui`, comes through here.
     login::credential_transport(&executor_url, args.allow_insecure_remote)?;
 
-    let cap_token = if let Some(admin_credential) = &args.admin_credential {
-        admin_credential.clone()
-    } else if args.no_capability {
-        String::new()
+    // `log` and `login` must not read the store: `stored_token` adopts and writes.
+    let stored = if args.admin_credential.is_some() || args.no_capability {
+        None
     } else {
         match domain {
-            Domain::Log => String::new(),
-            Domain::Agent {
-                command:
-                    AgentFunctions::Lock
-                    | AgentFunctions::Unlock { .. }
-                    | AgentFunctions::Generate { .. },
-            } => String::new(),
-            Domain::Login { .. } => String::new(),
-            _ => match login::stored_token(&executor_url)? {
-                Some(token) => token,
-                None if login::is_loopback(&executor_url) => String::new(),
-                None => {
-                    bail!("No token stored for {executor_url}. Run `ad4m login {executor_url}`.")
-                }
-            },
+            Domain::Log | Domain::Login { .. } => None,
+            _ => login::stored_token(&executor_url)?,
         }
     };
+    let cap_token = command_token(
+        domain,
+        args.admin_credential.as_deref(),
+        args.no_capability,
+        stored.as_deref(),
+        login::is_loopback(&executor_url),
+        &executor_url,
+    )?;
 
     let ad4m_client = Ad4mClient::connect(executor_url.clone(), cap_token)
         .await
@@ -214,6 +241,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod client_transport_tests {
     use super::*;
+    use crate::agent::AgentFunctions;
     use crate::login::transport_probe;
     use crate::runtime::RuntimeFunctions;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -429,5 +457,63 @@ mod client_transport_tests {
         }
         let app = ClapApp::try_parse_from(["ad4m", "runtime", "info"]).unwrap();
         assert!(!app.allow_insecure_remote);
+    }
+
+    #[test]
+    fn lock_unlock_and_generate_send_a_stored_token() {
+        let url = "https://remote.example:12000";
+        let stored = Some("session-token");
+        let commands = [
+            AgentFunctions::Lock,
+            AgentFunctions::Unlock {
+                passphrase: None,
+                holochain: None,
+            },
+            AgentFunctions::Generate { passphrase: None },
+        ];
+        for command in commands {
+            let token =
+                command_token(&Domain::Agent { command }, None, false, stored, false, url).unwrap();
+            assert_eq!(token, "session-token", "a stored token must be sent");
+        }
+        let empty = command_token(
+            &Domain::Agent {
+                command: AgentFunctions::Lock,
+            },
+            None,
+            false,
+            None,
+            false,
+            url,
+        )
+        .unwrap();
+        assert_eq!(empty, "", "no stored token stays an empty token");
+        let admin = command_token(
+            &Domain::Agent {
+                command: AgentFunctions::Lock,
+            },
+            Some("admin-credential"),
+            false,
+            stored,
+            false,
+            url,
+        )
+        .unwrap();
+        assert_eq!(admin, "admin-credential");
+        let err = command_token(
+            &Domain::Runtime {
+                command: RuntimeFunctions::Info,
+            },
+            None,
+            false,
+            None,
+            false,
+            url,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("No token stored"),
+            "a remote command with no token still refuses: {err}"
+        );
     }
 }

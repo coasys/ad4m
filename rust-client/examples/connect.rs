@@ -104,9 +104,7 @@ impl ConnectPrompts for TermPrompts {
                 println!("Waiting for the code emailed to {email}…")
             }
             ConnectStatus::CodeRejected => {
-                println!(
-                    "That code did not take. Type another code, or type resend to email a new one."
-                )
+                println!("That code did not take. Type another code.")
             }
             ConnectStatus::RequestExpired => {
                 println!("The request expired; asking again…")
