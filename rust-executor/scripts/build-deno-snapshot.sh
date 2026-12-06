@@ -15,6 +15,13 @@
 # panics at startup.
 #
 #   FORCE_DENO_SNAPSHOT=1   build even when the stamp matches.
+#   SNAPSHOT_NO_BUILD=1     do not compile. A stamp hit or a cache hit still
+#                           exits 0. Anything that would compile exits 2 and
+#                           writes nothing (no stamp): clippy uses that so a
+#                           miss cannot compile the release executor while
+#                           `build` is compiling it. The caller may write
+#                           compile-only stubs; it must not write a stamp,
+#                           or the next real build would embed the stubs.
 #   CI_ARTIFACT_DIR=<dir>   also keep and reuse the outputs in
 #                           <dir>/deno-snapshot/<hash>/ (host-wide CI cache).
 #                           Each entry has a `digest` file; an entry without
@@ -138,6 +145,12 @@ if [[ "${FORCE_DENO_SNAPSHOT:-}" != 1 ]]; then
 fi
 
 # A stamp left from a run that failed half-way would vouch for mixed outputs.
+# Leave it in place when not compiling: the outputs are unchanged, and a
+# stamp that still matches them is telling the truth.
+if [[ "${SNAPSHOT_NO_BUILD:-}" == 1 ]]; then
+  echo "Deno snapshot is not cached; SNAPSHOT_NO_BUILD=1, not compiling"
+  exit 2
+fi
 rm -f "$stamp"
 cargo run --release --features generate_snapshot --bin generate_snapshot
 sum=$(digest .)

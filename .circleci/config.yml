@@ -28,14 +28,16 @@ references:
   ad4m_image: &ad4m_image coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
 
 # Self-hosted machine runners on marvin (AMD Ryzen 9 9950X, 60GB RAM, Ubuntu 25.04), two pools:
-# - coasys/marvin: every job that compiles Rust (build, clippy, rust-tests) and llm-e2e
-#   (local Ollama). Few runners, each with a warm ~28GB target/ cache.
+# - coasys/marvin: every job that compiles Rust (build, clippy, rust-tests,
+#   rust-crate-tests) and llm-e2e (local Ollama). Few runners, each with a warm
+#   ~28GB target/ cache.
 # - coasys/marvin-light: every job that compiles no Rust. These jobs restore the stashed
 #   binaries (integration tests, CLI, publish-executor), run Node only (js-unit-tests,
 #   plugin) or only parse Rust (fmt). More runners, with small working dirs.
-# Only `build` gates the integration tests. clippy, rust-tests and publish-executor start
-# after it and run next to the integration tests. fmt, js-unit-tests and plugin-ad4m-tests
-# start at once.
+# `clippy` starts with the pipeline and only lints. `build` gates every test job:
+# rust-tests, rust-crate-tests, rust-client-tests, publish-executor and the
+# integration tests start after it and run next to each other. fmt, js-unit-tests
+# and plugin-ad4m-tests start at once.
 # integration-tests-sfu-e2e halts on a PR only when every file the PR changes is on its skip
 # list (.circleci/sfu-e2e-skip-paths, read by .circleci/scripts/paths-changed.sh).
 # integration-tests-mcp and integration-tests-email-verification run on dev pushes only. On
@@ -46,9 +48,10 @@ references:
 # scenarios of the `timing` set in integration-tests-sfu-e2e-timing. A red run of either
 # opens its "dev red: <job>" issue too.
 # No CI runs on a draft PR: every job of the PR pipeline starts with a gate and halts green
-# at once (.circleci/scripts/should-run-heavy.sh). The light jobs (build, clippy, fmt,
-# js-unit-tests, plugin-ad4m-tests, deploy-scripts, publish-executor) use `draft_gate`: they
-# halt on a draft only.
+# at once (.circleci/scripts/should-run-heavy.sh). The light jobs (build, clippy,
+# rust-crate-tests, fmt, js-unit-tests, plugin-ad4m-tests, deploy-scripts,
+# publish-executor) use `draft_gate`: they halt on a draft only. rust-crate-tests
+# is still on coasys/marvin: a miss on the restored release units compiles Rust.
 # The heavy jobs (rust-tests, rust-client-tests, the integration suites) use `heavy_gate`: they
 # also halt on a PR whose base is not dev, or a branch with no PR. The full-ci label or [full-ci]
 # in the commit message runs everything anyway; a branch with no PR runs the light jobs. A new
@@ -370,6 +373,9 @@ commands:
           name: Install dependencies
           command: pnpm install --no-frozen-lockfile
       - run:
+          # Always, including when this workdir last ran clippy. clippy may have
+          # created dapp/dist as a compile stub and does not build the dapp
+          # (clippy-snapshot.sh).
           name: Build dapp
           command: pnpm build-dapp
       - run:
@@ -741,6 +747,15 @@ jobs:
           name: Test build-deno-snapshot.sh
           command: bash rust-executor/scripts/build-deno-snapshot.test.sh
       - run:
+          # Fake target/, no Rust compile. Which release units are saved, and that
+          # restore moves their mtimes forward.
+          name: Test release-units.sh
+          command: bash .circleci/scripts/release-units.test.sh
+      - run:
+          # Fake snapshot script, then rustc on the stubs. No snapshot compile.
+          name: Test clippy-snapshot.sh
+          command: bash .circleci/scripts/clippy-snapshot.test.sh
+      - run:
           # Scratch git repos, no network; about two seconds. Runs the fix_workdir
           # block above against healthy and deliberately broken workdirs (#1325).
           name: Test the fix_workdir step
@@ -813,16 +828,18 @@ jobs:
               mv "$dst/$name.tmp" "$dst/$name"
             done
       - run:
-          # clippy and rust-tests compile on other runners. These generated files are
-          # embedded by that compile (include_bytes!/include!/include_dir!) and are
-          # not in git. The stamp (.inputs) goes with the snapshot: the workdir
-          # keeps what this restores. Without it, another commit's snapshot sat
-          # under this workdir's old stamp, the next build there said "up to
+          # rust-tests and rust-crate-tests compile on other runners. These generated
+          # files are embedded by that compile (include_bytes!/include!/include_dir!)
+          # and are not in git. The stamp (.inputs) goes with the snapshot: the
+          # workdir keeps what this restores. Without it, another commit's snapshot
+          # sat under this workdir's old stamp, the next build there said "up to
           # date" and embedded it (deno panics: the snapshot's op count is not
           # the binary's). The stamp now also holds the outputs' digest, so
           # build-deno-snapshot.sh rebuilds such a mix anyway; with the stamp
           # restored too, a later build of this commit there needs no rebuild.
-          name: Stash generated Rust compile inputs for clippy and rust-tests
+          # clippy does not restore this: it starts beside build and makes its own
+          # copy (cache, or compile-only stubs). See clippy-snapshot.sh.
+          name: Stash generated Rust compile inputs for rust-tests and rust-crate-tests
           command: |
             CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
             dst="$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/compile-inputs.tar"
@@ -833,6 +850,18 @@ jobs:
               rust-executor/CUSTOM_DENO_SNAPSHOT.residual_js.rs \
               dapp/dist
             mv "$dst.tmp" "$dst"
+      - run:
+          # The non-test release rlib and bins, so rust-crate-tests can link them
+          # instead of compiling ad4m-executor again. Not for rust-tests: nextest
+          # compiles that crate only as a cfg(test) harness, and there is no
+          # rust-executor/tests/ crate that links the rlib. Putting these tests
+          # into rust-tests would add that compile to the longest job.
+          name: Stash release units for rust-crate-tests
+          command: |
+            CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
+            bash .circleci/scripts/release-units.sh save \
+              "$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/release-units.tar"
+          no_output_timeout: 30m
       - run:
           # Everything gitignored that the integration jobs read and used to
           # rebuild themselves (restored by restore_integration_inputs):
@@ -945,10 +974,54 @@ jobs:
             echo "published https://executor.ad4m.dev/$CIRCLE_SHA1/manifest.json"
             ls -l "$dest" && cat "$dest/manifest.json"
 
-  # Clippy and the Rust tests outside rust-executor. They run here, beside rust-tests,
-  # because rust-executor's single-threaded suite alone fills rust-tests; both jobs are
-  # required checks. Each test step runs even if an earlier step failed.
+  # Lint only, in parallel with `build`. It does not restore build's artifacts.
+  # The files the compile embeds are produced here: the dapp directory when this
+  # workdir has none, and the Deno snapshot from the host-wide cache or, on a
+  # miss, compile-only stubs (SNAPSHOT_NO_BUILD). A miss must not compile the
+  # release executor while `build` is compiling it. The release tests that used
+  # to run in this job are `rust-crate-tests`. The job name stays `clippy`:
+  # branch protection on dev requires that check.
   clippy:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - fix_workdir
+      - checkout
+      - draft_gate
+      - setup_env
+      - run:
+          name: Deno snapshot from cache, or compile-only stubs
+          command: |
+            export CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
+            bash .circleci/scripts/clippy-snapshot.sh
+      - run:
+          name: cargo clippy
+          no_output_timeout: 30m
+          command: cargo clippy --all --exclude ad4m-launcher
+
+  # Release tests of the crates outside rust-executor's nextest run: the cli,
+  # the identity crates, ad4m-literal (and its wasm32 check) and ad4m-ldk.
+  # They used to run in `clippy`, which recompiled the release executor on a
+  # second runner (~5 min) after `build` had already compiled it.
+  #
+  # Not inside `rust-tests`. nextest compiles rust-executor only as a cfg(test)
+  # harness; these tests link the non-test rlib (`cargo test -p ad4m` builds
+  # the ad4m-executor bin). There is no rust-executor/tests/ crate. Adding that
+  # compile to rust-tests would lengthen the longest job. This job runs
+  # beside rust-tests, so the wall stays build plus rust-tests, and a hit on
+  # the restored units makes this job the short one.
+  #
+  # `draft_gate`, not `heavy_gate`: these tests ran for every non-draft PR,
+  # including one whose base is not dev. The resource class is coasys/marvin
+  # because a miss still compiles.
+  #
+  # The units restored are the ones `build`'s `cargo build --release` produced
+  # (default features on ad4m-executor; the following identity-store invocation
+  # uses the same `--features` as the cli test below and does not rebuild the
+  # executor). `cargo test --release` with those features should link that
+  # rlib. A runner whose release graph does not match recompiles; the tests
+  # are unchanged either way. Each test step runs even if an earlier one failed.
+  rust-crate-tests:
     machine: true
     resource_class: coasys/marvin
     steps:
@@ -958,9 +1031,15 @@ jobs:
       - setup_env
       - restore_rust_compile_inputs
       - run:
-          name: cargo clippy
+          # After the compile inputs, so their mtimes are older than the units
+          # restore then moves a day forward.
+          name: Restore release units built by build
+          command: |
+            set -euo pipefail
+            CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
+            bash .circleci/scripts/release-units.sh restore \
+              "$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/release-units.tar"
           no_output_timeout: 30m
-          command: cargo clippy --all --exclude ad4m-launcher
       - run:
           # The cli and the identity client in one cargo run: the client's ws feature needs
           # OpenSSL, which only `ad4m`'s graph vendors, and one run builds `ad4m` once, with
@@ -2151,7 +2230,8 @@ workflows:
       - deploy-scripts
       - js-unit-tests
       - fmt
-      - clippy:
+      - clippy
+      - rust-crate-tests:
           requires:
             - build
       - publish-executor:

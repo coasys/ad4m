@@ -62,7 +62,7 @@ run_snapshot() {
     local dir=$1 content=$2 cache=${3:-}
     : > "$TMP/cargo.calls"
     # CI exports BASH_ENV (real cargo back in front), and maybe CI_ARTIFACT_DIR.
-    env -u BASH_ENV -u CI_ARTIFACT_DIR -u FORCE_DENO_SNAPSHOT \
+    env -u BASH_ENV -u CI_ARTIFACT_DIR -u FORCE_DENO_SNAPSHOT -u SNAPSHOT_NO_BUILD \
         ${cache:+CI_ARTIFACT_DIR="$cache"} \
         PATH="$TMP/bin:$PATH" FAKE_SNAPSHOT="$content" FAKE_CARGO_LOG="$TMP/cargo.calls" \
         bash "$dir/scripts/build-deno-snapshot.sh" > "$TMP/run.log" 2>&1
@@ -202,9 +202,25 @@ test_missing_input_fails() {
     [[ "$(cargo_calls)" == 0 ]] || fail "cargo ran despite a missing input"
 }
 
+# Clippy sets SNAPSHOT_NO_BUILD so a cache miss does not compile the executor.
+test_no_build_skips_cargo() {
+    local d rc=0
+    d=$(make_workdir w)
+    : > "$TMP/cargo.calls"
+    env -u BASH_ENV -u CI_ARTIFACT_DIR -u FORCE_DENO_SNAPSHOT \
+        SNAPSHOT_NO_BUILD=1 \
+        PATH="$TMP/bin:$PATH" FAKE_SNAPSHOT=Y FAKE_CARGO_LOG="$TMP/cargo.calls" \
+        bash "$d/scripts/build-deno-snapshot.sh" > "$TMP/run.log" 2>&1 || rc=$?
+    [[ "$rc" == 2 ]] || fail "status $rc, want 2"
+    [[ "$(cargo_calls)" == 0 ]] || fail "cargo ran"
+    [[ ! -e "$d/CUSTOM_DENO_SNAPSHOT.inputs" ]] || fail "wrote a stamp"
+    said "not compiling" || fail "did not say it skipped the compile"
+}
+
 for t in test_build_then_up_to_date test_foreign_outputs_rebuilt test_foreign_outputs_with_cache \
     test_cache_store_and_restore test_entry_without_digest_replaced \
-    test_entry_not_matching_digest_unused test_missing_input_fails; do
+    test_entry_not_matching_digest_unused test_missing_input_fails \
+    test_no_build_skips_cargo; do
     echo "$t"
     make_fixture
     "$t"
