@@ -557,6 +557,18 @@ impl Ad4mDb {
         Ok(JoinCancel::Cancelled)
     }
 
+    /// The offer and SCID of every claim accepted here (`identity.acceptJoin`), oldest first.
+    pub fn accepted_joins(&self) -> Ad4mDbResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT offer_id, scid FROM identity_joins WHERE accept = ?1
+             ORDER BY claimed_at, offer_id",
+        )?;
+        let rows = stmt.query_map(params![JoinAccept::Accepted.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<(String, String)>>>()?)
+    }
+
     /// The claim this executor made on `offer_id`, if any.
     pub fn join(&self, offer_id: &str) -> Ad4mDbResult<Option<JoinRow>> {
         join_in(&self.conn, offer_id)
