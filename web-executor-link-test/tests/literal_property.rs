@@ -183,3 +183,62 @@ async fn expression_create_and_get_expression_refuse_every_language_but_literal(
         "{refused_get}"
     );
 }
+
+/// The literal URL of `envelope` (any JSON), as a stored target carries it.
+fn literal_part(envelope: &serde_json::Value) -> String {
+    rust_executor::languages::literal::literal_encode(envelope)
+}
+
+async fn read_literal(part: &str) -> serde_json::Value {
+    LanguageController::global_instance()
+        .get_expression("literal", part)
+        .await
+        .expect("literal decodes")
+        .expect("an expression")
+}
+
+#[wasm_bindgen_test]
+async fn a_signed_literal_reads_valid_and_a_tampered_or_forged_one_reads_invalid() {
+    let ctx = test_agent();
+    let controller = LanguageController::global_instance();
+    let url = controller
+        .expression_create("literal", json!("genuine"), &ctx)
+        .await
+        .expect("create");
+    let part = url.strip_prefix("literal:").unwrap().to_string();
+
+    let good = read_literal(&part).await;
+    assert_eq!(good["proof"]["valid"], json!(true), "{good}");
+    assert_eq!(good["proof"]["invalid"], json!(false), "{good}");
+
+    // Tampered data under the original signature.
+    let mut tampered = good.clone();
+    tampered["data"] = json!("forged");
+    let read = read_literal(&literal_part(&tampered)).await;
+    assert_eq!(read["proof"]["valid"], json!(false), "{read}");
+    assert_eq!(read["proof"]["invalid"], json!(true), "{read}");
+
+    // A caller-supplied proof.valid: true never survives; a wrong signature reads invalid.
+    let mut forged = good.clone();
+    forged["proof"]["signature"] = json!("00".repeat(64));
+    forged["proof"]["valid"] = json!(true);
+    forged["proof"]["invalid"] = json!(false);
+    let read = read_literal(&literal_part(&forged)).await;
+    assert_eq!(read["proof"]["valid"], json!(false), "{read}");
+    assert_eq!(read["proof"]["invalid"], json!(true), "{read}");
+
+    // A forged envelope claiming valid with a non-hex signature.
+    let mut garbage = good.clone();
+    garbage["proof"]["signature"] = json!("not-hex");
+    garbage["proof"]["valid"] = json!(true);
+    let read = read_literal(&literal_part(&garbage)).await;
+    assert_eq!(read["proof"]["valid"], json!(false), "{read}");
+
+    // An empty signature is unsigned, so it reads invalid too.
+    let mut unsigned = good.clone();
+    unsigned["proof"]["signature"] = json!("");
+    unsigned["proof"]["valid"] = json!(true);
+    let read = read_literal(&literal_part(&unsigned)).await;
+    assert_eq!(read["proof"]["valid"], json!(false), "{read}");
+    assert_eq!(read["proof"]["invalid"], json!(true), "{read}");
+}
