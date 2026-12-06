@@ -10,8 +10,10 @@
 //   language-language-store/  — address.txt and the language-language's
 //                               meta-<hash>.json / bundle-<hash>.js files
 //
-// The hash algorithm matches the executor's calculate_language_hash():
-//   SHA-256 → CIDv1 (raw codec 0x00) → multibase base58btc → "Qm" prefix
+// The hash algorithm matches the executor's legacy_content_hash()
+// (ad4m-legacy-hash-v0): SHA-256 → CIDv1 (codec 0x00) → multibase
+// base58btc → "Qm" prefix. Bootstrap languages keep their legacy
+// addresses; only newly published languages get CIDv1 (bafk…) addresses.
 
 import { createHash } from "node:crypto";
 import { readFileSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
@@ -22,10 +24,12 @@ import { fileURLToPath } from "node:url";
 // Hand-rolled to avoid npm dependencies in the Docker build context.
 // This script runs during `docker build` where node_modules may not be
 // available and adding a `pnpm install` would bust the cache layer.
-// The algorithm exactly mirrors rust-executor's calculate_language_hash():
-//   SHA-256 → multihash (0x12, 0x20) → CIDv1 (raw codec 0x00) →
+// The algorithm exactly mirrors rust-executor's legacy_content_hash()
+// (ad4m-legacy-hash-v0):
+//   SHA-256 → multihash (0x12, 0x20) → CIDv1 (codec 0x00) →
 //   multibase base58btc ('z' prefix) → "Qm" prefix.
-// If the Rust implementation changes, this must change to match.
+// These seeded bootstrap languages keep their legacy addresses; newly
+// published languages get CIDv1 (bafk…) addresses instead.
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 

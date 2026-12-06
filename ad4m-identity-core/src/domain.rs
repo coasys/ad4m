@@ -202,9 +202,7 @@ pub fn check_domain(name: &str, scheme: Scheme) -> Result<(), DomainError> {
 /// hold a `domain` member.
 pub fn signing_bytes<T: Serialize>(domain: &str, value: &T) -> Result<Vec<u8>, DomainError> {
     check_domain(domain, Scheme::DomainField)?;
-    let mut value = serde_json::to_value(value).map_err(|e| CanonError::Serde(e.to_string()))?;
-    add_domain(domain, &mut value)?;
-    Ok(canonical_json(&value)?.into_bytes())
+    labelled_bytes(domain, value)
 }
 
 /// `JCS(value + {"domain": label})`, the bytes a hash takes under a label: the same form as

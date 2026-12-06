@@ -157,8 +157,11 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   than half of the Shared links missing remotely means the language's view of the remote is
   short (a partial or empty mirror), so it logs an error, commits nothing and returns false.
   A language that does not know the remote returns null from `render()` or `missing` (skip). Only the creator's push at publish
-  (`share_links_after_publish`: `publish` and `attach_link_language` in
-  `NeighbourhoodCreationInitiated`) sends the whole set: the links made before the
+  (`share_links_after_publish`: `publish`, and `attach_link_language` when
+  `ensure_link_language` saw `NeighbourhoodCreationInitiated` at any point before the
+  attach; a Synced callback can arrive before the first loop read, and the flag is
+  memory-only and lost on a restart; a failed install or the language's state emit
+  overwrites that state, so attach does not read it) sends the whole set: the links made before the
   neighbourhood existed were never sent. When a commit of that push fails, it queues that
   batch and the ones after it; when any other step fails (`render()` or `missing` is null
   while the language's first render runs, or that queue write fails), it queues every shared
