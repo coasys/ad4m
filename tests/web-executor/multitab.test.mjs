@@ -211,6 +211,30 @@ test('a close during boot keeps the lock until the booting Worker stopped', asyn
   c.tab.close();
 });
 
+test('boot progress reaches the leading tab while its Worker still boots', async () => {
+  const n = names();
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    const host = new WorkerHost(() => {});
+    attach(host);
+    host.receive({ op: 'progress', progress: { phase: 'wasm' } });
+    await gate;
+    host.receive({ op: 'progress', progress: { phase: 'storage' } });
+    return { host, stop: () => host.shutDown() };
+  } });
+  const seen = [];
+  a.onProgress = (update) => seen.push(update.phase);
+  await tick(30);
+  if (a.role !== 'follower') fail(`A is ${a.role} before its boot finished`);
+  if (a.progress?.phase !== 'wasm') fail(`progress during boot is ${JSON.stringify(a.progress)}`);
+  if (seen.join() !== 'wasm') fail(`listener saw ${seen.join()} during boot, want wasm`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  if (seen.join() !== 'wasm,storage') fail(`listener saw ${seen.join()}`);
+  a.close();
+});
+
 test('close() inside onRoleChange releases the lock', async () => {
   const n = names();
   const a = startTab({ ...n, startLeader: echoLeader });
