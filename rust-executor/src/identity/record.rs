@@ -263,7 +263,8 @@ impl IdentityService {
     /// signs, about itself, which master key it keeps and in which vault (none without
     /// `masterIndex` and `vault`), as its fact
     /// number `n`. The scid and the key id are the device's own position, never the caller's, so
-    /// a device speaks for no other.
+    /// a device speaks for no other. The executor keeps no master key: the app that does adds
+    /// the fact's `masterSig`, without which the fact keeps no master.
     pub async fn sign_holder_fact(
         &self,
         agent: &AgentContext,
@@ -821,8 +822,9 @@ pub(crate) mod tests {
         assert!(refused.message.starts_with("signer"), "{}", refused.message);
     }
 
-    /// The holder fact names the agent's own identity and key id and verifies as that key's word
-    /// (`held_master`); without a master index it says the device keeps none. An agent that
+    /// The holder fact names the agent's own identity and key id and is that key's word, which
+    /// keeps the named master once that master signed it too (`held_master`); without a master
+    /// index it says the device keeps none. An agent that
     /// speaks for no identity signs nothing.
     #[tokio::test]
     async fn the_holder_fact_is_signed_about_this_device() {
@@ -848,14 +850,18 @@ pub(crate) mod tests {
                     .unwrap()
             }
         };
-        let entry = |fact: &HolderFact| -> DeviceEntry {
+        fn entry(fact: &impl serde::Serialize) -> DeviceEntry {
             serde_json::from_value(serde_json::json!({
                 "name": "n", "kind": "desktop-app", "runsExecutor": true,
                 "holdsMaster": true, "holderFact": fact,
             }))
             .unwrap()
-        };
-        let kept = sign(Some(0), 7).await;
+        }
+        let signed = sign(Some(0), 7).await;
+        // The device's signature alone keeps no master: the app that has it adds `masterSig`.
+        assert_eq!(held_master(&chain, "d2", &entry(&signed)), None);
+        let mut kept: ad4m_identity_core::record::HolderFact = wire(&signed).unwrap();
+        kept.prove(&world.log.master).unwrap();
         assert_eq!(
             (kept.scid.clone(), kept.key_id.as_str(), kept.holds_master),
             (world.log.scid(), "d2", true)
@@ -864,15 +870,18 @@ pub(crate) mod tests {
         assert_eq!(held_master(&chain, "d1", &entry(&kept)), None);
         // The caller's counter is part of what the device signed.
         assert_eq!(kept.n, 7);
-        let renumbered = HolderFact {
+        let renumbered = ad4m_identity_core::record::HolderFact {
             n: 8,
             ..kept.clone()
         };
         assert_eq!(held_master(&chain, "d2", &entry(&renumbered)), None);
         // So is the vault.
-        assert_eq!(kept.vault.as_ref(), Some(&vault));
-        let moved = HolderFact {
-            vault: Some(ad4m_identity_core::record::VaultId([8; 16]).to_string()),
+        assert_eq!(
+            kept.vault.as_ref().map(|v| v.to_string()),
+            Some(vault.clone())
+        );
+        let moved = ad4m_identity_core::record::HolderFact {
+            vault: Some(ad4m_identity_core::record::VaultId([8; 16])),
             ..kept.clone()
         };
         assert_eq!(held_master(&chain, "d2", &entry(&moved)), None);

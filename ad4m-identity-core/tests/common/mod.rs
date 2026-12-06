@@ -1613,7 +1613,7 @@ pub fn joined(log: &Log, n: u32) -> InboxAddress {
 pub const VAULT: VaultId = VaultId([7; 16]);
 
 /// The holder fact number `counter` of `d<n>` on the device vectors' log, keeping master
-/// `kept` in [`VAULT`], signed by `signer`.
+/// `kept` in [`VAULT`], signed by `signer` and proven by master `kept`.
 pub fn holder_fact(
     log: &Log,
     n: u32,
@@ -1621,10 +1621,13 @@ pub fn holder_fact(
     counter: u64,
     signer: &SigningKey,
 ) -> HolderFact {
-    let kept = kept.map(|index| (index, VAULT));
-    let mut fact = HolderFact::unsigned(&log.chain.state().scid, &format!("d{n}"), kept, counter);
+    let named = kept.map(|index| (index, VAULT));
+    let mut fact = HolderFact::unsigned(&log.chain.state().scid, &format!("d{n}"), named, counter);
     let bytes = fact.signing_bytes().unwrap();
     fact.sig = ad4m_hash_chain::encode_proof_value(&Signer::sign(signer, &bytes));
+    if let Some(index) = kept {
+        fact.prove(&master(index)).unwrap();
+    }
     fact
 }
 

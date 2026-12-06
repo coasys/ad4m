@@ -302,6 +302,31 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
     did: &str,
     next: Publishing<'_>,
 ) -> Result<MasterLog, ClientError> {
+    master_log_checked(executor, vault, did, next, &|_| Ok(())).await
+}
+
+/// [`master_log_of`] for a caller that uses the master key only on a log `accept` takes: one
+/// it refuses is answered with its error and noted nowhere, as the mark never gives way.
+pub(crate) async fn master_log_accepting<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    accept: &dyn Fn(&KelChain) -> Result<(), ClientError>,
+) -> Result<(Vec<Event>, KelChain), ClientError> {
+    let next = Publishing::Ending(&[], Ending::Unlink);
+    let log = master_log_checked(executor, vault, did, next, accept).await?;
+    Ok((log.events, log.chain))
+}
+
+/// [`master_log_for`], with the `accept` of [`master_log_accepting`] run on the final log
+/// before anything is noted of it.
+async fn master_log_checked<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    next: Publishing<'_>,
+    accept: &dyn Fn(&KelChain) -> Result<(), ClientError>,
+) -> Result<MasterLog, ClientError> {
     let (mut events, mut chain) = log_of(executor, did).await?;
     let (ends, how, rotates) = match next {
         Publishing::Ending(ends, how) => (ends, how, false),
@@ -354,6 +379,7 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
             }
         }
     }
+    accept(&chain)?;
     let checked = match check_used(vault, chain.id(), &chain, replaces.as_ref()) {
         // Whatever head it is built on, a `revoke` or `unlink` can only end keys.
         Err(ClientError::Vault(_)) if narrows => false,

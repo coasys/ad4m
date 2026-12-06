@@ -1495,6 +1495,36 @@ fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
     assert_eq!(held(&log, "d2", d2), None);
 }
 
+/// The device key signs on after the device removed the master, so its signature alone keeps no
+/// master: the named master signs the same fact, its counter included.
+#[test]
+fn a_holder_fact_counts_only_with_the_named_masters_proof() {
+    let log = devices_log();
+    let held = |fact: &HolderFact| {
+        let mut entry = record_fixture().devices.remove("d1").unwrap();
+        entry.holder_fact = Some(fact.clone());
+        (
+            own_fact(&log.chain, "d1", &entry).map(|fact| fact.n),
+            held_master(&log.chain, "d1", &entry),
+        )
+    };
+    let proven = holder_fact(&log, 1, Some(0), 1, &dev(1));
+    assert_eq!(held(&proven), (Some(1), Some(0)));
+    // The device's own word all the same, which orders its facts: it keeps no master.
+    let mut bare = proven.clone();
+    bare.master_sig = None;
+    assert_eq!(held(&bare), (Some(1), None));
+    for signer in [dev(1), master(1)] {
+        let mut other = bare.clone();
+        other.prove(&signer).unwrap();
+        assert_eq!(held(&other), (Some(1), None));
+    }
+    // The proof of an earlier fact does not carry to a later one.
+    let mut later = holder_fact(&log, 1, Some(0), 2, &dev(1));
+    later.master_sig = proven.master_sig;
+    assert_eq!(held(&later), (Some(2), None));
+}
+
 /// A reader refuses a record that carries a device's holder fact with a lower `n` than the one
 /// it has seen of that device, and raises no mark for a fact the device did not sign.
 #[test]
@@ -1553,7 +1583,7 @@ fn the_next_holder_fact_counter_stops_at_the_highest_safe_integer() {
 }
 
 /// A fact with an `n` above the highest safe integer is no word of its device, also when the
-/// device signed the very text: it names no held master and raises no mark, and no record that
+/// device and its master signed the very text: it names no held master and raises no mark, and no record that
 /// carries it is sealed.
 #[test]
 fn a_holder_fact_above_the_highest_safe_integer_does_not_count() {
@@ -1566,10 +1596,14 @@ fn a_holder_fact_above_the_highest_safe_integer_does_not_count() {
             r#"{{"domain":"coasys:holder-fact","holdsMaster":true,"keyId":"d1","masterIndex":0,"n":{n},"scid":"{scid}","vault":"{VAULT}"}}"#
         );
         let mut fact = HolderFact::unsigned(&scid, "d1", Some((0, VAULT)), n);
-        fact.sig = ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
-            &dev(1),
-            text.as_bytes(),
-        ));
+        let sign = |key: SigningKey| {
+            ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
+                &key,
+                text.as_bytes(),
+            ))
+        };
+        fact.sig = sign(dev(1));
+        fact.master_sig = Some(sign(master(0)));
         fact
     };
     let record_with = |fact: HolderFact| {

@@ -159,11 +159,13 @@ pub async fn revoke_and_rotate<R: ExecutorRpc>(
         return Ok(rotated);
     }
     let pending = PendingRevoke {
+        did: did.to_string(),
         index: rotated.index,
         key_ids,
     };
-    let revoked =
-        finish_revoke(executor, vault, did, words, &pending, since, clock, random).await?;
+    let revoked = finish_revoke(executor, vault, did, words, &pending, since, clock, random)
+        .await
+        .map_err(|e| unfinished(&pending, e))?;
     Ok(super::rotate::Rotated {
         head: revoked.head,
         record: revoked.record,
@@ -175,6 +177,8 @@ pub async fn revoke_and_rotate<R: ExecutorRpc>(
 /// master that rotation made current, which must sign it, and the keys to revoke.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingRevoke {
+    /// The identity: a master index and key ids repeat from one identity to the next.
+    pub did: String,
     pub index: u32,
     pub key_ids: Vec<KeyId>,
 }
@@ -185,11 +189,12 @@ pub struct PendingRevoke {
 /// before a key's add; `None` is the revoke's append time). No second rotation. Then the record
 /// is written without the revoked devices, as in [`revoke_and_rotate`].
 ///
-/// Refused before anything is published when `since` is later than now, when the words do not
+/// Refused before anything is published when `pending` is of another identity than `did`, when
+/// `since` is later than now, when the words do not
 /// derive the current master, and when that master is not `pending.index` (the log moved on:
 /// start a new [`revoke_and_rotate`]). A key revoked meanwhile is left out; with none left the
-/// head is answered. A failure of the revoke itself is [`ClientError::RotatedNotRevoked`]
-/// again, with the same `pending`. A `None` `since` does not replace a kept `revoke` that had one
+/// head is answered. A log that does not read, and a failure of the revoke itself, are
+/// [`ClientError::RotatedNotRevoked`] again, with the same `pending`. A `None` `since` does not replace a kept `revoke` that had one
 /// (`request::Ending`).
 #[allow(clippy::too_many_arguments)]
 pub async fn finish_revoke<R: ExecutorRpc>(
@@ -203,14 +208,14 @@ pub async fn finish_revoke<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Revoked, ClientError> {
     let seed = ad4m_identity_core::words::seed(words);
-    let head = publish_pending(executor, vault, did, &seed, pending, since, clock).await?;
+    let (head, _) = publish_pending(executor, vault, did, &seed, pending, since, clock).await?;
     // The revoked devices leave the record, which is wrapped to the rest only.
     let record = record::write(executor, vault, did, &[], random).await;
     Ok(Revoked { head, record })
 }
 
 /// [`finish_revoke`]'s checks and publish, without the record write (restore's enrolment writes
-/// it). `seed` is the words'.
+/// it). `seed` is the words'. Answers as [`publish_revoke`] does.
 pub(crate) async fn publish_pending<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -219,28 +224,42 @@ pub(crate) async fn publish_pending<R: ExecutorRpc>(
     pending: &PendingRevoke,
     since: Option<u64>,
     clock: &dyn Clock,
-) -> Result<SignedHead, ClientError> {
+) -> Result<(SignedHead, Vec<(KeyId, Option<u64>)>), ClientError> {
+    if pending.did != did {
+        return Err(ClientError::Protocol(format!(
+            "the pending revoke is of {}, not of {did}",
+            pending.did
+        )));
+    }
     check_since(since, clock)?;
-    // The rotation that left `pending` is already public. A log read that fails here must
-    // not drop `pending`: the caller retries with it.
+    // The rotation is public: a log that does not read leaves its revoke pending.
     let chain = chain_of(executor, did)
         .await
-        .map_err(|e| ClientError::RotatedNotRevoked {
+        .map_err(|e| unfinished(pending, e))?;
+    check_pending(&chain, seed, pending)?;
+    publish_revoke(executor, vault, did, seed, pending, since)
+        .await
+        .map_err(|e| unfinished(pending, e))
+}
+
+/// `e` as a failure of the revoke of `pending`, whose rotation is published.
+pub(crate) fn unfinished(pending: &PendingRevoke, e: ClientError) -> ClientError {
+    match e {
+        ClientError::RotatedNotRevoked { .. } => e,
+        e => ClientError::RotatedNotRevoked {
             pending: pending.clone(),
             cause: e.to_string(),
-        })?;
-    // Wrong words are the caller's, refused before a publish. A log that cannot be
-    // read for the current master keeps `pending`.
-    let current = match super::rotate::current_index(&chain, seed) {
-        Err(e @ ClientError::NotTheseWords(_)) => return Err(e),
-        Err(e) => {
-            return Err(ClientError::RotatedNotRevoked {
-                pending: pending.clone(),
-                cause: e.to_string(),
-            })
-        }
-        Ok(current) => current,
-    };
+        },
+    }
+}
+
+/// Refused unless the current master of `chain` is the one the rotation of `pending` made.
+fn check_pending(
+    chain: &KelChain,
+    seed: &ad4m_identity_core::words::Seed,
+    pending: &PendingRevoke,
+) -> Result<(), ClientError> {
+    let current = super::rotate::current_index(chain, seed)?;
     if current != pending.index {
         return Err(ClientError::Protocol(format!(
             "master #{current} is current, not #{} that the rotation made; the log moved on: \
@@ -248,12 +267,7 @@ pub(crate) async fn publish_pending<R: ExecutorRpc>(
             pending.index
         )));
     }
-    publish_revoke(executor, vault, did, seed, &pending.key_ids, since)
-        .await
-        .map_err(|e| ClientError::RotatedNotRevoked {
-            pending: pending.clone(),
-            cause: e.to_string(),
-        })
+    Ok(())
 }
 
 /// The keys of `key_ids` that the log holds and has not revoked (an unlinked one may still be
@@ -292,36 +306,55 @@ pub(crate) async fn chain_head<R: ExecutorRpc>(
         .ok_or_else(|| ClientError::Protocol("the executor accepted no head for the log".into()))
 }
 
-/// Publishes the `revoke` of the keys of `key_ids` that are not revoked, signed by the master
-/// the words `seed` derive as the log's current one (the new master, after a rotation). The
-/// vault keeps it and raises the mark as for a [`revoke`] signed by the vault's key
-/// (`request::publish_by_master`), though the words sign it, so no later use of the master key
-/// accepts a log without it. A `409`, or an answer that never came, reads the log again and
+/// Publishes the `revoke` of the keys of `pending` that are not revoked, signed by master
+/// `pending.index` of the words `seed`. A log that moved on to a later master is refused
+/// unsigned. The vault keeps it and raises the mark as for a [`revoke`] signed by the vault's
+/// key (`request::publish_by_master`), though the words sign it, so no later use of the master
+/// key accepts a log without it. A `409`, or an answer that never came, reads the log again and
 /// builds it on the new head, at most [`MAX_TRIES`] times, then [`ClientError::LogBusy`]; a
 /// log without what the vault used the master key at is refused unsigned
 /// ([`ClientError::ServedLog`]); keys revoked by then are left out, and when none is left the
-/// head is answered. Answers the head after the revoke.
+/// head is answered. Answers the head after the revoke, and the keys of `pending` that a revoke
+/// had already ended with another `since` than the one given, each with that `since`.
 pub(crate) async fn publish_revoke<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
     seed: &ad4m_identity_core::words::Seed,
-    key_ids: &[KeyId],
+    pending: &PendingRevoke,
     since: Option<u64>,
-) -> Result<SignedHead, ClientError> {
+) -> Result<(SignedHead, Vec<(KeyId, Option<u64>)>), ClientError> {
     for _ in 0..MAX_TRIES {
         // Raises the mark to the head read, so a revoke that landed with its answer lost counts.
         let MasterLog {
             chain, replaces, ..
-        } = master_log_ending(executor, vault, did, key_ids, Ending::revoking(since)).await?;
-        let keys = still_valid(&chain, key_ids);
+        } = master_log_ending(
+            executor,
+            vault,
+            did,
+            &pending.key_ids,
+            Ending::revoking(since),
+        )
+        .await?;
+        let keys = still_valid(&chain, &pending.key_ids);
+        let before: Vec<(KeyId, Option<u64>)> = pending
+            .key_ids
+            .iter()
+            .filter_map(|id| {
+                let key = chain.state().keys.get(id)?;
+                key.revoked?;
+                (key.revoked_since != since).then(|| (id.clone(), key.revoked_since))
+            })
+            .collect();
         if keys.is_empty() {
-            return chain_head(executor, did).await;
+            return Ok((chain_head(executor, did).await?, before));
         }
-        let signer = super::rotate::master_of(seed, super::rotate::current_index(&chain, seed)?)?;
+        // On every log read: another rotation may have landed since the caller's check.
+        check_pending(&chain, seed, pending)?;
+        let signer = super::rotate::master_of(seed, pending.index)?;
         let event = revoke_event(&chain, &signer, &keys, since)?;
         match publish_by_master(executor, vault, &chain, &event, replaces.as_ref()).await {
-            Ok(head) => return Ok(head),
+            Ok(head) => return Ok((head, before)),
             Err(ClientError::Rpc(e)) if e.code == 409 => {}
             Err(e) if unanswered(&e) => {}
             Err(e) => return Err(e),
