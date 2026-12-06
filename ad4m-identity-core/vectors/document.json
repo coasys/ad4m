@@ -627,17 +627,17 @@
           "cryptosuite": "eddsa-jcs-2022",
           "domain": "coasys:kel",
           "proofPurpose": "assertionMethod",
-          "proofValue": "zTq251wbDapnv1LkrKxh2Ldo9CnHjDLJhsLQSyAfHPWM6Ws8KQtj4G3bwmNytVAzDJ7zahbJfh79Vvws1RBZbvgh",
+          "proofValue": "z2CqMPMk2So7tXS9ZjcP8Zxiv4JTT6hGXmytwQ1po4pCJJDo3v3o4b5pc2ZRaX4M7WJ9ng1SYXUBVn215CwLf297d",
           "type": "DataIntegrityProof",
           "verificationMethod": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c#m1"
         }
       ],
-      "revoke": [
-        "d1"
-      ],
       "salt": "7DqbanfBGH8JLz4xeScbj2",
       "scid": "QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
-      "seq": 5
+      "seq": 5,
+      "unlink": [
+        "d1"
+      ]
     },
     {
       "add": [
@@ -651,13 +651,13 @@
       "format": "coasys/1",
       "offer": "offer-1",
       "op": "add",
-      "prev": "Qmc6WAa31cgVHh3M6vFvaDh6MwcFLxWhUuf9xC6so8jkbp",
+      "prev": "QmaW4XwW5jzAmgqFYS8kyeXSzvFsJ3UY1qpWjpNvoDYs5V",
       "proof": [
         {
           "cryptosuite": "eddsa-jcs-2022",
           "domain": "coasys:kel",
           "proofPurpose": "assertionMethod",
-          "proofValue": "zPenfAmcCa1JGSXL5tqbhp8PbmWxhAa5eaXF6JHvEeCXfE7Rp9GJNm9sU8dMBB13w7sUPPrugAnmuukkwXhwv1ke",
+          "proofValue": "z2X55YjujngPKrVc2Cs9ENkaLDzen6kZ9eTLRJ7yCF6jPB6kvvxZiGkaaif96RcJ5B3rSqSLCa59LNkTdcehjaM48",
           "type": "DataIntegrityProof",
           "verificationMethod": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c#m1"
         }
@@ -670,13 +670,13 @@
       "master": "z6MkiHTZ9xT973Yj5KJCXbHKw8j7XyzYYEW5BZTmzppkKEoP",
       "next": null,
       "op": "rotate",
-      "prev": "QmR8rVmZbPk5ed311MJmSWjMFYoVK1gxrUsqAn4TxozUjA",
+      "prev": "QmRaNPxJXvBuuAQAArquFYg6dBJ2YUg8S8N9tPU2RiNcwd",
       "proof": [
         {
           "cryptosuite": "eddsa-jcs-2022",
           "domain": "coasys:kel",
           "proofPurpose": "assertionMethod",
-          "proofValue": "z3fjxuQWn8GzKenMKshvLXheQd6qsjQnW8s48dqwwNkxofuBquoZsqAp29hjMo4M3Btc6UqiAmu2rMFgZwdSLgJSL",
+          "proofValue": "z67CVmHwq2XqPSTMfbaQz8v1MjrY4Lx1W8w4QusMkx1FGwpWC7FPFzTd7kAebu5rLUK6ydwkRyoWi4NaHvidYPkdo",
           "type": "DataIntegrityProof",
           "verificationMethod": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c#m2"
         }
