@@ -16,10 +16,11 @@
 //! and dispatch lets it call only [`CUSTODY_METHODS`] ([`admit_call`]), whatever the methods'
 //! own guards say. The admin credential never opens the channel: an app's window may hold that one, and must not
 //! take a master key. [`admit`] is the channel's own guard, for `identity.custodyStatus`,
-//! `identity.inboxSealed`, a claim that keeps the master key (`identity.claimOffer` with
-//! `canKeepMaster` and `enc`, `identity.prepareDevice` with `enc`), the custody service's key
-//! in an incept (`identity.cosignIncept`) and, on a `--custody-channel` executor,
-//! `identity.inboxAck`.
+//! `identity.inboxSealed`, `identity.signHolderFact` (only the service that keeps the master
+//! key says whether this device holds it), a claim that keeps the master key
+//! (`identity.claimOffer` with `canKeepMaster` and `enc`, `identity.prepareDevice` with
+//! `enc`), the custody service's key in an incept (`identity.cosignIncept`) and, on a
+//! `--custody-channel` executor, `identity.inboxAck`.
 //!
 //! [`Principal::Custody`]: crate::agent::session::Principal::Custody
 
@@ -43,6 +44,8 @@ pub const NOT_A_CUSTODY_CALL: &str = "not-a-custody-call";
 pub const CUSTODY_METHODS: &[&str] = &[
     "identity.status",
     "identity.log",
+    // A restore from the 12 words finds the identity that lists their `m0`: a read.
+    "identity.keyOwner",
     "identity.cosignIncept",
     "identity.publish",
     "identity.openOffer",
@@ -62,6 +65,8 @@ pub const CUSTODY_METHODS: &[&str] = &[
     "identity.recordPut",
     // The custody service decrypts the record it reads and writes with this device's entry.
     "identity.unwrapRecordKey",
+    // And signs this device's holder fact for that entry.
+    "identity.signHolderFact",
     "identity.requests",
     "identity.postRequest",
     "identity.deleteRequest",
@@ -160,6 +165,9 @@ mod tests {
         let refused = admit_call("runtime.setConfig", &custody).unwrap_err();
         assert_eq!(refused.code, 403);
         assert!(refused.message.starts_with(NOT_A_CUSTODY_CALL));
+        // A restore from the 12 words finds the identity whose `m0` they derive through the
+        // key index before it claims as a keeper (`ad4m-identity-client` `flows/restore.rs`).
+        assert!(admit_call("identity.keyOwner", &custody).is_ok());
 
         let remote = custody.on_network();
         let refused = admit_call("identity.inboxSealed", &remote).unwrap_err();
