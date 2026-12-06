@@ -46,6 +46,11 @@ const CACHE_TTL_SECONDS: i64 = 300; // 5 minutes cache TTL
 #[cfg(test)]
 static FAIL_NEXT_LAST_SEEN_WRITE: AtomicBool = AtomicBool::new(false);
 
+/// Test seam: runs after the due-write decision and before the `UPDATE`, once.
+/// A heartbeat can store a later stamp in that window.
+#[cfg(test)]
+static LAST_SEEN_BEFORE_WRITE: std::sync::Mutex<Option<fn(&str)>> = std::sync::Mutex::new(None);
+
 /// Who can connect to the listener a request arrived on.
 ///
 /// Without an admin credential the executor runs the single-user local trust model: a caller
@@ -197,8 +202,9 @@ pub async fn track_last_seen(agent_did: &str) {
 /// that has stepped back does not treat a later fill as fresh. A future DB value must not
 /// stay in the cache: a direct write stamps server time and does not touch the cache, and
 /// the future value would skip a due write until the cache TTL. A cached value older than
-/// the DB only sends the decision on to the DB path. The write stores `now`, the instant
-/// the decision used.
+/// the DB only sends the decision on to the DB path. The write stores `now` only when that
+/// does not replace a newer stamp inside the skew window. The cache records `now` only
+/// then, so a heartbeat that landed in the window is what the next read sees.
 pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
     let agent_did = agent_did.to_string();
 
@@ -278,16 +284,24 @@ pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
         let agent_did_for_update = agent_did.clone();
         let update_result = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
+            if let Some(hook) = LAST_SEEN_BEFORE_WRITE
+                .lock()
+                .expect("last_seen write hook")
+                .take()
+            {
+                hook(&agent_did_for_update);
+            }
+            #[cfg(test)]
             if FAIL_NEXT_LAST_SEEN_WRITE.swap(false, Ordering::SeqCst) {
                 return Err(deno_core::anyhow::anyhow!("test: last_seen write failed"));
             }
-            crate::db_backend::db_backend().update_agent_last_seen_at(&agent_did_for_update, now)
+            crate::db_backend::db_backend().advance_agent_last_seen(&agent_did_for_update, now)
         })
         .await;
 
         match update_result {
-            Ok(Ok(())) => {
-                // Update succeeded, refresh cache with new timestamp
+            Ok(Ok(true)) => {
+                // The row changed. Refresh the cache with the stamp we stored.
                 let mut cache = LAST_SEEN_CACHE.write().await;
                 cache.insert(
                     agent_did,
@@ -295,6 +309,14 @@ pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
                         last_checked: now,
                         last_seen_value: now,
                     },
+                );
+            }
+            Ok(Ok(false)) => {
+                // A newer stamp landed after the decision. Do not cache `now`:
+                // the next request has to read the value that was kept.
+                log::debug!(
+                    "last_seen for {} was left in place; a newer stamp is already stored",
+                    agent_did
                 );
             }
             Ok(Err(e)) => {
@@ -901,6 +923,65 @@ mod tests {
             stored(),
             Some(stepped),
             "a cache fill ahead of this request must not hide a DB value that is now past the skew"
+        );
+    }
+
+    /// The decision read and the write are separate tasks. A heartbeat can store
+    /// a later stamp in between. That stamp is still inside the skew, so the
+    /// due write must leave it. A plain overwrite stores the older decision time
+    /// and the online check can then call the agent offline.
+    #[tokio::test]
+    async fn a_due_last_seen_write_keeps_a_newer_stamp_from_the_window() {
+        use crate::db::Ad4mDb;
+        use crate::presence::LAST_SEEN_WRITE_THROTTLE_S;
+        crate::perspectives::interpretation_test_support::ensure_db_init();
+
+        let email = "track-last-seen-race@test";
+        let did = "did:key:track-last-seen-race";
+        let now = 1_700_000_400_i64;
+        let stale = now - LAST_SEEN_WRITE_THROTTLE_S - 1;
+        let heartbeat = now + 5;
+
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *LAST_SEEN_BEFORE_WRITE.lock().expect("last_seen write hook") = None;
+            }
+        }
+        let _clear = ClearHook;
+
+        Ad4mDb::with_global_instance(|db| {
+            db.import_from_json(
+                serde_json::json!({
+                    "users": [{
+                        "username": email,
+                        "did": did,
+                        "password_hash": "x",
+                        "last_seen": stale,
+                    }]
+                }),
+                None,
+            )
+        })
+        .expect("seed user");
+
+        // `now + 5`. A function pointer cannot capture `heartbeat`.
+        fn land_heartbeat(agent_did: &str) {
+            crate::db_backend::db_backend()
+                .update_agent_last_seen_at(agent_did, 1_700_000_405)
+                .expect("heartbeat");
+        }
+        *LAST_SEEN_BEFORE_WRITE.lock().expect("last_seen write hook") = Some(land_heartbeat);
+
+        track_last_seen_at(did, now).await;
+        let stored = Ad4mDb::with_global_instance(|db| db.get_user_by_did(did))
+            .expect("read user")
+            .expect("user")
+            .last_seen;
+        assert_eq!(
+            stored,
+            Some(heartbeat),
+            "the due write must not replace a newer stamp that landed after the decision"
         );
     }
 
