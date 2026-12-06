@@ -69,7 +69,12 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   checks. ad4m-ldk is its own workspace and runs on the test profile
   (`cd ad4m-ldk/rust && cargo test`), not `--release`. The job restores the
   non-test release units `build` saved (`.circleci/scripts/release-units.sh`),
-  including the registry crates those rlibs link, and links them. It is not
+  including the registry crates those rlibs link and the host-profile crates
+  their build scripts and proc-macros link, and links them. A path crate whose
+  recorded metadata hash is not the file on disk is deleted first
+  (`.circleci/scripts/drop-mismatched-rlibs.sh`), so cargo rebuilds that unit
+  instead of failing the link. The same delete runs in `build` before it
+  compiles. It is not
   part of `rust-tests`: nextest compiles rust-executor only as a cfg(test)
   harness, which these tests do not link, and that job is already the long
   one. `draft_gate`, so a PR whose base is not dev still runs them.

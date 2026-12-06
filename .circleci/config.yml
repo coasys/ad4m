@@ -383,7 +383,9 @@ commands:
           command: cd ./core && pnpm install --no-frozen-lockfile
       - run:
           name: Remove stale binaries (self-hosted runner incremental cache)
-          command: rm -f target/release/ad4m target/release/ad4m-executor
+          command: |
+            rm -f target/release/ad4m target/release/ad4m-executor
+            bash .circleci/scripts/drop-mismatched-rlibs.sh
       - run:
           # Makes the Deno snapshot too: build-libs runs @coasys/rust-ad4m-executor#build
           # (`build-deno-snapshot`) before the cli builds the executor. The script
@@ -752,6 +754,11 @@ jobs:
           name: Test release-units.sh
           command: bash .circleci/scripts/release-units.test.sh
       - run:
+          # Fake target/, no Rust compile. A path rlib whose metadata hash is
+          # not the registry file on disk is removed; a matching one stays.
+          name: Test drop-mismatched-rlibs.sh
+          command: bash .circleci/scripts/drop-mismatched-rlibs.test.sh
+      - run:
           # Fake snapshot script, then rustc on the stubs. No snapshot compile.
           name: Test clippy-snapshot.sh
           command: bash .circleci/scripts/clippy-snapshot.test.sh
@@ -1048,6 +1055,7 @@ jobs:
             CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
             bash .circleci/scripts/release-units.sh restore \
               "$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/release-units.tar"
+            bash .circleci/scripts/drop-mismatched-rlibs.sh
           no_output_timeout: 30m
       - run:
           # The cli and the identity client in one cargo run: the client's ws feature needs
