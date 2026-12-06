@@ -70,12 +70,14 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   (`cd ad4m-ldk/rust && cargo test`), not `--release`. The job restores the
   non-test release units `build` saved (`.circleci/scripts/release-units.sh`),
   including the registry crates those rlibs link and the host-profile crates
-  their build scripts and proc-macros link, and links them. Restore does not
-  rewrite the build workdir's path in those files: Cargo hashes it. Each
-  cargo command runs under `.circleci/scripts/with-release-root.sh`, which
-  bind-mounts this workdir onto that path in a private mount namespace.
-  The heavy pool's workdirs are `ci-workdir` and `ci-workdir-2` through
-  `ci-workdir-6`.
+  their build scripts and proc-macros link, and links them. Restore extracts
+  into `release-units/`, not `target/`, and does not rewrite the build
+  workdir's path in those files: Cargo hashes it. Each cargo command runs
+  under `.circleci/scripts/with-release-root.sh`, which bind-mounts this
+  workdir onto that path, and `release-units/target` onto the recorded
+  `target`, in a private mount namespace. This runner's `target/` is
+  unchanged. The heavy pool's workdirs are `ci-workdir` and `ci-workdir-2`
+  through `ci-workdir-6`.
   The wrapper saves the caller's environment and sources it after `sudo`,
   because `sudo`'s `secure_path` drops `~/.cargo/bin`. Bash sources
   `$BASH_ENV` before that save. `setup_env` writes the cargo `PATH` there.
@@ -86,6 +88,13 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   compiles rust-executor only as a cfg(test) harness, which these tests do
   not link, and that job is already the long one. `draft_gate`, so a PR
   whose base is not dev still runs them.
+- `build_adam` (so `build` and `rust-tests-timing`), `clippy`, `rust-tests`
+  and `rust-client-tests` run `drop-foreign-units.sh` before they compile.
+  A unit whose dep-info names another heavy-pool workdir is removed together
+  with its fingerprint, so Cargo rebuilds it. An older restore wrote those
+  files into `target/`. Cargo kept them (the git sources were older than the
+  stamp) and rustc rejected the rmeta when a newer crate of the same name
+  was already in `deps/`.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.

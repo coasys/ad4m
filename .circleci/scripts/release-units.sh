@@ -43,10 +43,16 @@
 # then recompiles every crate that links it, including ad4m-executor.
 # `save` stores `pwd -P` in the archive as `release-units.root` (one
 # publication: the tar and the root cannot come from different builds).
-# `restore` copies that path to `target/release/.release-units-root` and does
-# not rewrite sidecars. `with-release-root.sh` bind-mounts this workdir onto
-# that path in a private mount namespace, so the recorded path resolves here
-# and the hash still matches. The mount is not visible to other jobs.
+# `restore` extracts into `release-units/`, not `target/`, and writes the
+# path to `release-units/root`. It does not rewrite sidecars.
+# `with-release-root.sh` bind-mounts this workdir onto that path, and
+# `release-units/target` onto the recorded `target`, in a private mount
+# namespace. The recorded path resolves here, the hash still matches, and
+# this runner's `target/` is not replaced. A restored rmeta left in `target/`
+# stays fresh for a later job that does not mount (the git sources are older
+# than the stamp) and rustc then rejects it when a newer crate of the same
+# name is already in `deps/` (E0460, reported as E0463). The mount is not
+# visible to other jobs.
 #
 # A missing archive fails the job. Building from scratch here would compile
 # the release executor a second time, which is what this split exists to stop,
@@ -468,35 +474,42 @@ save() {
 }
 
 restore() {
-  local src=$1 f stamp old
+  local src=$1 f stamp old stage
   [ -s "$src" ] || { echo "release-units: missing $src" >&2; exit 1; }
-  tar -xf "$src"
+  # Same filesystem as the workdir: a partial tree in /tmp would copy the
+  # archive a second time. A failed extract leaves the previous tree in place.
+  rm -rf release-units.partial
+  mkdir -p release-units.partial
+  stage=release-units.partial
+  tar -xf "$src" -C "$stage"
   # The root travels in the archive, so it is the root of these bytes. A
   # sidecar is only read for an archive written before that. Paths inside the
   # units stay as they were saved: rewriting them changes Cargo's fingerprint
   # hash. with-release-root.sh makes this path resolve here.
   old=
-  if [ -f release-units.root ]; then
-    old=$(tr -d '\n' < release-units.root)
-    rm -f release-units.root
+  if [ -f "$stage/release-units.root" ]; then
+    old=$(tr -d '\n' < "$stage/release-units.root")
+    rm -f "$stage/release-units.root"
   elif [ -f "$src.root" ]; then
     old=$(tr -d '\n' < "$src.root")
   fi
   if [ -z "$old" ]; then
     echo "release-units: archive has no release-units.root" >&2
+    rm -rf "$stage"
     exit 1
   fi
-  mkdir -p target/release
-  printf '%s\n' "$old" > target/release/.release-units-root
+  printf '%s\n' "$old" > "$stage/root"
   # One stamp for every restored file, so a dependency is not newer than the
-  # unit that links it. See the header.
+  # unit that links it. See the header. The root file was removed above.
   stamp=$(date +%Y-%m-%dT%H:%M:%S)
   while IFS= read -r f; do
-    if [ -f "$f" ]; then
-      touch -d "$stamp" "$f"
+    if [ -f "$stage/$f" ]; then
+      touch -d "$stamp" "$stage/$f"
     fi
   done < <(tar -tf "$src")
-  echo "release-units: restored $(tar -tf "$src" | wc -l | tr -d ' ') entries from $src (build root $old)"
+  rm -rf release-units
+  mv "$stage" release-units
+  echo "release-units: restored $(tar -tf "$src" | wc -l | tr -d ' ') entries from $src into release-units/ (build root $old)"
 }
 
 case "${1:-}" in

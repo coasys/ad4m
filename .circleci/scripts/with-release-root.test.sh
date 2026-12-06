@@ -26,7 +26,7 @@ if ( cd "$TMP/bad" && bash "$SCRIPT" true ) >/dev/null 2>&1; then
 fi
 
 # The first heavy runner has no suffix. Light and we workdirs stay refused.
-allow=$(sed -n "s/^  allow='\\(.*\\)'\$/\\1/p" "$SCRIPT")
+allow=$(sed -n "s/^ *allow='\\(.*\\)'\$/\\1/p" "$SCRIPT")
 [ -n "$allow" ] || { echo "allow regex not found in $SCRIPT" >&2; exit 1; }
 for path in /home/marvin/ci-workdir /home/marvin/ci-workdir-2 /home/marvin/ci-workdir-6; do
   [[ $path =~ $allow ]] || { echo "default allow rejected $path" >&2; exit 1; }
@@ -94,5 +94,34 @@ runner_out=$(cd "$src" && BASH_ENV="$benv" WASM_RUNNER=/opt/from-caller RELEASE_
 [ "$runner_out" = /opt/from-caller ] || { echo "command env was not kept: '$runner_out'" >&2; exit 1; }
 home_out=$(cd "$src" && BASH_ENV="$benv" RELEASE_ROOT_ALLOW="^${old}$" bash "$SCRIPT" bash -c 'printf %s "$HOME"')
 [ "$home_out" = "$HOME" ] || { echo "HOME is '$home_out', want $HOME" >&2; exit 1; }
+
+# The archive is mounted over target/. The runner's own target stays.
+ov=$TMP/ov-src
+host_old=$TMP/ov-old
+mkdir -p "$ov/release-units/target/release" "$ov/target/release" "$host_old/target/release"
+echo OVERLAY > "$ov/release-units/target/release/marker"
+echo HOST > "$ov/target/release/marker"
+echo OTHER > "$host_old/target/release/marker"
+ov_old=$(cd "$host_old" && pwd -P)
+printf '%s\n' "$ov_old" > "$ov/release-units/root"
+if ( cd "$ov" && RELEASE_ROOT_ALLOW="^${ov_old}$" bash "$SCRIPT" false ); then
+  echo "overlay: a failing command reported success" >&2
+  exit 1
+fi
+got=$(cd "$ov" && RELEASE_ROOT_ALLOW="^${ov_old}$" bash "$SCRIPT" cat "$ov_old/target/release/marker")
+[ "$got" = OVERLAY ] || { echo "overlay marker is '$got'" >&2; exit 1; }
+[ "$(cat "$ov/target/release/marker")" = HOST ] || { echo "overlay replaced the host target" >&2; exit 1; }
+[ "$(cat "$host_old/target/release/marker")" = OTHER ] || { echo "overlay wrote the other workdir" >&2; exit 1; }
+
+# Same workdir as the build: only the target overlay is mounted.
+same=$TMP/ov-same
+mkdir -p "$same/release-units/target/release" "$same/target/release"
+echo OVERLAY > "$same/release-units/target/release/marker"
+echo HOST > "$same/target/release/marker"
+same_here=$(cd "$same" && pwd -P)
+printf '%s\n' "$same_here" > "$same/release-units/root"
+got=$(cd "$same" && bash "$SCRIPT" cat target/release/marker)
+[ "$got" = OVERLAY ] || { echo "same-dir overlay marker is '$got'" >&2; exit 1; }
+[ "$(cat "$same/target/release/marker")" = HOST ] || { echo "same-dir overlay replaced the host target" >&2; exit 1; }
 
 echo "with-release-root tests: passed"

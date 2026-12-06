@@ -174,17 +174,25 @@ echo oldsrc > src.rs
 touch -d '2020-01-01' src.rs
 bash "$SCRIPT" restore "$tar"
 [ ! -e release-units.root ] || { echo "restore left release-units.root in the workdir" >&2; exit 1; }
-[ "$(tr -d '\n' < target/release/.release-units-root)" = "$(pwd -P)" ] || {
+[ ! -e release-units/release-units.root ] || {
+  echo "restore left the archive root file in the tree" >&2
+  exit 1
+}
+[ "$(tr -d '\n' < release-units/root)" = "$(pwd -P)" ] || {
   echo "restore did not record the build root" >&2
   exit 1
 }
-[ "$(cat target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib)" = NEWRLIB ]
-[ "$(cat target/release/deps/libad4m_ldk.rlib)" = LDK ]
-[ "$(cat target/release/deps/libad4m_ldk.so)" = SO ]
-[ "$(cat target/release/build/ad4m-executor-cccccccccccccccc/output)" = OUTPUT ]
+[ ! -e target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib ] || {
+  echo "restore wrote into target/; that mixes with the next compile on this runner" >&2
+  exit 1
+}
+[ "$(cat release-units/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib)" = NEWRLIB ]
+[ "$(cat release-units/target/release/deps/libad4m_ldk.rlib)" = LDK ]
+[ "$(cat release-units/target/release/deps/libad4m_ldk.so)" = SO ]
+[ "$(cat release-units/target/release/build/ad4m-executor-cccccccccccccccc/output)" = OUTPUT ]
 src_m=$(stat -c %Y src.rs)
-mtime=$(stat -c %Y target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib)
-ldk_m=$(stat -c %Y target/release/deps/libad4m_ldk.rlib)
+mtime=$(stat -c %Y release-units/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib)
+ldk_m=$(stat -c %Y release-units/target/release/deps/libad4m_ldk.rlib)
 if [ "$mtime" -le "$src_m" ]; then
   echo "restored mtime $mtime is not after the checkout stand-in $src_m" >&2
   exit 1
@@ -239,17 +247,21 @@ PY
 ( cd "$s1" && bash "$SCRIPT" save "$TMP/re.tar" )
 mkdir -p "$s2"
 ( cd "$s2" && bash "$SCRIPT" restore "$TMP/re.tar" )
-root_out=$(cat "$s2/target/release/build/ad4m-executor-cccccccccccccccc/root-output")
+root_out=$(cat "$s2/release-units/target/release/build/ad4m-executor-cccccccccccccccc/root-output")
 [ "$root_out" = "$s1p/out" ] || { echo "root-output is '$root_out', want $s1p/out" >&2; exit 1; }
-[ "$(tr -d '\n' < "$s2/target/release/.release-units-root")" = "$s1p" ] || {
+[ "$(tr -d '\n' < "$s2/release-units/root")" = "$s1p" ] || {
   echo "recorded root is not the build workdir" >&2
   exit 1
 }
+[ ! -e "$s2/target/release/.release-units-root" ] || {
+  echo "restore wrote the root file into target/" >&2
+  exit 1
+}
 grep -q "$s1p/dapp/dist/index.html" \
-  "$s2/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor.json"
-rlib=$(cat "$s2/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib")
+  "$s2/release-units/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor.json"
+rlib=$(cat "$s2/release-units/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib")
 [ "$rlib" = "rlib $s1p" ] || { echo "rlib was rewritten: $rlib" >&2; exit 1; }
-python3 - "$s1p" "$s2/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+python3 - "$s1p" "$s2/release-units/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
 import struct, sys
 root, path = sys.argv[1:]
 data = open(path, "rb").read()
@@ -293,9 +305,9 @@ open(dest, "wb").write(out)
 PY
 ( cd "$short" && bash "$SCRIPT" save "$TMP/re2.tar" )
 ( cd "$long" && bash "$SCRIPT" restore "$TMP/re2.tar" )
-[ "$(cat "$long/target/release/build/ad4m-executor-cccccccccccccccc/root-output")" = "$sp/out" ]
-[ "$(tr -d '\n' < "$long/target/release/.release-units-root")" = "$sp" ]
-python3 - "$sp" "$long/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+[ "$(cat "$long/release-units/target/release/build/ad4m-executor-cccccccccccccccc/root-output")" = "$sp/out" ]
+[ "$(tr -d '\n' < "$long/release-units/root")" = "$sp" ]
+python3 - "$sp" "$long/release-units/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
 import struct, sys
 root, path = sys.argv[1:]
 data = open(path, "rb").read()
