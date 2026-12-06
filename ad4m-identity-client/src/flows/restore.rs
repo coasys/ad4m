@@ -251,7 +251,9 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
     /// vault keeps the staged key for `refresh_master`), except
     /// [`ClientError::RotatedNotRevoked`]: the rotation is published and the revoke is not
     /// ([`RestoreFlow::revoke_locked_out`] retries it). `since` later than now is refused
-    /// before the rotation. Once the rotation and the revoke are published it answers
+    /// before the rotation. A log that already lists this executor's device key, when that
+    /// key is no longer valid, is refused before the rotation. Once the rotation and the
+    /// revoke are published it answers
     /// [`Restored`], whose `enrolled` says whether the enrolment worked. Refused after a
     /// rotation of this flow was published: retry the enrolment with [`RestoreFlow::enrol`],
     /// or, while its revoke is pending, with [`RestoreFlow::revoke_locked_out`].
@@ -280,9 +282,21 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         check_since(since, self.clock)?;
         // Before anything is published: this computer already speaks for another identity,
         // and enrolment would refuse it after the rotation and the revoke had landed.
-        if let Some(other) = self.executor.status().await?.did {
+        // The same when the log already lists this executor's device key and that key is
+        // ended: enrolment refuses it after the publish.
+        let status = self.executor.status().await?;
+        if let Some(other) = status.did {
             if other != self.did {
                 return Err(ClientError::HasIdentity(other));
+            }
+        }
+        let chain = chain_of(self.executor, &self.did).await?;
+        if let Some(id) = chain.state().device_key_id_of(&status.device_key) {
+            if !chain.state().key_valid_at(id, chain.head().seq) {
+                return Err(ClientError::Protocol(format!(
+                    "this device's key was revoked or unlinked from {}; use another executor",
+                    self.did
+                )));
             }
         }
         let scid = scid_of(&self.did)?;
