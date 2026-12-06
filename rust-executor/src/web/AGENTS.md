@@ -14,7 +14,7 @@ Code that exists only in the web executor (`target_arch = "wasm32"`). Declared f
 | `scryer_types.rs` | scryer-prolog's `Term` and `LeafAnswer`, same shape. `lib_wasm.rs` names this crate `scryer_prolog` (`extern crate self as scryer_prolog`) and re-exports both at its root, so ring 2's `use scryer_prolog::Term;` compiles unchanged |
 | `stubs/` | The modules outside ring 2, hand-written: only the items ring 2 names, each returning `stubs::NotAvailable` or native's "absent" answer. Declared by path in `lib_wasm.rs` (and two in `perspectives/mod.rs`). See `stubs/AGENTS.md` |
 | `languages/` | The language host channel (`crate::language_host`, declared by path in `lib_wasm.rs`): typed language/export/args requests on an mpsc queue, served one at a time by the owner task that holds the page's host function. `mod.rs` is the channel and registry, `language.rs` the typed calls `crate::languages` makes, `install.rs` install-by-address and the boot-time system-language load (the trust paths and the per-address install records) |
-| `prolog_service/` | `crate::prolog_service` without scryer: the items ring 2 names, same signatures as native, `PROLOG_MODE` `Disabled`; every query is an error ("Prolog is not available in the web executor"). Declared by path in `lib_wasm.rs` as `crate::prolog_service`. `python3 -I scripts/web-executor/check-prolog-stub.py` checks that every `prolog_service::` path ring 2 uses is here |
+| `prolog_service/` | `crate::prolog_service` without scryer: the items ring 2 names, same signatures as native, `PROLOG_MODE` `Disabled`; every query is an error ("Prolog is not available in the web executor"). `_remove_perspective_pool` returns `Ok` (there is no pool). Declared by path in `lib_wasm.rs` as `crate::prolog_service`. `python3 -I scripts/web-executor/check-prolog-stub.py` checks that every `prolog_service::` path ring 2 uses is here |
 
 Invariants:
 - Same names as the tokio items `crate::rt` re-exports on native. `JoinError` on both
@@ -27,5 +27,6 @@ Check: `bash scripts/web-executor/check.sh` (repo root) prints `wasm32 check: <n
 `wasm32 link: ok` and the Wasm size.
 
 Tests: `wasm-bindgen-test` under Node in `web-executor-link-test/tests/` (the executor's own
-`--lib` tests do not build for wasm32). The smoke test: `bash scripts/web-executor/build.sh &&
-node tests/web-executor/smoke.mjs`.
+`--lib` tests do not build for wasm32: ring-2 test modules import `crate::test_utils`, which
+`lib_wasm.rs` does not declare). `check.sh` runs that suite. The smoke test:
+`bash scripts/web-executor/build.sh && node tests/web-executor/smoke.mjs`.

@@ -16,13 +16,16 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 | `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |
 | `mcp.rs` | `shacl` | — |
 | `interpretation.rs`, `agent_session.rs` | `interpretation/types.rs` | every run and overlay call an error; two pure helpers copied |
-| `mod.rs` | — | `NotAvailable`, the error every stub returns |
+| `mod.rs` | — | `NotAvailable` and `not_available()` (an `anyhow::Error` that holds that value) |
 
 Rules:
 - Only the items ring 2 names. Add an item when the wasm32 check asks for it, not before.
-- Same signatures as native. A stub returns `NotAvailable` ("... is not available in the web
-  executor") or the native "absent" answer; it never panics (no `unimplemented!`, `todo!`,
-  `unwrap`).
+- Same signatures as native. A stub returns an error or the native "absent" answer; it never
+  panics (no `unimplemented!`, `todo!`, `unwrap`). The message is the text of `NotAvailable`
+  ("... is not available in the web executor"). Language and Holochain put that text in
+  `LanguageError::RuntimeError`. Identity returns a `WsRpcError` with that text. A caller
+  cannot downcast those to `NotAvailable`. `not_available()` is the `anyhow::Error` that
+  holds one.
   Exception: `identity::check_signed*` do real work (they verify the signature) and so
   return verdicts, not an "absent" answer.
 
