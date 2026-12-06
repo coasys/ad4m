@@ -2,6 +2,30 @@
 
 CI config (`config.yml`) and its scripts.
 
+## Resource classes
+
+`config.yml` names three self-hosted machine classes. `coasys/miguel` is the YAML
+anchor `miguel_class` under `references`. A job uses that pool by setting
+`resource_class: *miguel_class`.
+
+- `coasys/marvin` — jobs that compile Rust (`build`, `clippy`, `rust-tests`,
+  `rust-tests-timing`, `rust-client-tests`), `integration-tests-sfu-e2e`, and the
+  nightly workflow (`llm-e2e`, the sfu wind tunnels, `coasys-spaces`, `feed-scale`,
+  `agent-scale`, `link-scale`, `integration-tests-agent-harness`).
+  `integration-tests-agent-harness` needs Docker, which the class does not supply.
+- `coasys/marvin-light` — jobs that restore `build`'s stash (`CI_ARTIFACT_DIR`,
+  default `/var/lib/ci-artifacts`) on the same host as `build`: `publish-executor`,
+  `integration-tests-cli`, and the JS integration suites (`integration-tests-js`,
+  `integration-tests-multi-node-server-link`, `integration-tests-identity`,
+  `integration-tests-multi-node-holochain`, `integration-tests-multi-user-simple`,
+  `integration-tests-email-verification`, `integration-tests-mcp`,
+  `integration-tests-model`). Also `fmt` and `js-unit-tests`.
+- `coasys/miguel` — `plugin-ad4m-tests` and `deploy-scripts`. These hosts have no
+  Docker. Two runner instances share one network namespace and each runs one job,
+  so a suite that binds a fixed port stays off this class. `integration-tests-cli`
+  binds port 4000 ([tests/integration.bats](../tests/integration.bats)).
+
+
 `integration-tests-mcp` and `integration-tests-email-verification` run on dev
 pushes only (a branch filter in `build-and-test`), from `build`'s stash. To run
 one on a PR, run its script locally. `integration-tests-sfu-e2e` runs on every

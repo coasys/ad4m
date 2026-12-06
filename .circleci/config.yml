@@ -26,13 +26,19 @@ parameters:
 
 references:
   ad4m_image: &ad4m_image coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+  # The miguel pool's name, once. A job moves onto it by setting
+  # `resource_class: *miguel_class`, and back by restoring the old class on that line.
+  miguel_class: &miguel_class coasys/miguel
 
-# Self-hosted machine runners on marvin (AMD Ryzen 9 9950X, 60GB RAM, Ubuntu 25.04), two pools:
+# Self-hosted machine runners, three classes. marvin (AMD Ryzen 9 9950X, 60GB RAM,
+# Ubuntu 25.04) runs the first two:
 # - coasys/marvin: every job that compiles Rust (build, clippy, rust-tests) and llm-e2e
-#   (local Ollama). Few runners, each with a warm ~28GB target/ cache.
-# - coasys/marvin-light: every job that compiles no Rust. These jobs restore the stashed
-#   binaries (integration tests, CLI, publish-executor), run Node only (js-unit-tests,
-#   plugin) or only parse Rust (fmt). More runners, with small working dirs.
+#   (local Ollama), plus the other nightly jobs and integration-tests-sfu-e2e. Few
+#   runners, each with a warm ~28GB target/ cache.
+# - coasys/marvin-light: jobs that restore build's host-local stash (integration tests,
+#   CLI, publish-executor), plus fmt and js-unit-tests. More runners, small working dirs.
+# - coasys/miguel (*miguel_class): plugin-ad4m-tests and deploy-scripts. No Docker, no
+#   host-local stash, no fixed test port. Two runners.
 # Only `build` gates the integration tests. clippy, rust-tests and publish-executor start
 # after it and run next to the integration tests. fmt, js-unit-tests and plugin-ad4m-tests
 # start at once.
@@ -2065,7 +2071,7 @@ jobs:
 
   plugin-ad4m-tests:
     machine: true
-    resource_class: coasys/marvin-light
+    resource_class: *miguel_class
     steps:
       - fix_workdir
       - checkout
@@ -2112,7 +2118,7 @@ jobs:
     #    down. The stubs make the whole run take seconds and touch nothing
     #    outside a temp dir.
     machine: true
-    resource_class: coasys/marvin-light
+    resource_class: *miguel_class
     steps:
       - fix_workdir
       - checkout
