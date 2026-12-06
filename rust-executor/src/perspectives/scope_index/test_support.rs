@@ -40,6 +40,15 @@ pub fn message_shape() -> ModelShape {
     .expect("the test shape parses")
 }
 
+/// A signer the key map was told no log lists. A file import fetches no log,
+/// so it stores a link of a signer it was not told about as `cantCheck`, which
+/// makes no member.
+pub fn unlisted_signer() -> TestSigner {
+    let signer = TestSigner::generate();
+    crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+    signer
+}
+
 /// A link `source predicate target` signed by `signer` at `ms` (milliseconds
 /// since the epoch), stored as `Shared`.
 pub fn signed(

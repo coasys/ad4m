@@ -122,7 +122,7 @@ export function sfuScenario(
       }
       if (port) deregisterPorts([port]);
       if (runDir && existsSync(runDir)) {
-        if (succeeded) {
+        if (succeeded && !process.env.SFU_KEEP_LOGS) {
           rmSync(runDir, { recursive: true, force: true });
         } else {
           console.warn(`[${scenario.id}] logs kept in ${runDir}`);
@@ -144,6 +144,9 @@ export function sfuScenario(
       const result = await scenario.run(ctx);
       // Numbers for the nightly performance history (only when PERF_RESULTS_DIR is set).
       writePerfResults(scenario.id, result);
+      // mocha's diff view can cut an assertion message to its first word ("FAILED"),
+      // so the reason goes to the log in full as well.
+      if (!result.passed) console.error(`[${scenario.id}] ${result.summary}`);
       expect(result.passed, result.summary).to.be.true;
     });
   });

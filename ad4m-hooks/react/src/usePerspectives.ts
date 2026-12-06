@@ -1,105 +1,67 @@
-import { useState, useEffect, useRef } from "react";
-import { Ad4mClient, EventMap, PerspectiveProxy } from "@coasys/ad4m";
+import { useEffect, useMemo, useRef } from "react";
+import { Ad4mClient, PerspectiveProxy } from "@coasys/ad4m";
+import { useLive } from "./useLive";
 
 type UUID = string;
 
+/**
+ * The agent's perspectives, read from the client's mirror: the executor's
+ * `perspective-added`, `-updated` and `-removed` events change the list and re-render, a
+ * reconnect reloads it. Hooks with one client share the list and its proxies; two clients
+ * share nothing. Link callbacks fire for every perspective listed.
+ */
 export function usePerspectives(client: Ad4mClient) {
-    const [perspectives, setPerspectives] = useState<{ [x: UUID]: PerspectiveProxy }>({});
-    const [neighbourhoods, setNeighbourhoods] = useState<{ [x: UUID]: PerspectiveProxy }>({});
+    const listed = useLive(useMemo(() => client.perspective.all(), [client]))?.value;
+    const perspectives = useMemo<{ [x: UUID]: PerspectiveProxy }>(
+        () => Object.fromEntries((listed ?? []).map((p) => [p.uuid, p])),
+        [listed]
+    );
     const onAddedLinkCbs = useRef<Function[]>([]);
     const onRemovedLinkCbs = useRef<Function[]>([]);
-    const hasFetched = useRef(false);
+    /** Per listed proxy, what releases this hook's link listeners. The proxy is shared. */
+    const listening = useRef(new Map<PerspectiveProxy, (() => void)[]>());
+
+    const addListeners = (p: PerspectiveProxy) => [
+        p.on("link-added", ({ link }) => {
+            onAddedLinkCbs.current.forEach((cb) => {
+                cb(p, link);
+            });
+        }),
+
+        p.on("link-removed", ({ link }) => {
+            onRemovedLinkCbs.current.forEach((cb) => {
+                cb(p, link);
+            });
+        }),
+
+        // An update replaces a link: the old one leaves, the new one arrives.
+        p.on("link-updated", ({ oldLink, newLink }) => {
+            onRemovedLinkCbs.current.forEach((cb) => cb(p, oldLink));
+            onAddedLinkCbs.current.forEach((cb) => cb(p, newLink));
+        }),
+    ];
+
+    /** Releases the listeners of every proxy that is not in `keep`. */
+    const releaseAllBut = (keep: Set<PerspectiveProxy>) => {
+        for (const [p, releases] of listening.current) {
+            if (keep.has(p)) continue;
+            releases.forEach((release) => release());
+            listening.current.delete(p);
+        }
+    };
 
     useEffect(() => {
-        const fetchPerspectives = async () => {
-            if (hasFetched.current) return;
-            hasFetched.current = true;
+        releaseAllBut(new Set(listed));
+        for (const p of listed ?? []) if (!listening.current.has(p)) listening.current.set(p, addListeners(p));
+    }, [listed]);
 
-            const allPerspectives = await client.perspective.all();
-            const newPerspectives: { [x: UUID]: PerspectiveProxy } = {};
+    // The listeners go with the component.
+    useEffect(() => () => releaseAllBut(new Set()), []);
 
-            allPerspectives.forEach((p) => {
-                newPerspectives[p.uuid] = p;
-                addListeners(p);
-            });
-
-            setPerspectives(newPerspectives);
-        };
-
-        const addListeners = (p: PerspectiveProxy) => {
-            p.on("link-added", ({ link }) => {
-                onAddedLinkCbs.current.forEach((cb) => {
-                    cb(p, link);
-                });
-            });
-
-            p.on("link-removed", ({ link }) => {
-                onRemovedLinkCbs.current.forEach((cb) => {
-                    cb(p, link);
-                });
-            });
-
-            // An update replaces a link: the old one leaves, the new one arrives.
-            p.on("link-updated", ({ oldLink, newLink }) => {
-                onRemovedLinkCbs.current.forEach((cb) => cb(p, oldLink));
-                onAddedLinkCbs.current.forEach((cb) => cb(p, newLink));
-            });
-        };
-
-        const perspectiveUpdatedListener = async ({ perspective: handle }: EventMap["perspective-updated"]) => {
-            const perspective = await client.perspective.byUUID(handle.uuid);
-            if (perspective) {
-                setPerspectives((prevPerspectives) => ({
-                    ...prevPerspectives,
-                    [handle.uuid]: perspective,
-                }));
-            }
-        };
-
-        const perspectiveAddedListener = async ({ perspective: handle }: EventMap["perspective-added"]) => {
-            const perspective = await client.perspective.byUUID(handle.uuid);
-            if (perspective) {
-                setPerspectives((prevPerspectives) => ({
-                    ...prevPerspectives,
-                    [handle.uuid]: perspective,
-                }));
-                addListeners(perspective);
-            }
-        };
-
-        const perspectiveRemovedListener = ({ perspectiveUuid: uuid }: EventMap["perspective-removed"]) => {
-            setPerspectives((prevPerspectives) => {
-                const newPerspectives = { ...prevPerspectives };
-                delete newPerspectives[uuid];
-                return newPerspectives;
-            });
-        };
-
-        fetchPerspectives();
-
-        const releases = [
-            client.on("perspective-updated", perspectiveUpdatedListener),
-            client.on("perspective-added", perspectiveAddedListener),
-            client.on("perspective-removed", perspectiveRemovedListener),
-        ];
-
-        return () => releases.forEach((release) => release());
-    }, []);
-
-    useEffect(() => {
-        const newNeighbourhoods = Object.keys(perspectives).reduce((acc, key) => {
-            if (perspectives[key]?.sharedUrl) {
-                return {
-                    ...acc,
-                    [key]: perspectives[key],
-                };
-            } else {
-                return acc;
-            }
-        }, {});
-
-        setNeighbourhoods(newNeighbourhoods);
-    }, [perspectives]);
+    const neighbourhoods = useMemo(
+        () => Object.fromEntries(Object.entries(perspectives).filter(([, p]) => p.sharedUrl)),
+        [perspectives]
+    );
 
     function onLinkAdded(cb: Function) {
         onAddedLinkCbs.current.push(cb);

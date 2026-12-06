@@ -1,14 +1,11 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest, RequestPayload } from "fastify";
+import { Transform } from "node:stream";
 import { didToPublicKey, hashMessageForVerify, verifyHex, type AuthManager, type ChallengeStore } from "./auth.js";
 import type { LinkServerDB } from "./db.js";
 import type { SealedBox } from "./encryption.js";
 import type { SlidingWindowLimiter } from "./rate-limit.js";
 import type { TelepresenceManager } from "./telepresence.js";
-import {
-  isEncryptedLinkData,
-  type LinkExpression,
-  type RoomParams,
-} from "./types.js";
+import type { BatchCommit, LogEntry, RoomParams } from "./types.js";
 import type { WsManager } from "./ws.js";
 
 export interface RouteContext {
@@ -21,7 +18,9 @@ export interface RouteContext {
   rateLimits: {
     authIp: SlidingWindowLimiter;
     roomJwt: SlidingWindowLimiter;
-    commitJwt: SlidingWindowLimiter;
+    /** Commit body bytes per JWT and window. */
+    commitBytes: SlidingWindowLimiter;
+    missingJwt: SlidingWindowLimiter;
   };
 }
 
@@ -96,9 +95,13 @@ export function removeMember(ctx: Pick<RouteContext, "db" | "auth" | "ws">, room
   return removed;
 }
 
-function rateLimitHook(limiter: SlidingWindowLimiter, keyOf: (request: FastifyRequest) => string) {
+function rateLimitHook(
+  limiter: SlidingWindowLimiter,
+  keyOf: (request: FastifyRequest) => string,
+  costOf: (request: FastifyRequest) => number = () => 1
+) {
   return async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const check = limiter.check(keyOf(request));
+    const check = limiter.check(keyOf(request), costOf(request));
     if (!check.allowed) {
       reply
         .header("Retry-After", String(check.retryAfterSec))
@@ -112,45 +115,110 @@ function ipRateLimit(limiter: SlidingWindowLimiter) {
   return rateLimitHook(limiter, (request) => request.ip);
 }
 
-function jwtRateLimit(limiter: SlidingWindowLimiter) {
-  return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip);
+function jwtRateLimit(limiter: SlidingWindowLimiter, costOf?: (request: FastifyRequest) => number) {
+  return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip, costOf);
 }
 
-/** The most links (`/render`) or diffs (`/sync`) one page may carry. */
-export const MAX_PAGE_LIMIT = 5000;
-
-/** The page size of a `/render` or `/sync` request that names no `limit`. */
-export const DEFAULT_PAGE_LIMIT = 500;
-
-/** The page size a request asks for; null when `limit` is not an integer from 1 to MAX_PAGE_LIMIT. */
-function parsePageLimit(raw: string | undefined): number | null {
-  if (raw === undefined) return DEFAULT_PAGE_LIMIT;
-  if (!/^\d+$/.test(raw)) return null;
-  const limit = Number(raw);
-  return limit >= 1 && limit <= MAX_PAGE_LIMIT ? limit : null;
+/**
+ * Counts the bytes of a request's body as they arrive (`receivedBytes`), so
+ * a body is charged its size on the wire, with or without Content-Length.
+ */
+async function countBody(request: FastifyRequest, _reply: FastifyReply, payload: RequestPayload): Promise<RequestPayload> {
+  request.receivedBytes = 0;
+  const counted = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      request.receivedBytes! += chunk.length;
+      callback(null, chunk);
+    },
+  });
+  payload.on("error", (err) => counted.destroy(err));
+  return payload.pipe(counted);
 }
 
-/** Where a paged `/render` resumes: the snapshot's `upto` and the last `(sequence, link_hash)` sent. */
-interface RenderCursor {
-  upto: number;
-  sequence: number;
-  hash: string;
+/** The bytes of a request's body, as `countBody` counted them. */
+function bodyBytes(request: FastifyRequest): number {
+  return request.receivedBytes ?? 0;
 }
 
-function encodeRenderCursor(cursor: RenderCursor): string {
-  return Buffer.from(JSON.stringify([cursor.upto, cursor.sequence, cursor.hash])).toString("base64url");
-}
+/**
+ * The JSON one `/render` or `/sync` page carries, in bytes. A page is about
+ * 3 s at the 0.36 MB/s one connection to a far server gets, before
+ * compression. The server sizes pages; a client cannot. A page stops before
+ * the entry that would cross it, unless the page is empty: an entry larger
+ * than this goes alone, never split.
+ */
+export const PAGE_BYTES = 1_000_000;
 
-function decodeRenderCursor(raw: string): RenderCursor | null {
-  try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
-    if (!Array.isArray(parsed) || parsed.length !== 3) return null;
-    const [upto, sequence, hash] = parsed as unknown[];
-    if (!Number.isSafeInteger(upto) || !Number.isSafeInteger(sequence) || typeof hash !== "string") return null;
-    return { upto: upto as number, sequence: sequence as number, hash };
-  } catch {
-    return null;
+/**
+ * The most link hashes one page carries, however small its entries are. An
+ * entry with more hashes than this goes alone on a page, never split.
+ */
+export const MAX_PAGE_ITEMS = 5000;
+
+/** The most hashes one `/missing` call asks about. */
+export const MAX_MISSING_HASHES = 10_000;
+
+/** Pages `entries`: stops before the entry that would make the page full, and names the last sequence sent as `next`. */
+function page(entries: IterableIterator<LogEntry>): { entries: LogEntry[]; next: number | null } {
+  const out: LogEntry[] = [];
+  let items = 0;
+  let bytes = 0;
+  for (const entry of entries) {
+    const count = entry.added.length + entry.removed.length;
+    // The entry's JSON: its batch, and each hash quoted with a comma.
+    const size = entry.batch.ciphertext.length + entry.batch.nonce.length + count * 67 + 200;
+    if (out.length > 0 && (items + count > MAX_PAGE_ITEMS || bytes + size > PAGE_BYTES)) {
+      return { entries: out, next: out[out.length - 1].sequence };
+    }
+    items += count;
+    bytes += size;
+    out.push(entry);
   }
+  return { entries: out, next: null };
+}
+
+const LINK_HASH = /^[0-9a-f]{64}$/;
+
+function isHashList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((h) => typeof h === "string" && LINK_HASH.test(h));
+}
+
+/** Whether `value` is canonical base64 (padded): the database keeps it as sent and serves it to every member. */
+function isBase64(value: unknown): value is string {
+  return typeof value === "string" && Buffer.from(value, "base64").toString("base64") === value;
+}
+
+/** A commit's body, or an error message. Only the batch fields: anything beside them would be stored in the clear. */
+function parseCommit(body: Record<string, unknown>): BatchCommit | string {
+  const { batch, added, removed } = body as Partial<BatchCommit>;
+  if (Object.keys(body).some((key) => key !== "batch" && key !== "added" && key !== "removed")) {
+    return "a commit carries only batch, added and removed";
+  }
+  if (
+    !batch || typeof batch !== "object" || Object.keys(batch).length !== 3 ||
+    !isBase64(batch.ciphertext) || !isBase64(batch.nonce) ||
+    !(Number.isSafeInteger(batch.key_version) && batch.key_version > 0)
+  ) {
+    return "batch must be exactly {ciphertext, nonce, key_version}: base64, base64 and a positive integer";
+  }
+  if (!isHashList(added) || !isHashList(removed)) {
+    return "added and removed must be arrays of link hashes (64 lowercase hex characters)";
+  }
+  if (added.length === 0 && removed.length === 0) {
+    return "commit must contain at least one addition or removal";
+  }
+  return { batch, added, removed };
+}
+
+/** A non-negative integer query parameter, `fallback` when absent, null when malformed. */
+function sequenceParam(raw: string | undefined, fallback: number): number | null {
+  if (raw === undefined) return fallback;
+  return /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
+}
+
+/** Whether `did` lacks a version of the room's key, so a member holding it has to grant it. */
+function lacksRoomKey(ctx: Pick<RouteContext, "db">, roomId: string, did: string): boolean {
+  return ctx.db.getAllRoomKeys(roomId, did).length < ctx.db.getLatestKeyVersion(roomId);
 }
 
 export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
@@ -221,6 +289,13 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       }
 
       const { token, expiresAt } = await ctx.auth.issueSession(body.did, roomId);
+      // A member joins without the room's keys, and its WebSocket may never
+      // connect (the joiner's catch-up can fail first). `key-needed` tells the
+      // members online to grant them; it is not presence, so a sign-in does
+      // not make the DID an online peer.
+      if (lacksRoomKey(ctx, roomId, body.did)) {
+        ctx.ws.broadcast(roomId, { type: "key-needed", did: body.did }, { excludeDid: body.did });
+      }
       return reply.send({ token, expiresAt });
     }
   );
@@ -230,66 +305,30 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
   app.post(
     "/rooms/:roomId/commit",
     {
+      preParsing: countBody,
       preHandler: [
         requireAuth(ctx),
         jwtRateLimit(ctx.rateLimits.roomJwt),
-        jwtRateLimit(ctx.rateLimits.commitJwt),
+        jwtRateLimit(ctx.rateLimits.commitBytes, bodyBytes),
       ],
     },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const body = request.body as { additions?: unknown; removals?: unknown } | null;
-      if (!body || typeof body !== "object") {
-        return reply.code(400).send({ error: "request body must be an object with additions and/or removals" });
+      const body = request.body as Record<string, unknown> | null;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return reply.code(400).send({ error: "request body must be a commit object" });
       }
-      if (body.additions !== undefined && !Array.isArray(body.additions)) {
-        return reply.code(400).send({ error: "additions must be an array" });
-      }
-      if (body.removals !== undefined && !Array.isArray(body.removals)) {
-        return reply.code(400).send({ error: "removals must be an array" });
-      }
-      const additions = (body.additions as LinkExpression[] | undefined) ?? [];
-      const removals = (body.removals as LinkExpression[] | undefined) ?? [];
+      const commit = parseCommit(body);
+      if (typeof commit === "string") return reply.code(400).send({ error: commit });
 
-      if (additions.length === 0 && removals.length === 0) {
-        return reply.code(400).send({ error: "commit must contain at least one addition or removal" });
-      }
+      const entry = ctx.db.commit(claims.roomId, commit, claims.did);
+      // A commit that changed nothing (a resend) has no place in the log, so
+      // its answer names no sequence.
+      if (!entry) return reply.send({});
 
-      // Every room is end-to-end encrypted from creation: refuse plaintext links.
-      for (const link of [...additions, ...removals]) {
-        if (!link || typeof link !== "object") {
-          return reply.code(400).send({ error: "each link must be an object" });
-        }
-        if (!link.data || typeof link.data !== "object") {
-          return reply.code(400).send({ error: "each link must have a data object" });
-        }
-        // Only ciphertext and nonce: a plaintext key beside them would be stored and served in the clear.
-        if (!isEncryptedLinkData(link.data) || Object.keys(link.data).length !== 2) {
-          return reply.code(400).send({
-            error: "this room requires end-to-end encryption; link data must be exactly {ciphertext, nonce}",
-          });
-        }
-        if (!link.link_hash || typeof link.link_hash !== "string") {
-          return reply.code(400).send({ error: "encrypted links must include a link_hash" });
-        }
-        if (link.key_version !== undefined && !(Number.isSafeInteger(link.key_version) && link.key_version > 0)) {
-          return reply.code(400).send({ error: "key_version must be a positive integer" });
-        }
-      }
+      ctx.ws.broadcast(claims.roomId, { type: "diff", entry }, { excludeDid: claims.did });
 
-      const { sequence, revision } = ctx.db.applyDiffAndAppend(
-        claims.roomId,
-        { additions, removals },
-        claims.did
-      );
-
-      ctx.ws.broadcast(
-        claims.roomId,
-        { type: "diff", payload: { additions, removals }, revision, sequence },
-        { excludeDid: claims.did }
-      );
-
-      return reply.send({ sequence, revision });
+      return reply.send({ sequence: entry.sequence, revision: entry.revision });
     }
   );
 
@@ -301,20 +340,10 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const query = request.query as { since?: string; limit?: string };
-      const parsedSince = query.since !== undefined ? Number.parseInt(query.since, 10) : 0;
-      const since = Number.isFinite(parsedSince) ? Math.max(parsedSince, 0) : 0;
-      const limit = parsePageLimit(query.limit);
-      if (limit === null) return reply.code(400).send({ error: `limit must be an integer from 1 to ${MAX_PAGE_LIMIT}` });
-      const revision = ctx.db.getRoomRevision(claims.roomId);
-      const sequence = ctx.db.getMaxSequence(claims.roomId);
-      // One row past the page tells whether another page follows.
-      const rows = ctx.db.getDiffPageSince(claims.roomId, since, limit + 1);
-      const page = rows.slice(0, limit);
-      const next = rows.length > limit ? page[page.length - 1].sequence : null;
-      // Each entry names its sequence, so a client's cursor never runs ahead of what it applied.
-      const diffs = page.map((row) => ({ ...(JSON.parse(row.diff_data) as object), sequence: row.sequence }));
-      return reply.send({ diffs, revision, sequence, next });
+      const since = sequenceParam((request.query as { since?: string }).since, 0);
+      if (since === null) return reply.code(400).send({ error: "since must be a non-negative integer" });
+      const { sequence } = ctx.db.head(claims.roomId);
+      return reply.send({ ...page(ctx.db.entriesSince(claims.roomId, since)), sequence });
     }
   );
 
@@ -323,27 +352,32 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const query = request.query as { limit?: string; next?: string };
-      const limit = parsePageLimit(query.limit);
-      if (limit === null) return reply.code(400).send({ error: `limit must be an integer from 1 to ${MAX_PAGE_LIMIT}` });
-      const revision = ctx.db.getRoomRevision(claims.roomId);
-      const sequence = ctx.db.getMaxSequence(claims.roomId);
-      // The first page pins the snapshot at the room's current sequence; the
-      // cursor carries it to every later page.
-      let cursor: RenderCursor = { upto: sequence, sequence: 0, hash: "" };
-      if (query.next !== undefined) {
-        const decoded = decodeRenderCursor(query.next);
-        if (!decoded) return reply.code(400).send({ error: "malformed next cursor" });
-        cursor = decoded;
+      const query = request.query as { after?: string; upto?: string };
+      const head = ctx.db.head(claims.roomId).sequence;
+      // The first page pins the snapshot at the room's head; the client sends it back as `upto`.
+      const after = sequenceParam(query.after, 0);
+      const upto = sequenceParam(query.upto, head);
+      if (after === null || upto === null) {
+        return reply.code(400).send({ error: "after and upto must be non-negative integers" });
       }
-      const rows = ctx.db.getActiveLinkPage(claims.roomId, cursor.upto, cursor, limit + 1);
-      const page = rows.slice(0, limit);
-      const last = page[page.length - 1];
-      const next = rows.length > limit
-        ? encodeRenderCursor({ upto: cursor.upto, sequence: last.sequence, hash: last.link_hash })
-        : null;
-      const links = page.map((row) => JSON.parse(row.link_data) as LinkExpression);
-      return reply.send({ links, revision, sequence, upto: cursor.upto, next });
+      const pinned = Math.min(upto, head);
+      const { entries, next } = page(ctx.db.liveEntries(claims.roomId, after, pinned));
+      return reply.send({ entries, upto: pinned, revision: ctx.db.revisionAt(claims.roomId, pinned), next });
+    }
+  );
+
+  app.post(
+    "/rooms/:roomId/missing",
+    { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.missingJwt)] },
+    async (request, reply) => {
+      const claims = request.authClaims!;
+      const hashes = (request.body as { hashes?: unknown } | null)?.hashes;
+      if (!isHashList(hashes) || hashes.length > MAX_MISSING_HASHES) {
+        return reply.code(400).send({ error: `hashes must be an array of at most ${MAX_MISSING_HASHES} link hashes` });
+      }
+      // The head names the state the answer is of: a member trusts it only at the same sequence.
+      const { sequence } = ctx.db.head(claims.roomId);
+      return reply.send({ missing: ctx.db.missing(claims.roomId, hashes), sequence });
     }
   );
 
@@ -352,9 +386,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const revision = ctx.db.getRoomRevision(claims.roomId);
-      const sequence = ctx.db.getMaxSequence(claims.roomId);
-      return reply.send({ revision, sequence });
+      return reply.send(ctx.db.head(claims.roomId));
     }
   );
 

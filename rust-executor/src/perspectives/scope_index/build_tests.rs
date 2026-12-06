@@ -705,7 +705,7 @@ fn a_new_rule_of_a_running_class_runs_after_it() {
         links.push(flag_link(&s, &id, T0 + i));
         links.push(signed(&s, &id, TYPE, "si://Message2", T0 + i));
     }
-    store.apply_diff(&[], &links).unwrap();
+    store.apply_diff(&[], &links, true).unwrap();
     let old = store.scope_index_ensure(&message_shape()).unwrap().unwrap();
     let new = store
         .scope_index_ensure(&shape_with_flag("si://Message2"))
@@ -841,7 +841,7 @@ fn a_phase_0_seen_under_the_lock_takes_a_new_snapshot() {
 /// one the write paths keep (`import_tests.rs` has the other cases).
 #[test]
 fn an_import_into_a_ready_class_ends_with_the_incremental_index() {
-    let signer = TestSigner::generate();
+    let signer = unlisted_signer();
     let mut links = Vec::new();
     for i in 0..(BATCH + 40) {
         let id = format!("si://m/{i:05}");

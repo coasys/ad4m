@@ -7,9 +7,13 @@
 // The output directory receives:
 //   docker_seed.json          — seed file for the executor
 //   languages/<hash>/bundle.js — pre-populated language bundles
+//   language-language-store/  — address.txt and the language-language's
+//                               meta-<hash>.json / bundle-<hash>.js files
 //
-// The hash algorithm matches the executor's calculate_language_hash():
-//   SHA-256 → CIDv1 (raw codec 0x00) → multibase base58btc → "Qm" prefix
+// The hash algorithm matches the executor's legacy_content_hash()
+// (ad4m-legacy-hash-v0): SHA-256 → CIDv1 (codec 0x00) → multibase
+// base58btc → "Qm" prefix. Bootstrap languages keep their legacy
+// addresses; only newly published languages get CIDv1 (bafk…) addresses.
 
 import { createHash } from "node:crypto";
 import { readFileSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
@@ -20,10 +24,12 @@ import { fileURLToPath } from "node:url";
 // Hand-rolled to avoid npm dependencies in the Docker build context.
 // This script runs during `docker build` where node_modules may not be
 // available and adding a `pnpm install` would bust the cache layer.
-// The algorithm exactly mirrors rust-executor's calculate_language_hash():
-//   SHA-256 → multihash (0x12, 0x20) → CIDv1 (raw codec 0x00) →
+// The algorithm exactly mirrors rust-executor's legacy_content_hash()
+// (ad4m-legacy-hash-v0):
+//   SHA-256 → multihash (0x12, 0x20) → CIDv1 (codec 0x00) →
 //   multibase base58btc ('z' prefix) → "Qm" prefix.
-// If the Rust implementation changes, this must change to match.
+// These seeded bootstrap languages keep their legacy addresses; newly
+// published languages get CIDv1 (bafk…) addresses instead.
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -155,16 +161,19 @@ writeFileSync(
     JSON.stringify(seed, null, 2)
 );
 
-// Build language-language KV file so storageGet("bundle-<hash>") and
-// storageGet("meta-<hash>") both work at executor startup. Without these,
+// The language-language's store in its shared mode (`storagePath`, see
+// bootstrap-languages/local/language-language.js): one meta-<hash>.json and
+// one bundle-<hash>.js per bootstrap language, so expressionGet and
+// languageGetSource find them at executor startup. Without these,
 // applyTemplateAndPublish (used by Flux createCommunity) fails with
 // "Language not found" because expressionGet returns null.
 const langLangAddr = addresses.languageLanguage;
-const kv = {};
+const storeDir = join(outputDir, "language-language-store");
+mkdirSync(storeDir, { recursive: true });
 for (const lang of LANGUAGES) {
     if (lang.role === "languageLanguage") continue;
     const addr = addresses[lang.role];
-    kv[langLangAddr + "::bundle-" + addr] = bundles[lang.role];
+    writeFileSync(join(storeDir, "bundle-" + addr + ".js"), bundles[lang.role]);
 
     // author left empty on purpose — stamped to the container DID at first boot.
     const expression = {
@@ -182,15 +191,9 @@ for (const lang of LANGUAGES) {
         },
         proof: { key: "", signature: "" },
     };
-    kv[langLangAddr + "::meta-" + addr] = JSON.stringify(expression);
+    writeFileSync(join(storeDir, "meta-" + addr + ".json"), JSON.stringify(expression));
 }
-const sortedKv = {};
-Object.keys(kv).sort().forEach(k => { sortedKv[k] = kv[k]; });
-
-const kvDir = join(outputDir, "language-language-kv");
-mkdirSync(kvDir, { recursive: true });
-writeFileSync(join(kvDir, "ad4m-language-kv.json"), JSON.stringify(sortedKv));
-writeFileSync(join(kvDir, "address.txt"), langLangAddr);
+writeFileSync(join(storeDir, "address.txt"), langLangAddr);
 
 // Write file-storage language hash so the Dockerfile can patch WE's
 // hardcoded FILE_STORAGE_LANGUAGE constant to use the Docker-local version.
@@ -201,5 +204,5 @@ if (addresses.fileStorageLanguage) {
 
 console.log("\nSeed written to: " + join(outputDir, "docker_seed.json"));
 console.log("Pre-seed languages in: " + join(outputDir, "languages"));
-console.log("Language-language KV: " + join(kvDir, "ad4m-language-kv.json"));
+console.log("Language-language store: " + storeDir);
 console.log("Language-language address: " + langLangAddr);

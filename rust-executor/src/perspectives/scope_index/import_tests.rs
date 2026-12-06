@@ -40,7 +40,7 @@ impl Drop for Limits {
 /// some forged), channel links (some forged), body links. Seeded.
 fn adds(seed: u64, members: usize) -> Vec<LinkExpression> {
     let mut rng = StdRng::seed_from_u64(seed);
-    let signers = [TestSigner::generate(), TestSigner::generate()];
+    let signers = [unlisted_signer(), unlisted_signer()];
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |l: LinkExpression| {
@@ -182,14 +182,14 @@ fn an_import_into_an_empty_store_is_ready_with_the_incremental_index() {
 fn an_import_into_a_store_with_members_ends_with_the_incremental_index() {
     let all = adds(2, 600);
     let (stored, file) = all.split_at(all.len() / 3);
-    let signer = TestSigner::generate();
+    let signer = unlisted_signer();
     let mut stored = stored.to_vec();
     let mut file = file.to_vec();
     // An old member whose flag time the file moves earlier, and a second
     // parent the file gives it.
     stored.push(flag_link(&signer, "si://old/1", T0 + 500));
     stored.push(channel_link(&signer, CHANNELS[0], "si://old/1", T0 + 501));
-    file.push(flag_link(&TestSigner::generate(), "si://old/1", T0 + 100));
+    file.push(flag_link(&unlisted_signer(), "si://old/1", T0 + 100));
     file.push(channel_link(&signer, CHANNELS[1], "si://old/1", T0 + 502));
     // An old member that the file only gives a parent.
     stored.push(flag_link(&signer, "si://old/2", T0 + 300));
@@ -229,7 +229,7 @@ fn an_import_into_a_store_with_members_ends_with_the_incremental_index() {
 /// forged flag makes no member, a forged channel link no `Under` entry.
 #[test]
 fn an_import_indexes_only_verified_links() {
-    let signer = TestSigner::generate();
+    let signer = unlisted_signer();
     let links = vec![
         flag_link(&signer, "si://m/good", T0 + 1),
         forged(&signer, "si://m/forged", TYPE, MESSAGE, T0 + 2),
@@ -259,6 +259,29 @@ fn an_import_indexes_only_verified_links() {
         .unwrap());
     assert_eq!(reader.count(&rule.class_scope()).unwrap(), 2);
     assert_eq!(index_view(&store), index_view(&incremental(&links)));
+}
+
+/// A link of a signer whose key log was never asked for imports as
+/// `cantCheck`: no member. The re-check that judges it valid adds the member.
+#[test]
+fn an_imported_link_that_waits_for_a_key_log_is_indexed_by_its_recheck() {
+    let signer = TestSigner::generate();
+    let link = flag_link(&signer, "si://m/waits", T0 + 1);
+    let (store, rule) = ready_store_with(&[]);
+    let stats = store
+        .import_links_file(file_of(std::slice::from_ref(&link)).path())
+        .expect("the import");
+    assert_eq!(stats.imported, 1);
+    assert_eq!(store.scope_index_readiness(&rule), Readiness::Ready);
+    assert_eq!(store.scope_reader().count(&rule.class_scope()).unwrap(), 0);
+
+    crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+    store.rejudge_link(&link).unwrap();
+    assert!(store
+        .scope_reader()
+        .contains(&rule.class_scope(), "si://m/waits")
+        .unwrap());
+    assert_consistent(&store);
 }
 
 /// A class registered before the import is ready after it; one registered

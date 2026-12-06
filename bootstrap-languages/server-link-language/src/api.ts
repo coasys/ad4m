@@ -11,21 +11,35 @@ import type {
     AclResponse,
     AuthChallengeResponse,
     AuthTokenResponse,
+    BatchCommit,
+    Entry,
     MissingKeysResponse,
+    MissingResponse,
     KeysResponse,
     PeersResponse,
     RenderResponse,
     SealedBox,
     SyncResponse,
-    WirePerspectiveDiff,
 } from "./types.js";
 
 export class ApiError extends Error {
     status: number;
+    /** A 429's `retryAfterSec`: the seconds the server asks the caller to wait. */
+    retryAfterSec?: number;
     constructor(status: number, message: string) {
         super(message);
         this.name = "ApiError";
         this.status = status;
+    }
+}
+
+/** The `retryAfterSec` of a 429 body, or undefined when it has none. */
+function retryAfterOf(body: string): number | undefined {
+    try {
+        const { retryAfterSec } = JSON.parse(body) as { retryAfterSec?: unknown };
+        return typeof retryAfterSec === "number" && retryAfterSec >= 0 ? retryAfterSec : undefined;
+    } catch {
+        return undefined;
     }
 }
 
@@ -48,7 +62,9 @@ async function request<T>(
 ): Promise<T> {
     const res = await getTransport().fetch(url, method, headers, body ?? "");
     if (res.status < 200 || res.status >= 300) {
-        throw new ApiError(res.status, res.body || `HTTP ${res.status} from ${method} ${url}`);
+        const error = new ApiError(res.status, res.body || `HTTP ${res.status} from ${method} ${url}`);
+        if (res.status === 429) error.retryAfterSec = retryAfterOf(res.body);
+        throw error;
     }
     if (!res.body || res.body.length === 0) {
         return undefined as unknown as T;
@@ -102,61 +118,94 @@ export async function verifyChallenge(
 // Perspective sync / commit
 // ---------------------------------------------------------------------------
 
-/** Where the server put an accepted commit in the room's diff log. A field
- *  the answer does not carry is absent. */
-export interface CommitResult {
-    sequence?: number;
-    revision?: string;
+/** Posts one commit. The answer (where the server put it) is not read: the pull reads the entry back from the log. */
+export async function commitDiff(config: RoomConfig, token: string, diff: BatchCommit): Promise<void> {
+    await request<unknown>(roomUrl(config, "/commit"), "POST", jsonHeaders(token), JSON.stringify(diff));
 }
 
-export async function commitDiff(config: RoomConfig, token: string, diff: WirePerspectiveDiff): Promise<CommitResult> {
-    const res = await request<unknown>(roomUrl(config, "/commit"), "POST", jsonHeaders(token), JSON.stringify(diff));
-    if (!res || typeof res !== "object") return {};
-    const { sequence, revision } = res as { sequence?: unknown; revision?: unknown };
-    return {
-        sequence: typeof sequence === "number" ? sequence : undefined,
-        revision: typeof revision === "string" ? revision : undefined,
-    };
+/** Throws unless `ok`: an answer without the expected fields cannot be read. */
+function expectBody(ok: boolean, method: string, path: string): void {
+    if (!ok) throw new Error(`link server answered ${method} ${path} without the expected body`);
 }
 
-/** Throws unless `ok`: an answer without the paged fields cannot be read as a page. */
-function expectPage(ok: boolean, path: string): void {
-    if (!ok) throw new Error(`link server answered GET ${path} without a paged body`);
+/** Whether `entry` is a log entry after `after`: a sequence and a revision. Its batch is checked when applied. */
+export function isEntry(entry: unknown, after = 0): entry is Entry {
+    const e = entry as Partial<Entry> | null;
+    return !!e && typeof e === "object" && Number.isSafeInteger(e.sequence) && e.sequence! > after &&
+        typeof e.revision === "string";
 }
 
-/** One page of the diff log after `since`: at most `limit` diffs, each with its sequence. */
-export async function fetchSync(config: RoomConfig, token: string, since: number, limit: number): Promise<SyncResponse> {
-    const path = `/sync?since=${encodeURIComponent(String(since))}&limit=${limit}`;
+/** Whether `entries` are log entries after `after`, in sequence order. */
+function isEntryList(entries: unknown, after: number): entries is Entry[] {
+    if (!Array.isArray(entries)) return false;
+    let last = after;
+    for (const entry of entries) {
+        if (!isEntry(entry, last)) return false;
+        last = entry.sequence;
+    }
+    return true;
+}
+
+/** The `next` of a page: null, or a sequence past `after`. */
+function isNext(next: unknown, after: number): next is number | null {
+    return next === null || (Number.isSafeInteger(next) && (next as number) > after);
+}
+
+/** One page of the log after `since`. The server sizes the page. */
+export async function fetchSync(config: RoomConfig, token: string, since: number): Promise<SyncResponse> {
+    const path = `/sync?since=${since}`;
     const res = await request<SyncResponse>(roomUrl(config, path), "GET", jsonHeaders(token));
-    expectPage(
-        Array.isArray(res?.diffs) &&
-            res.diffs.every((d) => typeof d?.sequence === "number") &&
-            typeof res.revision === "string" &&
-            typeof res.sequence === "number" &&
-            (res.next === null || (typeof res.next === "number" && res.next > since)),
+    expectBody(
+        isEntryList(res?.entries, since) && Number.isSafeInteger(res.sequence) && isNext(res.next, since),
+        "GET",
         path,
     );
     return res;
 }
 
-/** One page of the room's snapshot: the first when `next` is null. */
+/**
+ * One page of the room's snapshot: the live entries in `(after, upto]`. The
+ * first page (`upto` null) pins the snapshot at the room's head and names it
+ * in its `upto`; every later page sends it back. The server sizes the page.
+ */
 export async function fetchRender(
     config: RoomConfig,
     token: string,
-    page: { limit: number; next: string | null },
+    after: number,
+    upto: number | null,
 ): Promise<RenderResponse> {
-    const path = `/render?limit=${page.limit}` + (page.next !== null ? `&next=${encodeURIComponent(page.next)}` : "");
+    const path = `/render?after=${after}` + (upto !== null ? `&upto=${upto}` : "");
     const res = await request<RenderResponse>(roomUrl(config, path), "GET", jsonHeaders(token));
-    expectPage(
-        Array.isArray(res?.links) &&
+    expectBody(
+        isEntryList(res?.entries, after) &&
+            Number.isSafeInteger(res.upto) &&
             typeof res.revision === "string" &&
-            typeof res.sequence === "number" &&
-            typeof res.upto === "number" &&
-            (res.next === null || (typeof res.next === "string" && res.next.length > 0)),
+            isNext(res.next, after),
+        "GET",
         path,
     );
     return res;
 }
+
+/** The hashes of `hashes` the room does not hold, and the room's sequence the answer is of. At most `MAX_MISSING_HASHES` per call. */
+export async function fetchMissing(config: RoomConfig, token: string, hashes: string[]): Promise<MissingResponse> {
+    const res = await request<MissingResponse>(
+        roomUrl(config, "/missing"),
+        "POST",
+        jsonHeaders(token),
+        JSON.stringify({ hashes }),
+    );
+    expectBody(
+        Array.isArray(res?.missing) && res.missing.every((h) => typeof h === "string") &&
+            Number.isSafeInteger(res.sequence),
+        "POST",
+        "/missing",
+    );
+    return res;
+}
+
+/** The most hashes the link server takes in one `/missing` call. */
+export const MAX_MISSING_HASHES = 10_000;
 
 // ---------------------------------------------------------------------------
 // Peers / revision / ACL / keys

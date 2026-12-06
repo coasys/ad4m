@@ -42,7 +42,6 @@ mod read_back_round_trip_tests;
 pub mod scope_index;
 pub mod sdna;
 pub mod shacl_parser;
-pub mod shacl_to_prolog;
 pub mod sparql_store;
 pub mod subject_classes_of;
 pub mod utils;
@@ -136,7 +135,7 @@ static OPENED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
 /// tasks have ended, whether each opened or not (see [`opened`]).
 pub fn open_at_start() {
     let tasks = initialize_from_db();
-    tokio::spawn(async move {
+    crate::rt::spawn(async move {
         for task in tasks {
             let _ = task.await;
         }
@@ -152,7 +151,7 @@ pub async fn opened() {
 
 /// Open every perspective in the database, each in its own task. Returns the
 /// tasks, so a test can wait for them.
-pub fn initialize_from_db() -> Vec<tokio::task::JoinHandle<()>> {
+pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
     let mut tasks = Vec::new();
     let handles = crate::db_backend::db_backend()
         .get_all_perspectives()
@@ -174,7 +173,7 @@ pub fn initialize_from_db() -> Vec<tokio::task::JoinHandle<()>> {
         }
 
         // Spawn async task to initialize perspective
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::rt::spawn(async move {
             let p = PerspectiveInstance::new(handle_clone.clone(), None);
 
             // Run literal:// → literal: URI migration (idempotent)
@@ -213,6 +212,13 @@ pub fn initialize_from_db() -> Vec<tokio::task::JoinHandle<()>> {
                     );
                     return;
                 }
+            }
+
+            // Links stored before verdicts keep their validity as a verdict (idempotent).
+            match p.sparql_store.migrate_link_verdicts() {
+                Ok(0) => {}
+                Ok(n) => log::info!("Gave {n} stored links of {} a verdict", handle_clone.uuid),
+                Err(e) => log::warn!("Verdict migration for {}: {}", handle_clone.uuid, e),
             }
 
             // No named-graph → reifier migration. The named-graph storage model
@@ -290,7 +296,7 @@ pub fn initialize_from_db() -> Vec<tokio::task::JoinHandle<()>> {
 
             if should_start_tasks {
                 // Start background tasks
-                tokio::spawn(p.start_background_tasks());
+                crate::rt::spawn(p.start_background_tasks());
             }
         }));
     }
@@ -332,14 +338,14 @@ pub async fn add_perspective(
     }
 
     let p = PerspectiveInstance::new(handle.clone(), created_from_join);
-    tokio::spawn(p.clone().start_background_tasks());
+    crate::rt::spawn(p.clone().start_background_tasks());
 
     {
         let mut perspectives = PERSPECTIVES.write().unwrap();
         perspectives.insert(handle.uuid.clone(), RwLock::new(p));
     }
 
-    publish_to_owners(
+    publish_list_event(
         Topic::PerspectiveAdded,
         event_recipients(&handle),
         PerspectiveEvent {
@@ -369,6 +375,18 @@ pub(crate) fn publish_to_owners(topic: Topic, owners: Vec<String>, payload: impl
     get_global_pubsub_sync().publish_event(Event::new(topic, Audience::Dids(owners), payload));
 }
 
+/// Publishes a perspective list event (`perspective-added`, `-updated`, `-removed`) to the
+/// owners and to the operator: `perspective.all` lists every perspective to the operator, so
+/// the operator must hear every change to that list. Link and state events use
+/// [`publish_to_owners`].
+fn publish_list_event(topic: Topic, owners: Vec<String>, payload: impl Serialize) {
+    get_global_pubsub_sync().publish_event(Event::new(
+        topic,
+        Audience::DidsAndOperator(owners),
+        payload,
+    ));
+}
+
 /// End every live query the RPC connection `connection_id` opened.
 pub async fn dispose_connection_subscriptions(connection_id: &str) {
     for perspective in all_perspectives() {
@@ -376,6 +394,41 @@ pub async fn dispose_connection_subscriptions(connection_id: &str) {
             .dispose_connection_subscriptions(connection_id)
             .await;
     }
+}
+
+/// Which stored links a re-check judges again.
+#[derive(Clone, Debug)]
+pub enum Recheck {
+    /// The links these `did:key` DIDs signed (their key's verdict changed).
+    Signers(std::collections::BTreeSet<String>),
+    /// The links stored as `cantCheck`.
+    CantCheck,
+    /// The links stored with a person: every link whose verdict came from its signer's key log,
+    /// whether or not the key map holds that log now. After the re-check's receiver lagged,
+    /// since a lost change may belong to a log the map's bound dropped.
+    Logged,
+}
+
+/// Judges the links of `scope` again in every perspective, from the key map, and rewrites
+/// those whose verdict or person changed. `false` when a perspective's re-check failed (a
+/// store error): the caller runs the scope again later, since nothing else revisits a valid
+/// link whose signer's verdict changed.
+pub async fn recheck_links(scope: &Recheck) -> bool {
+    let mut all = true;
+    for perspective in all_perspectives() {
+        match perspective.recheck_links(scope).await {
+            Ok(0) => {}
+            Ok(changed) => log::info!(
+                "identity: {changed} links of perspective {} have a new verdict",
+                perspective.persisted.load().uuid
+            ),
+            Err(e) => {
+                all = false;
+                log::warn!("identity: re-check of links failed: {e}")
+            }
+        }
+    }
+    all
 }
 
 pub fn all_perspectives() -> Vec<PerspectiveInstance> {
@@ -464,7 +517,7 @@ pub async fn update_perspective_with(
     }
     let handle = result?;
 
-    publish_to_owners(
+    publish_list_event(
         Topic::PerspectiveUpdated,
         event_recipients(&handle),
         PerspectiveEvent {
@@ -537,7 +590,7 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
         }
 
         let recipients = event_recipients(&instance.persisted.snapshot());
-        publish_to_owners(
+        publish_list_event(
             Topic::PerspectiveRemoved,
             recipients,
             PerspectiveRemovedEvent {
@@ -551,10 +604,9 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
 }
 
 pub fn handle_perspective_diff_from_link_language(diff: PerspectiveDiff, language_address: String) {
-    tokio::spawn(handle_perspective_diff_from_link_language_impl(
-        diff,
-        language_address,
-    ));
+    crate::languages::language_runtime_handle::spawn_host_task(
+        handle_perspective_diff_from_link_language_impl(diff, language_address),
+    );
 }
 
 /// Register a mapping from link_language address to PerspectiveHandle for fast signal routing
@@ -644,10 +696,9 @@ pub fn handle_sync_state_changed_from_link_language(
     state: PerspectiveState,
     language_address: String,
 ) {
-    tokio::spawn(handle_sync_state_changed_from_link_language_impl(
-        state,
-        language_address,
-    ));
+    crate::languages::language_runtime_handle::spawn_host_task(
+        handle_sync_state_changed_from_link_language_impl(state, language_address),
+    );
 }
 
 pub async fn handle_sync_state_changed_from_link_language_impl(
@@ -675,8 +726,10 @@ pub fn handle_telepresence_signal_from_link_language(
         signal.verify_signatures();
         publish_telepresence_signal(handle, signal, recipient_did);
     } else {
-        // Slow path: need to look up perspective by language address
-        tokio::spawn(handle_telepresence_signal_from_link_language_impl(
+        // Slow path: need to look up perspective by language address. Not
+        // `spawn_host_task`: a signal must not wait behind the language's diff ingests,
+        // and signals need no order.
+        crate::rt::spawn(handle_telepresence_signal_from_link_language_impl(
             signal,
             language_address,
             recipient_did,
@@ -797,11 +850,16 @@ pub async fn import_perspective(
         })
         .collect();
 
+    // The proofs arrive with the file: the links are judged as a peer's are,
+    // not as this executor's own write.
     perspective
-        .persist_link_diff(&crate::types::PerspectiveDiff {
-            additions,
-            removals: vec![],
-        })
+        .persist_link_diff(
+            &crate::types::PerspectiveDiff {
+                additions,
+                removals: vec![],
+            },
+            false,
+        )
         .await
         .map_err(|e| format!("Failed to persist link diff to SPARQL store: {}", e))?;
 
@@ -923,6 +981,7 @@ mod tests {
             proof: ExpressionProof {
                 key: "test-key".to_string(),
                 signature: "test-signature".to_string(),
+                anchor: None,
             },
             status: Some(LinkStatus::Local),
         };

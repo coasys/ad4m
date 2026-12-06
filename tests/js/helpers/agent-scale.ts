@@ -4,7 +4,8 @@
  * file for the nightly history (`scripts/perf/record`, see the header of scripts/perf/perf.mjs)
  * and the table the test prints. No executor, no clock: `agent-scale.unit.test.ts` tests them.
  *
- * Names below have no prefix; the results file adds `agent_scale.`.
+ * Names below have no prefix; the results file adds `agent_scale.`. The link-scale wind tunnel
+ * (tests/link-scale.test.ts) uses `parseCounts`, `percentile` and `writeResultsFile` too.
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -36,16 +37,16 @@ export interface HistoryMetric {
   metric: string;
   value: number;
   unit: string;
-  better: "lower";
-  params: Record<string, number>;
+  better: "lower" | "higher";
+  params: Record<string, number | string>;
 }
 
-/** The agent counts of `AGENT_SCALE_COUNTS`: positive integers, ascending, no repeats. */
-export function parseCounts(raw: string | undefined, fallback = "10,20,50,100"): number[] {
+/** The counts of `envName` (`AGENT_SCALE_COUNTS` here): positive integers, ascending, no repeats. */
+export function parseCounts(raw: string | undefined, fallback = "10,20,50,100", envName = "AGENT_SCALE_COUNTS"): number[] {
   const text = raw && raw.trim() ? raw : fallback;
   const counts = text.split(",").map((part) => {
     const n = Number(part.trim());
-    if (!Number.isInteger(n) || n < 1) throw new Error(`AGENT_SCALE_COUNTS: "${part}" is not a positive integer`);
+    if (!Number.isInteger(n) || n < 1) throw new Error(`${envName}: "${part}" is not a positive integer`);
     return n;
   });
   return [...new Set(counts)].sort((a, b) => a - b);
@@ -130,9 +131,14 @@ export function historyMetrics(readings: Readings, links: number): HistoryMetric
 
 /** Write `<dir>/agent-scale.json`, the results file of the history. Returns its path. */
 export function writeResults(dir: string, readings: Readings, links: number): string {
+  return writeResultsFile(dir, "agent-scale.json", historyMetrics(readings, links));
+}
+
+/** Write `<dir>/<name>`, a results file of the history (`{metrics}`). Returns its path. */
+export function writeResultsFile(dir: string, name: string, metrics: HistoryMetric[]): string {
   mkdirSync(dir, { recursive: true });
-  const file = join(dir, "agent-scale.json");
-  writeFileSync(file, JSON.stringify({ metrics: historyMetrics(readings, links) }, null, 2) + "\n");
+  const file = join(dir, name);
+  writeFileSync(file, JSON.stringify({ metrics }, null, 2) + "\n");
   return file;
 }
 
@@ -165,14 +171,14 @@ export function formatTable(readings: Readings): string {
   return lines.map((l) => l.map((cell, col) => (col < 2 ? cell.padEnd(widths[col]) : cell.padStart(widths[col]))).join("  ").trimEnd()).join("\n");
 }
 
-/** VmRSS (MiB) and threads of a `/proc/<pid>/status` text. */
-export function parseStatus(text: string): { rssMib: number; threads: number } {
+/** VmRSS, its peak VmHWM (both MiB) and threads of a `/proc/<pid>/status` text. */
+export function parseStatus(text: string): { rssMib: number; peakRssMib: number; threads: number } {
   const num = (key: string): number => {
     const m = new RegExp(`^${key}:\\s+(\\d+)`, "m").exec(text);
     if (!m) throw new Error(`no ${key} in /proc status`);
     return Number(m[1]);
   };
-  return { rssMib: num("VmRSS") / 1024, threads: num("Threads") };
+  return { rssMib: num("VmRSS") / 1024, peakRssMib: num("VmHWM") / 1024, threads: num("Threads") };
 }
 
 /** utime + stime (clock ticks) of a `/proc/<pid>/stat` text. The command is in parentheses and may hold spaces. */

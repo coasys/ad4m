@@ -10,9 +10,9 @@
 //!
 //! ```text
 //! link language ─► dedup ─► retain_ingestible ─► add/remove_remote_link ─► prolog / pubsub
-//!                           └ addition: proof     └ addition or removal: link not
-//!                             verifies against      stored as Local (checked and
-//!                             its author            written under one store lock)
+//!                           └ addition: verdict   └ addition or removal: link not
+//!                             not `invalid`         stored as Local (checked and
+//!                                                   written under one store lock)
 //! ```
 //!
 //! Removals of Shared links are not checked for authority here.
@@ -21,25 +21,32 @@ use super::monotonic::RetractionEffects;
 use super::perspective_instance::{touches_shape, PerspectiveInstance};
 #[cfg(doc)]
 use super::sparql_store::SparqlStore;
+use crate::identity::verdict::LinkVerdict;
 use crate::types::{LinkExpression, PerspectiveDiff};
 use deno_core::error::AnyError;
 use std::sync::PoisonError;
 
-/// Drop from a remote diff every addition whose proof does not verify
-/// against its own `author`.
+/// Drop from a remote diff every addition whose verdict is `invalid`: its
+/// proof does not verify against its own `author`, or the signer's key log
+/// rules the key out. A `cantCheck` link stays (its signer's log is not
+/// known yet; the store re-checks it once it is), and so does a `flagged`
+/// one: both are stored with that verdict, and logic reads count neither.
+/// The caller fills the key map first ([`crate::identity::prepare_link_signers`]).
 pub(crate) fn retain_ingestible(additions: &mut Vec<LinkExpression>) {
     additions.retain(|link| {
-        let valid = link.compute_proof_valid();
-        if !valid {
+        let verdict = link.check().verdict;
+        let invalid = matches!(verdict, LinkVerdict::Invalid(_));
+        if invalid {
             log::warn!(
-                "Dropping remote link whose proof does not verify against its author {}: {} -[{}]-> {}",
-                link.author,
+                "Dropping remote link whose verdict is {}: {} -[{}]-> {} by {}",
+                verdict.stored(),
                 link.data.source,
                 link.data.predicate.as_deref().unwrap_or(""),
-                link.data.target
+                link.data.target,
+                link.author
             );
         }
-        valid
+        !invalid
     });
 }
 
@@ -112,5 +119,63 @@ impl PerspectiveInstance {
             self.clear_shape_cache();
         }
         Ok((applied, effects))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::agent::signatures::TestSigner;
+    use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+    use crate::types::{Link, LinkExpression, PerspectiveDiff};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// The store write of a synced diff (`persist_remote_diff`) runs on the blocking pool, not
+    /// on a runtime worker: while it waits for `persist_lock`, the runtime's one worker still
+    /// runs another task. A write on the worker would hold it, and the probe would never run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_store_write_of_a_synced_diff_holds_no_runtime_worker() {
+        let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
+        let link: LinkExpression = TestSigner::generate()
+            .sign(Link {
+                source: "worker://s".into(),
+                predicate: Some("worker://p".into()),
+                target: "worker://t".into(),
+            })
+            .into();
+        let (at_write, write_is_next) = mpsc::channel();
+        *perspective.ingest_gap_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = at_write.send(());
+        }));
+
+        let persisting = perspective.persist_lock.lock().unwrap();
+        let ingest = tokio::spawn({
+            let perspective = perspective.clone();
+            async move {
+                perspective
+                    .diff_from_link_language(PerspectiveDiff::from_additions(vec![link]))
+                    .await
+            }
+        });
+        write_is_next
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the ingest reaches its store write");
+        let (ran, probe_ran) = mpsc::channel();
+        tokio::spawn(async move {
+            let _ = ran.send(());
+        });
+        let probe = probe_ran.recv_timeout(Duration::from_secs(10));
+        drop(persisting);
+        probe.expect("a task runs while the store write waits for its lock");
+        ingest.await.unwrap().unwrap();
+        assert_eq!(
+            perspective
+                .sparql_store
+                .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+                .unwrap()
+                .len(),
+            1,
+            "the write applies once the lock is free"
+        );
     }
 }

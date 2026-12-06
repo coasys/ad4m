@@ -26,12 +26,12 @@
 //!
 //! The batch that ends phase 1 writes the mark `Ready`.
 
+use crate::rt::time::{Duration, Instant};
 use deno_core::anyhow::{anyhow, Error};
 use oxigraph::model::{NamedNode, NamedNodeRef, NamedOrBlankNode, TermRef};
 use oxigraph::store::{Store, Transaction};
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use super::writer::{class_members_after, Apply, ClassRule};
 use super::{build_key, prefix_end, MemberKey, ScopeIndex, BUILD};

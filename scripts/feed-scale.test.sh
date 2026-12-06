@@ -115,7 +115,9 @@ writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 'results.json'), JSON.strin
 }));
 if (mode !== 'no-metrics') writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 'metrics.json'), JSON.stringify({ metrics }));
 console.log(`suite ${status}`);
-process.exit(status === 'passed' ? 0 : 1);
+// The test is over, a handle stays open and keeps printing.
+if (mode === 'linger') setInterval(() => console.log('WebSocket error'), 500);
+else process.exit(status === 'passed' ? 0 : 1);
 EOF
 }
 
@@ -218,6 +220,26 @@ test_a_stopped_run_is_cleaned_up() {
         '' | Z*) ;;
         *) fail "a process from the suite's group survived (state $state)" ;;
     esac
+}
+
+# A suite whose test is over but whose process stays alive (an open socket that reconnects and
+# prints, so no_output_timeout never fires) is ended at FEED_SCALE_TEST_TIMEOUT. The results it
+# wrote stay for the perf step.
+test_a_suite_that_never_exits_is_ended() {
+    make_installed_we
+    local rc=0 out
+    out="$(FAKE_SUITE=linger FEED_SCALE_TEST_TIMEOUT=5s timeout 60 bash "$SCRIPT" test 2>&1)" || rc=$?
+    [ "$rc" = 124 ] || fail "the lingering suite ended the step with $rc, not 124: $out"
+    grep -qF "did not exit within FEED_SCALE_TEST_TIMEOUT=5s" <<<"$out" || fail "the reason is not given: $out"
+    [ "$(jq -r .status "$FEED_SCALE_ARTIFACTS/results.json")" = failed ] || fail "the suite's results are gone"
+    [ -z "$(ls -A "$FEED_SCALE_WORK/tmp")" ] || fail "the ended run left its data: $(ls -A "$FEED_SCALE_WORK/tmp")"
+}
+
+test_a_malformed_test_timeout_is_refused() {
+    make_installed_we
+    local out
+    out="$(FEED_SCALE_TEST_TIMEOUT=soon bash "$SCRIPT" test 2>&1)" && fail "a malformed timeout was taken"
+    grep -qF "FEED_SCALE_TEST_TIMEOUT 'soon'" <<<"$out" || fail "the reason is not given: $out"
 }
 
 # The suite's launcher returns while a child of its group still runs: the step must end the

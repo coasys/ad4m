@@ -11,6 +11,7 @@ use crate::types::{Expression, ExpressionProof};
 use crate::wallet::wallet_backend;
 
 pub mod capabilities;
+pub mod fence;
 pub mod grants;
 pub mod rekey;
 pub mod sealed_box;
@@ -318,6 +319,28 @@ pub fn did_for_context(context: &AgentContext) -> Result<String, AnyError> {
 }
 
 pub fn sign_for_context(payload: &[u8], context: &AgentContext) -> Result<Vec<u8>, AnyError> {
+    if fence::any() {
+        // The DID of the key that would sign, read from the wallet: `AgentService`'s lock may
+        // be held by the caller (a re-key signs the profile under it).
+        let key_name = context.wallet_key_name()?;
+        if let Some(document) = wallet_backend().get_did_document(&key_name) {
+            if fence::is_raised(&document.id) {
+                return Err(anyhow!(
+                    "the key of {} is being unlinked and signs nothing new",
+                    document.id
+                ));
+            }
+        }
+    }
+    sign_for_context_unfenced(payload, context)
+}
+
+/// [`sign_for_context`] without the signing fence: only the `unlink` event of the key that is
+/// being unlinked signs this way.
+pub(crate) fn sign_for_context_unfenced(
+    payload: &[u8],
+    context: &AgentContext,
+) -> Result<Vec<u8>, AnyError> {
     let backend = wallet_backend();
     let key_name = context.wallet_key_name()?;
     let signature = backend
@@ -370,21 +393,47 @@ pub fn create_signed_expression<T: Serialize>(
     data: T,
     context: &AgentContext,
 ) -> Result<Expression<T>, AnyError> {
-    let timestamp = chrono::Utc::now();
-    let signature = hex::encode(sign_for_context(
-        &signatures::hash_data_and_timestamp(&data, &timestamp),
-        context,
-    )?);
+    create_signed_expression_anchored(data, context, None)
+}
+
+/// Signs `data` for `context`. With `anchor` (a seq of the log that lists the agent's key) the
+/// signature covers `coasys:link` `{data, timestamp, anchor}`; without it, the old signed bytes.
+pub fn create_signed_expression_anchored<T: Serialize>(
+    data: T,
+    context: &AgentContext,
+    anchor: Option<u64>,
+) -> Result<Expression<T>, AnyError> {
+    let now = chrono::Utc::now();
+    let timestamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let payload = match anchor {
+        Some(anchor) => signatures::anchored_signing_bytes(&data, &timestamp, anchor)?,
+        None => signatures::hash_data_and_timestamp(&data, &now),
+    };
+    let signature = hex::encode(sign_for_context(&payload, context)?);
 
     Ok(Expression {
         author: did_for_context(context)?,
-        timestamp: timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        timestamp,
         data,
         proof: ExpressionProof {
             key: signing_key_id_for_context(context)?,
             signature,
+            anchor,
         },
     })
+}
+
+/// Signs a link for `context`, anchored at the trusted head of the agent's identity's log when
+/// the agent is bound to one ([`crate::identity::anchor_for`]); without an anchor otherwise.
+/// Synchronous: the anchor comes from the key map, where the local identities' logs are loaded
+/// at start and replaced by each accepted head. The link is signed in its normal form (an empty
+/// predicate is none), the form it is stored and verified in.
+pub fn create_signed_link(
+    link: crate::types::Link,
+    context: &AgentContext,
+) -> Result<Expression<crate::types::Link>, AnyError> {
+    let anchor = crate::identity::anchor_for(&did_for_context(context)?);
+    create_signed_expression_anchored(link.normalize(), context, anchor)
 }
 
 pub fn sign_string_hex_for_context(
@@ -492,6 +541,28 @@ static AGENT_PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// How long one managed agent's profile publish after unlock may take (the did:key profile and
 /// the person's, each a few agent-language calls with their own store timeouts).
 const MANAGED_PROFILE_PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Set once the main agent's DID is known — `load` reads it from the agent file at start,
+/// `create_new_keys` sets it on a first run. `did_for_context(&AgentContext::Main)` answers
+/// from then on; before it (and before the service exists at all, where the call panics) a
+/// task that needs the DID, like the key-session watcher, waits on [`agent_ready`].
+static AGENT_READY: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// A receiver of [`AGENT_READY`]: `true` once the main agent's DID is known.
+pub fn agent_ready() -> tokio::sync::watch::Receiver<bool> {
+    AGENT_READY.subscribe()
+}
+
+fn mark_agent_ready() {
+    AGENT_READY.send_replace(true);
+}
+
+/// Back to "no main agent yet", as a fresh process starts: a test of what marks it.
+#[cfg(test)]
+pub(crate) fn unmark_agent_ready_for_test() {
+    AGENT_READY.send_replace(false);
+}
 
 /// SHA-256 over the names and public keys in a wallet, in name order.
 fn key_set_fingerprint(wallet: &dyn crate::wallet::WalletBackend) -> String {
@@ -861,7 +932,7 @@ impl AgentService {
             }
             // A hung publish must not stop the next agents or keep the publish lock: dropping
             // it at the deadline releases the lock.
-            match tokio::time::timeout(
+            match crate::rt::time::timeout(
                 MANAGED_PROFILE_PUBLISH_TIMEOUT,
                 publish(AgentContext::managed(did.clone())),
             )
@@ -1024,6 +1095,7 @@ impl AgentService {
 
         self.did_document = Some(serde_json::to_string(&did_document()).unwrap());
         self.did = Some(did.clone());
+        mark_agent_ready();
         self.agent = Some(Agent {
             did,
             perspective: Some(Perspective { links: vec![] }),
@@ -1039,7 +1111,7 @@ impl AgentService {
     /// file. The rewrite binds the file to whichever of them was typed. Until an unlock
     /// opens the rewritten file directly, a failed unlock on a locked executor falls back to
     /// this copy (`unlock_from_legacy_backup`).
-    fn legacy_backup_file(&self) -> String {
+    pub(crate) fn legacy_backup_file(&self) -> String {
         format!("{}.legacy", self.file)
     }
 
@@ -1161,6 +1233,10 @@ impl AgentService {
                 })?;
                 log::info!("Created shared signing key '{}'", signing_name);
             }
+            // An unlink the executor left half done (a key still fenced, its secret still in
+            // the wallet) is finished now that the wallet can sign and be saved. Runs on its
+            // own task: it takes this service's lock itself.
+            crate::identity::resume_pending_unlinks();
         }
         result
     }
@@ -1261,6 +1337,7 @@ impl AgentService {
         }
 
         self.did = Some(dump.did.clone());
+        mark_agent_ready();
         self.did_document = Some(dump.did_document);
         self.signing_key_id = Some(dump.signing_key_id);
 
@@ -1561,6 +1638,56 @@ mod tests {
                 .expect("Verification failed"),
             "Signature verification for sign_string_hex failed"
         );
+    }
+
+    /// A link with an empty predicate is signed in its normalized form (no predicate), the
+    /// form it is stored and checked in, so its signature holds there.
+    #[test]
+    fn a_signed_link_is_signed_normalized() {
+        ensure_setup();
+        let link = crate::types::Link {
+            source: "ad4m://a".into(),
+            predicate: Some(String::new()),
+            target: "ad4m://b".into(),
+        };
+        let signed: crate::types::LinkExpression =
+            create_signed_link(link, &AgentContext::main_agent())
+                .unwrap()
+                .into();
+        assert_eq!(signed.data.predicate, None);
+        assert!(signatures::signature_holds(&Expression::from(signed)));
+    }
+
+    /// An anchored link whose timestamp is not a date does not hold, though its key signed
+    /// exactly those bytes: date filters and ordering read the timestamp as a date.
+    #[test]
+    fn an_anchored_link_with_a_timestamp_that_is_no_date_does_not_hold() {
+        ensure_setup();
+        let context = AgentContext::main_agent();
+        let data = crate::types::Link {
+            source: "ad4m://a".into(),
+            predicate: None,
+            target: "ad4m://b".into(),
+        };
+        let sign_at = |timestamp: &str| {
+            let bytes = signatures::anchored_signing_bytes(&data, timestamp, 0).unwrap();
+            Expression {
+                author: did_for_context(&context).unwrap(),
+                timestamp: timestamp.to_string(),
+                data: data.clone(),
+                proof: ExpressionProof {
+                    key: signing_key_id_for_context(&context).unwrap(),
+                    signature: hex::encode(sign_for_context(&bytes, &context).unwrap()),
+                    anchor: Some(0),
+                },
+            }
+        };
+        assert!(signatures::signature_holds(&sign_at(
+            "2026-01-01T00:00:00.000Z"
+        )));
+        let no_date = sign_at("tomorrow");
+        assert!(!signatures::signature_holds(&no_date));
+        assert!(signatures::verify(&no_date).is_err());
     }
 
     #[test]

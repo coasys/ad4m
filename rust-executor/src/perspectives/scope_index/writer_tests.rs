@@ -97,7 +97,7 @@ fn both_arrival_orders_give_one_index() {
     // In one diff, in either order, the same again.
     let (third, _) = indexed_store(None);
     third
-        .apply_diff(&[], &[edge.clone(), flag.clone()])
+        .apply_diff(&[], &[edge.clone(), flag.clone()], true)
         .unwrap();
     assert_eq!(index_view(&third), index_view(&first));
 }
@@ -177,7 +177,7 @@ fn an_entry_goes_only_when_no_support_remains() {
     store.add_link(&edge_a).unwrap();
     assert_eq!(count(&store, &under), 1);
     let deltas = store
-        .apply_diff(&[flag_link(&alice, "si://m/1", T0)], &[])
+        .apply_diff(&[flag_link(&alice, "si://m/1", T0)], &[], true)
         .unwrap();
     assert_eq!(
         deltas
@@ -200,9 +200,9 @@ fn applying_a_diff_twice_changes_nothing_the_second_time() {
         flag_link(&s, "si://m/1", T0),
         channel_link(&s, CHANNEL, "si://m/1", T0 + 1),
     ];
-    assert_eq!(store.apply_diff(&[], &links).unwrap().len(), 2);
+    assert_eq!(store.apply_diff(&[], &links, true).unwrap().len(), 2);
     let before = index_view(&store);
-    assert!(store.apply_diff(&[], &links).unwrap().is_empty());
+    assert!(store.apply_diff(&[], &links, true).unwrap().is_empty());
     assert_eq!(index_view(&store), before);
 }
 
@@ -313,7 +313,7 @@ fn many_head_removals_start_one_compaction() {
     let links: Vec<_> = (0..THRESHOLD as u64)
         .map(|i| flag_link(&s, &format!("si://m/{i}"), now - 1000 + i))
         .collect();
-    store.apply_diff(&[], &links).unwrap();
+    store.apply_diff(&[], &links, true).unwrap();
     assert_eq!(compactor.started(), 0);
     // Removals older than the head window do not count.
     let old = flag_link(&s, "si://m/old", now - HEAD_WINDOW_MS - 60_000);
@@ -322,11 +322,11 @@ fn many_head_removals_start_one_compaction() {
     assert_eq!(compactor.started(), 0);
     // One removal short of the threshold, then the one that crosses it.
     store
-        .apply_diff(&links[..THRESHOLD as usize - 1], &[])
+        .apply_diff(&links[..THRESHOLD as usize - 1], &[], true)
         .unwrap();
     assert_eq!(compactor.started(), 0);
     store
-        .apply_diff(&links[THRESHOLD as usize - 1..], &[])
+        .apply_diff(&links[THRESHOLD as usize - 1..], &[], true)
         .unwrap();
     assert_eq!(compactor.started(), 1);
     assert_eq!(count(&store, &rule.class_scope()), 0);

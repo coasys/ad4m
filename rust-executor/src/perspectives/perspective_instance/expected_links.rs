@@ -3,7 +3,7 @@
 //! read, so a write that landed in between is not overwritten.
 
 use super::{PerspectiveInstance, TimestampedBatch};
-use crate::agent::{create_signed_expression, AgentContext};
+use crate::agent::{create_signed_expression_anchored, did_for_context, AgentContext};
 use crate::types::{
     DecoratedLinkExpression, DecoratedPerspectiveDiff, LinkExpression, LinkStatus, PerspectiveDiff,
 };
@@ -54,6 +54,100 @@ impl PerspectiveInstance {
             predicate: predicate.to_string(),
             links: self.links_held(source, predicate)?,
         })
+    }
+
+    /// Note that a replacing command staged into `batch_id` read `links` from `source` along
+    /// `predicate`, for [`Self::expected_by_batch`]. Every distinct read of a pair is kept: a
+    /// decision made on a later read (the batch saw the store change under it) is covered at
+    /// the commit as much as the first. A read identical to one held adds nothing. No batch, or
+    /// one that is not open, records nothing.
+    pub(crate) async fn record_read(
+        &self,
+        batch_id: &Option<String>,
+        source: &str,
+        predicate: &Option<String>,
+        links: &[DecoratedLinkExpression],
+    ) {
+        let (Some(batch_id), Some(predicate)) = (batch_id, predicate) else {
+            return;
+        };
+        let mut batches = self.batch_store.write().await;
+        let Some(batch) = batches.get_mut(batch_id) else {
+            return;
+        };
+        let mut links: Vec<HeldLink> = links
+            .iter()
+            .map(|l| (l.author.clone(), l.timestamp.clone(), l.data.target.clone()))
+            .collect();
+        links.sort();
+        if batch
+            .reads
+            .iter()
+            .any(|e| e.source == source && &e.predicate == predicate && e.links == links)
+        {
+            return;
+        }
+        batch.reads.push(ExpectedLinks {
+            source: source.to_string(),
+            predicate: predicate.clone(),
+            links,
+        });
+    }
+
+    /// What `batch_uuid` expects of the store when it commits, for [`Self::commit_batch_if`]:
+    ///
+    /// - what its replacing commands read (a setter on an empty property read nothing, and
+    ///   expects nothing to appear), and
+    /// - for each `(source, predicate)` it removes from that no such read covers (a member
+    ///   removed by id), what the store holds now. A removal that is not held any more
+    ///   (another write took it since this batch read it) is [`LinksChanged`] at once.
+    ///
+    /// `None` when the batch is not open.
+    pub(crate) async fn expected_by_batch(
+        &self,
+        batch_uuid: &str,
+    ) -> Result<Option<Vec<ExpectedLinks>>, AnyError> {
+        let (mut expected, removals): (Vec<ExpectedLinks>, Vec<LinkExpression>) = {
+            let batches = self.batch_store.read().await;
+            let Some(batch) = batches.get(batch_uuid) else {
+                return Ok(None);
+            };
+            let removals = batch
+                .diff
+                .removals
+                .iter()
+                .cloned()
+                .chain(batch.updates.iter().map(|(old, _)| old.clone()))
+                .collect();
+            (batch.reads.clone(), removals)
+        };
+        for removal in removals {
+            let Some(predicate) = removal.data.predicate.as_deref() else {
+                continue;
+            };
+            let held = (
+                removal.author.clone(),
+                removal.timestamp.clone(),
+                removal.data.target.clone(),
+            );
+            // A pair the batch read: the removal must be in each read of it.
+            let reads: Vec<usize> = expected
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.source == removal.data.source && e.predicate == predicate)
+                .map(|(position, _)| position)
+                .collect();
+            if reads.is_empty() {
+                let read = self.expect_links(&removal.data.source, predicate)?;
+                if !read.links.contains(&held) {
+                    return Err(LinksChanged.into());
+                }
+                expected.push(read);
+            } else if reads.iter().any(|&p| !expected[p].links.contains(&held)) {
+                return Err(LinksChanged.into());
+            }
+        }
+        Ok(Some(expected))
     }
 
     fn links_held(&self, source: &str, predicate: &str) -> Result<Vec<HeldLink>, AnyError> {
@@ -137,9 +231,11 @@ impl PerspectiveInstance {
             removals: Vec::new(),
         };
 
+        let anchor = crate::identity::anchor_for(&did_for_context(context)?);
         for link in diff.additions {
             let status = link.status.unwrap_or(LinkStatus::Shared);
-            let signed_expr = create_signed_expression(link.data.normalize(), context)?;
+            let signed_expr =
+                create_signed_expression_anchored(link.data.normalize(), context, anchor)?;
             let mut stored = LinkExpression::from(signed_expr);
             stored.status = Some(status.clone());
             persist_diff.additions.push(stored.clone());
@@ -189,6 +285,9 @@ impl PerspectiveInstance {
         };
 
         let changed = !combined_diff.additions.is_empty() || !combined_diff.removals.is_empty();
+        // The store judges each link from the key map without I/O: fill it for the
+        // signers first, before taking `persist_lock`.
+        let _signers = crate::identity::prepare_link_signers(&persist_diff.additions).await;
 
         {
             let _persisting = self
@@ -209,9 +308,19 @@ impl PerspectiveInstance {
             // The SPARQL store must be updated first so any subscription re-checks
             // triggered by update_prolog_engines() see the committed batch state.
             if changed {
-                let effects = self.write_link_diff(&persist_diff)?;
+                let effects = self.write_link_diff(&persist_diff, true)?;
                 effects.fold_into(&mut combined_diff);
                 effects.fold_into(&mut published);
+                // The reply and the link-added event carry the judgement the
+                // store wrote; `prepare_link_signers` ran above.
+                combined_diff.additions =
+                    self.stored_judgements(std::mem::take(&mut combined_diff.additions));
+                published.additions =
+                    self.stored_judgements(std::mem::take(&mut published.additions));
+                // The same for the new half of each link-updated event.
+                for (_, new) in &mut updated {
+                    *new = self.stored_judgements(vec![new.clone()]).remove(0);
+                }
             }
         }
 
@@ -222,7 +331,7 @@ impl PerspectiveInstance {
 
             // Publish link-added/-removed/-updated to WS subscribers. The
             // single-mutation paths publish their own diff, and
-            // spawn_prolog_facts_update deliberately does not (no double
+            // record_write deliberately does not (no double
             // delivery there), so a batch must publish here or its links never
             // reach WS subscribers. Updates go out as `link-updated`, not as a
             // removal plus an addition.

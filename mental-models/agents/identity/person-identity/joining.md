@@ -1,0 +1,42 @@
+# Joining an identity
+
+**Joining** makes the main agent's key a device key of a person's identity, after a holder of that identity confirms the executor's claim of its offer. The offer arrives as an offer link, or as a ticket in the pre-join inbox of the executor's **device string**.
+
+**Why:** On an executor with an operator record, the operator names the identity before the first link. A desktop executor can lack that record at its first link, so the person at it accepts the claim before the executor binds.
+
+**Parent:** [Person identity](README.md)
+
+<details><summary>How it works</summary>
+
+```
+ holder's device            identity store                 executor
+ open offer ─────────────►  offer ◄──── claim ───────────  identity.claimOffer (offer link)
+ scan device string, send ► ticket in pre-join inbox ───►  identity.prepareDevice: open, check, claim
+ add the key (log) ───────► log, offer spent ◄──── read ── identity.joinStatus: bind
+```
+
+1. Every claim of the main agent goes through one path (`claim_for_main_with_r`), with the main wallet key. It refuses an agent whose key is still valid in the log of its identity (`already-linked`).
+2. First-link rule (`first_link_check`): the offer must name the identity of the operator record (`first-link`). Without a record the claim is refused (`no-operator`), except at a **desktop first run**: a `--custody-channel` executor whose main agent has no identity. A managed agent claims no offer (`join_of`), and the operator record does not bind it.
+3. **Device string** (`identity.prepareDevice`): the main key, an X25519 key, a random value, the store URL and an expiry 300 s ahead. The executor reads the pre-join inbox of the string until the string expires, `identity.endPrepared`, `identity.acceptJoin`, or a claim that needs no accept. A new string ends the reads of earlier ones. The random value `r` is the secret that the QR code shares with the holder that scans it: the device never sends it to the store, the ticket's seal covers it (a ticket from anyone without the QR code does not open, and is dropped), and so does the match code. It claims a ticket that passes the checks and sends the `link-ticket` event, with the match code. It drops a master key that it finds there.
+4. The claim of a desktop first run is **held** (`needsAccept`): `identity.joinStatus` answers `awaiting-accept` and binds nothing until `identity.acceptJoin`. That binding also records the operator. A held claim does not end the pre-join read, so a ticket from someone else who saw the string does not stop the person's own: up to 3 claims of a read are held at once, each with its own match code. A held claim that is cancelled, or whose offer ends unspent, frees its place. `identity.acceptJoin` ends the read and cancels the other held claims of the reads. One claim is accepted at a time: `identity.acceptJoin` refuses another until the offer of the accepted claim ends at the store, or that claim is cancelled. An accepted claim whose offer ended is cancelled at that check, so the store cannot revive it later.
+5. `identity.cancelJoin` and `identity.endPrepared` cancel a claim that has not bound the agent. The executor does not tell the store.
+6. When the offer is spent, `identity.joinStatus` reads the log and binds the agent (`bind_agent_if_listed`). `identity.publish` of the key's `add` follows the same claim: a held or cancelled claim binds nothing.
+7. CLI: `ad4m-executor claim <offer>` claims an offer link and accepts a held claim itself. `ad4m-executor link-code` shows the device string as text and QR code, asks the person to accept a held claim, and waits for the confirmation. A rejected claim is cancelled, and the command waits for the next one until the string expires.
+8. The holder's side is one `LinkFlow`, under one unlock of the vault. `open` opens an offer that the current master key signs. `scan` refuses a device string that is expired or names another store. Then it opens an offer bound to the string's signing key and puts the offer ticket into that pre-join inbox ([Device inbox](device-inbox.md)).
+9. `wait_for_claim` checks that the device's co-signature covers the claim, and gives the match code. After the person sees the same code, `confirm` does these steps in order: publish the `add`; write the device's entry in the [Private record](private-record.md) with `holdsMaster: false` (never over an entry that says `true`); send the master key, if the person chose it.
+10. The person can choose it only for a `device` offer whose claim says `canKeepMaster` (`may_keep`). If the entry write fails, `confirm` tries it once more, and a master key that was to be sent waits on the retry list. A later `confirm` does not write the entry: the store refuses the spent offer. The `add` stays when a later step fails. If the store took the `add` but the holder got no answer, a second `confirm` publishes nothing and runs the later steps.
+
+</details>
+
+<details><summary>Where in the code</summary>
+
+- [rust-executor/src/identity/claim.rs](../../../../rust-executor/src/identity/claim.rs): `ClaimService::claim_for_main_with_r`, `join_status`, `accept_join`, `cancel_join`.
+- [rust-executor/src/identity/inbox.rs](../../../../rust-executor/src/identity/inbox.rs): `prepare_device`, `take_ticket`, `end_prepared`, `end_reads_for_accept`.
+- [rust-executor/src/identity/operator.rs](../../../../rust-executor/src/identity/operator.rs): `first_link_check`, `record_operator_at_init`.
+- [rust-executor/src/identity/service.rs](../../../../rust-executor/src/identity/service.rs): `bind_agent_if_listed`.
+- [rust-executor/src/db/identity.rs](../../../../rust-executor/src/db/identity.rs): the `identity_joins` table.
+- [cli/src/identity.rs](../../../../cli/src/identity.rs): `claim`, `link_code`.
+- [ad4m-identity-client/src/flows/link.rs](../../../../ad4m-identity-client/src/flows/link.rs): `LinkFlow`, `Linked`.
+- [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): the specification.
+
+</details>

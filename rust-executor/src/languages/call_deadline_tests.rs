@@ -579,6 +579,66 @@ async fn a_read_does_not_wait_for_a_slow_call() {
     assert_eq!(slow.expect("the slow call answers").trim(), "slow");
 }
 
+/// A JS expression that resolves once `globalThis.__release` is set: a call that stays
+/// pending until the test lets it end.
+fn pending_until_released_js() -> String {
+    "await new Promise((resolve) => { const t = setInterval(() => { \
+       if (globalThis.__release) { clearInterval(t); resolve(); } }, 2); })"
+        .to_string()
+}
+
+/// A read is not queued behind a call to its language that is still pending, an ordered
+/// call or another read: it answers while both are pending, by order, with no time bound
+/// (`reads_to_one_language_overlap` measures the overlap in the nightly). Read one at a time,
+/// the second read would wait for calls that end only after it, and never answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_answers_while_other_calls_to_its_language_are_pending() {
+    let (handle, _dir) = spawn_runtime("QmConcurrentPending");
+    let pending = |kind: CallKind, value: &str| {
+        let handle = handle.clone();
+        let script = format!("({}, \"{value}\")", pending_until_released_js());
+        tokio::spawn(async move { handle.call(script, AgentContext::main_agent(), kind).await })
+    };
+    let ordered = pending(CallKind::Ordered, "ordered");
+    ordered_call_started(&handle).await;
+    let first_read = pending(CallKind::Concurrent, "first read");
+    concurrent_calls_started(&handle, 1).await;
+
+    let read = within(
+        Duration::from_secs(10),
+        "the read beside the pending calls",
+        concurrent(&handle, "1 + 1".into()),
+    )
+    .await;
+    assert_eq!(read.expect("the read answers").trim(), "2");
+    assert!(
+        !ordered.is_finished(),
+        "the ordered call ended before its release"
+    );
+    assert!(
+        !first_read.is_finished(),
+        "the first read ended before its release"
+    );
+
+    concurrent(&handle, "(globalThis.__release = true, 0)".into())
+        .await
+        .expect("the release answers");
+    let (ordered, first_read) = within(
+        Duration::from_secs(10),
+        "the released calls",
+        futures::future::join(ordered, first_read),
+    )
+    .await;
+    assert_eq!(
+        ordered.unwrap().expect("the ordered call answers").trim(),
+        "ordered"
+    );
+    assert_eq!(
+        first_read.unwrap().expect("the first read answers").trim(),
+        "first read"
+    );
+}
+
 /// Reads overlap each other: 8 reads that each await 250 ms end together.
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_to_one_language_overlap() {
@@ -880,38 +940,26 @@ async fn the_concurrent_call_past_the_bound_waits_for_a_slot() {
 /// and is never run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_that_cannot_start_by_the_deadline_gets_an_error_and_is_not_run() {
-    let (handle, _dir) = spawn_warm_runtime("QmConcurrentReadDeadline").await;
+    let (handle, dir) = spawn_warm_runtime("QmConcurrentReadDeadline").await;
+    handle
+        .execute("(globalThis.__ran = [], 0)".into())
+        .await
+        .unwrap();
 
-    let busy = {
-        let handle = handle.clone();
-        tokio::spawn(async move {
-            handle
-                .execute(
-                    "(() => { const end = Date.now() + 800; while (Date.now() < end) {} return 1; })()"
-                        .into(),
-                )
-                .await
-        })
-    };
-    ordered_call_started(&handle).await;
-    let t = Instant::now();
+    // The call holds the thread until the test opens the gate, which it does only
+    // after the read has returned: the read's error comes at its deadline, not
+    // when the call ends.
+    let (blocker, gate) = hold_the_thread(&handle, dir.path()).await;
     let read = within(Duration::from_secs(10), "the read", async {
         concurrent(&short(&handle), "(globalThis.__readRan = true)".into()).await
     })
     .await;
-    let read_after = t.elapsed();
-    within(Duration::from_secs(10), "the busy call", busy)
-        .await
-        .unwrap()
-        .expect("the busy call answers its caller");
+    std::fs::write(&gate, b"").unwrap();
+    blocker_ends(blocker).await;
 
     assert!(read
         .expect_err("the read could not start by its deadline")
         .contains("deadline"));
-    assert!(
-        read_after < Duration::from_millis(600),
-        "the read waited {read_after:?}, past the deadline"
-    );
     let ran = handle
         .execute("String(globalThis.__readRan === true)".into())
         .await
@@ -929,6 +977,23 @@ fn busy_js(label: &str, ms: u64) -> String {
             while (Date.now() < end) {{}}
             return "{label}";
         }})()"#
+    )
+}
+
+/// A JS expression that holds the isolate's thread until the file at `gate` exists (10 s at
+/// most, which only bounds a failing test), after logging `label` in `globalThis.__ran`, and
+/// returns `label`.
+fn held_js(label: &str, gate: &std::path::Path) -> String {
+    format!(
+        r#"(() => {{
+            globalThis.__ran.push("{label}");
+            const end = Date.now() + 10000;
+            while (Date.now() < end) {{
+                try {{ Deno.statSync({path}); break; }} catch {{}}
+            }}
+            return "{label}";
+        }})()"#,
+        path = serde_json::to_string(gate.to_str().unwrap()).unwrap()
     )
 }
 
@@ -988,45 +1053,46 @@ async fn a_read_admitted_beside_a_read_that_holds_the_thread_gets_an_error_at_th
         .unwrap();
 
     let (blocker, gate) = hold_the_thread(&handle, dir.path()).await;
+    // The read that starts holds the thread until the test opens this gate, which it
+    // does after the other read has returned.
+    let release = dir.path().join("release");
     let read = |label: &'static str| {
         let handle = reads.clone();
-        tokio::spawn(async move {
-            let t = Instant::now();
-            let result = concurrent(&handle, busy_js(label, 800)).await;
-            (label, t.elapsed(), result)
-        })
+        let js = held_js(label, &release);
+        tokio::spawn(async move { (label, concurrent(&handle, js).await) })
     };
-    let (first, second) = (read("first"), read("second"));
+    let (mut first, mut second) = (read("first"), read("second"));
     // Both are in the runtime's channel while the blocker holds the thread: the runtime
     // admits them in one burst when it ends.
     calls_waiting(&handle, 2).await;
     std::fs::write(&gate, b"").unwrap();
-    let first = within(Duration::from_secs(10), "the first read", first)
-        .await
-        .unwrap();
-    let second = within(Duration::from_secs(10), "the second read", second)
-        .await
-        .unwrap();
+    // Either read may start first. The one that has not started returns at its deadline
+    // while the other still holds the thread, so it is the first to return.
+    let (first_returned, refused) =
+        within(Duration::from_secs(10), "the first read to return", async {
+            tokio::select! {
+                r = &mut first => (0, r.unwrap()),
+                r = &mut second => (1, r.unwrap()),
+            }
+        })
+        .await;
+    std::fs::write(&release, b"").unwrap();
+    let started = within(
+        Duration::from_secs(10),
+        "the read that started",
+        if first_returned == 0 { second } else { first },
+    )
+    .await
+    .unwrap();
     blocker_ends(blocker).await;
 
-    // Either read may start first; the other one must not run.
-    let (started, refused) = if first.2.is_ok() {
-        (first, second)
-    } else {
-        (second, first)
-    };
-    assert_eq!(
-        started.2.expect("the read that started answers").trim(),
-        started.0
-    );
-    let error = refused.2.expect_err(
+    let error = refused.1.expect_err(
         "a read that had not started while another held the thread past the deadline answered",
     );
     assert!(error.contains("deadline"), "unexpected error: {error}");
-    assert!(
-        refused.1 < Duration::from_millis(700),
-        "the read that had not started waited {:?}, past its deadline",
-        refused.1
+    assert_eq!(
+        started.1.expect("the read that started answers").trim(),
+        started.0
     );
     let ran = handle
         .execute("JSON.stringify(globalThis.__ran)".into())

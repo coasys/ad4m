@@ -27,7 +27,10 @@ pub(crate) async fn load_mount_test_language() -> String {
         uuid::Uuid::new_v4()
     );
     let controller = LanguageController::global_instance();
-    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+    let address = crate::content_hash::content_hash(&source);
+    let path = controller
+        .save_language_bundle(&address, &source, None)
+        .unwrap();
     controller.load_language(path, false).await.unwrap()
 }
 
@@ -38,7 +41,7 @@ pub(crate) async fn interact(url: &str, name: &str, params: Value) -> Result<Val
         parameters_stringified: params.to_string(),
     };
     let result = LanguageController::global_instance()
-        .expression_interact(url, &call)
+        .expression_interact(url, &call, &crate::agent::AgentContext::main_agent())
         .await?;
     Ok(match result {
         Some(s) => serde_json::from_str(&s).unwrap_or(Value::String(s)),
@@ -236,7 +239,10 @@ async fn a_language_without_mount_exports_cannot_be_mounted() {
         uuid::Uuid::new_v4()
     );
     let controller = LanguageController::global_instance();
-    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+    let address = crate::content_hash::content_hash(&source);
+    let path = controller
+        .save_language_bundle(&address, &source, None)
+        .unwrap();
     let addr = controller.load_language(path, false).await.unwrap();
 
     let error = controller.mount_shapes(&addr).await.unwrap_err();

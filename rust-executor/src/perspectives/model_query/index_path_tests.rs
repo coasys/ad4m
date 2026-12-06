@@ -541,11 +541,11 @@ async fn bench_newest_20_of_100k_under_one_parent() {
             t,
         ));
         if batch.len() >= 5_000 {
-            world.indexed.apply_diff(&[], &batch).unwrap();
+            world.indexed.apply_diff(&[], &batch, true).unwrap();
             batch.clear();
         }
     }
-    world.indexed.apply_diff(&[], &batch).unwrap();
+    world.indexed.apply_diff(&[], &batch, true).unwrap();
     eprintln!("wrote {} links in {:?}", MEMBERS * 5, start.elapsed());
 
     let (name, q, offset) = match std::env::var("BENCH_QUERY").as_deref() {

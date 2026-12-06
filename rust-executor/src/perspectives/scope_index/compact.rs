@@ -14,10 +14,10 @@
 //! is dropped once its period ends. On in-memory stores compaction does
 //! nothing.
 
+use crate::rt::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use oxigraph::store::Store;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
 
 use super::writer::{ScopeChange, ScopeDelta};
 use super::{entry_prefix, prefix_end, ScopeId};
@@ -141,8 +141,8 @@ impl Compactor {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
