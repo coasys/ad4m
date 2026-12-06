@@ -89,7 +89,9 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   host.boot(options.config ?? {}, options.logLevel)
   try {
     await host.ready
+    console.log('[ad4m boot] worker started')
   } catch (error) {
+    console.error(`[ad4m boot] worker failed: ${error instanceof Error ? error.message : String(error)}`)
     // The caller gets no handle to a Worker that did not boot: stop it here.
     worker.terminate()
     throw error
