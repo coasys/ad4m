@@ -334,8 +334,14 @@ impl LanguageRuntime {
                 const language = globalThis.__ad4m_language_instance__;
                 if (!language) return "ok";
                 if (typeof language.linkSyncAddCallback === "function") {{
+                    // Resolves once the executor has stored the diff, rejects if it
+                    // did not. A language that awaits it (p-diff-sync) moves its
+                    // revision only after the links are stored. The catch keeps a
+                    // language that does not await it from an unhandled rejection.
                     language.linkSyncAddCallback((diff) => {{
-                        LANGUAGE_CONTROLLER.perspectiveDiffReceived(diff, {addr_lit});
+                        const stored = LANGUAGE_CONTROLLER.perspectiveDiffApplied(diff, {addr_lit});
+                        stored.catch(() => {{}});
+                        return stored;
                     }});
                 }}
                 if (typeof language.linkSyncAddSyncStateChangeCallback === "function") {{

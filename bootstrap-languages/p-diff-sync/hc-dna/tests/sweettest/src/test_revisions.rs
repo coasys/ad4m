@@ -88,17 +88,14 @@ async fn test_revision_after_merge() {
     await_consistency(5000).await;
 
     // Alice pulls Bob's commit (triggers merge)
-    let _ = retry_until_success(
-        &conductors[0],
-        alice_cell,
-        "pull",
-        serde_json::json!({ "hash": bob_commit, "is_scribe": true }),
-        5,
-        2000,
-        |result: &perspective_diff_sync_integrity::PullResult| {
-            result.diff.additions.len() == 1
-        },
-    ).await;
+    for _ in 0..5 {
+        if let Ok(res) = pull_and_confirm(&conductors[0], alice_cell, &bob_commit, true).await {
+            if res.diff.additions.len() == 1 {
+                break;
+            }
+        }
+        await_consistency(2000).await;
+    }
 
     // Alice's revision should now be the merge commit (different from both originals)
     let alice_merge_rev: Option<ActionHash> = call_zome(&conductors[0], alice_cell, "current_revision", ()).await;
