@@ -6,7 +6,7 @@
 //! the backend `web::db::open_storage` chose before boot (OPFS, IndexedDB, a snapshot in the
 //! file store, else `:memory:`; phase A2), so settings and API keys survive a reload where
 //! it persists. Every perspective's link store is an in-memory Oxigraph (no
-//! `app_data_path`) and does not survive one yet (A3). The agent file and profiles are in `rt::fs`'s map, which survives a
+//! `app_data_path`); it is rebuilt from SQLite link rows at boot. The agent file and profiles are in `rt::fs`'s map, which survives a
 //! reload when the page restored it from a file store before `boot` (`rt::fs::restore`, phase
 //! A1); `boot` then reads the agent file in, locked. There is no HTTP server, no language runtime and no Holochain.
 //!
@@ -151,7 +151,7 @@ pub fn boot(config_json: &str) -> Result<(), String> {
 
     // The perspectives the database kept (phase A2), as native `run()` opens them. Their
     // links come from the database's `link` rows where any are left (the SPARQL migration);
-    // the Oxigraph stores themselves are in memory until A3.
+    // the Oxigraph stores themselves are in memory and are rebuilt from SQLite link rows at boot.
     crate::perspectives::open_at_start();
 
     let operator = RequestContext::open("", &None, ListenerReach::Loopback)

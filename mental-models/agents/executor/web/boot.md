@@ -1,6 +1,6 @@
 # Web executor boot
 
-The [web executor](README.md) starts in memory. `dispatch` serves one RPC frame at a time, outside a connection. The crate `web-executor` exports `boot` and `dispatch` for that. A page's sockets are [Web executor transport](transport.md). A reload starts with no agent and no perspectives.
+The [web executor](README.md) runs in a Worker. `dispatch` serves one RPC frame at a time, outside a connection. The crate `web-executor` exports `boot` and `dispatch` for that. A page's sockets are [Web executor transport](transport.md). With a file store, a reload keeps the agent, the database and each perspective's links. With `files: null`, a reload starts with no agent and no perspectives.
 
 **Why:** The host has no disk path and no HTTP server of its own. `boot` opens one operator session with an empty token on a loopback listener, the same rule as an executor with no admin credential. Every `dispatch` uses that session.
 
@@ -9,7 +9,7 @@ The [web executor](README.md) starts in memory. `dispatch` serves one RPC frame 
 <details><summary>How it works</summary>
 
 1. `boot(config_json)` reads a JSON object. Every key is optional. Unknown keys are refused. `{}` is the default. `seed` is the network seed (`BootSeed`): the native `BootstrapSeed` keys plus `languageSettings`. `languageLanguageOnly` limits the system-language load to the language language. A second boot fails.
-2. The core sets `Ad4mConfig::unprepared()` with no app data path, Holochain off and the dapp server off. SQLite is `:memory:`. The wallet is a `LocalWallet`. The agent service uses the path prefix `/ad4m-web`, which is only a key in [rt::fs](../runtime.md). Each perspective's store is in memory.
+2. The core sets `Ad4mConfig::unprepared()` with no app data path, Holochain off and the dapp server off. The wallet is a `LocalWallet`. The agent service uses the path prefix `/ad4m-web`, which is only a key in [rt::fs](../runtime.md). Before `boot`, `restore_files` loads the file store (the agent file and profiles), and `open_storage` puts SQLite in OPFS, in a snapshot in the file store, or in memory ([web::db](../../../../rust-executor/src/web/db.rs)). Each perspective's links are rows in that SQLite; Oxigraph stays in memory and is rebuilt from the rows at boot. With no file store, SQLite and the files are in memory.
 3. The operator context is `RequestContext::open` with an empty token and `ListenerReach::Loopback`.
 4. `dispatch(frame_json)` takes one frame `{id, type, params}` and returns `{id, result}` or `{id, error}`. It does not fail the promise. A frame that is not JSON answers 400. A call before `boot` answers 503. It does not serve `events.watch` or `request.cancel`. Its context has no `connection_id`.
 5. `load_core_system_languages` evaluates the seed's `languageLanguageBundle` and installs the seed's system languages and `knownLinkLanguages` by address through it ([Web language host](languages.md)). With no seed there is no system language to load. `agent.generate` and `agent.unlock` call this after the keys are made.
