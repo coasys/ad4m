@@ -6,8 +6,9 @@
 # and recompiles ad4m-executor. A private mount namespace bind-mounts this
 # workdir onto the recorded path. Other jobs do not see the mount.
 #
-# The recorded path must be one of this host's CI workdirs. Tests may set
-# RELEASE_ROOT_ALLOW to a different anchored regular expression.
+# The recorded path must be a heavy-pool workdir: ci-workdir, or
+# ci-workdir-2 through ci-workdir-6. The unsuffixed directory is the first
+# runner. Tests may set RELEASE_ROOT_ALLOW to a different anchored expression.
 #
 # Usage, from the repo root: with-release-root.sh command...
 set -euo pipefail
@@ -56,7 +57,7 @@ fi
 if [ -n "${RELEASE_ROOT_ALLOW:-}" ]; then
   allow=$RELEASE_ROOT_ALLOW
 else
-  allow='^/home/marvin/ci-workdir-[2-6]$'
+  allow='^/home/marvin/ci-workdir(-[2-6])?$'
 fi
 if ! [[ "$old" =~ $allow ]]; then
   echo "with-release-root: refusing to mount $old" >&2

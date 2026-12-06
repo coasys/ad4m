@@ -25,6 +25,25 @@ if ( cd "$TMP/bad" && bash "$SCRIPT" true ) >/dev/null 2>&1; then
   exit 1
 fi
 
+# The first heavy runner has no suffix. Light and we workdirs stay refused.
+allow=$(sed -n "s/^  allow='\\(.*\\)'\$/\\1/p" "$SCRIPT")
+[ -n "$allow" ] || { echo "allow regex not found in $SCRIPT" >&2; exit 1; }
+for path in /home/marvin/ci-workdir /home/marvin/ci-workdir-2 /home/marvin/ci-workdir-6; do
+  [[ $path =~ $allow ]] || { echo "default allow rejected $path" >&2; exit 1; }
+done
+for path in /home/marvin/ci-workdir-1 /home/marvin/ci-workdir-10 /home/marvin/ci-light-1 /home/marvin/we-ci-workdir-1 /etc / /home/marvin/ci-workdir-2/extra; do
+  if [[ $path =~ $allow ]]; then
+    echo "default allow accepted $path" >&2
+    exit 1
+  fi
+done
+mkdir -p "$TMP/light/target/release"
+printf '%s\n' /home/marvin/ci-light-1 > "$TMP/light/target/release/.release-units-root"
+if ( cd "$TMP/light" && bash "$SCRIPT" true ) >/dev/null 2>&1; then
+  echo "a light-pool workdir was mounted" >&2
+  exit 1
+fi
+
 mkdir -p "$TMP/absent/target/release"
 missing=$TMP/no-such-workdir
 printf '%s\n' "$missing" > "$TMP/absent/target/release/.release-units-root"

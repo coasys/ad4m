@@ -74,6 +74,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   rewrite the build workdir's path in those files: Cargo hashes it. Each
   cargo command runs under `.circleci/scripts/with-release-root.sh`, which
   bind-mounts this workdir onto that path in a private mount namespace.
+  The heavy pool's workdirs are `ci-workdir` and `ci-workdir-2` through
+  `ci-workdir-6`.
   The wrapper saves the caller's environment and sources it after `sudo`,
   because `sudo`'s `secure_path` drops `~/.cargo/bin`. Bash sources
   `$BASH_ENV` before that save. `setup_env` writes the cargo `PATH` there.
