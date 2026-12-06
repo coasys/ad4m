@@ -23,7 +23,15 @@ import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
+
+started = time.monotonic()
+
+
+def elapsed_suffix() -> str:
+    return f" in {time.monotonic() - started:.3f}s"
+
 
 WORKDIR_RE = re.compile(r"/home/marvin/ci-workdir(?:-\d+)?(?:/|$)")
 HASH_RE = re.compile(r"-([0-9a-f]{16})(?:\.[^/]+)?$")
@@ -78,7 +86,7 @@ self_check()
 root = Path(".").resolve()
 release = root / "target" / "release"
 if not release.is_dir():
-    print("drop-foreign-units: no target/release")
+    print("drop-foreign-units: no target/release" + elapsed_suffix())
     sys.exit(0)
 
 workdir = str(root)
@@ -205,5 +213,7 @@ if deps.is_dir():
         if candidate.is_file():
             remove(candidate)
 
-print(f"drop-foreign-units: removed {removed} paths ({len(hashes)} units)")
+print(
+    f"drop-foreign-units: removed {removed} paths ({len(hashes)} units){elapsed_suffix()}"
+)
 PY

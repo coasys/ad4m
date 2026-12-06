@@ -8,8 +8,12 @@ SCRIPT="$ROOT/.circleci/scripts/drop-foreign-units.sh"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-# No target/ is success.
-( cd "$TMP" && bash "$SCRIPT" >/dev/null )
+# No target/ is success, and the script still logs how long it looked.
+( cd "$TMP" && bash "$SCRIPT" > "$TMP/none" )
+grep -Eq 'drop-foreign-units: no target/release in [0-9]+\.[0-9]+s' "$TMP/none" || {
+  echo "missing elapsed time on empty tree: $(cat "$TMP/none")" >&2
+  exit 1
+}
 
 cd "$TMP"
 mkdir -p target/release/deps \
@@ -50,7 +54,7 @@ echo LINKED > "$TMP/outside/linked"
 ln -s "$TMP/outside/linked" target/release/deps/libholochain_types-aaaaaaaaaaaaaaaa.rlib
 
 bash "$SCRIPT" > "$TMP/out"
-grep -q "removed .* (2 units)" "$TMP/out" || {
+grep -Eq 'removed .* \(2 units\) in [0-9]+\.[0-9]+s' "$TMP/out" || {
   echo "unexpected summary: $(cat "$TMP/out")" >&2
   exit 1
 }
