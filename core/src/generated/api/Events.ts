@@ -8,6 +8,7 @@ import type { AiEndpointStatusEvent } from "./AiEndpointStatusEvent";
 import type { Apps } from "./Apps";
 import type { AutoProcessorEvent } from "./AutoProcessorEvent";
 import type { AutoProcessorNeighbourhoodState } from "./AutoProcessorNeighbourhoodState";
+import type { BootProgressEvent } from "./BootProgressEvent";
 import type { ConfigChanged } from "./ConfigChanged";
 import type { ExceptionOccurredEvent } from "./ExceptionOccurredEvent";
 import type { FlowStateChangedEvent } from "./FlowStateChangedEvent";
@@ -66,6 +67,7 @@ export interface EventMap {
   "config-changed": ConfigChanged;
   "link-ticket": LinkTicketEvent;
   "inbox-message": InboxMessageEvent;
+  "boot-progress": BootProgressEvent;
 }
 
 export type EventName = keyof EventMap;
