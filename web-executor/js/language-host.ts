@@ -3,10 +3,11 @@
 // a JSON string. `EXPORTS` is the fixed export table the core may name — an
 // export name is looked up, never evaluated as JavaScript.
 //
-// No async re-entry across languages: a language's calls are served one at a
-// time on its own queue (`web/languages/mod.rs`), so a call that needed
-// another language call — or its own queue — to answer first would deadlock
-// it. The host functions a language calls mid-call are therefore synchronous
+// No async re-entry across languages: a language's ordered calls are served
+// one at a time on its own queue (`web/languages/mod.rs`), and nothing the
+// host runs awaits a language's queue at all — concurrent calls included —
+// so a call that needed another language call to answer first would deadlock.
+// The host functions a language calls mid-call are therefore synchronous
 // (`core.host_agent_*`, `core.host_hash`, `core.isLanguageRegistered`), and
 // the emit callbacks a link language makes (`emitPerspectiveDiff`,
 // `emitSyncStateChange`, `emitTelepresenceSignal`) are fire-and-forget: they

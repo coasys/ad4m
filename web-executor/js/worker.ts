@@ -201,10 +201,11 @@ export function serveCore(
     try {
       progress({ phase: 'boot' })
       core.boot(message.config, message.logLevel)
-      // The language host channel: typed language/export/args calls served
-      // one at a time. The fixture language exists only when the boot asks
-      // for it (`testFixture`, the Node entry's test option): a production
-      // boot never registers it.
+      // The language host channel: typed language/export/args calls, ordered
+      // ones served one at a time and concurrent ones beside them. The
+      // fixture language exists only when the boot asks for it
+      // (`testFixture`, the Node entry's test option): a production boot
+      // never registers it.
       const languageHost = createLanguageHost(core)
       core.register_language_host((language, exportName, argsJson) =>
         languageHost.call(language, exportName, argsJson),

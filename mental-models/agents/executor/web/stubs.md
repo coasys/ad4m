@@ -22,7 +22,7 @@ A stub is the wasm32 stand-in for a module the [web executor](README.md) does no
 | `mcp` | No MCP server. `shacl` is the native file. |
 | `sfu` | Re-exports the native event payloads and `IceServerSetting`. No call is hosted. |
 | `config_rpc` | The `ConfigChanged` payload only. `runtime.config` is not registered. |
-| other RPC namespaces | `register_ws_handlers` is empty. A call answers 404. |
+| other RPC namespaces | `register_ws_handlers` is empty except for the `unsupported_wasm` table: a method the SDK knows answers 501 "not supported in the web executor"; a name outside the SDK answers 404. |
 
 `entanglement_service` is the native module, not a stub.
 

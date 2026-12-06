@@ -10,7 +10,9 @@
 //! in `crate::language_host::install` — `language_by_ref`, `install_language`
 //! and `load_core_system_languages` delegate to it, and `get_agent_language`
 //! answers the seed's `agentLanguage` pin. Still absent: the icon
-//! eval (`get_language_icons` answers `None`s) and the settings writes.
+//! eval (`get_language_icons` answers `None`s), the settings writes and
+//! expression interactions (`expression_interact*` answer not-available — the
+//! host's export table has no interaction dispatch).
 
 #[path = "../../../languages/byte_array.rs"]
 pub mod byte_array;
@@ -217,6 +219,35 @@ impl LanguageController {
             return Err(unavailable(lang_address));
         }
         crate::language_host::language::expression_get(lang_address, expression_address).await
+    }
+
+    /// `expression_interactions` on native. The web host's export table has no
+    /// `interactions`/`expressionInteract` dispatch, so a language loaded here
+    /// cannot answer them: an error, not an empty list — an empty list would
+    /// tell a caller the language holds no interaction where native would
+    /// have asked it.
+    pub async fn expression_interactions(
+        &self,
+        url: &str,
+    ) -> Result<Vec<crate::types::InteractionMeta>, LanguageError> {
+        Err(LanguageError::RuntimeError {
+            address: url.to_string(),
+            message: crate::web::stubs::NotAvailable("expression interactions").to_string(),
+        })
+    }
+
+    /// `expression_interact` on native: unsupported for the same reason as
+    /// `expression_interactions`.
+    pub async fn expression_interact(
+        &self,
+        url: &str,
+        _call: &crate::types::InteractionCall,
+        _agent: &AgentContext,
+    ) -> Result<Option<String>, LanguageError> {
+        Err(LanguageError::RuntimeError {
+            address: url.to_string(),
+            message: crate::web::stubs::NotAvailable("expression interactions").to_string(),
+        })
     }
 
     /// `expressionCreate` on a registered language; an unregistered language

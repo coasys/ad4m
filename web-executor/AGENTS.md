@@ -48,11 +48,18 @@ JS calls and sends the core's `log` records to the console.
   `languageLanguageOnly` scopes it to the language language alone. A boot
   with no seed: no system languages, and install-by-address errors when asked.
 - The web RPC surface (`rust-executor/src/api/mod_wasm.rs`): `agent.*`, `perspective.*`,
-  `language.get` (the only `language.*`: install-by-address — `languages_ws` points at
-  `languages_ws_wasm.rs` there) and the native `neighbourhood.*` set (`join`, `publish`
-  and the telepresence family). The modules `no_handlers!` lists register nothing, so
-  their methods answer method-not-found; calls into a language itself (`expressionGet`,
-  commits) are host-channel calls, not RPCs.
+  `expression.*` (the native handlers: `get`, `getRaw`, `getMany`, `create` run on the
+  channel-backed languages; `interact`/`interactions` answer that interactions are not
+  available in the web executor), `language.get` and `language.applyTemplate` (the only
+  `language.*`: install-by-address — `languages_ws` points at `languages_ws_wasm.rs`
+  there), `runtime.linkLanguageTemplates` and the native `neighbourhood.*` set (`join`,
+  `publish` and the telepresence family). The other methods the SDK knows answer 501
+  "not supported in the web executor" (`unsupported_wasm.rs`); the modules
+  `no_handlers!` lists register nothing of their own, and a method name outside the SDK
+  answers method-not-found. Calls into a language itself (`expressionGet`, commits) are
+  host-channel calls, not RPCs: ordered calls run one at a time per language while the
+  exports native marks `CallKind::Concurrent` run beside them, up to
+  `MAX_CONCURRENT_CALLS` (`rust-executor/src/web/languages/mod.rs`).
 - Install-by-address (`rust-executor/src/web/languages/install.rs`, native
   `languages/mod.rs`): two trust paths. Hash-only (`install_language`: joins, the seed's
   pins, `knownLinkLanguages`) checks only that the fetched source hashes to the requested

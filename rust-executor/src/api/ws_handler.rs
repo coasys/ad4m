@@ -642,6 +642,10 @@ pub fn build_handler_map() -> HandlerMap {
     super::sfu_ws::register_ws_handlers(&mut map);
     super::identity_ws::register_ws_handlers(&mut map);
     super::key_login_ws::register_ws_handlers(&mut map);
+    // The methods the SDK knows that the web executor does not serve: a clear
+    // 501 instead of 404 (the module exists only in `api/mod_wasm.rs`).
+    #[cfg(target_arch = "wasm32")]
+    super::unsupported_wasm::register_ws_handlers(&mut map);
     // Event type → the perspectives wanted (`null`: all); replaces the socket's interest.
     map.inline::<super::event_interest::WatchParams, bool>(super::event_interest::WATCH);
     map.inline::<NoParams, bool>(super::event_interest::UNWATCH);
