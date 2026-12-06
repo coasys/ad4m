@@ -2,7 +2,7 @@
 
 An **agent profile** is a DID, its **public perspective** (signed links that describe the agent) and the address of its **direct-message language** (the `Agent` type in the SDK). The executor stores the profile on disk and publishes it as an expression of the **agent language**, keyed by the DID. `agent.byDid` reads the main agent's profile from memory. Other DIDs go through the controller's agent-language cache.
 
-**Why:** Other agents find a profile by DID alone. The agent language behind the lookup can be a Holochain DNA, a central service or a local stub. The default agent language (`centralized-agent-language`) writes agent records with `PUT /v1/agents/{did}` to the identity store selected by `storeUrl` ([Agent languages](../../languages/other-kinds/agent-languages.md)).
+**Why:** Other agents find a profile by DID alone. The agent language behind the lookup can be a Holochain DNA, a central service or a local stub. The default agent language (`centralized-agent-language`) writes agent records with `PUT /v1/agents/{did}` to the identity store selected by `storeUrl`. The language has no default store. With no `storeUrl`, every call is `invalid` (`store-url`) and sends nothing ([Agent languages](../../languages/other-kinds/agent-languages.md)).
 
 **Parent:** [Identity](README.md)
 
@@ -16,7 +16,7 @@ An **agent profile** is a DID, its **public perspective** (signed links that des
 1. `agent.updateProfile { publicPerspective?, dmLanguage? }` needs `agent/UPDATE`. A user session updates only its own profile (`update_user_profile`). Any other session updates the main agent's profile.
 2. RPC turns each link into a `DecoratedLinkExpression` with `link_expression_input_to_decorated`. That function drops the caller's `valid` field and verifies the signature on this executor.
 3. `AgentService::publish_agent_to_language(ctx)` strips link decorations and calls `expression_create` on the agent language as that agent. A process-wide lock (`AGENT_PUBLISH_LOCK`) makes the last publish carry the latest profile. The lock serialises the publishes of all agents on the executor. When the agent's key speaks for a `did:scid` person, `publish_profile` then publishes the **person profile** under the `did:scid` (`publish_person_profile`, `PUT /v1/agents/{did:scid}` through the agent language). A failure there is logged, and the next publish tries again ([Person identity](person-identity/README.md)).
-4. `agent.byDid(did)` answers the main agent's DID from memory. Other DIDs, including managed agents on this executor, go through `get_expression`. Its agent-language cache keeps found profiles for 5 minutes and missing profiles for 60 seconds. Each returned expression is verified again. See [Expressions and addresses](../../languages/expressions/README.md).
+4. `agent.byDid(did)` answers the main agent's DID from memory. Other DIDs, including managed agents on this executor, go through `get_expression`. Its agent-language cache keeps found profiles for 5 minutes and missing profiles for 60 seconds. Each returned expression is verified again, and `agent_by_did` calls `verify_link_signatures` on that perspective's links. See [Expressions and addresses](../../languages/expressions/README.md).
 5. `agent.get` answers `AgentWithIdentity { agent, identity }`: `identity` is the `did:scid` the agent speaks for, or none.
 6. The SDK's `AgentClient.mutatePublicPerspective` builds the new link set, then calls `agent.updateProfile`.
 7. `agent-updated` events carry the new profile.

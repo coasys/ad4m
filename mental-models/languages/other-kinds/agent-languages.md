@@ -14,6 +14,8 @@ An **agent language** is the expression language behind the `did` alias. Its exp
 | `agent-language` | Holochain DNA | TypeScript `index.ts` (name `agent-expression-store`) and a Rust implementation |
 | `local/agent-language.js` | `ad4m:host` KV, or files in `storagePath` | plain JS (name `local-agent-store`) |
 
+The default language has no default store. With no `storeUrl`, every call is `invalid` (`store-url`) and sends nothing.
+
 Publish (when and what: [Agent profiles](../../agents/identity/profiles.md)):
 
 1. The executor calls `expression_create(<agent language>, profile, ctx)` as the agent. All agents on the executor, main and managed, publish through the same agent-language isolate.
