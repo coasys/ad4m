@@ -34,7 +34,7 @@ mod signing_reach_tests;
 mod template_local_tests;
 pub mod wasm_delegate;
 
-pub use literal::{literal_decode, literal_encode};
+pub use literal::{literal_create_signed_expression, literal_decode, literal_encode};
 
 use deno_core::error::AnyError;
 use std::collections::HashSet;
@@ -3005,20 +3005,7 @@ impl LanguageController {
         // Handle literal language — create a signed expression envelope so
         // provenance (author, timestamp, proof) is embedded in the URL.
         if lang_address == "literal" {
-            let signed_expr = crate::agent::create_signed_expression(content, agent_context)
-                .map_err(|e| LanguageError::RuntimeError {
-                    address: "literal".to_string(),
-                    message: format!("Failed to create signed expression: {}", e),
-                })?;
-
-            let signed_expr_json = serde_json::to_value(&signed_expr).map_err(|e| {
-                LanguageError::SerializationError {
-                    message: format!("Failed to serialize signed expression: {}", e),
-                }
-            })?;
-
-            let expression_part = literal_encode(&signed_expr_json);
-            return Ok(format!("literal:{}", expression_part));
+            return literal_create_signed_expression(content, agent_context);
         }
 
         // Resolve aliases in both directions:
