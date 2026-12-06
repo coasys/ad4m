@@ -114,12 +114,36 @@ const queue = (event: MessageEvent) => {
 }
 scope.addEventListener('message', queue)
 
+/**
+ * Streams the executor Wasm's compile over its fetch (`compileStreaming` compiles as the
+ * bytes arrive where the fetch answers `application/wasm` — the blob: URL carries that MIME,
+ * and a same-origin deploy should send it). Where the response cannot stream (a dev server
+ * serving octet-stream, a failed status read as a stream error), falls back to a buffered
+ * compile: the fetch's own error message survives either way.
+ */
+async function compileExecutorModule(url: URL): Promise<WebAssembly.Module> {
+  const buffered = async (): Promise<WebAssembly.Module> => {
+    const response = await fetch(url)
+    if (!response.ok) throw new Error(`failed to fetch Wasm: ${response.status} ${response.statusText} fetching '${url}'`)
+    return WebAssembly.compile(await response.arrayBuffer())
+  }
+  if (typeof WebAssembly.compileStreaming !== 'function') return buffered()
+  try {
+    return await WebAssembly.compileStreaming(fetch(url))
+  } catch {
+    return buffered()
+  }
+}
+
 const wasmAt = performance.now()
 const wasmUrl = assets.url(EXECUTOR_WASM_FILE, () => new URL(EXECUTOR_WASM_FILE, import.meta.url))
 try {
   scope.postMessage({ op: 'progress', progress: { phase: 'wasm' } })
-  await init({ module_or_path: wasmUrl })
-  console.log(`[ad4m boot] phase wasm took ${Math.round(performance.now() - wasmAt)} ms`)
+  const module = await compileExecutorModule(wasmUrl)
+  const compiledAt = performance.now()
+  console.log(`[ad4m boot] phase wasm-compile took ${Math.round(compiledAt - wasmAt)} ms`)
+  await init({ module_or_path: module })
+  console.log(`[ad4m boot] phase wasm-instantiate took ${Math.round(performance.now() - compiledAt)} ms`)
 } catch (error) {
   const message = String((error as Error)?.message ?? error)
   console.error(`[ad4m boot] the executor Wasm could not be fetched or instantiated (${wasmUrl}): ${message}`)

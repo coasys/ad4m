@@ -8,6 +8,7 @@
 // import.meta.url)` is the pattern Vite, webpack and esbuild follow).
 
 import { WorkerHost } from './WorkerSocket.ts'
+import type { BootProgress } from './protocol.ts'
 import { requestPersistentStorage } from './file-store.ts'
 import { startTab, type Tab } from './multitab.ts'
 import { plannedStop } from './stop.ts'
@@ -37,6 +38,12 @@ export interface WebExecutorOptions {
    * `ad4m-host-shim.mjs`) to its URL; the Worker passes each to its loader (`worker-assets.ts`).
    */
   assets?: Record<string, string>
+  /**
+   * Called for every `{op:'progress'}` the Worker posts, from the first ('wasm'): wired
+   * before `boot` so the early phases reach it — assigning `host.onProgress` after
+   * `startWebExecutor` resolves would miss everything up to 'ready'.
+   */
+  onProgress?: (update: BootProgress) => void
 }
 
 export interface StorageStatus {
@@ -78,6 +85,7 @@ export interface WebExecutor {
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
   const url = options.workerUrl ?? new URL('./browser-worker.ts', import.meta.url)
   const { name, persist } = resolveExecutorName(options)
+  const workerAt = performance.now()
   const worker = new Worker(url, { type: 'module', name: JSON.stringify({ name, persist, assets: options.assets }) })
   const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
@@ -86,6 +94,14 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   worker.addEventListener('error', (event) =>
     host.died(`web executor Worker failed: ${event.message || `could not load ${String(url)}`}`))
   worker.addEventListener('messageerror', () => host.died('web executor Worker sent a message that could not be read'))
+  // The Worker's first progress post ends the worker-start measurement: script fetched and
+  // evaluated (its own phases — 'wasm' on — follow). This watches once, hands the post on,
+  // and leaves `onProgress` to the caller's.
+  host.onProgress = (update) => {
+    console.log(`[ad4m boot] phase worker-start took ${Math.round(performance.now() - workerAt)} ms`)
+    host.onProgress = options.onProgress ?? null
+    try { host.onProgress?.(update) } catch {}
+  }
   host.boot(options.config ?? {}, options.logLevel)
   try {
     await host.ready
@@ -128,11 +144,14 @@ export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
   const tab = startTab({
     lockName: names.lock,
     channelName: names.channel,
-    startLeader: async () => {
-      const executor = await startWebExecutor({ ...options, name })
+    startLeader: async (onProgress) => {
+      const executor = await startWebExecutor({ ...options, name, onProgress })
       return { host: executor.host, stop: () => executor.terminate() }
     },
   })
+  // The caller's hook as the tab's listener: every update reaches it, the Worker's early
+  // posts (through `startLeader`'s sink) and the leader's later ones alike.
+  tab.onProgress = options.onProgress ?? null
   // A tab that goes away stops its Worker (flush, closed ack), then lets go of the lock;
   // `pagehide` also tells the followers (a crash does not: they learn it from the next
   // leader's announcement). At `pagehide` this is best effort: the browser may end the page

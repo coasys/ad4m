@@ -469,7 +469,11 @@ export default class Ad4mConnect extends EventTarget {
       this.notifyConnectionChange('connecting');
       let tab: BrowserTab;
       try {
-        tab = await startBrowserTab(this.options.webExecutor || {});
+        tab = await startBrowserTab(this.options.webExecutor || {}, (update) => {
+          // The page's own boot phases (download → verify → worker), before the tab exists.
+          this.browserProgress = update;
+          this.dispatchEvent(new CustomEvent('browserprogress', { detail: update }));
+        });
       } catch (error) {
         this.notifyConnectionChange('error');
         throw error;
@@ -481,7 +485,8 @@ export default class Ad4mConnect extends EventTarget {
       this.adoptClient(new Ad4mClient(window.location.origin, '', { webSocketImpl: tab.WorkerSocket }));
       this.browserBootFailed = this.watchBrowserBoot(tab);
       // Boot progress: the Worker's own messages on this tab, or the leader's relayed ones.
-      this.browserProgress = tab.progress ?? null;
+      // A Worker that has not posted yet keeps the page's last phase ('worker').
+      this.browserProgress = tab.progress ?? this.browserProgress ?? null;
       tab.onProgress = (update) => {
         if (this.browserTab !== tab) return;
         this.browserProgress = update;

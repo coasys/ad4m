@@ -328,6 +328,34 @@ if (built) {
   });
 }
 
+test("the Worker's progress posts reach tab.onProgress from the first one", async () => {
+  const n = names();
+  // As the real Worker posts them: 'wasm' before {op:'ready'}, 'ready' right after — while
+  // `startLeader` has not resolved yet. Without the progress sink they would be dropped.
+  const startLeader = async (onProgress) => {
+    let host;
+    host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op === 'boot') {
+        host.receive({ op: 'progress', progress: { phase: 'wasm' } });
+        host.receive({ op: 'ready' });
+        host.receive({ op: 'progress', progress: { phase: 'ready' } });
+      }
+    }));
+    host.onProgress = onProgress;
+    host.boot();
+    await host.ready;
+    return { host, stop: () => host.shutDown() };
+  };
+  const a = startTab({ ...n, startLeader });
+  const seen = [];
+  a.onProgress = (u) => seen.push(u.phase);
+  await within(2000, a.leading, 'leader A');
+  await tick(50);
+  if (JSON.stringify(seen) !== JSON.stringify(['wasm', 'ready'])) fail(`progress ${JSON.stringify(seen)}`);
+  if (a.progress?.phase !== 'ready') fail(`tab.progress ${JSON.stringify(a.progress)}`);
+  a.close();
+});
+
 let failed = 0;
 for (const [name, fn] of cases) {
   try {
