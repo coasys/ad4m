@@ -57,6 +57,7 @@ rust-client/target
 target
 /release-units/
 /release-units.partial/
+/.ci-wasm-tools/
 
 tests/ad4m1
 tests/ad4m2

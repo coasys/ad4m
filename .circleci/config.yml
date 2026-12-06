@@ -1120,14 +1120,20 @@ jobs:
           # ad4m-hash-chain on wasm32 under Node: the shared vectors, the RFC 8785 data, the
           # text checks and the wasm-bindgen exports. The test runner must be the locked
           # wasm-bindgen version; it is installed once into the (persistent) target dir.
+          # with-release-root mounts release-units/target over this workdir's target when
+          # the units were built here, so cargo executes a copy that lives outside target/.
           name: identity crates wasm tests
           when: always
           command: |
             WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
-            RUNNER=$PWD/target/wasm-tools/bin/wasm-bindgen-test-runner
-            if ! "$RUNNER" --version 2>/dev/null | grep -q " $WASM_BINDGEN\$"; then
+            HOST_RUNNER=$PWD/target/wasm-tools/bin/wasm-bindgen-test-runner
+            if ! "$HOST_RUNNER" --version 2>/dev/null | grep -q " $WASM_BINDGEN\$"; then
               cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked --root target/wasm-tools
             fi
+            mkdir -p "$PWD/.ci-wasm-tools/bin"
+            RUNNER=$PWD/.ci-wasm-tools/bin/wasm-bindgen-test-runner
+            cp -f "$HOST_RUNNER" "$RUNNER"
+            chmod +x "$RUNNER"
             CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
               bash .circleci/scripts/with-release-root.sh \
               cargo test -p ad4m-hash-chain --target wasm32-unknown-unknown --features wasm

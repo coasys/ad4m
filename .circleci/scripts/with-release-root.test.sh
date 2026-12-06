@@ -130,5 +130,16 @@ printf '%s\n' "$same_here" > "$same/release-units/root"
 got=$(cd "$same" && bash "$SCRIPT" cat target/release/marker)
 [ "$got" = OVERLAY ] || { echo "same-dir overlay marker is '$got'" >&2; exit 1; }
 [ "$(cat "$same/target/release/marker")" = HOST ] || { echo "same-dir overlay replaced the host target" >&2; exit 1; }
+# A tool installed under target/ is hidden once the overlay is mounted.
+# Cargo still executes the absolute path, so the copy has to live outside target/.
+mkdir -p "$same/target/wasm-tools/bin" "$same/.ci-wasm-tools/bin"
+echo HOST_RUNNER > "$same/target/wasm-tools/bin/wasm-bindgen-test-runner"
+echo OUTSIDE > "$same/.ci-wasm-tools/bin/wasm-bindgen-test-runner"
+if ( cd "$same" && bash "$SCRIPT" cat target/wasm-tools/bin/wasm-bindgen-test-runner ) >/dev/null 2>&1; then
+  echo "a file under target/ stayed visible through the same-dir overlay" >&2
+  exit 1
+fi
+got=$(cd "$same" && bash "$SCRIPT" cat "$same_here/.ci-wasm-tools/bin/wasm-bindgen-test-runner")
+[ "$got" = OUTSIDE ] || { echo "runner outside target is '$got'" >&2; exit 1; }
 
 echo "with-release-root tests: passed"
