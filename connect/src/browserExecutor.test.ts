@@ -798,6 +798,109 @@ describe('Run ADAM in this browser', () => {
     expect(hasStoredBrowserSession()).toBe(false);
   });
 
+  describe('ADAM status', () => {
+    it('a locked reload answers the prompt from agent.peek while agent.status still waits', async () => {
+      // The boot still runs: the RPC frame queues until it ends, so `agent.status` never
+      // settles here; `agent.peek` reads the stored agent file ahead of the queue.
+      agent.status.mockReturnValue(new Promise(() => {}));
+      tab.call.mockImplementation(async (name: string) =>
+        name === 'agent.peek' ? { initialized: true, did: 'did:key:z1' } : undefined);
+      const core = new Ad4mConnect(options());
+      const auth: string[] = [];
+      core.addEventListener('authstatechange', (e: any) => auth.push(e.detail));
+
+      await core.connectInBrowser();
+
+      expect(tab.call).toHaveBeenCalledWith('agent.peek');
+      expect(core.authState).toBe('locked');
+      expect(core.browserAgent).toEqual({ initialized: true, did: 'did:key:z1' });
+      expect(auth).toEqual(['locked']);
+    });
+
+    it('an executor without agent.peek falls back to agent.status', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: false, did: 'did:key:z9' }));
+      tab.call.mockImplementation(async (name: string) => {
+        if (name === 'agent.peek') throw new Error('unknown call op: agent.peek');
+      });
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      expect(core.browserAgent).toEqual({ initialized: true, did: 'did:key:z9' });
+      expect(core.authState).toBe('locked');
+    });
+
+    it('the real status still wins when the executor is already booted', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      tab.call.mockImplementation(async (name: string) =>
+        name === 'agent.peek' ? { initialized: true, did: 'did:key:z1' } : undefined);
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      // The settled status outranks the peek's blind "locked".
+      expect(core.authState).toBe('authenticated');
+    });
+
+    it('browserStatus gathers the panel fields, unlocked from the live status', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      (client as any).perspective = {
+        all: vi.fn(async () => [
+          { uuid: 'u1', name: 'main', state: 'SYNCED', sharedUrl: 'nh://x', neighbourhood: {} },
+          { uuid: 'u2', name: 'priv', state: 'PRIVATE', sharedUrl: null, neighbourhood: null },
+        ]),
+        snapshotByUUID: vi.fn(async (uuid: string) => ({ links: uuid === 'u1' ? [{}, {}, {}] : [{}] })),
+      };
+      tab.call.mockImplementation(async (name: string) => {
+        switch (name) {
+          case 'agent.peek': return { initialized: true, did: 'did:key:z1' };
+          case 'executor.status': return {
+            version: '0.13.1-staging.25', commit: 'abc123',
+            languages: [{ address: 'Qm1', name: 'languages', state: 'ready', error: null }],
+          };
+          case 'storage.status': return { backend: 'opfs', persistent: true, skipped: [] };
+          case 'files.status': return { persistent: true };
+          case 'log.tail': return { lines: ['[log] one', '[log] two'] };
+          default: throw new Error(`unexpected ${name}`);
+        }
+      });
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+
+      const s = await core.browserStatus();
+      expect(s).toMatchObject({
+        mode: 'browser',
+        leader: true,
+        agent: { initialized: true, unlocked: true, did: 'did:key:z1' },
+        executor: { version: '0.13.1-staging.25', commit: 'abc123' },
+        perspectives: [
+          { uuid: 'u1', name: 'main', state: 'SYNCED', sharedUrl: 'nh://x', linkCount: 3 },
+          { uuid: 'u2', name: 'priv', state: 'PRIVATE', sharedUrl: null, linkCount: 1 },
+        ],
+        storage: { backend: 'opfs' },
+      });
+      expect(s!.executor!.languages[0]).toMatchObject({ state: 'ready', name: 'languages' });
+
+      const diagnostics = await core.browserDiagnostics();
+      const [json] = diagnostics.split('\n\n');
+      expect(JSON.parse(json).agent.did).toBe('did:key:z1');
+      expect(diagnostics).toContain('[log] one');
+      expect(diagnostics).toContain('[log] two');
+    });
+
+    it('browserStatus while still booting shows the peek and no perspectives', async () => {
+      agent.status.mockReturnValue(new Promise(() => {}));
+      tab.call.mockImplementation(async (name: string) => {
+        switch (name) {
+          case 'agent.peek': return { initialized: true, did: 'did:key:z1' };
+          case 'executor.status': return { version: '0.13.1', commit: '', languages: [] };
+          default: throw new Error(`unexpected ${name}`);
+        }
+      });
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      const s = await core.browserStatus();
+      expect(s!.agent).toEqual({ initialized: true, unlocked: false, did: 'did:key:z1' });
+      expect(s!.perspectives).toBeNull();
+    });
+  });
+
   describe('untarGz', () => {
     const enc = new TextEncoder();
     const WANTED = ['package/dist/worker.js', 'package/dist/mainnet_seed.json'];

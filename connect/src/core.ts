@@ -583,6 +583,76 @@ export default class Ad4mConnect extends EventTarget {
   }
 
   /**
+   * Everything the "ADAM status" panel shows, or `null` when no in-tab executor runs. Every
+   * read is best effort: a part that did not answer — the boot still runs, this tab follows
+   * a leader, the wallet is locked — is a `null` field, not a failed read.
+   */
+  async browserStatus(): Promise<BrowserStatus | null> {
+    const tab = this.browserTab;
+    if (!tab) return null;
+    const executorPromise = readExecutorStatus(tab);
+    // `agent.status` is the live entry: once boot frames flow it answers (locked too), and a
+    // settled entry resolves at once. `agent.peek` reads the stored agent file ahead of the
+    // booted core — while the storage lock still queues every frame it is the only read that
+    // answers; post-boot the settled status wins the race, so `unlocked` is never the peek's
+    // blind `false`.
+    const statusPromise = this.ad4mClient
+      ? Promise.resolve(this.ad4mClient.agent.status())
+          .then((s) => ({ initialized: !!s.isInitialized, unlocked: !!s.isUnlocked, did: s.did ?? null, booted: true }))
+          .catch(() => null)
+      : undefined;
+    const peekPromise = (tab.call('agent.peek') as Promise<AgentPeek>)
+      .then((peek) => ({ initialized: !!peek?.initialized, unlocked: false, did: peek?.did ?? null, booted: false }))
+      .catch(() => null);
+    const agent = await Promise.race([statusPromise ?? Promise.resolve(null), peekPromise]);
+
+    // The perspectives list once the RPC surface answers: before boot ends every frame waits
+    // in the same queue `agent.status` did.
+    let perspectives: BrowserPerspectiveStatus[] | null = null;
+    if (agent?.booted && this.ad4mClient) {
+      try {
+        const handles = await this.ad4mClient.perspective.all();
+        perspectives = await Promise.all((handles ?? []).map(async (p: any) => ({
+          uuid: p.uuid,
+          name: p.name ?? null,
+          state: p.state ?? '',
+          sharedUrl: p.neighbourhood ? (p.sharedUrl ?? null) : null,
+          linkCount: await this.ad4mClient!.perspective.snapshotByUUID(p.uuid)
+            .then((snapshot) => snapshot?.links.length ?? null)
+            .catch(() => null),
+        })));
+      } catch {
+        perspectives = null;
+      }
+    }
+
+    // The browser's own estimate is the cheap "size" — it covers OPFS and IndexedDB together.
+    const storageUsage = await navigator.storage?.estimate?.().then((e) => e.usage ?? null).catch(() => null) ?? null;
+
+    return {
+      mode: 'browser',
+      leader: tab.role === 'leader',
+      phase: this.browserProgress?.phase ?? null,
+      agent: agent
+        ? { initialized: agent.initialized, unlocked: agent.unlocked, did: agent.did }
+        : null,
+      executor: await executorPromise,
+      perspectives,
+      storage: await this.browserStorage().catch(() => null),
+      storageUsage,
+    };
+  }
+
+  /** What "Copy diagnostics" puts on the clipboard: the status as JSON, then the log tail. */
+  async browserDiagnostics(): Promise<string> {
+    const [status, lines] = await Promise.all([
+      this.browserStatus(),
+      this.browserTab ? readLogTail(this.browserTab) : Promise.resolve<string[]>([]),
+    ]);
+    return `${JSON.stringify(status, null, 2)}\n\n${lines.join('\n')}`;
+  }
+
+  /**
    * Forget the "this browser" choice and stop this tab's part of the in-tab executor (a leader
    * flushes and stops its Worker). The agent and its data stay in the browser's storage for a
    * later "Run ADAM in this browser". Called when the user picks another way to connect.

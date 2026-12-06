@@ -7,7 +7,7 @@ import Ad4mConnect from "./core";
 import { Ad4mLogo, ArrowLeftIcon, CreditIcon } from "./components/icons";
 import { fetchHosts } from "./services/hostIndex";
 import type { RemoteHost, UserInfo } from "./types";
-import type { BrowserProgress, BrowserStorage } from "./browserExecutor";
+import type { BrowserProgress, BrowserStatus, BrowserStorage } from "./browserExecutor";
 
 import "./components/views/ConnectionOptions";
 import "./components/views/LocalAuthentication";
@@ -17,6 +17,7 @@ import "./components/views/HostBrowser";
 import "./components/views/HostDetail";
 import "./components/views/LoggedInDashboard";
 import "./components/views/BrowserAgent";
+import "./components/views/AdamStatus";
 
 type Views =
   | 'connection-options'
@@ -222,6 +223,11 @@ export class Ad4mConnectElement extends LitElement {
   @state() private browserBusy = false;
   @state() private browserStorage: BrowserStorage | null = null;
   @state() private browserProgress: BrowserProgress | null = null;
+  // "ADAM status" panel state
+  @state() private adamStatus: BrowserStatus | null = null;
+  @state() private adamStatusRefreshing = false;
+  @state() private adamCopyState: "idle" | "busy" | "copied" | "failed" = "idle";
+  private adamCopyReset?: ReturnType<typeof setTimeout>;
   /** Aborts the background retry of the stored session (see `connectWhenReachable`). */
   private storedSessionRetry: AbortController | null = null;
 
@@ -257,6 +263,7 @@ export class Ad4mConnectElement extends LitElement {
         this.currentView = "logged-in-dashboard";
         this.modalOpen = false;
       }
+      if (this.core.browserTab) void this.refreshAdamStatus();
       // Trigger re-render to update UI based on new auth state
       this.requestUpdate();
     });
@@ -266,11 +273,16 @@ export class Ad4mConnectElement extends LitElement {
       this.browserError = `The in-browser executor did not start: ${e.detail}`;
       this.currentView = "browser-agent";
       this.modalOpen = true;
+      void this.refreshAdamStatus();
     });
-    this.core.addEventListener('browserrolechange', () => this.refreshBrowserStorage());
+    this.core.addEventListener('browserrolechange', () => {
+      this.refreshBrowserStorage();
+      void this.refreshAdamStatus();
+    });
     this.core.addEventListener('browsersaveerror', () => this.requestUpdate());
     this.core.addEventListener('browserprogress', (e: any) => {
       this.browserProgress = e.detail as BrowserProgress;
+      void this.refreshAdamStatus();
     });
 
     // Hosting events
@@ -377,6 +389,7 @@ export class Ad4mConnectElement extends LitElement {
       console.error('[Ad4m Connect UI] In-browser executor failed:', error);
       this.browserError = error instanceof Error ? error.message : String(error);
     }
+    void this.refreshAdamStatus();
   }
 
   private async browserPassphrase(create: boolean, passphrase: string) {
@@ -407,6 +420,33 @@ export class Ad4mConnectElement extends LitElement {
     if (!this.core.browserTab) return;
     try { this.browserStorage = await this.core.browserStorage(); }
     catch (error) { console.error('[Ad4m Connect UI] storage.status failed:', error); }
+  }
+
+  /** Re-read what the "ADAM status" panel shows; the Worker's answers are the live state. */
+  private async refreshAdamStatus() {
+    if (!this.core.browserTab || this.adamStatusRefreshing) return;
+    this.adamStatusRefreshing = true;
+    try {
+      this.adamStatus = await this.core.browserStatus();
+    } catch (error) {
+      console.error('[Ad4m Connect UI] browserStatus failed:', error);
+    } finally {
+      this.adamStatusRefreshing = false;
+    }
+  }
+
+  /** "Copy diagnostics": the status JSON plus the Worker's log tail go to the clipboard. */
+  private async copyAdamDiagnostics() {
+    this.adamCopyState = "busy";
+    clearTimeout(this.adamCopyReset);
+    try {
+      await navigator.clipboard.writeText(await this.core.browserDiagnostics());
+      this.adamCopyState = "copied";
+    } catch (error) {
+      console.error('[Ad4m Connect UI] Copying diagnostics failed:', error);
+      this.adamCopyState = "failed";
+    }
+    this.adamCopyReset = setTimeout(() => { this.adamCopyState = "idle"; }, 2500);
   }
 
   private async verifyLocalAd4mCode(event: CustomEvent) {
@@ -786,6 +826,15 @@ export class Ad4mConnectElement extends LitElement {
             </header>
             <main class="modal-content">
               ${this.renderViews()}
+              ${this.core.browserTab ? html`
+                <adam-status
+                  .status=${this.adamStatus}
+                  .refreshing=${this.adamStatusRefreshing}
+                  .copyState=${this.adamCopyState}
+                  @refresh=${this.refreshAdamStatus}
+                  @copy=${this.copyAdamDiagnostics}
+                ></adam-status>
+              ` : ''}
             </main>
           </div>
           <div class="backdrop" />

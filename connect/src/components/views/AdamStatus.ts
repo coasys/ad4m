@@ -1,0 +1,261 @@
+import { LitElement, html, css } from "lit";
+import { customElement, property } from "lit/decorators.js";
+import { sharedStyles } from "../../styles/shared-styles";
+import type { BrowserStatus } from "../../browserExecutor";
+
+/**
+ * The "ADAM status" section of the Connect dialog, for browser mode: what the in-tab
+ * executor is doing — while it boots, while it asks to unlock, and when the dialog is
+ * reopened on a connected session. `status` is a snapshot; `refresh` asks the parent for
+ * a new one and `copy` for the diagnostics text (status JSON plus the log tail).
+ */
+@customElement("adam-status")
+export class AdamStatus extends LitElement {
+  @property({ attribute: false }) status: BrowserStatus | null = null;
+  /** Copy feedback the parent reports: 'idle' | 'busy' | 'copied' | 'failed'. */
+  @property({ type: String }) copyState: "idle" | "busy" | "copied" | "failed" = "idle";
+  /** A `refresh` is being answered. */
+  @property({ type: Boolean }) refreshing = false;
+
+  static styles = [
+    sharedStyles,
+    css`
+      .status-box {
+        display: flex;
+        flex-direction: column;
+        background: rgba(128, 178, 201, 0.14);
+        box-shadow: 0 0 0 1px var(--ac-border-color-light);
+        border-radius: 8px;
+        padding: 14px;
+        gap: 10px;
+        margin-top: 20px;
+        font-size: 13px;
+      }
+
+      .status-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-weight: 600;
+        color: var(--ac-primary-color);
+      }
+
+      .status-header h3 {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--ac-primary-color);
+      }
+
+      .row {
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .row .label {
+        opacity: 0.65;
+        flex-shrink: 0;
+      }
+
+      .row .value {
+        font-family: monospace;
+        font-size: 12px;
+        word-break: break-all;
+        text-align: right;
+        max-width: 75%;
+      }
+
+      .list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .list .item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-family: monospace;
+        font-size: 12px;
+        word-break: break-all;
+      }
+
+      .item .name {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .badge {
+        border-radius: 8px;
+        padding: 1px 7px;
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        flex-shrink: 0;
+      }
+
+      .badge.ready, .badge.authenticated, .badge.done {
+        background: rgba(93, 210, 125, 0.2);
+        color: var(--ac-success-color);
+      }
+
+      .badge.loading, .badge.pending, .badge.locked {
+        background: rgba(255, 193, 7, 0.2);
+        color: #ffc107;
+      }
+
+      .badge.failed, .badge.unauthenticated {
+        background: rgba(244, 54, 127, 0.2);
+        color: var(--ac-danger-color);
+      }
+
+      .error-note {
+        font-size: 11px;
+        color: var(--ac-danger-color);
+        word-break: break-all;
+      }
+
+      .actions {
+        display: flex;
+        gap: 8px;
+      }
+
+      .actions button {
+        flex: 1;
+        height: 32px;
+        padding: 0 12px;
+        font-size: 12px;
+      }
+    `,
+  ];
+
+  private refresh() {
+    this.dispatchEvent(new CustomEvent("refresh", { bubbles: true, composed: true }));
+  }
+
+  private copy() {
+    this.dispatchEvent(new CustomEvent("copy", { bubbles: true, composed: true }));
+  }
+
+  private short(address: string): string {
+    return address.length > 14 ? `…${address.slice(-10)}` : address;
+  }
+
+  private bytes(n: number): string {
+    const units = ["B", "KiB", "MiB", "GiB"];
+    let v = n, u = 0;
+    while (v >= 1024 && u < units.length - 1) { v /= 1024; u += 1; }
+    return `${u === 0 ? v : v.toFixed(1)} ${units[u]}`;
+  }
+
+  /** The boot phase in words: `done` is an up executor, the others what it is doing. */
+  private phaseLine(phase: string | null): string {
+    switch (phase) {
+      case null: return "starting";
+      case "wasm": return "loading the executor";
+      case "files": return "restoring files";
+      case "storage": return "opening the database";
+      case "boot": return "booting the core";
+      case "ready": return "starting languages";
+      case "languages": return "loading languages";
+      case "done": return "running";
+      default: return phase;
+    }
+  }
+
+  render() {
+    const s = this.status;
+    const agent = s?.agent ?? null;
+    const languages = s?.executor?.languages ?? [];
+    const perspectives = s?.perspectives ?? [];
+    return html`
+      <div class="status-box" data-testid="adam-status">
+        <div class="status-header">
+          <h3>ADAM status</h3>
+          <span class="badge ${agent ? (agent.unlocked ? "authenticated" : "locked") : "loading"}">
+            ${agent ? (agent.unlocked ? "unlocked" : "locked") : "…"}
+          </span>
+        </div>
+
+        <div class="row">
+          <span class="label">Mode</span>
+          <span class="value" data-testid="adam-mode">this browser${s ? (s.leader ? " — leader" : " — follower") : ""}</span>
+        </div>
+        <div class="row">
+          <span class="label">Executor</span>
+          <span class="value" data-testid="adam-version">${s?.executor
+            ? `v${s.executor.version}${s.executor.commit ? ` (${s.executor.commit})` : ""}`
+            : "…"}</span>
+        </div>
+        ${agent?.did ? html`
+          <div class="row">
+            <span class="label">Agent</span>
+            <span class="value" data-testid="adam-did">${agent.did}</span>
+          </div>
+        ` : ""}
+        <div class="row">
+          <span class="label">Boot</span>
+          <span class="value" data-testid="adam-phase">${this.phaseLine(s?.phase ?? null)}</span>
+        </div>
+
+        ${languages.length > 0 ? html`
+          <div class="row">
+            <span class="label">Languages</span>
+            <span class="value">${languages.filter((l) => l.state === "ready").length} / ${languages.length} ready</span>
+          </div>
+          <div class="list" data-testid="adam-languages">
+            ${languages.map((l) => html`
+              <div class="item">
+                <span class="badge ${l.state}">${l.state}</span>
+                <span class="name">${l.name ?? "(unnamed)"} ${this.short(l.address)}</span>
+              </div>
+              ${l.error ? html`<div class="error-note">${l.error}</div>` : ""}
+            `)}
+          </div>
+        ` : ""}
+
+        ${s?.perspectives && perspectives.length > 0 ? html`
+          <div class="row">
+            <span class="label">Perspectives</span>
+            <span class="value">${perspectives.length}</span>
+          </div>
+          <div class="list" data-testid="adam-perspectives">
+            ${perspectives.map((p) => html`
+              <div class="item">
+                <span class="name">${p.name ?? this.short(p.uuid)}${p.sharedUrl ? " (neighbourhood)" : ""}</span>
+                <span>${p.linkCount === null ? "?" : p.linkCount} links</span>
+                <span class="badge ${p.state === "SYNCED" ? "ready" : p.state === "PRIVATE" ? "pending" : "loading"}">${p.state}</span>
+              </div>
+            `)}
+          </div>
+        ` : ""}
+
+        <div class="row">
+          <span class="label">Storage</span>
+          <span class="value" data-testid="adam-storage">${s?.storage
+            ? `${s.storage.backend}${s.storage.persistent ? " (persistent)" : ""}${s.storageUsage !== null ? ` — ${this.bytes(s.storageUsage)}` : ""}`
+            : "…"}</span>
+        </div>
+
+        <div class="actions">
+          <button class="secondary" type="button" ?disabled=${this.refreshing} @click=${this.refresh}>
+            ${this.refreshing ? "…" : "Refresh"}
+          </button>
+          <button class="secondary" type="button" data-testid="adam-copy" ?disabled=${this.copyState === "busy"} @click=${this.copy}>
+            ${this.copyState === "busy" ? "Copying…"
+              : this.copyState === "copied" ? "Copied"
+              : this.copyState === "failed" ? "Copy failed"
+              : "Copy diagnostics"}
+          </button>
+        </div>
+      </div>
+    `;
+  }
+}
+
+declare global {
+  interface HTMLElementTagNameMap {
+    "adam-status": AdamStatus;
+  }
+}
