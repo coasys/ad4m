@@ -69,6 +69,9 @@ import { executorNames } from './identity.ts'
 export const CLOSE_LEADER_CHANGED = 1012
 const CLOSE_GOING_AWAY = 1001
 
+/** How long a new leader waits for its Worker's `executor.status` before announcing without a build. */
+const BUILD_PROBE_MS = 1000
+
 /** What `startLeader` gives back: the booted Worker's host, and how to stop that Worker. */
 export interface Leader {
   host: WorkerHost
@@ -730,9 +733,14 @@ export function startTab(options: TabOptions): Tab {
     // The build a follower compares its own against; missing on an executor that predates the
     // op, so the announce goes out without it then.
     let build: { version: string | null; commit: string | null } | null = null
+    // Bounded: leading must not wait on a Worker that never answers the op (a test double, or a
+    // Worker still busy) — the announce then goes out without a build.
     try {
-      const status = await started.host.call('executor.status') as { version?: string; commit?: string } | undefined
-      build = { version: status?.version ?? null, commit: status?.commit ?? null }
+      const status = await Promise.race([
+        started.host.call('executor.status') as Promise<{ version?: string; commit?: string } | undefined>,
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), BUILD_PROBE_MS)),
+      ])
+      if (status) build = { version: status.version ?? null, commit: status.commit ?? null }
     } catch {}
     if (role !== 'follower') {
       await held
