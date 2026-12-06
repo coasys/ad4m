@@ -109,7 +109,16 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
 }
 
 /** `name` also names the Web Lock and BroadcastChannel: one leader per name. */
-export type TabExecutorOptions = WebExecutorOptions
+export interface TabExecutorOptions extends WebExecutorOptions {
+  /** How often a follower pings the lock holder (default 2000 ms; `multitab.ts`). */
+  pingMs?: number
+  /** Leader silence past this flags `tab.leader.unresponsive` (default 3000 ms). */
+  silentMs?: number
+  /** Leader silence past this takes the lock over (default 6000 ms). */
+  takeoverMs?: number
+  /** `false`: take over only on `tab.takeover()` (the status panel's button), never on silence. */
+  autoTakeover?: boolean
+}
 
 /**
  * The web executor shared by every tab of this origin (phase A4): the tab that holds the Web
@@ -128,6 +137,10 @@ export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
   const tab = startTab({
     lockName: names.lock,
     channelName: names.channel,
+    pingMs: options.pingMs,
+    silentMs: options.silentMs,
+    takeoverMs: options.takeoverMs,
+    autoTakeover: options.autoTakeover,
     startLeader: async () => {
       const executor = await startWebExecutor({ ...options, name })
       return { host: executor.host, stop: () => executor.terminate() }

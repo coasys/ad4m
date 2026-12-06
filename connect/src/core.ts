@@ -6,7 +6,7 @@ import autoBind from "auto-bind";
 
 import { Ad4mConnectOptions, ConnectionStates, AuthStates, ConfigStates, RemoteHost, UserInfo } from './types';
 import { toUserInfo, requestPayment } from './services/hostIndex';
-import { BROWSER_MODE, clearMode, peekToStatus, readBrowserStorage, readExecutorStatus, readLogTail, readMode, writeMode, startBrowserTab, type AgentPeek, type BrowserExecutorStatus, type BrowserPerspectiveStatus, type BrowserStatus, type BrowserStorage, type BrowserTab } from './browserExecutor';
+import { BROWSER_MODE, clearMode, leaderBuildMismatch, peekToStatus, readBrowserStorage, readExecutorStatus, readLogTail, readMode, writeMode, startBrowserTab, type AgentPeek, type BrowserExecutorStatus, type BrowserPerspectiveStatus, type BrowserStatus, type BrowserStorage, type BrowserTab } from './browserExecutor';
 
 const DEFAULT_PORT = 12000;
 /** What the executor says, in words, when a call needs keys a locked wallet cannot open. */
@@ -491,6 +491,12 @@ export default class Ad4mConnect extends EventTarget {
         if (this.browserTab !== tab) return;
         this.dispatchEvent(new CustomEvent('browserrolechange', { detail: role }));
       };
+      // The leader the follower sees: a new one, its build, or it stopped answering — the
+      // status panel shows it (and the take-over button).
+      tab.onLeaderChange = (leader) => {
+        if (this.browserTab !== tab) return;
+        this.dispatchEvent(new CustomEvent('browserleaderchange', { detail: leader }));
+      };
     }
     writeMode(BROWSER_MODE);
     // `agent.peek` reads the stored agent file before the booted core can answer: it replies
@@ -583,6 +589,15 @@ export default class Ad4mConnect extends EventTarget {
   }
 
   /**
+   * Take the leader lock over and run the executor in this tab ("Run ADAM in this tab"): the
+   * current leader — a frozen or bfcached page answers nothing — is asked to step down and its
+   * lock is stolen; this tab's boot then lands the sockets that waited on it.
+   */
+  takeoverBrowserTab(): void {
+    this.browserTab?.takeover?.();
+  }
+
+  /**
    * Everything the "ADAM status" panel shows, or `null` when no in-tab executor runs. Every
    * read is best effort: a part that did not answer — the boot still runs, this tab follows
    * a leader, the wallet is locked — is a `null` field, not a failed read.
@@ -629,9 +644,12 @@ export default class Ad4mConnect extends EventTarget {
     // The browser's own estimate is the cheap "size" — it covers OPFS and IndexedDB together.
     const storageUsage = await navigator.storage?.estimate?.().then((e) => e.usage ?? null).catch(() => null) ?? null;
 
+    const leaderInfo = tab.role === 'follower' ? (tab.leader ?? null) : null;
     return {
       mode: 'browser',
       leader: tab.role === 'leader',
+      leaderInfo,
+      buildMismatch: leaderBuildMismatch(leaderInfo),
       phase: this.browserProgress?.phase ?? null,
       agent: agent
         ? { initialized: agent.initialized, unlocked: agent.unlocked, did: agent.did }

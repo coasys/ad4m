@@ -69,6 +69,14 @@ export interface Port {
 export interface ServedCore {
   /** An uncaught error in the Worker: ends it when the core trapped. Returns whether it did. */
   fatal(error: unknown): boolean
+  /**
+   * The Worker's own stop for a leader takeover (multitab.ts): the page may be frozen and
+   * unable to stop it, so the Worker flushes, ends every connection and says `dead` — the
+   * page ends its sockets whenever it reads it — then `closed` (the entry ends the Worker,
+   * letting go of the storage lock and the OPFS handles so the usurper's Worker can open the
+   * store).
+   */
+  stop(reason: string): Promise<void>
 }
 
 /**
@@ -135,6 +143,17 @@ export function serveCore(
     if (!trapped) return false
     die(`web executor panicked: ${panicMessage ?? String((error as Error)?.message ?? error)}`)
     return true
+  }
+
+  const stop = async (reason: string): Promise<void> => {
+    if (deadReason !== null) return
+    closing = true
+    try { await core.flush_database() } catch {}
+    // Each close posts `closed` through the core's onClosed (unlike the planned stop, the page
+    // may never read the reply, so every connection ends here).
+    for (const connection of [...connections.values()]) connection.close()
+    die(reason)
+    if (closed) setTimeout(closed, 0)
   }
 
   /** Calls into the core; a trap there ends the Worker. */
@@ -312,5 +331,5 @@ export function serveCore(
     for (const queued of waiting.splice(0)) handle(queued)
   }
 
-  return { fatal }
+  return { fatal, stop }
 }
