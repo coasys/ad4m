@@ -41,7 +41,7 @@ const notAvailable = (what) => () => {
 // Agent (spec 7.1)
 export const agentDid = () => host().agentDid()
 export const agentSigningKeyId = () => host().agentSigningKeyId()
-export const agentSign = notAvailable('agentSign (raw-payload signing)')
+export const agentSign = (payload) => host().agentSign(payload)
 export const agentSignStringHex = (payload) => host().agentSignStringHex(payload)
 export const agentOpenSealed = (sealed) => host().agentOpenSealed(sealed)
 export const agentCreateSignedExpression = (data) => host().agentCreateSignedExpression(data)

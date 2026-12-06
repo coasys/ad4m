@@ -33,6 +33,7 @@ const fakeCore = () => {
     register_language_loader() {},
     registerLanguage(address, exports) { registered.set(address, exports); },
     isLanguageRegistered(address) { return registered.has(address); },
+    host_agent_sign(payload) { return new Uint8Array([7, 7, 7, payload.length]); },
   };
 };
 
@@ -97,7 +98,21 @@ const cases = [
     const missing = await languageHost.call('QmTsHostMissing', 'expressionGet', '[]')
       .then(() => 'answered', (e) => `error: ${e.message}`);
     if (!/not registered/.test(missing)) throw new Error(missing);
-    return 'expressionGet answered, non-served and unknown refused';
+    // `perspectiveSyncMissing` is served on both sides of the channel: the JS
+    // EXPORTS table dispatches it and the core's registerLanguage accepts it
+    // (the fallback sync asks a link language which links it lacks).
+    languageHost.register('QmTsMissing', {
+      perspectiveSyncMissing: async (links) => links.slice(0, 1),
+    });
+    if (!core.isLanguageRegistered('QmTsMissing')) {
+      throw new Error('perspectiveSyncMissing did not register in the core');
+    }
+    const lacked = JSON.parse(await languageHost.call('QmTsMissing', 'perspectiveSyncMissing',
+      JSON.stringify([[{ data: { target: 'a' } }, { data: { target: 'b' } }]])));
+    if (lacked?.length !== 1 || lacked[0].data?.target !== 'a') {
+      throw new Error(`perspectiveSyncMissing answer: ${JSON.stringify(lacked)}`);
+    }
+    return 'expressionGet answered, non-served and unknown refused, perspectiveSyncMissing served';
   }],
   ['a language that unloaded refuses to load again in the same Worker', async () => {
     const { loadLocalLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
@@ -174,12 +189,68 @@ export async function teardown() {}`, 'null');
       rmSync(escaped, { force: true });
     }
   }],
+  ['a bundle that needs the Node and DOM globals loads', async () => {
+    // Real bundles carry code that touches these at module scope: Svelte icon
+    // components leave SvelteElement undefined when HTMLElement is no function
+    // ("Class extends value undefined"), holochain bundles Buffer.from their
+    // embedded DNA. language-globals.ts installs both before any bundle runs.
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    await loadFetchedLanguage(core, languageHost, 'QmGlobalsProbe',
+      `var SvelteElement;
+if (typeof HTMLElement === "function") {
+  SvelteElement = class extends HTMLElement {
+    constructor() { super(); this.attachShadow(); }
+  };
+}
+var Icon = class extends SvelteElement {};
+var dna = Buffer.from("aGk=", "base64");
+export const name = "globals-probe";
+export async function init() {
+  globalThis.__globalsProbe = {
+    icon: typeof Icon,
+    dna: String.fromCharCode(...dna),
+    isBuffer: Buffer.isBuffer(dna),
+    dom: typeof document.createElement === "function" &&
+      typeof customElements.define === "function" && window === globalThis,
+  };
+}
+export async function teardown() {}`, '{}');
+    const g = globalThis.__globalsProbe;
+    if (g?.icon !== 'function') throw new Error(`Icon did not build: ${JSON.stringify(g)}`);
+    if (g.dna !== 'hi') throw new Error(`Buffer.from base64: ${g.dna}`);
+    if (g.isBuffer !== true) throw new Error('Buffer.isBuffer missing');
+    if (g.dom !== true) throw new Error('the DOM stubs are incomplete');
+    return 'HTMLElement-extending and Buffer-using bundle loaded';
+  }],
+  ['agentSign reaches the core through the shipped host', async () => {
+    // The agent languages sign their expression proofs with agentSign — a
+    // raw-payload signature, `agent_sign` on native. The shim delegates it to
+    // the host, the host to the core's host_agent_sign.
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    await loadFetchedLanguage(core, languageHost, 'QmAgentSignProbe',
+      `import { agentSign } from "ad4m:host";
+export const name = "agent-sign-probe";
+export async function init() {
+  const sig = agentSign(new Uint8Array([1, 2, 3]));
+  globalThis.__agentSignProbe = { isBytes: sig instanceof Uint8Array, bytes: [...sig] };
+}
+export async function teardown() {}`, '{}');
+    const g = globalThis.__agentSignProbe;
+    if (g?.isBytes !== true || g.bytes.join(',') !== '7,7,7,3') {
+      throw new Error(`agentSign answer: ${JSON.stringify(g)}`);
+    }
+    return "a bundle calling agentSign got the core's signature";
+  }],
 ];
 
 let passed = 0;
 for (const [name, run] of cases) {
   try { console.log(`${name}: ${await run()} ok`); passed++; }
-  catch (e) { console.log(`${name}: FAIL ${e.message.split('\n')[0]}`); }
+  catch (e) { console.log(`${name}: FAIL ${String(e?.message ?? e).split('\n')[0]}`); }
 }
 console.log(passed === cases.length ? `${passed} passed` : `${passed} passed, ${cases.length - passed} failed`);
 process.exit(passed === cases.length ? 0 : 1);

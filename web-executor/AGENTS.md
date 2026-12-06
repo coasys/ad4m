@@ -26,7 +26,10 @@ JS calls and sends the core's `log` records to the console.
   message's `testFixture` asks for it — `node.ts`'s test option, never a production boot),
   `local-language.ts` (the `ad4m:host` implementation every loaded bundle calls, plus
   `loadLocalLanguage`/`loadFetchedLanguage` — the loader `register_language_loader` points
-  at), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
+  at), `language-globals.ts` (the realm globals installed before any bundle evaluates:
+  `Buffer`, and the `HTMLElement`/`document`/`customElements`/`window` stubs native's
+  `language_bootstrap.js` gives each language isolate — imported for effect by
+  `local-language.ts`), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
   rewritten to; `?key=<address>` keys the host lookup and gives each address its own cached
   shim), `worker-assets.ts` (the real URL of each file the Worker resolves beside its script,
   for when the script is a blob: URL — how Connect loads a package or cross-origin worker.js, passed explicitly since a blob: URL is no base; the names

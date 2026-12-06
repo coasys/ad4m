@@ -48,9 +48,8 @@ pub struct BootConfig {
 }
 
 /// `BootConfig.seed`: a `BootstrapSeed` (runtime_service/mod.rs) with the
-/// web executor's own extra `languageSettings`. Fields the web executor
-/// does not read (`identityStore`) pass through unprocessed — a seed for a
-/// native network stays readable.
+/// web executor's own extra `languageSettings`. A seed for a native network
+/// stays readable: a field this build does not know is ignored.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootSeed {
@@ -81,6 +80,22 @@ pub struct BootSeed {
     /// them (a JSON object, e.g. `{"storagePath": "<dir>"}`).
     #[serde(default)]
     pub language_settings: std::collections::HashMap<String, serde_json::Value>,
+    /// The seed's `identityStore` (`runtime_service::IdentityStoreSeed` on
+    /// native, the same wire shape): the store URL and keys the agent
+    /// language's `storeUrl`/`storeKeys` settings carry.
+    #[serde(default)]
+    pub identity_store: Option<IdentityStoreSeed>,
+}
+
+/// `IdentityStoreSeed` (runtime_service/mod.rs) for the web executor's own
+/// seed: its module is a stub here, so the wire type lives with the seed
+/// that carries it. Same fields, same names.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityStoreSeed {
+    pub url: String,
+    #[serde(default)]
+    pub keys: Vec<String>,
 }
 
 thread_local! {
@@ -95,9 +110,35 @@ pub(crate) fn seed() -> Option<BootSeed> {
 }
 
 /// One language's settings as `languageSettings()` answers them: the
-/// seed's `languageSettings[address]`, `null` otherwise.
+/// seed's `languageSettings[address]`, `null` otherwise. For the seed's
+/// agent language the `storeUrl`/`storeKeys` the `identityStore` names are
+/// merged in over whatever it says, and removed when the seed names no
+/// store — what `write_agent_language_settings` writes into the language's
+/// `settings.json` on every native start.
 pub(crate) fn language_settings(address: &str) -> Option<serde_json::Value> {
-    seed().and_then(|seed| seed.language_settings.get(address).cloned())
+    let seed = seed()?;
+    let raw = seed.language_settings.get(address).cloned();
+    if Some(address) != seed.agent_language.as_deref() {
+        return raw;
+    }
+    let mut fields = raw
+        .and_then(|settings| settings.as_object().cloned())
+        .unwrap_or_default();
+    match &seed.identity_store {
+        Some(store) => {
+            fields.insert("storeUrl".into(), store.url.clone().into());
+            fields.insert("storeKeys".into(), store.keys.clone().into());
+        }
+        None => {
+            fields.remove("storeUrl");
+            fields.remove("storeKeys");
+        }
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some(fields.into())
+    }
 }
 
 struct Core {
