@@ -60,36 +60,52 @@ grep -q "is not a directory" "$TMP/absent-err" || {
 # The cases above refuse or no-op before sudo. The rest bind-mount, which
 # needs passwordless sudo. A dev box that prompts skips. CI sets
 # RELEASE_ROOT_SUDO_REQUIRED so a runner without sudo fails this step.
-if ! sudo -n true >/dev/null 2>&1; then
+# 0 = run the mounts, 2 = skipped, 1 = CI must fail.
+release_root_sudo_gate() {
+  if sudo -n true >/dev/null 2>&1; then
+    return 0
+  fi
   if [ -n "${RELEASE_ROOT_SUDO_REQUIRED:-}" ]; then
     echo "with-release-root tests: sudo -n true failed and RELEASE_ROOT_SUDO_REQUIRED is set" >&2
-    exit 1
+    return 1
   fi
   echo "with-release-root tests: skipped bind-mount cases (sudo -n true failed; passwordless sudo is required)"
-  exit 0
-fi
+  return 2
+}
 
-# Passwordless sudo is present, so prove both outcomes with a sudo that fails.
-fake=$(mktemp -d)
-trap 'rm -rf "$TMP" "$fake"' EXIT
-printf '%s\n' '#!/bin/sh' 'exit 1' > "$fake/sudo"
-chmod +x "$fake/sudo"
-skip_out=$(PATH="$fake:$PATH" bash "$0") || {
-  echo "dev-box skip exited $?: $skip_out" >&2
+# Prove both outcomes here. A re-exec would source BASH_ENV, which restores
+# the real sudo onto PATH, pass the check, and run this proof again.
+sudo() { return 1; }
+set +e
+skip_out=$(RELEASE_ROOT_SUDO_REQUIRED= release_root_sudo_gate 2>&1)
+skip_rc=$?
+req_out=$(RELEASE_ROOT_SUDO_REQUIRED=1 release_root_sudo_gate 2>&1)
+req_rc=$?
+set -e
+unset -f sudo
+[ "$skip_rc" -eq 2 ] || {
+  echo "dev-box skip exited $skip_rc: $skip_out" >&2
   exit 1
 }
 printf '%s\n' "$skip_out" | grep -q "skipped bind-mount cases" || {
   echo "dev-box skip did not report the skip: $skip_out" >&2
   exit 1
 }
-set +e
-req_out=$(PATH="$fake:$PATH" RELEASE_ROOT_SUDO_REQUIRED=1 bash "$0" 2>&1)
-req_rc=$?
-set -e
-[ "$req_rc" -ne 0 ] || {
-  echo "RELEASE_ROOT_SUDO_REQUIRED treated a sudo failure as success: $req_out" >&2
+[ "$req_rc" -eq 1 ] || {
+  echo "RELEASE_ROOT_SUDO_REQUIRED exited $req_rc: $req_out" >&2
   exit 1
 }
+
+set +e
+release_root_sudo_gate
+gate_rc=$?
+set -e
+if [ "$gate_rc" -eq 2 ]; then
+  exit 0
+fi
+if [ "$gate_rc" -ne 0 ]; then
+  exit "$gate_rc"
+fi
 
 src=$TMP/src-tree
 dst=$TMP/dst-tree
