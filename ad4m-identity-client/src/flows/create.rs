@@ -15,19 +15,23 @@
 //!    store's head, so the identity is made once, with the master key the vault holds.
 //! 6. The private record's first version, with the words' recovery key: a restore from the
 //!    words alone opens it and shows the devices by name. It lists this device (`d1`) as
-//!    the surface names it, `holdsMaster: true` with `masterIndex` 0: the creator counts as a
-//!    copy of master #0 (`remove_master` on another holder), and a rotation elsewhere sends
-//!    it the new master.
+//!    the surface names it, `holdsMaster: true` with `masterIndex` 0, and with the holder fact
+//!    of that custody, which the custody channel signs and master #0 proves while the words
+//!    are in hand. Only that proven fact counts the creator as a copy of master #0
+//!    (`remove_master` on another holder) and has a rotation elsewhere send it the new master.
+//!    When custody moved before the vault could keep that fact and it still keeps master #0, the
+//!    record lists this device as holding none.
 
 use ad4m_identity_core::build::{incept_human, Signer};
-use ad4m_identity_core::record::{DeviceEntry, HoldsMaster};
+use ad4m_identity_core::record::DeviceEntry;
 use ad4m_identity_core::words::{self, Seed, Words};
 use ad4m_identity_core::{DeviceKey, Event, KeyLife, Op};
 use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, IdentityStatus, ViaExecutor};
+use crate::flows::master;
 use crate::flows::rotate::{master_of, recovery_key_of};
-use crate::record::{self, Change, Reader};
+use crate::record::{Change, Reader};
 use crate::secret::Secret;
 use crate::vault::Vault;
 use crate::{fold, ClientError, Clock, Random};
@@ -66,8 +70,9 @@ pub struct Created {
     pub device_key_id: String,
     pub head: SignedHead,
     /// The record write that sets the words' recovery key and lists this device as holding
-    /// master #0 (`None` from [`resume`], which has no words; a later rotation sets it). The
-    /// identity stands either way.
+    /// master #0, or as holding none where the vault refused the holder fact and keeps the
+    /// key with none (`None` from [`resume`], which has no words; a later rotation sets it).
+    /// The identity stands either way.
     pub record: Option<Result<u64, ClientError>>,
 }
 
@@ -148,8 +153,8 @@ impl CreateFlow {
     }
 
     /// Makes the identity on `executor`, keeps master #0 in `vault`, and lists this device as
-    /// `this_device` in the record (its `holdsMaster` and `masterIndex` are set here: `true`,
-    /// 0).
+    /// `this_device` in the record (its `holdsMaster` and `masterIndex` are set here, to what
+    /// `vault` keeps: `true`, 0).
     pub async fn finish<R: ExecutorRpc>(
         self,
         executor: &ViaExecutor<R>,
@@ -178,63 +183,57 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Created, ClientError> {
     let mut created = publish_from_seed(seed, executor, vault).await?;
-    // The incept is public from here. A later failure is the record's outcome, not the
-    // creation's: `resume` has nothing left to publish.
     // The first version installs the recovery key: a master-signed write (only the master
-    // attests a recovery key), which master #0 signs. Its `holdsMaster: true` mark is
-    // fenced by the custody epoch the store produced: moved under the write — a removal
-    // won — the entry is set to what the vault keeps now.
-    let epoch = match vault.custody_epoch(&created.scid) {
-        Ok(epoch) => epoch,
-        Err(e) => {
-            created.record = Some(Err(e.into()));
-            return Ok(created);
-        }
-    };
-    let master = master_of(seed, 0)?;
-    let secret = words::recovery_secret(seed);
-    let reader = Reader::Recovery {
-        secret: &secret,
-        master: &master,
-        clock,
-    };
-    let this = Change::Device {
-        key_id: created.device_key_id.clone(),
-        entry: DeviceEntry {
-            holds_master: HoldsMaster::Yes,
-            master_index: Some(0),
-            holder_fact: None,
-            ..this_device
-        },
-    };
-    let mut written = record::write_as(
-        executor,
-        vault,
-        &created.did,
-        &reader,
-        &[this, Change::HolderFact { kept: Some(0) }],
-        Some(&recovery_key_of(seed)),
-        random,
-    )
-    .await;
-    if written.is_ok() {
-        match vault.custody_epoch(&created.scid) {
-            Ok(now) if now != epoch => {
-                written = crate::flows::master::hold_mark_as(
-                    executor,
-                    vault,
-                    &created.did,
-                    &created.scid,
-                    &created.device_key_id,
-                    &reader,
-                    random,
-                )
-                .await;
+    // attests a recovery key), which master #0 signs. Master #0 also proves this device's
+    // holder fact, while the words are in hand. The `holdsMaster` mark is read from the vault
+    // after the publish and fenced by the custody epoch. The identity is public from here, so
+    // what fails is reported on the record; no mark is written without its fence.
+    let written = async {
+        let epoch = vault.custody_epoch(&created.scid)?;
+        let kept = vault.master_index(&created.scid)?;
+        let master = master_of(seed, 0)?;
+        let mut unproven = None;
+        if kept == Some(0) {
+            // Custody that moved on since keeps nothing, and the mark follows the vault.
+            let proven = master::prove_custody(
+                executor,
+                vault,
+                &created.scid,
+                &created.device_key_id,
+                &master,
+                epoch,
+            )
+            .await?;
+            if !proven {
+                unproven = Some(0);
             }
-            Ok(_) => {}
-            Err(e) => written = Err(e.into()),
         }
+        let secret = words::recovery_secret(seed);
+        let reader = Reader::Recovery {
+            secret: &secret,
+            master: &master,
+            clock,
+        };
+        let this = Change::Device {
+            key_id: created.device_key_id.clone(),
+            entry: this_device,
+        };
+        master::write_custody(
+            executor,
+            vault,
+            &created.did,
+            &created.scid,
+            &created.device_key_id,
+            &reader,
+            &[this],
+            Some(&recovery_key_of(seed)),
+            unproven,
+            random,
+        )
+        .await
+        .map(|(version, _)| version)
     }
+    .await;
     created.record = Some(written);
     Ok(created)
 }

@@ -50,9 +50,11 @@
 //!
 //! Any device without the bot mark can write the whole record, so an entry's fields are what the
 //! last writer said. Whether a device keeps the master key is also that device's own word, signed
-//! with its device key ([`HolderFact`], domain `coasys:holder-fact`): [`held_master`] reads it,
-//! so another writer cannot make a device look like a holder. Each fact of a device takes a
-//! higher `n`, so a reader that saw a newer one refuses a writer that puts an older one back.
+//! with its device key and, as proof that it has the key, with the master it names
+//! ([`HolderFact`], domain `coasys:holder-fact`): [`held_master`] reads it, so another writer
+//! cannot make a device look like a holder, and nor can a device key without the master. Each
+//! fact of a device takes a higher `n`, so a reader that saw a newer one refuses a writer that
+//! puts an older one back.
 //!
 //! Pure functions: no I/O, no clock, and the caller's RNG for the record key and the nonce.
 
@@ -384,10 +386,12 @@ pub struct DeviceEntry {
 }
 
 /// A device's own word on whether it keeps the master key of identity `scid`: `sig` is device
-/// `keyId` over `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`.
-/// The device writes it into its entry when what it keeps changes; other writers copy it. Each
-/// new fact of a device takes a higher `n`, and a reader refuses one lower than it has seen
-/// ([`Seen::check_facts`]).
+/// `keyId` over `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`,
+/// and `masterSig` is master `masterIndex` over the same bytes. The device key alone does not show
+/// that the device has that master (it keeps signing after the master is removed), so a fact
+/// without a valid `masterSig` keeps no master ([`held_master`]). The device writes it into its
+/// entry when what it keeps changes; other writers copy it. Each new fact of a device takes a
+/// higher `n`, and a reader refuses one lower than it has seen ([`Seen::check_facts`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HolderFact {
@@ -399,14 +403,18 @@ pub struct HolderFact {
     pub master_index: Option<u32>,
     /// The counter of this device's facts: each new one takes a higher `n`.
     pub n: u64,
-    /// base58btc (`z…`).
+    /// The device key's signature, base58btc (`z…`).
     pub sig: String,
+    /// With `holdsMaster: true`: the signature of master `masterIndex`, base58btc (`z…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_sig: Option<String>,
 }
 
 impl HolderFact {
     /// The fact number `n` of device `key_id` of identity `scid`: it keeps master `kept`
-    /// (`None`: keeps none). Not yet signed: `sig` is empty. The device key signs
-    /// [`HolderFact::signing_bytes`].
+    /// (`None`: keeps none). Not yet signed: `sig` is empty and there is no `masterSig`. The
+    /// device key signs [`HolderFact::signing_bytes`], and so does master `kept`
+    /// ([`HolderFact::prove`]).
     pub fn unsigned(scid: &str, key_id: &str, kept: Option<u32>, n: u64) -> Self {
         HolderFact {
             scid: scid.to_string(),
@@ -415,11 +423,21 @@ impl HolderFact {
             master_index: kept,
             n,
             sig: String::new(),
+            master_sig: None,
         }
     }
 
-    /// The bytes the device key signs: `signing_bytes("coasys:holder-fact", {scid, keyId,
-    /// holdsMaster, masterIndex, n})`, `masterIndex` left out when the device keeps none.
+    /// Sets `masterSig`: `master`, the key at `masterIndex`, signs the fact.
+    #[cfg(feature = "build")]
+    pub fn prove(&mut self, master: &dyn crate::build::Signer) -> Result<(), RecordError> {
+        let sig = master.sign(&self.signing_bytes()?);
+        self.master_sig = Some(ad4m_hash_chain::encode_proof_value(&sig));
+        Ok(())
+    }
+
+    /// The bytes the device key and the named master sign:
+    /// `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`,
+    /// `masterIndex` left out when the device keeps none.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, RecordError> {
         signing_bytes(HOLDER_FACT_DOMAIN, &self.statement()).map_err(|e| malformed(e.to_string()))
     }
@@ -474,14 +492,16 @@ pub fn own_fact<'a>(
     verify_signed(HOLDER_FACT_DOMAIN, &fact.statement(), &device.sign, &sig).then_some(fact)
 }
 
-/// The index of the master key that device `key_id` of `chain` says it keeps, by the fact in its
-/// `entry`. `None` unless the device signed that fact ([`own_fact`]) and it says
-/// `holdsMaster: true` and names a master the log lists.
+/// The index of the master key that device `key_id` of `chain` keeps, by the fact in its
+/// `entry`. `None` unless the device signed that fact ([`own_fact`]), it says
+/// `holdsMaster: true` and names a master the log lists, and that master signed it too
+/// (`masterSig`): the device had the key when the fact was made.
 pub fn held_master(chain: &KelChain, key_id: &str, entry: &DeviceEntry) -> Option<u32> {
     let fact = own_fact(chain, key_id, entry)?;
-    let masters = chain.state().masters.len();
-    fact.master_index
-        .filter(|n| fact.holds_master && usize::try_from(*n).is_ok_and(|n| n < masters))
+    let index = fact.master_index.filter(|_| fact.holds_master)?;
+    let master = chain.state().masters.get(usize::try_from(index).ok()?)?;
+    let proof = decode_proof_value(fact.master_sig.as_deref()?)?;
+    verify_signed(HOLDER_FACT_DOMAIN, &fact.statement(), &master.sign, &proof).then_some(index)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

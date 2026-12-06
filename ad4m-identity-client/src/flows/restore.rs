@@ -12,7 +12,10 @@
 //!    itself a server. Beside the record's name and kind, each device is shown with what the
 //!    log says of it: its key id, the seq that added it, and whether it may keep the master
 //!    key.
-//! 3. [`RestoreFlow::finish`]: one `rotate` to a fresh master *n*+1 that unlinks the ticked
+//! 3. [`RestoreFlow::finish`]: an executor that speaks for another identity
+//!    ([`ClientError::HasIdentity`]), or whose device key the log ended, is refused before
+//!    anything is published. Then one `rotate` to a
+//!    fresh master *n*+1 that unlinks the ticked
 //!    devices still valid at the head (a device already unlinked ended earlier), so the log
 //!    itself shows them ended at the rotation and never sent *n*+1
 //!    ([`super::rotate`], with its rebuild after a `409`); the vault stages *n*+1 before the
@@ -24,19 +27,24 @@
 //!    identity a rival event froze (the store then accepts only a `rotate`); the lock-out is a
 //!    revoke, not an unlink, because a lost device is the case where a thief signs new links
 //!    with an old anchor, which only a revoke flags. The devices are reported locked out
-//!    ([`Restored::revoked`]) only once the revoke is published. Then this
-//!    device is enrolled ([`RestoreFlow::enrol`]): linked as a device: an offer bound to this executor's device key,
-//!    claimed by this executor and spent by an `add` signed by master *n*+1. A device whose key
-//!    the log already lists is not linked again.
+//!    ([`Restored::revoked`]) only once the revoke is published; those another revoke had
+//!    already ended with another `since` are reported apart ([`Restored::revoked_before`]).
+//!    Then this device is enrolled ([`RestoreFlow::enrol`]): linked as a device: an offer bound to this executor's device key,
+//!    claimed by this executor and spent by an `add` signed by master *n*+1 from the words (the
+//!    vault is not unlocked). A device whose key
+//!    the log already lists is not linked again; when its executor records no identity, the
+//!    event that listed it is published again, so the executor records it.
 //! 4. Master *n*+1 goes to every app that kept the master key and was not locked out (the
 //!    revoked devices are no devices of the log then), and the record is written with the
 //!    recovery key: this device listed as holding the master key, the revoked ones dropped.
 //!
 //! Once the rotation is published, `finish` answers [`Restored`] whatever comes after: the
 //! rotation stands (*n*+1 is current) and the lock-out is revoked. A revoke that failed after
-//! the rotation is [`ClientError::RotatedNotRevoked`]: [`RestoreFlow::revoke_locked_out`]
+//! the rotation, or a log that moved to another master before it, is
+//! [`ClientError::RotatedNotRevoked`]: [`RestoreFlow::revoke_locked_out`]
 //! publishes only the revoke again on the same flow, with a `since` the caller may correct
-//! (the store refuses one before a key's add), and then enrols. Until it is published the lost
+//! (the store refuses one before a key's add), and then enrols (once the log moved to another
+//! master it is refused, and a new restore starts over). Until it is published the lost
 //! devices are still valid, so [`RestoreFlow::enrol`] and `finish` refuse. An enrolment that
 //! failed (the vault, the link, the store) is [`Restored::enrolled`]'s error, and
 //! [`RestoreFlow::enrol`] retries it on the same flow, without the words typed again and
@@ -51,14 +59,13 @@ use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::link::LinkFlow;
-use crate::flows::revoke::{chain_head, check_since, publish_pending, PendingRevoke};
+use crate::flows::revoke::{chain_head, check_since, publish_pending, unfinished, PendingRevoke};
 use crate::flows::rotate::{
-    current_index, hand_over, master_of, promote, publish_rotation, recovery_key_of, ThisDevice,
+    current_index, hand_over, keep, master_of, publish_rotation, recovery_key_of, ThisDevice,
 };
 use crate::record::{self, Reader};
 use crate::request::{chain_of, master_log_of, scid_of, Ending};
-use crate::secret::Secret;
-use crate::vault::{MasterSigner, Stored, Vault, VaultError};
+use crate::vault::{KeySigner, MasterSigner, Vault};
 use crate::{ClientError, Clock, Random};
 
 /// A device key of the log, as the lock-out screen shows it.
@@ -88,6 +95,9 @@ pub struct Restored {
     /// The device keys locked out: revoked by an event published before this answer, with the
     /// `since` the caller gave.
     pub revoked: Vec<KeyId>,
+    /// The rest of the lock-out: keys a revoke had already ended whose `since` is not the
+    /// caller's, each with that revoke's `since` (`None`: its append time).
+    pub revoked_before: Vec<(KeyId, Option<u64>)>,
     /// Rotations built (more than 1 when another event landed first).
     pub tries: usize,
     /// This device enrolled after the rotation. An error (the vault did not keep master
@@ -137,6 +147,21 @@ fn pending_revoke() -> ClientError {
          revoke_locked_out first"
             .into(),
     )
+}
+
+/// The id of the executor's device key `device_key` in `chain`, `None` when the log does not
+/// list it. Refused when the log ended it: a key does not join again.
+fn own_key(chain: &KelChain, device_key: &str, did: &str) -> Result<Option<KeyId>, ClientError> {
+    let state = chain.state();
+    match state.device_key_id_of(&device_key.to_string()) {
+        Some(id) if !state.key_valid_at(id, chain.head().seq) => {
+            Err(ClientError::Protocol(format!(
+                "this device's key was revoked or unlinked from {did}; it cannot join again: \
+                 restore with another executor"
+            )))
+        }
+        id => Ok(id.cloned()),
+    }
 }
 
 /// The device keys of `chain` (the fold of `events`) valid at its head, except `own` (this
@@ -190,8 +215,8 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                     "no identity has the master key they derive; check each word".into(),
                 )
             })?;
-        // The recovery read signs a store request with the master key, so this is the log
-        // read every such use makes: the vault's mark of the head rises before the GET.
+        // The recovery read below signs with the master key: the log is checked against the
+        // vault's mark and noted there first.
         let (events, mut chain) = master_log_of(executor, vault, &owner.did).await?;
         if chain.state().masters.first().map(|m| &m.sign) != Some(&m0) {
             return Err(ClientError::NotTheseWords(
@@ -251,7 +276,8 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
     /// vault keeps the staged key for `refresh_master`), except
     /// [`ClientError::RotatedNotRevoked`]: the rotation is published and the revoke is not
     /// ([`RestoreFlow::revoke_locked_out`] retries it). `since` later than now is refused
-    /// before the rotation. Once the rotation and the revoke are published it answers
+    /// before the rotation, and so are an executor of another identity
+    /// ([`ClientError::HasIdentity`]) and one whose device key the log ended. Once the rotation and the revoke are published it answers
     /// [`Restored`], whose `enrolled` says whether the enrolment worked. Refused after a
     /// rotation of this flow was published: retry the enrolment with [`RestoreFlow::enrol`],
     /// or, while its revoke is pending, with [`RestoreFlow::revoke_locked_out`].
@@ -278,13 +304,15 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             )));
         }
         check_since(since, self.clock)?;
-        // Before anything is published: this computer already speaks for another identity,
-        // and enrolment would refuse it after the rotation and the revoke had landed.
-        if let Some(other) = self.executor.status().await?.did {
-            if other != self.did {
-                return Err(ClientError::HasIdentity(other));
-            }
+        // The store takes this identity's rotation from any executor: one that speaks for
+        // another identity could not enrol afterwards, so nothing is published through it.
+        let status = self.executor.status().await?;
+        if let Some(other) = status.did.filter(|did| *did != self.did) {
+            return Err(ClientError::HasIdentity(other));
         }
+        // Nor through one whose key the log ended.
+        let chain = chain_of(self.executor, &self.did).await?;
+        own_key(&chain, &status.device_key, &self.did)?;
         let scid = scid_of(&self.did)?;
         // The rotation unlinks the lock-out (those still valid at the head), so the log shows
         // them ended at the rotation and never sent the new master; the revoke follows.
@@ -302,15 +330,17 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         .await?;
         let index = published.signer.index();
         self.rotated = Some(index);
+        let revoke = PendingRevoke {
+            index,
+            key_ids: lock_out.to_vec(),
+        };
         self.pending = Some(LockOut {
-            revoke: PendingRevoke {
-                index,
-                key_ids: lock_out.to_vec(),
-            },
+            revoke: revoke.clone(),
             tries: published.tries,
         });
         self.lock_out_and_enrol(published.head, since, this_device)
             .await
+            .map_err(|e| unfinished(&revoke, e))
     }
 
     /// Publishes only the revoke of the lock-out of a [`RestoreFlow::finish`] whose rotation was
@@ -343,12 +373,13 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             ClientError::Protocol("this restore has published no rotation yet".into())
         })?;
         let mut head = head;
-        let mut revoked = Vec::new();
+        let mut lock_out = Vec::new();
+        let mut revoked_before = Vec::new();
         let mut tries = 1;
         if let Some(lock) = &self.pending {
             tries = lock.tries;
             if !lock.revoke.key_ids.is_empty() {
-                head = publish_pending(
+                (head, revoked_before) = publish_pending(
                     self.executor,
                     self.vault,
                     &self.did,
@@ -358,19 +389,24 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                     self.clock,
                 )
                 .await?;
-                revoked = lock.revoke.key_ids.clone();
+                lock_out = lock.revoke.key_ids.clone();
             }
         }
         self.pending = None;
         // The rotation and the revoke are public from here: what fails after them is reported,
         // not returned. The record write of the enrolment drops the revoked devices, and the
         // hand-over sends the new master to none of them.
-        let enrolled = self.enrol_excluding(this_device, &revoked).await;
+        let enrolled = self.enrol_excluding(this_device, &lock_out).await;
+        let revoked = lock_out
+            .into_iter()
+            .filter(|id| !revoked_before.iter().any(|(before, _)| before == id))
+            .collect();
         Ok(Restored {
             did: self.did.clone(),
             head,
             index,
             revoked,
+            revoked_before,
             tries,
             enrolled,
         })
@@ -408,28 +444,11 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                 "master #{index} of this restore was replaced; restore again with the words"
             )));
         }
-        // Promoted here or by another app's refresh first ([`promote`]); nothing staged at
-        // `index` and the vault keeping no master at or past it: current in the log, stored
-        // under the vault's never-go-back rule as a key taken from the inbox would be. `kept`
-        // names the index the vault keeps.
-        let kept = match promote(self.vault, &scid, index) {
-            Ok(kept) => kept,
-            Err(VaultError::NotFound) => {
-                let key = words::master_key(&self.seed, index)?;
-                match self
-                    .vault
-                    .store_master(&scid, index, Secret::new(key.to_bytes()))?
-                {
-                    Stored::Stored => index,
-                    Stored::AlreadyNewer { kept } => kept,
-                }
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let key_id = self.link_this(&this_device).await?;
-        // The mark the hand-over makes is fenced by the custody epoch the promote or store
-        // just produced.
-        let fence_epoch = self.vault.custody_epoch(&scid)?;
+        // The new master is current in the log: the vault keeps it, or a later one ([`keep`]).
+        let (_, installed) = keep(self.vault, &scid, &self.seed, index)?;
+        let key_id = self
+            .link_this(&this_device, master_of(&self.seed, index)?)
+            .await?;
         let signer = master_of(&self.seed, index)?;
         let secret = words::recovery_secret(&self.seed);
         let reader = Reader::Recovery {
@@ -443,12 +462,11 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             &self.did,
             &signer,
             &reader,
-            Some(ThisDevice {
+            ThisDevice {
                 key_id: key_id.clone(),
                 entry: Some(this_device),
-                kept: Some(kept),
-            }),
-            Some(fence_epoch),
+                installed,
+            },
             &recovery_key_of(&self.seed),
             exclude,
             self.clock,
@@ -463,20 +481,22 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
     }
 
     /// This executor's device key in the log: its id when the log lists it, else a link of
-    /// it, with an offer bound to it that this executor claims and the vault's new master
-    /// spends.
-    async fn link_this(&self, this_device: &DeviceEntry) -> Result<KeyId, ClientError> {
+    /// it, with an offer bound to it that this executor claims and `master` (the new master,
+    /// from the words: the vault is not unlocked) signs.
+    async fn link_this(
+        &self,
+        this_device: &DeviceEntry,
+        master: KeySigner,
+    ) -> Result<KeyId, ClientError> {
         let status = self.executor.status().await?;
         let chain = chain_of(self.executor, &self.did).await?;
-        let state = chain.state();
-        if let Some(id) = state.device_key_id_of(&status.device_key) {
-            if state.key_valid_at(id, chain.head().seq) {
-                return Ok(id.clone());
+        if let Some(id) = own_key(&chain, &status.device_key, &self.did)? {
+            // Listed, yet the executor records no identity: its write failed after the store
+            // took the `add`.
+            if status.did.is_none() {
+                self.bind_listed(chain.state().keys[&id].added).await?;
             }
-            return Err(ClientError::Protocol(format!(
-                "this device's key was revoked or unlinked from {}; it cannot join again",
-                self.did
-            )));
+            return Ok(id);
         }
         if let Some(other) = status.did {
             return Err(ClientError::HasIdentity(other));
@@ -493,6 +513,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             Some(&status.device_key),
             None,
             None,
+            Some(master),
             &store_url,
             self.clock,
             self.random,
@@ -520,5 +541,21 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         // wrapped to this device); the restore writes it next with the recovery key.
         let linked = flow.confirm(&claimed, this_device.clone(), false).await?;
         Ok(linked.key_id)
+    }
+
+    /// Publishes again the event at seq `added`, which listed this executor's key and which the
+    /// store holds already: the executor records the identity on a publish. Refused when it still
+    /// does not speak for the identity (a claim nobody accepted).
+    async fn bind_listed(&self, added: u64) -> Result<(), ClientError> {
+        let mut events = self.executor.events(&self.did).await?;
+        events.retain(|event| event.seq == added);
+        self.executor.publish(&events).await?;
+        if self.executor.status().await?.did.as_deref() != Some(self.did.as_str()) {
+            return Err(ClientError::Protocol(format!(
+                "the log of {} lists this device's key, but its executor does not speak for it yet",
+                self.did
+            )));
+        }
+        Ok(())
     }
 }

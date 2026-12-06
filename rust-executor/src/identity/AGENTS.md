@@ -687,6 +687,8 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   main agent's holder fact in the wallet (`coasys:holder-fact`): which master key this device
   keeps, or none without the index, and the fact's counter `n`. The caller picks `n`, above
   every fact of this device it has seen; the executor keeps no counter and signs it as given.
+  The executor holds no master key: a fact that names one counts only once the app adds that
+  master's `masterSig` (`HolderFact::prove`).
   Only the custody service keeps that key, and the fact
   decides where the next one is sent and what counts as a copy, so every other caller (the
   admin credential, an operator without a credential, a user) gets 403. The scid and the key

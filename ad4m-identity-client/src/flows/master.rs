@@ -25,17 +25,27 @@
 //! opens nothing), checks it against its own fold of the log, keeps it in the vault
 //! — under the vault's never-go-back rule, so an older key taken late never replaces a newer
 //! one already kept — marks itself `holdsMaster: true` with the `masterIndex` the vault keeps
-//! in the record, with its signed holder fact
-//! ([`ad4m_identity_core::record::HolderFact`], which the executor signs for the custody
-//! service only, so another caller's entry has none; [`hold_mark`], fenced by the custody
-//! epoch, so the mark never stands for a copy a `remove_master` on the shared vault already
-//! took), and only then acknowledges the message: until the record says so, the message is
-//! what brings the next take back to write it. A write refused because the record's recovery
-//! pair is stale after a rotation ([`ClientError::RecoveryNeedsReattest`]) leaves the key
-//! stored and the message in place, and the take answers the marking owed
-//! ([`Taken::record_pending`]): [`complete_pending_mark`] signs the fenced mark with the
-//! master just taken, re-attesting the recovery key and landing the mark, and
-//! [`refresh_master`] makes it on such a take and then acknowledges.
+//! in the record ([`hold_mark`], fenced by the custody epoch, so the mark never stands for a
+//! copy a `remove_master` on the shared vault already took), and only then acknowledges the
+//! message: until the record says so, the message is what brings the next take back to write
+//! it. A mark that follows a vault which no longer keeps the key, or cannot say which it
+//! keeps, confirms nothing ([`ClientError::CustodyMoved`]) and the message stays. A write refused because the record's recovery pair is stale after a rotation
+//! ([`ClientError::RecoveryNeedsReattest`]) leaves the key stored and the message in place,
+//! and the take answers the marking owed ([`Taken::record_pending`]): [`complete_taken`]
+//! signs the fenced mark with the master just taken, re-attesting the recovery key and
+//! landing the mark, and then acknowledges; [`refresh_master`] calls it on such a take.
+//!
+//! **The holder fact is proven where a flow has the master in hand.** A holder's entry
+//! carries its own signed word ([`ad4m_identity_core::record::HolderFact`], which the
+//! executor signs for the custody service only, so another caller's entry has none), and a
+//! claim to keep a master is signed by that master too. The create, a take, a rotation (the
+//! rotating device's own fact) and a restore prove it once ([`HolderFact::prove`]) and the
+//! vault keeps it beside the key ([`Vault::keep_holder_fact`]). Every later write carries
+//! that fact unchanged, so none needs an unlock; a fact that says "keeps none" is signed by
+//! the device key alone. A vault refuses to keep a fact once custody moved: where it still
+//! keeps that key with no proven fact, a take stops ([`ClientError::CustodyMoved`]), and a
+//! create, rotation, restore or promote writes the record with this device holding none and
+//! signs no fact for it.
 //!
 //! **After a rotation** ([`refresh_master`]): a device whose own rotation was cut off after
 //! its publish promotes the key its vault staged once the log's current master index is the
@@ -53,7 +63,8 @@
 //! same, and that the log lets keep it ([`may_keep_master`], never the record's kind; a key
 //! only offered, an entry without an index or with a replaced one, a mark another key wrote,
 //! or the 12 words, do not count). Otherwise the record marks this device `holdsMaster:
-//! false`, with its own fact saying so, first; then every master-key message waiting in this
+//! false`, with its own fact saying so, after it reserved the removal in the vault
+//! ([`Vault::reserve_removal`], which stops the holder marks and proofs in flight), first; then every master-key message waiting in this
 //! device's inbox is acknowledged, so a later take cannot bring the removed key back; then the
 //! vault forgets the key and its retry list for the identity. The check runs on the version the record write builds on, again after
 //! each stale version, so two holders removing it at once leave one copy.
@@ -61,8 +72,10 @@
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{InboxAddress, InboxError, MASTER_TTL_S};
 use ad4m_identity_core::link::may_keep_master;
-use ad4m_identity_core::record::{held_master, HoldsMaster, PrivateRecord, RecordError};
-use ad4m_identity_core::{Event, KelChain, KeyId};
+use ad4m_identity_core::record::{
+    held_master, next_fact_n, HolderFact, HoldsMaster, PrivateRecord, RecordError,
+};
+use ad4m_identity_core::{Event, KelChain, KeyId, Multikey};
 use ad4m_ldk::identity::InboxWrite;
 
 use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
@@ -97,22 +110,25 @@ pub struct Retried {
     pub record: Option<Result<u64, ClientError>>,
 }
 
-/// The master key a device took: the vault keeps it, whatever the two fields below say.
+/// The master key a device took and stored in its vault.
 #[derive(Debug)]
 pub struct Taken {
     pub did: String,
-    /// The index of the master key the vault keeps now: the key taken, or a newer one the
-    /// vault already kept ([`Vault::store_master`] never replaces a newer kept key).
+    /// The index of the master key taken, or of a newer one the vault already kept
+    /// ([`Vault::store_master`] never replaces a newer kept key). Where `record` is `Ok`, it
+    /// is the index the record names.
     pub index: u32,
     /// The record write that marks this device `holdsMaster: true` with `index`, or the version
-    /// that says so already. The vault keeps the key either way. On an error the message stays
-    /// in the inbox, and the next [`take_master`] takes it again.
+    /// that says so already. On an error the message is not acknowledged, so the next
+    /// [`take_master`] takes a message still in the inbox again.
+    /// [`ClientError::CustodyMoved`]: custody changed under the take, or the vault does not
+    /// confirm that it keeps the key.
     pub record: Result<u64, ClientError>,
     /// The record's `holdsMaster` write is still owed: refused
     /// [`ClientError::RecoveryNeedsReattest`], since the record's recovery pair went stale
     /// with a rotation and waits for the new master's attestation. The key is stored and the
-    /// message stays in the inbox; [`complete_pending_mark`], which [`refresh_master`] makes on
-    /// a take that answers so, re-attests and lands the mark. There is no persistent repair
+    /// message stays in the inbox; [`complete_taken`], which [`refresh_master`] calls on
+    /// a take that answers so, re-attests, lands the mark and acknowledges. There is no persistent repair
     /// queue: a caller must act on a pending take — a later refresh answers
     /// [`Refreshed::Current`] without repairing it, and the next [`take_master`] after the
     /// repair stores the same key again, skips the record write and acknowledges the message.
@@ -123,6 +139,21 @@ pub struct Taken {
     pub ack: Option<Result<(), ClientError>>,
     /// The inbox message the key came in.
     message_id: String,
+}
+
+/// What a take's mark `(version, held)` confirms. The take counts only where the vault says it
+/// keeps `index`, the key the take kept, or a later one (another app sharing the vault replaced
+/// it): `index` then names what the write named. A vault that keeps an older key or none, or
+/// cannot say, confirms nothing: the mark written from it stands, and the take answers
+/// [`ClientError::CustodyMoved`], so its message is not acknowledged.
+fn confirm_take(index: &mut u32, mark: (u64, Option<u32>)) -> Result<u64, ClientError> {
+    match mark {
+        (version, Some(held)) if held >= *index => {
+            *index = held;
+            Ok(version)
+        }
+        _ => Err(ClientError::CustodyMoved),
+    }
 }
 
 /// Acknowledges the message a master key came in, only once `record` says this device holds it.
@@ -153,18 +184,20 @@ pub(crate) fn unanswered(e: &ClientError) -> bool {
         )
 }
 
-/// Who seals a push.
+/// A master key that signs (a push's seal, a master-signed record write), asked for at each
+/// use.
 #[derive(Clone, Copy)]
 pub(crate) enum Sealer<'a> {
     /// The vault's master key, for as long as its unlock lasts.
     Unlocked(&'a Unlocked),
-    /// The master key the 12 words derive: a rotation's hand-over, which opens no unlock.
-    Words(&'a KeySigner),
+    /// A master key that needs no unlock: derived from the 12 words by a rotation, a create or
+    /// a restore.
+    Words(&'a dyn MasterSigner),
 }
 
 impl<'a> Sealer<'a> {
     /// The signer at `now`.
-    fn signer(self, now: u64) -> Result<&'a dyn MasterSigner, VaultError> {
+    pub(crate) fn signer(self, now: u64) -> Result<&'a dyn MasterSigner, VaultError> {
         match self {
             Sealer::Unlocked(unlocked) => unlocked.signer(now),
             Sealer::Words(signer) => Ok(signer),
@@ -348,7 +381,8 @@ pub(crate) async fn send_with<R: ExecutorRpc>(
         random,
     )
     .await?;
-    let record = mark_offered(executor, vault, did, vec![key_id.to_string()], random).await;
+    let offered = vec![key_id.to_string()];
+    let record = mark_offered(executor, vault, did, chain, offered, random).await;
     Ok(Sent { message_id, record })
 }
 
@@ -361,25 +395,21 @@ pub(crate) async fn send_with<R: ExecutorRpc>(
 /// record does not list is left out the same way ([`ClientError::NotListed`]), so one cannot
 /// block the rest.
 ///
-/// `true` counts only for the master pushed (the log's current one) or a later one: a device
+/// `true` counts only for the master pushed (the current one of `chain`, the log it was pushed
+/// on) or a later one: a device
 /// whose entry says `true` with the index of a replaced master holds a stale key and is
 /// offered the current one like any other ([`Change::Offered`]).
 pub(crate) async fn mark_offered<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
+    chain: &KelChain,
     mut key_ids: Vec<KeyId>,
     random: &dyn Random,
 ) -> Result<u64, ClientError> {
-    // The master pushed is the log's current one; a rotation landing between this read and the
-    // write leaves a take of the newer master standing all the same (`Change::Offered`).
-    let current = chain_of(executor, did)
-        .await?
-        .state()
-        .masters
-        .len()
-        .saturating_sub(1);
-    let current = u32::try_from(current)
+    // The master pushed is the current one of the log [`push`] sealed it on, not of a log
+    // read now: a rotation since then was not sent.
+    let current = u32::try_from(chain.state().masters.len().saturating_sub(1))
         .map_err(|_| ClientError::Protocol("the log lists too many masters".into()))?;
     loop {
         let changes: Vec<Change> = key_ids
@@ -487,20 +517,22 @@ pub async fn retry_pushes<R: ExecutorRpc>(
         retried.pushes.push((key_id, sent));
     }
     if !offered.is_empty() {
-        retried.record = Some(mark_offered(executor, vault, did, offered, random).await);
+        retried.record = Some(mark_offered(executor, vault, did, &chain, offered, random).await);
     }
     Ok(retried)
 }
 
 /// The device's side, after its own unlock: takes the master key sealed to its enc key
 /// (`identity.takeMaster`, which only [`crate::WithEncKey`] answers), checks that it is the
-/// current master of the log as this app folds it, keeps it in `vault`, marks this device
+/// current master of the log as this app folds it, notes that log's head in `vault` as a use of
+/// the master key does (`request::master_log_of`, which refuses a log that does not hold what the
+/// vault marked or signed), keeps the key in `vault`, marks this device
 /// `holdsMaster: true` in the record ([`hold_mark`], fenced by the custody epoch), and then
 /// acknowledges the message. `None` when no master key waits. A key that does not check, a
 /// vault that refuses it, or a record write that fails ([`Taken::record`]) leaves the message
 /// for the next try; a write refused [`ClientError::RecoveryNeedsReattest`] — the record's
 /// recovery pair waiting on the new master — is also answered owed ([`Taken::record_pending`]),
-/// and [`complete_pending_mark`] completes it. A repeat of a take whose record write landed
+/// and [`complete_taken`] completes it. A repeat of a take whose record write landed
 /// stores the checked key again (the same key), skips the record write and acknowledges.
 pub async fn take_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -511,14 +543,25 @@ pub async fn take_master<R: ExecutorRpc>(
         return Ok(None);
     };
     let scid = scid_of(&taken.did)?;
-    let chain = chain_of(executor, &taken.did).await?;
-    let state = chain.state();
-    let wrong = || ClientError::Inbox(InboxError::Master(taken.index));
-    let listed = state.masters.get(taken.index as usize).ok_or_else(wrong)?;
-    let key = KeySigner::new(taken.secret.expose(), taken.index).key();
-    if key != listed.sign || state.current_master().map(|m| &m.id) != Some(&listed.id) {
-        return Err(wrong());
-    }
+    // In hand until the vault takes the secret and the holder fact is proven.
+    let master = KeySigner::new(taken.secret.expose(), taken.index);
+    // The key is the current master of `chain`.
+    let check = |chain: &KelChain| {
+        let state = chain.state();
+        let listed = state.masters.get(taken.index as usize);
+        let current = state.current_master().map(|m| &m.id);
+        match listed {
+            Some(listed) if master.key() == listed.sign && current == Some(&listed.id) => Ok(()),
+            _ => Err(ClientError::Inbox(InboxError::Master(taken.index))),
+        }
+    };
+    // Checked before the vault's mark moves: a log that does not list the key notes nothing, as
+    // the mark never gives way.
+    check(&chain_of(executor, &taken.did).await?)?;
+    // Noted before the key is kept, though the take may never use it: a later `refresh_master`
+    // compares against the mark before it forgets the key.
+    let (_, chain) = master_log_of(executor, vault, &taken.did).await?;
+    check(&chain)?;
     let key_id =
         executor.status().await?.key_id.ok_or_else(|| {
             ClientError::Protocol("the executor's device key is in no log".into())
@@ -526,9 +569,9 @@ pub async fn take_master<R: ExecutorRpc>(
     // Another app sharing the vault may keep a newer master already (its own take or promote
     // landed while this take was in flight): the older key never replaces it, and the answer
     // and the record name the index the vault keeps.
-    let index = match vault.store_master(&scid, taken.index, taken.secret)? {
-        Stored::Stored => taken.index,
-        Stored::AlreadyNewer { kept } => kept,
+    let (mut index, installed) = match vault.store_master(&scid, taken.index, taken.secret)? {
+        Stored::Stored { epoch } => (taken.index, Some(epoch)),
+        Stored::AlreadyNewer { kept } => (kept, None),
     };
     // Read first: an earlier take whose write landed and whose acknowledgement did not has
     // nothing left to write. Only an entry that names this index, with the device's own fact
@@ -544,18 +587,35 @@ pub async fn take_master<R: ExecutorRpc>(
             Ok(opened.version)
         }
         _ => {
-            hold_mark_as(
-                executor,
-                vault,
-                &taken.did,
-                &scid,
-                &key_id,
-                &Reader::Executor,
-                random,
-            )
-            .await
+            let marked = async {
+                // Proven now, while the master is in hand, and kept by the vault: a mark owed
+                // is completed later with this fact.
+                if let Some(epoch) = installed {
+                    let proven =
+                        prove_custody(executor, vault, &scid, &key_id, &master, epoch).await?;
+                    // Custody moved on and left this key kept with no proven fact: the message
+                    // stays, and the next take proves it. Where the key is gone, replaced or
+                    // proven by another flow, the mark below follows the vault.
+                    if !proven && kept_unproven(vault, &scid, taken.index)? {
+                        return Err(ClientError::CustodyMoved);
+                    }
+                }
+                hold_mark_as(
+                    executor,
+                    vault,
+                    &taken.did,
+                    &scid,
+                    &key_id,
+                    &Reader::Executor,
+                    random,
+                )
+                .await
+            }
+            .await;
+            marked.and_then(|mark| confirm_take(&mut index, mark))
         }
     };
+    drop(master);
     // A write refused because the record's recovery pair waits for the new master's
     // attestation is owed still: reported pending, the key stored and the message kept.
     let record_pending = matches!(record, Err(ClientError::RecoveryNeedsReattest));
@@ -570,18 +630,62 @@ pub async fn take_master<R: ExecutorRpc>(
     }))
 }
 
+/// Proves this device's holder fact for `master`, a key the flow has in hand and whose store
+/// or promote moved the custody epoch to `epoch`: the device key signs the fact
+/// ([`ViaExecutor::sign_holder_fact`]), `master` signs it too ([`HolderFact::prove`]), and the
+/// vault keeps it beside the key ([`Vault::keep_holder_fact`]). Record writes then carry it
+/// unchanged ([`Change::HolderFact`]), with no unlock. `n` is one above the vault's mark for
+/// this device and the fact it keeps, so call it after the flow read the record.
+///
+/// `false`: custody moved since `epoch`, and the vault kept nothing. A flow that then still
+/// finds its key kept with no proven fact ([`kept_unproven`]) writes no claim to keep it: a
+/// take stops, and [`write_custody`] lists the device as holding none. `true` too where the
+/// caller is not the custody service, which gets no fact at all.
+pub(crate) async fn prove_custody<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    scid: &str,
+    key_id: &str,
+    master: &dyn MasterSigner,
+    epoch: u64,
+) -> Result<bool, ClientError> {
+    let seen = vault.record_seen(scid)?;
+    let kept = vault.holder_fact(scid)?;
+    let highest = seen.holder_facts.get(key_id).copied().unwrap_or(0).max(
+        kept.filter(|fact| fact.key_id == key_id)
+            .map_or(0, |fact| fact.n),
+    );
+    let n = next_fact_n(key_id, highest)?;
+    let Some(signed) = executor.sign_holder_fact(Some(master.index()), n).await? else {
+        return Ok(true);
+    };
+    let mut fact = HolderFact {
+        sig: signed.sig,
+        ..HolderFact::unsigned(scid, key_id, Some(master.index()), n)
+    };
+    fact.prove(master)?;
+    Ok(vault.keep_holder_fact(&fact, epoch)?)
+}
+
+/// Whether the vault keeps master `index` of `scid` with no proven holder fact beside it.
+fn kept_unproven(vault: &dyn Vault, scid: &str, index: u32) -> Result<bool, VaultError> {
+    Ok(vault.master_index(scid)? == Some(index) && vault.holder_fact(scid)?.is_none())
+}
+
 /// This device's `holdsMaster` of `did` as the vault's custody, fenced by the custody
 /// epoch. Only the operation that kept the key (a take's [`Vault::store_master`], a
 /// [`Vault::promote_master`]) writes through here — never a bare re-attestation, which
 /// asserts no custody. Each write names the index [`Vault::master_index`] authenticates
-/// (`holdsMaster: true` with it, `false` when the vault keeps none), with the custody
-/// epoch read before it and again after: while it moved under a write, a custody
-/// operation won in between — a removal the record may not advertise past, or another
-/// app's store — and the entry is written again from what the vault keeps then, so a
-/// `true` never stands for a copy a `remove_master` already took. Each write carries the
-/// device's holder fact for the same index, signed by its device key, when the caller is
-/// the custody service ([`ViaExecutor::sign_holder_fact`]). Public for a custody service whose
-/// keep landed but whose mark write failed: it calls this again later, and the write follows
+/// (`holdsMaster: true` with it, `false` when the vault keeps none). The custody epoch is
+/// read before the index and again after each record read, before the put: where it moved,
+/// that snapshot writes nothing. With the same key still kept the mark stops,
+/// [`ClientError::CustodyMoved`], since a removal may have reserved it ([`remove_master`]
+/// lists the interleavings); where the vault keeps something else now, the entry is written
+/// again from that, so a `true` never stands for a copy a `remove_master` already took. Each
+/// write carries the device's holder fact for the same index ([`Change::HolderFact`]): the
+/// proven one the vault keeps, unchanged, so no write here needs the master. Public for a
+/// custody service whose keep landed but whose mark write failed: it calls this again later,
+/// and the write follows
 /// what the vault keeps then. The device marked is the executor's own: refused
 /// [`ClientError::Protocol`], with nothing written, when the executor's status does not
 /// speak for `did` or names no key id.
@@ -594,7 +698,9 @@ pub async fn hold_mark<R: ExecutorRpc>(
 ) -> Result<u64, ClientError> {
     let scid = scid_of(did)?;
     let key_id = record::device_key_id(executor, did).await?;
-    hold_mark_as(executor, vault, did, &scid, &key_id, reader, random).await
+    hold_mark_as(executor, vault, did, &scid, &key_id, reader, random)
+        .await
+        .map(|(version, _)| version)
 }
 
 /// [`hold_mark`] for a flow that already has `did`'s `scid` and this device's `key_id`.
@@ -606,31 +712,98 @@ pub(crate) async fn hold_mark_as<R: ExecutorRpc>(
     key_id: &KeyId,
     reader: &Reader<'_>,
     random: &dyn Random,
-) -> Result<u64, ClientError> {
+) -> Result<(u64, Option<u32>), ClientError> {
+    write_custody(
+        executor,
+        vault,
+        did,
+        scid,
+        key_id,
+        reader,
+        &[],
+        None,
+        None,
+        random,
+    )
+    .await
+}
+
+/// The write behind [`hold_mark`]: `first` (a flow's own changes, such as this device's entry)
+/// and then this device's `holdsMaster` as the vault keeps it, in one record write, fenced by
+/// the custody epoch. `recovery_key` as in [`record::write_as`].
+///
+/// `unproven`: the index the flow installed and whose proof the vault refused
+/// ([`prove_custody`] answered `false`). While the vault keeps that key with no proven fact
+/// ([`kept_unproven`]), the entry is written `holdsMaster: false`, with no holder fact of this
+/// write: the vault cannot back a claim, and the key is kept, so none says it keeps none.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_custody<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    scid: &str,
+    key_id: &str,
+    reader: &Reader<'_>,
+    first: &[Change],
+    recovery_key: Option<&Multikey>,
+    unproven: Option<u32>,
+    random: &dyn Random,
+) -> Result<(u64, Option<u32>), ClientError> {
     for _ in 0..record::MAX_WRITES {
         // The epoch first: a custody change after it lands in `held` or in the re-read.
         let fenced = vault.custody_epoch(scid)?;
         let held = vault.master_index(scid)?;
-        let mut changes = vec![Change::HoldsMaster {
-            key_id: key_id.clone(),
+        let mut changes = first.to_vec();
+        changes.push(Change::HoldsMaster {
+            key_id: key_id.to_string(),
             holds: HoldsMaster::No,
-        }];
-        if let Some(kept) = held {
-            // `Change::Holds` alone never lowers a stale `masterIndex`: the entry is
-            // cleared first, so it ends naming exactly the index the vault keeps.
-            changes.push(Change::Holds {
-                key_id: key_id.clone(),
-                index: kept,
-            });
+        });
+        let withheld = match unproven {
+            Some(index) => kept_unproven(vault, scid, index)?,
+            None => false,
+        };
+        if !withheld {
+            if let Some(kept) = held {
+                // `Change::Holds` alone never lowers a stale `masterIndex`: the entry is
+                // cleared first, so it ends naming exactly the index the vault keeps.
+                changes.push(Change::Holds {
+                    key_id: key_id.to_string(),
+                    index: kept,
+                });
+            }
+            // The device's own signed word, the one another device acts on.
+            changes.push(Change::HolderFact { kept: held });
         }
-        // The device's own signed word, the one another device acts on.
-        changes.push(Change::HolderFact { kept: held });
-        let written =
-            record::write_as(executor, vault, did, reader, &changes, None, random).await?;
-        if vault.custody_epoch(scid)? == fenced {
-            return Ok(written);
+        // Asked after each record read and before its put: a snapshot of the vault that is
+        // no longer current writes nothing.
+        let unmoved = |_: Option<&PrivateRecord>, _: &KelChain| {
+            if vault.custody_epoch(scid)? == fenced {
+                Ok(())
+            } else {
+                Err(ClientError::CustodyMoved)
+            }
+        };
+        let written = record::write_checked(
+            executor,
+            vault,
+            did,
+            reader,
+            &changes,
+            recovery_key,
+            &unmoved,
+            random,
+        )
+        .await;
+        // The same key still kept: a write that landed says so already, and one that did not
+        // stops, since the epoch may have moved for a removal that reserved. Anything else
+        // kept now is mirrored instead: that never claims a key a removal is giving up.
+        let same = vault.master_index(scid)? == held;
+        match written {
+            Ok(written) if same => return Ok((written, held)),
+            Err(ClientError::CustodyMoved) if !same => {}
+            Ok(_) => {}
+            Err(e) => return Err(e),
         }
-        // Custody moved under the write: mirror what it moved to.
     }
     Err(ClientError::RecordBusy)
 }
@@ -655,13 +828,12 @@ pub async fn reattest_recovery<R: ExecutorRpc>(
     let scid = scid_of(did)?;
     master_log_of(executor, vault, did).await?;
     let unlocked = vault.unlock(&scid, MasterUse::Record, clock.now())?;
-    let signer = unlocked.signer(clock.now())?;
     record::write_as(
         executor,
         vault,
         did,
         &Reader::Master {
-            master: signer,
+            master: &unlocked,
             clock,
         },
         &[],
@@ -675,11 +847,15 @@ pub async fn reattest_recovery<R: ExecutorRpc>(
 /// caller's `holdsMaster` write refused [`ClientError::RecoveryNeedsReattest`]: one unlock,
 /// then this device's `holdsMaster` as the vault's custody, signed by the master the vault
 /// keeps ([`record::Reader::Master`]) — the same write re-attests the record's recovery
-/// pair when it is stale. The mark is fenced by the custody epoch ([`hold_mark`]): it
-/// names the index the vault keeps when it lands, and a `remove_master` that won meanwhile
-/// leaves the entry `holdsMaster: false`. There is no persistent repair queue — a caller
-/// with a pending take must call this (a later `refresh_master` may answer
-/// [`Refreshed::Current`] without repairing anything). Answers the version written.
+/// pair when it is stale. The unlock signs the record only: the holder fact written is the
+/// one proven when the key was installed ([`Vault::holder_fact`]). The mark is fenced by the
+/// custody epoch ([`hold_mark`]): it names the index the vault keeps when it lands, and a
+/// `remove_master` that won meanwhile leaves the entry `holdsMaster: false` (a removal still
+/// running answers [`ClientError::CustodyMoved`] or
+/// [`ClientError::HolderFactSuperseded`]). There is no
+/// persistent repair queue — a caller with a pending take must call this or [`complete_taken`]
+/// (a later `refresh_master` may answer [`Refreshed::Current`] without repairing anything).
+/// Answers the version written.
 pub async fn complete_pending_mark<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -687,6 +863,21 @@ pub async fn complete_pending_mark<R: ExecutorRpc>(
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<u64, ClientError> {
+    mark_by_master(executor, vault, did, None, clock, random)
+        .await
+        .map(|(version, _)| version)
+}
+
+/// [`complete_pending_mark`]. With `installed`, the custody epoch a promote just moved to,
+/// the unlocked master also proves the holder fact first ([`prove_custody`]).
+async fn mark_by_master<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    installed: Option<u64>,
+    clock: &dyn Clock,
+    random: &dyn Random,
+) -> Result<(u64, Option<u32>), ClientError> {
     let scid = scid_of(did)?;
     let key_id =
         executor.status().await?.key_id.ok_or_else(|| {
@@ -694,20 +885,51 @@ pub async fn complete_pending_mark<R: ExecutorRpc>(
         })?;
     master_log_of(executor, vault, did).await?;
     let unlocked = vault.unlock(&scid, MasterUse::Record, clock.now())?;
-    let signer = unlocked.signer(clock.now())?;
-    hold_mark_as(
+    let mut unproven = None;
+    if let Some(epoch) = installed {
+        // Custody that moved on keeps nothing, and the mark below follows the vault.
+        let master = unlocked.signer(clock.now())?;
+        if !prove_custody(executor, vault, &scid, &key_id, master, epoch).await? {
+            unproven = Some(master.index());
+        }
+    }
+    write_custody(
         executor,
         vault,
         did,
         &scid,
         &key_id,
         &Reader::Master {
-            master: signer,
+            master: &unlocked,
             clock,
         },
+        &[],
+        None,
+        unproven,
         random,
     )
     .await
+}
+
+/// Finishes a take that answered its mark owed ([`Taken::record_pending`]), with the key it
+/// already took: [`complete_pending_mark`], then, once the record says so, the acknowledgement
+/// of the take's message. `taken` answers as a take: `record`, `record_pending` (still `true`
+/// when this write fails too) and `ack`. A take that owes nothing is left as it is.
+pub async fn complete_taken<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    taken: &mut Taken,
+    clock: &dyn Clock,
+    random: &dyn Random,
+) {
+    if !taken.record_pending {
+        return;
+    }
+    taken.record = mark_by_master(executor, vault, &taken.did, None, clock, random)
+        .await
+        .and_then(|mark| confirm_take(&mut taken.index, mark));
+    taken.record_pending = taken.record.is_err();
+    taken.ack = ack_recorded(executor, &taken.message_id, &taken.record).await;
 }
 
 /// What [`refresh_master`] found.
@@ -723,16 +945,20 @@ pub enum Refreshed {
         /// The index the vault keeps: the staged key's, or a newer one another app sharing
         /// the vault kept first.
         index: u32,
-        /// The record write (`holdsMaster: true` with `index`). The key is kept either way.
+        /// The record write (`holdsMaster: true` with `index`; `false` where the vault
+        /// refused the holder fact and keeps the key with none). The key is kept either way.
         record: Result<u64, ClientError>,
     },
     /// The current master key was waiting in this device's inbox: the vault keeps it now.
     /// A take whose record write was refused while the record's recovery pair waited on the
-    /// new master is completed with it ([`complete_pending_mark`]).
+    /// new master is completed with it ([`complete_taken`]).
     Taken(Taken),
     /// None waited: the vault forgot the replaced key, and a `send-master` request (its id)
     /// asks a holder for the current one.
     Asked(String),
+    /// The identity ended, so no master key is current and none is asked for: the vault forgot
+    /// the key it kept.
+    Ended,
     /// None waited, and the vault keeps no master key of the identity, cannot tell which one
     /// it keeps ([`Vault::master_index`] is `None`), or keeps a still-replaced key at another
     /// index than the one read (installed by another app in between: [`Forgot::Kept`]).
@@ -754,18 +980,25 @@ pub enum Refreshed {
 ///    is not checked against the log's commitment. The `holdsMaster` write that follows is
 ///    fenced by the custody epoch ([`hold_mark`]) and goes as the device, or — when the
 ///    record's recovery pair went stale with the rotation — as the promoted master itself,
-///    re-attesting it ([`complete_pending_mark`]).
+///    which re-attests it and proves the holder fact.
 /// 2. The vault keeps the current master: [`Refreshed::Current`].
-/// 3. The current master waits in the inbox: taken ([`take_master`], [`Refreshed::Taken`]);
+/// 3. The identity has ended: no master is current, so none is taken and none asked for (the
+///    store takes no request). The vault forgets the key it keeps ([`Refreshed::Ended`]).
+/// 4. The current master waits in the inbox: taken ([`take_master`], [`Refreshed::Taken`]);
 ///    a take whose record write was refused [`ClientError::RecoveryNeedsReattest`] is
-///    completed by [`complete_pending_mark`] with the master just taken.
-/// 4. The vault's key is **known** to be replaced ([`Vault::master_index`], authenticated,
-///    names an index behind the log's current master, or the identity has ended): the vault
-///    forgets it — [`Vault::forget_master_at`] the custody epoch read with `kept`, so a key
-///    another app sharing the vault installed since, the same one included, is never removed
-///    — and a `send-master` request asks a holder for
-///    the current one ([`Refreshed::Asked`]). An unknown index (`None`) never forgets a key:
-///    [`Refreshed::Unknown`].
+///    completed by [`complete_taken`] with the master just taken.
+/// 5. The vault's key is **known** to be replaced ([`Vault::master_index`], authenticated,
+///    names an index behind the log's current master): a `send-master` request asks a holder
+///    for the current one, and then the vault forgets the old key ([`Refreshed::Asked`]), so
+///    a post that fails leaves it for the next refresh.
+///
+/// Before a staged key is discarded or a kept one forgotten, the log is checked against the
+/// vault's used-head mark and its kept event (`request::check_used`): a sibling branch, an ended
+/// one included, folds like the real one and is refused ([`ClientError::ServedLog`],
+/// [`ClientError::ForkedLog`]) with the key where it was. Each forget is
+/// [`Vault::forget_master_at`] the custody epoch read with what the vault keeps, so a key another
+/// app sharing the vault installed since, the same one included, is never removed. An unknown
+/// index (`None`) never forgets a key: [`Refreshed::Unknown`].
 pub async fn refresh_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -782,7 +1015,7 @@ pub async fn refresh_master<R: ExecutorRpc>(
     match vault.staged_index(&scid)? {
         // The rotation to it landed: promote (or another app on this computer did first).
         Some(staged) if live && staged == current => {
-            let index = super::rotate::promote(vault, &scid, staged)?;
+            let (mut index, installed) = super::rotate::promote(vault, &scid, staged)?;
             let record = async {
                 let key_id = executor.status().await?.key_id.ok_or_else(|| {
                     ClientError::Protocol("the executor's device key is in no log".into())
@@ -803,17 +1036,24 @@ pub async fn refresh_master<R: ExecutorRpc>(
                     // without it, so the promoted master signs the fenced mark that
                     // re-attests it and lands it.
                     Err(ClientError::RecoveryNeedsReattest) => {
-                        complete_pending_mark(executor, vault, did, clock, random).await
+                        mark_by_master(executor, vault, did, installed, clock, random).await
                     }
                     other => other,
                 }
             }
-            .await;
+            .await
+            .map(|(version, held)| {
+                index = held.unwrap_or(index);
+                version
+            });
             return Ok(Refreshed::Promoted { index, record });
         }
         // Behind the log (a later rotation superseded it, or its publish was refused long
         // ago), or the identity ended: it can never become current.
-        Some(staged) if !live || staged < current => vault.discard_staged(&scid, staged, None)?,
+        Some(staged) if !live || staged < current => {
+            check_used(vault, &scid, &chain, None)?;
+            vault.discard_staged(&scid, staged, None)?
+        }
         // Ahead of the log: a rotation's publish may be on its way (in this app or another one
         // sharing the vault). Left as it is; the rotating flow discards it when its publish is
         // refused, and the next stage replaces it.
@@ -825,35 +1065,37 @@ pub async fn refresh_master<R: ExecutorRpc>(
     if live && kept == Some(current) {
         return Ok(Refreshed::Current);
     }
+    if !live {
+        // No master is current, so none waits and the store takes no request.
+        if kept.is_none() {
+            return Ok(Refreshed::Unknown);
+        }
+        check_used(vault, &scid, &chain, None)?;
+        return Ok(match vault.forget_master_at(&scid, epoch)? {
+            Forgot::Forgot => Refreshed::Ended,
+            Forgot::Kept(_) => Refreshed::Unknown,
+        });
+    }
     if let Some(mut taken) = take_master(executor, vault, random).await? {
         if taken.did == did {
-            // The take stored the key though its record write was refused: the record's
-            // recovery pair waited on the new master's attestation. The repair re-attests it
-            // and lands the held mark, fenced by the custody epoch; the message is
-            // acknowledged only then.
-            if taken.record_pending {
-                taken.record = complete_pending_mark(executor, vault, did, clock, random).await;
-                taken.record_pending = taken.record.is_err();
-                taken.ack = ack_recorded(executor, &taken.message_id, &taken.record).await;
-            }
+            complete_taken(executor, vault, &mut taken, clock, random).await;
             return Ok(Refreshed::Taken(taken));
         }
     }
     match kept {
-        Some(index) if index < current || !live => {
-            // `kept` was read before the take. Another app sharing the vault may have
-            // installed a key since (its take, or its promote), the same index included: the
-            // forget holds only while the custody epoch read with `kept` is unchanged, so it
-            // never takes a key installed after the check.
-            // Posted before the forget: a post that fails leaves the key, and the next
-            // refresh asks again. The forget still holds only while the epoch read with
-            // `kept` is unchanged, so a key installed during the post survives.
+        Some(index) if index < current => {
+            // Asked before the forget: a post that fails leaves the stale key, so the next
+            // refresh asks again. `kept` was read before the take and the post, and another app
+            // sharing the vault may have installed a key since (its take, or its promote), the
+            // same index included: the forget holds only while the custody epoch read with
+            // `kept` is unchanged, so it never takes a key installed after the check.
+            check_used(vault, &scid, &chain, None)?;
             let id = executor
                 .post_request(&ad4m_ldk::identity::DeviceRequestBody::SendMaster {}, None)
                 .await?;
             match vault.forget_master_at(&scid, epoch)? {
                 Forgot::Forgot => Ok(Refreshed::Asked(id)),
-                Forgot::Kept(kept) => Ok(if live && kept == current {
+                Forgot::Kept(kept) => Ok(if kept == current {
                     Refreshed::Current
                 } else {
                     Refreshed::Unknown
@@ -885,10 +1127,37 @@ pub async fn refresh_master<R: ExecutorRpc>(
 /// message's kind, so through a plain executor connection the removal acknowledges nothing: no
 /// app takes a master key through one.
 ///
-/// The forget is [`Vault::forget_master_at`] the custody epoch read before the
-/// check, so a key another app sharing the vault installed in between, the same one
-/// included, is never removed. Answers the
-/// record version written.
+/// The removal first reserves ([`Vault::reserve_removal`]), which moves the custody epoch;
+/// the forget is [`Vault::forget_master_at`] that epoch, so a key another app sharing the
+/// vault installed since, the same one included, is never removed. Answers the record
+/// version written.
+///
+/// # Against a holder mark and a proof on the same computer
+///
+/// A holder mark ([`hold_mark`]) reads the custody epoch, then what the vault keeps, then the
+/// record, then the epoch again, then writes. The store takes only the stored version plus
+/// one. So, by where the reservation falls:
+///
+/// - **Between the mark's first epoch read and its second:** the mark writes nothing. With the
+///   same key still kept it answers [`ClientError::CustodyMoved`]; with the key gone or
+///   another one kept it starts again from that.
+/// - **After the mark's second epoch read, before its put:** the mark's record read is older
+///   than the removal's write, so the two compete for one version. Mark first: the removal
+///   reads again, repeats the only-copy check and writes over it. Removal first: the mark's put
+///   is stale, it reads again, and the epoch check above stops it.
+/// - **A mark that begins after the reservation, its put before the removal's:** it may say the
+///   key is held, which is still true; the removal writes over it.
+/// - **A mark that begins after the removal's write, before the forget:** the proven fact it
+///   would carry is older than the removal's `holdsMaster: false`, so it is refused
+///   [`ClientError::HolderFactSuperseded`]. (A removal outside the custody service signs no
+///   fact; there this mark can say "held" until the forget, after which the removal marks
+///   again.)
+/// - **A flow with the master that stored the key before the reservation and proves after it:**
+///   [`Vault::keep_holder_fact`] refuses the proof, so no kept fact is newer than the
+///   removal's.
+/// - **A key stored after the reservation:** new custody. The forget answers [`Forgot::Kept`],
+///   the record is marked from that key, and the removal answers
+///   [`ClientError::CustodyMoved`] with its retry list kept: the caller removes again.
 pub async fn remove_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -900,8 +1169,9 @@ pub async fn remove_master<R: ExecutorRpc>(
         executor.status().await?.key_id.ok_or_else(|| {
             ClientError::Protocol("the executor's device key is in no log".into())
         })?;
-    // Before the only-copy check: the forget below holds only while this custody state lasts.
-    let epoch = vault.custody_epoch(&scid)?;
+    // Before the record is read: holder marks and proofs that began before this stop, and the
+    // forget below holds only while this custody state lasts.
+    let reserved = vault.reserve_removal(&scid)?;
     let (events, log_chain) = log_of(executor, did).await?;
     let check = |record: Option<&PrivateRecord>, chain: &KelChain| {
         // The events may lag the chain the write read; a key `add`ed since is no copy yet.
@@ -925,20 +1195,22 @@ pub async fn remove_master<R: ExecutorRpc>(
     for id in executor.waiting_masters().await? {
         executor.inbox_ack(&id).await?;
     }
-    // Compare-and-delete on the custody epoch read before the only-copy check: a key another
+    // Compare-and-delete on the epoch the reservation moved to: a key another
     // app sharing the vault installed since (a duplicate delivery of the same master taken, a
     // promote) is never removed, whatever its index, since the check did not see it; an
     // unknown index (`None`) forgets nothing.
     let mut version = version;
-    if vault.master_index(&scid)?.is_some()
-        && matches!(vault.forget_master_at(&scid, epoch)?, Forgot::Forgot)
-    {
+    if vault.master_index(&scid)?.is_some() {
+        let forgot = vault.forget_master_at(&scid, reserved)?;
         // A holder mark that read the custody before this forget (between the write above and
-        // here) may have written `true` back: mark again from what the vault keeps now, so the
-        // record matches the vault once the key is gone. A copy installed since (a take, a
-        // promote) moved the epoch and is marked `true` with its index.
-        version =
+        // here) may have written `true` back, and a copy installed since the reservation (a
+        // take, a promote) is kept: mark again from what the vault keeps now.
+        (version, _) =
             hold_mark_as(executor, vault, did, &scid, &own, &Reader::Executor, random).await?;
+        if let Forgot::Kept(_) = forgot {
+            // Nothing was forgotten: the person removes again.
+            return Err(ClientError::CustodyMoved);
+        }
     }
     // A stage at or behind the log would be promoted or kept by the next refresh, bringing back
     // the key the person just removed. One ahead is a rotation in flight: its owner decides.
