@@ -2,8 +2,9 @@
 //
 // 1. `files.flush`: the database's pending changes (the file-store snapshot) and every file
 //    write reach their store (`flush_database` = `db::flush` + `fs::flush`).
-// 2. `worker.close`: the Worker stops taking connections and answers once it is closing (the
-//    "closed" ack); the browser Worker then closes itself, which lets go of its OPFS handles
+// 2. `worker.close`: the Worker quiesces, flushes and answers (the "closed" ack). If the
+//    Worker already stops on its own (a takeover's stepdown), both ops join that one stop and
+//    answer after its flush, so the terminate below never cuts it short; the browser Worker then closes itself, which lets go of its OPFS handles
 //    and of its storage lock (browser-worker.ts).
 // 3. The host is shut down and the Worker terminated.
 //

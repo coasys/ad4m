@@ -18,8 +18,8 @@
 //! **Owner record.** The first persistent choice is written to [`OWNER_PATH`] in the file
 //! store, and later boots reopen that backend instead of choosing afresh: a database in the
 //! file store is not hidden once OPFS appears, and one in OPFS is not replaced by an empty
-//! snapshot where OPFS is missing (then the choice is `memory`, with the reason) or held
-//! (then [`open_storage`] fails, below).
+//! snapshot or an empty `memory` database where OPFS is missing or held: [`open_storage`]
+//! fails with the reason, and the boot ends.
 //! A snapshot without a record (older builds) counts as `file-store`. No migration yet.
 //!
 //! The installed VFS is SQLite's default, so `Ad4mDb`'s unchanged `Connection::open` and
@@ -164,15 +164,10 @@ async fn choose(persist: bool, skipped: &mut Vec<(Backend, String)>) -> Result<B
             return match install_opfs_waiting(OPFS_HELD_WAIT).await {
                 Ok(()) => Ok(Backend::Opfs),
                 Err((reason, true)) => Err(held_error(&reason)),
-                Err((reason, false)) => {
-                    skipped.push((Backend::Opfs, reason));
-                    skipped.push((
-                        Backend::FileStore,
-                        "skipped: the database is recorded in opfs; a snapshot would hide it"
-                            .to_string(),
-                    ));
-                    Ok(Backend::Memory)
-                }
+                // The owner's database lives in OPFS and this Worker cannot reach OPFS: fail
+                // like the held case. Never an empty memory database served in its place, and
+                // never a file-store snapshot beside it.
+                Err((reason, false)) => Err(unavailable_error(&reason)),
             };
         }
         Some(Backend::FileStore) if store => {
@@ -219,6 +214,13 @@ fn held_error(reason: &str) -> String {
         "the OPFS database is held by another Worker after {} s ({reason}): \
          not opening a second copy or an empty in-memory one",
         OPFS_HELD_WAIT.as_secs()
+    )
+}
+
+fn unavailable_error(reason: &str) -> String {
+    format!(
+        "the database is recorded in OPFS, but OPFS is not available here ({reason}): \
+         not opening an empty in-memory one in its place"
     )
 }
 
