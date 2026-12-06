@@ -30,6 +30,19 @@ Hosted mode (`wallet_backend = "shared"`, `db_backend = "shared"`):
 3. `perspective_snapshot` restores perspective stores at start and backs them up every `snapshot_interval_secs`.
 4. `run()` panics if `internal_api_token` equals `admin_credential`.
 
+Web executor (wasm32, in a page's dedicated Worker):
+
+| Data | Where | Survives a reload |
+|---|---|---|
+| agent file, profiles (`rt::fs`) | an in-memory map, written through to the page's file store: IndexedDB database `ad4m-web` in a browser, a directory on Node | yes, when a store is given and after `await flush()`: a write not yet flushed can be lost |
+| SQLite (`Ad4mDb`) | `:memory:` | no |
+| perspective stores | in-memory Oxigraph | no |
+
+1. Before `boot`, the Worker calls `restore_files(store)`: every stored file goes into `rt::fs`'s map, and the store is attached.
+2. `boot` reads a restored agent file in (`AgentService::load`). The agent is locked: its keystore opens only with `agent.unlock(passphrase)`.
+3. Each `rt::fs::write` updates the map and starts the store's `put` at once, so the store sees writes in call order. Reads use only the map. `files.flush` (a worker op) waits until no put is unsettled and reports the first failed one. Only after `await flush()` resolves do the files survive a reload. On Node the directory is 0700 and its files 0600, as native.
+4. The page asks `navigator.storage.persist()`; `startWebExecutor` returns the answer as `persistent`.
+
 </details>
 
 <details><summary>Where in the code</summary>
@@ -41,5 +54,6 @@ Hosted mode (`wallet_backend = "shared"`, `db_backend = "shared"`):
 - [rust-executor/src/perspective_snapshot.rs](../../../rust-executor/src/perspective_snapshot.rs): restore and periodic backup.
 - [rust-executor/src/db/grants.rs](../../../rust-executor/src/db/grants.rs): the `grants` table ([App grants](../access/app-grants.md)).
 - [rust-executor/src/utils.rs](../../../rust-executor/src/utils.rs): `ad4m_data_directory`, `languages_directory`.
+- [rust-executor/src/web/fs.rs](../../../rust-executor/src/web/fs.rs): the web executor's files (`restore`, `write`, `flush`); [web-executor/js/file-store.ts](../../../web-executor/js/file-store.ts): the IndexedDB store; [web-executor/js/node-file-store.ts](../../../web-executor/js/node-file-store.ts): the directory store.
 
 </details>
