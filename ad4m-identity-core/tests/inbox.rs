@@ -118,20 +118,34 @@ fn a_payload_signed_by_a_device_key_is_refused() {
 fn a_payload_at_a_position_the_log_does_not_hold_is_refused() {
     let log = devices_log();
     let body = master_payload(&log, 1, 0).body;
-    for by in [
-        SignedBy {
-            kel_hash: log.chain.hash_at(0).unwrap().clone(),
+    let by = SignedBy {
+        kel_hash: log.chain.hash_at(0).unwrap().clone(),
+        ..signed_by(&log)
+    };
+    let p = sign_payload(mk(&dev(1)), body, LINK_NOW, by, &master(0)).unwrap();
+    assert_eq!(
+        check_payload(&p, &mk(&dev(1)), &log.chain, LINK_NOW),
+        Err(InboxError::Signer)
+    );
+}
+
+/// A log copy that does not reach the signed position cannot judge it: not even whether the
+/// signing key is a master of the identity.
+#[test]
+fn a_payload_signed_past_the_log_head_is_behind() {
+    let log = devices_log();
+    let body = master_payload(&log, 1, 0).body;
+    let past = log.chain.head().seq + 1;
+    for key_id in [signed_by(&log).key_id, "m9".to_string()] {
+        let by = SignedBy {
+            key_id,
+            kel_seq: past,
             ..signed_by(&log)
-        },
-        SignedBy {
-            kel_seq: 9,
-            ..signed_by(&log)
-        },
-    ] {
+        };
         let p = sign_payload(mk(&dev(1)), body.clone(), LINK_NOW, by, &master(0)).unwrap();
         assert_eq!(
             check_payload(&p, &mk(&dev(1)), &log.chain, LINK_NOW),
-            Err(InboxError::Signer)
+            Err(InboxError::Behind(past))
         );
     }
 }
