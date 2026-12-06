@@ -161,6 +161,17 @@ function callListener(listener: Listener, self: unknown, event: object): void {
 /** The WebSocket class whose sockets are connections of `host`. */
 export function makeWorkerSocket(host: SocketBackend) {
   return class WorkerSocket {
+    /**
+     * A channel this class makes cannot silently drop: frames cross by
+     * postMessage, and every end arrives as a close — the Worker's `dead`
+     * (1011), a leader change (1012), a planned stop (1001). Silence on it
+     * means the other side is busy, never that the channel died, so ApiClient
+     * runs none of the machinery that finds a silently-dead network path on
+     * it: no pings, no silence probe, no redial on a network change
+     * (`_noSilentDrop` in core/src/apiClient.ts).
+     */
+    static readonly noSilentDrop = true
+
     static readonly CONNECTING = 0
     static readonly OPEN = 1
     static readonly CLOSING = 2

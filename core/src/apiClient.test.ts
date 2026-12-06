@@ -546,6 +546,91 @@ describe('ApiClient notices a socket that went silent', () => {
     })
 })
 
+describe('ApiClient on a channel that cannot silently drop', () => {
+    // The web executor's WorkerSocket (`noSilentDrop`): frames cross in
+    // process and every end arrives as a close, so silence only ever means a
+    // busy executor — as during its boot, when the Worker answers nothing
+    // for tens of seconds. The probe's redial would only kill the calls it
+    // was still answering.
+    class WorkerChannel extends TestSocket { static readonly noSilentDrop = true }
+
+    beforeEach(() => {
+        TestSocket.autoOpen = false
+        TestSocket.answersPings = false
+        jest.useFakeTimers()
+        client = new ApiClient(url, undefined, WorkerChannel as unknown as new (url: string) => WebSocket)
+    })
+    afterEach(() => jest.useRealTimers())
+
+    it('sends no pings and never redials while the peer stays silent; a call outlasts the probe timings and is answered on the same socket', async () => {
+        const status = outcomeOf(call('agent.status', {}, { timeoutMs: 120_000 }))
+        socket(0).open()
+        expect(socket(0).sent.map(m => m.type)).toEqual(['agent.status'])
+
+        // Silent through every probe timing: the pending-call probe (4 s),
+        // its check (8 s) and the ping interval (10 s) all pass.
+        await jest.advanceTimersByTimeAsync(25_000)
+        expect(socket(0).sent.every(m => m.type !== 'ping')).toBe(true)
+        expect(TestSocket.instances).toHaveLength(1)
+        expect(socket(0).readyState).toBe(1)
+        expect(status()).toBe('pending')
+
+        // The reply still arrives on the socket that took the call.
+        socket(0).reply({ id: socket(0).sent[0].id, result: 1 })
+        await jest.advanceTimersByTimeAsync(0)
+        expect(status()).toBe('resolved')
+    })
+
+    it('runs no probe for checkConnection() or an urgent request on it', async () => {
+        const status = call('agent.status', {}, { timeoutMs: 120_000 })
+        socket(0).open()
+        client.checkConnection()
+        call('perspective.all', {}, { timeoutMs: 120_000, urgent: true })
+
+        await jest.advanceTimersByTimeAsync(25_000)
+        expect(socket(0).sent.every(m => m.type !== 'ping')).toBe(true)
+        expect(TestSocket.instances).toHaveLength(1)
+        expect(socket(0).readyState).toBe(1)
+
+        socket(0).reply({ id: socket(0).sent[0].id, result: 1 })
+        await expect(status).resolves.toBe(1)
+    })
+
+    it('a network change tells onNetworkChange on the same socket instead of redialling it', () => {
+        const target = new EventTarget()
+        const g = globalThis as unknown as Record<string, unknown>
+        g.addEventListener = target.addEventListener.bind(target)
+        g.removeEventListener = target.removeEventListener.bind(target)
+        try {
+            const changed = jest.fn()
+            client.onNetworkChange(changed)
+            call('agent.status', {}, { timeoutMs: 120_000 })
+            socket(0).open()
+
+            target.dispatchEvent(new Event('online'))
+            // The channel has no network path to lose: the callback fires on the socket that stays.
+            expect(changed).toHaveBeenCalledTimes(1)
+            expect(TestSocket.instances).toHaveLength(1)
+            expect(socket(0).readyState).toBe(1)
+        } finally {
+            delete g.addEventListener
+            delete g.removeEventListener
+        }
+    })
+
+    it("still ends the socket's calls' wait and redials on the channel's own close — a dead Worker reports, not stays silent", async () => {
+        const read = call<string[]>('perspective.all', {}, { timeoutMs: 120_000 })
+        socket(0).open()
+        // The Worker's `dead` closes every socket 1011: the end the probe never had to find.
+        socket(0).drop(1011, 'web executor panicked: x')
+        await jest.advanceTimersByTimeAsync(500)
+        expect(TestSocket.instances).toHaveLength(2)
+        socket(1).open()
+        socket(1).reply({ id: socket(1).sent.find(m => m.type === 'perspective.all')!.id, result: ['p'] })
+        await expect(read).resolves.toEqual(['p'])
+    })
+})
+
 describe('ApiClient checkConnection', () => {
     // A network switch the platform says nothing about (no `online`): the
     // socket stays OPEN and silent. Something else noticed (ICE went
