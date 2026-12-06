@@ -28,25 +28,19 @@ Rules:
 
 ## Link verdicts on wasm32 (`identity.rs`)
 
-Every signer's log is `SignerLog::Unknown` (the tab holds no key map), and `verdict::judge`
-decides the rest:
+Every signer's log is `SignerLog::Unknown` (the tab holds no key map):
 
 | Link | Verdict |
 |---|---|
 | bad, empty or non-hex signature; author not a `did:key` | `invalid:badSignature` (as native) |
-| good signature, no anchor, any signer or path (`check_signed`, `_entered`, `_import`, `_own`, an `addLinkExpression` or a sync's links) | `valid`, `person: None` — as `judge` rules a link whose log is not fetched; a `did:key` can have no log at all |
-| good signature, with anchor | `cantCheck`, permanently: the log that lists the key cannot be read |
+| good signature, no anchor, signed by one of this executor's agents in the write call (`check_signed_own`) | `valid`, `person: None` |
+| good signature, no anchor, any other signer or path (`check_signed`, `_entered`, `_import`, an `addLinkExpression` or import of a link signed elsewhere) | `cantCheck`, as native import judges a signer whose log it does not hold |
+| good signature, with anchor | `cantCheck`, permanently |
 
-A link a previous web executor stored `cantCheck` heals on the next start: the store is
-rebuilt from the SQLite link rows on every boot (`link_rows::restore`), which keeps no
-verdict and judges every proof again — the periodic re-check that would revisit it natively
-runs inside the identity service, which never starts on wasm32.
-
-**Merge condition for the language work:** revocation is not enforced in the tab. An
-unanchored `did:key` link counts with no revocation check (as native judges it while the
-signer's log is not fetched), and an anchored link never counts. Before a neighbourhood
-syncs anchored (`did:scid`-signed) data into a web executor, fetch signer logs from the
-identity store, so that those links can count.
+**Merge condition for the language work:** revocation is not enforced in the tab. A link
+from another signer never counts (`cantCheck`), anchored links never count, and a link the
+tab's own agent signs counts with no revocation check. Before a neighbourhood syncs into a web
+executor, fetch signer logs from the identity store, so that peers' links can count.
 - A copied helper says which native function it copies; keep the two the same.
 
 Check: `bash scripts/web-executor/check.sh` (from the repo root).
