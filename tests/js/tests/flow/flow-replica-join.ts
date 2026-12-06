@@ -28,18 +28,18 @@
  *  - `to: "Mid"` is therefore not "Begin is in the bookkeeping". The test
  *    waits until `flowFired` lists Begin for this instance and Bob's
  *    definition names Ready, Mid and Done and the Mid → Done transition,
- *    and only then lets Alice settle Finish. Before reading history it
- *    waits until the listener has Begin's ordinary event whenever one is
- *    still owed. A catch-up at Ready always owes it. A catch-up at Mid owes
- *    it once a step back to Ready has been delivered, and may owe it while
- *    the pass that marked Begin is still between the write and the publish.
- *    A Mid catch-up that marked Begin itself publishes nothing; a flushed
- *    listener that stays quiet is that case. `flowFired` takes the instance
- *    URIs and returns one
- *    `{ instance, fired }` entry each; `fired` is the marked proposal URIs. An
- *    ordinary event in that wait may report Begin (and, if the recorded
- *    state has to move back to Ready first, one event with no proposals).
- *    It may not report any other proposal.
+ *    and only then lets Alice settle Finish. `flowFired` takes the instance
+ *    URIs and returns one `{ instance, fired }` entry each; `fired` is the
+ *    marked proposal URIs. A pass writes those marks before it publishes, so
+ *    the list can name Begin while the ordinary event is still in flight.
+ *    The history is read only once Finish has arrived on the same listener.
+ *    Passes on one perspective take one lock and publish before releasing
+ *    it, and the socket delivers those events in that order, so Finish
+ *    arriving means every earlier event has arrived too. A catch-up that
+ *    marked Begin itself publishes no ordinary event: the listener then
+ *    holds the catch-up and Finish with nothing between them. Otherwise the
+ *    events between them are the ordinary Begin settle, or one step back to
+ *    Ready and then Begin. No other proposal appears there.
  *  - `flowStates()` and `FlowInstance.findAll` then read `Mid` on Bob's side.
  *  - When Alice settles Mid → Done, Bob gets one ordinary event
  *    (`caughtUp: false`, `from: "Mid"`, only the Finish proposal fired).
@@ -66,7 +66,7 @@ import fs from "fs";
 import { v4 as uuidv4 } from "uuid";
 import { TestContext } from "../test-context";
 import { waitUntil } from "../../helpers/index";
-import { pollUntil, sleep } from "../../utils/utils";
+import { pollUntil } from "../../utils/utils";
 import { LinkLangConfig, holochainLinkLang, publishLinkLanguage } from "../../utils/linkLangConfig";
 
 const DIFF_SYNC_OFFICIAL = fs.readFileSync("./scripts/perspective-diff-sync-hash").toString();
@@ -200,49 +200,54 @@ export default function flowReplicaJoinTests(
         );
         expect(bobView[0].currentStateName, "findAll reads the caught-up state").to.equal("Mid");
 
-        // The mark is written before its event is published, so `flowFired`
-        // can list Begin while the listener still lacks the event. Ready
-        // always publishes that event on a later pass. Mid publishes it when
-        // the catch-up did not mark it, sometimes after a step back to Ready,
-        // and publishes nothing when the catch-up marked it.
-        const beginDelivered = () =>
-          forInstance()
-            .slice(1)
-            .some((e) => (e.firedProposals ?? []).includes(begin.proposalUri));
-        const stepBackWithoutBegin = () =>
-          forInstance()
-            .slice(1)
-            .some((e) => e.to === "Ready") && !beginDelivered();
-        const quietHoldMs = 1_000;
-        const holdDeadline = Date.now() + quietHoldMs;
-        while (!beginDelivered()) {
-          await bob.agent.me();
-          if (beginDelivered()) break;
-          if (first.to === "Ready" || stepBackWithoutBegin()) {
-            await pollUntil(() => beginDelivered(), {
-              timeoutMs: 180_000,
-              intervalMs: 100,
-              label: "Bob's ordinary event that fires Begin",
-            });
-            break;
-          }
-          if (Date.now() >= holdDeadline) break;
-          await sleep(100);
-        }
+        // ── A new settle is an ordinary event for Bob ───────────────────────
+        // `flowFired` can list Begin before its event is published: the pass
+        // writes the mark, then awaits the publish. A second of silence is
+        // not that event failing to exist. Finish is the barrier. Passes on
+        // one perspective hold one lock across the write and the publish, and
+        // the socket delivers those events in that order, so once Finish is
+        // in the listener every earlier event is too. The events between the
+        // catch-up and Finish are then the whole replay: nothing (the
+        // catch-up marked Begin), the ordinary Begin settle, or a step back
+        // to Ready and then Begin.
+        const finish = await inst.proposeTransition("Done");
+        expect(finish.outcomes.map((o) => o.toState)).to.deep.equal(["Done"]);
+        await pollUntil(
+          () =>
+            forInstance().some((e) =>
+              (e.firedProposals ?? []).includes(finish.proposalUri),
+            ),
+          { timeoutMs: 180_000, intervalMs: 100, label: "Bob's event for Mid → Done" },
+        );
 
         const history = forInstance();
         expect(history[0], "the catch-up stays the first event").to.deep.equal(first);
-        const afterCatchUp = history.slice(1);
+        const finishAt = history.findIndex((e) =>
+          (e.firedProposals ?? []).includes(finish.proposalUri),
+        );
+        expect(finishAt, "Finish is the last event, so nothing after it is unchecked").to.equal(
+          history.length - 1,
+        );
+        expect(history[finishAt]).to.deep.equal({
+          perspectiveUuid: bobP.uuid,
+          agentDid: bobDid,
+          instance: inst.uri,
+          from: "Mid",
+          to: "Done",
+          firedProposals: [finish.proposalUri],
+          caughtUp: false,
+        });
+        const between = history.slice(1, finishAt);
         expect(
-          afterCatchUp.every((e) => e.caughtUp === false),
+          between.every((e) => e.caughtUp === false),
           "events after the catch-up are ordinary",
         ).to.equal(true);
-        if (afterCatchUp.length === 0) {
+        if (between.length === 0) {
           expect(history, "Begin was marked during the catch-up, so nothing was replayed").to.have.lengthOf(
-            1,
+            2,
           );
-        } else if (afterCatchUp.length === 1) {
-          expect(afterCatchUp[0], "the historical Begin settles as an ordinary event").to.deep.equal({
+        } else if (between.length === 1) {
+          expect(between[0], "the historical Begin settles as an ordinary event").to.deep.equal({
             perspectiveUuid: bobP.uuid,
             agentDid: bobDid,
             instance: inst.uri,
@@ -253,39 +258,13 @@ export default function flowReplicaJoinTests(
           });
         } else {
           expect(
-            afterCatchUp.map((e) => [e.from, e.to, e.firedProposals, e.caughtUp]),
+            between.map((e) => [e.from, e.to, e.firedProposals, e.caughtUp]),
             "a partial definition may step back to Ready, then Begin settles",
           ).to.deep.equal([
             [first.to, "Ready", [], false],
             ["Ready", "Mid", [begin.proposalUri], false],
           ]);
         }
-
-        // ── A new settle is an ordinary event for Bob ───────────────────────
-        // Begin's event can arrive after a snapshot of the listener, and a
-        // catch-up at Mid may publish no Begin event at all, so the index of
-        // "the next event" is not Finish. Match the event that fired it.
-        const finish = await inst.proposeTransition("Done");
-        expect(finish.outcomes.map((o) => o.toState)).to.deep.equal(["Done"]);
-        await pollUntil(
-          () =>
-            forInstance().some((e) =>
-              (e.firedProposals ?? []).includes(finish.proposalUri),
-            ),
-          { timeoutMs: 180_000, intervalMs: 100, label: "Bob's event for Mid → Done" },
-        );
-        const finishEvent = forInstance().find((e) =>
-          (e.firedProposals ?? []).includes(finish.proposalUri),
-        );
-        expect(finishEvent).to.deep.equal({
-          perspectiveUuid: bobP.uuid,
-          agentDid: bobDid,
-          instance: inst.uri,
-          from: "Mid",
-          to: "Done",
-          firedProposals: [finish.proposalUri],
-          caughtUp: false,
-        });
         expect((await bobP.flowStates([inst.uri]))[0].currentState).to.equal("Done");
 
         release();
