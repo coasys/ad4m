@@ -27,8 +27,10 @@
  *    deliver the history in one diff or in several.
  *  - `to: "Mid"` is therefore not "Begin is in the bookkeeping". The test
  *    waits until `flowFired` lists Begin for this instance and Bob's
- *    definition names Ready, Mid and Done, and only then lets Alice settle
- *    Finish. `flowFired` takes the instance URIs and returns one
+ *    definition names Ready, Mid and Done and the Mid → Done transition,
+ *    and only then lets Alice settle Finish. When the catch-up landed at
+ *    Ready, it also waits for the ordinary event that fires Begin before
+ *    reading history. `flowFired` takes the instance URIs and returns one
  *    `{ instance, fired }` entry each; `fired` is the marked proposal URIs. An
  *    ordinary event in that wait may report Begin (and, if the recorded
  *    state has to move back to Ready first, one event with no proposals).
@@ -151,28 +153,30 @@ export default function flowReplicaJoinTests(
         });
         // `to === "Mid"` does not mean Begin was marked. Wait until it is,
         // and until Bob can see every state, before Alice settles Finish.
-        await waitUntil(
+        await pollUntil(
           async () => {
-            try {
-              const fired =
-                (await bobP.flowFired([inst.uri])).find((e) => e.instance === inst.uri)?.fired ??
-                [];
-              const def = await bobP.getFlow("JoinCatchUpFlow");
-              const names = new Set((def?.states ?? []).map((s) => s.name));
-              const state = (await bobP.flowStates([inst.uri]))[0]?.currentState;
-              return (
-                fired.includes(begin.proposalUri) &&
-                names.has("Ready") &&
-                names.has("Mid") &&
-                names.has("Done") &&
-                state === "Mid"
-              );
-            } catch {
-              return false; // the definition may still be arriving
-            }
+            const fired =
+              (await bobP.flowFired([inst.uri])).find((e) => e.instance === inst.uri)?.fired ??
+              [];
+            const def = await bobP.getFlow("JoinCatchUpFlow");
+            const names = new Set((def?.states ?? []).map((s) => s.name));
+            const state = (await bobP.flowStates([inst.uri]))[0]?.currentState;
+            return (
+              fired.includes(begin.proposalUri) &&
+              names.has("Ready") &&
+              names.has("Mid") &&
+              names.has("Done") &&
+              (def?.transitions ?? []).some(
+                (t) => t.fromState === "Mid" && t.toState === "Done",
+              ) &&
+              state === "Mid"
+            );
           },
-          180_000,
-          "Bob has marked Begin and holds the whole definition at Mid",
+          {
+            timeoutMs: 180_000,
+            intervalMs: 100,
+            label: "Bob has marked Begin and holds the whole definition at Mid",
+          },
         );
 
         const states = await bobP.flowStates([inst.uri]);
@@ -190,6 +194,25 @@ export default function flowReplicaJoinTests(
           { timeoutMs: 90_000, intervalMs: 2_000, label: "Bob's findAll sees Alice's run" },
         );
         expect(bobView[0].currentStateName, "findAll reads the caught-up state").to.equal("Mid");
+
+        // A catch-up at Ready marks Begin on a later pass, and that pass
+        // publishes the ordinary event after `flowFired` can already see the
+        // mark. Read the history only once that event is in the listener.
+        // A catch-up at Mid may have marked Begin itself and then publishes
+        // no Begin event, so there is nothing to wait for.
+        if (first.to === "Ready") {
+          await pollUntil(
+            () =>
+              forInstance().some((e) =>
+                (e.firedProposals ?? []).includes(begin.proposalUri),
+              ),
+            {
+              timeoutMs: 180_000,
+              intervalMs: 100,
+              label: "Bob's ordinary event that fires Begin",
+            },
+          );
+        }
 
         const history = forInstance();
         expect(history[0], "the catch-up stays the first event").to.deep.equal(first);
@@ -223,15 +246,22 @@ export default function flowReplicaJoinTests(
         }
 
         // ── A new settle is an ordinary event for Bob ───────────────────────
-        const historyCount = forInstance().length;
+        // Begin's event can arrive after a snapshot of the listener, and a
+        // catch-up at Mid may publish no Begin event at all, so the index of
+        // "the next event" is not Finish. Match the event that fired it.
         const finish = await inst.proposeTransition("Done");
         expect(finish.outcomes.map((o) => o.toState)).to.deep.equal(["Done"]);
-        await waitUntil(
-          () => forInstance().length > historyCount,
-          180_000,
-          "Bob's event for Mid → Done",
+        await pollUntil(
+          () =>
+            forInstance().some((e) =>
+              (e.firedProposals ?? []).includes(finish.proposalUri),
+            ),
+          { timeoutMs: 180_000, intervalMs: 100, label: "Bob's event for Mid → Done" },
         );
-        expect(forInstance()[historyCount]).to.deep.equal({
+        const finishEvent = forInstance().find((e) =>
+          (e.firedProposals ?? []).includes(finish.proposalUri),
+        );
+        expect(finishEvent).to.deep.equal({
           perspectiveUuid: bobP.uuid,
           agentDid: bobDid,
           instance: inst.uri,
