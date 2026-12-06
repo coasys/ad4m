@@ -235,7 +235,7 @@ test('boot progress reaches the leading tab while its Worker still boots', async
   a.close();
 });
 
-test("the early ops reach this tab's booting Worker before it leads; others wait for a leader", async () => {
+test("the early ops reach this tab's booting Worker before it leads; others wait there for ready", async () => {
   const n = names();
   let finish;
   const gate = new Promise((resolve) => { finish = resolve; });
@@ -245,7 +245,10 @@ test("the early ops reach this tab's booting Worker before it leads; others wait
     host = new WorkerHost((message) => queueMicrotask(() => {
       if (message.op !== 'call') return;
       calls.push(message.call);
-      host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call } });
+      // As worker.ts: only the early ops answer before ready.
+      const reply = () => host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call } });
+      if (['agent.peek', 'executor.status', 'log.tail'].includes(message.call)) reply();
+      else gate.then(reply);
     }));
     attach(host);
     await gate;
@@ -259,10 +262,71 @@ test("the early ops reach this tab's booting Worker before it leads; others wait
   let storage = false;
   void a.call('storage.status').then(() => { storage = true; }, () => {});
   await tick(30);
-  if (storage || calls.includes('storage.status')) fail('storage.status skipped the boot');
+  if (storage) fail('storage.status skipped the boot');
+  if (!calls.includes('storage.status')) fail('storage.status did not reach this tab\'s own Worker');
   if (a.role !== 'follower') fail(`A is ${a.role}`);
   finish();
   await within(2000, a.leading, 'leader A');
+  await tick(10);
+  if (!storage) fail('storage.status was not answered after the boot');
+  a.close();
+});
+
+test('an early op called right after startTab, before the lock grant, is answered by the booting Worker', async () => {
+  const n = names();
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    let host;
+    host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op === 'call') host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call } });
+    }));
+    attach(host);
+    await gate;
+    return { host, stop: () => host.shutDown() };
+  } });
+  // No tick: the grant has not landed, so nothing boots and no leader announced yet.
+  const flushed = a.call('files.flush');
+  const reply = await within(500, a.call('agent.peek'), 'agent.peek before the lock grant');
+  if (reply.call !== 'agent.peek') fail(`agent.peek answered ${JSON.stringify(reply)}`);
+  if (a.role !== 'follower') fail(`A is ${a.role}: the peek waited for boot`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  // A non-early op from before the grant ran on this tab's Worker, not rejected at the lead.
+  const flush = await within(500, flushed, 'files.flush from before the lock grant');
+  if (flush.call !== 'files.flush') fail(`files.flush answered ${JSON.stringify(flush)}`);
+  a.close();
+});
+
+test('a socket opened right after startTab moves to the booting Worker, unclosed, with its frames', async () => {
+  const n = names();
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    let host;
+    host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op === 'boot') gate.then(() => host.receive({ op: 'ready' }));
+      if (message.op === 'send') host.receive({ op: 'frame', cid: message.cid, text: `own:${message.text}` });
+    }));
+    attach(host);
+    host.boot();
+    await host.ready;
+    return { host, stop: () => host.shutDown() };
+  } });
+  // No tick: the socket opens on the relay, before the lock grant.
+  const socket = new a.WorkerSocket('ws://ad4m');
+  const frames = [];
+  let closed = null;
+  socket.addEventListener('message', (e) => frames.push(e.data));
+  socket.addEventListener('close', (e) => { closed = e.code; });
+  socket.addEventListener('open', () => socket.send('early'));
+  await tick(30);
+  if (a.role !== 'follower') fail(`A is ${a.role} before its boot finished`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  await tick(30);
+  if (closed !== null) fail(`the early socket closed ${closed}`);
+  if (frames.join() !== 'own:early') fail(`frames ${frames.join()}`);
   a.close();
 });
 
