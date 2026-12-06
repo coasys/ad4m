@@ -714,14 +714,103 @@ test("the Worker's stop quiesces writers, then flushes", async () => {
   handler({ op: 'connect', cid: 1 });
   handler({ op: 'send', cid: 1, text: '{"id":"w1"}' });
   const stopping = served.stop('the leader tab was taken over');
-  // After the stop began: no new frame, no new op.
+  // After the stop began: no new frame, no new op; a flush joins the stop's own.
   handler({ op: 'send', cid: 1, text: '{"id":"w2"}' });
   handler({ op: 'call', id: 9, call: 'files.flush', args: {} });
+  handler({ op: 'call', id: 10, call: 'storage.status', args: {} });
   await within(3000, stopping, 'the stop');
   if (flushedAt !== 1) fail(`flush saw ${flushedAt} commits, want 1 (the in-flight write, not the late one)`);
   if (committed !== 1) fail(`${committed} commits: a frame after the stop ran`);
-  const refused = replies.find((r) => r.id === 9);
+  if (events.filter((e) => e === 'flush').length !== 1) fail(`${events.filter((e) => e === 'flush').length} flushes, want the one shared`);
+  const joined = replies.find((r) => r.id === 9);
+  if (!joined?.ok) fail(`files.flush during the stop: ${JSON.stringify(joined)}`);
+  const refused = replies.find((r) => r.id === 10);
   if (!refused || refused.ok) fail(`a worker op after the stop: ${JSON.stringify(refused)}`);
+});
+
+// A takeover's stepdown (the Worker's own stop) and the demoted page's planned stop run at
+// once: the page's `files.flush` and `worker.close` join the one stop, so the page terminates
+// the Worker only after the drain and the final flush, never in the middle.
+test('a stepdown stop and the page\'s planned stop share one stop; terminate waits for the flush', async () => {
+  const { serveCore } = await import(path.join(root, 'web-executor/js/worker.ts'));
+  const { plannedStop } = await import(path.join(root, 'web-executor/js/stop.ts'));
+  const log = [];
+  const core = {
+    on_panic: () => {},
+    boot: () => {},
+    flush_database: async () => { log.push('flush:start'); await tick(100); log.push('flush:end'); },
+    connect: (onFrame, onClosed) => ({
+      send: () => true,
+      // The connection's in-flight call answers 100 ms after the close: the drain takes time.
+      close: () => { setTimeout(() => { log.push('drained'); onClosed(); }, 100); },
+    }),
+    register_language_host: () => {},
+    register_language_loader: () => {},
+    register_boot_progress: () => {},
+  };
+  let handler;
+  let host;
+  host = new WorkerHost((message) => queueMicrotask(() => handler(message)));
+  const served = serveCore(core, {
+    post: (message) => queueMicrotask(() => host.receive(message)),
+    listen: (h) => { handler = h; },
+  }, undefined, () => {});
+  host.boot();
+  await within(2000, host.ready, 'boot');
+  host._open({ deliver: () => {}, ended: () => {} });
+  await tick(10);
+  const stepdown = served.stop('the leader tab was taken over');
+  await tick(0);
+  const page = plannedStop(host, () => { log.push('terminate'); });
+  await within(3000, Promise.all([stepdown, page.catch((e) => log.push(`page:${e.message}`))]), 'both stops');
+  const order = log.join(',');
+  if (order.indexOf('terminate') < order.indexOf('flush:end')) fail(`terminated before the flush ended: ${order}`);
+  if (log.filter((e) => e === 'flush:start').length !== 1) fail(`more than one final flush: ${order}`);
+  if (log.some((e) => e.startsWith('page:'))) fail(`the page's stop failed: ${order}`);
+});
+
+// A writer still running past QUIESCE_MS: the flush goes ahead, but that writer never reports
+// success (it may commit after the snapshot): its op replies an error, its frames are dropped
+// and its connection closes.
+test('a quiesce timeout fences the writers still running: no success reported after the flush', async () => {
+  const { serveCore, QUIESCE_MS } = await import(path.join(root, 'web-executor/js/worker.ts'));
+  const posted = [];
+  let release;
+  const stuck = new Promise((resolve) => { release = resolve; });
+  let onFrameOf;
+  const core = {
+    on_panic: () => {},
+    boot: () => {},
+    flush_database: async () => { posted.push({ op: 'flush' }); },
+    connect: (onFrame) => { onFrameOf = onFrame; return { send: () => true, close: () => {} }; },
+    // A worker op that waits on a language callback past the stop.
+    attach_link_language: () => stuck,
+    register_language_host: () => {},
+    register_language_loader: () => {},
+    register_boot_progress: () => {},
+  };
+  let handler;
+  const served = serveCore(core, {
+    post: (message) => posted.push(message),
+    listen: (h) => { handler = h; },
+  }, undefined, () => {});
+  handler({ op: 'boot', config: '{}' });
+  await untilTrue(() => posted.some((m) => m.op === 'ready'), 2000, 'boot');
+  // A worker op stuck on a language callback, and a connection whose call never answers.
+  handler({ op: 'connect', cid: 3 });
+  handler({ op: 'call', id: 21, call: 'linkLanguage.attach', args: { perspectiveUuid: 'p', languageAddress: 'l' } });
+  await tick(10);
+  const stopping = served.stop('stop');
+  await within(QUIESCE_MS + 2000, stopping, 'the stop');
+  const flushAt = posted.findIndex((m) => m.op === 'flush');
+  if (flushAt < 0) fail('no flush after the timeout');
+  if (!posted.some((m) => m.op === 'closed' && m.cid === 3)) fail('the stuck connection was not closed');
+  onFrameOf('{"id":"late","result":"ok"}');
+  release();
+  await tick(20);
+  if (posted.slice(flushAt).some((m) => m.op === 'frame')) fail('a frame after the fence went out');
+  const late = posted.find((m) => m.op === 'reply' && m.id === 21);
+  if (late?.ok) fail(`the fenced op reported success: ${JSON.stringify(late)}`);
 });
 
 // The browser entry's stop (browser.ts), on a fake `Worker` global: a planned stop flushes the
