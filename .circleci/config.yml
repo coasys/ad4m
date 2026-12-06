@@ -1157,7 +1157,8 @@ jobs:
           command: cd ./tests/js && pnpm run test-ai-wind-tunnel-unit
       - run:
           # The nightly performance history's tools (scripts/perf/) and the SFU
-          # wind tunnel's metric extraction (tests/js/helpers/sfu/perf.ts).
+          # wind tunnel's metric extraction (tests/js/helpers/sfu/perf.ts) and
+          # join helper (tests/js/helpers/sfu/renegotiation.ts).
           name: Perf history unit tests
           command: cd ./tests/js && pnpm run test-perf-unit
 

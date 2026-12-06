@@ -358,7 +358,11 @@ pub struct AcceptJoinParams {
 }
 
 /// `identity.acceptJoin`: the claim is accepted; the next `identity.joinStatus` that reads
-/// `spent` binds the main agent and records the operator.
+/// `spent` binds the main agent and records the operator. One claim is accepted at a time:
+/// 409 `another-accepted` (the message names its offer) while an accepted claim's offer has
+/// not ended at the store, also when the store cannot answer; `identity.cancelJoin` of that
+/// claim lifts it. 409 `already-joined` when the main agent speaks for another identity than
+/// the accepted claim's, through a held claim of the same read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct JoinAccepted {
@@ -633,8 +637,9 @@ pub struct RecordPutParams {
 /// The store's word that it accepted a record write: its head key (`store`, a did:key) over
 /// `{scid, version, envelope, seq, kelHash, time, store}` (domain `coasys:record-receipt`).
 /// `envelope` is the sha2-256 multihash of the signed envelope (with `sig`), `seq` and
-/// `kelHash` the log's head the write was checked against: a reader checks that its log holds
-/// `kelHash` at `seq`, and the record's writer there
+/// `kelHash` the log's head the write was checked against and `time` the store's clock then: a
+/// reader checks that its log holds `kelHash` at `seq`, checks the record's writer there, and
+/// refuses one revoked with `since` at or before `time`
 /// (`ad4m_identity_core::record::open_record`). The executor passes it unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -666,13 +671,46 @@ pub struct StoredRecord {
     pub receipt: RecordReceipt,
 }
 
-/// `identity.recordPut`: the version written and the store's receipt for it.
+/// `identity.recordPut`: the version written, the signature of the stored envelope and the
+/// store's receipt for it. With `sig` the writer of an envelope the executor signed has the
+/// stored envelope, so it can check the receipt against it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordStored {
     #[ts(type = "number")]
     pub version: u64,
+    /// The signed envelope's `sig`: the device key's for an envelope sent with none, else
+    /// the one sent.
+    pub sig: String,
     pub receipt: RecordReceipt,
+}
+
+/// `identity.unwrapRecordKey` params: this executor's entry of a record's `wrapped`.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct UnwrapRecordKeyParams {
+    pub wrapped: String,
+}
+
+/// `identity.unwrapRecordKey`: the record key of one version of the private record, for the
+/// app on this machine that opens the record. Wiped when dropped; `Debug` without the key.
+#[derive(PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordKey {
+    /// 32 bytes, base58btc.
+    pub key: String,
+}
+
+impl Drop for RecordKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
+}
+
+impl std::fmt::Debug for RecordKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordKey").finish_non_exhaustive()
+    }
 }
 
 /// What a device asks in the request box.

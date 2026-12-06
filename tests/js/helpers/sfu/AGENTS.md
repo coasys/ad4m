@@ -10,6 +10,15 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
+- **A scenario attaches its renegotiation wire before the join.** The SFU
+  publishes a joining peer's first offer as soon as it processes
+  `sfu.callJoin` and sends it again only 10 s later, so a wire attached after
+  the join leaves the peer without media for most of a media window. Join
+  with `joinWithRenegotiation` (`renegotiation.ts`; `clusterJoinNode` in
+  `users.ts` builds its node argument): it attaches the wire, follows cascade
+  redirects to `redirectTargets`, and holds offers until the join answer is
+  applied. `tests/sfu-renegotiation.unit.test.ts` (`pnpm run test-perf-unit`)
+  pins it.
 - **Browser suite (`tests/js/tests/sfu-browsers.test.ts`, helpers in
   `tests/js/helpers/sfu/browser/`).** Each user calls from its own
   Playwright browser context, loading `core/lib/index.js` from a loopback
@@ -453,6 +462,13 @@ connected pair renegotiates only for an ICE restart (a network change) or for a
 section `replaceTrack` has to add; the offerer's sweep resends such an offer
 while it stays unanswered. T20 pins that with a lost ICE restart offer, which
 it causes through `onNetworkChange`.
+
+Mesh codecs: the two browsers negotiate with each other. Before the mesh
+applies a peer's description, it removes `max-fs` and `max-fr` from the VP9
+lines (`core/src/neighbourhood/meshSdp.ts`). Firefox adds them, and WebKit on
+GStreamer creates no VP9 encoder for a format that has them: it negotiates VP9
+and sends no video. WebKit moves to VP9 when its VP8 encoder fails mid-call
+(`Failed to encode frame`, seen under CPU load).
 
 Mesh presence (`core/src/neighbourhood/Session.ts`): each device in a mesh
 call puts two links into its agent's one online status, once, at join: a
