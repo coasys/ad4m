@@ -12,6 +12,7 @@ pub mod billing;
 pub mod call_diag;
 pub mod config;
 pub mod config_file;
+pub mod content_hash;
 pub mod db;
 pub mod db_backend;
 mod events;
@@ -21,6 +22,7 @@ pub mod log_files;
 pub mod log_filter;
 pub mod logging;
 pub mod metrics;
+pub mod neighbourhoods;
 pub mod perspectives;
 pub mod presence;
 // Public on wasm32 so web-executor-link-test can call the stub. Native keeps this private.

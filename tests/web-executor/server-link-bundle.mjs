@@ -36,9 +36,15 @@ const hostPlugin = {
   name: 'ad4m-host',
   setup(build) {
     build.onResolve({ filter: /^ad4m:host$/ }, () => ({ path: SHIM }));
-    // @noble/hashes 1.8's exports map has no "./esm/crypto.js", which its own
-    // code imports as "@noble/hashes/crypto". Resolve it by hand: the package
-    // directory comes from node resolution, not esbuild's exports map.
+  },
+};
+
+// @noble/hashes 1.8's exports map has no "./esm/crypto.js", which its own
+// code imports as "@noble/hashes/crypto". Resolve it by hand: the package
+// directory comes from node resolution, not esbuild's exports map.
+const nobleHashesPlugin = {
+  name: 'noble-hashes-crypto',
+  setup(build) {
     build.onResolve({ filter: /^@noble\/hashes\/crypto$/ }, (args) => {
       try {
         const req = createRequire(join(args.resolveDir, 'index.js'));
@@ -84,11 +90,21 @@ const templatePlugin = (values) => ({
 });
 
 /**
- * Builds the bundle; resolves to `{ bundleUrl, path }` of a file under the
- * OS temp dir. `hostKey` is the key `ad4m-host-shim.mjs` looks its host up
- * under — default the language's address, as `localLanguage.load` does.
+ * Builds the bundle; resolves to `{ bundleUrl, path, source }` of a file
+ * under the OS temp dir. `hostKey` is the key `ad4m-host-shim.mjs` looks
+ * its host up under — default the language's address, as
+ * `localLanguage.load` does.
+ *
+ * `keepHostExternal: true` instead builds the *fetched* source shape: no
+ * shim inlined and no host key baked — the bundle keeps its bare
+ * `import … from "ad4m:host"` specifier, which the Worker's install loader
+ * rewrites to its own shim keyed under the language's address. That is
+ * the source an install-by-address serves: the same bytes go into the
+ * language store and the address hashes over them.
  */
-export async function buildServerLinkBundle({ serverUrl, roomId, hostKey, outDir }) {
+export async function buildServerLinkBundle({
+  serverUrl, roomId, hostKey, outDir, keepHostExternal = false,
+}) {
   const dir = outDir ?? (await mkdtemp(join(tmpdir(), 'ad4m-sll-bundle-')));
   const path = join(dir, `server-link-language-${hostKey ?? roomId}.mjs`);
   await esbuild.build({
@@ -99,12 +115,18 @@ export async function buildServerLinkBundle({ serverUrl, roomId, hostKey, outDir
     target: 'es2022',
     outfile: path,
     logLevel: 'warning',
-    plugins: [hostPlugin, templatePlugin({ SERVER_URL: serverUrl, UID: roomId })],
-    define: {
+    plugins: [
+      nobleHashesPlugin,
+      ...(keepHostExternal ? [] : [hostPlugin]),
+      templatePlugin({ SERVER_URL: serverUrl, UID: roomId }),
+    ],
+    external: keepHostExternal ? ['ad4m:host'] : [],
+    define: keepHostExternal ? {} : {
       __AD4M_HOST_KEY__: JSON.stringify(hostKey ?? roomId),
     },
   });
-  return { bundleUrl: pathToFileURL(path).href, path };
+  const source = await readFile(path, 'utf8');
+  return { bundleUrl: pathToFileURL(path).href, path, source };
 }
 
 /**

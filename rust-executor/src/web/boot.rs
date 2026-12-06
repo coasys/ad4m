@@ -34,9 +34,67 @@ const VIRTUAL_APP_PATH: &str = "/ad4m-web";
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BootConfig {
-    /// `true` for an executor that loads only the language language (no effect yet: there are
-    /// no system languages in the web executor).
+    /// `true` for an executor that loads only the language language.
     pub language_language_only: Option<bool>,
+    /// The network seed the system languages and trusted authors come from.
+    /// Same keys as the native `BootstrapSeed` file, plus `languageSettings`:
+    /// the per-language settings the `languageSettings()` host call answers
+    /// (`{"storagePath": "<dir>"}` gives a store language its shared dir).
+    #[serde(default)]
+    pub seed: Option<BootSeed>,
+}
+
+/// `BootConfig.seed`: a `BootstrapSeed` (runtime_service/mod.rs) with the
+/// web executor's own extra `languageSettings`. Fields the web executor
+/// does not read (`identityStore`) pass through unprocessed — a seed for a
+/// native network stays readable.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootSeed {
+    /// The language-language's bundle source: the seed's trust root,
+    /// evaluated directly at system-language load — never fetched.
+    #[serde(default)]
+    pub language_language_bundle: String,
+    /// The system language addresses the seed pins: installed through the
+    /// language language and verified by hash against these addresses
+    /// (the pin), whatever their meta's author says.
+    #[serde(default)]
+    pub agent_language: Option<String>,
+    #[serde(default)]
+    pub neighbourhood_language: Option<String>,
+    #[serde(default)]
+    pub perspective_language: Option<String>,
+    /// DIDs whose signed language meta admits an install, beside the
+    /// executor's own agent and the database's trusted list.
+    #[serde(default)]
+    pub trusted_agents: Vec<String>,
+    /// Language addresses whose install skips the meta check: the pin is
+    /// the content hash the address names.
+    #[serde(default)]
+    pub known_link_languages: Vec<String>,
+    #[serde(default)]
+    pub direct_message_language: String,
+    /// Per-language settings by address, as `languageSettings()` answers
+    /// them (a JSON object, e.g. `{"storagePath": "<dir>"}`).
+    #[serde(default)]
+    pub language_settings: std::collections::HashMap<String, serde_json::Value>,
+}
+
+thread_local! {
+    /// The seed the booted executor runs with, once `boot` stores it.
+    static SEED: RefCell<Option<BootSeed>> = const { RefCell::new(None) };
+}
+
+/// The boot config's seed, once `boot` ran: `None` before boot or for a
+/// boot without one (no system languages, no store, no install).
+pub(crate) fn seed() -> Option<BootSeed> {
+    SEED.with(|seed| seed.borrow().clone())
+}
+
+/// One language's settings as `languageSettings()` answers them: the
+/// seed's `languageSettings[address]`, `null` otherwise.
+pub(crate) fn language_settings(address: &str) -> Option<serde_json::Value> {
+    seed().and_then(|seed| seed.language_settings.get(address).cloned())
 }
 
 struct Core {
@@ -85,6 +143,14 @@ pub fn boot(config_json: &str) -> Result<(), String> {
         operator: Arc::new(operator),
     };
     CORE.with(|slot| *slot.borrow_mut() = Some(Rc::new(core)));
+    SEED.with(|slot| *slot.borrow_mut() = boot_config.seed);
+    // The system languages load on the event loop: the language language
+    // out of the seed bundle, then the seed's other addresses through it.
+    // Its first poll runs after the caller's synchronous wiring (the host
+    // channel and the page's loader register first); `agent.generate`
+    // waits on the same record, and a `language.get` before the load
+    // completes waits too rather than racing it.
+    crate::language_host::install::start_system_languages();
     Ok(())
 }
 
