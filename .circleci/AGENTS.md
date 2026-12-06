@@ -26,6 +26,25 @@ The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
 the first also checks that every skip-list entry matches a tracked file and none
 matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
+## Resource classes
+
+The anchor `host_class` under `references` in `config.yml` is `coasys/marvin-host`.
+A job that must run on marvin sets `resource_class: *host_class`.
+
+| Class | Runners | Jobs |
+|---|---|---|
+| `coasys/marvin` | marvin and miguel | `rust-tests-timing`, `integration-tests-sfu`, `agent-scale`, `link-scale` |
+| `coasys/marvin-host` | marvin only | `build`, `clippy`, `rust-tests`, `rust-client-tests`, `integration-tests-sfu-e2e`, `integration-tests-sfu-browsers`, `integration-tests-sfu-capacity`, `llm-e2e`, `integration-tests-agent-harness`, `coasys-spaces`, `feed-scale` |
+| `coasys/marvin-light` | marvin only | the other jobs: the integration suites, `integration-tests-cli`, `publish-executor`, `fmt`, `js-unit-tests`, `plugin-ad4m-tests`, `deploy-scripts` |
+
+`coasys/marvin-host` stays on marvin because those jobs share one disk with `build`, or they need something only that machine has. `build` writes the stash under `CI_ARTIFACT_DIR`: the binaries, `compile-inputs.tar` and `integration-inputs.tar`. `clippy` and `rust-tests` restore `compile-inputs.tar`. `rust-client-tests` and the PR run of `integration-tests-sfu-e2e` restore the binaries (the e2e job also restores `integration-inputs.tar`). The nightly `integration-tests-sfu-e2e-timing` run builds its own binaries; it is the same job, so it uses the same class. The light-pool jobs that call `restore_binaries` or `restore_integration_inputs`, and `publish-executor`, read that same directory, so `coasys/marvin-light` stays on marvin too. `fmt`, `js-unit-tests`, `plugin-ad4m-tests` and `deploy-scripts` do not restore the stash; they stay on that class. A stash is a directory on one host. Setting `CI_ARTIFACT_DIR` on another machine does not show them `build`'s files.
+
+The rest of `coasys/marvin-host` needs this machine. `integration-tests-agent-harness` needs Docker. `integration-tests-sfu-browsers`, `integration-tests-sfu-capacity`, `coasys-spaces` and `feed-scale` install browser libraries with `sudo` and read Playwright's browsers from `/home/marvin/.cache/ms-playwright-debian13`. `feed-scale` stores its artifacts under `/home/marvin/.cache/ad4m-ci/feed-scale/artifacts`. `llm-e2e` and `coasys-spaces` prompt staging's llama-server on `127.0.0.1:12460`. `llm-e2e` embeds with Ollama on `:11434`. `coasys-spaces` and `feed-scale` use the executor `publish-executor` wrote under `EXECUTOR_PUBLISH_DIR` (default `/mnt/hdd/executor-artifacts`) when that file is there, and build one when it is not (`scripts/coasys-spaces.sh`).
+
+`coasys/marvin` is the shared class. Those four jobs build their own binaries (`build_adam`, or `setup_integration_test_environment` with `build_binaries`). They do not restore a stash, call Docker, or use a `/home/marvin` path or a staging service. `integration-tests-sfu`'s f4 scenario calls `sudo -n iptables` and skips when passwordless sudo is missing, so that scenario does not run on miguel. Ports: `rust-tests-timing` binds none (its slow-RPC test uses in-memory channels). `integration-tests-sfu`, `agent-scale` and `link-scale` take ports from the OS (`getFreePorts`; the link server and the throttle proxy listen on port 0). Each of the four has its own serial group in `nightly-llm-e2e`, so two instances of one job do not run at once. Two different jobs can. They do not share a fixed port.
+
+`CI_ARTIFACT_DIR` (that spelling, no extra S) is the stash and the host-wide Deno snapshot cache. Unset, it is `/var/lib/ci-artifacts`. Every stash and restore in `config.yml`, and the executor build in `scripts/coasys-spaces.sh`, uses `${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}`. `rust-executor/scripts/build-deno-snapshot.sh` writes `$CI_ARTIFACT_DIR/deno-snapshot/` when the variable is set, and a cache it cannot write does not fail the build. `.circleci/scripts/should-run-heavy.sh` caches under `$CI_ARTIFACT_DIR/heavy-gate` and skips the cache when that directory is not writable. miguel's runners set `CI_ARTIFACT_DIR=$HOME/ci-artifacts`, because they cannot write `/var/lib/ci-artifacts`.
+
 ## Runner hosts: disk and agent failures
 
 - Every job starts with `fix_workdir`, which first runs `free_disk` (before checkout: a
@@ -46,7 +65,7 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash then; the
   nightly jobs have serial groups for this reason.
 - `integration-tests-agent-harness` needs Docker. A resource class does not provide it:
-  every `coasys/marvin` host that can take the job must have Docker Engine, and each
+  the `coasys/marvin-host` runners that take the job must have Docker Engine, and each
   runner user must reach the daemon without `sudo` (the `docker` group; restart the
   runner service after the change, so the agent gets the group). The job's first step,
   `Check Docker`, fails and names the host and user when this is not so.
@@ -85,7 +104,7 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
 ## Nightly (`nightly-llm-e2e` workflow)
 
-A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
+A pipeline with `run-nightly-llm: true` runs only this workflow. Which class each job uses is under Resource classes.
 The GitHub workflow `.github/workflows/nightly-trigger.yml` starts it every night at
 03:06 UTC (CircleCI's pipeline-run API, `dev`). It needs the secret `CIRCLECI_TOKEN` and the
 variable `CIRCLECI_NIGHTLY_DEFINITION_ID`; without one the run fails and names it. CircleCI's
