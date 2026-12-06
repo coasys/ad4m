@@ -1,7 +1,9 @@
 //! `language.*` on the web executor: `language.get`, the
-//! install-by-address request. The other language methods stay
-//! unregistered — publish, templates, removal and settings writes have no
-//! web path in this slice, so they answer method-not-found as before.
+//! install-by-address request, and `language.applyTemplate`, which templates
+//! a source-only language and publishes it to the language language. The
+//! other language methods stay unregistered — raw publish, removal and
+//! settings writes have no web path in this slice, so they answer
+//! method-not-found as before.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -68,7 +70,31 @@ async fn get_language(params: Value, _ctx: Arc<RequestContext>) -> Result<Value,
     )))
 }
 
+/// `language.applyTemplate`, as `languages_ws.rs::apply_template` runs it on
+/// native, without the DNA step (`language_host::install::
+/// apply_template_and_publish`). The bundle is loaded before the answer, so
+/// the caller's next `neighbourhood.publish` finds it registered.
+async fn apply_template(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: super::types::ApplyTemplateRequest = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let template_map: serde_json::Map<String, Value> = serde_json::from_str(&body.template_data)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid template_data JSON: {}", e)))?;
+    let (address, name) = crate::language_host::install::apply_template_and_publish(
+        &body.source_language_hash,
+        template_map,
+    )
+    .await
+    .map_err(WsRpcError::internal)?;
+    Ok(serde_json::to_value(LanguageRef { address, name })?)
+}
+
 pub fn register_ws_handlers(map: &mut HandlerMap) {
+    map.method::<super::types::ApplyTemplateRequest, LanguageRef>(
+        "language.applyTemplate",
+        apply_template,
+    )
+    .long()
+    .guard(Guard::Cap(LANGUAGE_CREATE_CAPABILITY.clone()));
     map.method::<LanguageAddressParams, LanguageHandle>("language.get", get_language)
         .read()
         .guard(Guard::Cap(LANGUAGE_READ_CAPABILITY.clone()));
