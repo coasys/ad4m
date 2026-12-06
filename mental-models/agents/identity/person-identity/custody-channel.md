@@ -13,6 +13,8 @@ The **custody channel** is the set of calls that the desktop app's **custody ser
 3. Only this session passes the channel's own check (`admit`, 403 `no-custody-channel`): `identity.custodyStatus`, `identity.inboxSealed`, `identity.claimOffer` with `canKeepMaster` and `enc`, `identity.prepareDevice` with `enc`, and `identity.inboxAck` on a channel executor.
 4. The custody `enc` key is an X25519 key other than the wallet's (`wrong-enc`). A claim with it says `canKeepMaster`, so a sender seals the master key to the custody service. The custody service makes a new `enc` key for each link: the log refuses an `enc` that any of its keys has held, an unlinked or revoked one included (K9, `DuplicateKey`). `identity.cosignIncept` refuses nobody on the channel's check: it co-signs an incept that lists this key with the wallet's `enc`, and one with another `enc` only for this session (400 `wrong-enc` for any other caller).
 5. The executor sends `inbox-message` for a message in the joined inbox. The custody service reads the sealed messages, each with the SCID and key id (`identity.inboxSealed`), and removes them (`identity.inboxAck`) ([Device inbox](device-inbox.md)).
+6. With `WithEncKey` (`ad4m-identity-client`), the holder's flows run in the custody service, and the custody `enc` key stays there. `WithEncKey` answers `identity.takeMaster`, `identity.inbox` and `identity.unwrapRecordKey` with that key. It adds the key to `identity.prepareDevice` and to `identity.claimOffer` with `canKeepMaster`, and puts it in the answers of `identity.status` and `identity.custodyStatus`.
+7. When the custody key does not open a record key, `WithEncKey` asks the executor (`identity.unwrapRecordKey`): the log of a device linked without `canKeepMaster` lists the wallet's key ([Private record](private-record.md)).
 
 </details>
 
@@ -22,6 +24,7 @@ The **custody channel** is the set of calls that the desktop app's **custody ser
 - [rust-executor/src/agent/session.rs](../../../../rust-executor/src/agent/session.rs): `Principal::Custody`, `Session::is_custody`.
 - [rust-executor/src/config.rs](../../../../rust-executor/src/config.rs): `read_custody_credential`, `is_custody_credential`, `refuse_custody_channel_without_its_credential`.
 - [rust-executor/src/identity/inbox.rs](../../../../rust-executor/src/identity/inbox.rs): `pull_inbox`, `inbox_sealed`.
+- [ad4m-identity-client/src/enc.rs](../../../../ad4m-identity-client/src/enc.rs): `EncKey`, `WithEncKey`.
 - [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): the specification.
 
 </details>
