@@ -36,6 +36,7 @@ dependencies = [
 name = "ad4m-client"
 version = "0.13.1-staging.25"
 dependencies = [
+ "ad4m-literal",
  "anyhow",
  "chrono",
  "clap",
@@ -65,6 +66,7 @@ dependencies = [
  "ad4m-hash-chain",
  "ad4m-identity-core",
  "ad4m-ldk",
+ "ad4m-literal",
  "aes-gcm",
  "anyhow",
  "arc-swap",
@@ -331,6 +333,15 @@ dependencies = [
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "ad4m-literal"
+version = "0.13.1-staging.24"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "urlencoding",
 ]
 
 [[package]]
