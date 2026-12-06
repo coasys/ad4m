@@ -522,6 +522,18 @@ export class HwcConductor {
                 },
                 entry: this.restoreEntry(record.entry),
             }
+            // Private entries stay off the DHT: the published ops derive from
+            // a Hidden view of the record — CreateEntry is skipped and the
+            // entry-bearing ops carry OpEntry::Hidden, as real Holochain does
+            // (produce_ops_from_record on RecordEntry::Hidden).
+            const et = (restored.signed_action.hashed.content as any)?.data?.entry_type
+            const isPrivate =
+                et === 'CapClaim' ||
+                et === 'CapGrant' ||
+                (et && typeof et === 'object' && et.App?.visibility === 'Private')
+            if (isPrivate) {
+                restored.entry = 'Hidden'
+            }
             for (const op of produceOpsFromRecord(restored as any)) {
                 ops.push({
                     op_data: b64(serializeOpForLinker(op)),
@@ -530,18 +542,35 @@ export class HwcConductor {
             }
         }
         if (ops.length === 0) return
-        const response = await fetch(`${this.linkerUrl}/dht/${dnaB64}/publish`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                ...(this.sessionToken
-                    ? { Authorization: `Bearer ${this.sessionToken}` }
-                    : {}),
-            },
-            body: JSON.stringify({ ops }),
-        })
-        if (!response.ok) {
-            console.warn(`[hwc] publish failed: ${response.status} ${await response.text()}`)
+        // The linker stores ops locally but only pushes them to covering k2
+        // peers; when none exist yet ("No peers available - retry needed") the
+        // client must re-POST. Retry while ops remain queued-but-unpublished.
+        for (let attempt = 0; ; attempt++) {
+            const response = await fetch(`${this.linkerUrl}/dht/${dnaB64}/publish`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(this.sessionToken
+                        ? { Authorization: `Bearer ${this.sessionToken}` }
+                        : {}),
+                },
+                body: JSON.stringify({ ops }),
+            })
+            if (!response.ok) {
+                console.warn(`[hwc] publish failed: ${response.status} ${await response.text()}`)
+                return
+            }
+            const result = await response.json().catch(() => null)
+            if (!result || result.success || result.published >= result.queued || attempt >= 45) {
+                if (result && !result.success) {
+                    console.warn(
+                        `[hwc] publish incomplete after ${attempt + 1} tries: ` +
+                            `queued=${result.queued} published=${result.published} failed=${result.failed}`,
+                    )
+                }
+                return
+            }
+            await new Promise((r) => setTimeout(r, 2000))
         }
     }
 

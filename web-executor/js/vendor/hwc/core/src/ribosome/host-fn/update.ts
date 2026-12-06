@@ -70,7 +70,7 @@ export const update: HostFunctionImpl = (context, inputPtr, inputLen) => {
   const serializableEntryType = buildAppEntryType({
     entry_index: entryDefIndex,
     zome_index: zomeIndex,
-    visibility: "Public",
+    visibility: originalAction.entryType.visibility ?? "Public",
   });
 
   // Build action using type-safe builder (ensures correct field ordering for serialization)

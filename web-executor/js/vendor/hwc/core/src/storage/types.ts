@@ -156,6 +156,7 @@ export type Action = StoredAction;
 export interface AppEntryType {
   zome_id: number;      // Zome index
   entry_index: number;  // Entry def index within zome
+  visibility?: 'Public' | 'Private'; // from the entry def; read-back paths default to Public
 }
 
 /**

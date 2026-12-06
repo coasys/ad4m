@@ -69,6 +69,7 @@ function entryTypeFromStored(
   return buildAppEntryType({
     entry_index: entryType.entry_index,
     zome_index: entryType.zome_id,
+    visibility: entryType.visibility ?? 'Public',
   });
 }
 

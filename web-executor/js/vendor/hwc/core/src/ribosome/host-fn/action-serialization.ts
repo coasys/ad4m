@@ -37,7 +37,7 @@ function toWireEntryType(entryType: AppEntryType | null): EntryType {
     ? buildAppEntryType({
         entry_index: entryType.entry_index,
         zome_index: entryType.zome_id,
-        visibility: 'Public',
+        visibility: entryType.visibility ?? 'Public',
       })
     : 'AgentPubKey';
 }
