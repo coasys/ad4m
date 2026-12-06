@@ -21,7 +21,7 @@ A **link** (`Link`) is a triple of strings, usually URIs: `source`, optional `pr
 - [types/core.rs](../../../rust-executor/src/types/core.rs): `Link` (`validate`, `normalize`), `LinkExpression` (`check_entered`), `DecoratedLinkExpression`, `DecoratedExpressionProof`, `PerspectiveDiff`.
 - [types/domain.rs](../../../rust-executor/src/types/domain.rs): `LinkInput`, `LinkExpressionInput`, `LinkQuery`, `LinkMutations`, `LinkStatus`, `DecoratedPerspectiveDiff`.
 - [agent/mod.rs](../../../rust-executor/src/agent/mod.rs): `create_signed_link`.
-- [languages/literal.rs](../../../rust-executor/src/languages/literal.rs) and [core/src/Literal.ts](../../../core/src/Literal.ts): literal encoding.
+- [ad4m-literal/src/lib.rs](../../../ad4m-literal/src/lib.rs): `Literal`. [languages/literal.rs](../../../rust-executor/src/languages/literal.rs) and [core/src/Literal.ts](../../../core/src/Literal.ts): literal encoding.
 - [perspectives/model_query/utils.rs](../../../rust-executor/src/perspectives/model_query/utils.rs): `parse_literal_value`, the literal decoder of model queries.
 - SDK: [core/src/links/](../../../core/src/links).
 

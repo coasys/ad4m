@@ -315,7 +315,7 @@ impl Session {
                 let wait = std::time::Duration::from_secs(expired - now);
                 tokio::select! {
                     _ = grant.ended.cancelled() => return,
-                    _ = tokio::time::sleep(wait) => {}
+                    _ = crate::rt::time::sleep(wait) => {}
                 }
             }
         }
