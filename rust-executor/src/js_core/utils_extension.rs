@@ -1,11 +1,12 @@
 use deno_core::op2;
 use log::{log, Level};
 
-use crate::js_core::error::AnyhowWrapperError;
+use crate::{content_hash::content_hash, js_core::error::AnyhowWrapperError};
+
 #[op2]
 #[string]
 fn hash(#[string] data: String) -> Result<String, AnyhowWrapperError> {
-    Ok(crate::content_hash::content_hash(&data))
+    Ok(content_hash(&data))
 }
 
 /// Test-only record of every console line with its level: a test cannot rely on

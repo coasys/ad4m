@@ -26,7 +26,7 @@ request box), is informative.
 | `src/document.rs` | `did_document(chain, version, also_known_as)`: `DidDocument`, `VerificationMethod`, `DocumentMetadata`, `DocumentError` (spec section 9); the contexts `DID_CONTEXT`, `MULTIKEY_CONTEXT`, `COASYS_CONTEXT` |
 | `src/domain.rs` | the signing-domain registry and labels (spec sections 7 and 16); `signing_bytes`, `verify_signed`, `check_domain`; `LINK_DOMAIN`, `AGENT_RECORD_DOMAIN`, `HEAD_DOMAIN`, `REQUEST_DOMAIN`, `SESSION_DOMAIN` (key statements: a device key's login on an executor); `HeadStatement` (what the store signs for a head; the store signs it, executors verify it) |
 | `src/pow.rs` | `Pow`, `solve`, `solve_range`, `check` (the brake's proof of work, bound to the SCID; host policy, spec section 14) |
-| `src/link.rs` | device linking: `Offer`, `SignedOffer`, `Claim`, `ClaimBody`, `ClaimView`, `OfferState`, `LinkError`; `offer_commit`, `sign_offer`/`verify_offer`, `make_claim`/`verify_claim`, `verify_claim_view` (the holder's check of the store's claim view before `add_claimed`), `check_secret`, `match_code`, `check_add` (conditions 2–5 of the store's claim check, `identity-store/AGENTS.md`), `OfferString` (offer string and link), `DeviceString` |
+| `src/link.rs` | device linking: `Offer`, `SignedOffer`, `Claim`, `ClaimBody`, `ClaimView`, `OfferState`, `LinkError`; `offer_commit`, `sign_offer`/`verify_offer`, `make_claim`/`verify_claim`, `verify_claim_view` (the holder's check of the store's claim view before `add_claimed`), `check_secret`, `match_code`, `check_add` (conditions 2–5 of the store's claim check, `identity-store/AGENTS.md`), `may_keep_master` (whether the log lets a device key keep the master key: a standing key of the incept, or an `add` whose co-signature is over a claim that said `canKeepMaster`; never the record's kind), `OfferString` (offer string and link), `DeviceString` |
 | `src/build.rs` | feature `build`: `*_unsigned` builders, `signing_input`, `attach_proof`, `Signer`, `cosign`, `incept_human`, `add_claimed`, `revoke` (with an optional `since`), `unlink` and `unlink_self` (signed by the key itself), `scope`, `rotate`, `sign_domain` |
 | `src/words.rs` | feature `words`: `generate`, `parse`, `seed`, `master_key`, `salt`, `next_commitment`, `recovery_secret`, `derive_ed25519` |
 | `src/wasm.rs` | feature `wasm`: the `KelChain` class (`fold`, `import`) and `KelHandle` (`state`, `didDocument(version?, alsoKnownAs?)`) |
@@ -55,7 +55,8 @@ request box), is informative.
   of a pre-join address.
 - **A message dies by its kind.** `check_payload` refuses a payload whose `sentAt` plus
   `InboxBody::ttl_s` is before `now` (`InboxError::Expired`); a sender writes it to the store
-  with the same `ttl`.
+  with the same `ttl`. One signed past the head of the receiver's log is `InboxError::Behind`:
+  not judged yet, so a receiver keeps it and reads the log again.
 - **A record is wrapped to `record::readers`**: every device key valid at the head without the
   bot mark, plus `"recovery"` exactly when `recoveryKey` is set; a fresh record key and nonce
   every version. The store checks the set with `record::check_sealed`.
@@ -72,14 +73,18 @@ request box), is informative.
   (`envelope_hash`, the signed envelope with `sig`) and that its seq is at or below the
   reader's head and that its log holds `kelHash` there (`KelHash`), then checks the writer at the receipt's seq, not at the head: a record
   written before its writer's revocation or a rotation still opens, unless the revoke's `since`
-  is at or before the receipt's `time` (spec K17). A new write is checked at
+  is at or before the receipt's `time` (spec K17, `RecordError::Distrusted`; every other refused
+  writer is `RecordError::Signer`). A new write is checked at
   the head (`seal_record`, `check_sealed`), so a revoked key cannot write again.
 - **The reader's marks are `record::Seen`** (`{version, seq, attestations}`, one per identity),
   because a store can serve back an older envelope whole and picks the `seq` it signs.
-  `open_record` takes `&mut Seen` and refuses a lower version (`Rollback`), a receipt seq below
-  `seen.seq` for a writer that cannot write at the head (`Backdated`) and a lower attestation `n`
-  of a master (`StaleAttestation`). It raises the marks only when the record opens. Storing them
-  is the client's work, not the core's.
+  `open_record`, and `decrypt_record` for a record key unwrapped elsewhere, take `&mut Seen` and
+  refuse a lower version (`Rollback`), a receipt seq below `seen.seq` for a writer that cannot
+  write at the head (`Backdated`) and a lower attestation `n` of a master (`StaleAttestation`):
+  the one rule is `Seen::check`. They raise the marks only when the record opens. A writer
+  checks the receipt for its write (`verify_receipt`), then raises its own with
+  `Seen::of(sealed, receipt)` (version, receipt seq, `n`) and `Seen::raise`, which never lowers
+  one. Storing the marks is the client's work, not the core's.
 - **A recovery key counts only with the current master's attestation**
   (`record::RecoveryAttestation`, `coasys:recovery-key` over `{scid, recoveryKey, keyId, n}`;
   `attest_recovery_key`, `verify_attestation`, `recovery_of`). A device writer passes
