@@ -58,6 +58,29 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   shared `~/.cargo` package-cache lock.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
   `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
+- `clippy` starts with the pipeline, beside `build`, and only lints
+  (`cargo clippy --all --exclude ad4m-launcher`). It does not restore `build`'s
+  artifacts. The Deno snapshot comes from the host-wide cache; a miss writes
+  compile-only stubs and no stamp (`.circleci/scripts/clippy-snapshot.sh`).
+  `dapp/dist` is created only when it is absent. The release tests that used
+  to run in this job are `rust-crate-tests`.
+- `rust-crate-tests` (after `build`, beside `rust-tests`) runs the release
+  tests of the cli, the identity crates and ad4m-literal, and the wasm32
+  checks. ad4m-ldk is its own workspace and runs on the test profile
+  (`cd ad4m-ldk/rust && cargo test`), not `--release`. The job restores the
+  non-test release units `build` saved (`.circleci/scripts/release-units.sh`),
+  including the registry crates those rlibs link and the host-profile crates
+  their build scripts and proc-macros link, and links them. Restore does not
+  rewrite the build workdir's path in those files: Cargo hashes it. Each
+  cargo command runs under `.circleci/scripts/with-release-root.sh`, which
+  bind-mounts this workdir onto that path in a private mount namespace.
+  `cargo test -p ad4m` is a separate invocation from the identity-client
+  tests, so identity-core stays on the `build` feature the executor was
+  compiled with. `drop-mismatched-rlibs.sh` runs in `build` before it
+  compiles, not after this restore. It is not part of `rust-tests`: nextest
+  compiles rust-executor only as a cfg(test) harness, which these tests do
+  not link, and that job is already the long one. `draft_gate`, so a PR
+  whose base is not dev still runs them.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.

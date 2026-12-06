@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+# release-units.sh against a fake target/: the newest non-test unit is saved,
+# an older rlib and a cfg(test) unit are not, and restore moves mtimes forward.
+# No Rust build. Run: bash .circleci/scripts/release-units.test.sh
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+SCRIPT="$ROOT/.circleci/scripts/release-units.sh"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+cd "$TMP"
+mkdir -p target/release/.fingerprint target/release/deps target/release/build target/release/examples
+
+old=target/release/.fingerprint/ad4m-executor-aaaaaaaaaaaaaaaa
+new=target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb
+testu=target/release/.fingerprint/ad4m-executor-dddddddddddddddd
+run=target/release/.fingerprint/ad4m-executor-cccccccccccccccc
+mkdir -p "$old" "$new" "$testu" "$run"
+echo old > "$old/lib-rust_executor"
+echo new > "$new/lib-rust_executor"
+echo test > "$testu/test-lib-rust_executor"
+echo run > "$run/run-build-script-build-script-build"
+# The unit file decides, not the directory. The old unit's directory is newer
+# (a later feature set created it); its file is older. The new file must win.
+touch -d '2020-01-01' "$old/lib-rust_executor"
+touch -d '2020-06-01' "$old"
+touch -d '2020-01-02' "$testu/test-lib-rust_executor" "$testu"
+touch -d '2020-01-03' "$new/lib-rust_executor"
+touch -d '2020-01-01' "$new"
+touch -d '2020-01-04' "$run/run-build-script-build-script-build" "$run"
+
+echo OLDRLIB > target/release/deps/librust_executor-aaaaaaaaaaaaaaaa.rlib
+echo NEWRLIB > target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib
+echo TESTRLIB > target/release/deps/librust_executor-dddddddddddddddd.rlib
+mkdir -p target/release/build/ad4m-executor-cccccccccccccccc/out
+echo OUTPUT > target/release/build/ad4m-executor-cccccccccccccccc/output
+echo dna > target/release/build/ad4m-executor-cccccccccccccccc/out/alliance.dna
+echo BIN > target/release/ad4m-executor
+
+# A different package whose name starts with ad4m must not be taken as ad4m.
+mkdir -p target/release/.fingerprint/ad4m-client-eeeeeeeeeeeeeeee
+echo client > target/release/.fingerprint/ad4m-client-eeeeeeeeeeeeeeee/lib-ad4m_client
+# No sibling rmeta, so the rlib itself is scanned for dependency hashes.
+# abcdef0123456789 has files. 0123456789abcdef does not, and is skipped.
+printf 'CLIENT -abcdef0123456789 -0123456789abcdef\n' \
+  > target/release/deps/libad4m_client-eeeeeeeeeeeeeeee.rlib
+echo SERDE > target/release/deps/libserde-abcdef0123456789.rlib
+# The rmeta sibling is what gets scanned (the rlib is not, once the rmeta exists).
+printf 'serde-meta -fedcba9876543210\n' > target/release/deps/libserde-abcdef0123456789.rmeta
+echo NEXT > target/release/deps/libnext-fedcba9876543210.rlib
+mkdir -p target/release/.fingerprint/serde-abcdef0123456789
+echo SERDEFP > target/release/.fingerprint/serde-abcdef0123456789/lib-serde
+echo UNRELATED > target/release/deps/libother-9999999999999999.rlib
+
+# A cdylib+rlib crate has no hash in the artifact name. It must still be saved
+# with the lib unit. An unhashed rlib with no selected unit must not.
+mkdir -p target/release/.fingerprint/ad4m-ldk-ffffffffffff0000
+echo ldk > target/release/.fingerprint/ad4m-ldk-ffffffffffff0000/lib-ad4m_ldk
+touch -d '2020-01-05' target/release/.fingerprint/ad4m-ldk-ffffffffffff0000/lib-ad4m_ldk \
+  target/release/.fingerprint/ad4m-ldk-ffffffffffff0000
+echo LDK > target/release/deps/libad4m_ldk.rlib
+echo SO > target/release/deps/libad4m_ldk.so
+echo 'libad4m_ldk.rlib:' > target/release/deps/ad4m_ldk.d
+echo OTHER > target/release/deps/libnot_selected.rlib
+
+# Older than the checkout stand-in, and different from each other. Restore
+# must move both forward to one timestamp. A restore that skipped the touch
+# would leave these and fail the assertions below.
+touch -d '2019-01-01' target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib
+touch -d '2019-06-01' target/release/deps/libad4m_ldk.rlib
+
+# Host profile. The included serde unit's json names a build-script unit by
+# the little-endian u64 of its 16-hex unit file, and that unit names a host
+# serde the same way. The host rmeta then names another fingerprint, whose
+# json names a further rlib that contains no `-HASH` text. The byte scan
+# cannot see that rlib. An unrelated host rlib must stay out.
+python3 - << 'PY'
+import json
+from pathlib import Path
+
+def u64(text):
+    return int.from_bytes(bytes.fromhex(text), "little")
+
+def unit(directory, filename, text):
+    path = Path("target/release/.fingerprint") / directory
+    path.mkdir(parents=True, exist_ok=True)
+    (path / filename).write_bytes(text.encode("ascii"))
+
+unit("serde-1111111111111111", "build-script-build-script-build", "0011223344556677")
+unit("serde-2222222222222222", "lib-serde", "8899aabbccddeeff")
+unit("serde-5555555555555555", "lib-serde", "aabbccddeeff0011")
+parent = Path("target/release/.fingerprint/serde-abcdef0123456789")
+parent.mkdir(parents=True, exist_ok=True)
+(parent / "run-build-script-build-script-build.json").write_text(
+    json.dumps({"deps": [[1, "build_script_build", False, u64("0011223344556677")]]})
+)
+build = Path("target/release/.fingerprint/serde-1111111111111111")
+(build / "build-script-build-script-build.json").write_text(
+    json.dumps({"deps": [[2, "serde", False, u64("8899aabbccddeeff")]]})
+)
+hop = Path("target/release/.fingerprint/serde-4444444444444444")
+hop.mkdir(parents=True, exist_ok=True)
+(hop / "lib-serde.json").write_text(
+    json.dumps({"deps": [[3, "serde", False, u64("aabbccddeeff0011")]]})
+)
+Path("target/release/deps/libserde-2222222222222222.rlib").write_bytes(b"HOSTSERDE")
+Path("target/release/deps/libserde-2222222222222222.rmeta").write_bytes(
+    b"host-meta -4444444444444444\n"
+)
+Path("target/release/deps/libserde-5555555555555555.rlib").write_bytes(b"NOHASH5555")
+Path("target/release/deps/libserde-3333333333333333.rlib").write_bytes(b"OTHERHOST")
+out = Path("target/release/build/serde-1111111111111111")
+out.mkdir(parents=True, exist_ok=True)
+(out / "output").write_text("BSOUT")
+PY
+
+tar=$TMP/units.tar
+bash "$SCRIPT" save "$tar"
+
+# Inspect the archive from a clean tree.
+rm -rf target
+mkdir -p target
+tar -tf "$tar" > "$TMP/list"
+grep -q 'librust_executor-bbbbbbbbbbbbbbbb.rlib' "$TMP/list"
+grep -q 'ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor' "$TMP/list"
+grep -q 'ad4m-executor-cccccccccccccccc/output' "$TMP/list"
+grep -q 'alliance.dna' "$TMP/list"
+grep -q 'target/release/ad4m-executor' "$TMP/list"
+grep -q 'libad4m_client-eeeeeeeeeeeeeeee.rlib' "$TMP/list"
+grep -q 'libserde-abcdef0123456789.rlib' "$TMP/list"
+grep -q 'libserde-abcdef0123456789.rmeta' "$TMP/list"
+grep -q 'libnext-fedcba9876543210.rlib' "$TMP/list"
+grep -q 'serde-abcdef0123456789/lib-serde' "$TMP/list"
+grep -q 'deps/libad4m_ldk.rlib' "$TMP/list"
+grep -q 'deps/libad4m_ldk.so' "$TMP/list"
+grep -q 'deps/ad4m_ldk.d' "$TMP/list"
+if grep -q 'libnot_selected.rlib' "$TMP/list"; then
+  echo "unrelated unhashed rlib was saved" >&2
+  exit 1
+fi
+if grep -q 'aaaaaaaaaaaaaaaa' "$TMP/list"; then
+  echo "old unit was saved" >&2
+  exit 1
+fi
+if grep -q 'dddddddddddddddd' "$TMP/list"; then
+  echo "cfg(test) unit was saved" >&2
+  exit 1
+fi
+if grep -q '0123456789abcdef' "$TMP/list"; then
+  echo "a hash with no file was saved" >&2
+  exit 1
+fi
+if grep -q '9999999999999999' "$TMP/list"; then
+  echo "an unrelated registry rlib was saved" >&2
+  exit 1
+fi
+grep -q 'libserde-2222222222222222.rlib' "$TMP/list"
+grep -q 'serde-1111111111111111/build-script-build-script-build' "$TMP/list"
+grep -q 'build/serde-1111111111111111/output' "$TMP/list"
+grep -q 'libserde-5555555555555555.rlib' "$TMP/list"
+if grep -q '3333333333333333' "$TMP/list"; then
+  echo "an unrelated host rlib was saved" >&2
+  exit 1
+fi
+got=$(tar -xOf "$tar" release-units.root)
+[ "$got" = "$(pwd -P)" ] || { echo "archive root is '$got', want $(pwd -P)" >&2; exit 1; }
+if [ -e "$tar.root" ]; then
+  echo "save left a sidecar beside the archive" >&2
+  exit 1
+fi
+
+echo oldsrc > src.rs
+touch -d '2020-01-01' src.rs
+bash "$SCRIPT" restore "$tar"
+[ ! -e release-units.root ] || { echo "restore left release-units.root in the workdir" >&2; exit 1; }
+[ "$(tr -d '\n' < target/release/.release-units-root)" = "$(pwd -P)" ] || {
+  echo "restore did not record the build root" >&2
+  exit 1
+}
+[ "$(cat target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib)" = NEWRLIB ]
+[ "$(cat target/release/deps/libad4m_ldk.rlib)" = LDK ]
+[ "$(cat target/release/deps/libad4m_ldk.so)" = SO ]
+[ "$(cat target/release/build/ad4m-executor-cccccccccccccccc/output)" = OUTPUT ]
+src_m=$(stat -c %Y src.rs)
+mtime=$(stat -c %Y target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib)
+ldk_m=$(stat -c %Y target/release/deps/libad4m_ldk.rlib)
+if [ "$mtime" -le "$src_m" ]; then
+  echo "restored mtime $mtime is not after the checkout stand-in $src_m" >&2
+  exit 1
+fi
+now=$(date +%s)
+if [ "$mtime" -gt $((now + 120)) ]; then
+  echo "restored mtime $mtime is more than two minutes ahead of $now" >&2
+  exit 1
+fi
+if [ "$mtime" != "$ldk_m" ]; then
+  echo "restored mtimes differ ($mtime vs $ldk_m); a newer dep would rebuild the unit" >&2
+  exit 1
+fi
+
+if bash "$SCRIPT" restore "$TMP/no-such-units.tar" >/dev/null 2>&1; then
+  echo "a missing archive was not a failure" >&2
+  exit 1
+fi
+
+# Restoring onto another directory keeps the build's absolute paths. Rewriting
+# them changes Cargo's fingerprint hash. `wd-src-01` and `wd-dst-02` are the
+# same length, as the CI workdirs are. The recorded root is the build's.
+s1=$TMP/wd-src-01
+s2=$TMP/wd-dst-02
+mkdir -p "$s1/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$s1/target/release/.fingerprint/ad4m-executor-cccccccccccccccc" \
+  "$s1/target/release/deps" \
+  "$s1/target/release/build/ad4m-executor-cccccccccccccccc" \
+  "$s2"
+echo new > "$s1/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor"
+echo run > "$s1/target/release/.fingerprint/ad4m-executor-cccccccccccccccc/run-build-script-build-script-build"
+s1p=$(cd "$s1" && pwd -P)
+s2p=$(cd "$s2" && pwd -P)
+[ "${#s1p}" -eq "${#s2p}" ] || { echo "same-length fixture is not ($s1p vs $s2p)" >&2; exit 1; }
+printf 'rlib %s\n' "$s1p" > "$s1/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+printf '%s/out\n' "$s1p" > "$s1/target/release/build/ad4m-executor-cccccccccccccccc/root-output"
+printf '{"paths":["%s/dapp/dist/index.html"]}\n' "$s1p" \
+  > "$s1/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor.json"
+python3 - "$s1p" "$s1/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+import struct, sys
+root, dest = sys.argv[1:]
+path = f"{root}/dapp/dist/index.html".encode()
+out = bytearray(b"\x01\x00\x00\x00\xff\x01")
+out += struct.pack("<I", 1)
+out.append(1)
+out += struct.pack("<I", len(path))
+out += path
+out.append(0)
+out += struct.pack("<I", 0)
+open(dest, "wb").write(out)
+PY
+( cd "$s1" && bash "$SCRIPT" save "$TMP/re.tar" )
+mkdir -p "$s2"
+( cd "$s2" && bash "$SCRIPT" restore "$TMP/re.tar" )
+root_out=$(cat "$s2/target/release/build/ad4m-executor-cccccccccccccccc/root-output")
+[ "$root_out" = "$s1p/out" ] || { echo "root-output is '$root_out', want $s1p/out" >&2; exit 1; }
+[ "$(tr -d '\n' < "$s2/target/release/.release-units-root")" = "$s1p" ] || {
+  echo "recorded root is not the build workdir" >&2
+  exit 1
+}
+grep -q "$s1p/dapp/dist/index.html" \
+  "$s2/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor.json"
+rlib=$(cat "$s2/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib")
+[ "$rlib" = "rlib $s1p" ] || { echo "rlib was rewritten: $rlib" >&2; exit 1; }
+python3 - "$s1p" "$s2/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+import struct, sys
+root, path = sys.argv[1:]
+data = open(path, "rb").read()
+assert data[:5] == b"\x01\x00\x00\x00\xff", data[:5]
+# magic 5, version 1, nfiles 4, type 1, then the path length.
+n = struct.unpack_from("<I", data, 11)[0]
+want = f"{root}/dapp/dist/index.html".encode()
+got = data[15:15 + n]
+if got != want:
+    raise SystemExit(f"dep-info path {got!r}, want {want!r}")
+PY
+
+# A different-length restore root also leaves the dep-info and the text sidecar
+# as saved. The mount, not a rewrite, makes the build's path resolve.
+short=$TMP/aa
+long=$TMP/bbbb
+mkdir -p "$short/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$short/target/release/.fingerprint/ad4m-executor-cccccccccccccccc" \
+  "$short/target/release/deps" \
+  "$short/target/release/build/ad4m-executor-cccccccccccccccc" \
+  "$long"
+echo new > "$short/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor"
+echo run > "$short/target/release/.fingerprint/ad4m-executor-cccccccccccccccc/run-build-script-build-script-build"
+echo RLIB > "$short/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+sp=$(cd "$short" && pwd -P)
+lp=$(cd "$long" && pwd -P)
+[ "${#sp}" -ne "${#lp}" ] || { echo "length fixture unexpectedly matches" >&2; exit 1; }
+printf '%s/out\n' "$sp" > "$short/target/release/build/ad4m-executor-cccccccccccccccc/root-output"
+python3 - "$sp" "$short/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+import struct, sys
+root, dest = sys.argv[1:]
+path = f"{root}/dapp/x".encode()
+out = bytearray(b"\x01\x00\x00\x00\xff\x01")
+out += struct.pack("<I", 1)
+out.append(1)
+out += struct.pack("<I", len(path))
+out += path
+out.append(0)
+out += struct.pack("<I", 0)
+open(dest, "wb").write(out)
+PY
+( cd "$short" && bash "$SCRIPT" save "$TMP/re2.tar" )
+( cd "$long" && bash "$SCRIPT" restore "$TMP/re2.tar" )
+[ "$(cat "$long/target/release/build/ad4m-executor-cccccccccccccccc/root-output")" = "$sp/out" ]
+[ "$(tr -d '\n' < "$long/target/release/.release-units-root")" = "$sp" ]
+python3 - "$sp" "$long/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+import struct, sys
+root, path = sys.argv[1:]
+data = open(path, "rb").read()
+n = struct.unpack_from("<I", data, 11)[0]
+want = f"{root}/dapp/x".encode()
+got = data[15:15 + n]
+if n != len(want) or got != want:
+    raise SystemExit(f"dep-info len {n} path {got!r}, want {len(want)} {want!r}")
+if data[15 + n] != 0:
+    raise SystemExit("checksum flag shifted")
+PY
+
+echo "release-units tests: passed"
