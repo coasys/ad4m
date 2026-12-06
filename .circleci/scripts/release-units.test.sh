@@ -64,6 +64,12 @@ echo SO > target/release/deps/libad4m_ldk.so
 echo 'libad4m_ldk.rlib:' > target/release/deps/ad4m_ldk.d
 echo OTHER > target/release/deps/libnot_selected.rlib
 
+# Older than the checkout stand-in, and different from each other. Restore
+# must move both forward to one timestamp. A restore that skipped the touch
+# would leave these and fail the assertions below.
+touch -d '2019-01-01' target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib
+touch -d '2019-06-01' target/release/deps/libad4m_ldk.rlib
+
 tar=$TMP/units.tar
 bash "$SCRIPT" save "$tar"
 
@@ -104,11 +110,17 @@ if grep -q '9999999999999999' "$TMP/list"; then
   echo "an unrelated registry rlib was saved" >&2
   exit 1
 fi
-[ -s "$tar.root" ] || { echo "save wrote no workdir sidecar" >&2; exit 1; }
+got=$(tar -xOf "$tar" release-units.root)
+[ "$got" = "$(pwd -P)" ] || { echo "archive root is '$got', want $(pwd -P)" >&2; exit 1; }
+if [ -e "$tar.root" ]; then
+  echo "save left a sidecar beside the archive" >&2
+  exit 1
+fi
 
 echo oldsrc > src.rs
 touch -d '2020-01-01' src.rs
 bash "$SCRIPT" restore "$tar"
+[ ! -e release-units.root ] || { echo "restore left release-units.root in the workdir" >&2; exit 1; }
 [ "$(cat target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib)" = NEWRLIB ]
 [ "$(cat target/release/deps/libad4m_ldk.rlib)" = LDK ]
 [ "$(cat target/release/deps/libad4m_ldk.so)" = SO ]

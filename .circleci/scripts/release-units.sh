@@ -30,10 +30,12 @@
 # Fingerprints and build-script sidecars record this workdir's absolute path
 # (dep-info for `dapp/dist` and `ai-wind-tunnel`, `root-output`, `rerun-if-changed`).
 # Cargo does not rebase a path that is already absolute, so a unit restored on
-# another runner would stat the build runner's tree and rebuild. `save` writes
-# `<tar>.root` with `pwd -P`. `restore` rewrites that prefix in the sidecars
-# only (not in `.rlib`/`.rmeta`/`.so`/`.dylib`/`.a`, and not in the release
-# binaries) and then stamps mtimes. The CI workdirs differ by one digit, so
+# another runner would stat the build runner's tree and rebuild. `save` stores
+# `pwd -P` in the archive as `release-units.root` (one publication: the tar
+# and the root cannot come from different builds). `restore` reads that, deletes
+# it, and rewrites the prefix in the sidecars only (not in `.rlib`/`.rmeta`/
+# `.so`/`.dylib`/`.a`, and not in the release binaries), then stamps mtimes.
+# The CI workdirs differ by one digit, so
 # the prefix length stays the same and dep-info's length prefixes stay valid.
 # A different length is rewritten in a dep-info file (version byte 1); other
 # sidecars are text and are replaced as text.
@@ -280,6 +282,16 @@ for rel in extras:
 PY
 }
 
+# Globals so the EXIT trap can see them after a failing command. Two builds of
+# one SHA share the destination path (the pipeline has no serial group); each
+# writes its own temporary file and renames it only when tar has finished.
+save_tmp=
+save_staged=
+cleanup_save() {
+  rm -f "$save_tmp"
+  rm -rf "$save_staged"
+}
+
 save() {
   local dest=$1 list seeds
   list=$(mktemp)
@@ -295,23 +307,24 @@ save() {
   fi
   echo "release-units: packing $(wc -l < "$list" | tr -d ' ') files"
   mkdir -p "$(dirname "$dest")"
-  tar -cf "$dest.tmp" -T "$list"
-  mv "$dest.tmp" "$dest"
-  # The workdir prefix baked into sidecars. Restored on another runner.
-  pwd -P > "$dest.root.tmp"
-  mv "$dest.root.tmp" "$dest.root"
+  save_staged=$(mktemp -d)
+  # Same directory as the destination, so the publish is a rename.
+  save_tmp=$(mktemp "$(dirname "$dest")/release-units.tar.XXXXXX")
+  trap cleanup_save EXIT
+  pwd -P > "$save_staged/release-units.root"
+  tar -cf "$save_tmp" -T "$list" -C "$save_staged" release-units.root
+  mv -f "$save_tmp" "$dest"
+  save_tmp=
+  trap - EXIT
+  rm -rf "$save_staged"
+  save_staged=
   echo "release-units: saved $(wc -l < "$list" | tr -d ' ') files ($(du -h "$dest" | cut -f1)) to $dest"
   rm -f "$list"
 }
 
-# Rewrite $old into $new inside restored sidecars. See the header.
+# Rewrite $1 into $2 inside sidecars listed in the archive $3. See the header.
 rebase_workdir_prefix() {
-  local src=$1 side old new
-  side=$src.root
-  [ -f "$side" ] || return 0
-  old=$(cat "$side")
-  new=$(pwd -P)
-  [ -n "$old" ] && [ "$old" != "$new" ] || return 0
+  local old=$1 new=$2 src=$3
   python3 - "$old" "$new" "$src" << 'PY'
 import os, struct, subprocess, sys
 
@@ -319,6 +332,7 @@ old_s, new_s, tar = sys.argv[1:]
 old, new = old_s.encode(), new_s.encode()
 skip_ext = {".rlib", ".rmeta", ".so", ".dylib", ".a"}
 skip_exact = {
+    "release-units.root",
     "target/release/ad4m",
     "target/release/ad4m-executor",
     "target/release/identity-store",
@@ -436,10 +450,22 @@ PY
 }
 
 restore() {
-  local src=$1 f stamp
+  local src=$1 f stamp old new
   [ -s "$src" ] || { echo "release-units: missing $src" >&2; exit 1; }
   tar -xf "$src"
-  rebase_workdir_prefix "$src"
+  # The root travels in the archive, so it is the root of these bytes. A
+  # sidecar is only read for an archive written before that.
+  old=
+  if [ -f release-units.root ]; then
+    old=$(cat release-units.root)
+    rm -f release-units.root
+  elif [ -f "$src.root" ]; then
+    old=$(cat "$src.root")
+  fi
+  new=$(pwd -P)
+  if [ -n "$old" ] && [ "$old" != "$new" ]; then
+    rebase_workdir_prefix "$old" "$new" "$src"
+  fi
   # One stamp for every file, after the rebase so a rewritten sidecar is not
   # newer than the rlib it describes. See the header.
   stamp=$(date +%Y-%m-%dT%H:%M:%S)
