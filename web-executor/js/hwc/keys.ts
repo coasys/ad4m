@@ -14,7 +14,7 @@
 
 import sodium from 'libsodium-wrappers'
 import { hashFrom32AndType, HoloHashType, type AgentPubKey } from '@holochain/client'
-import { blake2b256 } from '../vendor/hwc/core/src/hash/index.ts'
+import { blake2b256 } from '@hwc/core/ad4m'
 
 const hexToBytes = (hex: string): Uint8Array => {
     const out = new Uint8Array(hex.length / 2)

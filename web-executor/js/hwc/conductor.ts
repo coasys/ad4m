@@ -16,11 +16,14 @@ import {
     unpackHappBundle,
     unpackDnaBundle,
     createRuntimeManifest,
-} from '../vendor/hwc/core/src/bundle/unpacker.ts'
-import { computeDnaHash, computeWasmHash } from '../vendor/hwc/core/src/hash/index.ts'
-import { produceOpsFromRecord } from '../vendor/hwc/core/src/dht/produce-ops.ts'
-import { serializeOpForLinker } from '../vendor/hwc/core/src/dht/op-serialization.ts'
-import { WebSocketNetworkService } from '../vendor/hwc/core/src/network/websocket-service.ts'
+} from '@hwc/core/ad4m'
+import {
+    computeDnaHash,
+    computeWasmHash,
+    produceOpsFromRecord,
+    serializeOpForLinker,
+    WebSocketNetworkService,
+} from '@hwc/core/ad4m'
 import { decode, encode } from '@msgpack/msgpack'
 import {
     decodeHashFromBase64,

@@ -1,4 +1,4 @@
-// The nested worker that runs the vendored HWC ribosome: WASM + the
+// The nested worker that runs the HWC ribosome: WASM + the
 // in-memory source-chain storage in one thread, so zome host functions
 // get synchronous answers. Network I/O and signing cannot be sync here,
 // so the proxies block on `Atomics.wait` over SharedArrayBuffers while
@@ -11,8 +11,8 @@
 // is no Firefox/no-SAB mode: without SharedArrayBuffer the conductor
 // refuses to start (it needs crossOriginIsolated in a browser).
 
-import { callZome, type ZomeCallRequest } from '../vendor/hwc/core/src/ribosome/index.ts'
-import { setStorageProvider } from '../vendor/hwc/core/src/storage/storage-provider.ts'
+import { callZome, type ZomeCallRequest } from '@hwc/core/ad4m'
+import { setStorageProvider } from '@hwc/core/ad4m'
 import {
     setNetworkService,
     NetworkError,
@@ -23,14 +23,14 @@ import {
     type NetworkLink,
     type NetworkRecord,
     type NetworkService,
-} from '../vendor/hwc/core/src/network/index.ts'
-import { setLairClient } from '../vendor/hwc/core/src/signing/index.ts'
+} from '@hwc/core/ad4m'
+import { setLairClient } from '@hwc/core/ad4m'
 import type {
     Ed25519PubKey,
     Ed25519Signature,
     ILairClient,
-} from '../vendor/hwc/lair/src/index.ts'
-import { isEntryAction } from '../vendor/hwc/core/src/storage/types.ts'
+} from '@holo-host/lair'
+import { isEntryAction } from '@hwc/core/ad4m'
 import type {
     ActionHash,
     AgentPubKey,
@@ -39,7 +39,7 @@ import type {
 } from '@holochain/client'
 import { encodeHashToBase64 } from '@holochain/client'
 import { encode as msgpackEncode } from '@msgpack/msgpack'
-import { toUint8Array } from '../vendor/hwc/core/src/utils/bytes.ts'
+import { toUint8Array } from '@hwc/core/ad4m'
 import { MemoryStorage } from './memory-storage.ts'
 
 // ---------------------------------------------------------------------------
@@ -579,7 +579,7 @@ const networkService = new ProxyNetworkService()
 let zomeCallChain: Promise<void> = Promise.resolve()
 
 // Cells whose `init` callback already ran. Native conductors invoke `init`
-// on every coordinator zome once, right after genesis; the vendored ribosome
+// on every coordinator zome once, right after genesis; the HWC ribosome
 // never does. p-diff-sync relies on `init` → `add_active_agent_link` for
 // peer discovery, so the first CALL_ZOME per cell runs `init` on each
 // coordinator zome first and folds its records into the publish set.

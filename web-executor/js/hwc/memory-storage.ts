@@ -1,4 +1,4 @@
-// In-memory StorageProvider for the vendored HWC ribosome.
+// In-memory StorageProvider for the HWC ribosome.
 //
 // The chain state of every loaded cell lives in Maps; a transaction
 // journals its writes so rollback restores the pre-call state. Matches
@@ -25,9 +25,9 @@ import type {
     StoredEntry,
     StoredRecord,
     UpdateAction,
-} from '../vendor/hwc/core/src/storage/types.ts'
-import { isEntryAction } from '../vendor/hwc/core/src/storage/types.ts'
-import type { StorageProvider } from '../vendor/hwc/core/src/storage/storage-provider.ts'
+} from '@hwc/core/ad4m'
+import { isEntryAction } from '@hwc/core/ad4m'
+import type { StorageProvider } from '@hwc/core/ad4m'
 
 const b64 = (bytes: Uint8Array | number[]): string =>
     btoa(String.fromCharCode(...(Array.isArray(bytes) ? bytes : Array.from(bytes))))
