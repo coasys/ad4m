@@ -9,8 +9,8 @@
 // per language (worker-assets.ts).
 
 import init, * as glue from '../pkg/web/web_executor.js'
-import { serveCore, type WebExecutorCore } from './worker.ts'
-import { indexedDbFileStore } from './file-store.ts'
+import { serveCore, consoleTail, type WebExecutorCore } from './worker.ts'
+import { indexedDbFileStore, type FileStore } from './file-store.ts'
 import { DEFAULT_EXECUTOR_NAME, executorNames } from './identity.ts'
 import { installBrotliShim } from './brotli-shim.ts'
 import { BROTLI_WASM_FILE, EXECUTOR_WASM_FILE, setWorkerAssets } from './worker-assets.ts'
@@ -29,6 +29,12 @@ const workerName: { name?: string; persist?: boolean; assets?: Record<string, st
   try { return JSON.parse(scope.name || '{}') } catch { return {} }
 })()
 const assets = setWorkerAssets(workerName.assets)
+const executorName = typeof workerName.name === 'string' ? workerName.name : DEFAULT_EXECUTOR_NAME
+const names = executorNames(executorName)
+
+// Every line this Worker writes to the console, kept (bounded), for Connect's
+// "Copy diagnostics". Installed before anything logs: the Wasm load's lines land too.
+const logTail = consoleTail()
 
 // The languages run in this Worker's global scope. Without native brotli in CompressionStream
 // (Chromium), they get the Wasm one (brotli-shim.ts), loaded on the first brotli stream only.
@@ -57,17 +63,67 @@ async function holdStorageLock(lockName: string): Promise<void> {
   })
 }
 
+// The agent file's path on the core's virtual fs (rust-executor `web::boot`'s
+// VIRTUAL_APP_PATH + ad4m/agent.json): what `agent.peek` and `restore_files` read.
+const AGENT_FILE = '/ad4m-web/ad4m/agent.json'
+const UTF8 = new TextDecoder()
+
+export interface AgentPeek { initialized: boolean; did: string | null }
+
+// The file store, opened at once — its read runs beside the Wasm fetch, so `agent.peek`
+// answers even while the executor itself still downloads. `files` then hands the read
+// entries to `restore_files`, so the store is read once. A store that fails to open or to
+// load rejects here: the boot then ends (`serveCore`'s files callback awaits this), as
+// before — a page that asked for persistence must not run on an empty agent it would write
+// over the stored one.
+const opened = (async (): Promise<{ store: FileStore | null; peek: AgentPeek }> => {
+  if (workerName.persist === false || typeof indexedDB === 'undefined') {
+    return { store: null, peek: { initialized: false, did: null } }
+  }
+  const store = await indexedDbFileStore(names.files)
+  const entries = await store.load()
+  const agent = entries.find(([path]) => path === AGENT_FILE)?.[1]
+  let did: string | null = null
+  if (agent) {
+    try { did = JSON.parse(UTF8.decode(agent)).did ?? null } catch {}
+  }
+  return {
+    store: { load: async () => entries, put: (path, bytes) => store.put(path, bytes) },
+    peek: { initialized: agent !== undefined, did },
+  }
+})()
+const peek = opened.then(({ peek }) => peek)
+// A fast store failure rejects `opened` before the boot's files callback awaits it: the
+// boot still dies on it then — this only keeps the wait from reading as unhandled.
+void opened.catch(() => {})
+
 // Messages that come before the core loaded wait here; the queue listener goes once the core
-// listens, so later messages are not kept for the Worker's lifetime.
+// listens, so later messages are not kept for the Worker's lifetime. `agent.peek` is answered
+// out of the queue too: the unlock prompt asks it while the Wasm still fetches.
 const queued: MessageEvent[] = []
-const queue = (event: MessageEvent) => queued.push(event)
+const queue = (event: MessageEvent) => {
+  const message = event.data
+  if (message?.op === 'call' && message.call === 'agent.peek') {
+    void peek.then(
+      (result) => scope.postMessage({ op: 'reply', id: message.id, ok: true, result }),
+      (error) => scope.postMessage({ op: 'reply', id: message.id, ok: false, error: String(error) }),
+    )
+    return
+  }
+  queued.push(event)
+}
 scope.addEventListener('message', queue)
 
+const wasmAt = performance.now()
+const wasmUrl = assets.url(EXECUTOR_WASM_FILE, () => new URL(EXECUTOR_WASM_FILE, import.meta.url))
 try {
   scope.postMessage({ op: 'progress', progress: { phase: 'wasm' } })
-  await init({ module_or_path: assets.url(EXECUTOR_WASM_FILE, () => new URL(EXECUTOR_WASM_FILE, import.meta.url)) })
+  await init({ module_or_path: wasmUrl })
+  console.log(`[ad4m boot] phase wasm took ${Math.round(performance.now() - wasmAt)} ms`)
 } catch (error) {
-  scope.postMessage({ op: 'dead', reason: `web executor did not load: ${String((error as Error)?.message ?? error)}`.slice(0, 120) })
+  const message = String((error as Error)?.message ?? error)
+  console.error(`[ad4m boot] the executor Wasm could not be fetched or instantiated (${wasmUrl}): ${message}`)
+  scope.postMessage({ op: 'dead', reason: `web executor did not load (${wasmUrl}): ${message}`.slice(0, 120) })
   throw error
 }
 const served = serveCore(glue as unknown as WebExecutorCore, {
@@ -78,14 +134,24 @@ const served = serveCore(glue as unknown as WebExecutorCore, {
     for (const event of queued.splice(0)) handler(event.data)
   },
 }, async () => {
-  const name = typeof workerName.name === 'string' ? workerName.name : DEFAULT_EXECUTOR_NAME
-  if (workerName.persist === false || typeof indexedDB === 'undefined') return null
-  const names = executorNames(name)
+  const { store } = await opened
   await holdStorageLock(names.storageLock)
   // Before `open_storage`: the OPFS pool this executor's database lives in.
   glue.set_database_directory(names.database)
-  return indexedDbFileStore(names.files)
-}, () => scope.close())
+  return store
+}, () => scope.close(), {
+  // The ops Connect's "ADAM status" panel and its unlock prompt call while boot's storage
+  // wait still queues every RPC frame (`serveCore`'s `early` calls).
+  'agent.peek': async () => {
+    // The restored fs knows an agent made this session, the store read what a reload kept.
+    let live: AgentPeek = { initialized: false, did: null }
+    try { live = JSON.parse(glue.agent_peek()) } catch {}
+    const stored = await peek
+    return live.initialized ? live : stored
+  },
+  'executor.status': async () => JSON.parse(glue.executor_status()),
+  'log.tail': async () => ({ lines: logTail.slice() }),
+})
 
 // A trap in a task of the core surfaces as an uncaught error or rejection of the Worker.
 scope.addEventListener('error', (event) => {
