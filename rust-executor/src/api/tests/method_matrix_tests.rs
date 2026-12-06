@@ -2059,6 +2059,7 @@ fn bot_refusal(answer: &Result<(), WsRpcError>) -> bool {
 /// answer `bot-grant` too.
 #[tokio::test]
 async fn every_method_outside_a_bots_grant_answers_bot_grant() {
+    let _state = crate::bots::exclusive().await;
     let world = World::new().await;
     register_bot(&world, "active", &["read", "write", "join"]);
     let map = build_handler_map();
@@ -2089,6 +2090,7 @@ async fn every_method_outside_a_bots_grant_answers_bot_grant() {
 /// nothing at all, its own session included.
 #[tokio::test]
 async fn a_bots_grant_pauses_narrows_and_revokes_every_method_in_its_space() {
+    let _state = crate::bots::exclusive().await;
     let world = World::new().await;
     let map = build_handler_map();
     let space = world.users_own.clone();
@@ -2184,6 +2186,7 @@ fn outcome_text(answer: &Result<(), WsRpcError>) -> String {
 /// alone (`admit`, which MCP runs before a tool) log nothing.
 #[tokio::test]
 async fn dispatch_logs_a_bots_refused_call_and_admit_does_not() {
+    let _state = crate::bots::exclusive().await;
     let world = World::new().await;
     register_bot(&world, "active", &["read", "write"]);
     let map = build_handler_map();
@@ -2222,6 +2225,7 @@ async fn dispatch_logs_a_bots_refused_call_and_admit_does_not() {
 /// logged `failed:<status>`, after it ran.
 #[tokio::test]
 async fn dispatch_logs_a_bots_call_with_its_answer() {
+    let _state = crate::bots::exclusive().await;
     use crate::identity::bot_key::BotKey;
     use crate::identity::verdict::KeyVerdict;
     let world = World::new().await;
@@ -2283,6 +2287,7 @@ async fn dispatch_logs_a_bots_call_with_its_answer() {
 /// under the URL a join of it is, not the perspective's local UUID. A refusal names it too.
 #[tokio::test]
 async fn the_log_names_a_shared_perspective_by_its_neighbourhood_url() {
+    let _state = crate::bots::exclusive().await;
     use crate::identity::bot_key::BotKey;
     use crate::identity::verdict::KeyVerdict;
     let world = World::new().await;
