@@ -5,10 +5,20 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | Suite | Languages | CI |
 |---|---|---|
 | `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | `SFU_E2E_SET=pr\|timing\|all` (unset: `all`) picks the scenarios and whether their holds run (`e2e/sets.ts`): `pr` runs every scenario but the timed-throughout `TIMED_SCENARIOS` (E6: outages past the disconnect grace; E24: a rate over a 20 s window), and a hold (`call.holds`) there checks its condition once and logs the skip; `timing` runs, in full, `TIMED_SCENARIOS` and `HOLD_SCENARIOS` (E19, E20, E21, E23: timed only in their holds, E23's one past the 90 s stale bound). Nightly, `integration-tests-sfu-e2e-timing` runs the `timing` set. `integration-tests-sfu-e2e` runs the `pr` set: on every PR that passes `heavy_gate` (a draft PR, or one not targeting dev, halts there first), except one whose changed files are all on `.circleci/sfu-e2e-skip-paths` (docs, other apps, other suites; syntax in the header of `.circleci/scripts/paths-changed.sh`; the path gate runs only after `heavy_gate`), and on every dev push. The `full-ci` label or `[full-ci]` forces it through the path gate (`CI_FULL_CI`, written to `$BASH_ENV` by `heavy_gate`). A red run of either job on dev opens the GitHub issue `dev red: <job>` (`.circleci/AGENTS.md`) |
+| `test-sfu-turn`: calls through a real TURN relay with executor-minted credentials (under a minute after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-turn` does both); Docker | no CI job: run it by hand when `sfu_ice_servers`, credential minting or the SDK's ICE server handling changes |
 | `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
+- **A scenario attaches its renegotiation wire before the join.** The SFU
+  publishes a joining peer's first offer as soon as it processes
+  `sfu.callJoin` and sends it again only 10 s later, so a wire attached after
+  the join leaves the peer without media for most of a media window. Join
+  with `joinWithRenegotiation` (`renegotiation.ts`; `clusterJoinNode` in
+  `users.ts` builds its node argument): it attaches the wire, follows cascade
+  redirects to `redirectTargets`, and holds offers until the join answer is
+  applied. `tests/sfu-renegotiation.unit.test.ts` (`pnpm run test-perf-unit`)
+  pins it.
 - **Browser suite (`tests/js/tests/sfu-browsers.test.ts`, helpers in
   `tests/js/helpers/sfu/browser/`).** Each user calls from its own
   Playwright browser context, loading `core/lib/index.js` from a loopback
@@ -111,6 +121,15 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   to 127.0.0.1:P, for that port only. It asserts each caller's selected
   candidate pair (`Snapshot.selectedRemotes`, from WebRTC stats) is the
   advertised address. Skips without passwordless `sudo -n iptables -t nat`.
+- `sfu-turn.test.ts` runs coturn (`coturn.ts`: `docker run --network host`,
+  `--use-auth-secret`, TCP only) and one executor whose `sfu_ice_servers`
+  entry holds its secret. It checks the minted pair, that the relay refuses a
+  pair made with another secret, and that a participant joined with
+  `relayOnly` (`iceTransportPolicy: "relay"`) has media both ways through a
+  `relay`/`tcp` candidate pair (`Snapshot.selectedLocals`). It fails without
+  Docker or a LAN address. A CI job for it needs Docker, which not every
+  runner host has. TLS is not covered: libwebrtc refuses a self-signed
+  certificate.
 - E17 switches one participant's network: `socketPorts(pid)` reads the
   participant process's TCP and UDP sockets from `/proc`, and the lease
   drops all their traffic (netem 100 % loss, matched by protocol and port)
@@ -304,7 +323,7 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   from the selector or a gap. A receiver's own PLI is not limited.
 - F: per audio track the larger of `AUDIO_RESERVE_BPS` 64 kbit/s and its
   measured rate, plus each video without simulcast; it is never touched.
-- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 4 s, `STEP_DOWN_IMMEDIATE`
+- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 2 s, `STEP_DOWN_IMMEDIATE`
   0.50, `STEP_DOWN_CONFIRM` 4 s (`2 * RATE_WINDOW`). A shortfall is an
   estimate strictly under the traffic (E < C + F). At the traffic a link
   with no bottleneck settles, and that is not a cap. At or under 0.50 of
@@ -313,10 +332,10 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   and under the traffic the same step waits until two fresh rate windows
   have both shown the shortfall. Downlink NACKs are not a separate signal:
   str0m emits `MediaEgressStats` on this same 30 s stats timer, and a NACK
-  in that interval can predate the shortfall. The upgrade line is
-  E >= H * (C + F + step). An estimate under the
-  traffic cannot meet it, so a step does not oscillate with the climb back.
-  With no bottleneck, str0m's estimate settles near the traffic it carries
+  in that interval can predate the shortfall. An upgrade hold starts at
+  E >= H * (C + F + step), and the step is granted at its end only if the
+  latest estimate is at E >= C + F + step, so an earlier reading alone never
+  buys a layer. With no bottleneck, str0m's estimate settles near the traffic it carries
   (about 1.5 times at full state). An overuse sets the estimate to 0.85 of
   the observed throughput and holds it there. That reading is under the
   traffic, so a cap that holds it for two windows is stepped down, and a
@@ -348,23 +367,30 @@ the moment a live layer's rate is first measured) lowers the loop's timeout.
   wait again. One fresh window under the traffic, including a reading on
   the 0.85 floor, does not step down. No estimate, or zero traffic, clears
   the timers and never steps.
-- Upgrades: the receiver has one hold (`hold_since`). It runs while the
-  cheapest step fits E >= H * (C + F + step), is re-checked at every run, and
-  a dip, ceiling change, track-set change or completed switch resets it. When
-  it ends, every step the headroom covers is granted in one run, cheapest
-  first, one layer per track, each checked with the steps granted before it;
-  then the hold starts again. Upgrades wait while the target layer, a
-  forwarded video or an audio track has no measured rate (its first packet +
-  `RATE_WINDOW` wakes the allocation), while a switch is pending, before the
-  first estimate and while the last one has `can_probe: false`. A peer that
-  never reports stays on the lowest layer.
+- Upgrades: the receiver has one hold (`hold_since`), and one hold grants one
+  step. It starts when the estimate fits the cheapest step,
+  E >= H * (C + F + step), and lasts `UPGRADE_HOLD`. A dip does not end it,
+  because a loaded host's estimate is a sawtooth: a probe reads far above the
+  line and overuse drops it within a second or two. At its end only the
+  cheapest step is granted, and only if the latest estimate covers
+  E >= C + F + step (no headroom); str0m reports only changes, so the latest
+  report is the current one. This check is for a capped link, whose estimate
+  sits over the traffic and under the traffic with a step: one probe spike
+  must not buy that layer. Else nothing is granted, and a later estimate that
+  fits starts a new hold. A further step needs a new hold. A collapse
+  (`STEP_DOWN_IMMEDIATE`), a ceiling change, a track-set change, a completed
+  switch, or no step left to take ends the hold. So does anything that blocks
+  upgrades: the target layer, a forwarded video or an audio track without a
+  measured rate (its first packet + `RATE_WINDOW` wakes the allocation), a
+  pending switch, no estimate yet, or a last one with `can_probe: false`. A
+  peer that never reports stays on the lowest layer.
 - A switch commits on a keyframe of the new layer. The old layer's cost counts
   until then, and a track with a pending switch is not switched again.
 - New tracks start on the lowest live layer, which is also the floor (video is
   never paused).
 - When a switch commits on a layer below the receiver's cap (the layer it
   wanted stopped), the cap drops to that layer: a layer that returns is
-  measured again (2 s) and earns its upgrade again (4 s hold, `can_probe`).
+  measured again (2 s) and earns its upgrade again (2 s hold, `can_probe`).
 - `SetQualityPreference` is a ceiling, not a choice: `high`, `auto` and unset
   let the estimate decide up to high. The estimate and the hold choose the
   layer at or below the ceiling; with no live layer there, the receiver gets
@@ -436,6 +462,13 @@ connected pair renegotiates only for an ICE restart (a network change) or for a
 section `replaceTrack` has to add; the offerer's sweep resends such an offer
 while it stays unanswered. T20 pins that with a lost ICE restart offer, which
 it causes through `onNetworkChange`.
+
+Mesh codecs: the two browsers negotiate with each other. Before the mesh
+applies a peer's description, it removes `max-fs` and `max-fr` from the VP9
+lines (`core/src/neighbourhood/meshSdp.ts`). Firefox adds them, and WebKit on
+GStreamer creates no VP9 encoder for a format that has them: it negotiates VP9
+and sends no video. WebKit moves to VP9 when its VP8 encoder fails mid-call
+(`Failed to encode frame`, seen under CPU load).
 
 Mesh presence (`core/src/neighbourhood/Session.ts`): each device in a mesh
 call puts two links into its agent's one online status, once, at join: a

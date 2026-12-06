@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use deno_core::anyhow::Error;
+use anyhow::Error;
 
 use super::{notification_pool_name, ChangedPredicates, PerspectiveInstance};
 use crate::perspectives::sparql_store::LinkImportStats;
@@ -36,15 +36,15 @@ impl PerspectiveInstance {
     pub(crate) async fn import_links_file(&self, path: &Path) -> Result<LinkImportStats, Error> {
         let this = self.clone();
         let path = path.to_path_buf();
-        tokio::spawn(async move { this.import_and_refresh(&path).await })
+        crate::rt::spawn(async move { this.import_and_refresh(&path).await })
             .await
-            .map_err(|e| deno_core::anyhow::anyhow!("import task join: {}", e))?
+            .map_err(|e| anyhow::anyhow!("import task join: {}", e))?
     }
 
     async fn import_and_refresh(&self, path: &Path) -> Result<LinkImportStats, Error> {
         let this = self.clone();
         let path = path.to_path_buf();
-        let stats = tokio::task::spawn_blocking(move || {
+        let stats = crate::rt::spawn_blocking(move || {
             // `persist_lock` first, as `persist_link_diff` takes it: a diff's tombstone
             // effects and `commit_batch_if`'s expectations are read and written under it,
             // and the load must land before or after them, never between.
@@ -59,7 +59,7 @@ impl PerspectiveInstance {
             Ok::<_, Error>(stats)
         })
         .await
-        .map_err(|e| deno_core::anyhow::anyhow!("import task join: {}", e))??;
+        .map_err(|e| anyhow::anyhow!("import task join: {}", e))??;
 
         // The load wrote no diff, so nothing downstream knows the graph
         // changed. Invalidate first — every cached or pooled view of the
@@ -98,7 +98,7 @@ impl PerspectiveInstance {
         self.request_notification_check();
 
         pools.map_err(|e| {
-            deno_core::anyhow::anyhow!(
+            anyhow::anyhow!(
                 "imported {} links, but a Prolog pool of the old graph was not dropped: {}",
                 stats.imported,
                 e

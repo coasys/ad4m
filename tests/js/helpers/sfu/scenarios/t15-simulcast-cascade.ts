@@ -23,14 +23,15 @@
 
 import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
 import { WebRtcPeer, PeerStats, SimulcastEncoding } from "../peer.js";
-import { startCluster, CascadeCluster, CascadeNode } from "../cascade.js";
+import { startCluster, CascadeCluster } from "../cascade.js";
 import {
   provisionClusterPeers,
   disconnectClusterPeers,
   ClusterPeerSession,
   registerClusterSfuMembers,
+  clusterJoinNode,
 } from "../users.js";
-import { wireRenegotiation, RenegotiationWire } from "../renegotiation.js";
+import { joinWithRenegotiation, RenegotiationWire } from "../renegotiation.js";
 
 const ROOM_NAME = "t15-simulcast-cascade";
 const NEIGHBOURHOOD = `windtunnel://t15`;
@@ -117,31 +118,12 @@ export const t15SimulcastCascade: Scenario = {
         simulcastEncodings: SIMULCAST_LAYERS,
       });
       await peerA.attachSyntheticStream();
-      const clientA = csA.byNode.get(nodeA.did)!.client;
-      wireA = await wireRenegotiation({
-        client: clientA,
+      ({ wire: wireA } = await joinWithRenegotiation({
         peer: peerA,
-        token: csA.byNode.get(nodeA.did)!.token,
-        port: nodeA.port,
+        node: clusterJoinNode(csA, nodeA, nodeA.did),
         neighbourhoodUrl: NEIGHBOURHOOD,
         roomName: ROOM_NAME,
-      });
-      const offerA = await peerA.createOffer();
-      const joinA = await clientA.call<{
-        sdpAnswer: string;
-        participantId: string;
-        redirectTo?: string;
-        streamMapping: string[];
-      }>("sfu.callJoin", {
-        neighbourhoodUrl: NEIGHBOURHOOD,
-        roomName: ROOM_NAME,
-        sdpOffer: JSON.stringify(offerA),
-      });
-
-      if (joinA.redirectTo) {
-        throw new Error(`T15: peer A got unexpected redirect to ${joinA.redirectTo}`);
-      }
-      await peerA.acceptAnswer(JSON.parse(joinA.sdpAnswer));
+      }));
       metrics["peerA_landed"] = nodeA.did;
 
       // --- Peer B (node 1) — should land on B due to max-per-node=1 ---
@@ -151,48 +133,18 @@ export const t15SimulcastCascade: Scenario = {
       await peerB.attachSyntheticStream();
 
       // Join node A first — expect redirect to B.
-      const clientBonA = csB.byNode.get(nodeA.did)!.client;
-      let joinB = await clientBonA.call<{
-        sdpAnswer: string;
-        participantId: string;
-        redirectTo?: string;
-        streamMapping: string[];
-      }>("sfu.callJoin", {
-        neighbourhoodUrl: NEIGHBOURHOOD,
-        roomName: ROOM_NAME,
-        sdpOffer: JSON.stringify(await peerB.createOffer()),
-      });
-
-      let landedNode: CascadeNode = nodeA;
-      if (joinB.redirectTo) {
-        metrics["peerB_redirected"] = true;
-        const targetNode = joinB.redirectTo === nodeB.did ? nodeB : nodeA;
-        landedNode = targetNode;
-        const clientBonTarget = csB.byNode.get(targetNode.did)!.client;
-        joinB = await clientBonTarget.call<{
-          sdpAnswer: string;
-          participantId: string;
-          redirectTo?: string;
-          streamMapping: string[];
-        }>("sfu.callJoin", {
-          neighbourhoodUrl: NEIGHBOURHOOD,
-          roomName: ROOM_NAME,
-          sdpOffer: JSON.stringify(await peerB.createOffer()),
-        });
-      } else {
-        metrics["peerB_redirected"] = false;
-      }
-      metrics["peerB_landed"] = landedNode.did;
-
-      await peerB.acceptAnswer(JSON.parse(joinB.sdpAnswer));
-      wireB = await wireRenegotiation({
-        client: csB.byNode.get(landedNode.did)!.client,
+      const targetsB = cluster.nodes.map((n) => clusterJoinNode(csB, n, n.did));
+      const joinedB = await joinWithRenegotiation({
         peer: peerB,
-        token: csB.byNode.get(landedNode.did)!.token,
-        port: landedNode.port,
+        node: targetsB[0],
+        redirectTargets: targetsB,
         neighbourhoodUrl: NEIGHBOURHOOD,
         roomName: ROOM_NAME,
       });
+      wireB = joinedB.wire;
+      const landedNode = joinedB.landed.nodeDid === nodeB.did ? nodeB : nodeA;
+      metrics["peerB_redirected"] = joinedB.redirects > 0;
+      metrics["peerB_landed"] = landedNode.did;
 
       // Wait for pipe transport between nodes.
       const pipeStart = Date.now();

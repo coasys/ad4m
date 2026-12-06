@@ -12,6 +12,7 @@ before you work there.
 |---|---|
 | `rust-executor/` | `rust-executor/AGENTS.md` (the runtime; the biggest package) |
 | `cli/`, `rust-client/` | `ad4m` CLI binary; Rust client for the executor's WS RPC |
+| `ad4m-literal/` | `Literal`, the `literal:` URL codec; pure Rust, builds for wasm32; `ad4m-client` re-exports it |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
@@ -110,21 +111,32 @@ There is no `executor/` package any more: ignore references to it in older docs.
 - **Commit only the change.** No review-reply notes, scratch files, logs or
   local planning files. Design docs go to `planning/` (rule above).
 - `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24.
-- Run `cargo fmt --all` (and push) from the worktree's own top level. In the
-  main checkout it exits 0 and changes nothing in a linked worktree, so CI
-  fails `fmt --check`.
+- Run `scripts/fmt.sh` (and push) from the worktree's own top level, and
+  `scripts/fmt.sh --check` before a push. Not `cargo fmt --all` alone:
+  `rust-executor/src/lib.rs` pulls its crate roots in with `include!`, which
+  rustfmt does not follow, so `cargo fmt` skips every executor module and
+  still exits 0. In the main checkout the script changes nothing in a linked
+  worktree, so CI fails `fmt --check`.
 
 ## PR rules
 
 - A change the TS client can see needs integration tests under `tests/js` and
   docs, not only Rust tests.
 - Zero unresolved CodeRabbit threads before the PR goes to a human reviewer.
+- **Run the nightly suites of the area you change before the merge.** The PR
+  pipeline does not run the nightly jobs, so a regression in them shows only
+  the night after the merge. A PR that changes code a nightly job covers runs
+  that job's suite on its head, updates the suite when the change alters what
+  it measures, and puts the result in the PR's test plan: pass or fail, and
+  the job's perf numbers next to the last nightly values. The map from code
+  to job and the commands are in `.circleci/AGENTS.md` ("Nightly suites
+  before a merge").
 - Bot commits and PRs carry no `Co-Authored-By: Claude` trailer and no
   "Generated with" line.
 
 ## Where the detail lives
 
-- Integration suites, test lanes, port conflicts, rebuild requirements, AI and agent-scale wind tunnels: `tests/js/AGENTS.md`
+- Integration suites, test lanes, port conflicts, rebuild requirements, AI, agent-scale and link-scale wind tunnels: `tests/js/AGENTS.md`
 - SFU wind tunnel (e2e, browsers, cascade), and the mesh signalling and presence
   rules of `core/src/neighbourhood/` it pins: `tests/js/helpers/sfu/AGENTS.md`
 - CI, nightly `nightly-llm-e2e`, runner failures, K2 bootstrap-srv install: `.circleci/AGENTS.md`
