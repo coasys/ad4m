@@ -16,8 +16,8 @@ An **expression** is data signed by an agent: `{author, timestamp, data, proof}`
 
 1. `LanguageController::parse_expr_url` splits the URL into language and expression address.
 2. `literal:` URLs decode in Rust. Other reads use the language's `expressionGet(address)`, unless an executor cache answers first. Calls into the language run as `AgentContext::main_agent()`.
-3. If the language says `isImmutableExpression(address)`, the executor reads the SQLite `expression` cache first, and writes to it after a fetch.
-4. The agent language has a separate in-memory cache keyed by language address and DID. A found profile stays for 5 minutes; a missing profile stays for 60 seconds. Errors are not cached. The cache holds at most 10,000 entries. The executor verifies the proof again on each read, including a cache hit. Local profile writes invalidate the affected entries.
+3. The agent language checks a separate in-memory cache first, keyed by language address and DID. A hit returns without the SQLite lookup in the next step. A found profile stays for up to 5 minutes; a missing profile stays for up to 60 seconds. The cache holds at most 10,000 entries and drops the least recently used. Errors are not cached. The executor verifies the proof again on each read, including a cache hit. Local profile writes invalidate the affected entries.
+4. If the language says `isImmutableExpression(address)`, the executor reads the SQLite `expression` cache first, and writes to it after a fetch. A profile-cache hit never reaches this step.
 5. `verify_expression_proof` sorts the keys of `data`, checks the signature and the signer's key log ([Signing and verification](../../agents/identity/signing-and-verification.md)), and sets `proof.valid` / `proof.invalid`.
 
 `expression.create(content, language)`:
