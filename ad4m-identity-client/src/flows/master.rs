@@ -1988,8 +1988,12 @@ async fn mark_gated<R: ExecutorRpc>(
 /// with the retry list kept: the caller removes again.
 ///
 /// A [`Vault::master_index`] of `None` is no key, or a key whose index the vault cannot tell:
-/// nothing is forgotten and the answer is [`ClientError::Protocol`], with the retry list and
-/// any staged key where they were.
+/// nothing is forgotten and the answer is [`ClientError::Protocol`]. The staged key at or
+/// behind the log and the retry list of `did` are still cleared, as after a forget: a removal
+/// whose forget landed and whose mark failed leaves them, and no retry would reach them
+/// otherwise. The record says already that this device keeps none. A removal over a vault that
+/// keeps no key of `did` answers the same. The [`Forgot::Kept`] answer clears neither: a key is
+/// kept, and its owed pushes can still be sent.
 ///
 /// # Against a holder mark and a proof on the same computer
 ///
@@ -2170,6 +2174,10 @@ pub async fn remove_master<R: ExecutorRpc>(
         // not see it. An unknown index (`None`) forgets nothing, and is no removal either: a
         // key may be kept.
         if vault.master_index(&scid)?.is_none() {
+            // A removal whose forget landed and whose later step failed finds the vault
+            // empty: its cleanup still runs, so the stage and the retry list do not outlive
+            // the key.
+            clear_after_removal(vault, &scid, &log_chain)?;
             return Err(ClientError::Protocol(
                 "the vault cannot tell which master key it keeps, if any: none was forgotten"
                     .into(),
@@ -2245,12 +2253,19 @@ pub async fn remove_master<R: ExecutorRpc>(
             (layers.len() != before).then_some(())
         })?;
     }
-    // A stage at or behind the log would be promoted or kept by the next refresh, bringing back
-    // the key the person just removed. One ahead is a rotation in flight: its owner decides.
-    let current = log_chain.state().masters.len().saturating_sub(1);
-    if let Some(staged) = vault.staged_index(&scid)? {
+    clear_after_removal(vault, &scid, &log_chain)?;
+    Ok(version)
+}
+
+/// What a removal leaves behind: a stage at or behind `chain`'s current master, which the next
+/// refresh would promote or keep, bringing back the key the person removed (one ahead is a
+/// rotation in flight, and its owner decides), and the retry list of `scid`, whose pushes need
+/// a key. Safe whether or not the vault keeps a key; it claims no deletion.
+fn clear_after_removal(vault: &dyn Vault, scid: &str, chain: &KelChain) -> Result<(), ClientError> {
+    let current = chain.state().masters.len().saturating_sub(1);
+    if let Some(staged) = vault.staged_index(scid)? {
         if usize::try_from(staged).is_ok_and(|staged| staged <= current) {
-            vault.discard_staged(&scid, staged, None)?;
+            vault.discard_staged(scid, staged, None)?;
         }
     }
     for push in vault.pending_pushes()? {
@@ -2258,7 +2273,7 @@ pub async fn remove_master<R: ExecutorRpc>(
             vault.push_done(&push)?;
         }
     }
-    Ok(version)
+    Ok(())
 }
 
 /// After a removal's acknowledgement or forget failed: the vault still keeps its key, so the

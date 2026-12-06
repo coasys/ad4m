@@ -1254,8 +1254,9 @@ current master key:
   the removed key back. The vault forgets the key only after the write and these
   acknowledgements; when one fails, the app keeps the key and reports the error, and the
   person removes it again. When the vault cannot tell which key it keeps, if any, the app
-  forgets none, reports an error and keeps its retry list; so a second removal on an emptied
-  vault is an error too. A master key sent after the removal is a new delivery. Of two
+  forgets none and reports an error, but still discards a staged key that is not ahead of the
+  log and empties the retry list of the identity; so a second removal on an emptied vault is
+  an error too, and it finishes a removal whose forget landed and whose later step failed. A master key sent after the removal is a new delivery. Of two
   devices removing it at once, the second write builds on the first's version and is refused.
   Against a holder mark of an app that shares its vault, the removal first reserves: it moves
   the custody epoch before it reads the record, and forgets the key only at that epoch. A mark
@@ -1308,7 +1309,8 @@ current master key:
   it may have been removed, and the failure is reported. Every app on the device shares the vault, so a refresh in
   any of them may find a staged key, and judges it by its master index against the log's
   current master index: **equal**, it promotes it (and lists the device holding it, with a
-  fact the key proves), after the log passed the check of the mark and kept event above;
+  fact the key proves; where the vault refuses the proof and keeps the key with no proven fact,
+  it lists the device `holdsMaster: false` and signs no fact), after the log passed the check of the mark and kept event above;
   **ahead**, it leaves it staged (a rotation's publish may be on its way); **behind**, or the
   identity has ended, it discards it (a later rotation superseded it, or its publish was
   refused long ago). A rotation whose own promotion finds the key already promoted by such a
