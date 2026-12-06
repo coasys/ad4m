@@ -10,10 +10,10 @@
 #    Prints `wasm32 link: ok` or `wasm32 link: failed`.
 # 3. The size of that Wasm, raw and gzip (-9), as cargo writes it: no wasm-bindgen and no
 #    wasm-opt pass.
-# 4. The link test crate's wasm-bindgen tests under Node (web-executor-link-test/tests/),
-#    when wasm-bindgen-test-runner is on the PATH; skipped otherwise.
+# 4. The link test crate's wasm-bindgen tests under Node (web-executor-link-test/tests/).
+#    A missing wasm-bindgen-test-runner fails the script.
 #
-# Exit 0 only when the check, the link and the tests (if run) pass. Uses CARGO_TARGET_DIR
+# Exit 0 only when the check, the link and the tests pass. Uses CARGO_TARGET_DIR
 # when it is set. The compiler output of a failing step is in $LOG_DIR (default: a temporary
 # directory, printed on failure).
 
@@ -72,7 +72,8 @@ if command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
         STATUS=1
     fi
 else
-    echo "wasm32 tests: skipped (no wasm-bindgen-test-runner)"
+    echo "wasm32 tests: failed (no wasm-bindgen-test-runner)"
+    STATUS=1
 fi
 
 exit "$STATUS"
