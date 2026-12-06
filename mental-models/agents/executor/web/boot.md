@@ -21,7 +21,7 @@ The [web executor](README.md) runs in a Worker. `dispatch` serves one RPC frame 
 <details><summary>Where in the code</summary>
 
 - [rust-executor/src/web/boot.rs](../../../../rust-executor/src/web/boot.rs): `boot`, `dispatch`, `BootConfig`.
-- [web-executor/src/lib.rs](../../../../web-executor/src/lib.rs): the wasm-bindgen exports. Logs go to the console. The level argument defaults to `warn`. The code does not read `AD4M_WEB_LOG`. Empty on native.
+- [web-executor/src/lib.rs](../../../../web-executor/src/lib.rs): the wasm-bindgen exports. `agent_peek` reads the stored agent file without the booted core (the worker's `agent.peek` op — Connect's unlock prompt while boot still queues RPC frames); `executor_status` the version, commit and the languages' states. Logs go to the console. The level argument defaults to `warn`. The code does not read `AD4M_WEB_LOG`. Empty on native.
 - [scripts/web-executor/build.sh](../../../../scripts/web-executor/build.sh): release build, then wasm-bindgen glue for Node (`web-executor/pkg/node`) or the browser (`web-executor/pkg/web`). The CLI version must match `wasm-bindgen` in `Cargo.lock`. `wasm-opt -Oz` runs when it is installed.
 - [tests/web-executor/smoke.mjs](../../../../tests/web-executor/smoke.mjs): the six calls.
 

@@ -21,6 +21,8 @@ export interface WebExecutorCore {
   files_persistent(): boolean
   open_storage(persist: boolean): Promise<string>
   storage_status(): string
+  agent_peek(): string
+  executor_status(): string
   flush_database(): Promise<void>
   connect(onFrame: (text: string) => void, onClosed: () => void): CoreConnection
   on_panic(callback: (message: string) => void): void
@@ -67,6 +69,35 @@ export interface Port {
 export interface ServedCore {
   /** An uncaught error in the Worker: ends it when the core trapped. Returns whether it did. */
   fatal(error: unknown): boolean
+  /**
+   * The Worker's own stop for a leader takeover (multitab.ts): the page may be frozen and
+   * unable to stop it, so the Worker flushes, ends every connection and says `dead` — the
+   * page ends its sockets whenever it reads it — then `closed` (the entry ends the Worker,
+   * letting go of the storage lock and the OPFS handles so the usurper's Worker can open the
+   * store).
+   */
+  stop(reason: string): Promise<void>
+}
+
+/**
+ * Wrap every `console` level so each line the Worker writes lands in the returned array
+ * (bounded), for `log.tail` — what Connect's "Copy diagnostics" attaches. Install before
+ * anything logs.
+ */
+export function consoleTail(max = 300): string[] {
+  const lines: string[] = []
+  for (const level of ['debug', 'log', 'info', 'warn', 'error'] as const) {
+    const original = console[level].bind(console)
+    console[level] = (...args: unknown[]) => {
+      lines.push(`[${level}] ${args.map((arg) => typeof arg === 'string' ? arg : tailArg(arg)).join(' ')}`)
+      if (lines.length > max) lines.shift()
+      original(...args)
+    }
+  }
+  return lines
+}
+function tailArg(arg: unknown): string {
+  try { return JSON.stringify(arg) } catch { return String(arg) }
 }
 
 /**
@@ -74,6 +105,11 @@ export interface ServedCore {
  * A1), before the core boots; `null` (or no `files`) keeps them in memory only. A store that
  * fails to open or load ends the boot: a page that asked for persistence must not run on an
  * empty agent it would then write over its stored one.
+ *
+ * `early` holds worker ops answered at any time, booted or not (`agent.peek`,
+ * `executor.status`, `log.tail` — what Connect's status panel and its unlock prompt ask while
+ * the storage wait still queues every RPC frame). An early op shadows a booted `calls` op of
+ * the same name.
  */
 export function serveCore(
   core: WebExecutorCore,
@@ -81,6 +117,7 @@ export function serveCore(
   files?: () => Promise<FileStore | null>,
   /** Runs after the `worker.close` ack was posted: the browser entry closes its Worker. */
   closed?: () => void,
+  early?: Record<string, (args: never) => unknown>,
 ): ServedCore {
   const connections = new Map<number, CoreConnection>()
   let calls: Record<string, (args: never) => Promise<unknown>> | null = null
@@ -106,6 +143,17 @@ export function serveCore(
     if (!trapped) return false
     die(`web executor panicked: ${panicMessage ?? String((error as Error)?.message ?? error)}`)
     return true
+  }
+
+  const stop = async (reason: string): Promise<void> => {
+    if (deadReason !== null) return
+    closing = true
+    try { await core.flush_database() } catch {}
+    // Each close posts `closed` through the core's onClosed (unlike the planned stop, the page
+    // may never read the reply, so every connection ends here).
+    for (const connection of [...connections.values()]) connection.close()
+    die(reason)
+    if (closed) setTimeout(closed, 0)
   }
 
   /** Calls into the core; a trap there ends the Worker. */
@@ -150,27 +198,47 @@ export function serveCore(
       case 'call': {
         // A worker op (localLanguage.load, linkLanguage.attach, ...): the reply
         // goes back once it resolves; a missing op or a throw answers the error.
-        const { id, call, args } = message
-        const op = calls?.[call]
+        const op = early?.[message.call] ?? calls?.[message.call]
         if (!op) {
-          port.post({ op: 'reply', id, ok: false, error: `unknown call op: ${call}` })
+          port.post({ op: 'reply', id: message.id, ok: false, error: `unknown call op: ${message.call}` })
           break
         }
-        void op(args as never).then(
-          (result) => port.post({ op: 'reply', id, ok: true, result }),
-          (error) => {
-            const text = String((error as Error)?.message ?? error)
-            if (!fatal(error)) port.post({ op: 'reply', id, ok: false, error: text })
-          },
-        )
+        runCall(message, op)
         break
       }
     }
   }
 
+  /** Runs one `call` op and posts its `reply`; a trap in the core ends the Worker. */
+  const runCall = (message: Extract<ToWorker, { op: 'call' }>, op: (args: never) => unknown) => {
+    const { id, args } = message
+    void Promise.resolve().then(() => op(args as never)).then(
+      (result) => port.post({ op: 'reply', id, ok: true, result }),
+      (error) => {
+        const text = String((error as Error)?.message ?? error)
+        if (!fatal(error)) port.post({ op: 'reply', id, ok: false, error: text })
+      },
+    )
+  }
+
   // Declared before port.listen: the browser entry's listen replays the queued
   // 'boot' message synchronously, so bootWith can run inside the listen call.
-  const progress = (update: BootProgress) => port.post({ op: 'progress', progress: update })
+  //
+  // Every phase change also logs how long the phase that just ended took
+  // (`[ad4m boot] phase X took N ms`): the console is the diagnostics the
+  // "ADAM status" panel copies, and a boot that stalls says where it stopped.
+  // The 'wasm' phase's own timing is logged by the entry (it loads the glue).
+  let phaseStartedAt: { phase: string; at: number } | null = null
+  const progress = (update: BootProgress) => {
+    const now = performance.now()
+    if (update.phase !== phaseStartedAt?.phase) {
+      if (phaseStartedAt !== null) {
+        console.log(`[ad4m boot] phase ${phaseStartedAt.phase} took ${Math.round(now - phaseStartedAt.at)} ms`)
+      }
+      phaseStartedAt = { phase: update.phase, at: now }
+    }
+    port.post({ op: 'progress', progress: update })
+  }
 
   port.listen((message) => {
     if (message.op === 'boot') {
@@ -179,8 +247,14 @@ export function serveCore(
       void bootWith(message)
       return
     }
-    if (!booted) waiting.push(message)
-    else handle(message)
+    if (!booted) {
+      // An early op answers while RPC frames and other calls still wait for the boot.
+      const op = message.op === 'call' ? early?.[message.call] : undefined
+      if (op) runCall(message, op)
+      else waiting.push(message)
+      return
+    }
+    handle(message)
   })
 
   async function bootWith(message: Extract<ToWorker, { op: 'boot' }>) {
@@ -258,5 +332,5 @@ export function serveCore(
     for (const queued of waiting.splice(0)) handle(queued)
   }
 
-  return { fatal }
+  return { fatal, stop }
 }

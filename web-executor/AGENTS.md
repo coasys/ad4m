@@ -20,8 +20,9 @@ JS calls and sends the core's `log` records to the console.
   `WorkerSocket.ts` (`WorkerHost`, and the WebSocket surface `ApiClient` uses: each socket is
   one connection), `worker.ts` (the Worker's side), `node.ts` + `node-worker.ts`
   (`worker_threads`), `browser.ts` + `browser-worker.ts` (a module Worker; `startTabExecutor` shares one Worker per
-  origin), `multitab.ts` (Web Locks leader election and the BroadcastChannel relay followers'
-  sockets take; `tests/web-executor/multitab.test.mjs`), `protocol.ts`
+  origin), `multitab.ts` (Web Locks leader election, liveness pings and lock-steal takeover
+  (`steal` and `signal` exclude each other — a steal is unabortable) of a frozen leader, and the
+  BroadcastChannel relay followers' sockets take; `tests/web-executor/multitab.test.mjs`), `protocol.ts`
   (the messages), `language-host.ts` (the page's languages behind the fixed export table;
   `serveCore` registers the host at boot, and the one test fixture only when the boot
   message's `testFixture` asks for it — `node.ts`'s test option, never a production boot),
@@ -97,11 +98,13 @@ JS calls and sends the core's `log` records to the console.
   failed-init semantics, neighbourhood publish/join and link sync over the repo's
   link-server).
 - Real browser (headless Chromium, playwright-core): `bash scripts/web-executor/e2e.sh`
-  (`tests/web-executor/e2e/`: reload on OPFS, the two-tab leader change, two browser
-  contexts, a neighbourhood through the link-server). Not run by CI: no CI job provisions a
-  Chromium browser; run locally. Expected result: 4 pass, 0 skipped — the brotli shim
-  (`js/brotli-shim.ts`) supplies Wasm brotli where `CompressionStream('brotli')` is
-  unavailable, so the neighbourhood test no longer skips.
+  (`tests/web-executor/e2e/`: reload on OPFS, the two-tab leader change, a frozen leader
+  flagged `unresponsive` and taken over (the page busy-blocks on a SharedArrayBuffer a
+  pre-armed Worker flips on a broadcast — `?coi=1` gets the isolation that needs), two browser
+  contexts, a neighbourhood through the link-server, the Connect boot paths). Not run by CI:
+  no CI job provisions a Chromium browser; run locally. Expected result: 10 pass, 0 skipped —
+  the brotli shim (`js/brotli-shim.ts`) supplies Wasm brotli where
+  `CompressionStream('brotli')` is unavailable, so the neighbourhood test no longer skips.
 - Persistence: in a browser the agent file and profiles are written through to IndexedDB
   (`file-store.ts`), and the database (perspectives, links) lives in OPFS SAHPool, else an
   IndexedDB snapshot (`rust-executor/src/web/db.rs`). A reload keeps the agent (locked

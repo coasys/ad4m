@@ -16,6 +16,9 @@ const { agent, client, tab, startTabExecutor } = vi.hoisted(() => {
   const tab = {
     WorkerSocket: class {},
     role: 'leader',
+    leader: null as null | { id: string | null; version: string | null; commit: string | null; unresponsive: boolean },
+    onLeaderChange: null as null | ((leader: unknown) => void),
+    takeover: vi.fn(),
     call: vi.fn(),
     close: vi.fn(),
     leading: new Promise<void>(() => {}) as Promise<void>,
@@ -89,6 +92,24 @@ function digestsOf(files: Record<string, string | Uint8Array>): Record<string, s
     [name, `sha512-${createHash('sha512').update(content).digest('base64')}`]));
 }
 
+/** A fake Cache Storage (`caches.open`): request url → stored bytes. */
+function fakeCacheStorage() {
+  const entries = new Map<string, Uint8Array>();
+  const cache = {
+    match: vi.fn(async (request: Request) => {
+      const bytes = entries.get(request.url);
+      return bytes === undefined ? undefined : new Response(bytes.slice().buffer);
+    }),
+    put: vi.fn(async (request: Request, response: Response) => {
+      entries.set(request.url, new Uint8Array(await response.arrayBuffer()));
+    }),
+    keys: vi.fn(async () => [...entries.keys()].map((url) => new Request(url))),
+    delete: vi.fn(async (request: Request) => entries.delete(request.url)),
+  };
+  vi.stubGlobal('caches', { open: vi.fn(async () => cache) });
+  return { cache, entries };
+}
+
 /** The bytes behind a blob: URL the code under test made. */
 async function blobOf(url: string): Promise<Blob> {
   const blob = (createdBlobs as Map<string, Blob>).get(url);
@@ -158,6 +179,8 @@ describe('Run ADAM in this browser', () => {
     localStorage.clear();
     vi.clearAllMocks();
     tab.role = 'leader';
+    tab.leader = null;
+    tab.onLeaderChange = null;
     tab.leading = new Promise<void>(() => {});
     tab.onRoleChange = null;
     tab.call.mockImplementation(async (name: string) =>
@@ -364,6 +387,24 @@ describe('Run ADAM in this browser', () => {
       const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
       await expect(core.connectInBrowser()).rejects.toThrow(/digest/);
       expect(startTabExecutor).not.toHaveBeenCalled();
+    });
+
+    it('a reload over the asset cache fetches nothing', async () => {
+      vi.stubGlobal('AD4M_EXECUTOR_DIGESTS', digestsOf(FILES));
+      const { entries } = fakeCacheStorage();
+      const first = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
+      await first.connectInBrowser();
+      expect(calls.length).toBe(Object.keys(FILES).length);
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(FILES).length));
+
+      calls.length = 0;
+      const second = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
+      await second.connectInBrowser();
+
+      expect(calls).toEqual([]);
+      const [opts] = startTabExecutor.mock.calls[1] as any[];
+      expect(String(opts.workerUrl)).toMatch(/^blob:/);
+      expect(opts.config).toMatchObject({ seed: { seed: 1 } });
     });
   });
 
@@ -775,6 +816,110 @@ describe('Run ADAM in this browser', () => {
       // Stream was cancelled early: fewer than all 70 chunks were delivered
       expect(chunksDelivered).toBeLessThan(TOTAL_CHUNKS);
     });
+
+    // ── The digest-keyed asset cache ─────────────────────────────────────────
+    //
+    // The files a remote source verified are kept in Cache Storage under their
+    // sha512 digests (`writeAssetCache`, floated past the Worker start). A reload
+    // asking for the same digests is a hit: no fetch, no untar, no re-verify.
+
+    it('a reload over the asset cache skips the fetch, the untar and the verify', async () => {
+      const { entries } = fakeCacheStorage();
+      const first = new Ad4mConnect(packageOptions());
+      await first.connectInBrowser();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // The verified files land in the cache while the Worker starts.
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(DIST).length));
+
+      // A reload asking for the same digests boots even with the network gone.
+      fetchMock.mockRejectedValue(new Error('offline'));
+      const second = new Ad4mConnect(packageOptions());
+      await second.connectInBrowser();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(startTabExecutor).toHaveBeenCalledTimes(2);
+      const [opts] = startTabExecutor.mock.calls[1] as any[];
+      expect(String(opts.workerUrl)).toMatch(/^blob:/);
+      expect(await (await blobOf(String(opts.workerUrl))).text()).toBe('WORKER JS');
+      expect((await blobOf(opts.assets['web_executor_bg.wasm'])).type).toBe('application/wasm');
+      expect(opts.config).toMatchObject({ seed: SEED });
+    });
+
+    it('reports the page boot phases, the cached path marked', async () => {
+      fakeCacheStorage();
+      const coldPhases: string[] = [];
+      const first = new Ad4mConnect(packageOptions());
+      first.addEventListener('browserprogress', (e: any) =>
+        coldPhases.push(`${e.detail.phase}:${e.detail.status ?? ''}`));
+      await first.connectInBrowser();
+
+      const warmPhases: string[] = [];
+      const second = new Ad4mConnect(packageOptions());
+      second.addEventListener('browserprogress', (e: any) =>
+        warmPhases.push(`${e.detail.phase}:${e.detail.status ?? ''}`));
+      await second.connectInBrowser();
+
+      expect(coldPhases).toEqual(['download:', 'verify:', 'worker:']);
+      expect(warmPhases).toEqual(['download:cached', 'worker:']);
+    });
+
+    it('logs each boot step as [ad4m boot] phase <name> took N ms', async () => {
+      const { entries } = fakeCacheStorage();
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const phases = () => log.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('[ad4m boot]'));
+
+      await new Ad4mConnect(packageOptions()).connectInBrowser();
+      const cold = phases().join('\n');
+      expect(cold).toMatch(/phase cache took \d+ ms \(miss\)/);
+      expect(cold).toMatch(/phase download took \d+ ms/);
+      expect(cold).toMatch(/phase untar took \d+ ms/);
+      expect(cold).toMatch(/phase verify took \d+ ms/);
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(DIST).length));
+
+      log.mockClear();
+      await new Ad4mConnect(packageOptions()).connectInBrowser();
+      const lines = phases().join('\n');
+      expect(lines).toMatch(/phase cache took \d+ ms \(hit: 5 files\)/);
+      expect(lines).not.toMatch(/phase download took \d+ ms/);
+      expect(lines).not.toMatch(/phase untar took \d+ ms/);
+      log.mockRestore();
+    });
+
+    it('a partial cache is a miss: the network path runs and the write completes it', async () => {
+      const { entries } = fakeCacheStorage();
+      const digests = digestsOf(DIST);
+      const onlyWorker = new URL(
+        `https://ad4m-executor.invalid/worker.js?digest=${encodeURIComponent(digests['worker.js'])}`).href;
+      entries.set(onlyWorker, new TextEncoder().encode('STALE'));
+
+      const core = new Ad4mConnect(packageOptions());
+      await core.connectInBrowser();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(DIST).length));
+      expect(new TextDecoder().decode(entries.get(onlyWorker))).toBe('WORKER JS');
+    });
+
+    it('an entry no wanted digest names is pruned when the cache is written', async () => {
+      const { entries } = fakeCacheStorage();
+      const stale = 'https://ad4m-executor.invalid/worker.js?digest=sha512-ofAnOlderBuild';
+      entries.set(stale, new Uint8Array([9]));
+
+      const core = new Ad4mConnect(packageOptions());
+      await core.connectInBrowser();
+
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(DIST).length));
+      expect(entries.has(stale)).toBe(false);
+    });
+
+    it('a failed cache write only loses the cache, not the boot', async () => {
+      const { cache } = fakeCacheStorage();
+      cache.put.mockRejectedValue(new Error('QuotaExceededError'));
+
+      const core = new Ad4mConnect(packageOptions());
+      await expect(core.connectInBrowser()).resolves.toBe(client);
+      expect(startTabExecutor).toHaveBeenCalledOnce();
+    });
   });
 
   it('exposes the operator grant: all capabilities, operator true, and no token', async () => {
@@ -796,6 +941,159 @@ describe('Run ADAM in this browser', () => {
     expect(hasStoredBrowserSession()).toBe(true);
     core.leaveBrowser();
     expect(hasStoredBrowserSession()).toBe(false);
+  });
+
+  describe('ADAM status', () => {
+    it('a locked reload answers the prompt from agent.peek while agent.status still waits', async () => {
+      // The boot still runs: the RPC frame queues until it ends, so `agent.status` never
+      // settles here; `agent.peek` reads the stored agent file ahead of the queue.
+      agent.status.mockReturnValue(new Promise(() => {}));
+      tab.call.mockImplementation(async (name: string) =>
+        name === 'agent.peek' ? { initialized: true, did: 'did:key:z1' } : undefined);
+      const core = new Ad4mConnect(options());
+      const auth: string[] = [];
+      core.addEventListener('authstatechange', (e: any) => auth.push(e.detail));
+
+      await core.connectInBrowser();
+
+      expect(tab.call).toHaveBeenCalledWith('agent.peek');
+      expect(core.authState).toBe('locked');
+      expect(core.browserAgent).toEqual({ initialized: true, did: 'did:key:z1' });
+      expect(auth).toEqual(['locked']);
+    });
+
+    it('an executor without agent.peek falls back to agent.status', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: false, did: 'did:key:z9' }));
+      tab.call.mockImplementation(async (name: string) => {
+        if (name === 'agent.peek') throw new Error('unknown call op: agent.peek');
+      });
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      expect(core.browserAgent).toEqual({ initialized: true, did: 'did:key:z9' });
+      expect(core.authState).toBe('locked');
+    });
+
+    it('the real status still wins when the executor is already booted', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      tab.call.mockImplementation(async (name: string) =>
+        name === 'agent.peek' ? { initialized: true, did: 'did:key:z1' } : undefined);
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      // The settled status outranks the peek's blind "locked".
+      expect(core.authState).toBe('authenticated');
+    });
+
+    it('browserStatus gathers the panel fields, unlocked from the live status', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      (client as any).perspective = {
+        all: vi.fn(async () => [
+          { uuid: 'u1', name: 'main', state: 'SYNCED', sharedUrl: 'nh://x', neighbourhood: {} },
+          { uuid: 'u2', name: 'priv', state: 'PRIVATE', sharedUrl: null, neighbourhood: null },
+        ]),
+        snapshotByUUID: vi.fn(async (uuid: string) => ({ links: uuid === 'u1' ? [{}, {}, {}] : [{}] })),
+      };
+      tab.call.mockImplementation(async (name: string) => {
+        switch (name) {
+          case 'agent.peek': return { initialized: true, did: 'did:key:z1' };
+          case 'executor.status': return {
+            version: '0.13.1-staging.25', commit: 'abc123',
+            languages: [{ address: 'Qm1', name: 'languages', state: 'ready', error: null }],
+          };
+          case 'storage.status': return { backend: 'opfs', persistent: true, skipped: [] };
+          case 'files.status': return { persistent: true };
+          case 'log.tail': return { lines: ['[log] one', '[log] two'] };
+          default: throw new Error(`unexpected ${name}`);
+        }
+      });
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+
+      const s = await core.browserStatus();
+      expect(s).toMatchObject({
+        mode: 'browser',
+        leader: true,
+        agent: { initialized: true, unlocked: true, did: 'did:key:z1' },
+        executor: { version: '0.13.1-staging.25', commit: 'abc123' },
+        perspectives: [
+          { uuid: 'u1', name: 'main', state: 'SYNCED', sharedUrl: 'nh://x', linkCount: 3 },
+          { uuid: 'u2', name: 'priv', state: 'PRIVATE', sharedUrl: null, linkCount: 1 },
+        ],
+        storage: { backend: 'opfs' },
+      });
+      expect(s!.executor!.languages[0]).toMatchObject({ state: 'ready', name: 'languages' });
+
+      const diagnostics = await core.browserDiagnostics();
+      const [json] = diagnostics.split('\n\n');
+      expect(JSON.parse(json).agent.did).toBe('did:key:z1');
+      expect(diagnostics).toContain('[log] one');
+      expect(diagnostics).toContain('[log] two');
+    });
+
+    it('browserStatus while still booting shows the peek and no perspectives', async () => {
+      agent.status.mockReturnValue(new Promise(() => {}));
+      tab.call.mockImplementation(async (name: string) => {
+        switch (name) {
+          case 'agent.peek': return { initialized: true, did: 'did:key:z1' };
+          case 'executor.status': return { version: '0.13.1', commit: '', languages: [] };
+          default: throw new Error(`unexpected ${name}`);
+        }
+      });
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      const s = await core.browserStatus();
+      expect(s!.agent).toEqual({ initialized: true, unlocked: false, did: 'did:key:z1' });
+      expect(s!.perspectives).toBeNull();
+    });
+
+    it('a follower reports the leader it sees: build, unresponsive, the mismatch flag', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      tab.role = 'follower';
+      tab.leader = { id: 'tab-a', version: '0.10.2-staging.3', commit: 'abc', unresponsive: false };
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+
+      const s = await core.browserStatus();
+      expect(s!.leader).toBe(false);
+      expect(s!.leaderInfo).toEqual({ id: 'tab-a', version: '0.10.2-staging.3', commit: 'abc', unresponsive: false });
+      expect(s!.buildMismatch).toBe(false);
+    });
+
+    it('a leader on another build is flagged; a frozen one reports unresponsive', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      tab.role = 'follower';
+      tab.leader = { id: 'tab-a', version: '0.10.2-staging.99', commit: null, unresponsive: true };
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+
+      const s = await core.browserStatus();
+      expect(s!.leaderInfo?.unresponsive).toBe(true);
+      expect(s!.buildMismatch).toBe(true);
+    });
+
+    it('a leading tab reports no leaderInfo and no mismatch', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      const s = await core.browserStatus();
+      expect(s!.leader).toBe(true);
+      expect(s!.leaderInfo).toBeNull();
+      expect(s!.buildMismatch).toBe(false);
+    });
+
+    it('a leader change announces browserleaderchange; takeoverBrowserTab takes the lock over', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+
+      const seen: unknown[] = [];
+      core.addEventListener('browserleaderchange', (e: any) => seen.push(e.detail));
+      const leader = { id: 'tab-a', version: '0.10.2-staging.3', commit: 'abc', unresponsive: true };
+      tab.onLeaderChange!(leader);
+      expect(seen).toEqual([leader]);
+
+      core.takeoverBrowserTab();
+      expect(tab.takeover).toHaveBeenCalledOnce();
+    });
   });
 
   describe('untarGz', () => {
