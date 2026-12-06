@@ -157,6 +157,46 @@ export async function checkConnection(baseUrl: string, timeout = 10000): Promise
   }
 }
 
+/** A capability grant, as it sits in the session token's JWT payload. */
+export type GrantedCapability = { with: { domain: string; pointers: string[] }; can: string[] };
+
+/**
+ * The grants a capability token carries, read from its JWT payload — what the session says it
+ * holds, not a proof (the executor checks the signature on every call, so reading it wrong
+ * changes what is offered, never what is allowed). `null` when there is no token or it is no
+ * grant JWT — *unknown*, which an app must read as "could be anything", never as "nothing":
+ * an empty token is the local case the executor answers with every capability.
+ */
+export function capabilitiesFromToken(token: string | null | undefined): GrantedCapability[] | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    // base64url → base64, then decode. No signature check: advisory only.
+    const payload = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = atob(payload.padEnd(payload.length + ((4 - (payload.length % 4)) % 4), '='));
+    const claims = JSON.parse(json) as { capabilities?: { capabilities?: GrantedCapability[] } };
+    const capabilities = claims.capabilities?.capabilities;
+    return Array.isArray(capabilities) ? capabilities : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the session is the executor's operator rather than a grant holder. The operator
+ * holds every capability and the calls a grant never gets (minting tokens, installing AI); no
+ * JWT names it — an empty token on an executor with no admin credential, or the credential
+ * itself, which is no JWT either. Advisory like `capabilitiesFromToken`: it decides what to
+ * offer; the executor decides what is allowed.
+ */
+export function holdsOperatorCredential(token: string | null | undefined): boolean {
+  return !token || token.split('.').length !== 3;
+}
+
+/** Every capability: what the operator holds (the in-tab executor's Worker socket is one). */
+export const ALL_CAPABILITIES: GrantedCapability[] = [{ with: { domain: '*', pointers: ['*'] }, can: ['*'] }];
+
 /** Extract up to 2 initials from a name (first letter of first two words) */
 export function getInitials(name: string): string {
   const clean = name.trim();

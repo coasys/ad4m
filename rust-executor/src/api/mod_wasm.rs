@@ -18,8 +18,8 @@ pub mod perspective_instances_ws;
 pub mod perspectives_ws;
 pub mod ws_handler;
 
-// `language.*` gets only the install-by-address read (`language.get`); the
-// native file's other methods have no web path this slice.
+// `language.*` gets the install-by-address read (`language.get`) and
+// `language.applyTemplate`; the native file's other methods have no web path.
 #[path = "languages_ws_wasm.rs"]
 pub mod languages_ws;
 // `neighbourhood.*` is the native file: join, publish and the telepresence

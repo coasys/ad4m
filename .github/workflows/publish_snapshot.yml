@@ -62,10 +62,6 @@ jobs:
       - name: Install deps
         run: pnpm install --no-frozen-lockfile
 
-      # The same build as the npm release in `publish_staging.yml`: core, then connect.
-      - name: Build modules
-        run: pnpm run build-npm-packages
-
       # @coasys/ad4m-executor: the web executor (Rust for wasm32) and the assets Connect's
       # "Run ADAM in this browser" fetches, so an app copies them from the snapshot of the same
       # commit as its ad4m pin and never builds Rust itself. rust-toolchain.toml brings the wasm32
@@ -80,6 +76,20 @@ jobs:
             cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
           fi
           bash web-executor/npm/build.sh
+
+      # Connect bakes the sha512 of each executor file (webExecutorPlugin.js) and refuses a
+      # fetched file that does not match, so the executor is built first, in this job.
+      - name: Export the web executor digests
+        run: echo "AD4M_EXECUTOR_DIGESTS=$(jq -c . web-executor/npm/dist/digests.json)" >> "$GITHUB_ENV"
+
+      # The same build as the npm release in `publish_staging.yml`: core, then connect. The env
+      # bakes the commit into connect's dist, so the built `@coasys/ad4m-connect` resolves the
+      # `@coasys/ad4m-executor` snapshot of the same commit as its "Run ADAM in this browser"
+      # assets. On a pull request the snapshot is filed under the head sha, not `github.sha`.
+      - name: Build modules
+        run: pnpm run build-npm-packages
+        env:
+          AD4M_EXECUTOR_SNAPSHOT: ${{ github.event.pull_request.head.sha || github.sha }}
 
       # All three packages in one call, so the PR comment lists them together. Connect's snapshot matches
       # core's because connect's build bundles core from this checkout; core is only a

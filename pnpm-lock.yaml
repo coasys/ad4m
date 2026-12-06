@@ -795,6 +795,9 @@ importers:
       '@fastify/compress':
         specifier: ^9.3.0
         version: 9.3.0
+      '@fastify/cors':
+        specifier: ^11.4.3
+        version: 11.4.3
       '@fastify/websocket':
         specifier: ^11.0.0
         version: 11.3.0(bufferutil@4.0.8)(utf-8-validate@5.0.10)
@@ -2763,6 +2766,9 @@ packages:
 
   '@fastify/compress@9.3.0':
     resolution: {integrity: sha512-vvm+933zsfsnw7nKsy2GWyix54k7aq3j+9EkwfH6ncngt+DUt5tgVQ/uH07/JrbOWXt1mjADjZ5MbKKwu1xhmA==}
+
+  '@fastify/cors@11.4.3':
+    resolution: {integrity: sha512-6NNFNR1i9t1oG1WlQftwc2ugElFm4cG75ylYyGNiKKiyxlVGueneup9MQ9Nd3eI4lT6kVOJaxV1Jqa727/E4jg==}
 
   '@fastify/error@4.2.0':
     resolution: {integrity: sha512-RSo3sVDXfHskiBZKBPRgnQTtIqpi/7zhJOEmAxCiBcM7d0uwdGdxLlsCaLzGs8v8NnxIRlfG0N51p5yFaOentQ==}
@@ -16335,6 +16341,11 @@ snapshots:
       '@fastify/accept-negotiator': 2.1.2
       fastify-plugin: 6.0.0
       mime-db: 1.54.0
+
+  '@fastify/cors@11.4.3':
+    dependencies:
+      fastify-plugin: 6.0.0
+      toad-cache: 3.7.4
 
   '@fastify/error@4.2.0': {}
 

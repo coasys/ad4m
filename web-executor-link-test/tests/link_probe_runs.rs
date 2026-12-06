@@ -18,10 +18,10 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
     let map = build_handler_map();
     let methods: Vec<&str> = map.guards().into_iter().map(|(name, _)| name).collect();
     // agent_ws, perspectives_ws and perspective_instances_ws register ring 2;
-    // languages_ws registers `language.get` and neighbourhoods_ws the
-    // `neighbourhood.*` handlers (S13 install-by-address and join);
-    // `runtime.linkLanguageTemplates` is the only `runtime.*` method; every
-    // other handler module registers nothing on wasm32 (api/mod_wasm.rs).
+    // languages_ws registers `language.get` and `language.applyTemplate`,
+    // neighbourhoods_ws the `neighbourhood.*` handlers (S13 install-by-address
+    // and join), runtime_ws `runtime.linkLanguageTemplates`; every other
+    // handler module registers nothing on wasm32 (api/mod_wasm.rs).
     let outside: Vec<&&str> = methods
         .iter()
         .filter(|m| {
@@ -36,13 +36,15 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
         outside.is_empty(),
         "methods outside the web set: {outside:?}"
     );
-    // Only `language.get` registered of `language.*`: publish, templates,
-    // settings writes and removal have no web path this slice.
+    // Only `language.get` and `language.applyTemplate` of `language.*`:
+    // publish, local templates, settings writes and removal have no web path.
     let languages: Vec<&&str> = methods
         .iter()
         .filter(|m| m.starts_with("language."))
         .collect();
-    assert_eq!(languages, [&"language.get"]);
+    let mut languages: Vec<&str> = languages.into_iter().copied().collect();
+    languages.sort();
+    assert_eq!(languages, ["language.applyTemplate", "language.get"]);
     // The calls the in-memory boot (S9) answers first, and the S13 installs.
     for method in [
         "agent.generate",
@@ -54,6 +56,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
         "language.get",
         "neighbourhood.publish",
         "neighbourhood.join",
+        "runtime.linkLanguageTemplates",
     ] {
         assert!(methods.contains(&method), "{method} is not registered");
     }

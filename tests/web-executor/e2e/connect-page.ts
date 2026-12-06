@@ -1,15 +1,20 @@
-// A minimal app on ADAM Connect, for the "Run ADAM in this browser" case of `run.mjs`. It
-// uses Connect as an app would (`getAd4mConnect`); the test drives Connect's own UI. The web
-// executor's assets (worker.js and its Wasm files) sit next to this page: `assetBaseUrl: './'`.
+// A minimal app on ADAM Connect, for the "Run ADAM in this browser" cases of `run.mjs`. It
+// uses Connect as an app would (`getAd4mConnect`); the test drives Connect's own UI. Where the
+// web executor's files come from is the `source` query: unset, they sit next to this page
+// (`assetBaseUrl: './'`); `package`, Connect's default (the package tarball, which the test
+// routes); `cross`, the directory at the `assets` query, on another origin.
 
 import { getAd4mConnect } from '../../../connect/src/index.ts'
 
-const LOG_LEVEL = new URLSearchParams(location.search).get('log') ?? 'error'
+const query = new URLSearchParams(location.search)
+const LOG_LEVEL = query.get('log') ?? 'error'
+const SOURCE = query.get('source')
+const assetBaseUrl = SOURCE === 'package' ? undefined : SOURCE === 'cross' ? query.get('assets')! : './'
 
 const { core, client } = getAd4mConnect({
   appInfo: { name: 'Connect e2e', description: 'Run ADAM in this browser', url: location.origin },
   capabilities: [{ with: { domain: '*', pointers: ['*'] }, can: ['*'] }],
-  webExecutor: { assetBaseUrl: './', logLevel: LOG_LEVEL },
+  webExecutor: { assetBaseUrl, logLevel: LOG_LEVEL, name: `connect-e2e-${SOURCE ?? 'same'}` },
 })
 
 let ready = false
