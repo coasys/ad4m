@@ -266,6 +266,32 @@ test("the early ops reach this tab's booting Worker before it leads; others wait
   a.close();
 });
 
+test('a tab that opens mid-boot gets the latest progress and then live updates', async () => {
+  const n = names();
+  let finish, host;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    host = new WorkerHost(() => {});
+    attach(host);
+    host.receive({ op: 'progress', progress: { phase: 'wasm' } });
+    await gate;
+    return { host, stop: () => host.shutDown() };
+  } });
+  await tick(30);
+  const b = startTab({ ...n, startLeader: echoLeader });
+  const seen = [];
+  b.onProgress = (update) => seen.push(update.phase);
+  await tick(30);
+  if (seen.join() !== 'wasm') fail(`B saw ${seen.join()} on open, want wasm`);
+  host.receive({ op: 'progress', progress: { phase: 'storage' } });
+  await tick(30);
+  if (seen.join() !== 'wasm,storage') fail(`B saw ${seen.join()} during boot, want wasm,storage`);
+  if (b.progress?.phase !== 'storage') fail(`B progress is ${JSON.stringify(b.progress)}`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  a.close(); b.close();
+});
+
 test('close() inside onRoleChange releases the lock', async () => {
   const n = names();
   const a = startTab({ ...n, startLeader: echoLeader });

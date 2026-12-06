@@ -38,7 +38,8 @@
 //                                                            hello); `progress` is the Worker's
 //                                                            latest boot progress, or absent
 //                       {t:'bye', from}                      I stop leading (tab close)
-//                       {t:'progress', from, progress}       one boot-progress update (all tabs)
+//                       {t:'progress', from, progress}       one boot-progress update (all tabs; also
+//                                                            from the booting tab before it leads)
 //                       {t:'frame', from, to, cid, text}
 //                       {t:'closed', from, to, cid, code, reason}
 //                       {t:'reply', from, to, id, ok, result|error}
@@ -191,7 +192,9 @@ class RemoteBackend implements SocketBackend {
         }
         return
       case 'progress':
-        if (m.from === this.#leader) this.#progress(m.progress as BootProgress)
+        // Before any leader announced, the only tab that posts progress is the one booting
+        // under the lock (one lock holder): a tab that opened mid-boot follows it live.
+        if (m.from === this.#leader || this.#leader === null) this.#progress(m.progress as BootProgress)
         return
     }
     if (m.from !== this.#leader || m.to !== this.#tab) return
@@ -417,6 +420,11 @@ export function startTab(options: TabOptions): Tab {
 
   channel.onmessage = (event) => {
     if (role === 'closed') return
+    // A tab that opens while this one boots: give it the latest update now, the rest follows live.
+    const hello = event.data as { t?: string }
+    if (!server && booting?.progress && hello?.t === 'hello') {
+      post({ t: 'progress', from: id, progress: booting.progress })
+    }
     if (server) server.receive(event.data)
     else remote.receive(event.data)
   }
