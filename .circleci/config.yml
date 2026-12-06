@@ -1031,8 +1031,8 @@ jobs:
       - setup_env
       - restore_rust_compile_inputs
       - run:
-          # After the compile inputs, so their mtimes are older than the units
-          # restore then moves a day forward.
+          # After the compile inputs, so their mtimes are older than the units.
+          # Restore then stamps every restored file to the same instant, now.
           name: Restore release units built by build
           command: |
             set -euo pipefail

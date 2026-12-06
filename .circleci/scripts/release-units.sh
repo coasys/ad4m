@@ -6,10 +6,13 @@
 # rust-tests job does not have it: nextest compiles that crate only as a
 # cfg(test) harness (there is no rust-executor/tests/ crate that links the
 # rlib). The rlib `build` produced is the one to reuse. It is fresh for this
-# commit only when Cargo's mtime checks agree, and a new checkout makes every
-# source look newer than the dep-info, so `restore` moves the restored files'
-# mtimes a day forward. That is safe because the files were compiled from this
-# commit: a newer mtime must not hide a source change, and there is none.
+# commit only when Cargo's mtime checks agree. The test job checks out before
+# it restores, which makes every source newer than the dep-info, so `restore`
+# sets every restored file's mtime to the same instant, now (after that
+# checkout, before the next one). Cargo treats a dependency output newer than
+# the unit that links it as stale, and an equal mtime as fresh. A day-ahead
+# mtime would still look newer than the next job's checkout and that job would
+# link this commit's rlib.
 #
 # Usage, from the repo root:
 #   release-units.sh save  <tar>
@@ -72,7 +75,7 @@ collect() {
   done
 
   declare -A seen
-  local key dep
+  local key dep slot_name crate extra
   for key in "${!newest_dir[@]}"; do
     dir=${newest_dir[$key]}
     pkg=${key%%:*}
@@ -93,6 +96,28 @@ collect() {
     if [ -d "target/release/build/$pkg-$hash" ]; then
       find "target/release/build/$pkg-$hash" -type f -print
     fi
+    # cdylib+rlib crates (ad4m-ldk) emit unhashed artifacts. The fingerprint
+    # hash is not in the filename, so the glob above misses them. Restoring
+    # the fingerprint without the rlib makes Cargo treat the unit as fresh
+    # and rustc then fails with "can't find crate".
+    slot_name=${key#*:}
+    case "$slot_name" in
+      lib-*)
+        crate=${slot_name#lib-}
+        for extra in \
+          "target/release/deps/lib${crate}.rlib" \
+          "target/release/deps/lib${crate}.so" \
+          "target/release/deps/lib${crate}.dylib" \
+          "target/release/deps/lib${crate}.rmeta" \
+          "target/release/deps/${crate}.d" \
+          "target/release/deps/lib${crate}.d"
+        do
+          if [ -f "$extra" ]; then
+            echo "$extra"
+          fi
+        done
+        ;;
+    esac
   done
 
   local bin
@@ -122,14 +147,14 @@ save() {
 }
 
 restore() {
-  local src=$1 f
+  local src=$1 f stamp
   [ -s "$src" ] || { echo "release-units: missing $src" >&2; exit 1; }
   tar -xf "$src"
-  # A day ahead of the checkout and of this runner's older dependency outputs,
-  # so Cargo's mtime check treats these units as fresh. See the header.
+  # One stamp for every file. See the header.
+  stamp=$(date +%Y-%m-%dT%H:%M:%S)
   while IFS= read -r f; do
     if [ -f "$f" ]; then
-      touch -d 'tomorrow' "$f"
+      touch -d "$stamp" "$f"
     fi
   done < <(tar -tf "$src")
   echo "release-units: restored $(tar -tf "$src" | wc -l | tr -d ' ') entries from $src"

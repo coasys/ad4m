@@ -43,6 +43,17 @@ mkdir -p target/release/.fingerprint/ad4m-client-eeeeeeeeeeeeeeee
 echo client > target/release/.fingerprint/ad4m-client-eeeeeeeeeeeeeeee/lib-ad4m_client
 echo CLIENT > target/release/deps/libad4m_client-eeeeeeeeeeeeeeee.rlib
 
+# A cdylib+rlib crate has no hash in the artifact name. It must still be saved
+# with the lib unit. An unhashed rlib with no selected unit must not.
+mkdir -p target/release/.fingerprint/ad4m-ldk-ffffffffffff0000
+echo ldk > target/release/.fingerprint/ad4m-ldk-ffffffffffff0000/lib-ad4m_ldk
+touch -d '2020-01-05' target/release/.fingerprint/ad4m-ldk-ffffffffffff0000/lib-ad4m_ldk \
+  target/release/.fingerprint/ad4m-ldk-ffffffffffff0000
+echo LDK > target/release/deps/libad4m_ldk.rlib
+echo SO > target/release/deps/libad4m_ldk.so
+echo 'libad4m_ldk.rlib:' > target/release/deps/ad4m_ldk.d
+echo OTHER > target/release/deps/libnot_selected.rlib
+
 tar=$TMP/units.tar
 bash "$SCRIPT" save "$tar"
 
@@ -56,6 +67,13 @@ grep -q 'ad4m-executor-cccccccccccccccc/output' "$TMP/list"
 grep -q 'alliance.dna' "$TMP/list"
 grep -q 'target/release/ad4m-executor' "$TMP/list"
 grep -q 'libad4m_client-eeeeeeeeeeeeeeee.rlib' "$TMP/list"
+grep -q 'deps/libad4m_ldk.rlib' "$TMP/list"
+grep -q 'deps/libad4m_ldk.so' "$TMP/list"
+grep -q 'deps/ad4m_ldk.d' "$TMP/list"
+if grep -q 'libnot_selected.rlib' "$TMP/list"; then
+  echo "unrelated unhashed rlib was saved" >&2
+  exit 1
+fi
 if grep -q 'aaaaaaaaaaaaaaaa' "$TMP/list"; then
   echo "old unit was saved" >&2
   exit 1
@@ -65,13 +83,27 @@ if grep -q 'dddddddddddddddd' "$TMP/list"; then
   exit 1
 fi
 
+echo oldsrc > src.rs
+touch -d '2020-01-01' src.rs
 bash "$SCRIPT" restore "$tar"
 [ "$(cat target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib)" = NEWRLIB ]
+[ "$(cat target/release/deps/libad4m_ldk.rlib)" = LDK ]
+[ "$(cat target/release/deps/libad4m_ldk.so)" = SO ]
 [ "$(cat target/release/build/ad4m-executor-cccccccccccccccc/output)" = OUTPUT ]
-now=$(date +%s)
+src_m=$(stat -c %Y src.rs)
 mtime=$(stat -c %Y target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib)
-if [ "$mtime" -le "$now" ]; then
-  echo "restored mtime $mtime is not after now $now" >&2
+ldk_m=$(stat -c %Y target/release/deps/libad4m_ldk.rlib)
+if [ "$mtime" -le "$src_m" ]; then
+  echo "restored mtime $mtime is not after the checkout stand-in $src_m" >&2
+  exit 1
+fi
+now=$(date +%s)
+if [ "$mtime" -gt $((now + 120)) ]; then
+  echo "restored mtime $mtime is more than two minutes ahead of $now" >&2
+  exit 1
+fi
+if [ "$mtime" != "$ldk_m" ]; then
+  echo "restored mtimes differ ($mtime vs $ldk_m); a newer dep would rebuild the unit" >&2
   exit 1
 fi
 echo "release-units tests: passed"
