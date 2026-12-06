@@ -248,12 +248,28 @@ pub(crate) async fn publish_pending<R: ExecutorRpc>(
             pending.index
         )));
     }
-    publish_revoke(executor, vault, did, seed, &pending.key_ids, since)
-        .await
-        .map_err(|e| ClientError::RotatedNotRevoked {
+    publish_revoke(
+        executor,
+        vault,
+        did,
+        seed,
+        &pending.key_ids,
+        since,
+        Some(pending.index),
+    )
+    .await
+    .map_err(|e| {
+        // The same answer as the check above: the log moved on during a retry.
+        if let ClientError::Protocol(message) = &e {
+            if message.contains("the log moved on") {
+                return e;
+            }
+        }
+        ClientError::RotatedNotRevoked {
             pending: pending.clone(),
             cause: e.to_string(),
-        })
+        }
+    })
 }
 
 /// The keys of `key_ids` that the log holds and has not revoked (an unlinked one may still be
@@ -300,7 +316,8 @@ pub(crate) async fn chain_head<R: ExecutorRpc>(
 /// builds it on the new head, at most [`MAX_TRIES`] times, then [`ClientError::LogBusy`]; a
 /// log without what the vault used the master key at is refused unsigned
 /// ([`ClientError::ServedLog`]); keys revoked by then are left out, and when none is left the
-/// head is answered. Answers the head after the revoke.
+/// head is answered. With `expected` set, a retry whose log no longer has that master current
+/// stops before it signs ([`ClientError::Protocol`]). Answers the head after the revoke.
 pub(crate) async fn publish_revoke<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -308,12 +325,22 @@ pub(crate) async fn publish_revoke<R: ExecutorRpc>(
     seed: &ad4m_identity_core::words::Seed,
     key_ids: &[KeyId],
     since: Option<u64>,
+    expected: Option<u32>,
 ) -> Result<SignedHead, ClientError> {
     for _ in 0..MAX_TRIES {
         // Raises the mark to the head read, so a revoke that landed with its answer lost counts.
         let MasterLog {
             chain, replaces, ..
         } = master_log_ending(executor, vault, did, key_ids, Ending::revoking(since)).await?;
+        if let Some(expected) = expected {
+            let current = super::rotate::current_index(&chain, seed)?;
+            if current != expected {
+                return Err(ClientError::Protocol(format!(
+                    "master #{current} is current, not #{expected} that the rotation made; \
+                     the log moved on: start a new revoke and rotate"
+                )));
+            }
+        }
         let keys = still_valid(&chain, key_ids);
         if keys.is_empty() {
             return chain_head(executor, did).await;
