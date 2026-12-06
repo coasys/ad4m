@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The coasys-spaces product suite: WE's `test:spaces` (apps/we-web/tests/live/coasys-spaces/)
+# The coasys-spaces product suite: WE's `test:spaces` (apps/we-web/e2e/coasys-spaces/)
 # against the executor and the SDK of one ad4m commit. The nightly job `coasys-spaces` in
 # .circleci/config.yml runs one step per subcommand; `all` runs them in order, for a run by hand.
 #
@@ -9,11 +9,29 @@
 #   scripts/coasys-spaces.sh sdk         build core and connect, and pack them
 #   scripts/coasys-spaces.sh we          clone WE at WE_REF, override its ad4m pin with the packed
 #                                        SDK, install with WE's pnpm, install Chromium
-#   scripts/coasys-spaces.sh llm-check   the model server answers and has the model (tier `real`)
+#   scripts/coasys-spaces.sh llm-check   replay: the cache holds a recording; real, record: the
+#                                        model server answers and has the model (tier `real`)
 #   scripts/coasys-spaces.sh build-web   build we-web with the Coasys seed
 #   scripts/coasys-spaces.sh test        run test:spaces, log into the artifacts
 #   scripts/coasys-spaces.sh record      note this commit pair as passed (for preflight)
 #   scripts/coasys-spaces.sh all         every step above, preflight forced
+#
+# The language model (tier `real`, COASYS_SPACES_LLM). Everything else in the run is real in all
+# three modes; the suite talks to scripts/coasys-spaces-llm/proxy.mjs, which:
+#   replay (default)  answers with responses recorded from the real model and committed in
+#                     scripts/coasys-spaces-llm/cache/<model>/. No model server. A request that
+#                     is not in the cache (a miss) gets an error, is written with its difference
+#                     from the closest recorded one to <artifacts>/llm/misses/, and fails the
+#                     test step even when the suite passes: a prompt, the model's settings or the
+#                     run's course changed. Record again.
+#   real              forwards to the model server and logs each call's time and token count.
+#   record            as real, and saves each response; when the suite passes, they replace the
+#                     committed cache of the model (also in <artifacts>/llm/recording/). Commit
+#                     the change. One command:
+#                       COASYS_SPACES_LLM=record COASYS_SPACES_LLM_BASE_URL=<server>/v1 \
+#                           COASYS_SPACES_LLM_NUM_CTX= bash scripts/coasys-spaces.sh all
+# The cache is recorded with the stubbed transcription: with a speech server
+# (COASYS_SPACES_TRANSCRIPTION_BASE_URL) the prompts differ and replay misses.
 #
 # Environment (all optional):
 #   AD4M_SHA                    the ad4m commit (CIRCLE_SHA1, else HEAD)
@@ -28,21 +46,27 @@
 #   COASYS_SPACES_NO_BUILD=1    fail instead of building an executor that is not published
 #   EXECUTOR_PUBLISH_DIR        the published executors (/mnt/hdd/executor-artifacts), the layout
 #                               the publish-executor job's "Publish the executor on this host" step writes
-#   COASYS_SPACES_TIER          real (host model, Whisper) or stub; default real
-#   COASYS_SPACES_LLM_BASE_URL  OpenAI-compatible base URL. The nightly job sets staging's
-#                               llama-server (http://127.0.0.1:12460/v1). The default below is
-#                               Ollama, for a hand run that still points there.
-#   COASYS_SPACES_LLM_MODEL     model id. The nightly job sets qwen3.8-27b-ud-q4_k_m.
+#   COASYS_SPACES_TIER          real (a model server registered as the product does) or stub
+#                               (WE's scripted one; COASYS_SPACES_LLM does not apply);
+#                               default real
+#   COASYS_SPACES_LLM           replay (default), real or record; see above
+#   COASYS_SPACES_LLM_CACHE     the cache's base dir (scripts/coasys-spaces-llm/cache)
+#   COASYS_SPACES_LLM_BASE_URL  OpenAI-compatible base URL of the model server, for real and
+#                               record (http://127.0.0.1:12460/v1, staging's llama-server)
+#   COASYS_SPACES_LLM_MODEL     model id (qwen3.8-27b-ud-q4_k_m)
 #   COASYS_SPACES_LLM_NUM_CTX   Ollama only: context window of an /api/create variant
 #                               (16384 when unset; empty: leave the model as the server has it).
-#                               The nightly job sets this empty. llama-server has no /api/create,
-#                               and this script does not call it unless /api/version says Ollama.
+#                               llama-server has no /api/create, and this script does not call
+#                               it unless /api/version says Ollama.
 #   COASYS_SPACES_LLM_ENDPOINT_KIND, COASYS_SPACES_LLM_NATIVE_TOOLS,
 #   COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS, COASYS_SPACES_LLM_MAX_NUM_CTX
-#                               passed through to the suite. This script does not
-#                               interpret them. The nightly job sets LLAMA_SERVER,
-#                               true, 900 and 90112. WE's real tier reads them
-#                               (we#468); unset, that harness keeps its defaults.
+#                               how the suite registers the model (LLAMA_SERVER, true, 900,
+#                               90112; empty: WE's harness default). They shape the requests,
+#                               so they and the model must match between record and replay.
+#   COASYS_SPACES_WAIT_SECS     the suite's wait for the model's work; real and record set
+#                               twice the request timeout, so that a call and its retry fit.
+#                               WE reads it in its coasys-spaces waits; a WE that does not
+#                               keeps its own 600 s.
 #   SOCIAL_DNA_PACKAGE          passed to the suite when set
 set -euo pipefail
 
@@ -55,9 +79,16 @@ ARTIFACTS="${COASYS_SPACES_ARTIFACTS:-$WORK/artifacts}"
 STATE="${COASYS_SPACES_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/ad4m-ci/coasys-spaces}"
 PUBLISH_DIR="${EXECUTOR_PUBLISH_DIR:-/mnt/hdd/executor-artifacts}"
 TIER="${COASYS_SPACES_TIER:-real}"
-LLM_BASE_URL="${COASYS_SPACES_LLM_BASE_URL:-http://localhost:11434/v1}"
-LLM_MODEL="${COASYS_SPACES_LLM_MODEL:-qwen3.8-27b-48k}"
+LLM_MODE="${COASYS_SPACES_LLM:-replay}"
+LLM_BASE_URL="${COASYS_SPACES_LLM_BASE_URL:-http://127.0.0.1:12460/v1}"
+LLM_MODEL="${COASYS_SPACES_LLM_MODEL:-qwen3.8-27b-ud-q4_k_m}"
 LLM_NUM_CTX="${COASYS_SPACES_LLM_NUM_CTX-16384}"
+LLM_KIND="${COASYS_SPACES_LLM_ENDPOINT_KIND-LLAMA_SERVER}"
+LLM_NATIVE_TOOLS="${COASYS_SPACES_LLM_NATIVE_TOOLS-true}"
+LLM_REQUEST_TIMEOUT="${COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS-900}"
+LLM_MAX_NUM_CTX="${COASYS_SPACES_LLM_MAX_NUM_CTX-90112}"
+PROXY="$REPO/scripts/coasys-spaces-llm/proxy.mjs"
+LLM_CACHE="${COASYS_SPACES_LLM_CACHE:-$REPO/scripts/coasys-spaces-llm/cache}/$(printf '%s' "$LLM_MODEL" | tr ':/' '--')"
 
 WE_DIR="$WORK/we"
 SDK_DIR="$WORK/sdk"
@@ -83,10 +114,13 @@ checkout_is_ad4m_sha() {
     [ "$head" = "$AD4M_SHA" ] || die "the checkout is at $head, not AD4M_SHA $AD4M_SHA"
 }
 
-# What a pass is recorded under: both commits, the tier and, in the real tier, the model.
+[[ $LLM_MODE =~ ^(replay|real|record)$ ]] || die "COASYS_SPACES_LLM must be replay, real or record, not '$LLM_MODE'"
+
+# What a pass is recorded under: both commits, the tier and, in the real tier, the model and
+# where its answers came from.
 run_key() {
     local key="$AD4M_SHA $1 $TIER"
-    if [ "$TIER" = real ]; then key="$key $LLM_MODEL ctx${LLM_NUM_CTX:-default}"; fi
+    if [ "$TIER" = real ]; then key="$key $LLM_MODE $LLM_MODEL ctx${LLM_NUM_CTX:-default}"; fi
     echo "$key"
 }
 
@@ -122,6 +156,10 @@ cmd_preflight() {
     fi
     if [ "${COASYS_SPACES_FORCE:-}" = 1 ]; then
         log "COASYS_SPACES_FORCE=1; running ad4m $AD4M_SHA with WE $we_sha"
+        return 0
+    fi
+    if [ "$LLM_MODE" = record ]; then
+        log "recording; running ad4m $AD4M_SHA with WE $we_sha"
         return 0
     fi
     last="$(cat "$STATE/last-success" 2>/dev/null || true)"
@@ -333,6 +371,11 @@ cmd_llm_check() {
         log "tier $TIER: no model server needed"
         return 0
     fi
+    rm -f "$WORK/llm-model"
+    if [ "$LLM_MODE" = replay ]; then
+        node "$PROXY" check --cache "$LLM_CACHE" || die "nothing to replay for $LLM_MODEL"
+        return 0
+    fi
     local models
     if ! models="$(curl -sf --max-time 15 "$LLM_BASE_URL/models")"; then
         die "the model server at $LLM_BASE_URL does not answer (GET /models). On the runner: systemctl --user status llama-qwen27b"
@@ -343,8 +386,11 @@ cmd_llm_check() {
         die "the model server at $LLM_BASE_URL has no model '$LLM_MODEL' (it has: $(jq -r '[.data[]?.id] | join(", ")' <<<"$models")). On the runner: systemctl --user status llama-qwen27b (it should already serve '$LLM_MODEL'; this job does not load a model)"
     fi
     log "$LLM_BASE_URL serves $LLM_MODEL"
-    rm -f "$WORK/llm-model"
     with_context_window
+    # A replay asks for LLM_MODEL, so a recording under a variant's name would never be found.
+    if [ "$LLM_MODE" = record ] && [ -e "$WORK/llm-model" ]; then
+        die "recording needs $LLM_MODEL itself, not a context-window variant: set COASYS_SPACES_LLM_NUM_CTX= (empty)"
+    fi
 }
 
 # Ollama's OpenAI endpoint runs a model with the server's default context window (often 4096 tokens)
@@ -388,13 +434,63 @@ with_context_window() {
 
 # The model `test` names: the context-window variant `llm-check` made, else LLM_MODEL.
 served_model() {
-    cat "$WORK/llm-model" 2>/dev/null || echo "$LLM_MODEL"
+    if [ "$LLM_MODE" != replay ] && [ -e "$WORK/llm-model" ]; then
+        cat "$WORK/llm-model"
+        return
+    fi
+    echo "$LLM_MODEL"
 }
 
 cmd_build_web() {
     use_we_pnpm
     cd "$WE_DIR"
     WE_SEED=seeds/coasys.seed.json pnpm build:web
+}
+
+# Starts the proxy between the suite and the model (see the header) and sets LLM_URL to it. Its
+# log, the requests as they came, the misses and a recording go to $ARTIFACTS/llm.
+start_llm_proxy() {
+    local dir="$ARTIFACTS/llm" args
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    args=(serve --mode "$LLM_MODE" --model "$(served_model)" --log "$dir" --port-file "$dir/port")
+    case "$LLM_MODE" in
+        replay) args+=(--cache "$LLM_CACHE") ;;
+        real) args+=(--upstream "$LLM_BASE_URL") ;;
+        record) args+=(--upstream "$LLM_BASE_URL" --cache "$dir/recording") ;;
+    esac
+    node "$PROXY" "${args[@]}" >"$dir/proxy.log" 2>&1 &
+    PROXY_PID=$!
+    trap 'kill "$PROXY_PID" 2>/dev/null || true' EXIT
+    for _ in $(seq 100); do
+        [ -s "$dir/port" ] && break
+        kill -0 "$PROXY_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    [ -s "$dir/port" ] || die "the LLM proxy did not start: $(cat "$dir/proxy.log")"
+    LLM_URL="http://127.0.0.1:$(cat "$dir/port")/v1"
+}
+
+# After the suite ($1: its exit status): the calls, then a failure on a miss, then a recording
+# kept.
+finish_llm_proxy() {
+    local dir="$ARTIFACTS/llm" misses
+    kill "$PROXY_PID" 2>/dev/null || true
+    wait "$PROXY_PID" 2>/dev/null || true
+    # One line per call; a miss's full report is in its file.
+    grep -E '^llm: (replay|real|record|MISS|NOT|ERROR)' "$dir/proxy.log" || log "the suite asked the model nothing"
+    misses="$(find "$dir/misses" -type f | sort)"
+    if [ -n "$misses" ]; then
+        head -c 4000 "${misses%%$'\n'*}"
+        echo
+        die "$(wc -l <<<"$misses") model requests were not served or not recorded; see $dir/misses. A changed prompt needs a new recording (COASYS_SPACES_LLM=record)"
+    fi
+    if [ "$LLM_MODE" != record ]; then return 0; fi
+    if [ "$1" != 0 ]; then
+        log "the suite failed: the cache is unchanged (this run's recording is in $dir/recording)"
+        return 0
+    fi
+    node "$PROXY" promote --from "$dir/recording" --to "$LLM_CACHE"
 }
 
 cmd_test() {
@@ -406,30 +502,47 @@ cmd_test() {
       if (pkg.name !== process.argv[2] || !pkg.scripts?.["test:spaces"]) process.exit(1);
     ' "$WE_DIR/apps/we-web/package.json" "$WE_PACKAGE" ||
         die "WE $WE_REF has no $WE_PACKAGE with a test:spaces script at apps/we-web"
+    # A model that really runs may be slow. A replayed one is not, and keeps the suite's waits.
+    local wait_secs="${COASYS_SPACES_WAIT_SECS:-}"
+    if [ -z "$wait_secs" ] && [ "$TIER" = real ] && [ "$LLM_MODE" != replay ]; then
+        wait_secs=$((2 * ${LLM_REQUEST_TIMEOUT:-600}))
+    fi
     mkdir -p "$ARTIFACTS"
     {
         echo "ad4m $AD4M_SHA"
         echo "we $(cat "$WORK/we.sha" 2>/dev/null || echo "?") ($WE_REF)"
         echo "executor $(cat "$WORK/executor.source" 2>/dev/null || echo "?")"
         echo "tier $TIER"
-        [ "$TIER" = real ] && echo "model $(served_model) at $LLM_BASE_URL"
-        # The four values the nightly job sets and the suite registers. Written
-        # before pnpm, so a later install failure still shows what would be sent.
-        echo "llm kind ${COASYS_SPACES_LLM_ENDPOINT_KIND:-unset} nativeTools ${COASYS_SPACES_LLM_NATIVE_TOOLS:-unset} requestTimeoutSecs ${COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS:-unset} maxNumCtx ${COASYS_SPACES_LLM_MAX_NUM_CTX:-unset}"
+        if [ "$TIER" = real ]; then
+            case "$LLM_MODE" in
+                replay) echo "model $(served_model), replayed from $LLM_CACHE" ;;
+                *) echo "model $(served_model) at $LLM_BASE_URL ($LLM_MODE)" ;;
+            esac
+        fi
+        # The four values the suite registers. Written before pnpm, so a later install
+        # failure still shows what would be sent.
+        echo "llm kind ${LLM_KIND:-unset} nativeTools ${LLM_NATIVE_TOOLS:-unset} requestTimeoutSecs ${LLM_REQUEST_TIMEOUT:-unset} maxNumCtx ${LLM_MAX_NUM_CTX:-unset}"
+        echo "wait secs ${wait_secs:-unset}"
         echo "social dna ${SOCIAL_DNA_PACKAGE:-fixture}"
     } | tee "$ARTIFACTS/run.txt"
     use_we_pnpm
+    LLM_URL="$LLM_BASE_URL"
+    if [ "$TIER" = real ]; then start_llm_proxy; fi
     cd "$WE_DIR"
+    local rc=0
     AD4M_EXECUTOR="$EXECUTOR" \
         COASYS_SPACES_TIER="$TIER" \
-        COASYS_SPACES_LLM_BASE_URL="$LLM_BASE_URL" \
+        COASYS_SPACES_LLM_BASE_URL="$LLM_URL" \
         COASYS_SPACES_LLM_MODEL="$(served_model)" \
-        COASYS_SPACES_LLM_ENDPOINT_KIND="${COASYS_SPACES_LLM_ENDPOINT_KIND:-}" \
-        COASYS_SPACES_LLM_NATIVE_TOOLS="${COASYS_SPACES_LLM_NATIVE_TOOLS:-}" \
-        COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS="${COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS:-}" \
-        COASYS_SPACES_LLM_MAX_NUM_CTX="${COASYS_SPACES_LLM_MAX_NUM_CTX:-}" \
+        COASYS_SPACES_LLM_ENDPOINT_KIND="$LLM_KIND" \
+        COASYS_SPACES_LLM_NATIVE_TOOLS="$LLM_NATIVE_TOOLS" \
+        COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS="$LLM_REQUEST_TIMEOUT" \
+        COASYS_SPACES_LLM_MAX_NUM_CTX="$LLM_MAX_NUM_CTX" \
+        COASYS_SPACES_WAIT_SECS="$wait_secs" \
         COASYS_SPACES_ARTIFACTS="$ARTIFACTS" \
-        pnpm --filter "$WE_PACKAGE" test:spaces 2>&1 | tee "$ARTIFACTS/test-spaces.log"
+        pnpm --filter "$WE_PACKAGE" test:spaces 2>&1 | tee "$ARTIFACTS/test-spaces.log" || rc=$?
+    if [ "$TIER" = real ]; then finish_llm_proxy "$rc"; fi
+    return "$rc"
 }
 
 cmd_record() {
