@@ -7,7 +7,7 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 
 | File | Real (native file by `#[path]`) | Stubbed |
 |---|---|---|
-| `languages/` | `capability`, `error`, `literal` | `LanguageController` (every call a `LanguageError`), `Language` (empty capability set: answers as native does for a language without the capability) |
+| `languages/` | `capability`, `error`, `literal` | `LanguageController` (a call returns `LanguageError`, and `install_language` / `language_by_address` wrap it in `anyhow`; `call_stats` is an empty list, `is_language_loaded` is false, `global_instance` is the controller), `Language` (empty capability set: answers as native does for a language without the capability) |
 | `ai_service.rs` | — | `AIService` (never there), config AI keys as opaque JSON, `CreditGate`, `ProgressEvent`, `Backend`, three pure helpers |
 | `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
 | `identity.rs` | `types`, `verdict`; `check_signed*` verify for real (see below) | `service()` always 503, no `did:scid`, no anchor, no key map |
@@ -16,13 +16,16 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 | `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |
 | `mcp.rs` | `shacl` | — |
 | `interpretation.rs`, `agent_session.rs` | `interpretation/types.rs` | every run and overlay call an error; two pure helpers copied |
-| `mod.rs` | — | `NotAvailable`, the error every stub returns |
+| `mod.rs` | — | `NotAvailable` and `not_available()` (an `anyhow::Error` that holds that value) |
 
 Rules:
 - Only the items ring 2 names. Add an item when the wasm32 check asks for it, not before.
-- Same signatures as native. A stub returns `NotAvailable` ("... is not available in the web
-  executor") or the native "absent" answer; it never panics (no `unimplemented!`, `todo!`,
-  `unwrap`).
+- Same signatures as native. A stub returns an error or the native "absent" answer; it never
+  panics (no `unimplemented!`, `todo!`, `unwrap`). The message is the text of `NotAvailable`
+  ("... is not available in the web executor"). Language and Holochain put that text in
+  `LanguageError::RuntimeError`. Identity returns a `WsRpcError` with that text. A caller
+  cannot downcast those to `NotAvailable`. `not_available()` is the `anyhow::Error` that
+  holds one.
   Exception: `identity::check_signed*` do real work (they verify the signature) and so
   return verdicts, not an "absent" answer.
 

@@ -18,6 +18,7 @@
  */
 
 import { InstrumentedClient } from "./client.js";
+import type { JoinNode } from "./renegotiation.js";
 
 export interface PeerSession {
   /** Stable identifier used in logging — e.g. `t1-peer-3`. */
@@ -231,6 +232,28 @@ export async function disconnectClusterPeers(sessions: ClusterPeerSession[]): Pr
       }
     }
   }
+}
+
+/**
+ * A cluster peer's endpoint on one node, as `joinWithRenegotiation` takes it.
+ * `nodeKey` is the `nodeId` the peer was provisioned under on that node.
+ */
+export function clusterJoinNode(
+  session: ClusterPeerSession,
+  node: { did: string; port: number },
+  nodeKey: string,
+): JoinNode {
+  const entry = session.byNode.get(nodeKey);
+  if (!entry) {
+    throw new Error(`${session.label}: no cluster auth for node ${nodeKey}`);
+  }
+  return {
+    client: entry.client,
+    token: entry.token,
+    port: node.port,
+    host: entry.client.config.host,
+    nodeDid: node.did,
+  };
 }
 
 /**

@@ -23,8 +23,9 @@ pub mod logging;
 pub mod metrics;
 pub mod perspectives;
 pub mod presence;
+// Public on wasm32 so web-executor-link-test can call the stub. Native keeps this private.
 #[path = "web/prolog_service/mod.rs"]
-mod prolog_service;
+pub mod prolog_service;
 mod pubsub;
 pub mod rt;
 pub mod secret;
