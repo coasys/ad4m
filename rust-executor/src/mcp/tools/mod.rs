@@ -1279,7 +1279,9 @@ mod agent_context_tests {
     /// tool call's `reason` argument becomes the reason of the methods it runs.
     #[tokio::test]
     async fn a_bot_calls_only_the_tools_its_grant_checks_and_gives_its_reason() {
-        ensure_test_db();
+        let _state = crate::bots::exclusive().await;
+        setup_wallet();
+        setup_agent();
         let email = "mcp.bot@bots.ad4m";
         let did = crate::test_utils::create_test_user(email);
         let token = crate::user_management::generate_user_jwt(email, "test").unwrap();
