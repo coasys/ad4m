@@ -1771,7 +1771,7 @@ fn check_devices(file: &Value) {
     assert_eq!(
         payload_signing_bytes(&payload.to, &payload.body, payload.sent_at, &payload.by)
             .unwrap()
-            .as_slice(),
+            .to_vec(),
         file["payload"]["signingBytes"].as_str().unwrap().as_bytes()
     );
     assert_eq!(
