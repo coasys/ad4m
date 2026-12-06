@@ -26,6 +26,8 @@ parameters:
 
 references:
   ad4m_image: &ad4m_image coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+  # Jobs that must stay on marvin. See .circleci/AGENTS.md (Resource classes).
+  host_class: &host_class coasys/marvin-host
 
 # Self-hosted machine runners on marvin (AMD Ryzen 9 9950X, 60GB RAM, Ubuntu 25.04), two pools:
 # - coasys/marvin: every job that compiles Rust (build, clippy, rust-tests) and llm-e2e
@@ -717,7 +719,7 @@ commands:
 jobs:
   build:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     steps:
       - fix_workdir
       - checkout
@@ -950,7 +952,7 @@ jobs:
   # required checks. Each test step runs even if an earlier step failed.
   clippy:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     steps:
       - fix_workdir
       - checkout
@@ -1041,7 +1043,7 @@ jobs:
   # nightly's is `<list>`, so every test runs in one of the two.
   rust-tests:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     steps:
       - fix_workdir
       - checkout
@@ -1107,7 +1109,7 @@ jobs:
   # graph on a host with no system OpenSSL.
   rust-client-tests:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     steps:
       - fix_workdir
       - checkout
@@ -1210,7 +1212,7 @@ jobs:
   # checks it against the suite's imports and against the tracked files.
   integration-tests-sfu-e2e:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     parameters:
       set:
         type: enum
@@ -1260,7 +1262,7 @@ jobs:
   # instead of skipping its tests.
   integration-tests-sfu-browsers:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     environment:
       PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
       PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
@@ -1295,7 +1297,7 @@ jobs:
   # integration-tests-sfu-browsers it builds its own binaries.
   integration-tests-sfu-capacity:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     environment:
       PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
       PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
@@ -1501,7 +1503,7 @@ jobs:
   # unset, so it is inert until the key is added there.
   llm-e2e:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     environment:
       INTERPRETATION_E2E_BASE_URL: http://127.0.0.1:12460/v1
       INTERPRETATION_E2E_MODEL: qwen3.8-27b-ud-q4_k_m
@@ -1708,7 +1710,7 @@ jobs:
   # itself (.circleci/AGENTS.md), so the first check fails before the build.
   integration-tests-agent-harness:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     environment:
       AD4M_EXEC_IMAGE: ad4m-agent-harness-executor:nightly
       AGENT_HARNESS_REQUIRED: a2/external-native,a2/external-plugin,a2/managed,a2/hermes,a4/openclaw,a4/hermes,a5/hermes,a5/openclaw
@@ -1780,7 +1782,7 @@ jobs:
   # Playwright's Chromium: the debian13 builds and browsers path of integration-tests-sfu-browsers.
   coasys-spaces:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     environment:
       PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
       PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
@@ -1879,7 +1881,7 @@ jobs:
   # ad4m commit, the WE commit and the size were already measured here.
   feed-scale:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     environment:
       PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
       PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
