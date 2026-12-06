@@ -15,7 +15,7 @@ Local write (`add_link` → `add_link_expression`):
 3. `check_consensus_rule_links`: refuse a flow consensus rule this executor could not read back.
 4. With a `batch_id`: append to the batch's `PerspectiveDiff` in `batch_store` and return.
 5. `persist_link_diff` → `SparqlStore` (removals first, then additions). `retraction_effects` applies `ad4m://retracted` tombstones in every store write: it removes the link a tombstone names and does not write an addition a stored tombstone names. A write that touches a shape's own links drops the shape cache and registry in the same step, before it returns (`clear_shape_cache`).
-6. `update_prolog_engines(diff)` → `spawn_prolog_facts_update`: in a spawned task, set the notification and live-query flags and record the changed predicates.
+6. `update_prolog_engines(diff)` calls `record_write(diff, None)`. Its spawned task requests a notification check, records the changed predicates and flags live queries.
 7. If `Shared`: `spawn_commit_and_handle_error` starts `commit` in a spawned task and does not wait for it. A commit that fails becomes a pending diff ([Neighbourhood sync](../neighbourhoods/sync.md)).
 8. `pubsub_publish_diff`: queue a flow pass if a flow definition changed, seed bookkeeping for newly minted flow instances, then emit one `link-added` / `link-removed` event to all owners (`publish_to_owners`; the main agent for an unowned perspective) ([Events](../../agents/interfaces/events.md)).
 
@@ -31,7 +31,7 @@ Batch: `perspective.createBatch` → writes with `batchId` → `perspective.comm
 
 <details><summary>Where in the code</summary>
 
-- [perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `add_link`, `add_link_expression`, `add_links`, `link_mutations`, `update_link`, `remove_link(s)`, `persist_link_diff`, `update_prolog_engines`, `spawn_prolog_facts_update`, `pubsub_publish_diff`, `diff_from_link_language`, `create_batch`, `commit_batch`, `discard_batch`.
+- [perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `add_link`, `add_link_expression`, `add_links`, `link_mutations`, `update_link`, `remove_link(s)`, `persist_link_diff`, `update_prolog_engines`, `record_write`, `pubsub_publish_diff`, `diff_from_link_language`, `create_batch`, `commit_batch`, `discard_batch`.
 - [perspectives/ingest.rs](../../../rust-executor/src/perspectives/ingest.rs): `retain_ingestible`, `persist_remote_diff`.
 - [perspectives/monotonic.rs](../../../rust-executor/src/perspectives/monotonic.rs): `MONOTONIC_PREDICATES`, `Ending`, `refuse_monotonic_removal`, `drop_monotonic_removals`, `retraction_effects`.
 - [perspectives/perspective_instance/expected_links.rs](../../../rust-executor/src/perspectives/perspective_instance/expected_links.rs): `commit_batch_if`, `expect_links`, `ExpectedLinks`, `LinksChanged`.

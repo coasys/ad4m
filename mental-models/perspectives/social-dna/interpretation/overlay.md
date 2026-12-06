@@ -19,8 +19,9 @@ Update routing (the "human divergence gate", `gate.rs`), per proposed value:
 
 Resolution (`perspective.acceptInterpretation`, `rejectInterpretation`, per instance or per property):
 
-- **Accept**: the LLM value becomes the real value and the overlay is deleted. With no overlay, later runs treat the base as human-owned.
-- **Reject**: drop the suggestion. Rejecting a create removes the suggested instance; rejecting an update drops the overlay and keeps the real value.
+- **Accept a whole instance:** the inferred values become the real values, and the overlay is removed. Later runs treat the base as human-owned.
+- **Reject a whole instance:** a create removes the instance and its incoming links. An update removes only the overlay and keeps the real values.
+- **Resolve one property:** accept copies that property's inferred value to the real property; reject leaves the real value unchanged. Both remove only that property's suggestion. The overlay's kind and run links remain until no suggestions remain.
 
 `perspective.interpretationOverlays` lists open overlays. With a raw `scope` (`{ id, predicate }`) it lists only the overlays on the records the links `<id> <predicate> ?` point to; the store does that join, so the other overlays are not read. Without a scope it lists all of them.
 
