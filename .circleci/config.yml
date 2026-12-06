@@ -851,11 +851,15 @@ jobs:
               dapp/dist
             mv "$dst.tmp" "$dst"
       - run:
-          # The non-test release rlib and bins, so rust-crate-tests can link them
-          # instead of compiling ad4m-executor again. Not for rust-tests: nextest
-          # compiles that crate only as a cfg(test) harness, and there is no
-          # rust-executor/tests/ crate that links the rlib. Putting these tests
-          # into rust-tests would add that compile to the longest job.
+          # The non-test release rlib and bins, plus the registry crates those
+          # rmetas link (their hashes are not in another runner's warm target/),
+          # so rust-crate-tests can link them instead of compiling ad4m-executor
+          # again. The script also records this workdir's path and the restore
+          # rebases it: fingerprints store absolute paths Cargo does not rebase.
+          # Not for rust-tests: nextest compiles that crate only as a cfg(test)
+          # harness, and there is no rust-executor/tests/ crate that links the
+          # rlib. Putting these tests into rust-tests would add that compile to
+          # the longest job. The archive is a few GB; the 12h prune covers it.
           name: Stash release units for rust-crate-tests
           command: |
             CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
@@ -1018,9 +1022,11 @@ jobs:
   # The units restored are the ones `build`'s `cargo build --release` produced
   # (default features on ad4m-executor; the following identity-store invocation
   # uses the same `--features` as the cli test below and does not rebuild the
-  # executor). `cargo test --release` with those features should link that
-  # rlib. A runner whose release graph does not match recompiles; the tests
+  # executor), plus the registry crates those rlibs link. `cargo test --release`
+  # with those features should link that rlib. A miss still compiles; the tests
   # are unchanged either way. Each test step runs even if an earlier one failed.
+  # ad4m-ldk below is `cargo test` without `--release`: that directory is its
+  # own workspace.
   rust-crate-tests:
     machine: true
     resource_class: coasys/marvin
@@ -1032,7 +1038,10 @@ jobs:
       - restore_rust_compile_inputs
       - run:
           # After the compile inputs, so their mtimes are older than the units.
-          # Restore then stamps every restored file to the same instant, now.
+          # Restore rebases the build workdir's path in the sidecars, then
+          # stamps every restored file to the same instant, now. A missing
+          # archive fails this step. Compiling here instead would build the
+          # release executor a second time and hide a build that never stashed.
           name: Restore release units built by build
           command: |
             set -euo pipefail

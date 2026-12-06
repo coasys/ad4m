@@ -65,12 +65,14 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   `dapp/dist` is created only when it is absent. The release tests that used
   to run in this job are `rust-crate-tests`.
 - `rust-crate-tests` (after `build`, beside `rust-tests`) runs the release
-  tests of the cli, the identity crates, ad4m-literal and ad4m-ldk, and the
-  wasm32 checks. It restores the non-test release units `build` saved
-  (`.circleci/scripts/release-units.sh`) and links them. It is not part of
-  `rust-tests`: nextest compiles rust-executor only as a cfg(test) harness,
-  which these tests do not link, and that job is already the long one.
-  `draft_gate`, so a PR whose base is not dev still runs them.
+  tests of the cli, the identity crates and ad4m-literal, and the wasm32
+  checks. ad4m-ldk is its own workspace and runs on the test profile
+  (`cd ad4m-ldk/rust && cargo test`), not `--release`. The job restores the
+  non-test release units `build` saved (`.circleci/scripts/release-units.sh`),
+  including the registry crates those rlibs link, and links them. It is not
+  part of `rust-tests`: nextest compiles rust-executor only as a cfg(test)
+  harness, which these tests do not link, and that job is already the long
+  one. `draft_gate`, so a PR whose base is not dev still runs them.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.

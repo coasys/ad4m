@@ -41,7 +41,17 @@ echo BIN > target/release/ad4m-executor
 # A different package whose name starts with ad4m must not be taken as ad4m.
 mkdir -p target/release/.fingerprint/ad4m-client-eeeeeeeeeeeeeeee
 echo client > target/release/.fingerprint/ad4m-client-eeeeeeeeeeeeeeee/lib-ad4m_client
-echo CLIENT > target/release/deps/libad4m_client-eeeeeeeeeeeeeeee.rlib
+# No sibling rmeta, so the rlib itself is scanned for dependency hashes.
+# abcdef0123456789 has files. 0123456789abcdef does not, and is skipped.
+printf 'CLIENT -abcdef0123456789 -0123456789abcdef\n' \
+  > target/release/deps/libad4m_client-eeeeeeeeeeeeeeee.rlib
+echo SERDE > target/release/deps/libserde-abcdef0123456789.rlib
+# The rmeta sibling is what gets scanned (the rlib is not, once the rmeta exists).
+printf 'serde-meta -fedcba9876543210\n' > target/release/deps/libserde-abcdef0123456789.rmeta
+echo NEXT > target/release/deps/libnext-fedcba9876543210.rlib
+mkdir -p target/release/.fingerprint/serde-abcdef0123456789
+echo SERDEFP > target/release/.fingerprint/serde-abcdef0123456789/lib-serde
+echo UNRELATED > target/release/deps/libother-9999999999999999.rlib
 
 # A cdylib+rlib crate has no hash in the artifact name. It must still be saved
 # with the lib unit. An unhashed rlib with no selected unit must not.
@@ -67,6 +77,10 @@ grep -q 'ad4m-executor-cccccccccccccccc/output' "$TMP/list"
 grep -q 'alliance.dna' "$TMP/list"
 grep -q 'target/release/ad4m-executor' "$TMP/list"
 grep -q 'libad4m_client-eeeeeeeeeeeeeeee.rlib' "$TMP/list"
+grep -q 'libserde-abcdef0123456789.rlib' "$TMP/list"
+grep -q 'libserde-abcdef0123456789.rmeta' "$TMP/list"
+grep -q 'libnext-fedcba9876543210.rlib' "$TMP/list"
+grep -q 'serde-abcdef0123456789/lib-serde' "$TMP/list"
 grep -q 'deps/libad4m_ldk.rlib' "$TMP/list"
 grep -q 'deps/libad4m_ldk.so' "$TMP/list"
 grep -q 'deps/ad4m_ldk.d' "$TMP/list"
@@ -82,6 +96,15 @@ if grep -q 'dddddddddddddddd' "$TMP/list"; then
   echo "cfg(test) unit was saved" >&2
   exit 1
 fi
+if grep -q '0123456789abcdef' "$TMP/list"; then
+  echo "a hash with no file was saved" >&2
+  exit 1
+fi
+if grep -q '9999999999999999' "$TMP/list"; then
+  echo "an unrelated registry rlib was saved" >&2
+  exit 1
+fi
+[ -s "$tar.root" ] || { echo "save wrote no workdir sidecar" >&2; exit 1; }
 
 echo oldsrc > src.rs
 touch -d '2020-01-01' src.rs
@@ -106,4 +129,107 @@ if [ "$mtime" != "$ldk_m" ]; then
   echo "restored mtimes differ ($mtime vs $ldk_m); a newer dep would rebuild the unit" >&2
   exit 1
 fi
+
+if bash "$SCRIPT" restore "$TMP/no-such-units.tar" >/dev/null 2>&1; then
+  echo "a missing archive was not a failure" >&2
+  exit 1
+fi
+
+# Same-length workdir prefix: sidecars are rewritten, the rlib is not.
+# `wd-src-01` and `wd-dst-02` are the same length, as the CI workdirs are.
+s1=$TMP/wd-src-01
+s2=$TMP/wd-dst-02
+mkdir -p "$s1/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$s1/target/release/.fingerprint/ad4m-executor-cccccccccccccccc" \
+  "$s1/target/release/deps" \
+  "$s1/target/release/build/ad4m-executor-cccccccccccccccc" \
+  "$s2"
+echo new > "$s1/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor"
+echo run > "$s1/target/release/.fingerprint/ad4m-executor-cccccccccccccccc/run-build-script-build-script-build"
+s1p=$(cd "$s1" && pwd -P)
+s2p=$(cd "$s2" && pwd -P)
+[ "${#s1p}" -eq "${#s2p}" ] || { echo "same-length fixture is not ($s1p vs $s2p)" >&2; exit 1; }
+printf 'rlib %s\n' "$s1p" > "$s1/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+printf '%s/out\n' "$s1p" > "$s1/target/release/build/ad4m-executor-cccccccccccccccc/root-output"
+printf '{"paths":["%s/dapp/dist/index.html"]}\n' "$s1p" \
+  > "$s1/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor.json"
+python3 - "$s1p" "$s1/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+import struct, sys
+root, dest = sys.argv[1:]
+path = f"{root}/dapp/dist/index.html".encode()
+out = bytearray(b"\x01\x00\x00\x00\xff\x01")
+out += struct.pack("<I", 1)
+out.append(1)
+out += struct.pack("<I", len(path))
+out += path
+out.append(0)
+out += struct.pack("<I", 0)
+open(dest, "wb").write(out)
+PY
+( cd "$s1" && bash "$SCRIPT" save "$TMP/re.tar" )
+mkdir -p "$s2"
+( cd "$s2" && bash "$SCRIPT" restore "$TMP/re.tar" )
+root_out=$(cat "$s2/target/release/build/ad4m-executor-cccccccccccccccc/root-output")
+[ "$root_out" = "$s2p/out" ] || { echo "root-output is '$root_out', want $s2p/out" >&2; exit 1; }
+grep -q "$s2p/dapp/dist/index.html" \
+  "$s2/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor.json"
+rlib=$(cat "$s2/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib")
+[ "$rlib" = "rlib $s1p" ] || { echo "rlib was rewritten: $rlib" >&2; exit 1; }
+python3 - "$s2p" "$s2/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+import struct, sys
+root, path = sys.argv[1:]
+data = open(path, "rb").read()
+assert data[:5] == b"\x01\x00\x00\x00\xff", data[:5]
+# magic 5, version 1, nfiles 4, type 1, then the path length.
+n = struct.unpack_from("<I", data, 11)[0]
+want = f"{root}/dapp/dist/index.html".encode()
+got = data[15:15 + n]
+if got != want:
+    raise SystemExit(f"dep-info path {got!r}, want {want!r}")
+PY
+
+# A longer restore root updates the dep-info length prefix and the text sidecar.
+short=$TMP/aa
+long=$TMP/bbbb
+mkdir -p "$short/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$short/target/release/.fingerprint/ad4m-executor-cccccccccccccccc" \
+  "$short/target/release/deps" \
+  "$short/target/release/build/ad4m-executor-cccccccccccccccc" \
+  "$long"
+echo new > "$short/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor"
+echo run > "$short/target/release/.fingerprint/ad4m-executor-cccccccccccccccc/run-build-script-build-script-build"
+echo RLIB > "$short/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+sp=$(cd "$short" && pwd -P)
+lp=$(cd "$long" && pwd -P)
+[ "${#sp}" -ne "${#lp}" ] || { echo "length fixture unexpectedly matches" >&2; exit 1; }
+printf '%s/out\n' "$sp" > "$short/target/release/build/ad4m-executor-cccccccccccccccc/root-output"
+python3 - "$sp" "$short/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+import struct, sys
+root, dest = sys.argv[1:]
+path = f"{root}/dapp/x".encode()
+out = bytearray(b"\x01\x00\x00\x00\xff\x01")
+out += struct.pack("<I", 1)
+out.append(1)
+out += struct.pack("<I", len(path))
+out += path
+out.append(0)
+out += struct.pack("<I", 0)
+open(dest, "wb").write(out)
+PY
+( cd "$short" && bash "$SCRIPT" save "$TMP/re2.tar" )
+( cd "$long" && bash "$SCRIPT" restore "$TMP/re2.tar" )
+[ "$(cat "$long/target/release/build/ad4m-executor-cccccccccccccccc/root-output")" = "$lp/out" ]
+python3 - "$lp" "$long/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/dep-lib-rust_executor" << 'PY'
+import struct, sys
+root, path = sys.argv[1:]
+data = open(path, "rb").read()
+n = struct.unpack_from("<I", data, 11)[0]
+want = f"{root}/dapp/x".encode()
+got = data[15:15 + n]
+if n != len(want) or got != want:
+    raise SystemExit(f"dep-info len {n} path {got!r}, want {len(want)} {want!r}")
+if data[15 + n] != 0:
+    raise SystemExit("checksum flag shifted")
+PY
+
 echo "release-units tests: passed"

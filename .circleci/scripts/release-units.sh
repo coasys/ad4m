@@ -14,6 +14,34 @@
 # mtime would still look newer than the next job's checkout and that job would
 # link this commit's rlib.
 #
+# The rlib is not enough. rustc loads it with `--extern name=<rmeta>` and then
+# looks in `-L dependency=target/release/deps` for every registry crate that
+# rmeta names. Those filenames are content hashes (`libserde_json-<16 hex>`).
+# Another runner's warm `target/` was built from other commits, so it does not
+# have these hashes, and rustc reports `can't find crate for ...` while Cargo
+# still thinks the path crate is fresh. `save` therefore also packs the
+# transitive closure: hashes read from the saved `.rmeta`, `.so` and from an
+# `.rlib` that has no sibling `.rmeta` (ad4m-ldk's cdylib artifacts are
+# unhashed), then the matching files under `target/release/deps` and the
+# fingerprint directory of that hash. A hash with no file is skipped. The
+# executor rlib is not scanned when its `.rmeta` is present; the rmeta holds
+# the same dependency hashes.
+#
+# Fingerprints and build-script sidecars record this workdir's absolute path
+# (dep-info for `dapp/dist` and `ai-wind-tunnel`, `root-output`, `rerun-if-changed`).
+# Cargo does not rebase a path that is already absolute, so a unit restored on
+# another runner would stat the build runner's tree and rebuild. `save` writes
+# `<tar>.root` with `pwd -P`. `restore` rewrites that prefix in the sidecars
+# only (not in `.rlib`/`.rmeta`/`.so`/`.dylib`/`.a`, and not in the release
+# binaries) and then stamps mtimes. The CI workdirs differ by one digit, so
+# the prefix length stays the same and dep-info's length prefixes stay valid.
+# A different length is rewritten in a dep-info file (version byte 1); other
+# sidecars are text and are replaced as text.
+#
+# A missing archive fails the job. Building from scratch here would compile
+# the release executor a second time, which is what this split exists to stop,
+# and it would hide a build that never stashed the units.
+#
 # Usage, from the repo root:
 #   release-units.sh save  <tar>
 #   release-units.sh restore <tar>
@@ -128,11 +156,138 @@ collect() {
   done
 }
 
+# Append the registry closure of the path-crate artifacts listed in $1.
+# Prints every path that should be in the archive (the seeds included).
+add_registry_closure() {
+  python3 - "$1" << 'PY'
+import os, re, sys
+
+seeds_path = sys.argv[1]
+seeds = []
+seen = set()
+for line in open(seeds_path, encoding="utf-8", errors="surrogateescape"):
+    rel = line.rstrip("\n")
+    if rel and rel not in seen:
+        seen.add(rel)
+        seeds.append(rel)
+
+deps = "target/release/deps"
+fp_root = "target/release/.fingerprint"
+build_root = "target/release/build"
+hexdigits = set("0123456789abcdef")
+name_hash = re.compile(r"(?:^|[^0-9a-f])([0-9a-f]{16})(?:[^0-9a-f]|$)")
+blob_hash = re.compile(rb"-([0-9a-f]{16})")
+
+def index_dir(root):
+    found = {}
+    if not os.path.isdir(root):
+        return found
+    for name in os.listdir(root):
+        for match in name_hash.finditer(name):
+            found.setdefault(match.group(1), []).append(name)
+    return found
+
+deps_by_hash = index_dir(deps)
+fp_by_hash = index_dir(fp_root)
+build_by_hash = index_dir(build_root)
+
+def should_scan(path):
+    if not os.path.isfile(path):
+        return False
+    base, ext = os.path.splitext(path)
+    if ext in (".rmeta", ".so", ".dylib", ".a"):
+        return True
+    # A sibling rmeta carries the same dep hashes. Skipping the rlib avoids
+    # reading the executor rlib (hundreds of MB) a second time.
+    if ext == ".rlib":
+        return not os.path.isfile(base + ".rmeta")
+    return False
+
+def hashes_in(path):
+    found = []
+    with open(path, "rb") as fh:
+        prev = b""
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            data = prev + chunk
+            found.extend(m.group(1).decode("ascii") for m in blob_hash.finditer(data))
+            prev = data[-16:]
+    return found
+
+def add_tree(root, name, extras):
+    base = os.path.join(root, name)
+    if not os.path.isdir(base):
+        return
+    for dirpath, _dirnames, filenames in os.walk(base):
+        for filename in filenames:
+            rel = os.path.join(dirpath, filename)
+            if rel not in seen:
+                seen.add(rel)
+                extras.append(rel)
+
+extras = []
+queued = []
+scanned = set()
+for rel in seeds:
+    if rel not in scanned and should_scan(rel):
+        scanned.add(rel)
+        queued.append(rel)
+
+seen_hash = set()
+used_hash = 0
+while queued:
+    path = queued.pop()
+    try:
+        found = hashes_in(path)
+    except OSError as exc:
+        print(f"release-units: cannot read {path}: {exc}", file=sys.stderr)
+        continue
+    for digest in found:
+        if digest in seen_hash:
+            continue
+        seen_hash.add(digest)
+        names = deps_by_hash.get(digest)
+        fp_names = fp_by_hash.get(digest)
+        build_names = build_by_hash.get(digest)
+        if not names and not fp_names and not build_names:
+            continue
+        used_hash += 1
+        for name in names or ():
+            rel = os.path.join(deps, name)
+            if rel in seen or not os.path.isfile(rel):
+                continue
+            seen.add(rel)
+            extras.append(rel)
+            if rel not in scanned and should_scan(rel):
+                scanned.add(rel)
+                queued.append(rel)
+        for name in fp_names or ():
+            add_tree(fp_root, name, extras)
+        for name in build_names or ():
+            add_tree(build_root, name, extras)
+
+print(
+    f"release-units: registry closure {len(extras)} files from {used_hash} hashes "
+    f"({len(seen_hash)} tokens, misses skipped)",
+    file=sys.stderr,
+)
+for rel in seeds:
+    print(rel)
+for rel in extras:
+    print(rel)
+PY
+}
+
 save() {
-  local dest=$1 list
+  local dest=$1 list seeds
   list=$(mktemp)
+  seeds=$(mktemp)
   # shellcheck disable=SC2312
-  collect | sort -u > "$list"
+  collect > "$seeds"
+  add_registry_closure "$seeds" | sort -u > "$list"
+  rm -f "$seeds"
   if [ ! -s "$list" ]; then
     echo "release-units: nothing to save (no release units under target/)" >&2
     rm -f "$list"
@@ -142,15 +297,151 @@ save() {
   mkdir -p "$(dirname "$dest")"
   tar -cf "$dest.tmp" -T "$list"
   mv "$dest.tmp" "$dest"
+  # The workdir prefix baked into sidecars. Restored on another runner.
+  pwd -P > "$dest.root.tmp"
+  mv "$dest.root.tmp" "$dest.root"
   echo "release-units: saved $(wc -l < "$list" | tr -d ' ') files ($(du -h "$dest" | cut -f1)) to $dest"
   rm -f "$list"
+}
+
+# Rewrite $old into $new inside restored sidecars. See the header.
+rebase_workdir_prefix() {
+  local src=$1 side old new
+  side=$src.root
+  [ -f "$side" ] || return 0
+  old=$(cat "$side")
+  new=$(pwd -P)
+  [ -n "$old" ] && [ "$old" != "$new" ] || return 0
+  python3 - "$old" "$new" "$src" << 'PY'
+import os, struct, subprocess, sys
+
+old_s, new_s, tar = sys.argv[1:]
+old, new = old_s.encode(), new_s.encode()
+skip_ext = {".rlib", ".rmeta", ".so", ".dylib", ".a"}
+skip_exact = {
+    "target/release/ad4m",
+    "target/release/ad4m-executor",
+    "target/release/identity-store",
+    "target/release/examples/holder",
+}
+
+def read_u32(buf, i):
+    if i + 4 > len(buf):
+        raise ValueError("truncated u32")
+    return struct.unpack_from("<I", buf, i)[0], i + 4
+
+def rewrite_depinfo(data):
+    """Cargo EncodedDepInfo version 1. Length prefixes follow a replaced path."""
+    if len(data) < 6 or data[:5] != b"\x01\x00\x00\x00\xff":
+        raise ValueError("not a dep-info")
+    i = 5
+    version = data[i]
+    i += 1
+    if version != 1:
+        raise ValueError(f"dep-info version {version}")
+    nfiles, i = read_u32(data, i)
+    out = bytearray(b"\x01\x00\x00\x00\xff")
+    out.append(1)
+    out += struct.pack("<I", nfiles)
+    for _ in range(nfiles):
+        ty = data[i]
+        i += 1
+        if ty > 2:
+            raise ValueError(f"path type {ty}")
+        n, i = read_u32(data, i)
+        path = data[i:i + n]
+        i += n
+        if len(path) != n:
+            raise ValueError("short path")
+        path = path.replace(old, new)
+        has = data[i]
+        i += 1
+        out.append(ty)
+        out += struct.pack("<I", len(path))
+        out += path
+        out.append(has)
+        if has:
+            if i + 8 > len(data):
+                raise ValueError("short checksum size")
+            size = data[i:i + 8]
+            i += 8
+            cn, i = read_u32(data, i)
+            csum = data[i:i + cn]
+            i += cn
+            if len(csum) != cn:
+                raise ValueError("short checksum")
+            out += size
+            out += struct.pack("<I", cn)
+            out += csum
+    nenv, i = read_u32(data, i)
+    out += struct.pack("<I", nenv)
+    for _ in range(nenv):
+        n, i = read_u32(data, i)
+        key = data[i:i + n]
+        i += n
+        if len(key) != n:
+            raise ValueError("short env key")
+        flag = data[i]
+        i += 1
+        key = key.replace(old, new)
+        out += struct.pack("<I", len(key))
+        out += key
+        out.append(flag)
+        if flag == 1:
+            n, i = read_u32(data, i)
+            val = data[i:i + n]
+            i += n
+            if len(val) != n:
+                raise ValueError("short env value")
+            val = val.replace(old, new)
+            out += struct.pack("<I", len(val))
+            out += val
+        elif flag != 0:
+            raise ValueError(f"env flag {flag}")
+    if i != len(data):
+        raise ValueError(f"{len(data) - i} trailing bytes")
+    return bytes(out)
+
+listing = subprocess.check_output(["tar", "-tf", tar], text=True)
+changed = 0
+for rel in listing.splitlines():
+    if not rel or rel.endswith("/") or rel in skip_exact:
+        continue
+    _base, ext = os.path.splitext(rel)
+    if ext in skip_ext or not os.path.isfile(rel):
+        continue
+    with open(rel, "rb") as fh:
+        data = fh.read()
+    if old not in data:
+        continue
+    if len(old) == len(new):
+        updated = data.replace(old, new)
+    elif data.startswith(b"\x01\x00\x00\x00\xff"):
+        try:
+            updated = rewrite_depinfo(data)
+        except ValueError as exc:
+            print(f"release-units: leave {rel} ({exc})", file=sys.stderr)
+            continue
+    elif b"\x00" in data:
+        print(f"release-units: leave binary {rel}", file=sys.stderr)
+        continue
+    else:
+        updated = data.replace(old, new)
+    if updated != data:
+        with open(rel, "wb") as fh:
+            fh.write(updated)
+        changed += 1
+print(f"release-units: rebased {changed} files ({old_s} -> {new_s})", file=sys.stderr)
+PY
 }
 
 restore() {
   local src=$1 f stamp
   [ -s "$src" ] || { echo "release-units: missing $src" >&2; exit 1; }
   tar -xf "$src"
-  # One stamp for every file. See the header.
+  rebase_workdir_prefix "$src"
+  # One stamp for every file, after the rebase so a rewritten sidecar is not
+  # newer than the rlib it describes. See the header.
   stamp=$(date +%Y-%m-%dT%H:%M:%S)
   while IFS= read -r f; do
     if [ -f "$f" ]; then
