@@ -61,14 +61,14 @@ use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::link::{Claimed, LinkFlow};
-use crate::flows::master::unanswered;
+use crate::flows::master::{commit_own, note_owed, settle, unanswered};
 use crate::flows::revoke::{chain_head, check_since, publish_pending, unfinished, PendingRevoke};
 use crate::flows::rotate::{
     current_index, hand_over, keep, master_of, publish_rotation, recovery_key_of, ThisDevice,
 };
 use crate::record::{self, Reader};
 use crate::request::{chain_of, master_log_of, scid_of, Ending};
-use crate::vault::{KeySigner, MasterSigner, Vault};
+use crate::vault::{CustodyNote, KeySigner, MasterSigner, Vault};
 use crate::{ClientError, Clock, Random};
 
 /// A device key of the log, as the lock-out screen shows it.
@@ -481,11 +481,44 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                 "master #{index} of this restore was replaced; restore again with the words"
             )));
         }
+        // The custody epoch before the acquisition: the intent names it. A device the log
+        // lists already writes the intent before the promote or store, and makes it a receipt
+        // right after, when its own call installed the key ([`settle`]). A device linked only
+        // below has no key id until then: its receipt is written after its link, again only
+        // for its own install. A later enrolment of the same flow installs again and writes
+        // its own. A crash between the install and the receipt leaves the key kept and the
+        // device unmarked: an under-claim, never a copy the record names without one.
+        let epoch = self.vault.custody_epoch(&scid)?;
+        let status = self.executor.status().await?;
+        let listed = chain
+            .state()
+            .device_key_id_of(&status.device_key)
+            .filter(|id| chain.state().key_valid_at(id, chain.head().seq))
+            .cloned();
+        let owed = CustodyNote::owed(index, epoch, self.random);
+        if let Some(key_id) = &listed {
+            note_owed(self.vault, &scid, key_id, &owed)?;
+        }
         // The new master is current in the log: the vault keeps it, or a later one ([`keep`]).
-        let (_, installed) = keep(self.vault, &scid, &self.seed, index, self.custody_before)?;
+        let installed = match keep(self.vault, &scid, &self.seed, index, self.custody_before) {
+            Ok((_, installed)) => installed,
+            Err(e) => {
+                if let Some(key_id) = &listed {
+                    settle(self.vault, &scid, key_id, &owed, false)?;
+                }
+                return Err(e);
+            }
+        };
+        if let Some(key_id) = &listed {
+            settle(self.vault, &scid, key_id, &owed, installed.is_some())?;
+        }
         let key_id = self
             .link_this(&this_device, master_of(&self.seed, index)?)
             .await?;
+        // An install whose receipt is still to be written, now that this device has a key id.
+        if listed.is_none() && installed.is_some() {
+            commit_own(self.vault, &scid, &key_id, &owed)?;
+        }
         let signer = master_of(&self.seed, index)?;
         let secret = words::recovery_secret(&self.seed);
         let reader = Reader::Recovery {
@@ -504,6 +537,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                 entry: Some(this_device),
                 installed,
             },
+            Some(owed),
             &recovery_key_of(&self.seed),
             exclude,
             self.clock,
@@ -580,10 +614,10 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                         "the claim is not this executor's device key".into(),
                     ));
                 }
-                // A desktop's first claim is held until the person here accepts it, and the
-                // person here typed the 12 words. Accepted before the `add`, so the publish
-                // that spends the claim also binds the main agent and records the operator,
-                // in one write.
+                // A desktop's first claim and a phone's claim are held until the person here
+                // accepts them, and the person here typed the 12 words. Accepted before the
+                // `add`, so the publish that spends the claim also binds (a desktop binds its
+                // main agent and records the operator in one write).
                 if made.needs_accept {
                     self.executor.accept_join(&made.offer_id).await?;
                 }

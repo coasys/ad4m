@@ -291,16 +291,17 @@ export class IdentityClient {
     }
 
     /**
-     * This device's signed word on the master key it keeps (`masterIndex`; none without it),
-     * for its entry of the private record, as its fact number `n`: higher than that of every
+     * This device's signed word on the master key it keeps (`masterIndex`) and the vault that
+     * keeps it (`vault`, a vault id; none without both), for its entry of the private record,
+     * as its fact number `n`: higher than that of every
      * earlier fact of this device, since a reader refuses a lower one than it has seen. The
      * executor takes the identity and the key id from the device itself, and signs for the
      * custody channel only: every other caller gets 403. The device key alone signs: a fact
      * that names a master counts in the record once the app that keeps that master adds
      * `masterSig`, its signature over the same bytes.
      */
-    async signHolderFact(n: number, masterIndex?: number): Promise<HolderFact> {
-        return this.#apiClient.call("identity.signHolderFact", { masterIndex, n });
+    async signHolderFact(n: number, masterIndex?: number, vault?: string): Promise<HolderFact> {
+        return this.#apiClient.call("identity.signHolderFact", { masterIndex, vault, n });
     }
 
     /** The request box, since `since` (unix seconds). */

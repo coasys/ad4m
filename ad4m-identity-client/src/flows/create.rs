@@ -36,9 +36,9 @@ use ed25519_dalek::SigningKey;
 use crate::executor::{ExecutorRpc, IdentityStatus, ViaExecutor};
 use crate::flows::master;
 use crate::flows::rotate::{master_of, recovery_key_of};
-use crate::record::{Change, Reader};
+use crate::record::Reader;
 use crate::secret::Secret;
-use crate::vault::{Stored, Vault};
+use crate::vault::{CustodyNote, Stored, Vault};
 use crate::{fold, ClientError, Clock, Random};
 
 /// What the surface shows at each step.
@@ -187,7 +187,8 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<Created, ClientError> {
-    let (mut created, installed) = publish_from_seed(seed, executor, vault).await?;
+    let (mut created, owed) = publish_from_seed(seed, executor, vault, random).await?;
+    let installed = owed.as_ref().map(|(epoch, _)| *epoch);
     // The first version installs the recovery key: a master-signed write (only the master
     // attests a recovery key), which master #0 signs. Master #0 also proves this device's
     // holder fact, while the words are in hand, for the custody this call stored and no later
@@ -197,6 +198,11 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     let written = async {
         let kept = vault.master_index(&created.scid)?;
         let master = master_of(seed, 0)?;
+        // The receipt for this call's own store, now that the device has a key id: the mark
+        // below holds exactly what this call kept.
+        if let Some((_, owed)) = &owed {
+            master::commit_own(vault, &created.scid, &created.device_key_id, owed)?;
+        }
         let mut unproven = None;
         if let (Some(epoch), Some(0)) = (installed, kept) {
             // Custody that moved on since keeps nothing, and the mark follows the vault.
@@ -219,24 +225,29 @@ pub async fn create_from_seed<R: ExecutorRpc>(
             master: &master,
             clock,
         };
-        let this = Change::Device {
-            key_id: created.device_key_id.clone(),
-            entry: this_device,
-        };
-        master::write_custody(
+        let marked = master::mark_this(
             executor,
             vault,
             &created.did,
             &created.scid,
             &created.device_key_id,
             &reader,
-            &[this],
+            Some(&this_device),
             Some(&recovery_key_of(seed)),
             unproven,
             random,
         )
-        .await
-        .map(|(version, _)| version)
+        .await?;
+        if let Some((_, owed)) = &owed {
+            master::clear_own(
+                vault,
+                &created.scid,
+                &created.device_key_id,
+                owed.token(),
+                &marked,
+            )?;
+        }
+        Ok(marked.version)
     }
     .await;
     created.record = Some(written);
@@ -249,7 +260,8 @@ async fn publish_from_seed<R: ExecutorRpc>(
     seed: &Seed,
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
-) -> Result<(Created, Option<u64>), ClientError> {
+    random: &dyn Random,
+) -> Result<(Created, Option<(u64, CustodyNote)>), ClientError> {
     let status = executor.status().await?;
     let master = words::master_key(seed, 0)?;
     let (next, _) = words::next_commitment(seed, 1)?;
@@ -269,7 +281,7 @@ async fn publish_from_seed<R: ExecutorRpc>(
         // The words are in hand again: master #0 is stored again, so this call proves custody
         // it installed. Only over a kept #0: a removed key stays removed.
         let installed = match vault.master_index(&pending.scid)? {
-            Some(0) => install(vault, &pending.scid, &master)?,
+            Some(0) => install(vault, &pending.scid, &master, random)?,
             _ => None,
         };
         let created = publish_kept(executor, vault, &status, pending).await?;
@@ -291,18 +303,32 @@ async fn publish_from_seed<R: ExecutorRpc>(
         ));
     }
     // Custody first: nothing is public until the vault holds the master key and the incept.
-    let installed = install(vault, &cosigned.scid, &master)?;
+    let installed = install(vault, &cosigned.scid, &master, random)?;
     vault.store_pending_incept(&cosigned)?;
     let created = publish_kept(executor, vault, &status, cosigned).await?;
     Ok((created, installed))
 }
 
-/// Stores `master` as master #0 of `scid`. The custody epoch the store moved to; `None` where
-/// the vault keeps a newer key.
-fn install(vault: &dyn Vault, scid: &str, master: &SigningKey) -> Result<Option<u64>, ClientError> {
+/// Stores `master` as master #0 of `scid`. The custody epoch the store moved to and the
+/// owed mark for it (read before the store; kept in memory only: no note is written here, and
+/// the receipt is the first one persisted, once the device has a key id,
+/// [`master::commit_own`]); `None` where the vault keeps a newer key.
+fn install(
+    vault: &dyn Vault,
+    scid: &str,
+    master: &SigningKey,
+    random: &dyn Random,
+) -> Result<Option<(u64, CustodyNote)>, ClientError> {
+    // An unreadable epoch fails nothing here: the identity is public once published, and the
+    // record reports the vault. The store moved the epoch on, so the epoch before it is
+    // one below what the store answers.
+    let before = vault.custody_epoch(scid).ok();
     Ok(
         match vault.store_master(scid, 0, Secret::new(master.to_bytes()))? {
-            Stored::Stored { epoch } => Some(epoch),
+            Stored::Stored { epoch } => {
+                let read = before.unwrap_or(epoch.saturating_sub(1));
+                Some((epoch, CustodyNote::owed(0, read, random)))
+            }
             Stored::AlreadyNewer { .. } => None,
         },
     )

@@ -3,8 +3,9 @@
 //! The record is sealed to the `enc` key of every device key of the log, so this app reads it
 //! as its executor's device: the executor reads the sealed record with its device key
 //! (`identity.record`, which answers it with the store's receipt), its own entry's record key is
-//! unwrapped with the enc key the log lists for that device key (`identity.unwrapRecordKey`,
-//! which [`crate::WithEncKey`] answers in the app), and the record is decrypted here. A write
+//! unwrapped with the enc key the log lists for that device key
+//! ([`crate::KeyCalls::unwrap_record_key`], which [`crate::WithEncKey`] answers in the app),
+//! and the record is decrypted here. A write
 //! ([`write`]) reads the newest version, applies its [`Change`]s ([`merge`]), seals the result
 //! as the next version to every reader of the log at its head, and writes it
 //! (`identity.recordPut`), where the executor's device key signs the envelope. The answer
@@ -70,7 +71,7 @@ use ad4m_identity_core::record::{
     attest_recovery_key, decrypt_record, next_fact_n, open_record, own_fact, recovery_of,
     seal_record, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind, HolderFact, HoldsMaster,
     PendingRevocation, PrivateRecord, RecordError, RecordReceipt, Recovery, SealedRecord, Seen,
-    RECOVERY_ENTRY,
+    VaultId, RECOVERY_ENTRY,
 };
 use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
@@ -133,16 +134,33 @@ pub enum Change {
     /// signs its holder fact, so the older entry's stays when the new one brings none, or one
     /// with a lower `n`.
     Device { key_id: KeyId, entry: DeviceEntry },
+    /// A device listed with no word on its holding: a listed entry takes the new name, kind and
+    /// other descriptive fields and keeps its `holdsMaster`, `masterIndex`, `vault` and holder
+    /// fact; one not listed yet starts `holdsMaster: false`.
+    Describe { key_id: KeyId, entry: DeviceEntry },
     /// A new name for a listed device.
     Rename { key_id: KeyId, name: String },
-    /// Whether a listed device holds the master key. Clears the entry's `masterIndex`: a
-    /// device that keeps a master key says which with [`Change::Holds`].
+    /// Whether a listed device holds the master key. Clears the entry's `masterIndex` and
+    /// `vault`: a device that keeps a master key says which, and where, with [`Change::Holds`].
     HoldsMaster { key_id: KeyId, holds: HoldsMaster },
-    /// A listed device's vault keeps master `index`: `holdsMaster: true`, `masterIndex: index`.
-    /// Only the device itself (or the flow that put the key in its vault) writes it. Monotonic:
-    /// an entry that already says `true` with a higher index (another app of the device
-    /// finished a later generation first) stands, since the vault never goes back one either.
-    Holds { key_id: KeyId, index: u32 },
+    /// A listed device's vault `vault` keeps master `index`: `holdsMaster: true`,
+    /// `masterIndex: index`, `vault`. Only the device itself (or the flow that put the key in
+    /// its vault) writes it. Monotonic: an entry that already says `true` with a higher index on
+    /// the same vault (another app of the device finished a later generation first) stands,
+    /// since the vault never goes back one either.
+    ///
+    /// The vault keeps one key per identity, so every other entry that says `true` on the same
+    /// vault with a lower index is carried to `index` too: no entry names a key that its vault
+    /// replaced. They count as one copy all the same ([`crate::flows::master`]).
+    Holds {
+        key_id: KeyId,
+        index: u32,
+        vault: VaultId,
+    },
+    /// The vault `vault` forgot the identity's master key: every entry that names it is marked
+    /// `holdsMaster: false`, without `masterIndex` and `vault`. Written by a removal through any
+    /// device key on that vault, since all its entries named the one copy it forgot.
+    VaultEmptied { vault: VaultId },
     /// Master `index` was put into a listed device's inbox: `holdsMaster: "offered"`, unless the
     /// entry already says the device holds `index` or a later master ([`Change::Holds`], written
     /// by the device when it took it), which stands. So a hand-over's write, built on whatever
@@ -225,6 +243,7 @@ pub(crate) fn generic_entry(key_id: &str) -> DeviceEntry {
         runs_executor: true,
         holds_master: HoldsMaster::No,
         master_index: None,
+        vault: None,
         operator: None,
         holder_fact: None,
     }
@@ -239,6 +258,10 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
         match change {
             Change::Device { key_id, entry } => {
                 let mut entry = entry.clone();
+                // A vault id goes only with a holding.
+                if entry.holds_master != HoldsMaster::Yes {
+                    entry.vault = None;
+                }
                 if let Some(older) = record.devices.get(key_id) {
                     let replaced = own_fact(chain, key_id, older).is_some_and(|older| {
                         own_fact(chain, key_id, &entry).is_none_or(|new| new.n < older.n)
@@ -247,6 +270,17 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                         entry.holder_fact = older.holder_fact.clone();
                     }
                 }
+                record.devices.insert(key_id.clone(), entry);
+            }
+            Change::Describe { key_id, entry } => {
+                let older = record.devices.get(key_id);
+                let entry = DeviceEntry {
+                    holds_master: older.map_or(HoldsMaster::No, |older| older.holds_master),
+                    master_index: older.and_then(|older| older.master_index),
+                    vault: older.and_then(|older| older.vault),
+                    holder_fact: older.and_then(|older| older.holder_fact.clone()),
+                    ..entry.clone()
+                };
                 record.devices.insert(key_id.clone(), entry);
             }
             Change::Rename { key_id, name } => {
@@ -258,15 +292,41 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                 if let Some(entry) = record.devices.get_mut(key_id) {
                     entry.holds_master = *holds;
                     entry.master_index = None;
+                    entry.vault = None;
                 }
             }
-            Change::Holds { key_id, index } => {
-                if let Some(entry) = record.devices.get_mut(key_id) {
-                    let newer = entry.holds_master == HoldsMaster::Yes
-                        && entry.master_index.is_some_and(|held| held > *index);
-                    if !newer {
-                        entry.holds_master = HoldsMaster::Yes;
+            Change::Holds {
+                key_id,
+                index,
+                vault,
+            } => {
+                let Some(entry) = record.devices.get_mut(key_id) else {
+                    continue;
+                };
+                let newer = entry.holds_master == HoldsMaster::Yes
+                    && entry.vault == Some(*vault)
+                    && entry.master_index.is_some_and(|held| held > *index);
+                if newer {
+                    continue;
+                }
+                entry.holds_master = HoldsMaster::Yes;
+                entry.master_index = Some(*index);
+                entry.vault = Some(*vault);
+                for entry in record.devices.values_mut() {
+                    if entry.holds_master == HoldsMaster::Yes
+                        && entry.vault == Some(*vault)
+                        && entry.master_index.is_none_or(|held| held < *index)
+                    {
                         entry.master_index = Some(*index);
+                    }
+                }
+            }
+            Change::VaultEmptied { vault } => {
+                for entry in record.devices.values_mut() {
+                    if entry.vault == Some(*vault) {
+                        entry.holds_master = HoldsMaster::No;
+                        entry.master_index = None;
+                        entry.vault = None;
                     }
                 }
             }
@@ -280,6 +340,7 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                             _ => HoldsMaster::No,
                         };
                         entry.master_index = None;
+                        entry.vault = None;
                     }
                 }
             }
@@ -763,6 +824,12 @@ pub async fn write_if<R: ExecutorRpc>(
     .await
 }
 
+/// [`write_if`] as `reader`: a device write, or a master-signed one ([`Reader::Master`],
+/// [`Reader::Recovery`]) that re-attests a stale recovery pair as it writes (with
+/// `recovery_key`, as [`write_as`]). `check` runs on every version the write builds on, so a
+/// condition it reads from outside the record (this device's custody note in the vault) is
+/// checked after that version was read: a change made outside before the record moved on is
+/// seen, and one made after it can only be followed by a newer version.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_checked<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
