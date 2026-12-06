@@ -844,8 +844,9 @@ pub async fn reattest_recovery<R: ExecutorRpc>(
 /// caller's `holdsMaster` write refused [`ClientError::RecoveryNeedsReattest`]: one unlock,
 /// then this device's `holdsMaster` as the vault's custody, signed by the master the vault
 /// keeps ([`record::Reader::Master`]) — the same write re-attests the record's recovery
-/// pair when it is stale. The unlock signs the record only: the holder fact written is the
-/// one proven when the key was installed ([`Vault::holder_fact`]). The mark is fenced by the
+/// pair when it is stale. The holder fact written is the one proven when the key was
+/// installed ([`Vault::holder_fact`]); where the vault keeps none (a promote whose own mark
+/// failed at the unlock or the signing), the unlocked master proves it first. The mark is fenced by the
 /// custody epoch ([`hold_mark`]): it names the index the vault keeps when it lands, and a
 /// `remove_master` that won meanwhile leaves the entry `holdsMaster: false` (a removal still
 /// running answers [`ClientError::CustodyMoved`] or
@@ -866,7 +867,12 @@ pub async fn complete_pending_mark<R: ExecutorRpc>(
 }
 
 /// [`complete_pending_mark`]. With `installed`, the custody epoch a promote just moved to,
-/// the unlocked master also proves the holder fact first ([`prove_custody`]).
+/// the unlocked master also proves the holder fact first ([`prove_custody`]). Without it, the
+/// same proof runs when the vault keeps no proven fact for its key ([`Vault::holder_fact`]):
+/// a promote whose own mark failed at the unlock or the signing dropped the old key's fact and
+/// proved none, and the repair is the one place that holds the master again. The epoch of that
+/// proof is read before the unlock, so a custody change after it refuses the keep. A fact the
+/// vault already keeps is carried forward unchanged.
 async fn mark_by_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -881,9 +887,16 @@ async fn mark_by_master<R: ExecutorRpc>(
             ClientError::Protocol("the executor's device key is in no log".into())
         })?;
     master_log_of(executor, vault, did).await?;
+    let proof_epoch = match installed {
+        Some(epoch) => Some(epoch),
+        None => {
+            let epoch = vault.custody_epoch(&scid)?;
+            vault.holder_fact(&scid)?.is_none().then_some(epoch)
+        }
+    };
     let unlocked = vault.unlock(&scid, MasterUse::Record, clock.now())?;
     let mut unproven = None;
-    if let Some(epoch) = installed {
+    if let Some(epoch) = proof_epoch {
         // Read first, for the highest fact `n` seen of this device. A record that does not
         // read fails the write below.
         let _ = record::read(executor, vault, did).await;
