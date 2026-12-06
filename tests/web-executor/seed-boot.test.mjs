@@ -136,7 +136,8 @@ if (withNetwork) {
     try {
       const { Ad4mClient: Cl } = await import(path.join(root, 'core/lib/index.js'));
       const ad4m = new Cl('http://web-executor.invalid', '', { webSocketImpl: h.WorkerSocket });
-      // agent.generate blocks until ALL system languages are installed.
+      // agent.generate answers once the agent is ready; the system languages
+      // install in the background on their own per-language futures.
       const generated = await ad4m.agent.generate('seed-boot-net-pass');
       if (!generated?.did?.startsWith('did:key:')) fail(`did: ${JSON.stringify(generated)}`);
       // runtime.linkLanguageTemplates requires agent auth and reads the LL for each address.

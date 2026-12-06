@@ -31,6 +31,7 @@ const fakeCore = () => {
     panic_for_test() {},
     register_language_host() {},
     register_language_loader() {},
+    register_boot_progress() {},
     registerLanguage(address, exports) { registered.set(address, exports); },
     isLanguageRegistered(address) { return registered.has(address); },
     host_agent_sign(payload) { return new Uint8Array([7, 7, 7, payload.length]); },
@@ -51,6 +52,10 @@ const cases = [
     const prod = fakeCore();
     const prodPosted = sendTo(prod, { op: 'boot', config: '{}' });
     if (!prodPosted.some((m) => m.op === 'ready')) throw new Error(`no ready: ${JSON.stringify(prodPosted)}`);
+    const phases = prodPosted.filter((m) => m.op === 'progress').map((m) => m.progress?.phase);
+    for (const phase of ['files', 'storage', 'boot', 'ready']) {
+      if (!phases.includes(phase)) throw new Error(`no ${phase} progress in ${JSON.stringify(phases)}`);
+    }
     if (prod.registered.size !== 0) {
       throw new Error(`a plain boot registered ${[...prod.registered.keys()]}`);
     }
