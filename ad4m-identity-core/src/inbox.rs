@@ -95,6 +95,8 @@ pub enum InboxError {
     Recipient,
     #[error("the signer is not a master key of the identity at a position the log holds")]
     Signer,
+    #[error("the message is signed at seq {0}, past this log's head: read the log first")]
+    Behind(u64),
     #[error("the signature does not verify")]
     Signature,
     #[error("the offer ticket does not hold: {0}")]
@@ -115,6 +117,7 @@ impl InboxError {
             InboxError::Open => "open",
             InboxError::Recipient => "recipient",
             InboxError::Signer => "signer",
+            InboxError::Behind(_) => "behind",
             InboxError::Signature => "signature",
             InboxError::Ticket(_) => "ticket",
             InboxError::Master(_) => "master",
@@ -304,6 +307,7 @@ pub fn sign_payload(
     by: SignedBy,
     master: &dyn crate::build::Signer,
 ) -> Result<InboxPayload, InboxError> {
+    // The bytes hold the body, a master key's secret too: wiped once signed.
     let bytes = payload_signing_bytes(&to, &body, sent_at, &by)?;
     let sig = ad4m_hash_chain::encode_proof_value(&master.sign(&bytes));
     Ok(InboxPayload {
@@ -394,7 +398,9 @@ pub enum Accept {
 /// The device's checks after opening, against its replayed copy of the log, at `now`:
 /// `to` is `me`; `sentAt` is at most [`InboxBody::ttl_s`] before `now`; `by` names a master
 /// key of the identity, valid at a position the log holds with that hash; the signature
-/// verifies. An offer ticket's signed offer verifies (`link::verify_offer`), names the ticket's
+/// verifies. A position past the log's head is `Behind`: the log copy is old, not the message
+/// wrong, so a consumer keeps the message and checks it again with a newer log. An offer
+/// ticket's signed offer verifies (`link::verify_offer`), names the ticket's
 /// offer, is signed by the same master key, is bound to `me`, and its commit is the ticket's
 /// `s`. A `Master` secret must be `masters[index]` of the log; `index` must be the current
 /// master, or the answer is `Stale`.
@@ -414,6 +420,10 @@ pub fn check_payload(
     }
     if p.sent_at.saturating_add(p.body.ttl_s()) < now {
         return Err(InboxError::Expired);
+    }
+    // Before the master lookup: a log that is behind may not hold the signing master yet.
+    if p.by.kel_seq > chain.head().seq {
+        return Err(InboxError::Behind(p.by.kel_seq));
     }
     let state = chain.state();
     let master = state

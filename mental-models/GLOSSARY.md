@@ -102,6 +102,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Harness** (`ai_service/harness/`, `run_with_tools`): The tool-calling LLM loop that runs agent sessions and AI sessions. Interpretation can use it in place of one prompt. Example: "The harness lets the LLM call MCP tools in a loop." [Interpretation](perspectives/social-dna/interpretation/README.md)
 
+**Holder** (`ad4m-identity-client`): An app that keeps the master key of a person identity and signs with it. Example: "The holder compares the match code and adds the device key." [Person identity](agents/identity/person-identity/README.md)
+
 **Holochain service** (`HolochainService`, `HolochainServiceInterface`): The executor service that runs the embedded Holochain conductor behind one actor channel. Example: "Languages call Holochain through the Holochain service." [Holochain service](agents/executor/services/holochain.md)
 
 **Hosted mode** (`wallet_backend = "shared"`, `db_backend = "shared"`, `SharedWallet`, `SharedDb`, `wallet_backend_url`, `db_backend_url`): An executor that reads its wallet, its users and the shared perspective metadata over HTTP from a hosting service. All other tables stay in the executor's own SQLite database. Identifiers keep the word `shared`. Example: "In hosted mode the executor reads its wallet from the hosting service." [Executor data](agents/executor/data.md)
@@ -124,7 +126,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Language** (`rust-executor/src/languages/`): A JavaScript bundle that runs in its own language isolate. Each language capability it exports adds one job: create and get expressions, commit, sync, render and query links, list peers, or carry telepresence. Example: "The language exports `expressionGet`, so it is an expression language." [Languages](languages/README.md)
 
-**Language address** (`calculate_language_hash`, op `hash`): The ID of a language: `Qm` followed by the base58btc string of a CIDv1, with codec `0x00`, over the SHA-256 of the bundle text. Example: "Installing checks that the bundle hashes to the language address." [Language addresses](languages/expressions/addresses.md)
+**Language address** (`content_hash`, op `hash`): The ID of a language: a CIDv1 (raw codec `0x55`) over the SHA-256 of the bundle text, base32-lower, so it starts with `bafk`. Languages published before the switch keep their legacy `Qmz…` address (`ad4m-legacy-hash-v0`). Example: "Installing checks that the bundle hashes to the language address." [Language addresses](languages/expressions/addresses.md)
 
 **Language capability** (`Capability` in `languages/capability.rs`): One function group that a language exports. The executor detects it once at load, and the presence of the export is the capability. Example: "The language has the capability `PerspectiveCommit`, so the executor can commit to it." [Language interface](languages/runtime/interface.md)
 
@@ -274,4 +276,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **User token** (`generate_user_jwt`): A JWT that the executor issues at a password or email-code login, with the DID of a managed agent as its `sub`. Its grant holds the default user capabilities. Example: "`user.login` returns the user token." [Managed agents](agents/executor/managed-agents.md) — not: user JWT, login JWT
 
+**Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends, the highest private record marks that it accepted from a read or a write, the seq and event hash of the highest log head at which it used a master key and a master-signed event that no log showed yet, with whether its publish was refused. Example: "The device stores the master key in its vault." [Person identity](agents/identity/person-identity/README.md)
+
 **Wallet** (`WalletBackend`, `LocalWallet`, `SharedWallet`): The executor's store of all its Ed25519 keys, by name, which the operator's passphrase locks. The keystore is its encrypted form in a file. Example: "The wallet holds the main key and the key of each managed agent." [Wallet and keys](agents/identity/wallet-and-keys.md)
+
+**Web executor** (`lib_wasm.rs`, `target_arch = "wasm32"`): The wasm32 build of the executor crate. On that target `lib.rs` includes `lib_wasm.rs`. Example: "The web executor spawns tasks on the JS event loop." [Web executor](agents/executor/web/README.md)

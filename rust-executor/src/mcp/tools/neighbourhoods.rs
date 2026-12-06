@@ -234,9 +234,11 @@ pub(crate) async fn clone_link_language(
 
     let input_name = input.meta.name.clone();
 
-    // Save locally and get the path
-    let (saved_hash, bundle_path) = controller
-        .save_language_bundle(&input.bundle, None)
+    // Save locally under the published meta's address (the CIDv1 hash the
+    // templating step computed) and get the path
+    let saved_hash = input.meta.address.clone();
+    let bundle_path = controller
+        .save_language_bundle(&saved_hash, &input.bundle, None)
         .map_err(|e| format!("Failed to save cloned language bundle locally: {}", e))?;
 
     // Publish via the language language

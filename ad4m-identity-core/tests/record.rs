@@ -146,6 +146,117 @@ fn the_record_is_wrapped_to_every_device_key_and_the_recovery_key_and_not_to_a_b
     );
 }
 
+/// A reader that holds its `enc` secret elsewhere (an executor's wallet) unwraps the record key
+/// there and decrypts with the key alone; the key of one version opens no other, and the
+/// envelope is still verified against the log first: a key does not make an unsigned or
+/// re-signed-by-no-one envelope count.
+#[test]
+fn the_record_key_unwrapped_alone_decrypts_its_version_only() {
+    let log = devices_log();
+    let v1 = sealed(&log, 1, false);
+    let key = unwrap_key(&v1.wrapped["d2"], &scid(&log), &enc_secret(2)).unwrap();
+    let decrypt = |s: &SealedRecord, r: &RecordReceipt, seen: &mut Seen| {
+        decrypt_record(s, r, &log.chain, &stores(), seen, &key)
+    };
+    let mut seen = Seen::default();
+    assert_eq!(
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut seen),
+        Ok(record_fixture())
+    );
+    // The marks of the record that opened.
+    let marks = Seen::of(&v1, &receipt(&v1, &log.chain));
+    assert_eq!(seen, marks);
+    // A caller that read a later version refuses this one, as `open_record` does.
+    let mut later = Seen {
+        version: 2,
+        ..Seen::default()
+    };
+    assert_eq!(
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut later),
+        Err(RecordError::Rollback { version: 1, min: 2 })
+    );
+    assert_eq!(
+        unwrap_key(&v1.wrapped["d2"], &scid(&log), &enc_secret(1)).map(|k| *k),
+        Err(RecordError::Open)
+    );
+    // A record that does not open raises no mark.
+    let v2 = sealed(&log, 2, false);
+    assert_eq!(
+        decrypt(&v2, &receipt(&v2, &log.chain), &mut seen),
+        Err(RecordError::Open)
+    );
+    assert_eq!(seen, marks);
+    let mut unsigned = v1.clone();
+    unsigned.sig = String::new();
+    // The store signed a receipt for each changed envelope, so the envelope check refuses it,
+    // not a receipt for another envelope.
+    assert_eq!(
+        decrypt(
+            &unsigned,
+            &receipt(&unsigned, &log.chain),
+            &mut Seen::default()
+        ),
+        Err(RecordError::Signature)
+    );
+    let mut renamed = v1.clone();
+    renamed.signer = "d2".into();
+    assert_eq!(
+        decrypt(
+            &renamed,
+            &receipt(&renamed, &log.chain),
+            &mut Seen::default()
+        ),
+        Err(RecordError::Signature)
+    );
+    // The unchanged envelope with its receipt still opens.
+    assert_eq!(
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut Seen::default()),
+        Ok(record_fixture())
+    );
+}
+
+/// A writer whose key signs elsewhere (an app whose device key is in its executor's wallet)
+/// seals without the signature, naming its key; the signature added later makes the same
+/// envelope a device's write. Only the named key may sign it, and only a writer of the log
+/// may be named.
+#[test]
+fn an_envelope_sealed_unsigned_counts_once_its_named_key_signs_it() {
+    let log = devices_log();
+    let mut s = seal_unsigned(
+        &log.chain,
+        1,
+        &record_fixture(),
+        None,
+        "d1".into(),
+        &mut TestRng::new("unsigned"),
+    )
+    .unwrap();
+    assert!(s.sig.is_empty());
+    assert!(check_sealed(&s, &log.chain).is_err());
+    assert!(matches!(
+        sign_envelope(&log.chain, &mut s.clone(), &dev(2)),
+        Err(RecordError::Signer(_))
+    ));
+    sign_envelope(&log.chain, &mut s, &dev(1)).unwrap();
+    assert_eq!(
+        check_sealed(&s, &log.chain),
+        Ok(Writer::Device("d1".into()))
+    );
+    assert_eq!(
+        open(&s, &log.chain, "d2", &enc_secret(2)),
+        Ok(record_fixture())
+    );
+    assert!(seal_unsigned(
+        &log.chain,
+        1,
+        &record_fixture(),
+        None,
+        "d9".into(),
+        &mut TestRng::new("unsigned"),
+    )
+    .is_err());
+}
+
 #[test]
 fn a_revoked_device_cannot_open_the_next_version() {
     let mut log = devices_log();
@@ -1448,7 +1559,7 @@ fn a_writer_revoked_since_before_the_receipt_time_is_not_trusted() {
             &enc_secret(1),
         )
     };
-    let distrusted = Err(RecordError::Signer("d2".into()));
+    let distrusted = Err(RecordError::Distrusted("d2".into()));
     assert_eq!(read_after_revoke((ACCEPTED_AT - 100) * 1000), distrusted);
     // `since` counts in whole seconds, as the receipt's time does.
     assert_eq!(read_after_revoke(ACCEPTED_AT * 1000 + 999), distrusted);
