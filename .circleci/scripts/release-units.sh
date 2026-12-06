@@ -69,12 +69,13 @@
 # recreated hard link keeps the old mtime, so a build that reuses every
 # unit would otherwise pack nothing and fail. The compile also records
 # `target/release/.release-units-keep`, the artifact hashes Cargo reported
-# for this build, reused ones included (`release-units.sh record`). `save`
-# keeps those slots too. The dependency closure still packs older files
-# those units link, including an rlib this build reused and the registry
-# crates it names. A slot this build did not compile and Cargo did not
-# report is left out. With no positive marker, `save` exits 1 and writes no
-# archive. `RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER=1` is the test-only
+# for this build, reused ones included (`release-units.sh record`). `build`
+# removes that file before the first record. A later record in the same
+# build merges into it. `save` keeps those slots too. The dependency closure
+# still packs older files those units link, including an rlib this build
+# reused and the registry crates it names. A slot this build did not compile
+# and Cargo did not report is left out. With no positive marker, `save` exits 1
+# and writes no archive. `RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER=1` is the test-only
 # opt-out for fixtures that have no marker. CI does not set it.
 #
 # A missing archive fails the job. Building from scratch here would compile
@@ -182,7 +183,9 @@ ts_gt() {
 bin_hash_kept() {
   local path=$1 dep h ino dev
   [ -f "$path" ] || return 1
-  [ "${#keep_hash[@]}" -gt 0 ] || return 1
+  # ${#keep_hash[@]} is unbound on an empty associative array under set -u
+  # (bash 5.2). No entries means this binary was not kept.
+  [ -n "${keep_hash[*]:-}" ] || return 1
   ino=$(stat -c %i "$path")
   dev=$(stat -c %d "$path")
   for h in "${!keep_hash[@]}"; do
@@ -658,8 +661,10 @@ restore() {
   echo "release-units: restored $(tar -tf "$src" | wc -l | tr -d ' ') entries from $src into release-units/ (build root $old)"
 }
 
-# Cargo JSON artifacts (compiler-artifact filenames) on stdin. Appends the
-# 16-hex hashes of this build's current units to target/release/.release-units-keep.
+# Cargo JSON artifacts (compiler-artifact filenames) on stdin. Merges the
+# 16-hex hashes of this build's current units into
+# target/release/.release-units-keep. The caller removes that file before
+# the first record of a build; a later record in the same build merges.
 # A filename with no hash is resolved through a hard link in deps/.
 record() {
   local json

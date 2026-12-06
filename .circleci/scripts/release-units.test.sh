@@ -496,6 +496,19 @@ if [ -e "$TMP/reused-empty.tar" ]; then
   echo "save of only pre-marker units wrote an archive" >&2
   exit 1
 fi
+# The binary is older than the marker and there is no keep file, so
+# bin_hash_kept runs on an empty list. That must be "nothing to save",
+# not an unbound-variable abort under set -u.
+if ! grep -q 'nothing to save' "$TMP/reused-empty.err"; then
+  echo "save of only pre-marker units did not report an empty archive" >&2
+  cat "$TMP/reused-empty.err" >&2
+  exit 1
+fi
+if grep -q 'unbound variable' "$TMP/reused-empty.err"; then
+  echo "empty keep list aborted save" >&2
+  cat "$TMP/reused-empty.err" >&2
+  exit 1
+fi
 # The binary path has no hash. record follows the hard link.
 printf '%s\n' \
   '{"reason":"compiler-artifact","filenames":["target/release/ad4m-executor","target/release/deps/libignored-dddddddddddddddd.rmeta"]}' \
@@ -506,6 +519,13 @@ if grep -qx '1111111111111111' "$reused/target/release/.release-units-keep"; the
   echo "record stored a hash cargo did not report" >&2
   exit 1
 fi
+# A second record in the same build merges. The first hashes stay.
+printf '%s\n' \
+  '{"reason":"compiler-artifact","filenames":["target/release/deps/libother-eeeeeeeeeeeeeeee.rlib"]}' \
+  | ( cd "$reused" && bash "$SCRIPT" record )
+grep -qx 'bbbbbbbbbbbbbbbb' "$reused/target/release/.release-units-keep"
+grep -qx 'dddddddddddddddd' "$reused/target/release/.release-units-keep"
+grep -qx 'eeeeeeeeeeeeeeee' "$reused/target/release/.release-units-keep"
 ( cd "$reused" && env -u RELEASE_UNITS_SINCE bash "$SCRIPT" save "$TMP/reused.tar" )
 tar -tf "$TMP/reused.tar" > "$TMP/reused.list"
 grep -q 'bbbbbbbbbbbbbbbb' "$TMP/reused.list"
@@ -516,6 +536,64 @@ if grep -q '1111111111111111' "$TMP/reused.list"; then
 fi
 if grep -q 'release-units-keep' "$TMP/reused.list"; then
   echo "the artifact-hash list was archived" >&2
+  exit 1
+fi
+
+# No keep file, and the script is under set -u (line 88, and this file).
+# A current unit is archived. A top-level binary older than the marker is
+# not: an empty keep list means not kept. ${#keep_hash[@]} on that empty
+# associative array aborts save on bash 5.2.
+grep -q '^set -euo pipefail$' "$SCRIPT"
+nokepp=$TMP/no-keep
+mkdir -p "$nokepp/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$nokepp/target/release/deps"
+echo NEW > "$nokepp/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor"
+echo NEWRLIB > "$nokepp/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+echo OLDBIN > "$nokepp/target/release/ad4m-executor"
+touch -d '2020-01-01' "$nokepp/target/release/ad4m-executor"
+touch -d '2020-06-01' "$nokepp/target/release/.release-units-since"
+touch -d '2020-07-01' \
+  "$nokepp/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor" \
+  "$nokepp/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+[ ! -e "$nokepp/target/release/.release-units-keep" ]
+rm -f "$TMP/no-keep.tar"
+if ( cd "$nokepp" && env -u RELEASE_UNITS_SINCE -u RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER \
+     bash "$SCRIPT" save "$TMP/no-keep.tar" ) >"$TMP/no-keep.out" 2>"$TMP/no-keep.err"; then
+  :
+else
+  echo "save with no keep file failed" >&2
+  cat "$TMP/no-keep.err" >&2
+  exit 1
+fi
+if grep -q 'unbound variable' "$TMP/no-keep.err"; then
+  echo "empty keep list aborted save under set -u" >&2
+  cat "$TMP/no-keep.err" >&2
+  exit 1
+fi
+tar -tf "$TMP/no-keep.tar" > "$TMP/no-keep.list"
+grep -q 'bbbbbbbbbbbbbbbb' "$TMP/no-keep.list"
+if grep -q 'target/release/ad4m-executor$' "$TMP/no-keep.list"; then
+  echo "a pre-marker binary with no keep file was saved" >&2
+  exit 1
+fi
+
+# build removes the keep file once, before the first record. A later record
+# merges into that file, so there is no second removal between the two calls.
+cfg=$ROOT/.circleci/config.yml
+records=$(grep -c 'release-units.sh record' "$cfg" || true)
+clears=$(grep -c 'rm -f target/release/.release-units-keep' "$cfg" || true)
+if [ "$records" -lt 2 ]; then
+  echo "expected two release-units record steps, found $records" >&2
+  exit 1
+fi
+if [ "$clears" -ne 1 ]; then
+  echo "expected one clear of .release-units-keep, found $clears" >&2
+  exit 1
+fi
+first_record=$(grep -n 'release-units.sh record' "$cfg" | head -1 | cut -d: -f1)
+clear_at=$(grep -n 'rm -f target/release/.release-units-keep' "$cfg" | head -1 | cut -d: -f1)
+if [ "$clear_at" -ge "$first_record" ]; then
+  echo "keep file is cleared at line $clear_at, after the first record at $first_record" >&2
   exit 1
 fi
 

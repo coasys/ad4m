@@ -421,8 +421,13 @@ commands:
             # A unit Cargo reused keeps its old mtime, and so does a binary
             # recreated as a hard link. Record the hashes Cargo reports for
             # this compile, reused ones included, so save still has an archive.
+            # record merges into the keep file. Remove it once here, before
+            # this build's first record, so a previous job's hashes cannot
+            # mark a stale unit reusable. The identity-store step records
+            # into the same file and must keep these hashes.
             # This second build is the same `cargo build --release` and is fresh
             # when build-libs just ran it (turbo skipping the script included).
+            rm -f target/release/.release-units-keep
             set -o pipefail
             units_json=$(mktemp)
             cargo build --release --manifest-path cli/Cargo.toml \
