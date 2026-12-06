@@ -9,13 +9,22 @@
 
 import { WorkerHost } from './WorkerSocket.ts'
 import { requestPersistentStorage } from './file-store.ts'
+import { startTab, type Tab } from './multitab.ts'
+import { plannedStop } from './stop.ts'
+import { executorNames, resolveExecutorName } from './identity.ts'
 
 export interface WebExecutorOptions {
   config?: object
   logLevel?: string
   /**
-   * The IndexedDB database the core's files (agent file, profiles) persist in (default
-   * `ad4m-web`); `null` keeps them in memory, so a reload starts with no agent.
+   * The executor's one name on this origin (default `ad4m-web`, `identity.ts`): its Web Lock,
+   * its IndexedDB file store and its OPFS database are all derived from it. Two names, two
+   * separate executors; the same name, the same storage.
+   */
+  name?: string
+  /**
+   * `null` keeps the core's files and database in memory, so a reload starts with no agent.
+   * A string is the older spelling of `name` (it must equal `name` when both are given).
    */
   files?: string | null
   /** Where the Worker script is, if not next to this file. */
@@ -47,15 +56,22 @@ export interface WebExecutor {
   storage: StorageStatus
   /** Waits for the core's file and database writes to reach their store. */
   flush(): Promise<void>
-  terminate(): void
+  /**
+   * A planned stop: flushes the database and the files, waits for the Worker's closed ack,
+   * then terminates it. Rejects, after stopping it, when a write failed (that write is lost).
+   * `pagehide` runs it best effort: the page may be gone before the flush lands.
+   */
+  terminate(): Promise<void>
   worker: Worker
+  /** The Worker's host: the backend a multi-tab leader serves followers from (`multitab.ts`). */
+  host: WorkerHost
 }
 
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
   const url = options.workerUrl ?? new URL('./browser-worker.ts', import.meta.url)
-  const files = options.files === undefined ? 'ad4m-web' : options.files
-  const worker = new Worker(url, { type: 'module', name: JSON.stringify({ files }) })
-  const persistent = files === null ? Promise.resolve(false) : requestPersistentStorage()
+  const { name, persist } = resolveExecutorName(options)
+  const worker = new Worker(url, { type: 'module', name: JSON.stringify({ name, persist }) })
+  const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.addEventListener('message', (event) => host.receive(event.data))
   worker.addEventListener('error', (event) => host.died(`web executor Worker failed: ${event.message}`))
@@ -73,10 +89,43 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
     persistent: await persistent,
     storage: await host.call('storage.status') as StorageStatus,
     flush: async () => { await host.call('files.flush') },
-    terminate: () => {
-      host.shutDown()
-      worker.terminate()
-    },
+    terminate: () => plannedStop(host, () => worker.terminate()),
     worker,
+    host,
   }
+}
+
+/** `name` also names the Web Lock and BroadcastChannel: one leader per name. */
+export type TabExecutorOptions = WebExecutorOptions
+
+/**
+ * The web executor shared by every tab of this origin (phase A4): the tab that holds the Web
+ * Lock runs the Worker, the others reach it over a BroadcastChannel. Only the leader opens
+ * storage. On a leader change, follower sockets close with 1012 and `Ad4mClient` redials:
+ *
+ *   const tab = startTabExecutor()
+ *   const ad4m = new Ad4mClient(location.origin, '', { webSocketImpl: tab.WorkerSocket })
+ *
+ * `options` (config, files, workerUrl) apply to whichever tab boots the Worker: give every tab
+ * the same ones.
+ */
+export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
+  const { name } = resolveExecutorName(options)
+  const names = executorNames(name)
+  const tab = startTab({
+    lockName: names.lock,
+    channelName: names.channel,
+    startLeader: async () => {
+      const executor = await startWebExecutor({ ...options, name })
+      return { host: executor.host, stop: () => executor.terminate() }
+    },
+  })
+  // A tab that goes away stops its Worker (flush, closed ack), then lets go of the lock;
+  // `pagehide` also tells the followers (a crash does not: they learn it from the next
+  // leader's announcement). At `pagehide` this is best effort: the browser may end the page
+  // before the flush lands. A tab kept in the bfcache (`persisted`) keeps the role and the lock.
+  globalThis.addEventListener?.('pagehide', (event: Event) => {
+    if (!(event as PageTransitionEvent).persisted) tab.close()
+  })
+  return tab
 }
