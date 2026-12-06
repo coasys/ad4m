@@ -69,7 +69,9 @@ impl Executor {
             String::from_utf8_lossy(&init.stderr)
         );
 
-        let port = free_port();
+        // Port 0: the executor binds an ephemeral port and logs it
+        // (`API server starting on http://<addr>/api/v1`). The test reads
+        // that line, so nothing can take the port between selection and bind.
         let log = root.path().join("executor.log");
         let out = std::fs::File::create(&log).unwrap();
         let mut command = Command::new(EXECUTOR);
@@ -79,7 +81,7 @@ impl Executor {
                 "--app-data-path",
                 data.to_str().unwrap(),
                 "--port",
-                &port.to_string(),
+                "0",
                 "--run-holochain",
                 "false",
                 "--language-language-only",
@@ -102,12 +104,12 @@ impl Executor {
         let child = command.spawn().expect("ad4m-executor starts");
         let mut executor = Executor {
             child,
-            port,
-            url: format!("http://127.0.0.1:{port}"),
+            port: 0,
+            url: String::new(),
             log,
             _root: root,
         };
-        executor.ready();
+        executor.wait_until_bound();
         executor
     }
 
@@ -115,7 +117,8 @@ impl Executor {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    fn ready(&mut self) {
+    /// Read the bound port from the executor log, then wait until `/health` answers it.
+    fn wait_until_bound(&mut self) {
         let started = Instant::now();
         while started.elapsed() < READY {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -124,7 +127,13 @@ impl Executor {
                     tail(&self.output())
                 );
             }
-            if health(self.port) {
+            if self.port == 0 {
+                if let Some(port) = bound_port(&self.output()) {
+                    self.port = port;
+                    self.url = format!("http://127.0.0.1:{port}");
+                }
+            }
+            if self.port != 0 && health(self.port) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -136,12 +145,34 @@ impl Executor {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// The port in `API server starting on http://127.0.0.1:12345/api/v1`.
+fn bound_port(log: &str) -> Option<u16> {
+    for line in log.lines() {
+        let Some(rest) = line.split("API server starting on http://").nth(1) else {
+            continue;
+        };
+        let host_port = rest.split('/').next().unwrap_or(rest);
+        let port = host_port.rsplit(':').next().unwrap_or("");
+        if let Ok(port) = port.parse::<u16>() {
+            if port != 0 {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn bound_port_reads_the_logged_address() {
+    assert_eq!(
+        bound_port("API server starting on http://127.0.0.1:34567/api/v1\n"),
+        Some(34567)
+    );
+    assert_eq!(bound_port("not yet\n"), None);
+    assert_eq!(
+        bound_port("API server starting on http://127.0.0.1:0/api/v1\n"),
+        None
+    );
 }
 
 fn health(port: u16) -> bool {

@@ -153,9 +153,21 @@ fn ask(prompt: &str, secret: bool) -> Result<String> {
         std::io::stdin().read_line(&mut line)?;
         line
     };
-    match answer.trim() {
-        "" => Err(anyhow!("cancelled")),
-        answer => Ok(answer.to_string()),
+    accept_answer(prompt, &answer)
+}
+
+/// What `ask` returns. A password keeps its characters and only drops the
+/// trailing newline. Every other prompt is trimmed. An empty answer cancels.
+fn accept_answer(prompt: &str, raw: &str) -> Result<String> {
+    let answer = if prompt == "password> " {
+        raw.trim_end_matches(['\r', '\n'])
+    } else {
+        raw.trim()
+    };
+    if answer.is_empty() {
+        Err(anyhow!("cancelled"))
+    } else {
+        Ok(answer.to_string())
     }
 }
 
@@ -223,9 +235,7 @@ impl ConnectPrompts for TermPrompts {
             ConnectStatus::WaitingForEmailCode { email } => {
                 say(&format!("Waiting for the code emailed to {email}..."));
             }
-            ConnectStatus::CodeRejected => {
-                say("That code did not take. Type another code, or type resend to email a new one.")
-            }
+            ConnectStatus::CodeRejected => say("That code did not take. Type another code."),
             ConnectStatus::RequestExpired => say("The request expired. Asking again..."),
             ConnectStatus::EmailCodeExpired => {
                 say("That code is no longer valid. Sending a new one...");
@@ -314,5 +324,19 @@ mod tests {
             !msg.contains("admin-secret-should-not-travel"),
             "the admin credential leaked into the error: {msg}"
         );
+    }
+
+    #[test]
+    fn a_password_keeps_its_spaces_and_other_prompts_trim() {
+        assert_eq!(accept_answer("password> ", " pass \n").unwrap(), " pass ");
+        assert_eq!(accept_answer("password> ", " pass \r\n").unwrap(), " pass ");
+        assert_eq!(accept_answer("password> ", "  \n").unwrap(), "  ");
+        assert!(accept_answer("password> ", "\n").is_err());
+        assert_eq!(accept_answer("code> ", " 123456 \n").unwrap(), "123456");
+        assert_eq!(
+            accept_answer("email> ", " ada@example.com \n").unwrap(),
+            "ada@example.com"
+        );
+        assert!(accept_answer("code> ", "   \n").is_err());
     }
 }
