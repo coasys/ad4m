@@ -2,7 +2,9 @@
 //!
 //! Real: `capability`, `error`, `literal` (pure Rust, the native files by path).
 //! Stubbed: `LanguageController` (every call is a [`LanguageError`] naming the web
-//! executor), `Language` (an empty capability set, so every call answers as native does for a
+//! executor — except `literal`, a URL codec the stub shares with native:
+//! `expression_create` signs and encodes, `get_expression` decodes), `Language`
+//! (an empty capability set, so every call answers as native does for a
 //! language without that capability).
 
 #[path = "../../../languages/capability.rs"]
@@ -96,20 +98,31 @@ impl LanguageController {
         Err(unavailable("agent language"))
     }
 
+    /// `literal` decodes its expression part, as native `fetch_expression` does.
+    /// Every other language is refused.
     pub async fn get_expression(
         &self,
         lang_address: &str,
-        _expression_address: &str,
+        expression_address: &str,
     ) -> Result<Option<JsonValue>, LanguageError> {
+        if lang_address == "literal" {
+            return Ok(Some(literal::literal_decode(expression_address)?));
+        }
         Err(unavailable(lang_address))
     }
 
+    /// `literal` signs and encodes without a language runtime — the same shared
+    /// path native takes, so a `resolveLanguage:"literal"` property stores its
+    /// signed envelope. Every other language is refused.
     pub async fn expression_create(
         &self,
         lang_address: &str,
-        _content: JsonValue,
-        _agent_context: &AgentContext,
+        content: JsonValue,
+        agent_context: &AgentContext,
     ) -> Result<String, LanguageError> {
+        if lang_address == "literal" {
+            return literal::literal_create_signed_expression(content, agent_context);
+        }
         Err(unavailable(lang_address))
     }
 }
