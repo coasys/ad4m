@@ -51,19 +51,7 @@ pub fn emit(level: log::Level, target: &str, event: &str, fields: &[(&str, Strin
     log::log!(target: target, level, "{}", line);
 }
 
-/// `call_diag!(level, "event", "key" => value, ...)`: one call-diagnostics line from the
-/// calling module. Values are anything `Display`.
-#[macro_export]
-macro_rules! call_diag {
-    ($level:expr, $event:expr $(, $key:literal => $value:expr)* $(,)?) => {
-        $crate::call_diag::emit(
-            $level,
-            module_path!(),
-            $event,
-            &[$(($key, ($value).to_string())),*],
-        )
-    };
-}
+// `call_diag!` is defined in `lib.rs`, not here. See the comment there.
 
 /// Milliseconds of `d`, for a field.
 pub fn ms(d: std::time::Duration) -> u128 {
