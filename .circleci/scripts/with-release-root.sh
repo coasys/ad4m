@@ -17,12 +17,26 @@ if [ "${1:-}" = "--inside" ]; then
   new=$1
   old=$2
   user=$3
-  home=$4
+  envfile=$4
   shift 4
   mount --bind "$new" "$old"
-  exec runuser --preserve-environment -u "$user" -- \
-    env HOME="$home" USER="$user" LOGNAME="$user" \
-    bash -c 'cd "$1" && shift && exec "$@"' bash "$old" "$@"
+  # sudo's secure_path drops ~/.cargo/bin. The env file is the caller's
+  # environment, written before sudo. Source it, then cd: exporting PWD
+  # does not change the process directory, and Cargo must run with this
+  # workdir mounted at the recorded path.
+  exec runuser -u "$user" -- bash -c '
+    set -euo pipefail
+    envfile=$1
+    dest=$2
+    shift 2
+    set +u
+    # shellcheck disable=SC1090
+    source "$envfile"
+    set -u
+    rm -f "$envfile"
+    cd "$dest"
+    exec "$@"
+  ' bash "$envfile" "$old" "$@"
 fi
 
 if [ "$#" -lt 1 ]; then
@@ -49,6 +63,9 @@ if ! [[ "$old" =~ $allow ]]; then
   exit 1
 fi
 user=$(id -un)
-home=$(getent passwd "$user" | cut -d: -f6)
 self=$(readlink -f "$0")
-exec sudo -n -E unshare --mount bash "$self" --inside "$new" "$old" "$user" "$home" "$@"
+envfile=$(mktemp)
+trap 'rm -f "$envfile"' EXIT
+export -p > "$envfile"
+chmod 600 "$envfile"
+exec sudo -n unshare --mount bash "$self" --inside "$new" "$old" "$user" "$envfile" "$@"
