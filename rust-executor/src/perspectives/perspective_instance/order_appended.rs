@@ -3,7 +3,7 @@
 use super::PerspectiveInstance;
 use crate::agent::AgentContext;
 use crate::types::LinkStatus;
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
 
 impl PerspectiveInstance {
     /// Write the ordering entry for `added` members just appended to `source`'s `predicate`
