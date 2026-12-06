@@ -233,4 +233,12 @@ async fn a_signed_literal_reads_valid_and_a_tampered_or_forged_one_reads_invalid
     garbage["proof"]["valid"] = json!(true);
     let read = read_literal(&literal_part(&garbage)).await;
     assert_eq!(read["proof"]["valid"], json!(false), "{read}");
+
+    // An empty signature is unsigned, so it reads invalid too.
+    let mut unsigned = good.clone();
+    unsigned["proof"]["signature"] = json!("");
+    unsigned["proof"]["valid"] = json!(true);
+    let read = read_literal(&literal_part(&unsigned)).await;
+    assert_eq!(read["proof"]["valid"], json!(false), "{read}");
+    assert_eq!(read["proof"]["invalid"], json!(true), "{read}");
 }

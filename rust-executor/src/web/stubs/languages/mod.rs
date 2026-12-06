@@ -3,7 +3,8 @@
 //! Real: `capability`, `error`, `literal` (pure Rust, the native files by path).
 //! Stubbed: `LanguageController` (every call is a [`LanguageError`] naming the web
 //! executor — except `literal`, a URL codec the stub shares with native:
-//! `expression_create` signs and encodes, `get_expression` decodes), `Language`
+//! `expression_create` signs and encodes, `get_expression` decodes and re-verifies
+//! the proof, as native does on every read), `Language`
 //! (an empty capability set, so every call answers as native does for a
 //! language without that capability).
 
@@ -98,8 +99,10 @@ impl LanguageController {
         Err(unavailable("agent language"))
     }
 
-    /// `literal` decodes its expression part, as native `fetch_expression` does.
-    /// Every other language is refused.
+    /// `literal` decodes its expression part and then re-verifies the proof, as
+    /// native `get_expression` does on every read: `proof.valid` / `proof.invalid`
+    /// come from the check, never from what the URL carried. Every other language
+    /// is refused.
     pub async fn get_expression(
         &self,
         lang_address: &str,
@@ -120,19 +123,19 @@ impl LanguageController {
     /// signer is `cantCheck` (no key log here), so not valid. A value that is not a signed
     /// envelope, or a malformed one, reads invalid.
     fn verify_literal_proof(expression: &mut JsonValue) {
-        let valid = match serde_json::from_value::<crate::types::Expression<JsonValue>>(
-            expression.clone(),
-        ) {
-            Ok(mut expr) => {
-                // Native signs over alphabetically sorted keys.
-                expr.data = sort_json_value(&expr.data);
-                hex::decode(&expr.proof.signature).is_ok()
-                    && crate::identity::check_signed_own(&expr, None, None)
-                        .verdict
-                        .counts()
-            }
-            Err(_) => false,
-        };
+        let valid =
+            match serde_json::from_value::<crate::types::Expression<JsonValue>>(expression.clone())
+            {
+                Ok(mut expr) => {
+                    // Native signs over alphabetically sorted keys.
+                    expr.data = sort_json_value(&expr.data);
+                    hex::decode(&expr.proof.signature).is_ok()
+                        && crate::identity::check_signed_own(&expr, None, None)
+                            .verdict
+                            .counts()
+                }
+                Err(_) => false,
+            };
         if let Some(proof) = expression.get_mut("proof").and_then(|p| p.as_object_mut()) {
             proof.insert("valid".to_string(), JsonValue::Bool(valid));
             proof.insert("invalid".to_string(), JsonValue::Bool(!valid));

@@ -36,7 +36,12 @@ Rules:
     a model property with `resolveLanguage:"literal"` has no other form to store,
     so a refusal breaks `resolve_property_value` outright. The stub shares
     `literal::literal_create_signed_expression` and `literal_decode` with native
-    rather than copying or refusing them. Every other language address is refused.
+    rather than copying or refusing them. `get_expression` also re-verifies the
+    decoded envelope on every read, as native `verify_expression_proof` does,
+    through `check_signed_own` — the stub's one check under which a signature
+    counts without a key map — and overwrites `proof.valid` / `proof.invalid`,
+    so a marker the URL carried never survives. Every other language address is
+    refused.
 
 ## Link verdicts on wasm32 (`identity.rs`)
 
