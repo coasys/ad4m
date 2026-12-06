@@ -93,12 +93,12 @@ export interface LocksLike {
 
 export interface TabOptions {
   /**
-   * Boots this tab's Worker once the tab leads (`startWebExecutor`'s host). Gets the tab's
-   * progress sink: pass it as `startWebExecutor`'s `onProgress` so the Worker's posts reach
-   * the tab's listeners from the first one ('wasm') — `host.onProgress` goes on only after
-   * the start resolves and would miss everything up to 'ready'.
+   * Boots this tab's Worker once the tab leads. `attach` gets the WorkerHost as soon as it exists, before its
+   * boot finishes, so boot progress reaches this tab's `onProgress` through the wasm, files,
+   * storage and boot phases rather than only after `host.ready`. `abort` ends that Worker at
+   * once: the tab calls it when it loses the lock mid-boot (no writes were served yet).
    */
-  startLeader: (onProgress: (update: BootProgress) => void) => Promise<Leader>
+  startLeader: (attach: (host: WorkerHost, abort?: () => void) => void) => Promise<Leader>
   /** The Web Lock name (default `ad4m-web`, `identity.ts`): one leader per name. */
   lockName?: string
   /** The BroadcastChannel name (default `ad4m-web`, `identity.ts`). */
@@ -159,6 +159,9 @@ export interface Tab {
   /** Ends this tab's part: lets go of the lock (a leader stops its Worker), ends its sockets. */
   close(): void
 }
+
+/** Worker ops answered before boot ends (`worker.ts`'s `early`): routed to a booting host. */
+const EARLY_OPS = new Set(['agent.peek', 'executor.status', 'log.tail'])
 
 const newId = (): string =>
   (globalThis.crypto as Crypto | undefined)?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`
@@ -461,12 +464,22 @@ export function startTab(options: TabOptions): Tab {
   const remote = new RemoteBackend(id, post)
   let backend: SocketBackend = remote
   let leader: Leader | null = null
+  /** The host `startLeader` is booting, from its creation until this tab leads. */
+  let booting: WorkerHost | null = null
   let server: FollowerServer | null = null
   let releaseLock: (() => void) | null = null
   /** True while our lock request's callback runs: we hold it (or, if stolen, think we do). */
   let holdingLock = false
   /** The clientId the lock table records for our grant; a 'leader' claim checks against it. */
   let myClientId: string | null = null
+  /**
+   * The leadership generation: bumped on every grant, on a lock lost mid-boot and on a
+   * demotion. A boot checks it after each await (the clientId read, the Worker boot, the build
+   * probe) and goes no further — no storage, no announce — once it moved.
+   */
+  let generation = 0
+  /** Ends the Worker `startLeader` is booting (`attach`'s `abort`), until this tab leads. */
+  let abortBoot: (() => void) | null = null
   let stealing = false
   /** A steal grant that landed after a live leader announced: to hand back, not to boot on. */
   let stealCancelled = false
@@ -527,7 +540,7 @@ export function startTab(options: TabOptions): Tab {
 
   const tab: Tab = {
     WorkerSocket: makeWorkerSocket(switching),
-    get progress() { return leader ? leader.host.progress : remote.progress },
+    get progress() { return leader ? leader.host.progress : booting?.progress ?? remote.progress },
     onProgress: null,
     get role() { return role },
     leading,
@@ -543,7 +556,11 @@ export function startTab(options: TabOptions): Tab {
     onLeaderChange: null,
     call(name, args = {}) {
       if (role === 'closed') return Promise.reject(new Error('this tab closed its web executor'))
-      return leader ? leader.host.call(name, args) : remote.call(name, args)
+      if (leader) return leader.host.call(name, args)
+      // The ops a booting Worker answers before it is ready go to this tab's own Worker while
+      // it boots: no leader has announced yet, so the relay would hold them until boot ends.
+      if (booting && EARLY_OPS.has(name)) return booting.call(name, args)
+      return remote.call(name, args)
     },
     get served() { return server?.served ?? 0 },
     onRoleChange: null,
@@ -594,7 +611,31 @@ export function startTab(options: TabOptions): Tab {
     const opts = steal
       ? { mode: 'exclusive' as const, steal: true }
       : { mode: 'exclusive' as const, signal: lockAbort.signal }
-    void locks.request(lockName, opts, becomeLeader).catch(() => { if (steal) stealing = false })
+    let granted = false
+    void locks.request(lockName, opts, () => { granted = true; return becomeLeader() }).catch(() => {
+      if (steal) stealing = false
+      // A request that was granted and then rejects had its lock stolen (Web Locks: AbortError).
+      if (granted) lockLost()
+    })
+  }
+
+  /** Our granted lock was stolen: a leader demotes, a boot in progress stops where it is. */
+  const lockLost = () => {
+    if (role === 'closed') return
+    if (role === 'leader') {
+      demote('another tab took the leader lock over')
+      return
+    }
+    if (!holdingLock) return
+    generation++
+    holdingLock = false
+    myClientId = null
+    const abort = abortBoot
+    abortBoot = null
+    booting = null
+    abort?.()
+    lockAbort = new AbortController()
+    requestLock(false)
   }
 
   /** Post 'stepdown' (the old Worker's own channel hears it even with the page frozen), then steal. */
@@ -647,6 +688,7 @@ export function startTab(options: TabOptions): Tab {
   const demote = (reason: string) => {
     if (role !== 'leader') return
     const stopping = leader
+    generation++
     server?.stop()
     server = null
     leader = null
@@ -698,22 +740,73 @@ export function startTab(options: TabOptions): Tab {
       return
     }
     holdingLock = true
-    myClientId = await locks.query?.().then(
+    const gen = ++generation
+    // Read right after the grant; a steal in the gap bumps `generation` (lockLost), so a
+    // clientId read from the other tab's grant is never kept.
+    const clientId = await locks.query?.().then(
       (q) => q.held.find((l) => l.name === lockName)?.clientId ?? null,
       () => null,
     ) ?? null
+    if (gen !== generation) return
+    myClientId = clientId
     let started: Leader
+    // Progress is wired at host creation: the booting Worker's updates reach this tab (and the
+    // followers, which take them once this tab announces) from the first one, and the latest is
+    // kept on the host for whoever attaches `onProgress` later.
+    const attach = (host: WorkerHost, abort?: () => void) => {
+      if (gen !== generation) { abort?.(); return }
+      booting = host
+      abortBoot = abort ?? null
+      // Chained: whatever the host already runs on a post (the worker-start timing) keeps running.
+      const before = host.onProgress
+      host.onProgress = (update) => {
+        try { before?.(update) } catch {}
+        if (role === 'closed') return
+        post({ t: 'progress', from: id, progress: update })
+        progress(update)
+      }
+      if (host.progress) progress(host.progress)
+    }
     try {
-      started = await options.startLeader(progress)
+      started = await options.startLeader(attach)
     } catch (error) {
+      if (gen !== generation) return   // lost mid-boot: lockLost already handled it
+      booting = null
+      abortBoot = null
       // No Worker here: give the lock up, so another tab may try; this tab keeps following.
       holdingLock = false
       leadingHooks.reject(error instanceof Error ? error : new Error(String(error)))
       return
     }
+    abortBoot = null
+    if (gen !== generation) {
+      // The lock was taken while this Worker booted: it never serves; stop it (lockLost has
+      // already asked for the lock again).
+      await Promise.resolve().then(() => started.stop()).catch(() => {})
+      return
+    }
     if (role !== 'follower') {
       // Closed while booting: the lock goes only once this Worker stopped (one store owner).
       holdingLock = false
+      await Promise.resolve().then(() => started.stop()).catch(() => {})
+      return
+    }
+    // The build a follower compares its own against; missing on an executor that predates the
+    // op, so the announce goes out without it then. Read before this tab takes the role: a
+    // lock lost meanwhile leaves nothing to undo.
+    let build: { version: string | null; commit: string | null } | null = null
+    // Bounded: leading must not wait on a Worker that never answers the op (a test double, or a
+    // Worker still busy) — the announce then goes out without a build.
+    try {
+      const status = await Promise.race([
+        started.host.call('executor.status') as Promise<{ version?: string; commit?: string } | undefined>,
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), BUILD_PROBE_MS)),
+      ])
+      if (status) build = { version: status.version ?? null, commit: status.commit ?? null }
+    } catch {}
+    if (gen !== generation || role !== 'follower') {
+      // Lost during the probe (never announce on a lock another tab holds now), or closed.
+      if (gen === generation) holdingLock = false
       await Promise.resolve().then(() => started.stop()).catch(() => {})
       return
     }
@@ -726,27 +819,8 @@ export function startTab(options: TabOptions): Tab {
     // clients redial, now on this tab's own Worker. Calls that never went out are re-issued
     // on it — they were queued, not lost.
     remote.end(CLOSE_LEADER_CHANGED, 'this tab now leads the web executor', started.host)
-    started.host.onProgress = (update) => {
-      post({ t: 'progress', from: id, progress: update })
-      progress(update)
-    }
-    // The build a follower compares its own against; missing on an executor that predates the
-    // op, so the announce goes out without it then.
-    let build: { version: string | null; commit: string | null } | null = null
-    // Bounded: leading must not wait on a Worker that never answers the op (a test double, or a
-    // Worker still busy) — the announce then goes out without a build.
-    try {
-      const status = await Promise.race([
-        started.host.call('executor.status') as Promise<{ version?: string; commit?: string } | undefined>,
-        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), BUILD_PROBE_MS)),
-      ])
-      if (status) build = { version: status.version ?? null, commit: status.commit ?? null }
-    } catch {}
-    if (role !== 'follower') {
-      await held
-      holdingLock = false
-      return
-    }
+    if (booting !== started.host) attach(started.host)
+    booting = null
     server = new FollowerServer(id, started.host, post)
     server.build = build
     role = 'leader'
