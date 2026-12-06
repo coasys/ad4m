@@ -507,10 +507,10 @@ test("a stale 'leader' announce does not depose the lock holder", async () => {
   a.close(); b.close();
 });
 
-// The Worker's own stop (worker.ts `served.stop`): the stepdown path's other half. It flushes
-// the database, closes every connection, posts `dead` and calls the entry's `closed` (which
-// ends the Worker — the storage lock and OPFS handles go with it).
-test("the Worker's stop: flush, connections closed, 'dead' then the close callback", async () => {
+// The Worker's own stop (worker.ts `served.stop`): the stepdown path's other half. It closes
+// every connection, waits for them to end, flushes the database, posts `dead` and calls the
+// entry's `closed` (which ends the Worker — the storage lock and OPFS handles go with it).
+test("the Worker's stop: connections closed, flush, 'dead' then the close callback", async () => {
   const { serveCore } = await import(path.join(root, 'web-executor/js/worker.ts'));
   const events = [];
   const closedConns = [];
@@ -540,12 +540,57 @@ test("the Worker's stop: flush, connections closed, 'dead' then the close callba
   await served.stop('the leader tab was taken over');
   if (closedConns.length !== 1) fail(`connections closed: ${closedConns.length}`);
   const order = events.join(',');
-  if (!/ready.*flush.*closed.*dead/.test(order)) fail(`event order ${order}`);
+  if (!/ready.*closed.*flush.*dead/.test(order)) fail(`event order ${order}`);
   await within(2000, closed, 'the entry close callback');
   // A connection after the stop closes at once with the stop's reason.
   handler({ op: 'connect', cid: 8 });
   const dead = events.lastIndexOf('dead');
   if (!events.slice(dead).includes('closed')) fail('a late connect was not refused');
+});
+
+// The stepdown's flush comes after the writers stopped: a frame whose call is still running
+// when the stop begins commits before the flush; a frame or a worker op after it is refused.
+test("the Worker's stop quiesces writers, then flushes", async () => {
+  const { serveCore } = await import(path.join(root, 'web-executor/js/worker.ts'));
+  const events = [];
+  let committed = 0;
+  let flushedAt = -1;
+  const replies = [];
+  const core = {
+    on_panic: () => {},
+    boot: () => {},
+    flush_database: async () => { flushedAt = committed; events.push('flush'); },
+    connect: (onFrame, onClosed) => {
+      let running = Promise.resolve();
+      return {
+        // Each frame is a write that commits 50 ms later; on_closed waits for it, as the core's
+        // loop answers its in-flight calls before it ends.
+        send: () => { running = running.then(() => tick(50)).then(() => { committed++; }); return true; },
+        close: () => { void running.then(() => onClosed()); },
+      };
+    },
+    register_language_host: () => {},
+    register_language_loader: () => {},
+    register_boot_progress: () => {},
+  };
+  let handler;
+  const served = serveCore(core, {
+    post: (message) => { events.push(message.op); if (message.op === 'reply') replies.push(message); },
+    listen: (h) => { handler = h; },
+  }, undefined, () => {});
+  handler({ op: 'boot', config: '{}' });
+  await untilTrue(() => events.includes('ready'), 2000, 'boot');
+  handler({ op: 'connect', cid: 1 });
+  handler({ op: 'send', cid: 1, text: '{"id":"w1"}' });
+  const stopping = served.stop('the leader tab was taken over');
+  // After the stop began: no new frame, no new op.
+  handler({ op: 'send', cid: 1, text: '{"id":"w2"}' });
+  handler({ op: 'call', id: 9, call: 'files.flush', args: {} });
+  await within(3000, stopping, 'the stop');
+  if (flushedAt !== 1) fail(`flush saw ${flushedAt} commits, want 1 (the in-flight write, not the late one)`);
+  if (committed !== 1) fail(`${committed} commits: a frame after the stop ran`);
+  const refused = replies.find((r) => r.id === 9);
+  if (!refused || refused.ok) fail(`a worker op after the stop: ${JSON.stringify(refused)}`);
 });
 
 // The browser entry's stop (browser.ts), on a fake `Worker` global: a planned stop flushes the

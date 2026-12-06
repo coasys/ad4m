@@ -98,6 +98,8 @@ export function consoleTail(max = 300, maxLine = TAIL_LINE_CHARS): string[] {
 }
 /** One tail line's cap, so 300 lines stay a bounded reply (300 × 2 KiB at most). */
 export const TAIL_LINE_CHARS = 2048
+/** How long a stop waits for in-flight calls before it flushes anyway. */
+export const QUIESCE_MS = 5000
 function capLine(line: string, max: number): string {
   return line.length > max ? `${line.slice(0, max)}… [${line.length - max} more chars]` : line
 }
@@ -125,6 +127,10 @@ export function serveCore(
   early?: Record<string, (args: never) => unknown>,
 ): ServedCore {
   const connections = new Map<number, CoreConnection>()
+  /** Per connection: resolves when the core ran its `on_closed` (its last reply went out). */
+  const connectionEnded = new Map<number, Promise<void>>()
+  /** Worker ops (non-early `calls`) still running: a quiesce waits them out. */
+  const inFlight = new Set<Promise<unknown>>()
   let calls: Record<string, (args: never) => Promise<unknown>> | null = null
   let booted = false
   let booting = false
@@ -150,13 +156,32 @@ export function serveCore(
     return true
   }
 
+  /**
+   * Stops every writer before a final flush: no new connection, frame or worker op is taken
+   * (`closing`), every connection is closed, and the core's `on_closed` for each — which runs
+   * once its in-flight calls answered — and every running worker op are waited out (bounded by
+   * `QUIESCE_MS`, then the flush goes ahead with a warning). Only then is the store written, so
+   * nothing commits after the snapshot it takes.
+   */
+  const quiesce = async (): Promise<void> => {
+    closing = true
+    const ended = [...connectionEnded.values()]
+    // Each close posts `closed` through the core's onClosed: the page's sockets end and redial.
+    for (const connection of [...connections.values()]) connection.close()
+    const drained = Promise.all([...ended, ...[...inFlight].map((p) => p.catch(() => {}))])
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = await Promise.race([
+      drained.then(() => false),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), QUIESCE_MS) }),
+    ])
+    clearTimeout(timer)
+    if (late) console.warn(`[ad4m] stop: writers still running after ${QUIESCE_MS} ms; flushing anyway`)
+  }
+
   const stop = async (reason: string): Promise<void> => {
     if (deadReason !== null) return
-    closing = true
+    await quiesce()
     try { await core.flush_database() } catch {}
-    // Each close posts `closed` through the core's onClosed (unlike the planned stop, the page
-    // may never read the reply, so every connection ends here).
-    for (const connection of [...connections.values()]) connection.close()
     die(reason)
     if (closed) setTimeout(closed, 0)
   }
@@ -184,16 +209,20 @@ export function serveCore(
           port.post({ op: 'closed', cid, code: 1001, reason: 'the web executor is stopping' })
           return
         }
+        let ended!: () => void
+        connectionEnded.set(cid, new Promise<void>((resolve) => { ended = resolve }))
         connections.set(cid, core.connect(
           (text) => port.post({ op: 'frame', cid, text }),
           () => {
+            connectionEnded.delete(cid)
+            ended()
             if (connections.delete(cid)) {
               port.post({ op: 'closed', cid, code: 1000, reason: 'the core ended the connection' })
             }
           },
         ))
       }); break
-      case 'send': guarded(() => { connections.get(message.cid)?.send(message.text) }); break
+      case 'send': guarded(() => { if (!closing) connections.get(message.cid)?.send(message.text) }); break
       case 'close': guarded(() => {
         const connection = connections.get(message.cid)
         connections.delete(message.cid)
@@ -204,6 +233,10 @@ export function serveCore(
         // A worker op (localLanguage.load, linkLanguage.attach, ...): the reply
         // goes back once it resolves; a missing op or a throw answers the error.
         const op = early?.[message.call] ?? calls?.[message.call]
+        if (closing && !early?.[message.call]) {
+          port.post({ op: 'reply', id: message.id, ok: false, error: 'the web executor is stopping' })
+          break
+        }
         if (!op) {
           port.post({ op: 'reply', id: message.id, ok: false, error: `unknown call op: ${message.call}` })
           break
@@ -217,7 +250,13 @@ export function serveCore(
   /** Runs one `call` op and posts its `reply`; a trap in the core ends the Worker. */
   const runCall = (message: Extract<ToWorker, { op: 'call' }>, op: (args: never) => unknown) => {
     const { id, args } = message
-    void Promise.resolve().then(() => op(args as never)).then(
+    const running = Promise.resolve().then(() => op(args as never))
+    // `worker.close` itself waits on the quiesce: it must not wait on itself.
+    if (!early?.[message.call] && message.call !== 'worker.close') {
+      inFlight.add(running)
+      void running.catch(() => {}).finally(() => inFlight.delete(running))
+    }
+    void running.then(
       (result) => port.post({ op: 'reply', id, ok: true, result }),
       (error) => {
         const text = String((error as Error)?.message ?? error)
@@ -312,13 +351,10 @@ export function serveCore(
         'storage.status': async () => JSON.parse(core.storage_status()),
         // A planned stop (stop.ts): flush once more, end every connection, take no new one,
         // and ack; the entry's `closed` then ends the Worker (its OPFS handles with it).
+        // Writers stop first (quiesce), then the flush: nothing commits after it.
         'worker.close': async () => {
+          await quiesce()
           await core.flush_database()
-          closing = true
-          for (const [cid, connection] of [...connections]) {
-            connections.delete(cid)
-            connection.close()
-          }
           if (closed) setTimeout(closed, 0)
           return { closed: true }
         },
