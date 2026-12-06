@@ -1,0 +1,185 @@
+//! A model property declared `resolveLanguage: "literal"` stores a signed expression
+//! envelope in the web executor: `expression_create("literal")` signs and encodes
+//! without a language runtime, and `get_expression("literal")` decodes — as native
+//! does. Every other language address is refused.
+#![cfg(target_arch = "wasm32")]
+
+use rust_executor::agent::{AgentContext, AgentService};
+use rust_executor::db::Ad4mDb;
+use rust_executor::languages::LanguageController;
+use rust_executor::perspectives::perspective_instance::PerspectiveInstance;
+use rust_executor::types::{Link, LinkQuery, LinkStatus, PerspectiveHandle, PerspectiveState};
+use serde_json::json;
+use wasm_bindgen_test::wasm_bindgen_test;
+
+/// One scalar `content` property resolved through the literal language.
+const DOC_SDNA: &str = r#"{
+  "target_class": "t://Doc",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"rdf://type","target":"t://Doc"}
+  ],
+  "properties": [
+    {"path":"t://doc_content","name":"content","datatype":"xsd:string","resolve_language":"literal","min_count":1,"max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"t://doc_content","target":"value"}]}
+  ]
+}"#;
+
+/// An unlocked main agent, as `agent.generate` leaves one.
+/// `AgentService::init_global_test_instance` is not usable here: it builds a
+/// config through `Ad4mConfig::default()`, whose `prepare()` asks the filesystem
+/// for a home directory, which wasm32 does not have.
+fn test_agent() -> AgentContext {
+    let _ = Ad4mDb::init_global_instance(":memory:");
+    {
+        let config = rust_executor::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if config.is_none() {
+            drop(config);
+            rust_executor::config::set_global_config(
+                rust_executor::config::Ad4mConfig::unprepared(),
+            );
+        }
+    }
+    let _ = rust_executor::wallet::try_init_wallet_backend(std::sync::Arc::new(
+        rust_executor::wallet::LocalWallet::new(),
+    ));
+    AgentService::init_global_instance("test".to_string());
+    AgentService::global_instance()
+        .lock()
+        .expect("agent lock")
+        .as_mut()
+        .expect("agent service")
+        .create_new_keys();
+    AgentContext::main_agent()
+}
+
+/// A private in-memory perspective, as `perspective.create` leaves one.
+fn test_perspective() -> PerspectiveInstance {
+    PerspectiveInstance::new(
+        PerspectiveHandle {
+            uuid: "literal-property".to_string(),
+            name: Some("literal".to_string()),
+            neighbourhood: None,
+            shared_url: None,
+            state: PerspectiveState::Private,
+            owners: None,
+        },
+        None,
+    )
+}
+
+fn agent_did() -> String {
+    AgentService::global_instance()
+        .lock()
+        .expect("agent lock")
+        .as_ref()
+        .and_then(|agent| agent.did.clone())
+        .expect("the test agent has a DID")
+}
+
+#[wasm_bindgen_test]
+async fn a_literal_resolved_property_stores_a_signed_envelope() {
+    let ctx = test_agent();
+    let mut perspective = test_perspective();
+    perspective
+        .register_shape_json(DOC_SDNA, &ctx)
+        .await
+        .expect("register the shape");
+
+    // `resolve_property_value` is the one call the writes (`instances::create`,
+    // `perspective.mutate`) run for each declared property: it reads the
+    // property's `ad4m://resolveLanguage` from the stored shape and selects the
+    // storage mode — "literal" produces the signed envelope. (`create` itself
+    // cannot run on wasm32 yet: it asks `builtin_classes` for the abstract
+    // classes, whose scratch-signed SHACL never counts there.)
+    let resolved = perspective
+        .resolve_property_value("t://Doc", "content", &json!("hello literal"), &ctx)
+        .await
+        .expect("resolve the content property");
+    assert!(
+        resolved.starts_with("literal:"),
+        "the resolved value is a literal: URL: {resolved}"
+    );
+
+    // What a setter writes next: the resolved value as the property link's
+    // target.
+    perspective
+        .add_link(
+            Link {
+                source: "t://doc/1".to_string(),
+                predicate: Some("t://doc_content".to_string()),
+                target: resolved,
+            },
+            LinkStatus::Local,
+            None,
+            &ctx,
+        )
+        .await
+        .expect("write the content link");
+
+    let links = perspective
+        .get_links(&LinkQuery {
+            source: Some("t://doc/1".to_string()),
+            predicate: Some("t://doc_content".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("read the content link");
+    assert_eq!(links.len(), 1, "one content link: {links:?}");
+
+    // The stored target is the literal URL of a signed expression envelope: the
+    // value's provenance (author, timestamp, proof) travels with the value.
+    let target = &links[0].data.target;
+    let expression_part = target
+        .strip_prefix("literal:")
+        .unwrap_or_else(|| panic!("the stored value is a literal: URL: {target}"));
+    let envelope = LanguageController::global_instance()
+        .get_expression("literal", expression_part)
+        .await
+        .expect("get_expression on literal answers")
+        .expect("the envelope decodes");
+    assert_eq!(envelope["data"], json!("hello literal"), "{envelope}");
+    assert_eq!(envelope["author"], json!(agent_did()), "{envelope}");
+    assert!(
+        envelope["proof"]["signature"]
+            .as_str()
+            .is_some_and(|signature| !signature.is_empty()),
+        "the envelope is signed: {envelope}"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn expression_create_and_get_expression_refuse_every_language_but_literal() {
+    let ctx = test_agent();
+    let controller = LanguageController::global_instance();
+
+    let url = controller
+        .expression_create("literal", json!("hi"), &ctx)
+        .await
+        .expect("literal creates without a language runtime");
+    let expression_part = url.strip_prefix("literal:").expect("a literal: URL");
+    let envelope = controller
+        .get_expression("literal", expression_part)
+        .await
+        .expect("literal decodes")
+        .expect("an expression");
+    assert_eq!(envelope["data"], json!("hi"), "{envelope}");
+
+    let refused_create = controller
+        .expression_create("note-store", json!("x"), &ctx)
+        .await
+        .expect_err("a runtime-backed language stays refused");
+    assert!(
+        refused_create.to_string().contains("not available"),
+        "{refused_create}"
+    );
+    let refused_get = controller
+        .get_expression("note-store", "expr://1")
+        .await
+        .expect_err("get_expression stays refused too");
+    assert!(
+        refused_get.to_string().contains("not available"),
+        "{refused_get}"
+    );
+}
