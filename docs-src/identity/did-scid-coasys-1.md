@@ -471,6 +471,13 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   not, so a revoked key can never return to this identity. A host that requires one key per
   identity (section 14) also refuses it in every other log, so it can never speak for another
   identity there either.
+- The match code (6 base32 characters, 30 bits) is for a person comparing two screens, not an
+  authentication against grinding: someone who could claim an offer could try device keys
+  offline until one shows the code the person expects. What keeps a stranger's key out of a
+  link is the offer secret, which only the offer string or the sealed ticket carries, the
+  single claim an offer takes, and, for a scanned device string, the offer bound to that
+  device's key; the match code catches a claim by another device than the one in front of
+  the person.
 - The core reads no clock. Expiries are compared with the caller's trusted time. The window a
   host accepts for a new `expires` is host policy (section 14).
 - A generic DID Core verifier ignores `coasys:bot`. Bot keys sit outside `authentication` and
@@ -723,7 +730,9 @@ ticket's offer, be signed by the same master key, be bound to `to`, and commit t
 not the current master the message is stale: the device acknowledges it and drops it. A payload
 has no single-use mark, so a host can deliver an exact copy again and, while its master is
 current and `sentAt` is recent enough, the copy passes these checks: a device acts on a message
-idempotently.
+idempotently. A payload signed at a `by.kelSeq` past the receiver's log head cannot be judged
+yet (the receiver's copy of the log is behind): the receiver leaves the message in the inbox,
+reads the log again and judges it then. This holds until the payload's time to live ends.
 
 Each body kind has a time to live: 86 400 s (24 hours) for `master`, the one secret the inbox
 carries that does not expire by itself, and 30 days for `offer-ticket`. A sender writes the
@@ -842,10 +851,33 @@ other than the stored version plus one; with no record stored the version is 0, 
 is version 1; a write of the envelope the host already holds, a retry after a lost response, is
 answered `200` with the stored receipt); a reader refuses a version lower than one it has read. A host can serve back an
 older version with its valid receipt, so the high-water marks are the reader's own state: per
-identity the client keeps the highest version and receipt `seq` it has accepted and the highest
-attestation `n` per master, and passes them to every open (`open_record`'s `seen`, a `Seen`), which
-refuses what falls below them and raises them only when the record opens; the core functions store
-none. A device entry's `holdsMaster` is `false`, `"offered"` or
+identity a reader keeps a `Seen`: the highest version and receipt `seq` it has accepted and the
+highest attestation `n` per master. `open_record`, and `decrypt_record` for a record key unwrapped
+elsewhere, take it: they refuse a lower version, a lower `n` of the same master, and a writer the
+log's head no longer lets write under a receipt `seq` below the accepted one, and they raise the
+marks only when the record opens. The core functions store none: the client library keeps each
+identity's `Seen` in its vault and writes over no record that falls below the marks, a refused
+writer's included. A record write also refuses a log that does not hold what the app used the
+master key at or signed with it (below, "The holder's side"): such a log could seal the record
+key to a device revoked since. The check runs after the write's last read and right before the
+put, so a revoke that another flow of the app makes while the write waits is not missed. A receipt past the head of the log read makes the library read
+the log once more before it judges the writer. It also raises them from its own write, to the version, the receipt `seq` and
+the attestation `n`, so a receipt backdated under that `seq` is refused with no read in between.
+It does so only when the answer proves the write: it names the version written, and its receipt
+passes the reader's checks above for the envelope written (the answer to `identity.recordPut`
+carries the envelope's `sig`, which the executor made). Any other answer is an error and raises no
+mark.
+
+When the newest version's writer is refused (a `since` at or before its receipt's `time`), no
+reader uses it. A writer still writes the version after it: the host keeps only the newest
+version and takes only that one plus one, so the record would take no write again. The writer
+builds that version on content it trusts and takes nothing from the refused one. A writer that
+keeps no record content starts from an empty record that lists its own device, and carries the
+recovery key and attestation that count (a device-signed write must copy them). With no record
+stored, such a writer starts the first version in the same way, from a record that lists its own
+device.
+
+A device entry's `holdsMaster` is `false`, `"offered"` or
 `true`; a pending revocation's `reason` is `left-host` or `account-deleted`. A device entry's
 `operator` is absent, `null` or a bare `did:scid`, never a DID URL: a writer seals no record
 with another value, and a reader refuses to open one.
@@ -901,9 +933,9 @@ ends the read. A claim held for accept (below) does not end it.
   credential as the first line of its stdin at start, and the executor keeps it in memory
   only: never in its environment or on its command line, which other processes of the user
   can read (`/proc/<pid>/environ`), as can the admin credential, which reads host files. An
-  executor with `AD4M_CUSTODY_CREDENTIAL` set refuses to start, and so does one given a
-  custody credential shorter than 32 bytes. A network listener answers the custody credential
-  as any wrong token. The admin credential, an app,
+  executor with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set refuses to
+  start, and so does one given a custody credential shorter than 32 bytes. A network listener
+  answers the custody credential as any wrong token. The admin credential, an app,
   a device-key login and an operator without a credential are refused (403
   `no-custody-channel`). The executor never opens a master key sealed to the custody service's
   key, so a master key a holder sends after the join is never in the executor's memory. A
@@ -935,7 +967,14 @@ ends the read. A claim held for accept (below) does not end it.
   the person's own, the read goes on after a held claim, with at most 3 of its claims held at
   once: each is announced with its own match code, and further tickets wait at the host until
   a held claim is cancelled or its offer ends unspent. `acceptJoin` ends the read and cancels
-  every other held claim the executor's reads made. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
+  every other held claim the executor's reads made. One claim is accepted at a time:
+  `acceptJoin` answers 409 `another-accepted`, naming the offer, while an accepted claim's
+  offer is not `expired`, `cancelled`, `superseded`, `contested` or gone at the store (also
+  when the store cannot answer), until `cancelJoin` cancels that claim. An accepted claim
+  whose offer the store reports ended is cancelled at that check, so it never binds, even if
+  the store later serves its offer as `spent`. A held claim whose
+  identity the main agent joined already cannot be cancelled: when that identity is not the
+  accepted claim's, `acceptJoin` answers 409 `already-joined`. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
   it never binds, even if the holder confirms later, `joinStatus` answers `cancelled`, and a
   later accept is refused (409 `cancelled`). Both calls are the operator's on this machine
   (Operator, local only: an app, a network listener and a device-key login get 403), the
@@ -957,4 +996,114 @@ ends the read. A claim held for accept (below) does not end it.
   with a store request the caller signed with the master key, or signs one with its own key
   (always for a post). These calls speak for the device, so for the main agent only the
   operator and the custody service may make them, never an app; a managed user makes them
-  for their own agent.
+  for their own agent. The desktop's custody service opens the record key of its device's
+  entry of `wrapped` with its own X25519 key when the log lists that key for the device. Where
+  the log lists the executor's own `enc` key (a device that may not keep the master key), the
+  operator there may have the executor open the record key of its own entry of `wrapped`
+  (`identity.unwrapRecordKey`, local only). The app decrypts the record with that key after
+  it verified the envelope's signature and the recovery key's attestation against the log.
+  That app's writes are its device's: it seals
+  the envelope naming the device key as `signer` with an empty `sig`, and the executor signs
+  it with the device key before the put (it refuses an unsigned envelope naming any other
+  key). A device write copies the recovery key and its attestation that still count, unchanged.
+
+**The holder's side.** An app that holds the current master key:
+
+- *Uses the master key only on a log that is not behind.* The log it reads comes from an
+  executor that may be a host's, which can serve an older, valid prefix in which a key revoked
+  since still stands, and, holding a device key, can add an event of its own after that prefix
+  (that key's `unlink` of itself) so that it is as long as the log with the revoke. The app
+  keeps, per identity, a mark: the seq and event hash of the highest log head it was served or
+  published for a use of the master key. It does not use the key on a log whose head is below
+  the mark's seq, or whose event at that seq has another hash. Before it publishes an event the
+  master key signed, it keeps that event, which counts the same way until a served log holds it
+  at its seq: an answer that is lost does not lower the mark. The keep is a compare-and-set:
+  when another flow of the app already kept or marked another event at that seq or past it (the
+  kept event chosen for replacement excepted), the keep is refused and nothing is published.
+  Raising the mark is a compare-and-set too: when the mark already holds another hash at that
+  seq, or when a higher head's log does not hold the mark, it does not change, and the app
+  does not use the key (this stops a `revoke` or `unlink` as well).
+  Apps or devices with separate stores are not covered: there the store takes one event per
+  seq. A served log that ends under the
+  kept event's seq gets it published again first, unless a publish of it was answered with a
+  refusal of the event itself (400). The app records that with the kept event and does not send
+  it again: the store takes later some of what it refused once (a `since` ahead of its clock),
+  and the refused event would then take the seq of the one the person signs instead. It stays
+  kept, since the refusal comes from the executor and does not prove the event never landed.
+  When the app cannot read that record, it does not send the kept event either; the event
+  stays kept.
+  The kept event cannot land when it was refused so, when the executor refuses that publish for
+  good, or when the served log holds another event at its seq (a
+  device's `unlink` of itself, or another holder of the master key, was first; the event hash
+  leaves out the proof, so a device's `unlink` of itself is the same event as a kept `unlink`
+  of its key, which then counts as shown). Then a kept event with nothing left to do is
+  forgotten: an `add` (it ends no key), a `revoke` whose every key the served log already
+  revokes (the log takes one `revoke` per key, so the kept one could never land, and its
+  `since` goes with it), and an `unlink` whose key is no longer valid at the served head. A
+  key's `unlink` of itself does not make a kept `revoke` of it done: a `revoke` also ends what
+  the key signed after `since`. Any other kept `revoke` or `unlink` may be replaced only by one
+  the master key signs on the served head that ends every key it has left to end, at least as far
+  (a key the log already revokes is not named again; an `unlink` does not replace a `revoke`, and
+  a `revoke` without `since` does not replace one with a `since`); until then the key stays unused on that log. The mark
+  has no such exit. The app forgets a kept event only after the served log passed these checks
+  and the mark was raised to its head, and it forgets only that event, named by its seq and
+  hash: a publish answer that arrives late leaves a newer kept event. No signature by the
+  master key follows a wait without these checks made again. A broken app store never stops the app from ending a key: a `revoke` or
+  `unlink` is signed and published also when the app cannot keep the event, raise the mark or
+  read either, since whatever head it is built on it only ends keys. Everything that hands out
+  trust (an offer and its ticket, list requests, an `add`, the master key to a device) is
+  refused then. An app that has not used the key has no such mark, and a
+  revocation made elsewhere is unknown to it until it is served. A revocation that races a push
+  cannot be closed beyond the `since` rule (K17).
+- *Links with the holder scanning.* It reads a device string, refuses one past its `exp` or
+  naming another host, opens an offer bound to the string's `sign`, and puts the offer ticket,
+  signed by the master key and sealed to the string's `enc`, at the string's pre-join address
+  with `bind {scid, offerId, sign, r}`. Then it waits for the claim and confirms with the match
+  code as for any link.
+- *Gives the master key to a device that keeps it*, only to a device key valid at the head
+  that the log lets keep it: a standing key of the `incept`, or a standing key whose `add`
+  carries a co-signature over a claim that said `canKeepMaster: true` (the co-signature covers
+  the flag, so the log proves it; at a link, only on a `device` offer). A key the log does not
+  list, or a revoked one, gets nothing. The offer's kind counts only at the link: an `add`
+  that spent a `node` offer, whose claim said `canKeepMaster` (an executor with the custody
+  channel claimed it), lets the key keep the master key, so a later yes of the person (sending
+  it, or answering its `send-master` request) gives the master key to that node device. That
+  is by design: the device's co-signature said its custody service may keep it, and each send
+  is the holder's own decision. The record's device kind decides nothing here: any
+  linked device can write the record, so its kind is shown to people and grants nothing. After
+  the `add`, the master key seals itself into a `master` body, signed by itself, to the `enc` key the log
+  lists for the device key, and writes it to the device's joined inbox. Before the write the
+  app keeps the push on a retry list of its own; it forgets it once the host takes it, or when
+  the host refuses it for good, or when the device key has left the log. Every failure before
+  the write (the log, the app's own store, a master key that is not the log's current one, an
+  expired unlock) keeps it on the list. The app retries what is left at each start and unlock.
+  A key goes only to a device the record lists: before each send the app makes sure of that,
+  and sends nothing when it cannot. The holder marks the device `holdsMaster: "offered"`; the
+  device marks itself `true` once its vault keeps the key, and acknowledges the message only
+  after the record says so, so a failed write is made on a later take. An `"offered"` never replaces
+  `true`: the holder writes it only on a version where the device's entry is not `true`, and
+  checks again on every newer version it reads after a stale one, so a device that took the
+  key before the holder's write landed stays `true`. At a first link the device's entry
+  (`false`) is written before the push, so a device that takes the key at once finds its
+  entry to mark; that write too never replaces an entry that says `true`.
+- *Delivers at least once.* A push whose answer was lost stays on the retry list and is put
+  again, so a device may find the same master key in two messages; a request answered whose
+  delete failed stays in the box and may be answered again. Both sides act idempotently: a
+  device keeps a master key it already keeps without change, writes no record that says
+  `true` already, and acknowledges each message,
+  and the holder refuses a `confirm-revoke` naming a key no longer valid at the head before
+  it signs anything.
+- *Writes the record* by reading the newest version, applying its own changes (a device's
+  entry, a name, `holdsMaster`, a pending revocation), dropping the entries of keys no
+  longer valid at the head and the pending revocations of keys that are revoked (an `unlink`
+  leaves a pending revocation), sealing the result as the next version to every reader of the
+  log, and writing it. When the host answers a stale version, or that the readers changed, it
+  reads and merges again. The holder writes after each link and each revocation.
+- *Answers the request box* only on the person's yes, after checking that the device named
+  posted the request (its signed store request, by that device key at a position the log
+  holds, covers `JCS({body, expires})`) and that it still holds (not past `expires`; a
+  `confirm-revoke` names keys valid at the head): `send-master` as above, `confirm-revoke` with a
+  `revoke` signed by the master key (one with `rotate` needs the 12 words). It then deletes the
+  request with a store request the master key signs. A deletion that fails (an unlock that
+  expired by then signs none) does not undo the answer: the app reports both, and the request
+  stays in the box.

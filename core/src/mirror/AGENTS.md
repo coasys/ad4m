@@ -107,9 +107,9 @@ Each of these values has this one getter.
   read. An event or write on a list that is not fresh makes it stale instead
   (no sound base to patch). An own `update` compares the list's handle before and after the
   call; with no fresh list before it, the reply is not applied and the list is made stale
-  (a perspective removed meanwhile does not come back). A `joinFromUrl` reply is applied only when
-  the list does not hold the perspective yet: the executor changes its state while the join
-  answers, and an event that came first is newer than the reply. `neighbourhood.publishFromPerspective`
+  (a perspective removed meanwhile does not come back). An `add` or `joinFromUrl` reply is applied
+  only when the list does not hold the perspective yet: the executor may change it while the
+  call answers, and an event that came first is newer than the reply. `neighbourhood.publishFromPerspective`
   changes a handle (shared URL, state) but returns only the URL, so it makes the list stale,
   done or failed: a read after it asks the executor. The list gives `PerspectiveProxy`
   objects, one per uuid per client (`PerspectiveProxies`): a changed handle updates the proxy
