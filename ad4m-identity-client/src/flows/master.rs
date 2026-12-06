@@ -745,8 +745,9 @@ pub enum Refreshed {
     /// None waited, and the vault keeps no master key of the identity, cannot tell which one
     /// it keeps ([`Vault::master_index`] is `None`), or keeps a still-replaced key at another
     /// index than the one read (installed by another app in between: [`Forgot::Kept`]).
-    /// Nothing was forgotten and nothing asked. A device that never held it asks with
-    /// [`super::requests::ask_for_master`].
+    /// Nothing was asked. An ended identity's replaced key is forgotten on this path and
+    /// nothing is asked, because the log has no master left to send one. A device that never
+    /// held it asks with [`super::requests::ask_for_master`].
     Unknown,
 }
 
@@ -765,16 +766,19 @@ pub enum Refreshed {
 ///    record's recovery pair went stale with the rotation — as the promoted master itself,
 ///    re-attesting it ([`complete_pending_mark`]).
 /// 2. The vault keeps the current master: [`Refreshed::Current`].
-/// 3. The current master waits in the inbox: taken ([`take_master`], [`Refreshed::Taken`]);
-///    a take whose record write was refused [`ClientError::RecoveryNeedsReattest`] is
-///    completed by [`complete_pending_mark`] with the master just taken.
+/// 3. The current master waits in the inbox, and a master is current: taken
+///    ([`take_master`], [`Refreshed::Taken`]); a take whose record write was refused
+///    [`ClientError::RecoveryNeedsReattest`] is completed by [`complete_pending_mark`] with
+///    the master just taken. An ended identity skips this read: its device key is no longer
+///    valid at the head, and the log has no current master a take would accept.
 /// 4. The vault's key is **known** to be replaced ([`Vault::master_index`], authenticated,
 ///    names an index behind the log's current master, or the identity has ended): the vault
 ///    forgets it — [`Vault::forget_master_at`] the custody epoch read with `kept`, so a key
 ///    another app sharing the vault installed since, the same one included, is never removed
 ///    — and a `send-master` request asks a holder for
-///    the current one ([`Refreshed::Asked`]). An unknown index (`None`) never forgets a key:
-///    [`Refreshed::Unknown`].
+///    the current one ([`Refreshed::Asked`]). An ended identity has no master to ask, so the
+///    kept key is forgotten without a post ([`Refreshed::Unknown`]). An unknown index (`None`)
+///    never forgets a key: [`Refreshed::Unknown`].
 pub async fn refresh_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -834,18 +838,23 @@ pub async fn refresh_master<R: ExecutorRpc>(
     if live && kept == Some(current) {
         return Ok(Refreshed::Current);
     }
-    if let Some(mut taken) = take_master(executor, vault, random).await? {
-        if taken.did == did {
-            // The take stored the key though its record write was refused: the record's
-            // recovery pair waited on the new master's attestation. The repair re-attests it
-            // and lands the held mark, fenced by the custody epoch; the message is
-            // acknowledged only then.
-            if taken.record_pending {
-                taken.record = complete_pending_mark(executor, vault, did, clock, random).await;
-                taken.record_pending = taken.record.is_err();
-                taken.ack = ack_recorded(executor, &taken.message_id, &taken.record).await;
+    // An ended log has no current master, and ending it revokes this device key, so the
+    // sealed inbox read is refused. A take accepts only the current master, so nothing there
+    // could be kept; the forget below still runs.
+    if live {
+        if let Some(mut taken) = take_master(executor, vault, random).await? {
+            if taken.did == did {
+                // The take stored the key though its record write was refused: the record's
+                // recovery pair waited on the new master's attestation. The repair re-attests it
+                // and lands the held mark, fenced by the custody epoch; the message is
+                // acknowledged only then.
+                if taken.record_pending {
+                    taken.record = complete_pending_mark(executor, vault, did, clock, random).await;
+                    taken.record_pending = taken.record.is_err();
+                    taken.ack = ack_recorded(executor, &taken.message_id, &taken.record).await;
+                }
+                return Ok(Refreshed::Taken(taken));
             }
-            return Ok(Refreshed::Taken(taken));
         }
     }
     match kept {
@@ -854,14 +863,25 @@ pub async fn refresh_master<R: ExecutorRpc>(
             // installed a key since (its take, or its promote), the same index included: the
             // forget holds only while the custody epoch read with `kept` is unchanged, so it
             // never takes a key installed after the check.
-            // Posted before the forget: a post that fails leaves the key, and the next
-            // refresh asks again. The forget still holds only while the epoch read with
-            // `kept` is unchanged, so a key installed during the post survives.
-            let id = executor
-                .post_request(&ad4m_ldk::identity::DeviceRequestBody::SendMaster {}, None)
-                .await?;
+            // Posted before the forget when a master is current: a post that fails leaves the
+            // key, and the next refresh asks again. An ended identity has no master to ask, and
+            // the store refuses the post, so the key is forgotten directly. The forget still
+            // holds only while the epoch read with `kept` is unchanged, so a key installed
+            // during the post survives.
+            let asked = if live {
+                Some(
+                    executor
+                        .post_request(&ad4m_ldk::identity::DeviceRequestBody::SendMaster {}, None)
+                        .await?,
+                )
+            } else {
+                None
+            };
             match vault.forget_master_at(&scid, epoch)? {
-                Forgot::Forgot => Ok(Refreshed::Asked(id)),
+                Forgot::Forgot => Ok(match asked {
+                    Some(id) => Refreshed::Asked(id),
+                    None => Refreshed::Unknown,
+                }),
                 Forgot::Kept(kept) => Ok(if live && kept == current {
                     Refreshed::Current
                 } else {
