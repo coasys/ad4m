@@ -176,7 +176,9 @@ pub fn check_signed_import<T: serde::Serialize>(
 }
 
 /// [`check_signed`] for a link this executor signs during the call that writes it. A good
-/// unanchored signature counts only when one of this executor's agents is the author.
+/// unanchored signature counts only when one of this executor's agents is the author, or the
+/// scratch signer of the built-in classes (their compiled-in SHACL read back through a scratch
+/// store; without it every built-in shape loads empty and the first query panics).
 pub fn check_signed_own<T: serde::Serialize>(
     expr: &Expression<T>,
     entered_after_revoke: Option<bool>,
@@ -186,7 +188,8 @@ pub fn check_signed_own<T: serde::Serialize>(
         expr,
         entered_after_revoke,
         received_at,
-        is_local_agent(&expr.author),
+        is_local_agent(&expr.author)
+            || crate::perspectives::model_query::builtin_classes::is_bundled_signer(&expr.author),
     )
 }
 
