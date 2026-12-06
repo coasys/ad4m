@@ -1,6 +1,8 @@
 //! The link verdicts of the web executor, through its public entry points (`boot`,
 //! `dispatch`), as a page sees them. The signature is checked for real on wasm32; every
-//! signer's log is unknown (no key map in the tab). See `web/stubs/AGENTS.md`.
+//! signer's log is unknown (no key map in the tab), so an unanchored `did:key` link counts
+//! whoever signed it, as native judges it, and an anchored one waits. See
+//! `web/stubs/AGENTS.md`.
 #![cfg(target_arch = "wasm32")]
 
 use rust_executor::agent::{create_signed_expression_anchored, AgentContext};
@@ -68,9 +70,9 @@ async fn links_get_the_verdict_their_signature_earns() {
     swapped["author"] = json!("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
     assert_eq!(add_expression(&uuid, swapped).await, bad);
 
-    // A good unanchored link handed in already signed is checked as a peer's, whoever signed
-    // it: no log is known, so whether a log revokes its key cannot be checked. Only the write
-    // that signs a link (`addLink` above) counts it without a log.
+    // A good unanchored link handed in already signed counts, whoever signed it: the
+    // signature is all a `did:key` needs — no log could revoke it — and native judges it
+    // `valid` the same way. This is the path a neighbourhood sync's links take.
     let link = Link {
         source: "s".into(),
         predicate: Some("p".into()),
@@ -81,7 +83,7 @@ async fn links_get_the_verdict_their_signature_earns() {
     let handed_in = serde_json::to_value(handed_in).expect("serialize");
     assert_eq!(
         add_expression(&uuid, handed_in).await,
-        json!({ "kind": "cantCheck" })
+        json!({ "kind": "valid" })
     );
 
     // A good signature over an anchor: no log is known, so it cannot be checked.
