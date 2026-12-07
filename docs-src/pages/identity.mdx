@@ -29,6 +29,51 @@ This page describes the foundations. Other features, such as apps that act throu
 
 ![Events on the key log](/images/identity-lifecycle.svg)
 
+## Pre-rotation
+
+Each master key commits to the next one before it is needed. The first event of the log holds a commitment: a hash of master key 1 and a salt. Master key 0 is the only master key in use. Master key 1 is not on any device; only its hash is in the log.
+
+To rotate, the person needs the 12 words. The words give master key 1 and its salt. The `rotate` event reveals both, and any executor checks that their hash matches the commitment. The same event commits to master key 2, and so on.
+
+So a thief who copies the current master key cannot take over the identity. To rotate, the thief needs the next key, and only the 12 words make it. The person rotates with the words, and the stolen key stops counting. If two different events appear at the same place in the log, the identity store keeps both as evidence. While the current master key signed the rival event, the store accepts only a `rotate`, which only the next key can sign.
+
+The limit: whoever holds the 12 words holds every future master key. To the log, they are the owner.
+
+## How it compares with KERI
+
+[KERI](https://trustoverip.github.io/tswg-keri-specification/) (Key Event Receipt Infrastructure) introduced pre-rotation and the signed key event log. The Coasys key log uses KERI's rules: a current key, a committed next key, and a log that any party can replay. It writes them in the encodings the web already reads, from [did:webvh](https://identity.foundation/didwebvh/): JCS, SHA-256 multihashes, multikeys and Data Integrity proofs.
+
+The differences, and why:
+
+- **Encoding.** KERI uses its own encoding (CESR). The Coasys log uses JSON (JCS), multikeys and Data Integrity proofs, so standard DID and web tools can read and check it.
+- **Next key.** A KERI controller keeps its next key, often as a key pair made in advance. Here the 12 words make the next key when it is needed, and no device stores it. So the words alone restore the identity and every future key.
+- **Controlling keys.** KERI allows several controlling keys with a signing threshold. Here one master key controls the log at a time, because an identity belongs to one person.
+- **Who signs content.** In KERI the controlling keys sign. Here only device keys sign content. A master key signs log events and device offers, never content, so it stays out of daily use.
+- **Several devices.** KERI has no device keys: each device needs its own identifier, or one delegated from the person's. Here each device key sits in the person's one log, added by an offer and a claim that the new device co-signs. So the person has one identity on all devices, and a device joins only with its holder's consent.
+- **Forks.** KERI uses witnesses, which sign a receipt for each event, and watchers, which compare them. Here there are no witnesses. The identity store sees every append, so it detects a fork itself, keeps it as evidence and freezes the identity until a `rotate`. Every executor still checks every event.
+- **Lost or stolen devices.** Both can revoke a key. Here a revoke can also name the time from which the key's signatures are not trusted, because a person often learns of a theft after it happened.
+
+## Links: author and anchor
+
+Every link carries a signature. The **author** of a link is the key that signed it, a `did:key`. When a person's log lists that key as a device key, the executor also gives the link a **person**: the person's `did:scid`. The link does not carry the person; each executor derives it from the log.
+
+A device key that a log lists adds an **anchor** to each link it signs. The anchor is the position in the log (the event number) that the device knew when it signed. The signature covers the anchor, so nobody can change it.
+
+The executor judges the link at its anchor:
+
+- The key was a device key at that point: the link counts.
+- The key was not added yet, or was already revoked or unlinked: the link does not count.
+- The executor has not read the log that far yet: the link waits, and the executor checks it again later.
+- The key was revoked after the anchor: the link counts if this executor already counted it before the revoke. Otherwise it is flagged, because the executor cannot tell which came first.
+
+A link signed by a master key never counts. A link with an anchor whose key no log lists never counts.
+
+## Without an identity (guest mode)
+
+An agent can work without an identity. It has only its `did:key`, and no log lists that key. Its links carry no anchor, and they count: the author is the `did:key`, and the link has no person.
+
+If a person's log adds that key later, for example when a guest creates an identity and its key becomes the first device key, the executor judges the guest's earlier links as if they had the anchor of the event that added the key. They then count for the person. A later revoke of the key treats them like any other link of that key.
+
 ## Learn more
 
 - [The `did:scid:coasys:1` specification](https://github.com/coasys/ad4m/blob/dev/docs-src/identity/did-scid-coasys-1.md)
