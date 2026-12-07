@@ -3799,8 +3799,11 @@ impl SparqlStore {
     /// Replace every link in the store with `links`, except those in the
     /// store's own metadata vocabulary, which no store keeps. The receipts
     /// stay, as in [`Self::clear`]. The clear and the rewrite are one
-    /// transaction under the writer lock: readers see the old links or the
-    /// new ones, never an empty or partly written store, and a reload that
+    /// transaction under the writer lock: a read in one SPARQL query or one
+    /// store call sees the old links or the new ones, never an empty or partly
+    /// written store. A read that makes several store calls, such as the scan
+    /// in `for_each_matched_link`, takes a snapshot per call and can still
+    /// see both sides, as it can with any write. A reload that
     /// fails (a link without a status) leaves the store as it was. The bulk
     /// loader of [`Self::import_links_file`] only adds quads, so it cannot
     /// do this.

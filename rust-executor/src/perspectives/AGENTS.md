@@ -45,8 +45,10 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`
   instead, which writes link by link and publishes only the links it wrote.
 - `SparqlStore::reload` (the boot rebuild, `sync_existing_links_to_sparql`) clears and rewrites
-  the links in one transaction under the writer lock (the receipts stay): readers never see the
-  store empty or half written, and a failed reload leaves the old contents.
+  the links in one transaction under the writer lock (the receipts stay): a read in one SPARQL
+  query or one store call never sees the store empty or half written, and a failed reload leaves
+  the old contents. A read of several store calls (`for_each_matched_link`: a triple scan, then a
+  reifier scan per triple) takes a snapshot per call and can see both sides, as with any write.
 - SHACL triples are the source of truth for shapes. A class is its target class IRI; the name
   index is two links on it: `rdf://type ad4m://SubjectClass` and `ad4m://shape <shape URI>`.
   Links from older versions (`ad4m://has_subject_class`, `ad4m://sdna`, `ad4m://has_shacl`,
