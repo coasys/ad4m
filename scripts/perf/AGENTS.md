@@ -79,12 +79,12 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
       in the nightly job, loopback) adds per member (params `{links, profile, member}`):
       `link_scale.large.publish.accepted_ms` (alice), `.join.all_links_ms` (bob, carol),
       `.catchup.all_links_ms` (bob), `.peak_rss_mib` (VmHWM) and
-      `.language_dir_bytes` (every member; ceiling 1 MB).
+      `.language_dir_bytes` (every member, without SQLite's `-wal` and `-shm` files; ceiling 1 MB).
 - A new nightly measurement writes a results JSON file (`{"metrics": [...]}`)
   into `$PERF_RESULTS_DIR`. Wrap the job's tests in `perf_setup` and
   `perf_finish` (`.circleci/config.yml`).
 - **Tests**: run `pnpm run test-perf-unit` in `tests/js`. It runs mocha for
-  `sfu-perf.unit.test.ts`, `sfu-renegotiation.unit.test.ts`, `agent-scale.unit.test.ts` and `throttle-proxy.unit.test.ts`, and `node --test 'scripts/perf/*.test.mjs'`. The git
+  `sfu-perf.unit.test.ts`, `sfu-renegotiation.unit.test.ts`, `agent-scale.unit.test.ts`, `throttle-proxy.unit.test.ts` and `sfu-t21-logs.unit.test.ts`, and `node --test 'scripts/perf/*.test.mjs'`. The git
   tests push only to bare repos in a temp directory. The `js-unit-tests` CI job
   runs them.
 
