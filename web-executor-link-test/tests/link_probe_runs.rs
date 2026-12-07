@@ -21,7 +21,8 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
     // expressions_ws the native `expression.*` reads and creates; languages_ws
     // registers `language.get` and `language.applyTemplate`; neighbourhoods_ws
     // the `neighbourhood.*` handlers (S13 install-by-address and join),
-    // runtime_ws `runtime.linkLanguageTemplates`. `unsupported_wasm` registers
+    // runtime_ws `runtime.linkLanguageTemplates`, sfu_ws `sfu.getConfig` (mesh
+    // calls on the stored ICE servers). `unsupported_wasm` registers
     // every other SDK method as a 501 stub — including names inside these
     // namespaces (`language.publish`, `perspective.runAgent`), which is why
     // "outside the set" reads by namespace minus the stub table. Anything
@@ -36,6 +37,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
                 && !m.starts_with("neighbourhood.")
                 && !m.starts_with("expression.")
                 && **m != "runtime.linkLanguageTemplates"
+                && **m != "sfu.getConfig"
                 && !unsupported.contains(m)
         })
         .collect();
@@ -83,6 +85,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
         "neighbourhood.publish",
         "neighbourhood.join",
         "runtime.linkLanguageTemplates",
+        "sfu.getConfig",
         "expression.get",
         "expression.getMany",
         "expression.create",
