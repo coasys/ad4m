@@ -219,8 +219,10 @@ impl TcpGossip {
             if peer.did == local_did {
                 continue;
             }
-            let (Some(out), Some(rx)) = (outbound.get(&peer.did).cloned(), receivers.remove(&peer.did))
-            else {
+            let (Some(out), Some(rx)) = (
+                outbound.get(&peer.did).cloned(),
+                receivers.remove(&peer.did),
+            ) else {
                 continue;
             };
             let did = peer.did.clone();
@@ -549,7 +551,9 @@ mod tests {
             .await
             .expect("queued message must arrive after connect")
             .unwrap();
-        assert!(matches!(got, CascadeSignal::PipeAnswer { ref from_did, .. } if from_did == "did:a"));
+        assert!(
+            matches!(got, CascadeSignal::PipeAnswer { ref from_did, .. } if from_did == "did:a")
+        );
     }
 
     fn leave(room: String) -> CascadeSignal {
@@ -589,9 +593,11 @@ mod tests {
     #[tokio::test]
     async fn an_expired_message_is_dropped_on_receive() {
         let (q, mut rx) = PeerOutbound::new();
-        q.tx
-            .try_send((Instant::now() - PEER_QUEUE_TTL - Duration::from_secs(1), leave("old".into())))
-            .unwrap();
+        q.tx.try_send((
+            Instant::now() - PEER_QUEUE_TTL - Duration::from_secs(1),
+            leave("old".into()),
+        ))
+        .unwrap();
         q.push("did:a", "did:b", leave("new".into()), false);
         match recv_fresh(&mut rx, "did:b").await {
             Some(CascadeSignal::Leave { room_id, .. }) => assert_eq!(room_id, "new"),

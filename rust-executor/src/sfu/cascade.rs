@@ -1106,7 +1106,9 @@ mod tests {
         let (remote, peer, offer) = &dials[0];
         assert_eq!(remote, "did:key:node0");
         assert!(peer.is_pipe);
-        assert!(matches!(offer, CascadeSignal::PipeOffer { to_did, .. } if to_did == "did:key:node0"));
+        assert!(
+            matches!(offer, CascadeSignal::PipeOffer { to_did, .. } if to_did == "did:key:node0")
+        );
         assert!(node_hi.has_pipe(&room.to_string(), "did:key:node0"));
         // A second join in the same room does not dial again.
         assert!(node_hi.dial_known_nodes(&room).is_empty());
