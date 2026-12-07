@@ -801,6 +801,7 @@ export class Ad4mConnectElement extends LitElement {
           .port=${this.core.port}
           .authState=${this.core.authState}
           .inBrowser=${!!this.core.browserTab}
+          .client=${this.core.ad4mClient}
           .browserStorage=${this.browserStorage}
           .did=${this.core.browserAgent?.did ?? ''}
           .saveError=${this.core.browserSaveError ?? ''}

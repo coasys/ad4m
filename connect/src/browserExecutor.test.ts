@@ -214,7 +214,10 @@ describe('Run ADAM in this browser', () => {
     const [opts] = startTabExecutor.mock.calls[0] as any[];
     expect(opts.name).toBe('my-app');
     expect(String(opts.workerUrl)).toBe(new URL('/static/adam/worker.js', document.baseURI).href);
-    expect(vi.mocked(Ad4mClient)).toHaveBeenCalledWith(window.location.origin, '', { webSocketImpl: tab.WorkerSocket });
+    expect(vi.mocked(Ad4mClient)).toHaveBeenCalledWith(window.location.origin, '', {
+      webSocketImpl: tab.WorkerSocket,
+      fetchImpl: expect.any(Function),
+    });
     expect(core.browserAgent).toEqual({ initialized: false, did: undefined });
     expect(auth).toEqual(['locked']);
     expect(core.mode).toBe('browser');

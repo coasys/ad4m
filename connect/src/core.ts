@@ -2,6 +2,7 @@ import { isEmbedded, setLocal, getLocal, removeLocal, checkConnection, wsUrlToHt
 import { PostMessageWebSocket } from './PostMessageWebSocket';
 import { makePostMessageFetch } from './PostMessageFetch';
 import { Ad4mClient, VerificationRequestResult } from "@coasys/ad4m";
+import { makeBrowserFetch } from "./browserFetch";
 import autoBind from "auto-bind";
 
 import { Ad4mConnectOptions, ConnectionStates, AuthStates, ConfigStates, RemoteHost, UserInfo } from './types';
@@ -482,7 +483,12 @@ export default class Ad4mConnect extends EventTarget {
       this.browserSaveError = null;
       this.token = '';
       removeLocal('ad4m-token');
-      this.adoptClient(new Ad4mClient(window.location.origin, '', { webSocketImpl: tab.WorkerSocket }));
+      this.adoptClient(new Ad4mClient(window.location.origin, '', {
+        webSocketImpl: tab.WorkerSocket,
+        // The one HTTP call the client makes — the binary transcription feed — routes
+        // to a worker op through `tab.call`; there is no HTTP listener to fetch.
+        fetchImpl: makeBrowserFetch((name, args) => tab.call(name, args)),
+      }));
       this.browserBootFailed = this.watchBrowserBoot(tab);
       // Boot progress: the Worker's own messages on this tab, or the leader's relayed ones.
       // A Worker that has not posted yet keeps the page's last phase ('worker').
