@@ -2852,7 +2852,7 @@ mod tests {
         assert!(bases.iter().any(|b| b == base));
         // Auto-accepted: no overlay left, marker present.
         assert!(
-            crate::perspectives::interpretation::overlay::list_overlays(&perspective)
+            crate::perspectives::interpretation::overlay::list_overlays(&perspective, None)
                 .await
                 .unwrap()
                 .iter()

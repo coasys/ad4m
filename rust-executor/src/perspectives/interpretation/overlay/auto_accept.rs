@@ -430,6 +430,7 @@ mod tests {
             ctx,
             None,
             None,
+            &[],
         )
         .await
         .expect("apply_with_overlay");
@@ -457,7 +458,7 @@ mod tests {
 
     /// The bases still waiting on a human, sorted for comparison.
     async fn pending(p: &PerspectiveInstance) -> Vec<String> {
-        let mut v: Vec<String> = list_overlays(p)
+        let mut v: Vec<String> = list_overlays(p, None)
             .await
             .expect("list_overlays")
             .into_iter()
@@ -849,7 +850,7 @@ mod tests {
         )
         .await;
 
-        assert!(list_overlays(&p).await.unwrap().is_empty());
+        assert!(list_overlays(&p, None).await.unwrap().is_empty());
         assert!(marker_on(&p, base).await.is_some());
         // No overlay vocabulary left on the base: no kind/run/inferred —
         // only real data links plus the one marker.
@@ -1442,6 +1443,8 @@ mod tests {
             },
             proof: Default::default(),
             status: Some(LinkStatus::Shared),
+            verdict: None,
+            person: None,
         };
         assert!(is_placed(&[mk("ns://partOf")], &preds), "real value");
         assert!(
