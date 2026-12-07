@@ -44,6 +44,10 @@ fn default_neighbourhood_name() -> String {
 pub struct NeighbourhoodJoinParams {
     /// Neighbourhood URL to join (e.g. neighbourhood://Qm...)
     pub url: String,
+    /// Why you join. Required when you are a bot: the executor refuses a bot's join without
+    /// one (`reason-required`) and keeps it in the activity log your owner reads.
+    // Declares the argument in the schema; `call_tool` reads it from the raw arguments.
+    pub reason: Option<String>,
 }
 
 // ============================================================================

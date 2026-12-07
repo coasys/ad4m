@@ -163,6 +163,11 @@ A token that stopped working
 reason in `error`. It and the other auth tools need no authentication
 themselves.
 
+If you are a bot, give a `reason` argument with every write or join
+(`add_link`, `execute_commands`, `neighbourhood_join_from_url`). Without one
+the executor refuses the call (`reason-required`). Your owner reads the reason
+in your activity log.
+
 - **Admin credential** — if the executor was started with
   `AD4M_ADMIN_CREDENTIAL` / `--admin-credential`, send the credential as an
   `Authorization: Bearer <credential>` header. It authenticates you as the

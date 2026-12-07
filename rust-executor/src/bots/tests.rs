@@ -299,6 +299,19 @@ fn an_activity_entry_names_the_action_the_space_the_reason_and_the_outcome() {
     assert_eq!(log::answered(Err(&failed)), "failed:404");
 }
 
+/// A space comes from the call (a join names any URL), so the entry keeps at most
+/// `log::SPACE_MAX` characters of it, as it keeps at most `REASON_MAX` of a reason.
+#[test]
+fn an_activity_entry_cuts_a_long_space() {
+    let row = bot("active", &["join"], &[], None);
+    let url = format!("neighbourhood://{}", "x".repeat(5_000));
+    let join = action(BotAction::Join, Some(Space::Url(url.clone())));
+    let entry = log::entry(&row, "neighbourhood.joinFromUrl", &join, Some("why"), "started", 5);
+    let kept = entry.space.expect("a join names its space");
+    assert_eq!(kept.chars().count(), log::SPACE_MAX);
+    assert!(url.starts_with(&kept));
+}
+
 /// A bot's session on a connection, with a user's default capabilities: the grant, not the
 /// token, bounds it.
 fn bot_connection(

@@ -39,6 +39,10 @@ pub struct AddLinkParams {
     pub predicate: String,
     /// Link target URI
     pub target: String,
+    /// Why you make this change. Required when you are a bot: the executor refuses a bot's
+    /// write without one (`reason-required`) and keeps it in the activity log your owner reads.
+    // Declares the argument in the schema; `call_tool` reads it from the raw arguments.
+    pub reason: Option<String>,
 }
 
 /// Parameters for querying links in a perspective
@@ -403,6 +407,7 @@ mod guard_tests {
                 source: "test://s".into(),
                 predicate: "test://p".into(),
                 target: "test://t".into(),
+                reason: None,
             }))
             .await;
         assert_eq!(status(&refused), Some(403), "{refused}");
@@ -413,6 +418,7 @@ mod guard_tests {
                 source: "test://s".into(),
                 predicate: "test://p".into(),
                 target: "literal://string:legacy".into(),
+                reason: None,
             }))
             .await;
         let added: serde_json::Value = serde_json::from_str(&added).expect(&added);
@@ -489,6 +495,7 @@ mod guard_tests {
                     source: source.into(),
                     predicate: "we://display".into(),
                     target: "we://card".into(),
+                    reason: None,
                 }))
                 .await;
             let added: serde_json::Value = serde_json::from_str(&added).expect(&added);
