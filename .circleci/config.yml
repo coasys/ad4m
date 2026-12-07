@@ -1867,27 +1867,28 @@ jobs:
           # T21's executor logs show how long the cascade pipe took to connect,
           # also on a pass (a slow pass is the signal). T21 writes
           # executor-node1.log and executor-node2.log into its run directory.
-          # Only those directories, to keep the artifact small, in a directory
-          # of their own because `test-artifacts/perf` is stored by perf_finish.
+          # Only those directories, to keep the artifact small, outside
+          # test-artifacts: the on_fail upload of test-artifacts already holds
+          # every run directory, and perf_finish stores test-artifacts/perf.
           name: Collect T21 logs
           when: always
           command: |
-            mkdir -p "${TEST_ARTIFACTS:?}/sfu-t21-logs"
-            cp -r /tmp/ad4m-sfu-test-t21-* "$TEST_ARTIFACTS/sfu-t21-logs/" 2>/dev/null || true
+            mkdir -p /tmp/sfu-t21-logs
+            cp -r /tmp/ad4m-sfu-test-t21-* /tmp/sfu-t21-logs/ 2>/dev/null || true
       - store_artifacts:
           when: on_fail
           path: test-artifacts
           destination: sfu-test-logs
       - store_artifacts:
           when: always
-          path: test-artifacts/sfu-t21-logs
+          path: /tmp/sfu-t21-logs
           destination: sfu-t21-logs
       - run:
           # SFU_KEEP_LOGS leaves every scenario's run directory behind; clear them
           # once the artifacts are stored.
           name: Remove SFU run directories
           when: always
-          command: rm -rf /tmp/ad4m-sfu-test-*
+          command: rm -rf /tmp/ad4m-sfu-test-* /tmp/sfu-t21-logs
 
   # Agent harness scenarios (tests/agent-harness): A2 provision & connect, A4
   # waker and A5 mocked A/V loop, each route in its own Docker pod (executor +
