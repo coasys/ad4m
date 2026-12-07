@@ -10,7 +10,7 @@
 
 Publish (`neighbourhood.publish(perspectiveUuid, linkLanguage, meta)`):
 
-0. A perspective that already has a `shared_url` (published or joined) is refused with an error and left unchanged: its link language attaches once, so a second neighbourhood would get no attach and no shared links.
+0. A perspective that already has a `shared_url` (published or joined) is refused with an error and left unchanged: its link language attaches once, so a second neighbourhood would get no attach and no shared links. The handle write in step 3 checks `shared_url` again, so of two racing publishes one fails with the same error and changes nothing.
 1. `LanguageController::install_language(linkLanguage)`. The client normally creates a unique link language from a template first ([Language trust and templates](../../languages/runtime/installing/trust-and-templates.md)).
 2. `create_neighbourhood_with_context` stores `Neighbourhood { link_language, meta }`, signed as the caller's agent.
 3. Set `shared_url`, `neighbourhood`, state `NeighbourhoodCreationInitiated`; add the caller's DID to `owners`.

@@ -75,20 +75,52 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
     // Initialize owners list with the creator's DID if not already set
     let creator_did = did_for_context(context)?;
     let updating = span("publish.updateHandle");
-    update_perspective_with(&perspective.uuid, |h| {
-        h.shared_url = Some(neighbourhood_url.clone());
-        h.neighbourhood = Some(neighbourhood_exp);
+    claim_neighbourhood(
+        &perspective.uuid,
+        &neighbourhood_url,
+        neighbourhood_exp,
+        &creator_did,
+    )
+    .await?;
+    drop(updating);
+    Ok(neighbourhood_url)
+}
+
+/// Makes the perspective the neighbourhood at `url`, in one handle write that
+/// checks `shared_url` again: a publish that raced another one past the first
+/// check fails here and changes nothing, so the perspective keeps the
+/// neighbourhood whose link language attaches.
+async fn claim_neighbourhood(
+    uuid: &str,
+    url: &str,
+    neighbourhood: DecoratedNeighbourhoodExpression,
+    creator_did: &str,
+) -> Result<(), AnyError> {
+    let mut shared_as = None;
+    update_perspective_with(uuid, |h| {
+        if h.shared_url.is_some() {
+            shared_as = h.shared_url.clone();
+            return;
+        }
+        h.shared_url = Some(url.to_string());
+        h.neighbourhood = Some(neighbourhood);
         h.state = PerspectiveState::NeighbourhoodCreationInitiated;
         if h.owners.is_none() {
-            h.owners = Some(vec![creator_did.clone()]);
-        } else if !h.is_owned_by(&creator_did) {
-            h.add_owner(&creator_did);
+            h.owners = Some(vec![creator_did.to_string()]);
+        } else if !h.is_owned_by(creator_did) {
+            h.add_owner(creator_did);
         }
     })
     .await
     .map_err(|e| anyhow!(e))?;
-    drop(updating);
-    Ok(neighbourhood_url)
+    match shared_as {
+        Some(shared) => Err(anyhow!(
+            "Perspective {} is already shared as neighbourhood {}",
+            uuid,
+            shared
+        )),
+        None => Ok(()),
+    }
 }
 
 pub async fn _install_neighbourhood(url: String) -> Result<PerspectiveHandle, AnyError> {
@@ -321,6 +353,58 @@ mod tests {
         let after = get_perspective(&handle.uuid).unwrap().persisted.snapshot();
         assert_eq!(after.shared_url, Some(url));
         assert_eq!(after.state, PerspectiveState::Synced);
+        crate::perspectives::remove_perspective(&handle.uuid).await;
+    }
+
+    /// Two publishes of one perspective can both pass the first `shared_url`
+    /// check. The handle write checks again: one claim wins, the other fails
+    /// and changes nothing, so the stored neighbourhood is the winner's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_two_racing_publishes_one_claims_the_perspective() {
+        crate::test_utils::setup_wallet();
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        AgentService::init_global_test_instance();
+        let handle = PerspectiveHandle::new_from_name("published twice at once".to_string());
+        add_perspective(handle.clone(), None).await.unwrap();
+        let claim = |n: usize| {
+            let uuid = handle.uuid.clone();
+            tokio::spawn(async move {
+                let url = format!("neighbourhood://race-{n}");
+                let nh = DecoratedNeighbourhoodExpression {
+                    data: crate::types::domain::Neighbourhood {
+                        link_language: format!("race-link-language-{n}"),
+                        meta: crate::types::domain::Perspective::default(),
+                    },
+                    ..Default::default()
+                };
+                (
+                    url.clone(),
+                    claim_neighbourhood(&uuid, &url, nh, "did:test:creator").await,
+                )
+            })
+        };
+        let (a, b) = tokio::join!(claim(1), claim(2));
+        let results = [a.unwrap(), b.unwrap()];
+
+        let won: Vec<&String> = results
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(url, _)| url)
+            .collect();
+        assert_eq!(won.len(), 1, "exactly one claim wins");
+        let lost = results.iter().find(|(_, r)| r.is_err()).unwrap();
+        let error = lost.1.as_ref().unwrap_err().to_string();
+        assert!(error.contains("already shared"), "{error}");
+        let stored = get_perspective(&handle.uuid).unwrap().persisted.snapshot();
+        assert_eq!(stored.shared_url.as_ref(), Some(won[0]));
+        assert_eq!(
+            stored.neighbourhood.unwrap().data.link_language,
+            won[0].replace("neighbourhood://race-", "race-link-language-")
+        );
+        assert_eq!(
+            stored.state,
+            PerspectiveState::NeighbourhoodCreationInitiated
+        );
         crate::perspectives::remove_perspective(&handle.uuid).await;
     }
 
