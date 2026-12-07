@@ -1,6 +1,6 @@
 [package]
 name = "ad4m-executor"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.26"
 edition = "2021"
 authors = ["Nicolas Luck <nicolas.luck@coasys.org>"]
 description = "Runtime implementation of AD4M as library - https://ad4m.dev"
@@ -39,7 +39,7 @@ generate_snapshot = []  # Feature flag for snapshot generation mode
 
 [dependencies]
 # Literal (literal: URLs); its own crate because ad4m-client does not build for wasm32.
-ad4m-literal = { path = "../ad4m-literal", version="0.13.1-staging.24" }
+ad4m-literal = { path = "../ad4m-literal", version="0.13.1-staging.26" }
 arc-swap = "1.9.2"
 url = "2.3.1"
 urlencoding = "2.1"
@@ -255,7 +255,7 @@ sodoken = "=0.1.0"
 scryer-prolog = { version = "0.10", git = "https://github.com/coasys/scryer-prolog", branch = "ad4m" }
 # scryer-prolog = { path = "../../scryer-prolog", features = ["multi_thread"] }
 
-ad4m-client = { path = "../rust-client", version="0.13.1-staging.25" }
+ad4m-client = { path = "../rust-client", version="0.13.1-staging.26" }
 reqwest = { version = "0.11.20", features = ["json", "native-tls", "blocking", "stream", "multipart"] }
 # reqwest 0.11's DNS `Name` (the identity resolver's public-address-only `dns_resolver`).
 hyper_014 = { package = "hyper", version = "0.14.21", default-features = false, features = ["tcp", "client"] }
