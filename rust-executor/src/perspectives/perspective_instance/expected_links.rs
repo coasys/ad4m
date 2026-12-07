@@ -2,13 +2,13 @@
 //! a write that read a record checks, under `persist_lock`, that the record is still what it
 //! read, so a write that landed in between is not overwritten.
 
-use super::PerspectiveInstance;
-use crate::agent::{create_signed_expression, AgentContext};
+use super::{PerspectiveInstance, TimestampedBatch};
+use crate::agent::{create_signed_expression_anchored, did_for_context, AgentContext};
 use crate::types::{
     DecoratedLinkExpression, DecoratedPerspectiveDiff, LinkExpression, LinkStatus, PerspectiveDiff,
 };
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::PoisonError;
@@ -56,6 +56,100 @@ impl PerspectiveInstance {
         })
     }
 
+    /// Note that a replacing command staged into `batch_id` read `links` from `source` along
+    /// `predicate`, for [`Self::expected_by_batch`]. Every distinct read of a pair is kept: a
+    /// decision made on a later read (the batch saw the store change under it) is covered at
+    /// the commit as much as the first. A read identical to one held adds nothing. No batch, or
+    /// one that is not open, records nothing.
+    pub(crate) async fn record_read(
+        &self,
+        batch_id: &Option<String>,
+        source: &str,
+        predicate: &Option<String>,
+        links: &[DecoratedLinkExpression],
+    ) {
+        let (Some(batch_id), Some(predicate)) = (batch_id, predicate) else {
+            return;
+        };
+        let mut batches = self.batch_store.write().await;
+        let Some(batch) = batches.get_mut(batch_id) else {
+            return;
+        };
+        let mut links: Vec<HeldLink> = links
+            .iter()
+            .map(|l| (l.author.clone(), l.timestamp.clone(), l.data.target.clone()))
+            .collect();
+        links.sort();
+        if batch
+            .reads
+            .iter()
+            .any(|e| e.source == source && &e.predicate == predicate && e.links == links)
+        {
+            return;
+        }
+        batch.reads.push(ExpectedLinks {
+            source: source.to_string(),
+            predicate: predicate.clone(),
+            links,
+        });
+    }
+
+    /// What `batch_uuid` expects of the store when it commits, for [`Self::commit_batch_if`]:
+    ///
+    /// - what its replacing commands read (a setter on an empty property read nothing, and
+    ///   expects nothing to appear), and
+    /// - for each `(source, predicate)` it removes from that no such read covers (a member
+    ///   removed by id), what the store holds now. A removal that is not held any more
+    ///   (another write took it since this batch read it) is [`LinksChanged`] at once.
+    ///
+    /// `None` when the batch is not open.
+    pub(crate) async fn expected_by_batch(
+        &self,
+        batch_uuid: &str,
+    ) -> Result<Option<Vec<ExpectedLinks>>, AnyError> {
+        let (mut expected, removals): (Vec<ExpectedLinks>, Vec<LinkExpression>) = {
+            let batches = self.batch_store.read().await;
+            let Some(batch) = batches.get(batch_uuid) else {
+                return Ok(None);
+            };
+            let removals = batch
+                .diff
+                .removals
+                .iter()
+                .cloned()
+                .chain(batch.updates.iter().map(|(old, _)| old.clone()))
+                .collect();
+            (batch.reads.clone(), removals)
+        };
+        for removal in removals {
+            let Some(predicate) = removal.data.predicate.as_deref() else {
+                continue;
+            };
+            let held = (
+                removal.author.clone(),
+                removal.timestamp.clone(),
+                removal.data.target.clone(),
+            );
+            // A pair the batch read: the removal must be in each read of it.
+            let reads: Vec<usize> = expected
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.source == removal.data.source && e.predicate == predicate)
+                .map(|(position, _)| position)
+                .collect();
+            if reads.is_empty() {
+                let read = self.expect_links(&removal.data.source, predicate)?;
+                if !read.links.contains(&held) {
+                    return Err(LinksChanged.into());
+                }
+                expected.push(read);
+            } else if reads.iter().any(|&p| !expected[p].links.contains(&held)) {
+                return Err(LinksChanged.into());
+            }
+        }
+        Ok(Some(expected))
+    }
+
     fn links_held(&self, source: &str, predicate: &str) -> Result<Vec<HeldLink>, AnyError> {
         let mut links: Vec<HeldLink> = self
             .sparql_store
@@ -89,12 +183,14 @@ impl PerspectiveInstance {
         //log::info!("🔄 BATCH COMMIT: Starting batch commit for batch_uuid: {}", batch_uuid);
         //let batch_retrieval_start = std::time::Instant::now();
 
-        // Get the diff without holding lock during the entire operation
-        let diff = {
+        // Take the batch out of the store without holding the lock for the commit
+        let TimestampedBatch {
+            mut diff, updates, ..
+        } = {
             let mut batch_store = self.batch_store.write().await;
 
             match batch_store.remove(&batch_uuid) {
-                Some(batch) => batch.diff,
+                Some(batch) => batch,
                 None => return Err(anyhow!("No batch found with given UUID")),
             }
         };
@@ -112,77 +208,86 @@ impl PerspectiveInstance {
             )?;
         }
 
-        //log::info!("🔄 BATCH COMMIT: Retrieved batch diff in {:?} - {} additions, {} removals",
-        //    batch_retrieval_start.elapsed(), diff.additions.len(), diff.removals.len());
-
-        //let processing_start = std::time::Instant::now();
-        let mut shared_diff = DecoratedPerspectiveDiff {
-            additions: Vec::new(),
-            removals: Vec::new(),
-        };
-        let mut local_diff = DecoratedPerspectiveDiff {
-            additions: Vec::new(),
-            removals: Vec::new(),
-        };
+        // An update whose halves are both still staged commits as an update.
+        // Later work in the batch may have dropped one half; then the other
+        // stays a plain addition or removal.
+        let updates: Vec<(LinkExpression, LinkExpression)> = updates
+            .into_iter()
+            .filter_map(|(old, new)| {
+                let removed = diff.removals.iter().position(|l| *l == old)?;
+                let added = diff.additions.iter().position(|l| *l == new)?;
+                diff.removals.remove(removed);
+                diff.additions.remove(added);
+                Some((old, new))
+            })
+            .collect();
 
         let mut persist_diff = PerspectiveDiff::empty();
+        // Only Shared links reach the link language.
+        let mut shared_diff = PerspectiveDiff::empty();
+        // Additions and removals, published as ADDED / REMOVED.
+        let mut published = DecoratedPerspectiveDiff {
+            additions: Vec::new(),
+            removals: Vec::new(),
+        };
 
-        // Process additions
+        let anchor = crate::identity::anchor_for(&did_for_context(context)?);
         for link in diff.additions {
             let status = link.status.unwrap_or(LinkStatus::Shared);
-            let signed_expr = create_signed_expression(link.data.normalize(), context)?;
+            let signed_expr =
+                create_signed_expression_anchored(link.data.normalize(), context, anchor)?;
             let mut stored = LinkExpression::from(signed_expr);
             stored.status = Some(status.clone());
             persist_diff.additions.push(stored.clone());
-            let decorated = DecoratedLinkExpression::from((stored, status.clone()));
-
-            match status {
-                LinkStatus::Shared => shared_diff.additions.push(decorated),
-                LinkStatus::Local => local_diff.additions.push(decorated),
+            if status == LinkStatus::Shared {
+                shared_diff.additions.push(stored.clone());
             }
+            published
+                .additions
+                .push(DecoratedLinkExpression::from((stored, status)));
         }
 
-        // Process removals
         for link in diff.removals {
             let status = link.status.clone().unwrap_or(LinkStatus::Shared);
             persist_diff.removals.push(link.clone());
-            let decorated = DecoratedLinkExpression::from((link, status.clone()));
-            match status {
-                LinkStatus::Shared => shared_diff.removals.push(decorated),
-                LinkStatus::Local => local_diff.removals.push(decorated),
+            if status == LinkStatus::Shared {
+                shared_diff.removals.push(link.clone());
             }
+            published
+                .removals
+                .push(DecoratedLinkExpression::from((link, status)));
         }
 
-        //log::info!("🔄 BATCH COMMIT: Link processing took {:?} - shared: {} add/{} rem, local: {} add/{} rem",
-        //    processing_start.elapsed(),
-        //    shared_diff.additions.len(), shared_diff.removals.len(),
-        //    local_diff.additions.len(), local_diff.removals.len());
+        // Both halves of an update carry the stored status `update_link` gave them.
+        let mut combined_diff = published.clone();
+        let mut updated = Vec::new();
+        for (old, new) in updates {
+            let status = new.status.clone().unwrap_or_default();
+            persist_diff.removals.push(old.clone());
+            persist_diff.additions.push(new.clone());
+            if status == LinkStatus::Shared {
+                shared_diff.removals.push(old.clone());
+                shared_diff.additions.push(new.clone());
+            }
+            let old = DecoratedLinkExpression::from((old, status.clone()));
+            let new = DecoratedLinkExpression::from((new, status));
+            combined_diff.removals.push(old.clone());
+            combined_diff.additions.push(new.clone());
+            updated.push((old, new));
+        }
 
         // The shared changes go to the link language, if there is one.
         let shared_changed = !shared_diff.additions.is_empty() || !shared_diff.removals.is_empty();
         let link_language_diff = if shared_changed && self.has_link_language().await {
-            Some(PerspectiveDiff {
-                additions: shared_diff
-                    .additions
-                    .iter()
-                    .map(|l| l.clone().into())
-                    .collect(),
-                removals: shared_diff
-                    .removals
-                    .iter()
-                    .map(|l| l.clone().into())
-                    .collect(),
-            })
+            Some(shared_diff)
         } else {
             None
         };
 
-        // Create combined diff for prolog update, SPARQL store update, and return value
-        let mut combined_diff = DecoratedPerspectiveDiff {
-            additions: [shared_diff.additions.clone(), local_diff.additions.clone()].concat(),
-            removals: [shared_diff.removals.clone(), local_diff.removals.clone()].concat(),
-        };
         let changed = !combined_diff.additions.is_empty() || !combined_diff.removals.is_empty();
+        // The store judges each link from the key map without I/O: fill it for the
+        // signers first, before taking `persist_lock`.
+        let _signers = crate::identity::prepare_link_signers(&persist_diff.additions).await;
 
         {
             let _persisting = self
@@ -194,17 +299,28 @@ impl PerspectiveInstance {
                     return Err(LinksChanged.into());
                 }
             }
-            // Commit to link language (SPARQL store is updated right after).
+            // The SPARQL store must be updated first so any subscription re-checks
+            // triggered by update_prolog_engines() see the committed batch state.
+            if changed {
+                let effects = self.write_link_diff(&persist_diff, true)?;
+                effects.fold_into(&mut combined_diff);
+                effects.fold_into(&mut published);
+                // The reply and the link-added event carry the judgement the
+                // store wrote; `prepare_link_signers` ran above.
+                combined_diff.additions =
+                    self.stored_judgements(std::mem::take(&mut combined_diff.additions));
+                published.additions =
+                    self.stored_judgements(std::mem::take(&mut published.additions));
+                // The same for the new half of each link-updated event.
+                for (_, new) in &mut updated {
+                    *new = self.stored_judgements(vec![new.clone()]).remove(0);
+                }
+            }
+            // Commit to link language, only once the store has taken the diff.
             // Tombstone removals stay out of this diff: they are this replica's
             // store effect only.
             if let Some(diff) = &link_language_diff {
                 self.spawn_commit_and_handle_error(diff);
-            }
-            // The SPARQL store must be updated first so any subscription re-checks
-            // triggered by update_prolog_engines() see the committed batch state.
-            if changed {
-                self.write_link_diff(&persist_diff)?
-                    .fold_into(&mut combined_diff);
             }
         }
 
@@ -213,15 +329,14 @@ impl PerspectiveInstance {
             // Queue the Prolog fact update and the notification + live-query checks
             self.update_prolog_engines(combined_diff.clone()).await;
 
-            // Publish link-added/-removed/-updated to WS subscribers.
-            // The single-mutation paths (add_link / link_mutations /
-            // diff_from_link_language) publish their diff synchronously before
-            // spawning the prolog update, and spawn_prolog_facts_update
-            // deliberately skips publishing to avoid double-delivery on those
-            // paths. commit_batch never went through that publish step, so
-            // batched diffs were never reaching WS subscribers — that's what
-            // this call restores.
-            self.pubsub_publish_diff(&combined_diff).await;
+            // Publish link-added/-removed/-updated to WS subscribers. The
+            // single-mutation paths publish their own diff, and
+            // record_write deliberately does not (no double
+            // delivery there), so a batch must publish here or its links never
+            // reach WS subscribers. Updates go out as `link-updated`, not as a
+            // removal plus an addition.
+            self.pubsub_publish_diff(&published).await;
+            self.publish_link_updates(&updated).await;
         }
 
         //log::info!("🔄 BATCH COMMIT: Total batch commit took {:?}", commit_start.elapsed());

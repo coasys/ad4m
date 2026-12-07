@@ -464,11 +464,14 @@ impl TestLanguageLanguage {
         crate::test_utils::test_languages_directory();
 
         let controller = LanguageController::global_instance();
-        let (template_address, _) = controller
-            .save_language_bundle(TEMPLATE_SOURCE, None)
+        let template_address = crate::content_hash::content_hash(TEMPLATE_SOURCE);
+        controller
+            .save_language_bundle(&template_address, TEMPLATE_SOURCE, None)
             .unwrap();
-        let (address, bundle_path) = controller
-            .save_language_bundle(&in_memory_language_language(&template_address), None)
+        let ll_bundle = in_memory_language_language(&template_address);
+        let address = crate::content_hash::content_hash(&ll_bundle);
+        let bundle_path = controller
+            .save_language_bundle(&address, &ll_bundle, None)
             .unwrap();
         controller
             .load_language(bundle_path, false)
@@ -569,6 +572,44 @@ async fn apply_template_publishes_as_the_calling_session() {
             users_copy["address"].as_str().unwrap(),
             operators_copy["address"].as_str().unwrap(),
         ])
+        .await;
+}
+
+/// `language.applyTemplateLocal` templates on this machine only: the templated
+/// language saves and loads, but nothing reaches the language language — the
+/// template data may hold a secret (an Acorn project passphrase).
+#[tokio::test]
+async fn apply_template_local_publishes_nothing() {
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let languages = TestLanguageLanguage::install().await;
+
+    let local = call(
+        "language.applyTemplateLocal",
+        json!({
+            "sourceLanguageHash": languages.template_address,
+            "templateData": json!({ "uid": "secret words" }).to_string(),
+        }),
+        operator_session(),
+    )
+    .await
+    .expect("the operator may template a language locally");
+
+    // A publish would have put the templated meta in the language language;
+    // language.meta reads exactly that store and must miss.
+    let meta = call(
+        "language.meta",
+        json!({ "address": local["address"] }),
+        operator_session(),
+    )
+    .await;
+    assert!(
+        meta.is_err(),
+        "the local template must not be published: {meta:?}"
+    );
+
+    languages
+        .uninstall(&[local["address"].as_str().unwrap()])
         .await;
 }
 

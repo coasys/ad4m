@@ -14,7 +14,7 @@ async fn plant_receipt(
     f: &mut Fixture,
     receipt: &crate::perspectives::flow_instance::receipt::FlowReceipt,
 ) {
-    let body = ad4m_client::literal::Literal::from_json(
+    let body = ad4m_literal::Literal::from_json(
         serde_json::to_value(receipt).expect("receipt serialises"),
     )
     .to_url()
@@ -226,6 +226,137 @@ async fn a_forged_receipt_in_the_graph_neither_lists_nor_passes_the_filter() {
     assert!(
         matches!(verdict, ReceiptVerdict::OutputsNotCommitted { .. }),
         "got: {verdict}"
+    );
+}
+
+/// A `producedByFlow` query holds a run slot while it reads each output back
+/// through its class. With one slot that inner read must run inside the slot
+/// already held, not wait for another: the query answers, and the slot frees.
+///
+/// Red if the inner read goes back through the scheduled runner (deadlock).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_produced_by_query_reads_its_outputs_inside_its_own_slot() {
+    let mut f = seed_satisfied_fixture(None).await;
+    let instance = f.instance_uri.clone();
+    propose_flow_transition(
+        &mut f.perspective,
+        &instance,
+        "scoped",
+        &[task_ref(TASK)],
+        None,
+        &f.ctx,
+    )
+    .await
+    .expect("propose");
+    crate::perspectives::flow_instance::produced::mint_flow_receipt(
+        &mut f.perspective,
+        &instance,
+        &f.ctx,
+    )
+    .await
+    .expect("mint");
+
+    let slots = crate::perspectives::perspective_instance::hold_all_but(1);
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tasks_produced_by(
+            &f,
+            serde_json::json!({ "where": { "producedByFlow": { "flow": f.flow_uri } } }),
+        ),
+    )
+    .await;
+    drop(slots);
+    let (ids, total) = read.expect("the query finished with one slot");
+    assert_eq!(ids, vec![TASK.to_string()]);
+    assert_eq!(total, 1);
+}
+
+/// An abandoned `producedByFlow` run — its last caller gone, or its deadline
+/// passed — must not keep scanning a receipt index nobody waits on: the
+/// catalogue read, the index read and each entry's body checks all run under
+/// the run's own stop, so the read ends with the stop's error and frees the
+/// slot instead of finishing the scan and never reaches the verifier.
+///
+/// Red if the loaders still read under `EvalStop::none()` (`get_links`): the
+/// cancelled call then answers the outputs as usual, and the memo counts a
+/// verification.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_produced_by_read_ends_with_the_stop_error_and_verifies_nothing() {
+    use crate::perspectives::flow_instance::produced::{
+        flow_valid_outputs_reading, load_flow_receipts,
+    };
+    use crate::perspectives::sparql_store::EvalStop;
+
+    let mut f = seed_satisfied_fixture(None).await;
+    mint_honest_task_receipt(&mut f).await;
+    let memo = f.perspective.receipt_verdict_memo.clone();
+    let before = memo.verifications();
+
+    let err = load_flow_receipts(&EvalStop::cancelled(), &f.perspective, &f.flow_uri)
+        .await
+        .expect_err("the receipt scan ends at the stop");
+    assert!(
+        err.to_string().contains("query cancelled"),
+        "the stop's own error — got: {err:#}"
+    );
+
+    let err = flow_valid_outputs_reading(
+        &EvalStop::cancelled(),
+        &f.perspective,
+        &f.perspective,
+        &f.flow_uri,
+        None,
+    )
+    .await
+    .expect_err("a stopped run does not answer valid outputs");
+    assert!(
+        err.to_string().contains("query cancelled"),
+        "the stop's own error — got: {err:#}"
+    );
+    assert_eq!(
+        memo.verifications(),
+        before,
+        "no receipt is verified under a fired stop"
+    );
+}
+
+/// A run cancelled **during** receipt verification stops verifying at once:
+/// it does not finish the loop while holding its blocking slot, and it
+/// answers the stop error, never the receipts verified so far. Four honest
+/// receipts; the stop fires right after the first verification, so exactly
+/// one is verified.
+///
+/// Red when `verified_outputs` ignores the stop: all four are verified and
+/// the partial list reaches the caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cancelled_mid_verification_stops_verifying_and_errors() {
+    use crate::perspectives::flow_instance::produced::flow_valid_outputs_reading;
+    use crate::perspectives::sparql_store::EvalStop;
+
+    const N: usize = 4;
+    let mut f = seed_satisfied_fixture(None).await;
+    for i in 0..N {
+        let task = format!("ad4m://task/cancelled-{i}");
+        f.seed_task(&task, &format!("Cancelled {i}")).await;
+        let receipt = fixture_minted_receipt(&f, &format!("run-{i}"), &task).await;
+        plant_receipt(&mut f, &receipt).await;
+    }
+    let memo = f.perspective.receipt_verdict_memo.clone();
+    let before = memo.verifications();
+
+    let stop = EvalStop::none();
+    memo.cancel_after_next_verification(stop.clone());
+    let err = flow_valid_outputs_reading(&stop, &f.perspective, &f.perspective, &f.flow_uri, None)
+        .await
+        .expect_err("a run cancelled mid-verification does not answer a partial list");
+    assert!(
+        err.to_string().contains("query cancelled"),
+        "the stop's own error - got: {err:#}"
+    );
+    assert_eq!(
+        memo.verifications() - before,
+        1,
+        "verification ended at the stop: one receipt verified, not all {N}"
     );
 }
 
@@ -653,11 +784,9 @@ pub(super) async fn mint_honest_task_receipt(
 
 /// `receipt`'s body as any member would write it under its node.
 fn receipt_body(receipt: &crate::perspectives::flow_instance::receipt::FlowReceipt) -> String {
-    ad4m_client::literal::Literal::from_json(
-        serde_json::to_value(receipt).expect("receipt serialises"),
-    )
-    .to_url()
-    .expect("literal url")
+    ad4m_literal::Literal::from_json(serde_json::to_value(receipt).expect("receipt serialises"))
+        .to_url()
+        .expect("literal url")
 }
 
 /// A receipt of the fixture's flow minted from fixture-signed material
@@ -672,15 +801,42 @@ async fn fixture_minted_receipt(
     nonce: &str,
     task: &str,
 ) -> crate::perspectives::flow_instance::receipt::FlowReceipt {
+    fixture_receipt_signed_by(f, nonce, task, "alice").await
+}
+
+/// [`fixture_minted_receipt`] proposed and signed by the persona `signer`.
+async fn fixture_receipt_signed_by(
+    f: &Fixture,
+    nonce: &str,
+    task: &str,
+    signer: &str,
+) -> crate::perspectives::flow_instance::receipt::FlowReceipt {
+    use crate::perspectives::flow_instance::test_support::{did_of, signed_link, T1};
+    fixture_receipt_with(f, nonce, task, did_of(signer), |uri, predicate, target| {
+        signed_link(uri, predicate, target, signer, true, None, T1)
+    })
+    .await
+}
+
+/// [`fixture_minted_receipt`] proposed by `proposer`, each link signed by
+/// `sign(proposal uri, predicate, target)`.
+async fn fixture_receipt_with(
+    f: &Fixture,
+    nonce: &str,
+    task: &str,
+    proposer: &str,
+    sign: impl Fn(&str, &str, &str) -> crate::types::DecoratedLinkExpression,
+) -> crate::perspectives::flow_instance::receipt::FlowReceipt {
     use crate::perspectives::flow_instance::atom::{
         proposal_uri, EVIDENCE_HASHES_PREDICATE, FLOW_INSTANCE_PREDICATE, FROM_STATE_PREDICATE,
         OUTPUTS_HASH_PREDICATE, OUTPUT_PREDICATE, PROPOSAL_NONCE_PREDICATE, PROPOSER_PREDICATE,
     };
     use crate::perspectives::flow_instance::receipt::FlowReceipt;
-    use crate::perspectives::flow_instance::test_support::{did_of, signed_link, T1};
     use crate::perspectives::flow_instance::ProposalLinks;
 
-    let flows = load_shacl_flows(&f.perspective).await.expect("flows");
+    let flows = load_shacl_flows(&EvalStop::none(), &f.perspective)
+        .await
+        .expect("flows");
     let flow = &flows[&f.flow_uri];
     let outputs = f.task_outputs(&[task.to_string()]).await;
     assert_eq!(
@@ -691,7 +847,6 @@ async fn fixture_minted_receipt(
     let committed = outputs_hash(&outputs);
     let seal = crate::perspectives::flow_evaluator::evidence_hash(&[], &[]);
     let instance_uri = format!("ad4m://flow/instance/honest-{nonce}");
-    let proposer = did_of("alice");
     let uri = proposal_uri(
         &instance_uri,
         "identified",
@@ -701,9 +856,7 @@ async fn fixture_minted_receipt(
         proposer,
         nonce,
     );
-    let signed = |predicate: &str, target: &str| {
-        signed_link(&uri, predicate, target, "alice", true, None, T1)
-    };
+    let signed = |predicate: &str, target: &str| sign(&uri, predicate, target);
     let links = vec![
         signed(PROPOSER_PREDICATE, proposer),
         signed(FLOW_INSTANCE_PREDICATE, &instance_uri),
@@ -752,7 +905,7 @@ async fn two_hundred_and_fifty_seven_honest_receipts_all_load() {
     }
     expected.sort();
 
-    let receipts = load_flow_receipts(&f.perspective, &flow)
+    let receipts = load_flow_receipts(&EvalStop::none(), &f.perspective, &flow)
         .await
         .expect("257 honest receipts are honest use, not a flood");
     assert_eq!(receipts.len(), N, "every honest receipt loads");
@@ -894,7 +1047,7 @@ async fn a_flood_of_junk_index_entries_is_skipped_and_the_genuine_receipt_still_
         .await
         .expect("plant the flood");
 
-    let receipts = load_flow_receipts(&f.perspective, &flow)
+    let receipts = load_flow_receipts(&EvalStop::none(), &f.perspective, &flow)
         .await
         .expect("junk is skipped, never refused");
     assert_eq!(
@@ -947,7 +1100,7 @@ async fn a_body_over_the_receipt_size_cap_is_skipped_and_the_honest_receipt_besi
     );
     plant_receipt(&mut f, &bulky).await;
 
-    let receipts = load_flow_receipts(&f.perspective, &flow)
+    let receipts = load_flow_receipts(&EvalStop::none(), &f.perspective, &flow)
         .await
         .expect("an oversize body is skipped, never refused");
     assert_eq!(
@@ -1034,4 +1187,360 @@ async fn the_perspectives_memo_saves_re_verification_and_follows_the_dna() {
         .await
         .expect("valid outputs");
     assert_eq!(memo.verifications(), before + 2);
+}
+
+/// A person's log whose device `d1` signs a receipt for the fixture's flow,
+/// with a resolver on a fake store that serves the log — the setup of the
+/// receipt-read prepare tests. The cache feeds the executor's global key
+/// map, as the production `KelCache::open` does, so what the prepare fills
+/// is what the verifier reads.
+struct DeviceSigned {
+    log: crate::identity::cache::tests::TestLog,
+    cache: std::sync::Arc<crate::identity::cache::KelCache>,
+    store: std::sync::Arc<crate::identity::cache::tests::FakeStore>,
+    resolver: std::sync::Arc<crate::identity::resolver::Resolver>,
+    receipt: crate::perspectives::flow_instance::receipt::FlowReceipt,
+    _dir: tempfile::TempDir,
+}
+
+impl DeviceSigned {
+    async fn new(f: &mut Fixture, seed: u8, task: &str) -> Self {
+        use crate::identity::cache::tests::{accept_signed, store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache};
+        use crate::identity::resolver::Resolver;
+        use crate::perspectives::flow_instance::test_support::device_link;
+        use ad4m_identity_core::build::Signer;
+        use std::sync::Arc;
+
+        let log = TestLog::new(seed);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            KelCache::open(
+                dir.path().join("ad4m_db.sqlite"),
+                vec![store_key().multikey()],
+            )
+            .unwrap(),
+        );
+        accept_signed(&cache, &log.events).await;
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
+        let resolver = Arc::new(Resolver::new(cache.clone(), backend, None, false));
+        let now = chrono::Utc::now().timestamp() as u64;
+        global_key_map().note_confirmed(&log.scid(), now);
+        cache.note_refreshed(&log.scid(), now);
+
+        f.seed_task(task, "Delivered by a device").await;
+        let proposer = format!("did:key:{}", log.device.key());
+        let device = log.device.clone();
+        let receipt = fixture_receipt_with(f, "device-run", task, &proposer, |uri, p, t| {
+            device_link(
+                uri,
+                p,
+                t,
+                &device,
+                0,
+                crate::perspectives::flow_instance::test_support::T1,
+            )
+        })
+        .await;
+        Self {
+            log,
+            cache,
+            store,
+            resolver,
+            receipt,
+            _dir: dir,
+        }
+    }
+
+    /// The store last confirmed the signer's head, and this replica last
+    /// read its log, longer ago than the admission window: a carried link is
+    /// `cantCheck` until a prepare refreshes the log.
+    fn age_past_the_window(&self) {
+        use crate::identity::resolver::ADMIT_FRESHNESS;
+        let stale = chrono::Utc::now().timestamp() as u64 - ADMIT_FRESHNESS - 10;
+        crate::identity::cache::global_key_map().note_confirmed(&self.log.scid(), stale);
+        self.cache.note_refreshed(&self.log.scid(), stale);
+    }
+}
+
+impl Drop for DeviceSigned {
+    fn drop(&mut self) {
+        crate::identity::cache::global_key_map().forget(&self.log.scid());
+    }
+}
+
+/// Data's P3 on #1597, point 1: `verify_flow_receipt` refreshes the carried
+/// signers' logs before it judges them. An honest receipt signed by a
+/// person's device verifies after the signer's head aged past the admission
+/// window, because the entry point's prepare reads the log again; the store
+/// answers, so nothing about the receipt is in doubt.
+///
+/// Red with `prepare_carried_signers` removed from `verify_flow_receipt`:
+/// the stale head leaves every carried link `cantCheck`, so the honest
+/// receipt stays undecided. The resolver stands in for the started identity
+/// module's (`with_test_resolver`); before `init`, the prepare does nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_flow_receipt_refreshes_the_carried_signers_before_it_judges() {
+    use crate::perspectives::flow_instance::produced::verify_flow_receipt;
+    use std::sync::atomic::Ordering;
+
+    let mut f = seed_satisfied_fixture(None).await;
+    let signed = DeviceSigned::new(&mut f, 140, "ad4m://task/by-device").await;
+    signed.age_past_the_window();
+    let reads = signed.store.log_calls.load(Ordering::SeqCst);
+
+    let verdict = crate::identity::with_test_resolver(
+        signed.resolver.clone(),
+        verify_flow_receipt(&f.perspective, &signed.receipt),
+    )
+    .await
+    .expect("verify");
+    assert!(
+        verdict.is_verified(),
+        "the entry point refreshes the stale signer and the honest receipt verifies: {verdict}"
+    );
+    assert!(
+        signed.store.log_calls.load(Ordering::SeqCst) > reads,
+        "the signer's log was read again"
+    );
+}
+
+/// A `producedByFlow` run cancelled while its signer preparation waits on a
+/// store that never answers ends at the stop, with the stop's error, and
+/// frees the query slot it held: the preparation is not a stretch of the run
+/// the stop cannot reach.
+///
+/// Red while `prepare_receipt_signers` ignores the stop: the run waits for
+/// the stalled log read, the timeout fires, and the slot stays held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cancelled_while_signers_are_prepared_ends_and_frees_its_slot() {
+    use crate::perspectives::flow_instance::produced::flow_valid_outputs_reading;
+    use crate::perspectives::sparql_store::EvalGate;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let mut f = seed_satisfied_fixture(None).await;
+    let signed = DeviceSigned::new(&mut f, 143, "ad4m://task/prepare-stalls").await;
+    plant_receipt(&mut f, &signed.receipt).await;
+    signed.age_past_the_window();
+    // The refresh's first log read enters and never leaves.
+    let entered = Arc::new(Notify::new());
+    *signed.store.pause_store.lock().unwrap() = Some((entered.clone(), Arc::new(Notify::new())));
+
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut gate = EvalGate::request(std::time::Duration::from_secs(60), None);
+    gate.hold_slot(slots.clone().acquire_owned().await.unwrap());
+    let stop = gate.stop();
+    let canceller = async {
+        entered.notified().await;
+        stop.cancel();
+    };
+    let run = crate::identity::with_test_resolver(
+        signed.resolver.clone(),
+        flow_valid_outputs_reading(&stop, &f.perspective, &f.perspective, &f.flow_uri, None),
+    );
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(run, canceller)
+    })
+    .await
+    .expect("the run ends at the stop, not when the stalled read does");
+    let err = result.expect_err("a stopped run answers no outputs");
+    assert!(
+        err.to_string().contains("query cancelled"),
+        "the stop's own error - got: {err:#}"
+    );
+    drop(stop);
+    drop(gate);
+    assert_eq!(slots.available_permits(), 1, "the run's slot is free");
+}
+
+/// Data's P3 on #1597, point 2: a read prepares the carried signers of all
+/// its receipts in one call, so `DISCOVERY_PER_BATCH` caps the key-index
+/// lookups of the read, not of each receipt. `DISCOVERY_PER_BATCH + 6`
+/// receipts, each signed by a `did:key` no log lists: the first read asks
+/// about one batch, and its receipts verify; the other six wait (`cantCheck`,
+/// not memoised) and the next read asks about them only.
+///
+/// Red while `flow_valid_outputs` prepares receipt by receipt: each call
+/// gets its own cap, so the first read asks about all `N` signers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_asks_the_key_index_about_one_batch_of_signers_across_its_receipts() {
+    use crate::identity::cache::tests::{store_key, FakeStore};
+    use crate::identity::cache::KelCache;
+    use crate::identity::resolver::{Resolver, DISCOVERY_PER_BATCH};
+    use crate::perspectives::flow_instance::produced::flow_valid_outputs;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    const N: usize = DISCOVERY_PER_BATCH + 6;
+    let mut f = seed_satisfied_fixture(None).await;
+    let flow = f.flow_uri.clone();
+    for i in 0..N {
+        let task = format!("ad4m://task/fresh-signer-{i:03}");
+        f.seed_task(&task, &format!("Fresh {i}")).await;
+        // A persona per receipt: a fresh `did:key`, unknown to the key map.
+        let signer = format!("fresh-signer-{}-{i}", std::process::id());
+        let receipt = fixture_receipt_signed_by(&f, &format!("fresh-{i:03}"), &task, &signer).await;
+        plant_receipt(&mut f, &receipt).await;
+    }
+    // A cache on a scratch file that feeds the executor's global key map,
+    // which the verifier reads.
+    let dir = tempfile::tempdir().unwrap();
+    let cache = KelCache::open(
+        dir.path().join("ad4m_db.sqlite"),
+        vec![store_key().multikey()],
+    )
+    .unwrap();
+    let store = Arc::new(FakeStore::new(vec![]));
+    let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
+    let resolver = Arc::new(Resolver::new(Arc::new(cache), backend, None, false));
+    let read = || {
+        crate::identity::with_test_resolver(
+            resolver.clone(),
+            flow_valid_outputs(&f.perspective, &flow, None),
+        )
+    };
+
+    let first = read().await.expect("valid outputs");
+    assert_eq!(
+        store.key_owner_calls.load(Ordering::SeqCst),
+        DISCOVERY_PER_BATCH,
+        "one read asks about one batch of new signers, whatever the receipt count"
+    );
+    assert_eq!(
+        first.len(),
+        DISCOVERY_PER_BATCH,
+        "the asked signers' receipts verify"
+    );
+
+    let second = read().await.expect("valid outputs");
+    assert_eq!(
+        store.key_owner_calls.load(Ordering::SeqCst),
+        N,
+        "the next read asks about the six left, and about no signer it already knows"
+    );
+    assert_eq!(
+        second.len(),
+        N,
+        "every receipt verifies once its signer was asked about"
+    );
+}
+
+/// Data's P3 on #1597, point 2: a receipt the perspective's memo already
+/// holds as settled is not prepared again. Its verdict is final under the
+/// memo key, so refreshing its signers' logs could change nothing the read
+/// returns. The device-signed receipt verifies on the first read; then its
+/// signer's head ages past the window, and the second read still lists the
+/// output, from the memo, without reading the signer's log again.
+///
+/// Red while every read prepares every receipt: the second read refreshes
+/// the stale log once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receipt_the_memo_holds_as_settled_is_not_prepared_again() {
+    use crate::perspectives::flow_instance::produced::flow_valid_outputs;
+    use std::sync::atomic::Ordering;
+
+    let mut f = seed_satisfied_fixture(None).await;
+    let signed = DeviceSigned::new(&mut f, 141, "ad4m://task/memo-settled").await;
+    plant_receipt(&mut f, &signed.receipt).await;
+    let flow = f.flow_uri.clone();
+    let read = || {
+        crate::identity::with_test_resolver(
+            signed.resolver.clone(),
+            flow_valid_outputs(&f.perspective, &flow, None),
+        )
+    };
+
+    let first = read().await.expect("valid outputs");
+    assert_eq!(first.len(), 1, "the device-signed receipt verifies");
+
+    signed.age_past_the_window();
+    let reads = signed.store.log_calls.load(Ordering::SeqCst);
+    let second = read().await.expect("valid outputs");
+    assert_eq!(second, first, "the memo still answers for the settled run");
+    assert_eq!(
+        signed.store.log_calls.load(Ordering::SeqCst),
+        reads,
+        "a settled receipt's signers are not refreshed again"
+    );
+}
+
+/// Lal's P3 on #1597: a receipt the prepare step skips because the memo
+/// answers it keeps that answer for the whole read, even when the fold
+/// evicts it from the bounded LRU before reaching it.
+///
+/// The schedule, on a memo of capacity 1 (full after the first read): the
+/// device-signed receipt R verifies and is the one entry; its signer's head
+/// ages past the window. A new receipt N, signed by another signer and
+/// sorting before R (receipts load in URI order), is planted. The second read
+/// skips R at the prepare step (memoised) and prepares N; the fold verifies N
+/// first and `put`s it, which evicts R; then reaches R.
+///
+/// Red while the prepare step only peeks: R misses, re-verifies with its
+/// signer's head stale and not refreshed, reads `cantCheck`, and its output
+/// drops from the read. Green with the answer held: R answers as the prepare
+/// step saw it, and its signer's log is still not read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memoised_receipt_evicted_by_an_earlier_miss_still_answers_for_the_read() {
+    use crate::perspectives::flow_instance::produced::flow_valid_outputs;
+    use crate::perspectives::flow_instance::verify::memo::VerdictMemo;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let mut f = seed_satisfied_fixture(None).await;
+    f.perspective.receipt_verdict_memo = Arc::new(VerdictMemo::with_capacity(1));
+    let signed = DeviceSigned::new(&mut f, 142, "ad4m://task/memo-evicted").await;
+    plant_receipt(&mut f, &signed.receipt).await;
+    let held_uri = signed.receipt.uri().expect("uri");
+    let flow = f.flow_uri.clone();
+
+    let first = crate::identity::with_test_resolver(
+        signed.resolver.clone(),
+        flow_valid_outputs(&f.perspective, &flow, None),
+    )
+    .await
+    .expect("valid outputs");
+    assert_eq!(first.len(), 1, "the device-signed receipt verifies");
+
+    // N: an honest receipt by another signer whose URI sorts before R's, so
+    // the fold reaches it first.
+    f.seed_task("ad4m://task/evicts-early", "Settled first in the read")
+        .await;
+    let mut early = None;
+    for i in 0..64 {
+        let receipt =
+            fixture_minted_receipt(&f, &format!("evicts-early-{i}"), "ad4m://task/evicts-early")
+                .await;
+        if receipt.uri().expect("uri") < held_uri {
+            early = Some(receipt);
+            break;
+        }
+    }
+    let early = early.expect("a receipt URI sorting before the held one");
+    plant_receipt(&mut f, &early).await;
+
+    signed.age_past_the_window();
+    let reads = signed.store.log_calls.load(Ordering::SeqCst);
+    let second = crate::identity::with_test_resolver(
+        signed.resolver.clone(),
+        flow_valid_outputs(&f.perspective, &flow, None),
+    )
+    .await
+    .expect("valid outputs");
+
+    let ids: Vec<&str> = second.iter().map(|v| v.output.id.as_str()).collect();
+    assert!(
+        ids.contains(&"ad4m://task/evicts-early"),
+        "precondition: the earlier receipt verifies and is memoised, got {ids:?}"
+    );
+    assert!(
+        ids.contains(&"ad4m://task/memo-evicted"),
+        "the receipt the prepare step skipped still answers after the earlier one evicted it, got {ids:?}"
+    );
+    assert_eq!(
+        signed.store.log_calls.load(Ordering::SeqCst),
+        reads,
+        "a held receipt's signers are still not refreshed"
+    );
 }

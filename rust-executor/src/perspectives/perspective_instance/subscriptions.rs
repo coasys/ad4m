@@ -4,7 +4,7 @@
 //! A child module of `perspective_instance` so it can reach the private
 //! subscription registry without widening its visibility.
 
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
 use futures::future::BoxFuture;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -138,7 +138,7 @@ impl PerspectiveInstance {
         payload.insert("revision".into(), json!(revision));
         let main = || did_for_context(&AgentContext::main_agent()).ok();
         let subscriber = subscriber.or_else(main);
-        let audience = super::super::event_recipients(&*self.persisted.lock().await)
+        let audience = super::super::event_recipients(&self.persisted.snapshot())
             .into_iter()
             .filter(|owner| Some(owner) == subscriber.as_ref())
             .collect();
@@ -149,6 +149,17 @@ impl PerspectiveInstance {
         )
         .for_connection(connection_id);
         get_global_pubsub().await.publish_event(event);
+    }
+
+    /// The subscriber of each live subscription (a managed agent's DID; `None` for the main
+    /// agent), for the gauges of `GET /metrics`.
+    pub(crate) async fn subscription_subscribers(&self) -> Vec<Option<String>> {
+        self.subscribed_queries
+            .lock()
+            .await
+            .values()
+            .map(|q| q.subscriber.clone())
+            .collect()
     }
 
     /// End one subscription that `connection_id` opened. `false` when there
@@ -283,6 +294,7 @@ struct UnregisterOnDrop {
     id: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for UnregisterOnDrop {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
@@ -300,6 +312,23 @@ impl Drop for UnregisterOnDrop {
     }
 }
 
+/// The web executor's (wasm32) drop: the same, with the task on `crate::rt` (there is no
+/// tokio runtime to ask for).
+#[cfg(target_arch = "wasm32")]
+impl Drop for UnregisterOnDrop {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else { return };
+        if let Ok(mut queries) = self.queries.try_lock() {
+            queries.remove(&id);
+            return;
+        }
+        let queries = self.queries.clone();
+        crate::rt::spawn(async move {
+            queries.lock().await.remove(&id);
+        });
+    }
+}
+
 /// What one re-check of a subscription evaluates. Subscriptions with the same
 /// key get the same result, whoever subscribed: a re-check pass runs each key
 /// once and hands its result to all of them (`check_subscribed_queries`).
@@ -313,13 +342,81 @@ pub(super) fn evaluation_key(
     }
 }
 
-/// Test hook: how many evaluations re-check passes ran, per perspective.
+/// Test hook: how many evaluations re-check passes ran, per perspective, and a
+/// gate that holds each of them where it starts.
 #[cfg(test)]
 pub(super) mod evaluations {
     use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex};
+    use std::time::Duration;
 
     static EVALUATIONS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+    static GATES: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> = LazyLock::new(Default::default);
+
+    /// How long a held evaluation waits for its gate to open before it goes on
+    /// (the gate then reports it): a test that never opens it still ends.
+    const HOLD_LIMIT: Duration = Duration::from_secs(30);
+
+    /// Holds every evaluation of one perspective, on the thread that runs it,
+    /// until `open` is called. A test learns that evaluations are in progress
+    /// at the same time from `arrivals`, with no clock.
+    #[derive(Default)]
+    pub(in crate::perspectives) struct Gate {
+        arrived: AtomicUsize,
+        gave_up: AtomicBool,
+        opened: Mutex<bool>,
+        opened_changed: Condvar,
+        arrival: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        /// Hold the evaluations of `perspective_uuid` until the gate opens.
+        pub(in crate::perspectives) fn install(perspective_uuid: &str) -> Arc<Gate> {
+            let gate = Arc::new(Gate::default());
+            GATES
+                .lock()
+                .unwrap()
+                .insert(perspective_uuid.to_string(), gate.clone());
+            gate
+        }
+
+        fn hold(&self) {
+            self.arrived.fetch_add(1, Ordering::AcqRel);
+            self.arrival.notify_waiters();
+            let opened = self.opened.lock().unwrap();
+            let (_opened, timeout) = self
+                .opened_changed
+                .wait_timeout_while(opened, HOLD_LIMIT, |opened| !*opened)
+                .unwrap();
+            if timeout.timed_out() {
+                self.gave_up.store(true, Ordering::Release);
+            }
+        }
+
+        /// Resolve once `n` evaluations are held at once.
+        pub(in crate::perspectives) async fn arrivals(&self, n: usize) {
+            loop {
+                let arrival = self.arrival.notified();
+                tokio::pin!(arrival);
+                arrival.as_mut().enable();
+                if self.arrived.load(Ordering::Acquire) >= n {
+                    return;
+                }
+                arrival.await;
+            }
+        }
+
+        pub(in crate::perspectives) fn open(&self) {
+            *self.opened.lock().unwrap() = true;
+            self.opened_changed.notify_all();
+        }
+
+        /// Whether a held evaluation waited out `HOLD_LIMIT` with the gate shut.
+        pub(in crate::perspectives) fn gave_up(&self) -> bool {
+            self.gave_up.load(Ordering::Acquire)
+        }
+    }
 
     pub(in crate::perspectives) fn note(perspective_uuid: &str) {
         *EVALUATIONS
@@ -327,6 +424,10 @@ pub(super) mod evaluations {
             .unwrap()
             .entry(perspective_uuid.to_string())
             .or_default() += 1;
+        let gate = GATES.lock().unwrap().get(perspective_uuid).cloned();
+        if let Some(gate) = gate {
+            gate.hold();
+        }
     }
 
     pub(in crate::perspectives) fn count(perspective_uuid: &str) -> usize {
@@ -346,7 +447,7 @@ const MAX_CONCURRENT_RECHECKS: usize = 8;
 /// at most [`MAX_CONCURRENT_RECHECKS`]. A perspective can hold many
 /// subscriptions, each perspective runs its own passes, and each running
 /// re-check holds a thread of the blocking pool the executor shares.
-fn recheck_concurrency() -> usize {
+pub(super) fn recheck_concurrency() -> usize {
     std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_CONCURRENT_RECHECKS)
@@ -369,6 +470,7 @@ pub(super) static RECHECK_SLOTS: LazyLock<Arc<Semaphore>> =
 /// A re-check is spawned only once it holds a permit, so all passes of all
 /// perspectives together run at most `slots`' permits of re-checks; one
 /// that panics is logged and yields nothing.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn run_rechecks<T: Send + 'static>(
     checks: Vec<BoxFuture<'static, T>>,
     slots: &Arc<Semaphore>,
@@ -382,11 +484,7 @@ pub(super) async fn run_rechecks<T: Send + 'static>(
             .acquire_owned()
             .await
             .expect("the re-check semaphore is never closed");
-        let runtime = runtime.clone();
-        running.spawn_blocking(move || {
-            let _permit = permit;
-            runtime.block_on(check)
-        });
+        running.spawn_blocking(blocking_check(runtime.clone(), permit, check));
     }
     while let Some(joined) = running.join_next().await {
         match joined {
@@ -395,6 +493,37 @@ pub(super) async fn run_rechecks<T: Send + 'static>(
         }
     }
     outputs
+}
+
+/// The web executor's (wasm32) `run_rechecks`: one thread and no blocking pool, so the
+/// re-checks run here, one after another, each holding a permit of `slots` while it runs
+/// (the slots are shared with every other perspective's passes, as on native).
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn run_rechecks<T: Send + 'static>(
+    checks: Vec<BoxFuture<'static, T>>,
+    slots: &Arc<Semaphore>,
+) -> Vec<T> {
+    let mut outputs = Vec::with_capacity(checks.len());
+    for check in checks {
+        // `acquire` fails only on a closed semaphore, and this one is never closed.
+        let _permit = slots.acquire().await;
+        outputs.push(check.await);
+    }
+    outputs
+}
+
+/// One check as the closure a blocking-pool thread runs: it drives `check` on
+/// `runtime` and holds `permit` until the check ends.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn blocking_check<T: Send + 'static>(
+    runtime: tokio::runtime::Handle,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    check: BoxFuture<'static, T>,
+) -> impl FnOnce() -> T + Send + 'static {
+    move || {
+        let _permit = permit;
+        runtime.block_on(check)
+    }
 }
 
 #[cfg(test)]
@@ -807,7 +936,7 @@ mod tests {
         );
         // The client cancels (or its connection closes) while the first
         // result is still being computed: the call future is dropped (#1595).
-        let never = std::future::pending::<Result<String, deno_core::error::AnyError>>();
+        let never = std::future::pending::<Result<String, anyhow::Error>>();
         let opening = p.open_subscription("s".into(), query, never);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), opening)

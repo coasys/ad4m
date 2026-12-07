@@ -140,7 +140,7 @@ fn masters_never_appear_and_a_rotate_changes_no_method() {
 }
 
 #[test]
-fn a_rotate_that_revokes_drops_the_keys_from_its_seq() {
+fn a_rotate_that_unlinks_drops_the_keys_from_its_seq() {
     let mut log = revoked_log();
     log.rotate(&["d1"], false); // seq 4
     assert_eq!(method_ids(&doc(&log, Some(4)).0), ["#d3"]);
@@ -272,10 +272,7 @@ const SPEC: &str = include_str!(concat!(
 
 #[test]
 fn the_context_file_defines_every_extension_term_under_the_context_url() {
-    assert_eq!(
-        COASYS_CONTEXT,
-        "https://id.coasys.org/ns/did-scid-coasys/v1"
-    );
+    assert_eq!(COASYS_CONTEXT, "https://coasys.id/ns/did-scid-coasys/v1");
     let file: Value = serde_json::from_str(CONTEXT_FILE).unwrap();
     let context = &file["@context"];
     assert_eq!(context["@version"], json!(1.1));

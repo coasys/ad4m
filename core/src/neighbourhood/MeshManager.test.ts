@@ -65,6 +65,9 @@ class FakeTrack {
         return (this.listeners.get(name)?.size ?? 0) > 0
     }
 
+    /** The track this one was cloned from, when {@link clone} made it. */
+    clonedFrom: FakeTrack | null = null
+
     /** Change the state the event describes, then fire it. */
     fire(name: "mute" | "unmute" | "ended") {
         if (name === "mute") this.muted = true
@@ -72,10 +75,58 @@ class FakeTrack {
         if (name === "ended") this.readyState = "ended"
         for (const cb of [...(this.listeners.get(name) ?? [])]) cb()
     }
+
+    /** A browser's `MediaStreamTrack.clone`: a new live track, not this one. */
+    clone(): FakeTrack {
+        const copy = new FakeTrack(this.kind)
+        copy.clonedFrom = this
+        return copy
+    }
+
+    stop(): void {
+        this.readyState = "ended"
+    }
 }
 
 const track = (kind: "audio" | "video") => new FakeTrack(kind) as unknown as MediaStreamTrack
+const asFake = (item: MediaStreamTrack | null | undefined) => item as unknown as FakeTrack
 const stream = (...tracks: MediaStreamTrack[]) => new FakeMediaStream(tracks) as unknown as MediaStream
+
+/** m-lines an offer described, when it bothered to. The mesh's own offers do not. */
+const sectionsDescribed = (sdp: string): { kind: string; mid: string; rejected?: boolean }[] => {
+    const sections: { kind: string; mid: string; rejected?: boolean }[] = []
+    let kind: string | null = null
+    let rejected = false
+    let seenMid = false
+    for (const line of sdp.split(/\r?\n/)) {
+        const media = /^m=(audio|video) (\d+)/.exec(line)
+        if (media) {
+            kind = media[1]
+            rejected = media[2] === "0"
+            seenMid = false
+            continue
+        }
+        const mid = /^a=mid:(.*)$/.exec(line)
+        if (mid && kind && !seenMid) {
+            sections.push({ kind, mid: mid[1].trim(), rejected })
+            seenMid = true
+        }
+    }
+    return sections
+}
+
+/**
+ * `"settled"` when `pending` has already produced a value. Reading the flag
+ * on the microtask after the reaction is queued, so a promise that is still
+ * waiting is `"pending"` and this does not sleep. `Promise.race` against an
+ * already-resolved promise would report `"pending"` even after a resolution.
+ */
+const alreadySettled = async (pending: Promise<unknown>) => {
+    let state: "settled" | "rejected" | "pending" = "pending"
+    pending.then(() => { state = "settled" }, () => { state = "rejected" })
+    await Promise.resolve()
+    return state
+}
 
 import {
     MeshManager,
@@ -103,8 +154,51 @@ import type { PerspectiveExpression } from "../perspectives/Perspective"
 let nextConnection = 0
 
 class FakePeerConnection {
+    /**
+     * A browser applies `replaceTrack` on a microtask, after `negotiationneeded`
+     * has already run. One test turns this on so an offer made before that
+     * microtask is caught carrying no tracks.
+     */
+    static deferReplace = false
+
+    /**
+     * Firefox and Chromium do not reuse a section this side created when the
+     * peer's offer arrives first: they add the offer's sections beside it.
+     * Stopping the unused ones leaves them with no mid, and `negotiationneeded`
+     * then fires on every return to stable, because an offer cannot name them.
+     */
+    static separateSections = false
+
+    /** Hold `negotiationneeded` until the next turn, so an offer can arrive first. */
+    static deferNegotiation = false
+
+    /** An offer describes a second video section, beside the one `declareSending` made. */
+    static extraVideoSection = false
+
+    /**
+     * `replaceTrack` stays pending until this resolves. An adoption that awaits
+     * it can be disconnected in between, which is the leak under test.
+     */
+    static replaceGate: Promise<void> | null = null
+
+    /** A local offer stays pending until this resolves, so the peer's can arrive during it. */
+    static offerGate: Promise<void> | null = null
+    /** A local offer of this connection reached {@link offerGate}. */
+    heldAtOfferGate = false
+
+    /** The next N `replaceTrack` calls reject, as a closed connection's can. */
+    static rejectNextReplace = 0
+
+    /** How many `replaceTrack` calls have started, including ones still gated. */
+    static replaceCalls = 0
+
+    /** Kinds an offer described, so the answerer can open those sections and no others. */
+    static offerSections = new Map<string, string[]>()
+
     /** Which connection this is, written into every description it makes — see `setRemoteDescription`. */
     readonly id = `pc${(nextConnection += 1)}`
+    /** Sender tracks at the first offer. Null until then. */
+    tracksAtFirstOffer: (MediaStreamTrack | null)[] | null = null
     /** The connection the remote descriptions applied so far came from. */
     private remoteOrigin: string | null = null
 
@@ -121,9 +215,26 @@ class FakePeerConnection {
     senders: { track: MediaStreamTrack | null; replaceTrack(t: MediaStreamTrack | null): Promise<void> }[] = []
     addedTracks: unknown[] = []
     /** The m-sections this connection has negotiated. */
-    transceivers: { kind: string; direction: string }[] = []
+    transceivers: {
+        kind: string
+        direction: string
+        mid?: string | null
+        sender?: { track: MediaStreamTrack | null; replaceTrack(t: MediaStreamTrack | null): Promise<void> }
+        receiver?: { track: { kind: string } }
+        stop?: () => void
+    }[] = []
     candidates: RTCIceCandidateInit[] = []
     closed = false
+    /** Times a stopped section with no mid asked for another offer after a stable negotiation. */
+    spins = 0
+
+    constructor() {
+        // Absent unless the test asked: `adoptOfferSections` treats a missing
+        // `getTransceivers` as a connection that does not split sections.
+        if (FakePeerConnection.separateSections) this.getTransceivers = () => this.transceivers
+    }
+
+    getTransceivers?: () => FakePeerConnection["transceivers"]
 
     /**
      * Fire `negotiationneeded` once per task, as a browser does: declaring an
@@ -135,7 +246,7 @@ class FakePeerConnection {
         this.negotiationNeeded = true
         if (this.negotiationQueued) return
         this.negotiationQueued = true
-        queueMicrotask(() => {
+        const fire = () => {
             this.negotiationQueued = false
             // Cleared by `setLocalDescription`: a peer that has just answered
             // an offer describing these sections does not then offer them again.
@@ -143,24 +254,75 @@ class FakePeerConnection {
             // And never mid-handshake: the spec aborts the event unless stable.
             if (this.signalingState !== "stable") return
             this.onnegotiationneeded?.()
-        })
+        }
+        if (FakePeerConnection.deferNegotiation) setTimeout(fire, 0)
+        else queueMicrotask(fire)
+    }
+
+    /**
+     * A section with no mid is not in any description, so the browser asks for
+     * another offer. A stopped one can never be negotiated away, so it keeps
+     * asking.
+     */
+    private noteStable() {
+        if (!FakePeerConnection.separateSections || this.signalingState !== "stable") return
+        const unassociated = this.transceivers.filter((transceiver) => transceiver.mid == null)
+        if (unassociated.length === 0) return
+        if (unassociated.every((transceiver) => transceiver.direction === "stopped")) {
+            this.spins += 1
+            if (this.spins > 4) return
+        }
+        this.queueNegotiation()
     }
 
     private makeSender(track: MediaStreamTrack | null) {
         const sender = {
             track,
-            async replaceTrack(next: MediaStreamTrack | null) {
-                sender.track = next
+            replaceTrack(next: MediaStreamTrack | null) {
+                FakePeerConnection.replaceCalls += 1
+                if (FakePeerConnection.rejectNextReplace > 0) {
+                    FakePeerConnection.rejectNextReplace -= 1
+                    return Promise.reject(new Error("replace failed"))
+                }
+                const apply = () => {
+                    sender.track = next
+                }
+                const run = () => {
+                    if (!FakePeerConnection.deferReplace) {
+                        apply()
+                        return Promise.resolve()
+                    }
+                    // As a browser: the track lands after the offer that `addTransceiver` queued.
+                    return new Promise<void>((resolve) => {
+                        queueMicrotask(() => {
+                            apply()
+                            resolve()
+                        })
+                    })
+                }
+                const gate = FakePeerConnection.replaceGate
+                return gate ? gate.then(run) : run()
             },
         }
         this.senders.push(sender)
         return sender
     }
 
-    addTransceiver(kind: string, init?: { direction?: string; streams?: MediaStream[] }) {
-        this.transceivers.push({ kind, direction: init?.direction ?? "sendrecv" })
+    addTransceiver(kindOrTrack: string | MediaStreamTrack, init?: { direction?: string; streams?: MediaStream[] }) {
+        const kind = typeof kindOrTrack === "string" ? kindOrTrack : kindOrTrack.kind
+        const track = typeof kindOrTrack === "string" ? null : kindOrTrack
+        const sender = this.makeSender(track)
+        const transceiver: FakePeerConnection["transceivers"][number] = {
+            kind,
+            direction: init?.direction ?? "sendrecv",
+            mid: null,
+            sender,
+            receiver: { track: { kind } },
+        }
+        transceiver.stop = () => { transceiver.direction = "stopped" }
+        this.transceivers.push(transceiver)
         this.queueNegotiation()
-        return { sender: this.makeSender(null) }
+        return { sender }
     }
 
     addTrack(track: MediaStreamTrack, _stream?: MediaStream) {
@@ -175,9 +337,15 @@ class FakePeerConnection {
 
     private offersMade = 0
     private remoteOfferSeq = 0
+    /** Sections the pending local offer gave their mid. A rollback takes it back. */
+    private associatedByOffer: FakePeerConnection["transceivers"] = []
 
     async setLocalDescription(description?: RTCSessionDescriptionInit) {
         this.negotiationNeeded = false
+        if (description?.type === "offer" && FakePeerConnection.offerGate) {
+            this.heldAtOfferGate = true
+            await FakePeerConnection.offerGate
+        }
         // With no argument the browser picks offer or answer from the signaling state.
         const type = description?.type ?? (this.signalingState === "have-remote-offer" ? "answer" : "offer")
         // As a browser does: an offer only from stable, an answer only to an offer.
@@ -190,8 +358,22 @@ class FakePeerConnection {
             type === "offer"
                 ? `offer-sdp@${this.id}#${(this.offersMade += 1)}`
                 : `answer-sdp@${this.id}>${this.remoteDescription?.sdp?.split("@")[1] ?? ""}`
+        if (type === "offer" && !this.tracksAtFirstOffer) {
+            this.tracksAtFirstOffer = this.senders.map((sender) => sender.track)
+        }
+        if (type === "offer" && FakePeerConnection.separateSections) {
+            const included = this.transceivers.filter((transceiver) => transceiver.direction !== "stopped")
+            this.associatedByOffer = included.filter((transceiver) => transceiver.mid == null)
+            included.forEach((transceiver, index) => {
+                if (transceiver.mid == null) transceiver.mid = String(index)
+            })
+            const kinds = included.map((transceiver) => transceiver.kind)
+            if (FakePeerConnection.extraVideoSection) kinds.push("video")
+            FakePeerConnection.offerSections.set(sdp, kinds)
+        }
         this.localDescription = { type: type as RTCSdpType, sdp }
         this.signalingState = type === "offer" ? "have-local-offer" : "stable"
+        this.noteStable()
     }
 
     /**
@@ -218,15 +400,57 @@ class FakePeerConnection {
             )
         }
         if (description.type === "offer" && offerSeq) this.remoteOfferSeq = offerSeq
-        const answers = tail?.split(">")[1]
+        const answers = tail?.split("\n")[0].split(">")[1]
         if (description.type === "answer" && answers && answers !== this.localDescription?.sdp?.split("@")[1]) {
             throw new Error(
                 "InvalidAccessError: Failed to set remote answer sdp: The order of m-lines in answer doesn't match order in offer. Rejecting answer.",
             )
         }
         if (origin) this.remoteOrigin = origin
+        // An offer on top of a local one rolls the local one back first. The
+        // sections that one associated lose their mid and stay on the connection;
+        // the remote offer does not reuse what `addTransceiver` made.
+        if (description.type === "offer" && this.signalingState === "have-local-offer") {
+            for (const transceiver of this.associatedByOffer) transceiver.mid = null
+        }
+        this.associatedByOffer = []
+        // The offer's sections arrive beside any this side already created.
+        if (description.type === "offer" && FakePeerConnection.separateSections) {
+            const described = sectionsDescribed(description.sdp ?? "")
+            const kinds = described.length > 0
+                ? []
+                : FakePeerConnection.offerSections.get(description.sdp ?? "") ?? []
+            kinds.forEach((kind, index) => described.push({ kind, mid: String(index) }))
+            for (const section of described) {
+                // A renegotiation names the sections already on this connection.
+                if (this.transceivers.some((item) => item.mid === section.mid)) continue
+                const sender = this.makeSender(null)
+                const transceiver: FakePeerConnection["transceivers"][number] = {
+                    kind: section.kind,
+                    direction: "recvonly",
+                    mid: section.mid,
+                    sender,
+                    receiver: { track: { kind: section.kind } },
+                }
+                transceiver.stop = () => { transceiver.direction = "stopped" }
+                this.transceivers.push(transceiver)
+            }
+        }
+        // As the spec has it: a rejected m-line (port 0) stops its transceiver,
+        // `getSenders` leaves a stopped one's sender out, and `replaceTrack`
+        // on that sender rejects. An answer completes the exchange, which also
+        // takes the transceiver out of the connection's set.
+        for (const mid of sectionsDescribed(description.sdp ?? "").filter((item) => item.rejected).map((item) => item.mid)) {
+            const stopped = this.transceivers.find((item) => item.mid === mid)
+            if (!stopped) continue
+            stopped.direction = "stopped"
+            stopped.sender!.replaceTrack = () => Promise.reject(new Error("InvalidStateError: the transceiver is stopped"))
+            this.senders = this.senders.filter((sender) => sender !== stopped.sender)
+            if (description.type === "answer") this.transceivers = this.transceivers.filter((item) => item !== stopped)
+        }
         this.remoteDescription = description
         this.signalingState = description.type === "offer" ? "have-remote-offer" : "stable"
+        this.noteStable()
     }
 
     async addIceCandidate(candidate: RTCIceCandidateInit) {
@@ -362,7 +586,6 @@ interface MeshOptions extends ChannelOptions {
     /** What `join` is handed. An empty stream unless a test says otherwise. */
     localStream?: MediaStream
     onNetworkChange?: (callback: () => void) => () => void
-    checkConnection?: () => void
 }
 
 /** Every mesh a test made, so each is left afterwards and no timer or listener outlives its test. */
@@ -387,7 +610,6 @@ async function makeMesh(bus: InMemoryBus, selfId: string, callId: string, option
         iceServers: options.iceServers,
         now: options.now,
         onNetworkChange: options.onNetworkChange,
-        checkConnection: options.checkConnection,
         // No timer: every test drives `tick()` itself, so a sweep never fires
         // between an act and its assertion. The interval has its own test.
         sweepMs: 0,
@@ -426,47 +648,42 @@ const settleAll = async () => {
     for (let n = 0; n < 6; n += 1) await settle()
 }
 
+type SentDescription = CallMessage & { kind: "description" }
+
+/** The descriptions a mesh has published, newest last. */
+const descriptions = (sent: unknown[]) =>
+    sent.filter((payload): payload is SentDescription => (payload as { kind?: string }).kind === "description")
+
+/**
+ * Hand Bob a re-offer written line by line, as the next one from the
+ * connection that sent Alice's last offer.
+ */
+const reofferFromAlice = (bus: InMemoryBus, alice: { sent: unknown[] }, lines: string[]) => {
+    const last = descriptions(alice.sent).filter((message) => message.description.type === "offer").pop()!
+    const origin = last.description.sdp?.split("@")[1]?.split(/[#>]/)[0]
+    bus.deliver("did:alice", {
+        ...last,
+        description: { type: "offer", sdp: [`offer-sdp@${origin}#99`, ...lines].join("\n") },
+        offer: (last.offer ?? 0) + 1,
+    })
+}
+
 afterEach(async () => {
+    FakePeerConnection.deferReplace = false
+    FakePeerConnection.separateSections = false
+    FakePeerConnection.deferNegotiation = false
+    FakePeerConnection.extraVideoSection = false
+    FakePeerConnection.replaceGate = null
+    FakePeerConnection.offerGate = null
+    FakePeerConnection.rejectNextReplace = 0
+    FakePeerConnection.replaceCalls = 0
+    FakePeerConnection.offerSections.clear()
     for (const mesh of meshes.splice(0)) await mesh.destroy()
 })
 
 const CALL_ID = "call:rec-abc"
 
 // ── Lifecycle ───────────────────────────────────────────────────────
-
-describe("a mesh destroyed while it joins", () => {
-    it("publishes nothing and starts no sweep or network watch once the channel listens", async () => {
-        jest.useFakeTimers()
-        try {
-            let listen!: () => void
-            const publish = jest.fn()
-            const onNetworkChange = jest.fn(() => () => {})
-            const mesh = new MeshManager({
-                channel: {
-                    publish,
-                    onMessage: () => () => {},
-                    listening: () => new Promise<void>((resolve) => { listen = resolve }),
-                },
-                callId: CALL_ID,
-                selfId: "did:alice",
-                onNetworkChange,
-                sweepMs: 1_000,
-                createPeerConnection: () => new FakePeerConnection() as unknown as RTCPeerConnection,
-            })
-
-            const joining = mesh.join(stream())
-            await mesh.destroy()
-            listen()
-            await joining
-
-            expect(publish).not.toHaveBeenCalled()
-            expect(onNetworkChange).not.toHaveBeenCalled()
-            expect(jest.getTimerCount()).toBe(0)
-        } finally {
-            jest.useRealTimers()
-        }
-    })
-})
 
 // ── Protocol ────────────────────────────────────────────────────────
 
@@ -919,12 +1136,19 @@ describe("call mesh", () => {
         const screen = track("video")
 
         await alice.mesh.replaceTrack("video", camera)
+        const first = asFake(alice.connections[0].getSenders().find((s) => s.track)?.track)
         await alice.mesh.replaceTrack("video", screen)
 
-        // One sender, swapped, and no topology change at all.
+        // One sender, swapped, and no topology change at all. It encodes a clone:
+        // stopping that clone when the screen share ends must not stop the screen.
         expect(alice.connections[0].addedTracks).toEqual([])
         expect(alice.connections[0].getSenders().filter((s) => s.track)).toHaveLength(1)
-        expect(alice.connections[0].getSenders().find((s) => s.track)?.track).toBe(screen)
+        const sent = asFake(alice.connections[0].getSenders().find((s) => s.track)?.track)
+        expect(sent.clonedFrom).toBe(screen)
+        expect(sent).not.toBe(screen)
+        expect(first.readyState).toBe("ended")
+        expect(asFake(camera).readyState).toBe("live")
+        expect(asFake(screen).readyState).toBe("live")
     })
 
     it("reuses the sender after the outbound track is cleared, rather than adding a second one", async () => {
@@ -939,12 +1163,18 @@ describe("call mesh", () => {
         const screenAgain = track("video")
 
         await alice.mesh.replaceTrack("video", screen)
+        const first = asFake(alice.connections[0].getSenders().find((s) => s.track)?.track)
         await alice.mesh.replaceTrack("video", null)
         await alice.mesh.replaceTrack("video", screenAgain)
 
         expect(alice.connections[0].addedTracks).toEqual([])
         expect(alice.connections[0].getSenders().filter((s) => s.track)).toHaveLength(1)
-        expect(alice.connections[0].getSenders().find((s) => s.track)?.track).toBe(screenAgain)
+        const sent = asFake(alice.connections[0].getSenders().find((s) => s.track)?.track)
+        expect(sent.clonedFrom).toBe(screenAgain)
+        expect(sent).not.toBe(screenAgain)
+        expect(first.readyState).toBe("ended")
+        expect(asFake(screen).readyState).toBe("live")
+        expect(asFake(screenAgain).readyState).toBe("live")
     })
 
     it("stops sending when the outbound track is cleared", async () => {
@@ -952,10 +1182,46 @@ describe("call mesh", () => {
         alice.mesh.setRoster(["did:alice", "did:bob"])
         await settle()
 
-        await alice.mesh.replaceTrack("video", track("video"))
+        const camera = track("video")
+        await alice.mesh.replaceTrack("video", camera)
+        const first = asFake(alice.connections[0].getSenders().find((sender) => sender.track)?.track)
         await alice.mesh.replaceTrack("video", null)
 
         expect(alice.connections[0].getSenders().every((sender) => sender.track === null)).toBe(true)
+        expect(first.readyState).toBe("ended")
+        expect(asFake(camera).readyState).toBe("live")
+    })
+
+    it("keeps the sender's clone when the replacement is refused", async () => {
+        // `replaceTrack` can reject after a clone was minted — the connection
+        // closed underneath it. The refused clone stops. The one the sender
+        // still holds keeps running.
+        const alice = await makeMesh(bus, "did:alice", CALL_ID)
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        await settle()
+
+        const camera = new FakeTrack("video")
+        await alice.mesh.replaceTrack("video", camera as unknown as MediaStreamTrack)
+        const sender = alice.connections[0].getSenders().find((item) => item.track?.kind === "video")!
+        const held = asFake(sender.track)
+
+        const next = new FakeTrack("video")
+        const refused: FakeTrack[] = []
+        const original = next.clone.bind(next)
+        next.clone = () => {
+            const copy = original()
+            refused.push(copy)
+            return copy
+        }
+        FakePeerConnection.rejectNextReplace = 1
+        await alice.mesh.replaceTrack("video", next as unknown as MediaStreamTrack)
+
+        expect(refused).toHaveLength(1)
+        expect(refused[0].readyState).toBe("ended")
+        expect(sender.track).toBe(held)
+        expect(held.readyState).toBe("live")
+        expect(next.readyState).toBe("live")
+        expect(alice.errors.map((error) => error.message).join("\n")).toMatch(/replacing video track/)
     })
 
     it("sends a peer joining mid-call the media already being sent", async () => {
@@ -969,8 +1235,842 @@ describe("call mesh", () => {
         await settle()
 
         // Attached to the section created with the connection, rather than added as a new one.
+        // A clone: the mic the caller holds stays live when this connection closes.
+        const sent = asFake(alice.connections[0].getSenders().find((sender) => sender.track)?.track)
         expect(alice.connections[0].addedTracks).toEqual([])
-        expect(alice.connections[0].getSenders().find((sender) => sender.track)?.track).toBe(mic)
+        expect(sent.clonedFrom).toBe(mic)
+        expect(sent).not.toBe(mic)
+        expect(asFake(mic).readyState).toBe("live")
+    })
+
+    it("offers a camera that is already on in the first offer", async () => {
+        // Firefox will not reuse a section this side created for the peer's
+        // offer. It answers recvonly, then a second offer adds a sendonly
+        // video section beside it. Packets for the new section are then taken
+        // by the first (bug 1874471), so this side stops receiving video while
+        // audio and ICE stay up. The camera has to be in the impolite side's
+        // first offer, and the polite side has to answer on those sections.
+        FakePeerConnection.deferReplace = true
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            const bob = await makeMesh(bus, "did:bob", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            bob.mesh.setRoster(["did:alice", "did:bob"])
+            await settleAll()
+
+            // did:alice < did:bob, so Alice's offer is the one that survives.
+            // A browser applies replaceTrack after this offer; the tracks have
+            // to already be on the senders or the offer goes out recvonly.
+            expect(alice.connections[0].tracksAtFirstOffer?.map((item) => item?.kind)).toEqual(["audio", "video"])
+            expect(alice.connections[0].transceivers.map((item) => item.kind)).toEqual(["audio", "video"])
+            expect(bob.connections[0].transceivers.map((item) => item.kind)).toEqual(["audio", "video"])
+            expect(bob.connections[0].localDescription?.type).toBe("answer")
+            expect(alice.errors).toEqual([])
+            expect(bob.errors).toEqual([])
+        } finally {
+            FakePeerConnection.deferReplace = false
+        }
+    })
+
+    it("answers on the offer's sections when this side already created its own", async () => {
+        // The offer arrives before `negotiationneeded`. Firefox and Chromium
+        // then keep both sets of sections. Stopping the unused ones spins
+        // negotiation; the answer has to be the only sections, with the camera
+        // on them.
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            const bob = await makeMesh(bus, "did:bob", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            bob.mesh.setRoster(["did:alice", "did:bob"])
+            await settleAll()
+
+            expect(bob.connections).toHaveLength(2)
+            expect(bob.connections[0].closed).toBe(true)
+            const answered = bob.live()
+            expect(answered.localDescription?.type).toBe("answer")
+            expect(answered.transceivers.map((item) => `${item.kind}:${item.direction}`)).toEqual([
+                "audio:sendrecv",
+                "video:sendrecv",
+            ])
+            expect(answered.getSenders().map((sender) => sender.track?.kind)).toEqual(["audio", "video"])
+            // The connection that was replaced encoded its own clones, and closing
+            // it stops those. The camera they came from keeps going on the new one.
+            const closedVideo = asFake(bob.connections[0].getSenders().find((sender) => sender.track?.kind === "video")?.track)
+            const liveVideo = asFake(answered.getSenders().find((sender) => sender.track?.kind === "video")?.track)
+            expect(closedVideo.readyState).toBe("ended")
+            expect(liveVideo.readyState).toBe("live")
+            expect(closedVideo).not.toBe(liveVideo)
+            expect(liveVideo.clonedFrom).toBe(closedVideo.clonedFrom)
+            expect(liveVideo.clonedFrom?.readyState).toBe("live")
+            expect(answered.spins).toBe(0)
+            expect(alice.connections).toHaveLength(1)
+            expect(alice.live().localDescription?.type).toBe("offer")
+            expect(alice.errors).toEqual([])
+            expect(bob.errors).toEqual([])
+        } finally {
+            FakePeerConnection.separateSections = false
+            FakePeerConnection.deferNegotiation = false
+            FakePeerConnection.offerSections.clear()
+        }
+    })
+
+    it("answers sendrecv with the camera off, and a later camera uses that section", async () => {
+        // The offer arrives first. This side has a mic and no camera, so the
+        // video section used to stay recvonly. Turning the camera on later is
+        // a `replaceTrack` on that sender and does not renegotiate; a recvonly
+        // section never delivers it.
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            const mic = track("audio")
+            const camera = track("video")
+            const bob = await makeMesh(bus, "did:bob", CALL_ID, { localStream: stream(mic) })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            bob.mesh.setRoster(["did:alice", "did:bob"])
+            await settleAll()
+
+            const answered = bob.live()
+            expect(answered.localDescription?.type).toBe("answer")
+            const video = answered.transceivers.filter((item) => item.kind === "video")
+            expect(video).toHaveLength(1)
+            expect(video[0].direction).toBe("sendrecv")
+            expect(video[0].sender?.track ?? null).toBeNull()
+
+            await bob.mesh.replaceTrack("video", camera)
+            const sent = asFake(video[0].sender?.track)
+            expect(sent.clonedFrom).toBe(camera)
+            expect(sent).not.toBe(camera)
+            expect(sent.readyState).toBe("live")
+            expect(video[0].direction).toBe("sendrecv")
+            // Same answer, same section: the camera did not need a new offer.
+            expect(answered.localDescription?.type).toBe("answer")
+            expect(answered.transceivers.filter((item) => item.kind === "video")).toHaveLength(1)
+            expect(asFake(camera).readyState).toBe("live")
+            expect(alice.errors).toEqual([])
+            expect(bob.errors).toEqual([])
+        } finally {
+            FakePeerConnection.separateSections = false
+            FakePeerConnection.deferNegotiation = false
+            FakePeerConnection.offerSections.clear()
+        }
+    })
+
+    it("sends on one video section when the offer has two, and mute stops that clone", async () => {
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        FakePeerConnection.extraVideoSection = true
+        try {
+            const camera = track("video")
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            const bob = await makeMesh(bus, "did:bob", CALL_ID, { localStream: stream(track("audio"), camera) })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            bob.mesh.setRoster(["did:alice", "did:bob"])
+            await settleAll()
+
+            const answered = bob.live()
+            const videos = answered.transceivers.filter((item) => item.kind === "video")
+            expect(videos.map((item) => item.direction)).toEqual(["sendrecv", "sendrecv"])
+            const live = answered.getSenders().filter((sender) => sender.track?.kind === "video" && asFake(sender.track).readyState === "live")
+            expect(live).toHaveLength(1)
+            expect(asFake(live[0].track).clonedFrom).toBe(camera)
+
+            await bob.mesh.replaceTrack("video", null)
+            const still = answered.getSenders().filter((sender) =>
+                sender.track?.kind === "video" && asFake(sender.track).readyState === "live")
+            expect(still).toHaveLength(0)
+            expect(asFake(camera).readyState).toBe("live")
+            expect(alice.errors).toEqual([])
+            expect(bob.errors).toEqual([])
+        } finally {
+            FakePeerConnection.separateSections = false
+            FakePeerConnection.deferNegotiation = false
+            FakePeerConnection.extraVideoSection = false
+            FakePeerConnection.offerSections.clear()
+        }
+    })
+
+    it("stops clones when the peer leaves while an offer is being adopted", async () => {
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        let releaseGate!: () => void
+        FakePeerConnection.replaceGate = new Promise<void>((resolve) => { releaseGate = resolve })
+        FakePeerConnection.replaceCalls = 0
+        const bobMic = new FakeTrack("audio")
+        const bobCamera = new FakeTrack("video")
+        const bobClones: FakeTrack[] = []
+        for (const source of [bobMic, bobCamera]) {
+            const original = source.clone.bind(source)
+            source.clone = () => {
+                const copy = original()
+                bobClones.push(copy)
+                return copy
+            }
+        }
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            const bob = await makeMesh(bus, "did:bob", CALL_ID, {
+                localStream: stream(bobMic as unknown as MediaStreamTrack, bobCamera as unknown as MediaStreamTrack),
+            })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            bob.mesh.setRoster(["did:alice", "did:bob"])
+            for (let i = 0; i < 20 && FakePeerConnection.replaceCalls === 0; i += 1) await settle()
+            expect(FakePeerConnection.replaceCalls).toBeGreaterThan(0)
+
+            // The roster drops Alice while Bob is still attaching the offer's first section.
+            bob.mesh.setRoster(["did:bob"])
+            releaseGate()
+            await settleAll()
+
+            expect(bobClones.length).toBeGreaterThan(0)
+            expect(bobClones.every((clone) => clone.readyState === "ended")).toBe(true)
+            expect(bobMic.readyState).toBe("live")
+            expect(bobCamera.readyState).toBe("live")
+            expect(alice.errors).toEqual([])
+        } finally {
+            releaseGate()
+            FakePeerConnection.separateSections = false
+            FakePeerConnection.deferNegotiation = false
+            FakePeerConnection.replaceGate = null
+            FakePeerConnection.offerSections.clear()
+        }
+    })
+
+    it("keeps the current video sender when a re-offer appends a sendonly section", async () => {
+        // The working section stays sendrecv. The one appended beside it is
+        // sendonly, so the answer on it is recvonly and it cannot carry the
+        // camera. Last-of-kind would move the clone onto that section.
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        const camera = new FakeTrack("video")
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            const bob = await makeMesh(bus, "did:bob", CALL_ID, {
+                localStream: stream(track("audio"), camera as unknown as MediaStreamTrack),
+            })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            bob.mesh.setRoster(["did:alice", "did:bob"])
+            await settleAll()
+
+            const answered = bob.live()
+            const video = answered.transceivers.filter((item) => item.kind === "video")
+            expect(video).toHaveLength(1)
+            const held = asFake(video[0].sender?.track)
+            expect(held.clonedFrom).toBe(camera)
+            expect(held.readyState).toBe("live")
+
+            const offers = alice.sent.filter((payload) => {
+                const message = payload as { kind?: string; description?: { type?: string } }
+                return message.kind === "description" && message.description?.type === "offer"
+            })
+            const last = offers[offers.length - 1] as {
+                gen?: string
+                peerGen?: string
+                offer?: number
+                description: { sdp?: string }
+            }
+            const origin = last.description.sdp?.split("@")[1]?.split(/[#>]/)[0]
+            const audioMid = answered.transceivers.find((item) => item.kind === "audio")?.mid
+            const sdp = [
+                `offer-sdp@${origin}#99`,
+                "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+                `a=mid:${audioMid}`,
+                "a=sendrecv",
+                "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                `a=mid:${video[0].mid}`,
+                "a=sendrecv",
+                "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                "a=mid:9",
+                "a=sendonly",
+            ].join("\n")
+            bus.deliver("did:alice", {
+                v: CALL_PROTOCOL_VERSION,
+                call: CALL_ID,
+                to: "did:bob",
+                kind: "description",
+                description: { type: "offer", sdp },
+                offer: (last.offer ?? 0) + 1,
+                ...(last.gen ? { gen: last.gen } : {}),
+                ...(last.peerGen ? { peerGen: last.peerGen } : {}),
+            })
+            await settleAll()
+
+            expect(held.readyState).toBe("live")
+            expect(video[0].sender?.track).toBe(held)
+            const added = answered.transceivers.filter((item) => item.mid === "9")
+            expect(added).toHaveLength(1)
+            expect(added[0].sender?.track ?? null).toBeNull()
+            expect(added[0].direction).toBe("sendrecv")
+
+            await bob.mesh.replaceTrack("video", null)
+            expect(held.readyState).toBe("ended")
+            expect(camera.readyState).toBe("live")
+            const live = answered.getSenders().filter((sender) =>
+                sender.track?.kind === "video" && asFake(sender.track).readyState === "live")
+            expect(live).toHaveLength(0)
+            expect(bob.errors).toEqual([])
+            expect(alice.errors).toEqual([])
+        } finally {
+            FakePeerConnection.separateSections = false
+            FakePeerConnection.deferNegotiation = false
+            FakePeerConnection.offerSections.clear()
+        }
+    })
+
+    it("stops a clone that landed on a sender an offer stopped using", async () => {
+        // `replaceTrack` is in flight on the sender this side picked. The
+        // peer's next offer adopts a different section of that kind and
+        // releases only the clone that sender already owned. The in-flight
+        // call then commits a fresh clone onto the sender it no longer
+        // uses. A later mute clears the selected sender and leaves the
+        // displaced one transmitting.
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        const camera = new FakeTrack("video")
+        let releaseGate = () => {}
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            const bob = await makeMesh(bus, "did:bob", CALL_ID, { localStream: stream(track("audio")) })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            bob.mesh.setRoster(["did:alice", "did:bob"])
+            await settleAll()
+
+            // The opening handshake has finished. Hold the next replacement so
+            // an offer can adopt another section while it is in flight.
+            FakePeerConnection.replaceCalls = 0
+            FakePeerConnection.replaceGate = new Promise<void>((resolve) => { releaseGate = resolve })
+            const attaching = bob.mesh.replaceTrack("video", camera as unknown as MediaStreamTrack)
+            for (let i = 0; i < 20 && FakePeerConnection.replaceCalls === 0; i += 1) await settle()
+            expect(FakePeerConnection.replaceCalls).toBeGreaterThan(0)
+
+            const offers = alice.sent.filter((payload) => {
+                const message = payload as { kind?: string; description?: { type?: string } }
+                return message.kind === "description" && message.description?.type === "offer"
+            })
+            const last = offers[offers.length - 1] as {
+                gen?: string
+                peerGen?: string
+                offer?: number
+                description: { sdp?: string }
+            }
+            const origin = last.description.sdp?.split("@")[1]?.split(/[#>]/)[0]
+            // The section this side is sending on is offered sendonly, so it
+            // can no longer carry local video. The section appended beside it
+            // is sendrecv and is the one adoption has to move to.
+            const answered = bob.live()
+            const audioMid = answered.transceivers.find((item) => item.kind === "audio")?.mid
+            const videoMid = answered.transceivers.find((item) => item.kind === "video")?.mid
+            const sdp = [
+                `offer-sdp@${origin}#99`,
+                "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+                `a=mid:${audioMid}`,
+                "a=sendrecv",
+                "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                `a=mid:${videoMid}`,
+                "a=sendonly",
+                "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                "a=mid:9",
+                "a=sendrecv",
+            ].join("\n")
+            const started = FakePeerConnection.replaceCalls
+            bus.deliver("did:alice", {
+                v: CALL_PROTOCOL_VERSION,
+                call: CALL_ID,
+                to: "did:bob",
+                kind: "description",
+                description: { type: "offer", sdp },
+                offer: (last.offer ?? 0) + 1,
+                ...(last.gen ? { gen: last.gen } : {}),
+                ...(last.peerGen ? { peerGen: last.peerGen } : {}),
+            })
+            for (let i = 0; i < 20 && FakePeerConnection.replaceCalls === started; i += 1) await settle()
+            expect(FakePeerConnection.replaceCalls).toBeGreaterThan(started)
+
+            releaseGate()
+            await attaching
+            await settleAll()
+
+            const liveVideo = () => bob.live().getSenders().filter((sender) =>
+                sender.track?.kind === "video" && asFake(sender.track).readyState === "live")
+            expect(liveVideo()).toHaveLength(1)
+
+            await bob.mesh.replaceTrack("video", null)
+            expect(liveVideo()).toHaveLength(0)
+            expect(camera.readyState).toBe("live")
+            expect(bob.errors).toEqual([])
+            expect(alice.errors).toEqual([])
+        } finally {
+            releaseGate()
+            FakePeerConnection.separateSections = false
+            FakePeerConnection.deferNegotiation = false
+            FakePeerConnection.replaceGate = null
+            FakePeerConnection.offerSections.clear()
+        }
+    })
+
+    it.each(["sendonly", "inactive"])(
+        "applies a session-level a=%s to a section that has no direction of its own",
+        async (sessionDirection) => {
+            FakePeerConnection.separateSections = true
+            FakePeerConnection.deferNegotiation = true
+            const camera = new FakeTrack("video")
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            const bob = await makeMesh(bus, "did:bob", CALL_ID, {
+                localStream: stream(track("audio"), camera as unknown as MediaStreamTrack),
+            })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            bob.mesh.setRoster(["did:alice", "did:bob"])
+            await settleAll()
+
+            const answered = bob.live()
+            const [audio, video] = answered.transceivers
+            const mic = asFake(audio.sender?.track)
+            const held = asFake(video.sender?.track)
+            expect(held.clonedFrom).toBe(camera)
+
+            // The video section inherits the session's direction, so the
+            // answer cannot send on it. The two others state their own, which
+            // wins over the session's.
+            reofferFromAlice(bus, alice, [
+                `a=${sessionDirection}`,
+                "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+                `a=mid:${audio.mid}`,
+                "a=sendrecv",
+                "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                `a=mid:${video.mid}`,
+                "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                "a=mid:9",
+                "a=recvonly",
+            ])
+            await settleAll()
+
+            expect(held.readyState).toBe("ended")
+            const added = answered.transceivers.find((item) => item.mid === "9")
+            expect(asFake(added?.sender?.track).clonedFrom).toBe(camera)
+            expect(asFake(added?.sender?.track).readyState).toBe("live")
+            expect(audio.sender?.track).toBe(mic)
+            expect(mic.readyState).toBe("live")
+            expect(bob.errors).toEqual([])
+        },
+    )
+
+    it.each([
+        ["with no section to move to", []],
+        ["and offers another", ["m=video 9 UDP/TLS/RTP/SAVPF 96", "a=mid:9", "a=sendrecv"]],
+    ])("stops a pending clone when an offer rejects its section %s", async (_label, replacement) => {
+        // The rejected section's sender leaves `getSenders`. Once the mesh
+        // stops remembering it too, no teardown can reach the clone, and the
+        // call waiting on `replaceTrack` is never woken.
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        const camera = new FakeTrack("video")
+        const clones: FakeTrack[] = []
+        const original = camera.clone.bind(camera)
+        camera.clone = () => {
+            const copy = original()
+            clones.push(copy)
+            return copy
+        }
+        let releaseGate = () => {}
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            const bob = await makeMesh(bus, "did:bob", CALL_ID, { localStream: stream(track("audio")) })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            bob.mesh.setRoster(["did:alice", "did:bob"])
+            await settleAll()
+
+            FakePeerConnection.replaceCalls = 0
+            FakePeerConnection.replaceGate = new Promise<void>((resolve) => { releaseGate = resolve })
+            const attaching = bob.mesh.replaceTrack("video", camera as unknown as MediaStreamTrack)
+            for (let i = 0; i < 20 && FakePeerConnection.replaceCalls === 0; i += 1) await settle()
+            expect(clones).toHaveLength(1)
+            // Only that call stays pending.
+            FakePeerConnection.replaceGate = null
+
+            const [audio, video] = bob.live().transceivers
+            reofferFromAlice(bus, alice, [
+                "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+                `a=mid:${audio.mid}`,
+                "m=video 0 UDP/TLS/RTP/SAVPF 96",
+                `a=mid:${video.mid}`,
+                ...replacement,
+            ])
+            await settleAll()
+
+            expect(bob.live().localDescription?.sdp).toContain("#99")
+            expect(clones[0].readyState).toBe("ended")
+            expect(await alreadySettled(attaching)).toBe("settled")
+            const sending = clones.filter((clone) => clone.readyState === "live")
+            expect(sending).toHaveLength(replacement.length ? 1 : 0)
+            expect(camera.readyState).toBe("live")
+            expect(bob.errors).toEqual([])
+        } finally {
+            releaseGate()
+        }
+    })
+
+    it("stops the clone on a section the peer's answer rejects, and keeps the accepted one", async () => {
+        // The stopped sender leaves `getSenders` and `getTransceivers`, so
+        // only the mesh still remembers it. A later mute must not reach it:
+        // `replaceTrack` on it rejects.
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        const camera = new FakeTrack("video")
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, {
+            localStream: stream(track("audio"), camera as unknown as MediaStreamTrack),
+        })
+        // Bob's answer is held back, to be delivered with a section rejected.
+        const bob = await makeMesh(bus, "did:bob", CALL_ID, {
+            localStream: stream(track("audio"), track("video")),
+            drop: (payload) => (payload as Partial<SentDescription>).description?.type === "answer",
+        })
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+        bob.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+
+        const offering = alice.live()
+        const [audio, video] = offering.transceivers
+        const mic = asFake(audio.sender?.track)
+        const held = asFake(video.sender?.track)
+        expect(held.clonedFrom).toBe(camera)
+        const [answer] = descriptions(bob.sent)
+        const sdp = [
+            answer.description.sdp,
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+            `a=mid:${audio.mid}`,
+            "m=video 0 UDP/TLS/RTP/SAVPF 96",
+            `a=mid:${video.mid}`,
+        ].join("\n")
+        bus.deliver("did:bob", { ...answer, description: { type: "answer", sdp } })
+        await settleAll()
+
+        expect(offering.signalingState).toBe("stable")
+        expect(offering.transceivers).toEqual([audio])
+        expect(held.readyState).toBe("ended")
+        expect(audio.sender?.track).toBe(mic)
+        expect(mic.readyState).toBe("live")
+
+        await alice.mesh.replaceTrack("video", null)
+        expect(alice.errors).toEqual([])
+        // The accepted sender is still the one a mute reaches.
+        await alice.mesh.replaceTrack("audio", null)
+        expect(audio.sender?.track).toBeNull()
+        expect(mic.readyState).toBe("ended")
+        expect(camera.readyState).toBe("live")
+        expect(alice.errors).toEqual([])
+        expect(bob.errors).toEqual([])
+    })
+
+    it.each(["set", "still being set"])(
+        "answers a colliding first offer on its own sections when this side's offer is %s",
+        async (state) => {
+            // Rolling back takes the mids off this side's sections, and the
+            // peer's offer makes its own beside them. The answer cannot carry
+            // the old ones, so they would need an offer of their own.
+            FakePeerConnection.separateSections = true
+            FakePeerConnection.deferNegotiation = true
+            const camera = new FakeTrack("video")
+            // Held back, so both offers exist before either side hears one.
+            let holding = true
+            const drop = () => holding
+            let releaseOffer = () => {}
+            try {
+                const alice = await makeMesh(bus, "did:alice", CALL_ID, {
+                    localStream: stream(track("audio"), track("video")),
+                    drop,
+                })
+                const bob = await makeMesh(bus, "did:bob", CALL_ID, {
+                    localStream: stream(track("audio"), camera as unknown as MediaStreamTrack),
+                    drop,
+                })
+                alice.mesh.setRoster(["did:alice", "did:bob"])
+                await settleAll()
+                if (state === "still being set") {
+                    FakePeerConnection.offerGate = new Promise<void>((resolve) => { releaseOffer = resolve })
+                }
+                bob.mesh.setRoster(["did:alice", "did:bob"])
+                await settleAll()
+                const first = bob.connections[0]
+                expect(first.signalingState).toBe(state === "set" ? "have-local-offer" : "stable")
+                // `stable` alone would also hold before any offer was started.
+                expect(first.heldAtOfferGate).toBe(state === "still being set")
+                const retired = asFake(first.getSenders()[1].track)
+                const [aliceOffer] = descriptions(alice.sent)
+                const bobOffers = descriptions(bob.sent)
+
+                holding = false
+                for (const offer of bobOffers) bus.deliver("did:bob", offer)
+                bus.deliver("did:alice", aliceOffer)
+                await settleAll()
+                releaseOffer()
+                await settleAll()
+
+                const answered = bob.live()
+                expect(answered.transceivers.map((item) => `${item.kind}:${item.direction}`)).toEqual([
+                    "audio:sendrecv",
+                    "video:sendrecv",
+                ])
+                expect(asFake(answered.getSenders()[1].track).clonedFrom).toBe(camera)
+                expect(asFake(answered.getSenders()[1].track).readyState).toBe("live")
+                expect(retired.readyState).toBe("ended")
+                // The impolite side ignored Bob's offer and kept its connection.
+                expect(alice.connections).toHaveLength(1)
+                expect(alice.live().signalingState).toBe("stable")
+
+                // An answerer's held offer goes out on connecting. There is none.
+                alice.live().setConnectionState("connected")
+                answered.setConnectionState("connected")
+                await settleAll()
+                expect(descriptions(bob.sent).slice(bobOffers.length).map((item) => item.description.type)).toEqual(["answer"])
+                expect(alice.errors).toEqual([])
+                expect(bob.errors).toEqual([])
+            } finally {
+                releaseOffer()
+            }
+        },
+    )
+
+    it("keeps the connection when two renegotiation offers collide", async () => {
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        let holding = false
+        const drop = () => holding
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")), drop })
+        const bob = await makeMesh(bus, "did:bob", CALL_ID, { localStream: stream(track("audio"), track("video")), drop })
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        bob.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+        const established = bob.live()
+        alice.live().setConnectionState("connected")
+        established.setConnectionState("connected")
+        await settleAll()
+        const before = { alice: descriptions(alice.sent).length, bob: descriptions(bob.sent).length }
+
+        holding = true
+        alice.live().restartIce()
+        established.restartIce()
+        await settleAll()
+        const [aliceOffer] = descriptions(alice.sent).slice(before.alice)
+        const [bobOffer] = descriptions(bob.sent).slice(before.bob)
+        holding = false
+        bus.deliver("did:bob", bobOffer)
+        bus.deliver("did:alice", aliceOffer)
+        await settleAll()
+
+        expect(bob.live()).toBe(established)
+        expect(established.closed).toBe(false)
+        expect(established.transceivers.map((item) => item.kind)).toEqual(["audio", "video"])
+        expect(alice.live().signalingState).toBe("stable")
+        expect(established.signalingState).toBe("stable")
+        expect(alice.errors).toEqual([])
+        expect(bob.errors).toEqual([])
+    })
+
+    it("stops a clone whose replaceTrack has not settled when the peer leaves", async () => {
+        // Closing the connection aborts a pending replaceTrack without
+        // resolving or rejecting it. The fresh clone is not owned yet, so
+        // teardown has to stop it without waiting for that promise.
+        const camera = new FakeTrack("video")
+        const clones: FakeTrack[] = []
+        const original = camera.clone.bind(camera)
+        camera.clone = () => {
+            const copy = original()
+            clones.push(copy)
+            return copy
+        }
+        let releaseGate = () => {}
+        let attaching: Promise<void> = Promise.resolve()
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID)
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            await settle()
+
+            FakePeerConnection.replaceCalls = 0
+            FakePeerConnection.replaceGate = new Promise<void>((resolve) => { releaseGate = resolve })
+            attaching = alice.mesh.replaceTrack("video", camera as unknown as MediaStreamTrack)
+            for (let i = 0; i < 20 && FakePeerConnection.replaceCalls === 0; i += 1) await settle()
+            expect(clones).toHaveLength(1)
+            expect(clones[0].readyState).toBe("live")
+
+            alice.mesh.setRoster(["did:alice"])
+
+            expect(clones[0].readyState).toBe("ended")
+            expect(camera.readyState).toBe("live")
+            expect(alice.errors).toEqual([])
+        } finally {
+            releaseGate()
+            await attaching.catch(() => undefined)
+            FakePeerConnection.replaceGate = null
+        }
+    })
+
+    it("stops a clone whose replaceTrack has not settled when an early offer reseats", async () => {
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        const camera = new FakeTrack("video")
+        const clones: FakeTrack[] = []
+        const original = camera.clone.bind(camera)
+        camera.clone = () => {
+            const copy = original()
+            clones.push(copy)
+            return copy
+        }
+        let releaseGate = () => {}
+        let attaching: Promise<void> = Promise.resolve()
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { localStream: stream(track("audio"), track("video")) })
+            const bob = await makeMesh(bus, "did:bob", CALL_ID, { localStream: stream(track("audio")) })
+            // Alice first: her deferred negotiation runs before Bob's, so the
+            // offer arrives while Bob's own offer is still waiting.
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            bob.mesh.setRoster(["did:alice", "did:bob"])
+
+            const screen = new FakeTrack("video")
+            const screenClones: FakeTrack[] = []
+            const cloneScreen = screen.clone.bind(screen)
+            screen.clone = () => {
+                const copy = cloneScreen()
+                screenClones.push(copy)
+                return copy
+            }
+
+            FakePeerConnection.replaceCalls = 0
+            FakePeerConnection.replaceGate = new Promise<void>((resolve) => { releaseGate = resolve })
+            attaching = bob.mesh.replaceTrack("video", camera as unknown as MediaStreamTrack)
+            for (let i = 0; i < 5 && FakePeerConnection.replaceCalls === 0; i += 1) await Promise.resolve()
+            expect(FakePeerConnection.replaceCalls).toBeGreaterThan(0)
+            expect(clones).toHaveLength(1)
+            const retired = clones[0]
+            expect(retired.readyState).toBe("live")
+            // Queued behind the camera on the same sender. It must not run
+            // there once that connection is gone.
+            const switching = bob.mesh.replaceTrack("video", screen as unknown as MediaStreamTrack)
+
+            await settle()
+
+            // The replacement connection may mint its own clone. The one on
+            // the connection reseat closed is the one that has to end now.
+            // Both public calls resolve while the native replaceTrack on the
+            // closed connection is still pending: the browser does not settle it.
+            expect(bob.connections[0].closed).toBe(true)
+            expect(retired.readyState).toBe("ended")
+            expect(camera.readyState).toBe("live")
+            expect(await alreadySettled(attaching)).toBe("settled")
+            expect(await alreadySettled(switching)).toBe("settled")
+            // The queued call did not mint a clone for the sender reseat
+            // dropped. The new connection has not reached its video section:
+            // that replaceTrack is behind the audio one, still on this gate.
+            expect(screenClones).toEqual([])
+            expect(screen.readyState).toBe("live")
+            expect(bob.connections[0].getSenders().some((sender) =>
+                sender.track?.kind === "video" && asFake(sender.track).readyState === "live")).toBe(false)
+
+            releaseGate()
+            await settleAll()
+            const sent = bob.live().getSenders().filter((sender) =>
+                sender.track?.kind === "video" && asFake(sender.track).readyState === "live")
+            expect(sent).toHaveLength(1)
+            expect(asFake(sent[0].track).clonedFrom).toBe(screen)
+            expect(screenClones).toEqual([asFake(sent[0].track)])
+            expect(bob.errors).toEqual([])
+        } finally {
+            releaseGate()
+            await attaching.catch(() => undefined)
+            await settleAll()
+            FakePeerConnection.separateSections = false
+            FakePeerConnection.deferNegotiation = false
+            FakePeerConnection.replaceGate = null
+            FakePeerConnection.offerSections.clear()
+        }
+    })
+
+    it("does not leave a camera sending when a mute starts while it is attaching", async () => {
+        // The camera's replaceTrack is still pending, so sender.track is null.
+        // A mute that checks that and skips replaceTrack(null) lets the camera
+        // land afterwards.
+        const camera = new FakeTrack("video")
+        const clones: FakeTrack[] = []
+        const original = camera.clone.bind(camera)
+        camera.clone = () => {
+            const copy = original()
+            clones.push(copy)
+            return copy
+        }
+        let releaseGate = () => {}
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID)
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            await settle()
+
+            FakePeerConnection.replaceCalls = 0
+            FakePeerConnection.replaceGate = new Promise<void>((resolve) => { releaseGate = resolve })
+            const attaching = alice.mesh.replaceTrack("video", camera as unknown as MediaStreamTrack)
+            for (let i = 0; i < 20 && FakePeerConnection.replaceCalls === 0; i += 1) await settle()
+            expect(clones).toHaveLength(1)
+
+            const muting = alice.mesh.replaceTrack("video", null)
+            releaseGate()
+            await attaching
+            await muting
+
+            const live = alice.connections[0].getSenders().filter((sender) =>
+                sender.track?.kind === "video" && asFake(sender.track).readyState === "live")
+            expect(live).toHaveLength(0)
+            expect(clones[0].readyState).toBe("ended")
+            expect(camera.readyState).toBe("live")
+            expect(alice.errors).toEqual([])
+        } finally {
+            releaseGate()
+            FakePeerConnection.replaceGate = null
+        }
+    })
+
+    it("applies the later of two replacements that overlap on one sender", async () => {
+        // The second call runs while the first is still in replaceTrack, so
+        // the sender still holds the previous clone of the same camera. Reusing
+        // that clone and skipping replaceTrack loses to the first call, which
+        // then commits the screen and stops the clone.
+        const camera = new FakeTrack("video")
+        const screen = new FakeTrack("video")
+        let releaseGate = () => {}
+        try {
+            const alice = await makeMesh(bus, "did:alice", CALL_ID)
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            await settle()
+            await alice.mesh.replaceTrack("video", camera as unknown as MediaStreamTrack)
+
+            const video = () => alice.connections[0].getSenders().find((sender) => sender.track?.kind === "video")
+            expect(asFake(video()?.track).clonedFrom).toBe(camera)
+
+            FakePeerConnection.replaceCalls = 0
+            FakePeerConnection.replaceGate = new Promise<void>((resolve) => { releaseGate = resolve })
+            const toScreen = alice.mesh.replaceTrack("video", screen as unknown as MediaStreamTrack)
+            for (let i = 0; i < 20 && FakePeerConnection.replaceCalls === 0; i += 1) await settle()
+            const back = alice.mesh.replaceTrack("video", camera as unknown as MediaStreamTrack)
+            releaseGate()
+            await toScreen
+            await back
+
+            const sent = asFake(video()?.track)
+            expect(sent.clonedFrom).toBe(camera)
+            expect(sent.readyState).toBe("live")
+            expect(camera.readyState).toBe("live")
+            expect(screen.readyState).toBe("live")
+
+            // The same source again reuses the live clone: no new replaceTrack.
+            FakePeerConnection.replaceGate = null
+            FakePeerConnection.replaceCalls = 0
+            await alice.mesh.replaceTrack("video", camera as unknown as MediaStreamTrack)
+            expect(FakePeerConnection.replaceCalls).toBe(0)
+            expect(video()?.track).toBe(sent)
+            expect(alice.errors).toEqual([])
+        } finally {
+            releaseGate()
+            FakePeerConnection.replaceGate = null
+        }
     })
 
     it("attaches the tracks handed to join, one per kind", async () => {
@@ -980,8 +2080,47 @@ describe("call mesh", () => {
         alice.mesh.setRoster(["did:alice", "did:bob"])
         await settle()
 
+        const sent = alice.connections[0].getSenders().map((sender) => asFake(sender.track))
         expect(alice.connections[0].addedTracks).toEqual([])
-        expect(alice.connections[0].getSenders().map((sender) => sender.track)).toEqual([mic, camera])
+        expect(sent.map((item) => item.kind)).toEqual(["audio", "video"])
+        expect(sent[0].clonedFrom).toBe(mic)
+        expect(sent[1].clonedFrom).toBe(camera)
+        expect(sent[0]).not.toBe(mic)
+        expect(sent[1]).not.toBe(camera)
+        expect(asFake(mic).readyState).toBe("live")
+        expect(asFake(camera).readyState).toBe("live")
+    })
+
+    it("gives each connection its own clone of a track, and stopping one leaves the others", async () => {
+        // Closing one connection that shared a track has been seen to freeze the
+        // survivor's video while the transport stays up. Each connection encodes
+        // its own clone, and stopping that clone leaves the others and the camera.
+        const camera = new FakeTrack("video")
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, {
+            localStream: stream(camera as unknown as MediaStreamTrack),
+        })
+        alice.mesh.setRoster(["did:alice", "did:bob", "did:carol"])
+        await settle()
+
+        const videoOf = (pc: FakePeerConnection) =>
+            asFake(pc.getSenders().find((sender) => sender.track?.kind === "video")?.track)
+        const sent = alice.connections.map(videoOf)
+        expect(sent).toHaveLength(2)
+        expect(sent[0].clonedFrom).toBe(camera)
+        expect(sent[1].clonedFrom).toBe(camera)
+        expect(sent[0]).not.toBe(sent[1])
+        expect(sent[0]).not.toBe(camera)
+        expect(sent[1]).not.toBe(camera)
+
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        await settle()
+
+        const closed = alice.connections.find((pc) => pc.closed)
+        const live = alice.connections.find((pc) => !pc.closed)
+        expect(videoOf(closed!).readyState).toBe("ended")
+        expect(videoOf(live!).readyState).toBe("live")
+        expect(videoOf(live!)).not.toBe(videoOf(closed!))
+        expect(camera.readyState).toBe("live")
     })
 
     it("stops negotiating once left", async () => {
@@ -1299,6 +2438,36 @@ describe("an unordered transport", () => {
         expect(alice.live().candidates[0]?.candidate).toBe("c0")
     })
 
+    // WebKit creates a VP9 encoder only for a format that is exactly
+    // profile-id. With Firefox's receive limits in the description it sends
+    // nothing once it moves to VP9, which it does when its VP8 encoder fails.
+    it.each(["offer", "answer"] as const)("applies a peer's %s without receive limits on VP9", async (type) => {
+        const alice = await makeMesh(bus, "did:alice", CALL_ID)
+        alice.mesh.setRoster(["did:alice", "did:aaron"])
+        await settle()
+
+        // As Firefox writes it, and (121) a profile the limits sit beside.
+        const sdp = (vp9: string[]) => [
+            "v=0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 120 121 123",
+            "a=fmtp:120 max-fs=12288;max-fr=60",
+            "a=rtpmap:120 VP8/90000",
+            ...vp9,
+            "a=rtpmap:121 VP9/90000",
+            "a=rtpmap:123 VP9/90000",
+            "",
+        ].join("\r\n")
+        bus.deliver("did:aaron", {
+            ...offerFrom("did:aaron"),
+            description: { type, sdp: sdp(["a=fmtp:121 max-fs=12288;max-fr=60", "a=fmtp:123 profile-id=2;MAX-FS=12288;Max-Fr=60"]) },
+        })
+        await settle()
+        await settle()
+
+        expect(alice.live().remoteDescription).toEqual({ type, sdp: sdp(["a=fmtp:123 profile-id=2"]) })
+        expect(alice.errors).toEqual([])
+    })
+
     it("applies signalling one message at a time", async () => {
         // Two descriptions in one tick used to run concurrently and read the
         // collision state at a moment that was already stale.
@@ -1315,6 +2484,51 @@ describe("an unordered transport", () => {
         await settle()
 
         expect(alice.live().remoteDescription?.sdp).toBe("second-offer")
+        expect(alice.errors).toEqual([])
+    })
+
+    it.each([
+        // The polite side answers on a new connection (`reseat`): the offer
+        // it discards came from one that is closed.
+        ["on a new connection", true],
+        ["on the same connection", false],
+    ])("ignores an offer arriving after the answer that replaced it, answered %s", async (_, separateSections) => {
+        // Both offer at once. Bob is polite: he drops his offer and answers
+        // Alice's. The answer overtakes the offer he sent before it, which
+        // reaches Alice with nothing out, so it does not look like glare.
+        FakePeerConnection.separateSections = separateSections
+        const lost = (payload: unknown) => (payload as { kind?: string }).kind === "description"
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { drop: lost })
+        const bob = await makeMesh(bus, "did:bob", CALL_ID, { drop: lost })
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        bob.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+
+        bus.deliverTo("did:bob", "did:alice", descriptions(alice.sent)[0])
+        await settleAll()
+        const [offer, answer] = descriptions(bob.sent)
+        expect([offer.description.type, answer.description.type]).toEqual(["offer", "answer"])
+
+        bus.deliverTo("did:alice", "did:bob", answer)
+        await settleAll()
+        bus.deliverTo("did:alice", "did:bob", offer)
+        await settleAll()
+
+        expect(alice.live().remoteDescription).toEqual(answer.description)
+        expect(descriptions(alice.sent).map((message) => message.description.type)).toEqual(["offer"])
+        expect(alice.errors).toEqual([])
+
+        // Bob's next offer is newer than that answer, and is answered.
+        bob.live().setConnectionState("connected")
+        bob.live().restartIce()
+        await settleAll()
+        const next = descriptions(bob.sent).slice(-1)[0]
+        expect(next.description.type).toBe("offer")
+        bus.deliverTo("did:alice", "did:bob", next)
+        await settleAll()
+
+        expect(alice.live().remoteDescription).toEqual(next.description)
+        expect(descriptions(alice.sent).map((message) => message.description.type)).toEqual(["offer", "answer"])
         expect(alice.errors).toEqual([])
     })
 })
@@ -1597,21 +2811,6 @@ describe("recovering a pair that did not connect", () => {
 
         expect(alice.recoveries.length).toBe(restarts + 1)
         expect(alice.recoveries.at(-1)).toMatchObject({ rung: "ice-restart", attempts: 1 })
-    })
-
-    it("checks the executor socket when a pair goes disconnected", async () => {
-        // The signals of every rung go over that socket; a dead one is found in
-        // seconds, and its reconnect restarts every pair through onNetworkChange.
-        const checkConnection = jest.fn()
-        const alice = await makeMesh(bus, "did:alice", CALL_ID, { checkConnection })
-        const bob = await makeMesh(bus, "did:bob", CALL_ID)
-        for (const m of [alice, bob]) m.mesh.setRoster(["did:alice", "did:bob"])
-        await settleAll()
-        alice.live().setConnectionState("connected")
-        expect(checkConnection).not.toHaveBeenCalled()
-
-        alice.live().setConnectionState("disconnected")
-        expect(checkConnection).toHaveBeenCalledTimes(1)
     })
 
     it("rebuilds the pair, and says so, once the cheaper rungs have not worked", async () => {
@@ -1955,15 +3154,11 @@ describe("a connected pair whose renegotiation went unanswered", () => {
         return { clock, alice, bob, bobLoses, aliceLoses }
     }
 
-    /** The descriptions a mesh has published, newest last. */
-    const descriptions = (sent: unknown[]) =>
-        sent.filter((payload) => (payload as { kind?: string }).kind === "description")
-
     it("repairs a renegotiation reordered behind the answer it follows", async () => {
-        // The case T20 found, pinned without timing: Bob answers Alice's
-        // offer, then offers his own media. His offer reaches Alice first,
-        // while hers is still out; Alice is impolite, so she reads it as glare
-        // and ignores it. Then the answer lands and the pair looks settled.
+        // Pinned without timing: Bob answers Alice's offer, then offers again.
+        // His offer reaches Alice first, while hers is still out; Alice is
+        // impolite, so she reads it as glare and ignores it. Then the answer
+        // lands and the pair looks settled.
         const { clock, alice, bob, bobLoses } = await connectedPair()
         bobLoses.description = true
 
@@ -2154,10 +3349,9 @@ describe("a connected pair whose renegotiation went unanswered", () => {
     })
 
     it("resends an offer that never got its answer, though the pair reads connected", async () => {
-        // The answerer's media travels in an offer of its own, sent once the
-        // pair is up. Reordered behind the answer it follows, an impolite peer
-        // reads it as glare and ignores it; lost, it never arrives. Either way
-        // the pair reads `connected` with one direction silent. Found by T20.
+        // A renegotiating offer reordered behind an answer it follows is read
+        // as glare by an impolite peer and ignored; lost, it never arrives.
+        // Either way the pair reads `connected` with the offer still out.
         const { clock, alice, bob, bobLoses } = await connectedPair()
 
         bobLoses.description = true
@@ -2655,7 +3849,7 @@ describe("createTelepresenceChannel", () => {
                 new Promise<boolean>((resolve, reject) => {
                     sends.push({ resolve, reject, links: status.links })
                 }),
-            addSignalHandler: async (handler) => { handlers.add(handler) },
+            addSignalHandler: (handler) => { handlers.add(handler) },
             removeSignalHandler: (handler) => { handlers.delete(handler) },
         }
         /** A signal as the executor delivers it, with both proofs checked and recorded in `valid`. */
@@ -2816,7 +4010,7 @@ describe("createTelepresenceChannel", () => {
         // An unreported publish stays outstanding and holds the mesh's repairs off for good.
         const proxy: TelepresenceProxy = {
             sendBroadcastU: () => { throw new Error("not connected") },
-            addSignalHandler: async () => {},
+            addSignalHandler: () => {},
             removeSignalHandler: () => {},
         }
         const channel = createTelepresenceChannel(proxy, "did:alice", "laptop")

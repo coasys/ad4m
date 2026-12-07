@@ -100,7 +100,10 @@ export class Ad4mClient {
     /**
      * Call `handler` with every `type` event, or only those about
      * `filter.perspective`. The payload is typed by the executor's event
-     * table (`generated/api/Events.ts`). Returns a function that removes the
+     * table (`generated/api/Events.ts`). The watch goes out ahead of any call
+     * this client sends after `on()`, so an event such a call causes reaches
+     * the handler; an event another client causes may come before the
+     * executor applied the watch. Returns a function that removes the
      * handler.
      */
     on<K extends EventName>(type: K, handler: (event: EventMap[K]) => void, filter?: EventFilter): () => void {
@@ -126,9 +129,22 @@ export class Ad4mClient {
         this.#apiClient.reconnectNow()
     }
 
-    /** Close all event connections and clear in-memory caches */
+    /**
+     * Use `token` from now on, for every call and the next connection: the
+     * token `agent.renewSession` answers, so a socket that reconnects after the
+     * old token expired still opens. A socket opened with a different token is
+     * replaced — its session is that token's principal's — while calls in
+     * flight on it finish there. The token must act as the same principal: the
+     * client's mirror keeps values that outlive a socket (expressions, other
+     * agents' profiles), so another principal needs a new client.
+     */
+    setToken(token: string): void {
+        this.#token = token
+        this.#apiClient.setToken(token)
+    }
+
+    /** Close all event connections. The client's mirror goes with the client. */
     close(): void {
-        this.#agentClient.clearByDidCache()
         this.#apiClient.closeAll()
     }
 }

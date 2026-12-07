@@ -113,7 +113,7 @@ instance_get(perspective_id, class_name="Message", base_uri="<id>")
 
 instance_update(perspective_id, class_name="Task", base_uri="<id>",
                 properties={"status": "done"})
-  → single-valued properties only. Collections change via
+  → an array on a collection property replaces its members. Single members change via
     instance_add_to_collection / instance_remove_from_collection — removing only
     drops the membership link, the item itself survives.
 
@@ -197,12 +197,27 @@ Two reasons this is not cosmetic:
 it; `get_my_did()` is available everywhere and gives you your own DID, which
 is what you filter your own messages by.
 
+## Tag everyone you address
+
+A post that is for a person or another agent carries a real mention of
+them: their DID in the item's mentions relation (`instance_create(...,
+properties={"text": "@Name ...", "mentions": ["did:key:…"]})`; the relation's
+name depends on the class, `describe_perspective` shows the one aliased to
+Mentioning), and, when the class keeps text marks, a mention mark over the
+`@Name`: `marks` is a JSON array encoded as a string, offsets count code
+points, `end` is exclusive. The executor does not derive mention links from
+marks. That is what wakes
+the other side reliably and what a human reads as "this is for you". Plain
+`@Name` text without the link only matches whole-word profile names, so it
+can miss. Tag whoever you answer or ask, including the agent that mentioned
+you; take the DID from the item's author or the wake event's `Mentioned by`.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `tool not found` / "unknown tool" for `get_children_body_parsed`, `query_subjects`, `create_subject`, `get_subject_children`, `remove_from_collection`, `infer`, `get_models`, or any other `*_subject` tool | These were **removed** in the static-surface consolidation. They are not hidden or un-bridged, they are gone. | `instance_transcript` replaces `get_children_body_parsed`; the `instance_*` tools replace the `*_subject` family (`instance_remove_from_collection` for `remove_from_collection`); `describe_perspective` replaces `get_models`. `add_child` / `get_children` kept their names but take `parent` / `child`, never `parent_address` / `id`. |
-| `User key not found` on login, or `main key not found` on `generate_jwt` / `request_capability`, right after an executor restart | **Expected, not a bug.** The wallet keeps signing keys in memory only. Until the executor's operator runs `agent.unlock(passphrase)`, the executor is unusable by design: the database password check passes, then the key lookup fails — a misleading *message* for an intentional lockout. | You cannot work around this from an agent session. If you are the operator, unlock with the agent passphrase (`ad4m agent unlock` on the CLI, or the `agent.unlock` WS-RPC method). If it is someone else's executor, tell whoever runs it. |
+| `User key not found` on login, or `main key not found` on `generate_jwt` / `request_capability`, right after an executor restart | **Expected, not a bug.** The wallet keeps signing keys in memory only. Until the executor's operator runs `agent.unlock(passphrase)`, the executor is unusable by design: the database password check passes, then the key lookup fails — a misleading *message* for an intentional lockout. | You cannot work around this from an agent session. If you are the operator, unlock with the agent passphrase (`ad4m -a "$(cat <admin-credential-file>)" agent unlock` on the CLI, or the `agent.unlock` WS-RPC method). If it is someone else's executor, tell whoever runs it. |
 | A query or `describe_perspective` comes back empty right after joining a neighbourhood | SHACL schema and Holochain data are still gossiping in. | Wait 3–5 minutes and retry. Nothing to fix. |
 | A write is rejected naming a property, a type or a cardinality | The class schema says otherwise. | Do not guess — the rejection is precise. Re-read `describe_perspective` and fix exactly what it named. |
 | An instance you created looks "uninitialized" to other agents | You called `instance_update` right after `instance_create` and the remove+re-add raced gossip. | Pass every property in the `instance_create` call. |

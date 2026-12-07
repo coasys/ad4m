@@ -4,9 +4,11 @@ import { DID } from "../DID"
 import { OnlineAgent, TelepresenceSignalCallback } from "../language/Language"
 import { Perspective, PerspectiveExpression, PerspectiveUnsignedInput } from "../perspectives/Perspective"
 import { PerspectiveHandle } from "../perspectives/PerspectiveHandle"
+import { keepNewPerspective, perspectiveList } from "../perspectives/perspectiveList"
 import { NeighbourhoodProxy } from "./NeighbourhoodProxy"
 import type {
     CallSessionInfo,
+    SfuAnswerResult,
     SfuCallRenegotiationOffer,
     SfuCascadeStatus,
     SfuConfig,
@@ -14,10 +16,10 @@ import type {
     SfuMigrateEvent,
     SfuParticipantQualityPreference,
     SfuQualityPreference,
+    SfuResumeResult,
     SfuRoomInfo,
     SfuRoomRoster,
     SfuSessionReplaced,
-    SfuStatus,
 } from "./SfuTypes"
 
 export class NeighbourhoodClient {
@@ -35,13 +37,21 @@ export class NeighbourhoodClient {
         meta: Perspective,
         options?: CallOptions,
     ): Promise<string> {
-        return this.#apiClient.call('neighbourhood.publish', {
-            perspectiveUuid: perspectiveUUID, linkLanguage, meta: Perspective.toWire(meta)
-        }, options)
+        // The publish changes the perspective's handle (shared URL, state), but its reply is only
+        // the URL: the held list is stale, and the next read asks the executor.
+        try {
+            return await this.#apiClient.call('neighbourhood.publish', {
+                perspectiveUuid: perspectiveUUID, linkLanguage, meta: Perspective.toWire(meta)
+            }, options)
+        } finally {
+            perspectiveList(this.#apiClient).invalidate()
+        }
     }
 
     async joinFromUrl(url: string, options?: CallOptions): Promise<PerspectiveHandle> {
-        return PerspectiveHandle.fromWire(await this.#apiClient.call('neighbourhood.join', { url }, options))
+        const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('neighbourhood.join', { url }, options))
+        keepNewPerspective(this.#apiClient, handle)
+        return handle
     }
 
     async otherAgents(perspectiveUUID: string): Promise<DID[]> {
@@ -108,23 +118,27 @@ export class NeighbourhoodClient {
         }
     }
 
-    async subscribeToSignals(perspectiveUUID: string): Promise<void> {
+    subscribeToSignals(perspectiveUUID: string): void {
         const unsub = this.#apiClient.on(
             'signal',
             (event) => this.dispatchSignal(perspectiveUUID, PerspectiveExpression.fromWire(event.signal)),
             { perspective: perspectiveUUID },
         )
         this.#signalUnsubscribers.set(perspectiveUUID, unsub)
-        await this.#apiClient.watchApplied()
     }
 
-    async addSignalHandler(perspectiveUUID: string, handler: TelepresenceSignalCallback): Promise<void> {
+    /**
+     * Call `handler` with every signal of the neighbourhood. The executor
+     * applies the subscription before any call this client sends next; a
+     * signal another agent sent earlier may be missed.
+     */
+    addSignalHandler(perspectiveUUID: string, handler: TelepresenceSignalCallback): void {
         let handlersForPerspective = this.#signalHandlers.get(perspectiveUUID)
         if (!handlersForPerspective) {
             handlersForPerspective = []
             this.#signalHandlers.set(perspectiveUUID, handlersForPerspective)
             handlersForPerspective.push(handler)
-            await this.subscribeToSignals(perspectiveUUID)
+            this.subscribeToSignals(perspectiveUUID)
         } else {
             handlersForPerspective.push(handler)
         }
@@ -211,26 +225,37 @@ export class NeighbourhoodClient {
         })
     }
 
+    /** Answer a server offer. `offerId` is the id the
+     *  `sfu-call-renegotiation-offer` carried; the executor applies the
+     *  answer to that offer and replies whether it took it: `{ accepted:
+     *  true }` (also for a repeat of an answer already accepted), or
+     *  `{ accepted: false, reason }` (`stale`, `no-pending`,
+     *  `unknown-session`). A refusal is this value, not an RPC error.
+     *  Sent urgent: a socket that took it and went silent must be found
+     *  inside the offer's window, not after it. */
     async sfuCallAnswerServerOffer(
         neighbourhoodUrl: string,
         roomName: string,
         participantId: string,
+        offerId: string,
         sdpAnswer: string,
-    ): Promise<boolean> {
+    ): Promise<SfuAnswerResult> {
         return this.#apiClient.call("sfu.callAnswerServerOffer", {
             neighbourhoodUrl,
             roomName,
             participantId,
+            offerId,
             sdpAnswer,
-        })
+        }, { urgent: true })
     }
 
     /** Ask the SFU to restart ICE on the session `participantId` (this
      *  agent's, as its join returned it; any other is refused). The offer
      *  arrives as an `sfu-call-renegotiation-offer` event for that session;
-     *  answer it with {@link sfuCallAnswerServerOffer}. */
+     *  answer it with {@link sfuCallAnswerServerOffer}. Sent urgent: a
+     *  dead socket holding it must be found inside the restart window. */
     async sfuCallRestartIce(neighbourhoodUrl: string, roomName: string, participantId: string): Promise<boolean> {
-        return this.#apiClient.call("sfu.callRestartIce", { neighbourhoodUrl, roomName, participantId })
+        return this.#apiClient.call("sfu.callRestartIce", { neighbourhoodUrl, roomName, participantId }, { urgent: true })
     }
 
     /** Fires after a network change, once the client's socket is back on
@@ -239,10 +264,20 @@ export class NeighbourhoodClient {
         return this.#apiClient.onNetworkChange(callback)
     }
 
-    /** Check the client's socket now: one that says nothing within a
-     *  deadline is treated as a network change. See {@link ApiClient.checkConnection}. */
-    checkConnection(): void {
-        this.#apiClient.checkConnection()
+    /** Ask the SFU for the session `participantId`'s state, after this
+     *  client's socket came back: `{ listed: false }` when the room or the
+     *  session is gone, `{ listed: true, offer?, roster? }` with the pending
+     *  offer and the room's sessions when it is listed. A session of another
+     *  agent is 403; an event loop that does not answer is 408. Sent
+     *  urgent: the reply must land inside the restart window it shares
+     *  with the resends it follows. */
+    async sfuCallResume(neighbourhoodUrl: string, roomName: string, participantId: string): Promise<SfuResumeResult> {
+        return this.#apiClient.call("sfu.callResume", { neighbourhoodUrl, roomName, participantId }, { urgent: true })
+    }
+
+    /** Fires after the client's socket opened again after a drop. See {@link ApiClient.onReconnect}. */
+    onReconnect(callback: () => void): () => void {
+        return this.#apiClient.onReconnect(callback)
     }
 
     async sfuGetConfig(neighbourhoodUrl: string): Promise<SfuConfig> {
@@ -366,6 +401,7 @@ export class NeighbourhoodClient {
             callback({
                 targetDid: event.targetDid,
                 participantId: event.participantId,
+                offerId: event.offerId,
                 neighbourhoodUrl: event.neighbourhoodUrl,
                 roomName: event.roomName,
                 sdpOffer: event.sdpOffer,
@@ -409,21 +445,6 @@ export class NeighbourhoodClient {
     }
 
     // ── SFU diagnostic / test-harness endpoints ────────────────────────
-
-    /** The calling agent's own DID — the user's, for a user token. */
-    async callerDid(): Promise<string | null> {
-        return (await this.#apiClient.call("agent.status", {})).did
-    }
-
-    /**
-     * Read-only: SFU service status including public reachability.
-     * Returns whether this executor can relay media to remote
-     * participants (public), sits behind NAT (nat), or could not
-     * determine its reachability (unknown).
-     */
-    async sfuStatus(): Promise<SfuStatus> {
-        return this.#apiClient.call("sfu.status", {})
-    }
 
     /**
      * Read-only: how many SFU↔SFU pipe transports are fully established,

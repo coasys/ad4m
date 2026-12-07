@@ -18,6 +18,7 @@ use ad4m_hash_chain::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 use crate::domain::{signing_bytes, verify_signed, DomainError};
 use crate::event::{BotScope, Event, KeyLife, Op, BOT_ACTIONS};
@@ -43,7 +44,7 @@ pub const OFFER_STRING_PREFIX: &str = "coasys:offer:1:";
 /// The prefix of a device string.
 pub const DEVICE_STRING_PREFIX: &str = "coasys:device:1:";
 /// The page that opens an offer link; the offer string sits only in the fragment.
-pub const OFFER_LINK_PAGE: &str = "https://id.coasys.org/o";
+pub const OFFER_LINK_PAGE: &str = "https://coasys.id/o";
 /// Bytes of the offer secret `s`.
 pub const SECRET_LEN: usize = 32;
 /// Bytes of an offer id.
@@ -261,9 +262,16 @@ fn b58_exact(text: &str, len: usize, text_max: usize) -> Option<Vec<u8>> {
         .filter(|bytes| bytes.len() == len)
 }
 
-/// The secret `s` from its base58btc text, if it is 32 bytes.
-pub fn decode_secret(s: &str) -> Option<[u8; SECRET_LEN]> {
-    b58_exact(s, SECRET_LEN, SECRET_TEXT_MAX).and_then(|b| b.try_into().ok())
+/// The secret `s` from its base58btc text, if it is 32 bytes. Decoded straight into a buffer
+/// that is wiped when dropped: the same text form carries a master key in the inbox.
+pub fn decode_secret(s: &str) -> Option<Zeroizing<[u8; SECRET_LEN]>> {
+    if s.len() > SECRET_TEXT_MAX {
+        return None;
+    }
+    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+    // `onto` a slice refuses a longer value; a shorter one gives a smaller count.
+    let len = bs58::decode(s).onto(&mut secret[..]).ok()?;
+    (len == SECRET_LEN).then_some(secret)
 }
 
 /// The offer commit: `multihash_b58(sha256("coasys:offer" ‖ s))`.
@@ -482,28 +490,81 @@ pub fn verify_claim_view(offer: &Offer, view: &ClaimView) -> Result<(), LinkErro
     Ok(())
 }
 
+/// Whether the log `events` (the identity's log from #0) lets device key `key_id` keep the
+/// master key: a standing key of the `incept` (a device that made the identity), or a standing
+/// key whose `add` carries the device's co-signature over a claim that said
+/// `canKeepMaster: true` (the co-signature covers the flag, so the log proves it). A key the log
+/// does not list is not let. Whether the key is still valid is the caller's check.
+///
+/// The private record's device kind never enters this: any linked device can write the record.
+pub fn may_keep_master(events: &[Event], key_id: &str) -> bool {
+    events.iter().any(|event| match &event.op {
+        Op::Incept { add, .. } => add
+            .iter()
+            .any(|k| k.id == key_id && k.life == KeyLife::Standing),
+        Op::Add { add, offer, co_sig } => add.iter().any(|k| {
+            k.id == key_id
+                && k.life == KeyLife::Standing
+                && claimed_can_keep_master(&event.scid, offer, &k.sign, &k.enc, co_sig)
+        }),
+        _ => false,
+    })
+}
+
+/// Whether `co_sig` is device key `sign`'s signature over its claim on `offer_id` of `scid`,
+/// with `enc`, that said `canKeepMaster: true`.
+fn claimed_can_keep_master(
+    scid: &str,
+    offer_id: &str,
+    sign: &str,
+    enc: &str,
+    co_sig: &str,
+) -> bool {
+    let Some(sig) = decode_proof_value(co_sig) else {
+        return false;
+    };
+    let body = ClaimBody {
+        scid,
+        offer_id,
+        device_key: sign,
+        enc_key: enc,
+        can_keep_master: true,
+    };
+    verify_signed(CLAIM_DOMAIN, &body, sign, &sig)
+}
+
 /// True when the claim's `s` hashes to the offer's commit.
 pub fn check_secret(offer: &Offer, c: &Claim) -> bool {
     decode_secret(&c.s).is_some_and(|s| offer_commit(&s) == offer.commit)
 }
 
-/// The bytes the match code hashes: `JCS({scid, offerId, deviceKey, domain: "coasys:match"})`.
-pub fn match_input(scid: &str, offer_id: &str, device_key: &str) -> Vec<u8> {
-    let value = json!({
+/// The bytes the match code hashes: `JCS({scid, offerId, deviceKey, domain: "coasys:match"})`,
+/// with `r` added on the device-string path. On that path the sender of a ticket picks `scid`
+/// and `offerId` after it has seen the device key, so without a secret it could grind a code
+/// equal to the one the person's other device shows. `r` is the device string's secret, which
+/// the holder has from the QR code and the store never sees, so only a holder that scanned the
+/// code can compute the code. The offer-string path (the device scans the holder's offer, so the
+/// offer id is fixed first) passes `None`.
+pub fn match_input(scid: &str, offer_id: &str, device_key: &str, r: Option<&str>) -> Vec<u8> {
+    let mut value = json!({
         "scid": scid,
         "offerId": offer_id,
         "deviceKey": device_key,
         "domain": MATCH_LABEL,
     });
+    if let Some(r) = r {
+        value["r"] = json!(r);
+    }
     canonical_json(&value)
         .expect("an object of strings has a canonical form")
         .into_bytes()
 }
 
 /// The match code both devices show: the first 6 characters of base32 (RFC 4648, no padding) of
-/// `sha256(match_input)`, as two groups of three (`"R7K Q2M"`, 30 bits).
-pub fn match_code(scid: &str, offer_id: &str, device_key: &str) -> String {
-    let digest = sha256(&match_input(scid, offer_id, device_key));
+/// `sha256(match_input)`, as two groups of three (`"R7K Q2M"`, 30 bits). `r` is the device
+/// string's `r` on the device-string path ([`match_input`]).
+pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: Option<&str>) -> String {
+    let digest = sha256(&match_input(scid, offer_id, device_key, r));
     let code = base32(&digest[..4]);
     format!("{} {}", &code[0..3], &code[3..6])
 }
@@ -626,7 +687,7 @@ impl OfferString {
         )
     }
 
-    /// The offer link: the offer string only in the fragment of `https://id.coasys.org/o`.
+    /// The offer link: the offer string only in the fragment of `https://coasys.id/o`.
     pub fn link(&self) -> String {
         format!("{OFFER_LINK_PAGE}#{}", self.encode())
     }
@@ -740,14 +801,14 @@ mod tests {
 
     #[test]
     fn match_code_is_two_groups_of_three() {
-        let code = match_code("QmScid", "offer", "z6MkKey");
+        let code = match_code("QmScid", "offer", "z6MkKey", None);
         assert_eq!(code.len(), 7);
         assert_eq!(&code[3..4], " ");
         assert!(code
             .chars()
             .filter(|c| *c != ' ')
             .all(|c| BASE32.contains(&(c as u8))));
-        assert_ne!(code, match_code("QmScid", "offer", "z6MkOther"));
+        assert_ne!(code, match_code("QmScid", "offer", "z6MkOther", None));
     }
 
     #[test]

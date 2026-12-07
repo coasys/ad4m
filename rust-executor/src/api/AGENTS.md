@@ -9,17 +9,26 @@ REST/WS shim. Split plan: spec item 6.
 |---|---|---|
 | `GET /api/v1/ws` | `ws_rpc.rs` | JSON-RPC-ish: `{type, id, ...params}` → `HandlerMap::dispatch`. Auth once at upgrade (`auth.rs`). Per-request cancel token (`request.cancel`). An `identity.publish` or `identity.cosignIncept` frame whose event names a member twice, or that repeats `params`, `events` or `event`, is refused from the frame's text (`identity_ws::duplicate_member_refusal`, 400 `invalid: DuplicateMember`): the params `Value` keeps only the last. The refusal comes after `HandlerMap::admit`, so a caller the guard refuses gets the access answer. **Also carries events** (`events_ws::build_event_stream`, filtered by `events.watch`) and the connection's live query updates; the only event socket |
 | `GET /health`, `POST /internal/shutdown` | `internal.rs` | `INTERNAL_API_TOKEN` |
+| `GET /metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
 | `/v1/*`, `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
+
+Every connection the API accepts, cleartext or TLS, has `TCP_NODELAY` set. The socket writes
+small frames back to back, and with Nagle's algorithm on, the second frame waits for the
+client's delayed ACK (about 40 ms on Linux). A new listener must set it too.
 
 ## Handler modules
 
 `*_ws.rs`, one per RPC namespace: `agent`, `ai`, `expressions`, `hosting`,
 `languages`, `neighbourhoods`, `perspectives` (largest; also SHACL + interpretation
 handlers), `runtime`, `config` (`runtime.config`, `runtime.setConfig`), `users`, `identity`,
-`agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.instance*`:
-validated instance writes over `perspectives/instances/`, the same functions as the MCP
-`instance_*` tools; a refused write is a `WsRpcError` with the `InstanceError` as `data`: 422
-for a shape violation, see the module doc). Each exposes `register_ws_handlers(&mut HandlerMap)`
+`key_login` (login with a device key and the calls of key sessions; the work is in
+`identity::key_login`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`:
+an ordered list of validated instance writes over `perspectives/instances/`, the same
+functions as the MCP `instance_*` tools; a refused write is a `WsRpcError` with the
+`InstanceError` plus the failing op's `opIndex` as `data`: 422 for a shape violation, see the
+module doc; the guard is `perspective:UPDATE`, and a call with `returns: { kind: "rows" }` also needs
+`perspective:READ`, so a write-only caller is refused before anything is written).
+Each exposes `register_ws_handlers(&mut HandlerMap)`
 called from `ws_handler::build_handler_map`.
 
 Handler shape (`perspectives_ws.rs::add_link` is representative):
@@ -84,7 +93,8 @@ handler. `HandlerMap::admit` runs the steps before the handler alone.
 | `Operator` | no capability; `ctx.is_operator()` (the admin credential, or no token on a loopback listener of an executor without one), else 403 "Admin credential required" (`guards::OPERATOR_ONLY`), whatever the caller's capabilities |
 | `Cap(cap)` | none: any caller holding `cap`. An anonymous caller holds only the anonymous set (request a capability, redeem it, sign up, log in, verify an email); the handler acts on `ctx.acts_as()` |
 | `Executor(cap)` | the operator or a grant on the main agent: 403 naming the method to a session on a managed agent, whatever its capabilities, and to an anonymous caller. A grant on the main agent passes (D5): WE web administers a local executor with an app token holding `*` |
-| `UserOrOperator(cap)` | the operator, or a session on a managed agent (a user, or an app the user approved): 403 "<method> for the main agent needs the admin credential" to a grant on the main agent, whatever its capabilities, and to an anonymous caller. For calls that bind the caller's agent for good (`identity.cosignIncept`, `identity.publish`): every app holds their capabilities by default |
+| `UserOrOperator(cap)` | the operator, or a session on a managed agent (a user, or an app the user approved): 403 "<method> for the main agent needs the admin credential" to a grant on the main agent, whatever its capabilities, and to an anonymous caller. For calls that bind the caller's agent for good (`identity.cosignIncept`, `identity.publish`) or speak for this device to its identity's other devices (`identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`): every app holds their capabilities by default |
+| `UserLoginOrOperator(cap)` | the operator, or a user's own session on a managed agent (`LiveGrant::is_login`: a password login, which answers no capability request, or a key session, whose key binding is not delegated): 403 "<method> may not be called by an app, a user must call it" to an app the user approved, though it holds the capability; 403 "<method> for the main agent needs the admin credential" to a grant on the main agent and to an anonymous caller. For a call that ends the device's key for good (`identity.unlinkSelf`) |
 | `Owns { cap, id, owner }` | the resource `id` reads from the params exists and the operator or the session's agent owns it (`guards::owns`), else 404, missing or not |
 
 `Owns` per `Owner` (who owns the resource; the operator reaches all):
@@ -119,11 +129,31 @@ access check: a call that fails both gets the access answer.
 operator on this machine (`Session::is_operator_on_this_machine`: the admin credential, or no
 token on an executor without one, on a loopback listener). The dispatcher checks it after the
 guard: every other caller gets 403 `guards::LOCAL_ONLY` (`local-only: …`), a grant with every
-capability and the admin credential on a network listener included. The guard table marks
-these methods "local only". `runtime.setConfig` is not local only as a whole: it refuses each
-`machine` key to a caller off this machine (`config_rpc`). `identity.custodyStatus` adds the
-custody channel's own check (`identity::custody::admit`: the admin credential, not a tokenless
-operator, and `--custody-channel`).
+capability and the admin credential on a network listener included. An operator from a key
+login is never on this machine, on a loopback listener too (a forwarded port makes a remote
+device key look local), so every local-only method refuses it. Every method that is not
+local only admits it as the operator, as its guard says. That is the rule for the calls
+that create or lock the executor's agent and move its data folder: `agent.generate`,
+`agent.lock`, `runtime.exportData` and `runtime.importData` are not local
+only, so a remote operator (a key login, or the admin credential on a network listener) may
+move the whole data folder. `agent.import` is not local only either — but it is not
+implemented: its handler answers "Agent import not yet implemented". The guard table marks
+the local-only methods "local only". `runtime.setConfig` is not local only as a whole: it refuses each `machine` key to a caller
+off this machine (`config_rpc`). `identity.custodyStatus`, `identity.inboxSealed` (the
+joined inbox still sealed to the custody service's key), `identity.signHolderFact`, the custody key in
+`identity.claimOffer` and `identity.prepareDevice` (when they carry a custody key), and, with the
+channel on, `identity.inboxAck` add the
+custody channel's own check (`identity::custody::admit`: the custody credential on a loopback
+listener of an executor started with `--custody-channel`); every other caller, the admin
+credential included, gets 403 `no-custody-channel`. `identity.cosignIncept` does not refuse: it
+asks `admit` whether the caller is the custody service. For anyone else the listed `enc` must
+be the wallet's X25519 key, and another one answers 400 `wrong-enc`. The custody credential is its own
+principal (`Principal::Custody`), not an operator: `Session::open` refuses it off a loopback
+listener, it holds no capability, and dispatch (`admit_entry`) lets it reach only the methods
+in `identity::custody::CUSTODY_METHODS` (403 `not-a-custody-call` otherwise), acting as the
+main agent. Its sessions get only `Audience::LocalOperator` events. The events only
+local-only methods read (`link-ticket`, `inbox-message`) go to `Audience::LocalOperator`, the
+operator's sessions on this machine.
 
 Notes on some methods:
 
@@ -131,7 +161,16 @@ Notes on some methods:
   agent that is already initialised (`agent.status`'s `isInitialized`) — the check
   runs inside the agent lock, so a racing generate cannot slip between it and the
   write. `agent.unlock` is the call for an existing agent.
-- `Open` handlers check the session's principal (`user.logout`). `user.revokeAllSessions` is
+- `Open` handlers check the session's principal: `user.logout` revokes the caller's own grant
+  (any session a token opened, a key session's operator role included; 400 without a grant),
+  `user.renewSession` needs a key-bound grant, `user.endAllSessions` a key-bound session or a
+  session on a managed agent, `user.currentSession` answers every caller.
+  `user.loginWithKey` is `Cap(agent:AUTHENTICATE)`, which the anonymous set holds in
+  single-user mode too. `user.sessionChallenge` is `Open`: a key session asks for its grant's
+  own challenge whatever its capabilities, and its handler asks AGENT_AUTH of every other
+  caller (the anonymous set included). `agent.signSessionStatement` is `Operator` and
+  local only: only the operator on this machine signs as this device, never an operator from a
+  key login. `user.revokeAllSessions` is
   `Cap(agent:UPDATE)`, as `agent.removeApp`: since #1399 an app a user approved acts as the
   user's agent too; its handler checks the principal for a named user.
 - `Operator`: `runtime.importData` writes rows as they are in the file, granted notifications
@@ -141,8 +180,9 @@ Notes on some methods:
   `get_perspective_with_access` in its handler, so an app exports only the main agent's
   perspectives. A `db` export names no perspective and checks nothing past the guard: it writes
   the whole executor database (`export_all_to_json`). It and `runtime.importData` read and
-  write paths on the executor's machine; they are not local only yet (key login adds them,
-  with `agent.generate`, `agent.import` and `agent.lock`).
+  write paths on the executor's machine and are not local only (nor are `agent.generate`,
+  `agent.import` and `agent.lock`): the operator calls them from anywhere, an operator
+  from a key login included (`method_matrix_tests::OPERATOR_ANYWHERE`).
 - `Cap` methods that read executor-wide data users read today: `agent.getTrustedAgents`,
   `ai.models`, `language.*` reads, link-language templates,
   `runtime.hcAgentInfos`/`networkMetrics`/`hostRates`/`unytVersionInfo`. `Executor` would refuse
@@ -152,6 +192,14 @@ Notes on some methods:
 - `neighbourhood.*` methods that name a perspective (`publish` by `perspectiveUuid`, the others
   by `uuid`) use `Owns { Perspective }` on the neighbourhood capability: the perspective that
   holds a neighbourhood decides who may use it.
+- `sfu.callResume` answers `{ listed: true, offer?, roster: { revision, participants } }`
+  or `{ listed: false }`. `revision` is the same number the `sfu-room-roster` event
+  carries for that publish: one sequence for every roster this process publishes,
+  1 the first time, then one more every publish. A later room, and a room created
+  again, continues it. `sfu.callAnswerServerOffer` and `sfu.callResume` are 408 when
+  they have not finished within 5 s. The wait starts before the rooms lock, so a
+  join that holds the lock counts, and it covers the resume roster publish as well
+  as the command waiting for a slot in the bounded queue.
 
 Which guard each method has, generated from the handler map
 (`tests/handler_table_tests.rs::render_guard_table`). `the_guard_table_in_agents_md_is_current`
@@ -164,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-236 methods: Cap 81, CapAnyPointer 1, Executor 43, Open 5, Operator 28, Owns 76, UserOrOperator 2. Local only (the operator on this machine): 5.
+251 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 40, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -189,6 +237,7 @@ the guard checked:
 | `agent.requestCapability` | `Cap(agent:AUTHENTICATE)` |
 | `agent.revokeToken` | `Owns(Grant token, agent:UPDATE)` |
 | `agent.sign` | `Cap(agent:SIGN)` |
+| `agent.signSessionStatement` | `Operator`, local only |
 | `agent.status` | `Cap(agent:READ)` |
 | `agent.unlock` | `Executor(agent:SIGN)`, local only |
 | `agent.updateProfile` | `Cap(agent:UPDATE)` |
@@ -215,7 +264,6 @@ the guard checked:
 | `ai.removeEndpoint` | `Executor(artificial intelligence:DELETE)` |
 | `ai.removeModel` | `Executor(artificial intelligence:DELETE)` |
 | `ai.removeTask` | `Owns(Task id, artificial intelligence:CREATE)` |
-| `ai.session` | `Owns(AiSession id, artificial intelligence:READ)` |
 | `ai.sessionCancel` | `Owns(AiSession sessionId, artificial intelligence:CREATE)` |
 | `ai.sessionCreate` | `Cap(artificial intelligence:CREATE)` |
 | `ai.sessionDelete` | `Owns(AiSession id, artificial intelligence:CREATE)` |
@@ -241,21 +289,39 @@ the guard checked:
 | `hosting.setHotWallet` | `Cap(agent:UPDATE)` |
 | `hosting.wallet` | `Executor(runtime.hosting:READ)` |
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
+| `identity.acceptJoin` | `Operator`, local only |
+| `identity.cancelJoin` | `Operator`, local only |
 | `identity.claimOffer` | `Operator` |
 | `identity.cosignIncept` | `UserOrOperator(agent:SIGN)` |
 | `identity.custodyStatus` | `Operator`, local only |
+| `identity.deleteRequest` | `UserOrOperator(agent:UPDATE)` |
 | `identity.devices` | `Cap(agent:READ)` |
+| `identity.endPrepared` | `Operator`, local only |
+| `identity.inbox` | `Operator`, local only |
+| `identity.inboxAck` | `Operator`, local only |
+| `identity.inboxPut` | `Cap(agent:UPDATE)` |
+| `identity.inboxSealed` | `Operator`, local only |
 | `identity.joinStatus` | `Cap(agent:READ)` |
+| `identity.keyOwner` | `Cap(agent:READ)` |
 | `identity.log` | `Cap(agent:READ)` |
 | `identity.offers` | `Cap(agent:READ)` |
 | `identity.openOffer` | `Cap(agent:UPDATE)` |
+| `identity.postRequest` | `UserOrOperator(agent:UPDATE)` |
+| `identity.prepareDevice` | `Operator`, local only |
 | `identity.publish` | `UserOrOperator(agent:UPDATE)` |
+| `identity.record` | `UserOrOperator(agent:READ)` |
+| `identity.recordPut` | `UserOrOperator(agent:UPDATE)` |
 | `identity.rekey` | `Operator`, local only |
+| `identity.requests` | `UserOrOperator(agent:READ)` |
 | `identity.resetLog` | `Operator` |
 | `identity.resolve` | `Cap(agent:READ)` |
+| `identity.signHolderFact` | `Operator`, local only |
 | `identity.status` | `Cap(agent:READ)` |
+| `identity.unlinkSelf` | `UserLoginOrOperator(agent:UPDATE)` |
+| `identity.unwrapRecordKey` | `Operator`, local only |
 | `language.all` | `Cap(language:READ)` |
 | `language.applyTemplate` | `Cap(language:CREATE)` |
+| `language.applyTemplateLocal` | `Cap(language:CREATE)` |
 | `language.get` | `Cap(language:READ)` |
 | `language.meta` | `Cap(language:READ)` |
 | `language.publish` | `Executor(language:CREATE)` |
@@ -281,27 +347,19 @@ the guard checked:
 | `perspective.commitBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.create` | `Cap(perspective:CREATE)` |
 | `perspective.createBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.createSubject` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.discardBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.disposeQuery` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.disposeSparql` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.evaluateGetters` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.executeCommands` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.flowFired` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.instanceAddToCollection` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceCreate` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceRemove` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceRemoveFromCollection` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceUpdate` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.modelSubscribe` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.mutate` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.proposeFlowTransition` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.publishSnapshot` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.queryLinks` | `Owns(Perspective uuid, perspective:READ)` |
@@ -314,7 +372,6 @@ the guard checked:
 | `perspective.removeAutoProcessor` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.removeLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.removeLinks` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.removeSubject` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.resyncSubscription` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.runAgent` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.runInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -322,11 +379,9 @@ the guard checked:
 | `perspective.shapes` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.snapshot` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.subscribeQuery` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.subscribeSparql` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.updateLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.updateSubject` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.verifyFlowReceipt` | `Owns(Perspective uuid, perspective:READ)` |
 | `runtime.addFriends` | `Executor(runtime.friends:CREATE)` |
 | `runtime.addHcAgentInfos` | `Executor(runtime.hc_agent_info:CREATE)` |
@@ -346,6 +401,7 @@ the guard checked:
 | `runtime.inbox` | `Cap(runtime.messages:READ)` |
 | `runtime.info` | `Open` |
 | `runtime.linkLanguageTemplates` | `Cap(runtime.known_link_languages:READ)` |
+| `runtime.logFilter` | `Operator` |
 | `runtime.logTail` | `Operator` |
 | `runtime.networkMetrics` | `Cap(runtime.hc_agent_info:READ)` |
 | `runtime.notifications` | `Cap(agent:UPDATE)` |
@@ -360,6 +416,7 @@ the guard checked:
 | `runtime.setConfig` | `Operator` |
 | `runtime.setFreeHostingEnabled` | `Executor(*:*)` |
 | `runtime.setHostRates` | `Operator` |
+| `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
 | `runtime.setUnytMembraneProof` | `Operator` |
 | `runtime.tlsDomain` | `Open` |
@@ -377,6 +434,7 @@ the guard checked:
 | `sfu.callJoin` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.callLeave` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.callRestartIce` | `Cap(neighbourhood:UPDATE)` |
+| `sfu.callResume` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.callSetQualityPreference` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.cascadeStatus` | `Cap(neighbourhood:READ)` |
 | `sfu.ensureMembership` | `Operator` |
@@ -393,14 +451,19 @@ the guard checked:
 | `sfu.stopRoom` | `Cap(neighbourhood:UPDATE)` |
 | `user.create` | `Cap(runtime.user_management:CREATE)` |
 | `user.credits` | `Operator` |
+| `user.currentSession` | `Open` |
 | `user.emailTest` | `Executor(*:*)` |
+| `user.endAllSessions` | `Open` |
 | `user.freeAccess` | `Operator` |
 | `user.list` | `Executor(runtime.user_management:READ)` |
 | `user.login` | `Cap(runtime.user_management:LOGIN)` |
+| `user.loginWithKey` | `Cap(agent:AUTHENTICATE)` |
 | `user.logout` | `Open` |
 | `user.multiUserEnabled` | `Cap(runtime.user_management[enabled]:READ)` |
+| `user.renewSession` | `Open` |
 | `user.requestVerification` | `Cap(runtime.user_management:VERIFY)` |
 | `user.revokeAllSessions` | `Cap(agent:UPDATE)` |
+| `user.sessionChallenge` | `Open` |
 | `user.setMultiUserEnabled` | `Operator` |
 | `user.verifyEmail` | `Cap(runtime.user_management:VERIFY)` |
 | `user.wallet` | `Executor(runtime.user_management:READ)` |
@@ -446,9 +509,9 @@ them against those two guards.
   `events_ws::event_specs()` is keyed by `Topic`. A socket's stream
   (`events_ws::build_event_stream`) delivers an event when `Session::may_receive` and
   `event_interest::wants` (the watch, keyed by `Topic`) hold, as `events_ws::wire_message`.
-- `Audience = Everyone | Dids(Vec<String>) | Operator`. `may_receive` needs both: the session is
-  in the audience (everyone, `Session::acts_as_did` is one of the DIDs, or for `Operator` the
-  operator principal only; a grant acts as its agent, the operator as the main agent it owns),
+- `Audience = Everyone | Dids(Vec<String>) | Operator | DidsAndOperator(Vec<String>)`. `may_receive`
+  needs both: the session is in the audience (everyone, `Session::acts_as_did` is one of the DIDs,
+  for `Operator` the operator principal only, for `DidsAndOperator` either of the two, once; a grant acts as its agent, the operator as the main agent it owns),
   and it holds `Event::capability`. `Event::new` fills
   the capability from `Topic::capability(perspective)`, the capability of the RPC method that
   reads the same data (#1284): per-perspective topics name the event's perspective
@@ -463,14 +526,20 @@ them against those two guards.
   (`Session::is_authenticated`: not anonymous) get a stream. The stream ends at the first event
   the session may receive after `Session::check()` fails. `audience_matrix_tests` in
   `events_ws.rs` pins who receives each audience; a new topic or audience adds its cases there.
-- The operator has no view of other agents' events: it receives what the main agent receives,
-  plus `Operator` events (what only the operator may read).
+- The operator receives what the main agent receives, plus `Operator` events (what only the
+  operator may read), plus the perspective list events of every perspective (below). It
+  receives no other agent's link, state or query events.
 - Audiences. Every per-perspective topic reads its recipients from one helper,
   `perspectives::event_recipients`: the owners, or the main agent for an unowned perspective
   (or one whose owner list is empty), read when the event is published. No per-perspective event
-  goes to `Everyone`. Each goes out once, to all recipients (`perspectives::publish_to_owners`),
-  and no payload names an `owner`: `perspective-added/-updated/-removed`, `sync-state-change`,
-  `link-added/-removed/-updated`. `query-subscription-update`
+  goes to `Everyone`, and no payload names an `owner`. Each goes out once, to all recipients.
+  `sync-state-change` and `link-added/-removed/-updated` go to the owners only
+  (`perspectives::publish_to_owners`, `Audience::Dids`). The list events
+  `perspective-added/-updated/-removed` follow another rule: whoever `perspective.all` lists a
+  perspective to must hear its list events, because an SDK client mirrors that list and
+  refreshes it from those events. `perspective.all` lists every perspective to the operator, so
+  the list events go out as `Audience::DidsAndOperator(recipients)`
+  (`perspectives::publish_list_event`). `query-subscription-update`
   (`PerspectiveInstance::send_delta_update`, which reads the recipients when it publishes)
   goes only to the subscriber (`SubscribedQuery::subscriber`, the main agent for `None`) when it
   is one of them: the query ran as the subscriber, so a co-owner must not get its results.
@@ -514,7 +583,11 @@ them against those two guards.
   already-cancelled child, so there is no race to check. Only the socket's own task writes the
   close frame. The RPC socket first delivers in-flight replies for up to `REPLY_GRACE`, so
   `user.logout` gets its answer; each call's `cancel_token` is a child of the socket's token, so
-  the calls still running are cancelled (401). Expiry closes an idle socket the same way:
+  the calls still running are cancelled (401). A socket whose token opens no session is closed
+  by `close_refused` right after the upgrade, which then reads (and ignores) what the client
+  sends until the client's close, for up to `REPLY_GRACE`: a client writes as soon as the socket
+  opens, and a connection dropped under those writes makes the client abort (1006) without
+  reading the 1008 and its reason. Expiry closes an idle socket the same way:
   every socket (and the SSE chat stream, and the RPC socket's event stream,
   `build_event_stream`) also waits on `session.over()`, which completes when
   the grant ends or the token expires (leeway included). A new socket type must watch
@@ -562,8 +635,9 @@ them against those two guards.
   the auto-permit as its caller, so `agent.permitCapability`'s guard decides whether the caller
   may approve and its handler caps the approval at the caller's own capabilities.
   `capabilities::permit_capability` is the dev-mode auto-permit.
-- Live queries: `subscribeQuery` / `modelSubscribe` take the id the client minted
-  (`subscriptionId`, required: 1 to 64 characters of `[A-Za-z0-9-]`, else 400) and reply
+- Live queries: `perspective.subscribe { uuid, subscriptionId, model | sparql }` (exactly one of
+  `model` and `sparql`, else 400; `model` is `{ className | classNames, queryJson }`) takes the id
+  the client minted (`subscriptionId`, required: 1 to 64 characters of `[A-Za-z0-9-]`, else 400) and reply
   `{ subscriptionId, result, revision }` with it (revision 0, or later if a write landed while
   the first result was computed: the subscription is registered first). An id already
   registered on the perspective, by any connection, is refused with 409 and registers nothing
@@ -578,14 +652,14 @@ them against those two guards.
   bypass `events.watch`), and `ws_rpc::serve` ends them when the socket closes, and again as each
   call still in flight ends (a late subscribe). No keepalive; subscribing without a connection
   (REST) is a 400.
-- Opening a live query (the methods registered `.opens()`: `subscribeQuery` / `modelSubscribe`,
+- Opening a live query (the method registered `.opens()`: `subscribe`,
   generated into `OPENS_METHODS`) is the one kind of call that a socket close cancels (its
   `cancel_token` is a child of `Connection::closed`); every other call still finishes after the
   close. One connection runs at most `MAX_OPENING_LIVE_QUERIES` (8) of these opens at once, and
   the rest wait, cancellably. A subscribe cancelled before its reply unregisters its query again
   (`open_subscription`), and one whose open completed in the same poll as the cancel disposes it
   (`perspectives_ws::subscribed` checks the token). Cancelling cannot stop a SPARQL statement
-  that is already running: it stops at the next await, and the plain `subscribeQuery` first
+  that is already running: it stops at the next await, and a SPARQL `subscribe` first
   result has none (#1595). The SDK cancels an `OPENS_METHODS` call that timed out or was
   aborted, then disposes its id (`PerspectiveClient`): `request.cancel` is handled inline, before
   the dispose is dispatched, so whichever wins, nothing stays registered.

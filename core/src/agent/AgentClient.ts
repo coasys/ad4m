@@ -10,24 +10,61 @@ import {
 } from "./Agent";
 import { HostingUserInfo, PaymentRequestResult, ComputeLogEntry } from "../runtime/RuntimeTypes";
 import { AgentStatus } from "./AgentStatus";
+import { agentStatusEntry } from "./statusEntry";
+import type { Live } from "../mirror/Mirror";
+import type { Entry } from "../mirror/Entry";
 import { AGENT_KIND } from "./AgentKind";
 import { LinkMutations, LinkExpression, LinkInput, linkEqual } from "../links/Links";
 import { VerificationRequestResult } from "../runtime/RuntimeTypes";
-import { createPersistentCache } from "../cache/PersistentCache";
-import { KeyedCache, StoredEntry } from "../cache/KeyedCache";
+import type { KeyedCache, StoredEntry } from "../cache/KeyedCache";
+import type { PersistentCache } from "../cache/PersistentCache";
 import type { Agent as AgentData } from "../generated/api/Agent";
+import type { HostingUserInfo as HostingUserInfoData } from "../generated/api/HostingUserInfo";
 import type { AgentSignature } from "../generated/api/AgentSignature";
 import type { AgentWithIdentity } from "../generated/api/AgentWithIdentity";
-
-export interface InitializeArgs {
-  did: string;
-  didDocument: string;
-  keystore: string;
-  passphrase: string;
-}
+import type { AuthInfoInput as AuthInfoWire } from "../generated/api/AuthInfoInput";
+import type { EndedSessions } from "../generated/api/EndedSessions";
+import type { KeySessionResult } from "../generated/api/KeySessionResult";
+import type { RenewedSession } from "../generated/api/RenewedSession";
+import type { SessionChallenge } from "../generated/api/SessionChallenge";
+import type { SessionInfo } from "../generated/api/SessionInfo";
+import type { SignedKeyStatement } from "../generated/api/SignedKeyStatement";
+import type { UnsignedKeyStatement } from "../generated/api/UnsignedKeyStatement";
 
 function toAgent(data: AgentData | AgentWithIdentity | null): Agent | null {
   return data ? Agent.fromWire(data) : null;
+}
+
+/**
+ * A store of agents whose reads return `Agent` instances: IndexedDB keeps what structured clone
+ * leaves, plain objects, so the perspective's and links' methods are rebuilt on every read.
+ */
+function asAgentStore(store: PersistentCache<StoredEntry<Agent>>): PersistentCache<StoredEntry<Agent>> {
+  return {
+    get: async (key) => {
+      const entry = await store.get(key);
+      return entry?.value ? { ...entry, value: Agent.fromWire(entry.value as unknown as AgentData) } : entry;
+    },
+    put: (key, value) => store.put(key, value),
+    delete: (key) => store.delete(key),
+    clear: (prefix) => store.clear(prefix),
+  };
+}
+
+/**
+ * Replaces the own agent an entry holds. `agent.get` gives the identity the device key speaks
+ * for; a profile update or an `agent-updated` event carries none, so only a fresh held agent can
+ * say it. When the entry is not fresh (a revocation or a loss made it stale, nothing was read yet)
+ * the identity is not known: the entry is invalidated and the next read asks.
+ */
+function pushAgent(entry: Entry<Agent>, agent: Agent): void {
+  if (agent.identity === undefined) {
+    const { state, value } = entry.getSnapshot();
+    if (state !== 'fresh' || !value) return entry.invalidate();
+    // Only a known identity: the agent is the caller's result too, which gains no empty key.
+    if (value.identity !== undefined) agent.identity = value.identity;
+  }
+  entry.push(agent);
 }
 
 /** Most DIDs the executor takes in one `agent.byDIDs` call. */
@@ -35,35 +72,101 @@ const MAX_DIDS_PER_CALL = 200;
 
 export class AgentClient {
   #apiClient: ApiClient;
+  #me?: Entry<Agent>;
+  #status?: Entry<AgentStatus>;
+  #hosting?: Entry<HostingUserInfo>;
 
-  // byDID cache: concurrent misses go out in one `agent.byDIDs` call.
-  #agents: KeyedCache<Agent>;
   /**
-   * TTL of every cached profile, the own one too, in memory and in the
-   * persistent cache (ms). `agent-updated` only comes from this executor, so
-   * a profile changed through another executor of the same agent shows up
-   * when the entry expires.
+   * How long another agent's profile stays fresh (ms). `agent-updated` refreshes it
+   * early, but only comes from this executor, so a profile changed through another
+   * executor shows up when the entry expires.
    */
   static REMOTE_AGENT_TTL_MS = 5 * 60_000; // 5 minutes
+  /** Most other agents' profiles kept in memory. */
+  static MAX_MEM_ENTRIES = 200;
+  /** Most bytes (of JSON) of the profiles kept in memory. */
+  static MAX_MEM_BYTES = 5 * 1024 * 1024; // 5 MB
 
   constructor(baseUrl: string, token?: string, sharedApiClient?: ApiClient) {
     this.#apiClient = sharedApiClient || new ApiClient(baseUrl, token);
-    this.#agents = new KeyedCache<Agent>({
-      loadMany: (dids) => this.#loadAgents(dids),
-      maxBatch: MAX_DIDS_PER_CALL,
-      persistent: createPersistentCache<StoredEntry<Agent>>('ad4m-agent-cache', 'agents'),
-      maxAgeMs: () => AgentClient.REMOTE_AGENT_TTL_MS,
-      persistentMaxAgeMs: () => AgentClient.REMOTE_AGENT_TTL_MS,
+  }
+
+  /**
+   * The agent itself. One value is kept per client and followed: `agent-updated` for the
+   * own DID and the results of {@link updatePublicPerspective} and
+   * {@link updateDirectMessageLanguage} replace it. The value is shared: do not change it.
+   */
+  me(): Live<Agent> {
+    return this.#meEntry();
+  }
+
+  /** The one `agent.get` entry of this client's mirror, made on first use. */
+  #meEntry(): Entry<Agent> {
+    this.#me ??= this.#apiClient.mirror.entry<Agent>({
+      method: 'agent.get',
+      load: async () => toAgent(await this.#apiClient.call('agent.get', {})) as Agent,
+      on: {
+        // The identity the device key speaks for is in the status too: when it moved (a revocation), the held one is old.
+        // With none held, a first read may be on its way: invalidating drops that answer, and its reader gets the next read.
+        'agent-status-changed': (event, entry) => {
+          const held = entry.getSnapshot().value;
+          if (!held || (held.identity ?? null) !== (event.agent.identity ?? null)) entry.invalidate();
+        },
+        'agent-updated': (event, entry) => {
+          const own = this.#ownDid();
+          // Cold: the event cannot be matched to the own agent yet. Whatever the entry
+          // read meanwhile may be older than it, so that answer is not kept: its reader gets the next read.
+          if (!own) entry.invalidate();
+          else {
+            const agent = Agent.fromWire(event.agent);
+            if (agent.did === own) pushAgent(entry, agent);
+          }
+        },
+      },
+    });
+    return this.#me;
+  }
+
+  /**
+   * The profiles of other agents: the mirror's cache of `agent.byDIDs`, fresh for
+   * {@link AgentClient.REMOTE_AGENT_TTL_MS}, replaced at once by `agent-updated`, at most
+   * {@link AgentClient.MAX_MEM_ENTRIES} / {@link AgentClient.MAX_MEM_BYTES} in memory.
+   * Concurrent misses go out in one call; stored profiles are shown stale and read once per session.
+   */
+  #agents(): KeyedCache<Agent> {
+    return this.#apiClient.mirror.cache<Agent>({
+      method: 'agent.byDIDs',
+      on: { 'agent-updated': (event, cache) => { const agent = Agent.fromWire(event.agent); if (agent.did) cache.set(agent.did, agent); } },
+      options: () => ({
+        loadMany: (dids) => this.#loadAgents(dids),
+        maxBatch: MAX_DIDS_PER_CALL,
+        persistent: asAgentStore(this.#apiClient.mirror.persistent<StoredEntry<Agent>>('ad4m-agent-cache', 'agents')),
+        persistentStale: true,
+        maxAgeMs: () => AgentClient.REMOTE_AGENT_TTL_MS,
+        limits: () => ({ entries: AgentClient.MAX_MEM_ENTRIES, bytes: AgentClient.MAX_MEM_BYTES }),
+      }),
     });
   }
 
-  async me(): Promise<Agent> {
-    return toAgent(await this.#apiClient.call('agent.get', {}));
+  /**
+   * The agent's status. One value is kept per client and followed: `agent-status-changed`
+   * and the results of {@link generate}, {@link import}, {@link lock} and {@link unlock}
+   * replace it, and a reconnect makes the next read ask the executor again. Concurrent
+   * reads share one request. The value is shared: do not change it.
+   */
+  status(): Live<AgentStatus> {
+    return this.#statusEntry();
   }
 
-  async status(): Promise<AgentStatus> {
-    const agentStatus = await this.#apiClient.call('agent.status', {});
-    return new AgentStatus(agentStatus);
+  #statusEntry(): Entry<AgentStatus> {
+    return (this.#status ??= agentStatusEntry(this.#apiClient));
+  }
+
+  /** Keeps the status the executor returned from a call that changes it. */
+  #keepStatus(wire: object): AgentStatus {
+    const status = new AgentStatus(wire);
+    this.#statusEntry().push(status);
+    return status;
   }
 
   /** Creates the agent's keys and DID on first run. The executor refuses (409)
@@ -71,32 +174,27 @@ export class AgentClient {
    *  `generate` never replaces the existing keys and DID. */
   async generate(passphrase: string, options?: CallOptions): Promise<AgentStatus> {
     const result = await this.#apiClient.call('agent.generate', { passphrase }, options);
-    return new AgentStatus(result);
-  }
-
-  async import(args: InitializeArgs): Promise<AgentStatus> {
-    const result = await this.#apiClient.call('agent.import', { ...args });
-    return new AgentStatus(result);
+    return this.#keepStatus(result);
   }
 
   async lock(passphrase: string): Promise<AgentStatus> {
     const result = await this.#apiClient.call('agent.lock', { passphrase });
-    return new AgentStatus(result);
+    return this.#keepStatus(result);
   }
 
   async unlock(passphrase: string, holochain = true, options?: CallOptions): Promise<AgentStatus> {
     const result = await this.#apiClient.call('agent.unlock', { passphrase, holochain }, options);
-    return new AgentStatus(result);
+    return this.#keepStatus(result);
   }
 
   /**
-   * The agent with this DID, or `null` when it is unknown. Concurrent calls
-   * for any DIDs share one `agent.byDIDs` request.
+   * The agent with this DID, or `null` when it is unknown. Concurrent reads of any DIDs
+   * share one `agent.byDIDs` request. The snapshot's value is `undefined` until a read
+   * answers; an unknown DID is `fresh` with the value `null` while the view has a
+   * subscriber (the answer is not kept, so a later read asks again).
    */
-  async byDID(did: string): Promise<Agent> {
-    // agent-updated events refresh cached entries before their TTL runs out.
-    this.#listen();
-    return this.#agents.get(did);
+  byDID(did: string): Live<Agent | null> {
+    return this.#agents().live(did);
   }
 
   /**
@@ -115,25 +213,22 @@ export class AgentClient {
     }
   }
 
-  #cacheAgent(agent: Agent): void {
-    if (!agent.did) return;
-    this.#agents.set(agent.did, agent);
-    this.#listen();
+  /**
+   * Keeps the agent an own profile write returned: its profile entry and the own entry. When an
+   * event or an invalidation changed the own entry since the write went out (`since` is its
+   * version then), nothing orders the two: the event may be newer than the reply, or a late one
+   * of an earlier write. The own entry is then invalidated, so the next read asks the executor.
+   */
+  #cacheAgent(agent: Agent | null, since: number): void {
+    if (!agent?.did) return;
+    if (this.#meEntry().version !== since) return this.#meEntry().invalidate();
+    this.#agents().set(agent.did, agent);
+    pushAgent(this.#meEntry(), agent);
   }
 
-  /**
-   * Invalidate a specific DID's cache entry in both L1 and L2.
-   */
-  invalidateByDid(did: string): void {
-    this.#agents.delete(did);
-  }
-
-  /**
-   * Clear the entire L1 (memory) byDID cache.
-   * L2 (IndexedDB) is preserved — agent data remains valid across sessions.
-   */
-  clearByDidCache(): void {
-    this.#agents.clear();
+  /** The own DID as far as the mirror knows it, without a request. */
+  #ownDid(): string | undefined {
+    return this.#statusEntry().getSnapshot().value?.did || this.#meEntry().getSnapshot().value?.did || undefined;
   }
 
   async updatePublicPerspective(perspective: PerspectiveInput): Promise<Agent> {
@@ -146,11 +241,11 @@ export class AgentClient {
         proof: { key: proof.key, signature: proof.signature, valid: proof.valid, invalid: proof.invalid },
       })),
     };
+    const since = this.#meEntry().version;
     const agent = toAgent(await this.#apiClient.call('agent.updateProfile', { publicPerspective }));
 
-    // Immediately update byDID cache so subsequent byDID() calls
-    // return fresh data without waiting for the agent-updated event
-    this.#cacheAgent(agent);
+    // Read-your-writes: me() and byDID() answer with the result without waiting for the agent-updated event.
+    this.#cacheAgent(agent, since);
 
     return agent;
   }
@@ -192,11 +287,10 @@ export class AgentClient {
   }
 
   async updateDirectMessageLanguage(directMessageLanguage: string): Promise<Agent> {
+    const since = this.#meEntry().version;
     const agent = toAgent(await this.#apiClient.call('agent.updateProfile', { dmLanguage: directMessageLanguage }));
 
-    // Immediately update byDID cache so subsequent byDID() calls
-    // return fresh data without waiting for the agent-updated event
-    this.#cacheAgent(agent);
+    this.#cacheAgent(agent, since);
 
     return agent;
   }
@@ -216,15 +310,6 @@ export class AgentClient {
   async entanglementProofPreFlight(deviceKey: string, deviceKeyType: string): Promise<EntanglementProof> {
     return this.#apiClient.call('agent.entanglementProofPreflight', { deviceKey, deviceKeyType });
   }
-
-  /** Keeps cached agents fresh; registering again changes nothing. */
-  #listen(): void {
-    this.#apiClient.on('agent-updated', this.#onAgentUpdated);
-  }
-
-  #onAgentUpdated = (event: { agent: AgentData }): void => {
-    this.#cacheAgent(Agent.fromWire(event.agent));
-  };
 
   /**
    * Asks the executor for a capability token. `agent` names the agent the token will act
@@ -248,6 +333,10 @@ export class AgentClient {
     return this.#apiClient.call('agent.generateJwt', { requestId, rand });
   }
 
+  /**
+   * Always one request: not mirrored. `apps-changed` is sent only when a grant is
+   * minted, and `removeApp` / `revokeToken` send nothing, so no event says the list is stale.
+   */
   async getApps(): Promise<Apps[]> {
     return this.#apiClient.call('agent.getApps', {});
   }
@@ -285,7 +374,10 @@ export class AgentClient {
     return this.#apiClient.call('user.verifyEmail', { email, code, verificationType });
   }
 
-  /** Revokes this client's user token. The executor then closes the client's sockets. */
+  /**
+   * Revokes this client's token: a user's login, an app's, or a key session's. The executor
+   * then closes the client's sockets. A key session's device key stays valid.
+   */
   async logout(): Promise<boolean> {
     return this.#apiClient.call('user.logout', {});
   }
@@ -299,17 +391,110 @@ export class AgentClient {
     return this.#apiClient.call('user.revokeAllSessions', email === undefined ? {} : { email });
   }
 
-  // Hosting methods
-  async hostingUserInfo(): Promise<HostingUserInfo> {
-    const info = (await this.#apiClient.call('hosting.info', {})).userInfo ?? {
-      email: '', credits: null, hotWalletAddress: null, freeAccess: false,
-    };
-    return new HostingUserInfo(
-      info.email,
-      info.freeAccess ? 'unlimited' : String(info.credits ?? 0),
-      info.hotWalletAddress || undefined,
-      !!info.freeAccess,
+  // Key sessions: login with one of the person's device keys
+
+  /**
+   * A one-use challenge (60 s) for a key statement, the executor's DID (the statement's
+   * `executor`) and the challenge's expiry by the executor's clock. Each address holds at
+   * most 100 open challenges (`too-many-challenges` past that). On a key session the
+   * challenge is the session's renewal challenge: one per session, so asking again closes the
+   * one before.
+   */
+  async sessionChallenge(): Promise<SessionChallenge> {
+    return this.#apiClient.call('user.sessionChallenge', {});
+  }
+
+  /**
+   * Logs in with a `login` statement that a device key signed under `coasys:session`. The
+   * executor gives the operator role to its operator record's identity, or a session on the
+   * local agent that speaks for the identity; it refuses with one reason: `challenge`,
+   * `audience`, `no-public-origin`, `signature`, `key`, `not-known` or `store-unavailable`.
+   * The statement's `audience` is the origin this client dialed (`https://host[:port]`): the
+   * executor accepts only its configured `public_origins`. Without them, a loopback-only
+   * executor accepts its own loopback origins, and a listener the network reaches accepts no
+   * origin. So a statement a relaying server obtained for its own origin is refused. The
+   * token lives one hour.
+   */
+  async loginWithKey(proof: SignedKeyStatement, app: AuthInfoWire): Promise<KeySessionResult> {
+    return this.#apiClient.call('user.loginWithKey', { proof, app });
+  }
+
+  /**
+   * Renews this client's key session with a `renew` statement of the same key naming its
+   * grant: one more hour, the same grant id. Open sockets stay open. Use the returned token for
+   * new connections.
+   */
+  async renewSession(proof: SignedKeyStatement): Promise<RenewedSession> {
+    return this.#apiClient.call('user.renewSession', { proof });
+  }
+
+  /** This client's own session: its role, agent, identity, grant and expiry. */
+  async currentSession(): Promise<SessionInfo> {
+    return this.#apiClient.call('user.currentSession', {});
+  }
+
+  /**
+   * Log out everywhere on this executor: ends every session of this client's identity (and,
+   * on a managed agent, every session of that agent). `keepCurrent` keeps this client's own;
+   * `before` (Unix seconds) ends only sessions opened before it.
+   */
+  async endAllSessions(keepCurrent: boolean, before?: number): Promise<EndedSessions> {
+    return this.#apiClient.call(
+      'user.endAllSessions',
+      before === undefined ? { keepCurrent } : { keepCurrent, before },
     );
+  }
+
+  /**
+   * Signs a native key statement with this executor's own device key, as the identity it
+   * speaks for. Local only: it answers only the operator on this machine, that is the admin
+   * credential, or no token on an executor without one, on a loopback listener. Every other caller
+   * gets 403 `local-only`, the admin credential on a network listener and an operator from a key
+   * login included. Its caller is the shell on the machine that signs a login to another executor.
+   */
+  async signSessionStatement(statement: UnsignedKeyStatement): Promise<SignedKeyStatement> {
+    return this.#apiClient.call('agent.signSessionStatement', { statement });
+  }
+
+  // Hosting methods
+  /**
+   * The hosting account of this client's user. One value is kept per client and followed:
+   * `hosting-user-info-changed` replaces it, {@link setHotWalletAddress} makes it stale, and a
+   * reconnect makes the next read ask the executor again. Concurrent reads share one request.
+   * The value is shared: do not change it.
+   */
+  hostingUserInfo(): Live<HostingUserInfo> {
+    return this.#hostingEntry();
+  }
+
+  /** The one `hosting.info` entry of this client's mirror, made on first use; it hears `hosting-user-info-changed`. */
+  #hostingEntry(): Entry<HostingUserInfo> {
+    this.#hosting ??= this.#apiClient.mirror.entry<HostingUserInfo>({
+      method: 'hosting.info',
+      load: async () => {
+        const info = (await this.#apiClient.call('hosting.info', {})).userInfo ?? {
+          email: '', credits: null, hotWalletAddress: null, freeAccess: false,
+        };
+        return new HostingUserInfo(
+          info.email,
+          info.freeAccess ? 'unlimited' : String(info.credits ?? 0),
+          info.hotWalletAddress || undefined,
+          !!info.freeAccess,
+        );
+      },
+      // An operator's client hears the events of every user, so only an event for the user
+      // this entry holds replaces it; any other event says the entry may be old.
+      on: {
+        'hosting-user-info-changed': (event: HostingUserInfoData, entry) => {
+          if (entry.getSnapshot().value?.email === event.email) {
+            entry.push(new HostingUserInfo(event.email, event.remainingCredits, event.hotWalletAddress || undefined, event.freeAccess));
+          } else {
+            entry.invalidate();
+          }
+        },
+      },
+    });
+    return this.#hosting;
   }
 
   async computeLog(since?: string, limit?: number, userEmail?: string): Promise<ComputeLogEntry[]> {
@@ -317,7 +502,10 @@ export class AgentClient {
   }
 
   async setHotWalletAddress(address: string): Promise<boolean> {
-    return this.#apiClient.call('hosting.setHotWallet', { address });
+    const set = await this.#apiClient.call('hosting.setHotWallet', { address });
+    // The executor publishes no event for this write: the held info is old.
+    this.#hostingEntry().invalidate();
+    return set;
   }
 
   async requestPayment(amountHOT: string): Promise<PaymentRequestResult> {

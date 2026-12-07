@@ -18,24 +18,18 @@ import { AIClient } from "../ai/AIClient";
 
 import { getPropertiesMetadata, getRelationsMetadata } from "../model/decorators";
 import { AllInstancesResult } from "../model/types";
-import { LiveQuery, LiveQueryStatus, Subscribed } from "./LiveQuery";
+import type { LiveOptions, LiveQuery, SparqlRows } from "./LiveQuery";
 import type { TranscriptTurn } from "../generated/api";
 import type { AgentMessage } from "../generated/api/AgentMessage";
 import type { AgentReply } from "../generated/api/AgentReply";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 import type { RegisterResult } from "../generated/api/RegisterResult";
-import type {
-    CollectionItemAdded, CollectionItemRemoved, InstanceAddToCollection, InstanceCreate,
-    InstanceCreated, InstanceRemove, InstanceRemoveFromCollection, InstanceRemoved,
-    InstanceUpdate, InstanceUpdated,
-} from "../generated/api";
+import type { MutateOp, PerspectiveMutateResult, Returns } from "../generated/api";
 
 import { SHACLShape } from "../shacl/SHACLShape";
 import { SHACLFlow } from "../shacl/SHACLFlow";
 import { Ad4mModel } from "../model/Ad4mModel";
 import type { AddAutoProcessorConfig, InterpretationOverlayInfo, RawScope, RunInterpretationObserveOptions } from "./AutoProcessor";
-
-type QueryCallback = (result: AllInstancesResult) => void;
 
 /** A class registered in a perspective, as {@link PerspectiveProxy.shapes} reads it. */
 export interface RegisteredShape {
@@ -58,117 +52,9 @@ function extractNamespaceFromUri(uri: string): string {
 }
 
 
-/** A live SPARQL or model query with its latest result.
- *
- * `subscribe()` opens the query and resolves once the first result is in;
- * `onResult()` callbacks then get every later result. The executor sends
- * only changes; `LiveQuery` applies them, recovers from a missed update and
- * re-opens the query after a reconnect. Call `dispose()` when done.
- *
- * ```typescript
- * const subscription = await perspective.subscribeQuery("SELECT ?s WHERE { ?s ?p ?o }");
- * const remove = subscription.onResult(result => console.log(result));
- * subscription.dispose();
- * ```
- */
-export class QuerySubscriptionProxy {
-    #live: LiveQuery;
-    #callbacks = new Set<QueryCallback>();
-    #initialized: Promise<boolean>;
-    #initResolve?: (value: boolean) => void;
-    #initReject?: (reason?: any) => void;
-
-    /** With `className`, `query` is a model query (JSON) over that class or
-     *  union of classes, opened with `modelSubscribe`; results are
-     *  `{ instances, totalCount }`. Without it, `query` is SPARQL. */
-    constructor(uuid: string, query: string, client: PerspectiveClient, className?: string | string[]) {
-        const open = className === undefined
-            ? (signal: AbortSignal) => client.subscribeQuery(uuid, query, { signal })
-            : (signal: AbortSignal) => client.modelSubscribe(uuid, className, query, { signal });
-        this.#live = new LiveQuery(client, uuid, open, result => this.#deliver(result));
-        this.#initialized = new Promise<boolean>((resolve, reject) => {
-            this.#initResolve = resolve;
-            this.#initReject = reject;
-        });
-        // `subscribe()` throws the same error, so a caller who never reads
-        // `initialized` must not get an unhandled rejection from it.
-        this.#initialized.catch(() => {});
-    }
-
-    /** Open the query; resolves with the first result delivered. */
-    async subscribe() {
-        try {
-            this.#deliver(await this.#live.start());
-        } catch (error) {
-            this.#initReject?.(error);
-            this.#initResolve = this.#initReject = undefined;
-            throw error;
-        }
-    }
-
-    /** The executor's id for this subscription. */
-    get id(): string {
-        return this.#live.id;
-    }
-
-    /** Resolves once the first result has arrived. */
-    get initialized(): Promise<boolean> {
-        return this.#initialized;
-    }
-
-    /** The latest result. */
-    get result(): AllInstancesResult {
-        return this.#live.result;
-    }
-
-    /** Call `callback` with every later result. Returns a remover. */
-    onResult(callback: QueryCallback): () => void {
-        this.#callbacks.add(callback);
-        return () => this.#callbacks.delete(callback);
-    }
-
-    /** Whether the query lost its subscription (a reconnect, a failed
-     *  resync), could not open it again yet and is retrying: `result` is then
-     *  not live. */
-    get reopening(): boolean {
-        return this.#live.reopening;
-    }
-
-    /** Call `listener` on each failed re-open of the subscription and when a
-     *  re-open succeeds after one failed (see {@link LiveQueryStatus}).
-     *  Returns a remover. */
-    onStatus(listener: (status: LiveQueryStatus) => void): () => void {
-        return this.#live.onStatus(listener);
-    }
-
-    #deliver(result: AllInstancesResult) {
-        this.#initResolve?.(true);
-        this.#initResolve = this.#initReject = undefined;
-        for (const callback of this.#callbacks) {
-            try {
-                callback(result);
-            } catch (e) {
-                console.error('Error in query subscription callback:', e);
-            }
-        }
-    }
-
-    /** End the subscription on the executor and drop all callbacks. With
-     *  `cancelOpening`, a `subscribe()` still waiting on the executor is
-     *  cancelled too, and rejects. */
-    dispose(options: { cancelOpening?: boolean } = {}) {
-        this.#live.dispose(options);
-        this.#callbacks.clear();
-    }
-}
-
 /** Link status argument. The executor accepts either case and returns links
  *  with the upper-case form (`LinkExpression.status`). */
 export type LinkStatus = "shared" | "local" | "SHARED" | "LOCAL"
-interface Parameter {
-    name: string
-    value: string
-}
 
 /**
  * PerspectiveProxy provides a high-level interface for working with AD4M Perspectives - agent-centric semantic graphs
@@ -201,7 +87,7 @@ interface Parameter {
  * 
  * // Use Social DNA
  * await Todo.register(perspective);
- * const todo = await perspective.createSubject("Todo", "expression://123");
+ * const todo = await Todo.create(perspective, { title: "Write" });
  * 
  * // Subscribe to changes
  * perspective.on("link-added", ({ link }) => {
@@ -232,13 +118,13 @@ export class PerspectiveProxy {
     #handle: PerspectiveHandle
     #client: PerspectiveClient
 
-    /** @internal Exposed for ModelQueryBuilder subscription management */
+    /** @internal The client live queries open their subscriptions through. */
     get client(): PerspectiveClient { return this.#client; }
 
     /** Releases of the handlers `on()` registered and has not released yet. */
     #releases = new Set<() => void>()
-    /** The `interpretationOverlays()` RPC currently in flight, shared by concurrent callers. */
-    #overlaysInFlight: Promise<InterpretationOverlayInfo[]> | null = null
+    /** The `interpretationOverlays()` RPCs currently in flight, by scope, shared by concurrent callers of that scope. */
+    #overlaysInFlight = new Map<string, Promise<InterpretationOverlayInfo[]>>()
 
     /**
      * Creates a new PerspectiveProxy instance.
@@ -271,70 +157,6 @@ export class PerspectiveProxy {
         this.sharedUrl = handle.sharedUrl;
         this.neighbourhood = handle.neighbourhood;
         this.state = handle.state;
-    }
-
-    /**
-     * Executes a set of actions on an expression with optional parameters.
-     * Used internally by Social DNA flows and subject class operations.
-     * 
-     * Actions are specified as an array of commands that modify links in the perspective.
-     * Each action is an object with the following format:
-     * ```typescript
-     * {
-     *   action: "addLink" | "removeLink" | "setSingleTarget" | "collectionSetter",
-     *   source: string,    // Usually "this" to reference the current expression
-     *   predicate: string, // The predicate URI
-     *   target: string     // The target value or "value" for parameters
-     * }
-     * ```
-     * 
-     * Available commands:
-     * - `addLink`: Creates a new link
-     * - `removeLink`: Removes an existing link
-     * - `setSingleTarget`: Removes all existing links with the same source/predicate and adds a new one
-     * - `collectionSetter`: Special command for setting relation properties
-     * 
-     * When used with parameters, the special value "value" in the target field will be 
-     * replaced with the actual parameter value.
-     * 
-     * @example
-     * ```typescript
-     * // Add a state link and remove an old one
-     * await perspective.executeAction([
-     *   {
-     *     action: "addLink",
-     *     source: "this",
-     *     predicate: "todo://state", 
-     *     target: "todo://doing"
-     *   },
-     *   {
-     *     action: "removeLink",
-     *     source: "this",
-     *     predicate: "todo://state",
-     *     target: "todo://ready"
-     *   }
-     * ], "expression://123");
-     * 
-     * // Set a property using a parameter
-     * await perspective.executeAction([
-     *   {
-     *     action: "setSingleTarget",
-     *     source: "this",
-     *     predicate: "todo://title",
-     *     target: "value"
-     *   }
-     * ], "expression://123", [
-     *   { name: "title", value: "New Title" }
-     * ]);
-     * ```
-     * 
-     * @param actions - Array of action objects to execute
-     * @param expression - Target expression address (replaces "this" in actions)
-     * @param parameters - Optional parameters that replace "value" in actions
-     * @param batchId - Optional batch ID to group this operation with others
-     */
-    async executeAction(actions, expression, parameters: Parameter[], batchId?: string) {
-        return this.#client.executeCommands(this.#handle.uuid, JSON.stringify(actions), expression, JSON.stringify(parameters), batchId)
     }
 
     /**
@@ -383,7 +205,7 @@ export class PerspectiveProxy {
         classes?: string[],
         options?: CallOptions & {
             existingScope?: RawScope,
-            mintScope?: RawScope,
+            mintScopes?: RawScope[],
             /** Report progress while the pass runs — see {@link RunInterpretationObserveOptions}. */
             observe?: RunInterpretationObserveOptions,
         },
@@ -392,14 +214,14 @@ export class PerspectiveProxy {
         // The scopes were already unreachable from here for that reason, and a fourth, fifth and
         // sixth positional parameter would have made `undefined, undefined, { … }` the normal way
         // to ask for the only one of them most callers want.
-        const { existingScope, mintScope, observe, ...callOptions } = options ?? {}
+        const { existingScope, mintScopes, observe, ...callOptions } = options ?? {}
         return await this.#client.runInterpretation(
             this.#handle.uuid,
             transcript,
             basePrefix,
             classes,
             existingScope,
-            mintScope,
+            mintScopes,
             observe,
             callOptions,
         )
@@ -503,24 +325,31 @@ export class PerspectiveProxy {
      * Pending interpretation overlays on this perspective — LLM suggestions the
      * §4 divergence gate staged rather than applied, awaiting human accept/reject.
      *
-     * Concurrent callers share one in-flight RPC. Nothing is kept after it
-     * settles, so every call made after that fetches from the executor again.
-     * {@link acceptInterpretation} and {@link rejectInterpretation} detach the
-     * in-flight RPC, so a read issued after they resolve never joins a read
-     * that started before the write.
+     * With a `scope` (`{ id, predicate }`), only the overlays on the records the links
+     * `<scope.id> <scope.predicate> ?` point to are listed; the executor filters, so a
+     * review list of one collection or one call does not read every overlay of the
+     * perspective. Without one, every overlay is listed.
+     *
+     * Concurrent callers with the same scope (or none) share one in-flight RPC; callers
+     * with different scopes do not. Nothing is kept after it settles, so every call made
+     * after that fetches from the executor again.
+     * {@link acceptInterpretation} and {@link rejectInterpretation} detach every in-flight
+     * RPC, so a read issued after they resolve never joins a read that started before the write.
      * Each caller gets its own copy of the array.
      */
-    async interpretationOverlays(): Promise<InterpretationOverlayInfo[]> {
-        if (this.#overlaysInFlight) {
-            return [...(await this.#overlaysInFlight)]
+    async interpretationOverlays(scope?: RawScope): Promise<InterpretationOverlayInfo[]> {
+        const key = JSON.stringify(scope ? [scope.id, scope.predicate] : null)
+        const shared = this.#overlaysInFlight.get(key)
+        if (shared) {
+            return [...(await shared)]
         }
-        const pending = this.#client.interpretationOverlays(this.#handle.uuid)
-        this.#overlaysInFlight = pending
+        const pending = this.#client.interpretationOverlays(this.#handle.uuid, scope)
+        this.#overlaysInFlight.set(key, pending)
         try {
             return [...(await pending)]
         } finally {
-            if (this.#overlaysInFlight === pending) {
-                this.#overlaysInFlight = null
+            if (this.#overlaysInFlight.get(key) === pending) {
+                this.#overlaysInFlight.delete(key)
             }
         }
     }
@@ -535,7 +364,7 @@ export class PerspectiveProxy {
             return await this.#client.acceptInterpretation(this.#handle.uuid, base, property)
         } finally {
             // A read already in flight may predate this write; later callers must not join it.
-            this.#overlaysInFlight = null
+            this.#overlaysInFlight.clear()
         }
     }
 
@@ -549,7 +378,7 @@ export class PerspectiveProxy {
             return await this.#client.rejectInterpretation(this.#handle.uuid, base, property)
         } finally {
             // A read already in flight may predate this write; later callers must not join it.
-            this.#overlaysInFlight = null
+            this.#overlaysInFlight.clear()
         }
     }
 
@@ -559,16 +388,24 @@ export class PerspectiveProxy {
      * hash over their content, and a receipt for the run can only speak for
      * exactly these instances, as they stood at completion. Naming outputs
      * for a non-terminal state is refused.
+     *
+     * A refused move rejects with an `RpcError` (status 409). Its `data` is a
+     * {@link FlowRefusal}: branch on `data.kind`. Any other failure is status
+     * 500 with no `data`.
      */
     async proposeFlowTransition(instanceUri: string, toState: string, rationale?: string, outputs?: FlowOutputRef[]): Promise<FlowProposeResult> {
         return await this.#client.proposeFlowTransition(this.#handle.uuid, instanceUri, toState, rationale, outputs)
     }
 
+    /** Co-sign a proposal. A refusal rejects like {@link PerspectiveProxy.proposeFlowTransition}. */
     async acceptFlowProposal(proposalUri: string): Promise<FlowFireOutcome[]> {
         return await this.#client.acceptFlowProposal(this.#handle.uuid, proposalUri)
     }
 
-    /** Withdraw our own links from a proposal; resolves to how many went. */
+    /**
+     * Withdraw our own links from a proposal; resolves to how many went.
+     * A refusal rejects like {@link PerspectiveProxy.proposeFlowTransition}.
+     */
     async rejectFlowProposal(proposalUri: string): Promise<number> {
         return await this.#client.rejectFlowProposal(this.#handle.uuid, proposalUri)
     }
@@ -652,33 +489,6 @@ export class PerspectiveProxy {
     }
 
     /**
-     * Executes a Prolog query against the perspective's knowledge base.
-     * This is a powerful way to find complex patterns in the graph.
-     * 
-     * @param query - Prolog query string
-     * @returns Query results or false if no results
-     * 
-     * @example
-     * ```typescript
-     * // Find friends of friends
-     * const results = await perspective.infer(`
-     *   triple(A, "knows", B),
-     *   triple(B, "knows", C),
-     *   A \= C
-     * `);
-     * 
-     * // Find all active todos
-     * const todos = await perspective.infer(`
-     *   instance(Todo, "Todo"),
-     *   property_getter("Todo", Todo, "state", "active")
-     * `);
-     * ```
-     */
-    async infer(query: string, options?: CallOptions): Promise<any> {
-        return await this.#client.queryProlog(this.#handle.uuid, query, options)
-    }
-
-    /**
      * Executes a SPARQL query against the perspective's link cache.
      * This allows powerful SQL-like queries on the link data stored in SPARQL.
      *
@@ -718,9 +528,10 @@ export class PerspectiveProxy {
      *   query over their union, whose rows carry `__subjectClass` and
      *   `__subjectClasses` (#1238)
      * @param queryJson - Structured query as JSON string
-     * @returns Object with `instances` array, and `totalCount` when the query sets `count: true`
+     * @returns Object with `instances` array, `totalCount` when the query sets `count: true`,
+     *   and `nextCursor` when the query sends `after` and a full page came back
      */
-    async modelQuery(className: string | string[], queryJson: string, options?: CallOptions): Promise<{ instances: any[], totalCount?: number }> {
+    async modelQuery(className: string | string[], queryJson: string, options?: CallOptions): Promise<{ instances: any[], totalCount?: number, nextCursor?: string }> {
         return await this.#client.modelQuery(this.#handle.uuid, className, queryJson, options);
     }
 
@@ -779,20 +590,6 @@ export class PerspectiveProxy {
         return await this.#client.evaluateGetters(
             this.#handle.uuid, className, instanceIds, propertyNames,
         );
-    }
-
-    /**
-     * Open a live model query on the executor. Later changes arrive as
-     * updates; `LiveQuery` (or `ModelQueryBuilder.subscribe()`) applies them.
-     * The subscription ends with `disposeQuerySubscription()` or when the
-     * socket closes.
-     *
-     * @param className - The model class name, or several (same as modelQuery)
-     * @param queryJson - JSON-serialized query parameters (same as modelQuery)
-     * @returns `subscriptionId`, initial `result` and `revision` (0)
-     */
-    async modelSubscribe(className: string | string[], queryJson: string): Promise<Subscribed> {
-        return await this.#client.modelSubscribe(this.#handle.uuid, className, queryJson);
     }
 
     /**
@@ -1016,24 +813,6 @@ export class PerspectiveProxy {
     }
 
     /**
-     * Loads a perspective snapshot, replacing current content.
-     * 
-     * @param snapshot - Perspective snapshot to load
-     */
-    async loadSnapshot(snapshot: Perspective) {
-        //Clean the input data from __typename
-        const cleanedSnapshot = JSON.parse(JSON.stringify(snapshot));
-        delete cleanedSnapshot.__typename;
-        cleanedSnapshot.links.forEach(link => {
-           delete link.data.__typename;
-        });
-
-        for(const link of cleanedSnapshot.links) {
-            await this.addLinkExpression(link)
-        }
-    }
-
-    /**
      * Gets a single target value matching a query.
      * Useful when you expect only one result.
      * 
@@ -1050,8 +829,7 @@ export class PerspectiveProxy {
      * ```
      */
     async getSingleTarget(query: LinkQuery): Promise<string|void> {
-        delete query.target
-        const foundLinks = await this.get(query)
+        const foundLinks = await this.get(new LinkQuery({ ...query, target: undefined }))
         if(foundLinks.length)
             return foundLinks[0].data.target
         else
@@ -1146,10 +924,12 @@ export class PerspectiveProxy {
      * ```
      *
      * A class whose stored shape already is the given one is left alone
-     * (`unchanged`): registering on every start writes nothing. The others
-     * are rewritten in one diff (`written`), which keeps links other apps
-     * put on the class. Both lists name classes by target class IRI.
-     * Answers once the executor reads the new shapes.
+     * (`unchanged`): registering on every start writes nothing, and the
+     * executor answers an all-unchanged call from its cached registry
+     * without taking the write mutex. The others are rewritten in one diff
+     * (`written`), which keeps links other apps put on the class. Both
+     * lists name classes by target class IRI. Answers once the executor
+     * reads the new shapes.
      *
      * Rejects, writing nothing, when two shapes name one class or share a
      * shape URI, or when another class holds a shape URI given here.
@@ -1324,114 +1104,29 @@ export class PerspectiveProxy {
     }
 
     /**
-     * Creates a new subject instance of the given subject class
-     * 
-     * @param subjectClass Either a string with the name of the subject class, or an object
-     * with the properties of the subject class.
-     * @param exprAddr The address of the expression to be turned into a subject instance
-     * @param initialValues Optional initial values for properties. If provided, these will be
-     * merged with constructor actions for better performance. A collection property accepts
-     * an array value and stores one entry per element; scalar properties store arrays/objects
-     * as a single JSON value.
-     * @param batchId Optional batch ID for grouping operations. If provided, returns the expression address
-     * instead of the subject proxy since the subject won't exist until the batch is committed.
-     * @returns A proxy object for the created subject, or just the expression address if in batch mode
-     */
-    async createSubject<T, B extends string | undefined = undefined>(
-        subjectClass: T, 
-        exprAddr: string,
-        initialValues?: Record<string, any>,
-        batchId?: B
-    ): Promise<B extends undefined ? T : string> {
-        await this.#client.createSubject(
-            this.#handle.uuid,
-            JSON.stringify({
-                className: await this.#className(subjectClass),
-                initialValues
-            }),
-            exprAddr,
-            initialValues ? JSON.stringify(initialValues) : undefined,
-            batchId
-        );
-
-        // Skip subject proxy creation when in batch mode since the subject won't exist until batch is committed
-        if (batchId) {
-            return exprAddr as B extends undefined ? T : string;
-        }
-
-        // Return the expression address directly — callers should use Ad4mModel or
-        // getSubjectData() to interact with the created instance.
-        return exprAddr as unknown as B extends undefined ? T : string;
-    }
-
-    /** Sets properties of an existing instance in the executor. Through an
-     *  abstract class (#1435), each value is written by every class of the
-     *  record that the abstract class reads, under its own name. */
-    async updateSubject(className: string, exprAddr: string, values: Record<string, any>, batchId?: string) {
-        await this.#client.updateSubject(this.#handle.uuid, className, exprAddr, JSON.stringify(values), batchId);
-    }
-
-    /**
-     * Creates an instance of a subject class, validated by the executor against the class's
-     * SHACL shape before anything is written (each property's type, which are required, which
-     * take a single value, `sh:in`): the same check as the MCP `instance_create` tool. A refused
-     * write rejects with an `RpcError` whose `data` is an `InstanceError` (status 422 and
-     * `kind: 'validation'` for a shape violation, with one `ValidationError` per property) and
-     * stages nothing. With `batchId` a non-validation failure can leave part of the write
-     * staged in the batch — discard it ({@link discardBatch}), don't commit it to keep
-     * earlier calls. An instance created in the same batch is not found — existence reads
-     * committed state only — so a create followed by an update, remove or
-     * `instanceAddToCollection` of the new instance in one batch fails `notFound`; put a new
-     * instance's initial collection items on the create itself.
+     * Writes instances of subject classes with an ordered list of create, update and delete
+     * ops, validated by the executor against each class's SHACL shape: the same check as the
+     * MCP `instance_*` tools. All ops apply or none do, and a later op sees what an earlier
+     * op of the call wrote. A refused call rejects with an `RpcError` whose `data` is an
+     * `InstanceError` (status 422 and `kind: 'validation'` for a shape violation, with one
+     * `ValidationError` per property) plus the `opIndex` of the failing op, and stages nothing.
+     * With `batch` the ops land on that batch's commit.
      *
      * @example
-     * const { baseUri } = await perspective.instanceCreate({ className: "Task", properties: { title: "Write" } });
+     * const { ids } = await perspective.mutate([
+     *     { op: "create", class: "Task", values: { title: "Write" } },
+     * ]);
      */
-    async instanceCreate(body: InstanceCreate): Promise<InstanceCreated> {
-        return this.#client.instanceCreate(this.#handle.uuid, body);
-    }
-
-    /** Sets single-valued properties of an instance, validated; the others stay. See {@link instanceCreate}. */
-    async instanceUpdate(body: InstanceUpdate): Promise<InstanceUpdated> {
-        return this.#client.instanceUpdate(this.#handle.uuid, body);
-    }
-
-    /** Removes an instance and every link to and from it. See {@link instanceCreate}. */
-    async instanceRemove(body: InstanceRemove): Promise<InstanceRemoved> {
-        return this.#client.instanceRemove(this.#handle.uuid, body);
-    }
-
-    /** Adds an item to a collection of an instance, validated. See {@link instanceCreate}. */
-    async instanceAddToCollection(body: InstanceAddToCollection): Promise<CollectionItemAdded> {
-        return this.#client.instanceAddToCollection(this.#handle.uuid, body);
-    }
-
-    /** Removes an item from a collection of an instance. See {@link instanceCreate}. */
-    async instanceRemoveFromCollection(body: InstanceRemoveFromCollection): Promise<CollectionItemRemoved> {
-        return this.#client.instanceRemoveFromCollection(this.#handle.uuid, body);
+    async mutate(
+        ops: MutateOp[],
+        options: { batch?: string, returns?: Returns } = {},
+    ): Promise<PerspectiveMutateResult> {
+        return this.#client.mutate(this.#handle.uuid, ops, options);
     }
 
     async getSubjectData<T>(subjectClass: T, exprAddr: string): Promise<T> {
         const className = await this.#className(subjectClass);
         return JSON.parse(await this.#client.getSubjectData(this.#handle.uuid, JSON.stringify({className}), exprAddr))
-    }
-
-    /** Removes a subject instance by running its (SDNA defined) destructor,
-     * which means removing links around the given expression address
-     *
-     * @param subjectClass Either a string with the name of the subject class, or an object
-     * with the properties of the subject class. In the latter case, the first subject class
-     * that matches the given properties will be used.
-     * @param exprAddr The address of the expression to be turned into a subject instance
-     * @param batchId Optional batch ID for grouping operations. If provided, the removal will be part of the batch
-     * and won't be executed until the batch is committed.
-     */
-    async removeSubject<T>(subjectClass: T, exprAddr: string, batchId?: string) {
-        // The executor runs the class's destructor: for an abstract class
-        // (#1435), the destructors of the record's classes it reads. A
-        // built-in one (`TextContent`, #1446) goes by its URI.
-        const className = await this.#className(subjectClass);
-        await this.#client.removeSubject(this.#handle.uuid, className, exprAddr, batchId);
     }
 
     /** Checks if the given expression is a subject instance of the given subject class
@@ -1601,20 +1296,30 @@ export class PerspectiveProxy {
         return this.#client.aiClient
     }
 
-    /** Live SPARQL query: resolves once the first result is in.
-     *  Call `dispose()` on the returned proxy when done. The executor
-     *  refuses a Prolog query (400): Prolog live queries are not supported. */
-    async subscribeQuery(query: string): Promise<QuerySubscriptionProxy> {
-        const subscription = new QuerySubscriptionProxy(this.uuid, query, this.#client);
-        try {
-            await subscription.subscribe();
-        } catch (e) {
-            // Nobody gets the proxy, so nobody can dispose it: left as is, it
-            // would re-open on every reconnect and retry for good (#1595).
-            subscription.dispose({ cancelOpening: true });
-            throw e;
-        }
-        return subscription;
+    /** A live SPARQL query. The first snapshot is the query's current rows;
+     *  later ones follow each change. The handle opens at once: `first`
+     *  rejects when the open fails (the executor refuses a Prolog query with
+     *  a 400: Prolog live queries are not supported). Call `dispose()` when
+     *  done.
+     *
+     *  An ASK query gives a boolean, not rows: use `liveSparql<boolean>`.
+     *
+     *  ```typescript
+     *  const live = perspective.liveSparql("SELECT ?s WHERE { ?s ?p ?o }");
+     *  const stop = live.subscribe(({ data, initial }) => console.log(data, initial));
+     *  const rows = await live.first;
+     *  // later
+     *  stop();
+     *  live.dispose();
+     *  ```
+     */
+    liveSparql<T = SparqlRows>(sparql: string, options: LiveOptions = {}): LiveQuery<T> {
+        return this.#client.liveQuery<T>(
+            this.uuid, { sparql },
+            // A copy: the subscription keeps the raw result to apply later diffs to.
+            rows => structuredClone(rows),
+            options,
+        );
     }
 
 }
