@@ -10,6 +10,15 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
+- **T21 executor logs.** T21 starts its own two executors. Each one's stdout
+  and stderr go to `executor-node1.log` and `executor-node2.log` in the
+  scenario run directory `ctx.tmpDirBase` (`<tmpdir>/ad4m-sfu-test-t21-*`,
+  `executor-log.ts`). Nightly, `integration-tests-sfu` copies that directory
+  into the `sfu-t21-logs` artifact on a pass and on a failure
+  (`SFU_KEEP_LOGS`), then removes it. T21 starts no cascade nodes.
+  `tests/sfu-t21-logs.unit.test.ts` (`pnpm run test-perf-unit`) checks the
+  files and that copy glob. The log file is opened before the executor
+  starts.
 - **A scenario attaches its renegotiation wire before the join.** The SFU
   publishes a joining peer's first offer as soon as it processes
   `sfu.callJoin` and sends it again only 10 s later, so a wire attached after
