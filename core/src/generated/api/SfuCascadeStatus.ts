@@ -4,13 +4,4 @@ import type { SfuCascadePipe } from "./SfuCascadePipe";
 /**
  * `sfu.cascadeStatus`: the SFU↔SFU pipes that are fully established.
  */
-export type SfuCascadeStatus = { 
-/**
- * Pipes whose offer/answer exchange is done.
- */
-establishedCount: number, 
-/**
- * Of those, the pipes whose transport is usable (ICE connected or
- * the control channel open). Media can cross only these.
- */
-connectedCount: number, pipes: Array<SfuCascadePipe>, };
+export type SfuCascadeStatus = { establishedCount: number, pipes: Array<SfuCascadePipe>, };
