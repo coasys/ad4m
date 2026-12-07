@@ -366,6 +366,20 @@ beforeEach(() => {
     FakePeerConnection.instances = []
 })
 
+// Every manager that joined is left after its test, passed or failed: a joined
+// call holds the receive watch's interval, which would keep Jest running.
+const joinedManagers = new Set<SfuManager>()
+const joinCall = SfuManager.prototype.join
+SfuManager.prototype.join = function (this: SfuManager, localStream: MediaStream) {
+    joinedManagers.add(this)
+    return joinCall.call(this, localStream)
+}
+afterEach(() => {
+    // Not awaited: `leave` stops the timers at once, and a test may leave an RPC unanswered.
+    for (const manager of joinedManagers) void manager.leave()
+    joinedManagers.clear()
+})
+
 // ── Server events ─────────────────────────────────────────────────
 
 test("the executor's ICE servers reach the connection as given, instead of the public STUN", async () => {
@@ -1198,11 +1212,11 @@ test("a roster that lists another device of this agent but not this session asks
 })
 
 for (const order of ["roster first", "notice first"] as const) {
-    test(`a replaced session left out of the roster never rebuilds (${order})`, async () => {
+    test(`a replaced session told before its resume replies never rebuilds (${order})`, async () => {
         // A later tab on this device took the call: the executor sends this
         // agent the notice and a roster listing the new session, not this one.
-        // Rejoining would replace the newer tab in turn. The resume's reply
-        // says unlisted either way; the replaced notice has stopped the call.
+        // Rejoining would replace the newer tab in turn. The notice stops the
+        // call before the roster is acted on, in either order of arrival.
         const api = fakeApi()
         const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
         await manager.join(fakeStream())
@@ -1226,6 +1240,48 @@ for (const order of ["roster first", "notice first"] as const) {
         expect(FakePeerConnection.instances).toHaveLength(1)
     })
 }
+
+test("a replaced session whose resume replies before its notice cannot take the call back", async () => {
+    // The executor drops the old session before it publishes the notice, so a
+    // resume in between says unlisted. The rebuild's join carries the replaced
+    // session key, which the executor refuses (409).
+    const api = fakeApi()
+    const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
+    const ended: CallEnded[] = []
+    manager.on("ended", (event: CallEnded) => ended.push(event))
+    await manager.join(fakeStream())
+    api.sfuCallResume.mockResolvedValue({ listed: false })
+    api.sfuCallLeave.mockResolvedValue(false)
+    api.sfuCallJoin.mockRejectedValue(new RpcError(409, "replaced by a newer session"))
+
+    api.emitRoster(roster([ALICE, ["P2", ME]], {}, { withoutMe: true }))
+    await flush()
+    api.emitReplaced(replaced(MINE))
+    await flush()
+
+    expect(ended).toEqual([endedReplaced(MINE)])
+    expect(api.sfuCallJoin).toHaveBeenCalledTimes(2)
+    expect(manager.getState().participantId).toBeNull()
+    expect(manager.getState().peerConnection).toBeNull()
+})
+
+test("a rebuilt session the roster leaves out is rebuilt while its quality preference is still being restored", async () => {
+    const api = fakeApi()
+    const manager = new SfuManager(api, ROOM, ME, URL)
+    await manager.join(fakeStream())
+    await manager.setQualityPreference("low")
+    const restore = deferred<boolean>()
+    api.sfuCallSetQualityPreference.mockImplementationOnce(() => restore.promise)
+    await iceState("failed")
+    expect(api.sfuCallJoin).toHaveBeenCalledTimes(2)
+
+    api.sfuCallResume.mockResolvedValueOnce({ listed: false })
+    api.emitRoster(roster([ALICE], {}, { withoutMe: true }))
+    await flush()
+
+    expect(api.sfuCallJoin).toHaveBeenCalledTimes(3)
+    restore.resolve(true)
+})
 
 test("the roster of a reconnect's own leave does not rebuild the rejoined call", async () => {
     // It arrives between the reconnect's leave and its join, while the manager
@@ -3924,8 +3980,9 @@ test("a trigger for the connection a rebuild replaced starts no ask — its foll
 
 // ── The call layer holds one timer: the receive-stall watchdog ────────────────────────────────
 //
-// RTP statistics raise no event, so the watchdog polls them. Every other
-// recovery step follows an event: ICE state, the roster, a call's reply.
+// RTP statistics raise no event, so the watchdog polls them. Besides it, only a
+// rebuild's rejoin back-off waits on time; every other recovery step follows an
+// event: ICE state, the roster, a call's reply.
 
 test("a joined call holds one timer, the receive watch, and leave takes it away", async () => {
     fakeTimers()
@@ -4026,6 +4083,47 @@ describe("the receive-stall watchdog", () => {
 
         expect(api.sfuCallRestartIce).toHaveBeenCalledTimes(2)
         expect(api.sfuCallLeave).not.toHaveBeenCalled()
+    })
+
+    test("media from the old path does not end the restart a network change put in the stall restart's place", async () => {
+        const { api, pc } = await flowingCall()
+        cutOff(pc)
+        await jest.advanceTimersByTimeAsync(7_000)
+        api.emitNetworkChange()
+        expect(api.sfuCallRestartIce).toHaveBeenCalledTimes(2)
+        pc.flow = { inbound: true, outbound: true, video: true, feedback: true }
+        await jest.advanceTimersByTimeAsync(2_000)
+
+        // The network change's restart is still in flight: ICE going down asks what
+        // is owed instead of sending another request.
+        api.sfuCallResume.mockImplementation(() => new Promise<SfuResumeResult>(() => {}))
+        await iceState("disconnected")
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(1)
+        expect(api.sfuCallRestartIce).toHaveBeenCalledTimes(2)
+    })
+
+    test("video turned on beside audio gets two video report intervals before a restart", async () => {
+        const { api, pc } = await flowingCall()
+        // Audio only, and nothing back: still inside the audio report window.
+        pc.flow = { inbound: false, outbound: true, video: false, feedback: false }
+        await jest.advanceTimersByTimeAsync(8_000)
+        expect(api.sfuCallRestartIce).not.toHaveBeenCalled()
+
+        pc.flow = { inbound: false, outbound: true, video: true, feedback: false }
+        await jest.advanceTimersByTimeAsync(2_000)
+        expect(api.sfuCallRestartIce).not.toHaveBeenCalled()
+        await jest.advanceTimersByTimeAsync(2_000)
+        expect(api.sfuCallRestartIce).toHaveBeenCalledTimes(1)
+    })
+
+    test("video that goes out only now and then does not put off the audio report window", async () => {
+        const { api, pc } = await flowingCall()
+        // A still screen share beside audio: video packets on every other read.
+        for (let second = 0; second < 14; second++) {
+            pc.flow = { inbound: false, outbound: true, video: second % 2 === 0, feedback: false }
+            await jest.advanceTimersByTimeAsync(1_000)
+        }
+        expect(api.sfuCallRestartIce).toHaveBeenCalledTimes(1)
     })
 
     test("a client that sends nothing is left alone: it cannot tell silence from a dead path", async () => {

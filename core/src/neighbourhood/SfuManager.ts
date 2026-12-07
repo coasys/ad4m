@@ -414,11 +414,12 @@ export class SfuManager {
     /** Settles when the latest join has its participant id, or failed. */
     private joinSettled: Promise<void> = Promise.resolve()
     private dataChannelUnsubscribe: (() => void) | null = null
-    /** The connection an ICE restart is in flight on, until ICE says how it went: `connected`
+    /** The ICE restart in flight, until ICE says how it went: `connected`
      *  ends it, `failed` rebuilds the call. ICE going disconnected again joins it, a network
      *  change replaces it. No timer ends it: ICE reports the outcome, and a session the server
-     *  dropped meanwhile is found by the roster and `sfu.callResume`. */
-    private restarting: RTCPeerConnection | null = null
+     *  dropped meanwhile is found by the roster and `sfu.callResume`. One object per restart,
+     *  so the watchdog can tell its own (`stalled`) from one that took its place. */
+    private restarting: { pc: RTCPeerConnection } | null = null
     private networkUnsubscribe: (() => void) | null = null
     /** The revision of the newest applied roster that listed this session.
      *  A resume's `listed: false` stands unless a roster newer than its ask
@@ -441,10 +442,10 @@ export class SfuManager {
     private static readonly AUDIO_REPORT_MS = 5_000
     /** The reports count as stopped only once more than this many in a row are missing. */
     private static readonly MISSED_REPORTS = 2
-    /** The connection a receive stall was found on and restarted ICE for, until media or a report
-     *  comes back. Found stalled again while set, the call is rebuilt: that rebuild is one of
+    /** The ICE restart a receive stall asked for, until media or a report comes back. Found
+     *  stalled again on its connection while set, the call is rebuilt: that rebuild is one of
      *  `rebuilds`, so a stall no rebuild cures ends with the rebuild budget. */
-    private stalled: RTCPeerConnection | null = null
+    private stalled: { pc: RTCPeerConnection } | null = null
 
     constructor(
         neighbourhood: SfuNeighbourhoodApi,
@@ -478,8 +479,8 @@ export class SfuManager {
      * Read the executor's ICE servers again. A TURN credential expires, and
      * the relay refuses a new allocation with an expired one, so each new
      * connection (a join, a rebuild) reads them first. An ICE restart keeps
-     * the connection's servers: if it cannot allocate, its timeout rebuilds
-     * the call, and the rebuild reads them. A read that fails or takes too
+     * the connection's servers: if it cannot allocate, ICE fails, which
+     * rebuilds the call, and the rebuild reads them. A read that fails or takes too
      * long keeps the servers the call has: it never holds up a join.
      */
     private refreshIceServers(): Promise<void> {
@@ -542,7 +543,9 @@ export class SfuManager {
                 if (generation !== this.generation) return
                 try {
                     await this.join(stream)
-                    if (this.qualityPreference) await this.setQualityPreference(this.qualityPreference)
+                    // Not awaited: the rebuild ends with the join. While it runs, `reconnect`
+                    // drops every signal that the new session is gone or its path failed.
+                    if (this.qualityPreference) void this.setQualityPreference(this.qualityPreference)
                     return
                 } catch (e) {
                     if (generation !== this.generation) return
@@ -592,7 +595,7 @@ export class SfuManager {
         const participantId = this.state.participantId
         if (this.restarting || this.reconnecting || this.state.peerConnection !== pc || !participantId) return
         console.info("SFU: restarting ICE")
-        this.restarting = pc
+        this.restarting = { pc }
         this.sendRestart(pc, participantId)
     }
 
@@ -692,7 +695,7 @@ export class SfuManager {
                 pc.iceConnectionState === "completed"
             ) {
                 // A working path ends a restart.
-                if (this.restarting === pc) this.endRestart()
+                if (this.restarting?.pc === pc) this.endRestart()
             }
         }
 
@@ -897,8 +900,10 @@ export class SfuManager {
      * (`listedAtRevision`), so a roster published just before this join
      * landed that arrives after it costs one ask, not a rebuild. A manager
      * with no session (between leave and join, or stopped because a later
-     * tab replaced it) asks nothing: `stop` drops `pc`, so a replaced session
-     * never rejoins and never takes the call back from the newer tab.
+     * tab replaced it) asks nothing. A replaced session whose reply lands
+     * before its `sfu-session-replaced` notice tries one rejoin: the executor
+     * refuses its session key (409), so it ends `replaced` and never takes
+     * the call back from the newer tab.
      */
     private noticeRoster(pc: RTCPeerConnection, sessions: SfuRosterParticipant[], revision: number): void {
         const participantId = this.state.participantId
@@ -941,7 +946,9 @@ export class SfuManager {
      *    lost report is not a dead path.
      *  - Both windows count from the moment this client's outbound starts
      *    growing again after not growing, so media turned back on after a
-     *    silence gets a full interval before the SFU owes a report.
+     *    silence gets a full interval before the SFU owes a report. The video
+     *    interval counts from when video starts going out, so video turned on
+     *    beside audio gets its two intervals too.
      *
      * The reports are how "nobody sends" is told apart from "nothing reaches
      * me". A muted track still sends silence or black frames, so RTP keeps
@@ -969,6 +976,8 @@ export class SfuManager {
         let last: ReceiveSample | null = null
         // Whether the last read saw outbound packets grow.
         let sending = false
+        // Since when each read saw outbound video grow.
+        let videoSince: number | null = null
         let sampling = false
         const watch = setInterval(async () => {
             // A connection that is no longer the call's, or closed, is watched no more.
@@ -999,10 +1008,11 @@ export class SfuManager {
             const previous = last
             // Media or a report since the last read: the path back works.
             if (previous && (sample.inbound !== previous.inbound || sample.reports !== previous.reports)) {
-                if (this.stalled === pc) {
+                if (this.stalled?.pc === pc) {
                     console.info("SFU: receiving again after the ICE restart")
+                    // A restart that took the stall restart's place stays in flight.
+                    if (this.restarting === this.stalled) this.endRestart()
                     this.stalled = null
-                    this.endRestart()
                 }
             }
             last = sample
@@ -1010,7 +1020,7 @@ export class SfuManager {
             if (!reports || sample.reports !== reports.key) reports = { at: now, key: sample.reports }
 
             // An ICE-state restart is running (ICE is down): ICE decides.
-            if (this.restarting === pc && this.stalled !== pc && !this.iceUp(pc)) {
+            if (this.restarting?.pc === pc && this.restarting !== this.stalled && !this.iceUp(pc)) {
                 rtp = reports = null
                 return
             }
@@ -1018,6 +1028,7 @@ export class SfuManager {
             // last moved, or a camera turned off in an idle room keeps the video window.
             if (!previous || sample.outbound <= previous.outbound) {
                 sending = false
+                videoSince = null
                 return
             }
             // Sending starts again after an idle stretch (replaceTrack(null)): the windows
@@ -1027,11 +1038,15 @@ export class SfuManager {
                 rtp = { at: now, inbound: sample.inbound }
                 reports = { at: now, key: sample.reports }
             }
-            const reportMs =
-                sample.outboundVideo > previous.outboundVideo ? SfuManager.VIDEO_REPORT_MS : SfuManager.AUDIO_REPORT_MS
-            if (now - rtp.at < SfuManager.RECEIVE_STALL_MS || now - reports.at <= SfuManager.MISSED_REPORTS * reportMs) return
+            videoSince = sample.outboundVideo > previous.outboundVideo ? (videoSince ?? now) : null
+            const videoReportsStopped =
+                videoSince !== null &&
+                now - Math.max(reports.at, videoSince) > SfuManager.MISSED_REPORTS * SfuManager.VIDEO_REPORT_MS
+            const reportsStopped =
+                videoReportsStopped || now - reports.at > SfuManager.MISSED_REPORTS * SfuManager.AUDIO_REPORT_MS
+            if (now - rtp.at < SfuManager.RECEIVE_STALL_MS || !reportsStopped) return
             rtp = reports = null
-            if (this.stalled === pc) {
+            if (this.stalled?.pc === pc) {
                 console.info("SFU: the ICE restart brought no media back, rebuilding the call")
                 this.stalled = null
                 this.endRestart()
@@ -1039,9 +1054,9 @@ export class SfuManager {
                 return
             }
             console.info("SFU: receiving nothing while sending, restarting ICE")
-            this.stalled = pc
             this.endRestart()
             this.restartIce(pc)
+            this.stalled = this.restarting
         }, SfuManager.RECEIVE_CHECK_MS)
         this.receiveWatch = watch
     }
@@ -1475,7 +1490,7 @@ export class SfuManager {
         // none, asks for the restart. The chain ends when ICE leaves
         // `disconnected`/`failed`, or when the restart ends. ICE `checking`
         // says the restart's answer reached the executor — nothing is owed then.
-        if (this.restarting === pc && (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed")) {
+        if (this.restarting?.pc === pc && (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed")) {
             if (offer) this.resume(pc)
             else this.sendRestart(pc, participantId)
         }

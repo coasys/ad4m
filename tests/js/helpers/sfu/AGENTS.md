@@ -287,13 +287,15 @@ is applied; no RPC runs on the offer queue (an answer is sent without
 waiting for its reply) and SDP steps run to their end; a resume's ask
 waits off the queue, so the restart
 offer it triggers is answered while the reply is still out.
-The one timer in the call layer's recovery is the receive-stall watchdog
+The call layer's one media-monitoring timer is the receive-stall watchdog
 (RTP statistics raise no event, so it polls them once a second): a
-connected call that sends media but has received no RTP for 5 s, and no
+connected call that has received a track from another participant and sends
+media, but has received no RTP for 5 s, and no
 receiver report (`remote-inbound-rtp`, the SFU's report on this client's own
 media) for more than two report intervals (video 1 s, audio 5 s: so more than
 10 s with audio only), restarts ICE; both windows start again when this client's
-media turns back on after a silence. A stall again after that restart rebuilds
+media turns back on after a silence, and the video interval counts from when
+video starts going out. A stall again after that restart rebuilds
 the call, counted in the rebuild budget. A call that sends nothing is never
 judged. The rejoin back-off of a rebuild stays a timer too: no event says
 the executor can take a join. Mesh calls keep their own media check
