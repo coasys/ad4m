@@ -62,7 +62,7 @@
     "test:agent-scale": "ts-mocha -p tsconfig.json --timeout 2700000 --exit tests/agent-scale.test.ts",
     "test-main-agent-scale": "export LOCAL_MODE=true && node scripts/cleanTestingData.js && pnpm run prepare-test-local && node scripts/cleanup.js && pnpm run test:agent-scale && node scripts/cleanup.js && node scripts/cleanTestingData.js",
     "test:link-scale": "ts-mocha -p tsconfig.json --timeout 600000 --exit tests/throttle-proxy.timing.test.ts tests/link-scale.test.ts",
-    "test-perf-unit": "ts-mocha -p tsconfig.json --timeout 60000 --exit tests/sfu-perf.unit.test.ts tests/sfu-renegotiation.unit.test.ts tests/agent-scale.unit.test.ts tests/throttle-proxy.unit.test.ts && node --test '../../scripts/perf/*.test.mjs'"
+    "test-perf-unit": "ts-mocha -p tsconfig.json --timeout 60000 --exit tests/sfu-perf.unit.test.ts tests/sfu-faults.unit.test.ts tests/sfu-renegotiation.unit.test.ts tests/agent-scale.unit.test.ts tests/throttle-proxy.unit.test.ts tests/sfu-t21-logs.unit.test.ts && node --test '../../scripts/perf/*.test.mjs'"
   },
   "devDependencies": {
     "@coasys/ad4m": "link:../../core",
@@ -112,5 +112,5 @@
     "uuid": "*",
     "ws": "^8.16.0"
   },
-  "version": "0.13.1-staging.25"
+  "version": "0.13.1-staging.26"
 }
