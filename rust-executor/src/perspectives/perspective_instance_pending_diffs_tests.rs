@@ -1587,6 +1587,7 @@ async fn the_attach_after_a_publish_queues_the_shared_set_for_the_loop() {
         .attach_link_language(
             &DecoratedNeighbourhoodExpression::default(),
             missing_language(&fake, &remote),
+            true,
         )
         .await;
 
@@ -1623,6 +1624,33 @@ async fn the_attach_after_a_publish_queues_the_shared_set_for_the_loop() {
 }
 
 /// After a publish, the attach's queue write fails once, after the first row.
+/// The attach queues the shared links for the perspective that was published
+/// here (`owes_publish_push`), whatever its state is by then; a perspective
+/// that was not (it joined, or restarted after the debt was paid) queues none.
+#[tokio::test(start_paused = true)]
+async fn the_attach_queues_the_shared_set_only_when_the_publish_is_owed() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = published_perspective(&fake).await;
+    store_many_shared(&perspective, "owed-", 5);
+    perspective
+        .persisted
+        .update(|h| h.state = PerspectiveState::LinkLanguageFailedToInstall)
+        .await;
+    let remote = MissingRemote::holding(vec![]);
+    let nh = DecoratedNeighbourhoodExpression::default();
+
+    perspective
+        .attach_link_language(&nh, missing_language(&fake, &remote), false)
+        .await;
+    assert!(queued_rows(&perspective).is_empty(), "no debt, nothing queued");
+
+    perspective
+        .attach_link_language(&nh, missing_language(&fake, &remote), true)
+        .await;
+    let queued: usize = queued_rows(&perspective).iter().map(Vec::len).sum();
+    assert_eq!(queued, 5, "the debt queues the set although the state moved");
+}
+
 /// The state stays `NeighbourhoodCreationInitiated` and the attach retries:
 /// after this state, a fallback pass refuses most of the shared set
 /// (`fallback_push_refused`), so links not queued here are never sent. The
@@ -1650,7 +1678,7 @@ async fn a_failed_queue_write_in_the_attach_is_retried_before_the_state_moves_on
          SELECT RAISE(FAIL, 'disk I/O error'); END;");
 
     let nh = DecoratedNeighbourhoodExpression::default();
-    let attach = perspective.attach_link_language(&nh, missing_language(&fake, &remote));
+    let attach = perspective.attach_link_language(&nh, missing_language(&fake, &remote), true);
     // An attempt writes its rows with no await between them: one row queued
     // is the state between the failed attempt and the retry.
     let while_failed = async {
@@ -1780,6 +1808,7 @@ async fn a_link_removed_while_the_publish_queues_the_shared_set_stays_removed() 
         .attach_link_language(
             &DecoratedNeighbourhoodExpression::default(),
             rendering_language(&fake, vec![]),
+            true,
         )
         .await;
     if let Some(removal) = removing.lock().unwrap().take() {
@@ -1902,6 +1931,7 @@ async fn the_attach_after_a_publish_does_not_queue_a_queued_link_again() {
         .attach_link_language(
             &DecoratedNeighbourhoodExpression::default(),
             rendering_language(&fake, vec![]),
+            true,
         )
         .await;
 

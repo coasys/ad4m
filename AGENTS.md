@@ -12,6 +12,7 @@ before you work there.
 |---|---|
 | `rust-executor/` | `rust-executor/AGENTS.md` (the runtime; the biggest package) |
 | `cli/`, `rust-client/` | `ad4m` CLI binary; Rust client for the executor's WS RPC |
+| `ad4m-literal/` | `Literal`, the `literal:` URL codec; pure Rust, builds for wasm32; `ad4m-client` re-exports it |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
@@ -64,6 +65,11 @@ There is no `executor/` package any more: ignore references to it in older docs.
     PR numbers or history. Relative links to code, no line numbers.
   - Use the terms in `mental-models/GLOSSARY.md`; add a term there when a page
     needs a new ADAM term (general technical terms get no entry).
+  - Before you add a sentence to a page, search `mental-models/` for the fact. A
+    fact belongs to the owner page of its concept (`mental-models/README.md`
+    Index): change it there, and on any other page write at most one clause with
+    a link. A fact the PR adds goes on that owner page; the parent's Parts entry
+    may summarise a new component in one line with a link.
   - Before pushing, check that every relative link in the changed pages resolves.
 - **RPC contracts are generated.** Every executor method registers
   `map.method::<Params, Result>(name, handler)` (`.read()`, `.long()`). After
@@ -110,9 +116,12 @@ There is no `executor/` package any more: ignore references to it in older docs.
 - **Commit only the change.** No review-reply notes, scratch files, logs or
   local planning files. Design docs go to `planning/` (rule above).
 - `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24.
-- Run `cargo fmt --all` (and push) from the worktree's own top level. In the
-  main checkout it exits 0 and changes nothing in a linked worktree, so CI
-  fails `fmt --check`.
+- Run `scripts/fmt.sh` (and push) from the worktree's own top level, and
+  `scripts/fmt.sh --check` before a push. Not `cargo fmt --all` alone:
+  `rust-executor/src/lib.rs` pulls its crate roots in with `include!`, which
+  rustfmt does not follow, so `cargo fmt` skips every executor module and
+  still exits 0. In the main checkout the script changes nothing in a linked
+  worktree, so CI fails `fmt --check`.
 
 ## PR rules
 

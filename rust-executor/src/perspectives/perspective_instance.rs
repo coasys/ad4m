@@ -27,6 +27,7 @@ use crate::prolog_service::{
 };
 use crate::prolog_service::{PrologMode, PROLOG_MODE};
 use crate::pubsub::get_global_pubsub;
+use crate::rt::time::{sleep, TimerInstant as Instant};
 use crate::runtime_service::notification_access::notifications_to_fire;
 use crate::types::*;
 use crate::types::{
@@ -34,10 +35,10 @@ use crate::types::{
     PerspectiveExpression, PerspectiveHandle, PerspectiveLinkEvent, PerspectiveLinkUpdatedEvent,
     PerspectiveState, PerspectiveStateFilter,
 };
-use ad4m_client::literal::Literal;
+use ad4m_literal::Literal;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use chrono::DateTime;
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
 use futures::future;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,9 +49,8 @@ use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError};
 use std::time::Duration;
+use tokio::join;
 use tokio::sync::{Mutex, Notify, RwLock};
-use tokio::time::{sleep, Instant};
-use tokio::{join, time};
 use urlencoding;
 
 /// Tracks which predicates have changed since the last subscription check.
@@ -221,7 +221,7 @@ pub(crate) fn model_query_sends_cursor(query_json: &str) -> bool {
 fn refuse_before_empty_model_answer(
     classes: &super::model_query::QueryClasses,
     query_input: &super::model_query::ModelQueryInput,
-) -> Result<(), deno_core::anyhow::Error> {
+) -> Result<(), anyhow::Error> {
     match classes {
         super::model_query::QueryClasses::Union(_) => {
             super::model_query::refuse_union_reads(query_input)
@@ -719,7 +719,7 @@ pub struct PerspectiveInstance {
     /// Where the next re-check of `cantCheck` links continues (the reifier of the last link
     /// of the previous page); `None` starts from the first.
     recheck_cursor: Arc<Mutex<Option<String>>>,
-    commit_debounce_timer: Arc<Mutex<Option<tokio::time::Instant>>>,
+    commit_debounce_timer: Arc<Mutex<Option<crate::rt::time::TimerInstant>>>,
     immediate_commits_remaining: Arc<Mutex<usize>>,
     /// Held by `commit` from its pending-queue check until the diff is sent or
     /// queued, so a diff that fails after a slow language call is queued ahead
@@ -730,7 +730,7 @@ pub struct PerspectiveInstance {
     runs: runner::Runs,
     batch_store: Arc<RwLock<HashMap<String, TimestampedBatch>>>,
     // Fallback sync tracking for ensure_public_links_are_shared
-    last_successful_fallback_sync: Arc<Mutex<Option<tokio::time::Instant>>>,
+    last_successful_fallback_sync: Arc<Mutex<Option<crate::rt::time::TimerInstant>>>,
     fallback_sync_interval: Arc<Mutex<Duration>>,
     pub(crate) sparql_store: Arc<crate::perspectives::sparql_store::SparqlStore>,
     /// Held by every write to `sparql_store` ([`Self::persist_link_diff`]), and by
@@ -1103,9 +1103,9 @@ impl PerspectiveInstance {
     ///   with James in a live call.
     async fn managed_user_auto_processor_supervisor(&self) {
         use crate::perspectives::auto_processor::watcher::select_online_managed_users;
+        use crate::rt::time::{SystemTime, UNIX_EPOCH};
+        use crate::rt::JoinHandle;
         use std::collections::HashMap;
-        use std::time::{SystemTime, UNIX_EPOCH};
-        use tokio::task::JoinHandle;
 
         /// How often the supervisor re-evaluates the online-user set. Short
         /// enough that a user joining a call sees interpretation within
@@ -1181,7 +1181,7 @@ impl PerspectiveInstance {
                 let this = self.clone();
                 let uuid_clone = uuid.clone();
                 let did_clone = did.clone();
-                let handle = tokio::spawn(async move {
+                let handle = crate::rt::spawn(async move {
                     log::debug!(
                         "auto_processor supervisor `{uuid_clone}`: starting loop for agent \
                          `{did_clone}`"
@@ -1289,7 +1289,7 @@ impl PerspectiveInstance {
     pub fn sync_existing_links_to_sparql(
         &self,
         links: &[DecoratedLinkExpression],
-    ) -> Result<(), deno_core::anyhow::Error> {
+    ) -> Result<(), anyhow::Error> {
         let link_exprs: Vec<LinkExpression> = links
             .iter()
             .map(|l| {
@@ -1315,11 +1315,23 @@ impl PerspectiveInstance {
         let mut retry = LINK_LANGUAGE_RETRY_MIN;
         // One immediate check after an install that worked, rather than a wait.
         let mut just_installed = false;
+        // Whether this perspective was just published here, so the attach
+        // owes the room the creator's links. This records what this loop
+        // iteration observes: a Synced callback from the language can arrive
+        // before the first read and overwrite the state, so the flag is not
+        // a guaranteed pre-empt. The flag is memory-only and is lost if the
+        // executor restarts between publish and attach. A failed install
+        // below, or the language's own early `Synced` emit, overwrites
+        // `NeighbourhoodCreationInitiated`; the flag accumulates across
+        // retries so attach does not read the state directly.
+        let mut owes_publish_push = false;
         while !self.is_teardown.load(Ordering::Acquire) {
             let Some(nh) = self.persisted.load().neighbourhood.clone() else {
                 self.wakes.link_language.notified().await;
                 continue;
             };
+            owes_publish_push |=
+                self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated;
             log::debug!(
                 "ensure_link_language: checking language {} for perspective",
                 nh.data.link_language
@@ -1327,7 +1339,8 @@ impl PerspectiveInstance {
 
             match LanguageController::language_by_address(nh.data.link_language.clone()).await {
                 Ok(Some(language)) => {
-                    self.attach_link_language(&nh, language).await;
+                    self.attach_link_language(&nh, language, owes_publish_push)
+                        .await;
                     return;
                 }
                 Ok(None) if !just_installed => {
@@ -1381,13 +1394,16 @@ impl PerspectiveInstance {
 
     /// Make `language` this perspective's link language, queue the shared
     /// links after a publish, then let the sync loop run its first sync at
-    /// once. While the shared links cannot be queued, it retries with the
-    /// backoff of `ensure_link_language` and the state does not change; it
-    /// stops at teardown.
+    /// once. `owes_publish_push`: this executor published the neighbourhood,
+    /// so the links made before the attach are queued. The caller decides it,
+    /// as the state may no longer say `NeighbourhoodCreationInitiated` by
+    /// now. While the shared links cannot be queued, it retries with the
+    /// backoff of `ensure_link_language`; it stops at teardown.
     async fn attach_link_language(
         &self,
         nh: &crate::types::DecoratedNeighbourhoodExpression,
         mut language: Language,
+        owes_publish_push: bool,
     ) {
         let registered = self.register_local_agents(&mut language, None).await;
 
@@ -1409,11 +1425,11 @@ impl PerspectiveInstance {
             .await;
         // After a publish: the links made before the neighbourhood existed
         // were never sent. The pending-diffs loop polls the queue every tick,
-        // so it needs no wake. The state stays `NeighbourhoodCreationInitiated`
-        // until they are queued: after it, a fallback pass refuses to send
-        // most of the shared set (`fallback_push_refused`), and a restart
-        // queues them again only in this state.
-        if self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated {
+        // so it needs no wake. The state moves on only after they are
+        // queued: after that, a fallback pass refuses to send most of the
+        // shared set (`fallback_push_refused`), and a restart queues them
+        // again only when it finds `NeighbourhoodCreationInitiated`.
+        if owes_publish_push {
             let mut retry = LINK_LANGUAGE_RETRY_MIN;
             while !self.queue_unsent_shared_links().await {
                 if self.is_teardown.load(Ordering::Acquire) {
@@ -1496,7 +1512,7 @@ impl PerspectiveInstance {
 
     async fn pending_diffs_loop(&self) {
         let uuid = self.uuid.clone();
-        let mut interval = time::interval(Duration::from_millis(100));
+        let mut interval = crate::rt::time::interval(Duration::from_millis(100));
         let mut last_diff_time = None;
         // A failed commit waits 100 ms × 2^failures (at most 30 s) before
         // the next attempt, instead of retrying on every tick.
@@ -1517,7 +1533,7 @@ impl PerspectiveInstance {
 
                 if last_diff_time.is_none() {
                     // First diff in a burst - start timer
-                    last_diff_time = Some(tokio::time::Instant::now());
+                    last_diff_time = Some(crate::rt::time::TimerInstant::now());
                 }
 
                 // Commit if either:
@@ -1732,13 +1748,13 @@ impl PerspectiveInstance {
             {
                 let after = self.notification_trigger_snapshot().await;
                 let new_matches = Self::subtract_before_notification_matches(&before, &after);
-                tokio::spawn(Self::publish_notification_matches(
+                crate::rt::spawn(Self::publish_notification_matches(
                     uuid.clone(),
                     new_matches,
                 ));
                 before = after;
             }
-            tokio::time::sleep_until(checked_at + NOTIFICATION_MIN_SPACING).await;
+            crate::rt::time::sleep_until(checked_at + NOTIFICATION_MIN_SPACING).await;
         }
     }
 
@@ -1893,7 +1909,7 @@ impl PerspectiveInstance {
             crate::db_backend::db_backend().add_pending_diff(&handle.uuid, diff)?;
             // Update or start timer
             let mut timer = self.commit_debounce_timer.lock().await;
-            *timer = Some(tokio::time::Instant::now());
+            *timer = Some(crate::rt::time::TimerInstant::now());
         }
 
         Ok(())
@@ -1908,7 +1924,7 @@ impl PerspectiveInstance {
         let self_clone = self.clone();
         let diff_clone = diff.clone();
 
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             if let Err(e) = self_clone.commit(&diff_clone).await {
                 log::error!("PerspectiveInstance::commit() returned error: {:?}\nStoring in pending diffs for later", e);
                 let handle_clone = self_clone.persisted.snapshot();
@@ -1988,9 +2004,17 @@ impl PerspectiveInstance {
 
         // Write to SPARQL store (primary storage for links). Only what was
         // applied is decorated and published, with what the diff's
-        // tombstones did folded in.
-        let (applied, effects) = self.persist_remote_diff(store_diff)?;
-        drop(signers);
+        // tombstones did folded in. The write is synchronous (SQLite and the
+        // SPARQL store, under `persist_lock`): on the blocking pool, so many
+        // neighbourhoods catching up at once hold no runtime worker. The
+        // signer hold goes with it and ends when the store has judged the links.
+        let this = self.clone();
+        let (applied, effects) = tokio::task::spawn_blocking(move || {
+            let persisted = this.persist_remote_diff(store_diff);
+            drop(signers);
+            persisted
+        })
+        .await??;
         // Synced links count like a local write, for no caller: the
         // perspective's added/removed counters, no user's
         // (`metrics::record_link_writes`).
@@ -3081,20 +3105,20 @@ impl PerspectiveInstance {
         F: FnOnce(Arc<PrologService>, String, String) -> Fut,
         Fut: Future<Output = Result<Result<QueryResolution, String>, AnyError>> + Send,
     {
-        let total_start = std::time::Instant::now();
+        let total_start = crate::rt::time::Instant::now();
         log::trace!(
             "🧠🧠 Prolog query starting: {} (chars: {})",
             query.chars().take(100).collect::<String>(),
             query.len()
         );
 
-        let ensure_start = std::time::Instant::now();
+        let ensure_start = crate::rt::time::Instant::now();
         self.ensure_prolog_engine_pool().await?;
         log::trace!("🧠🔧 Engine pool ensured in {:?}", ensure_start.elapsed());
 
         let uuid = self.uuid.clone();
 
-        let service_start = std::time::Instant::now();
+        let service_start = crate::rt::time::Instant::now();
         let service = get_prolog_service().await;
         log::trace!("🧠📞 Service retrieved in {:?}", service_start.elapsed());
 
@@ -3109,7 +3133,7 @@ impl PerspectiveInstance {
         // Only acquire the prolog read lock in Pooled mode where write locks
         // are taken during fact updates. In other modes, no writes happen so
         // the lock would only add contention without providing synchronization.
-        let lock_start = std::time::Instant::now();
+        let lock_start = crate::rt::time::Instant::now();
         let _read_lock = if use_lock && PROLOG_MODE == PrologMode::Pooled {
             log::trace!("🧠🔒 Waiting for prolog_update_mutex read lock...");
             let guard = self.prolog_update_mutex.read().await;
@@ -3124,13 +3148,13 @@ impl PerspectiveInstance {
 
         // Execute query with periodic logging and timeout handling
         log::trace!("🧠⏳ Starting query execution...");
-        let execute_start = std::time::Instant::now();
+        let execute_start = crate::rt::time::Instant::now();
 
         // Spawn a task that logs every 10 seconds while the query is running
         let query_for_logging = query.clone();
         let execute_start_for_logging = execute_start.clone();
-        let logging_handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        let logging_handle = crate::rt::spawn(async move {
+            let mut interval = crate::rt::time::interval(std::time::Duration::from_secs(10));
             interval.tick().await;
             loop {
                 interval.tick().await;
@@ -3148,7 +3172,7 @@ impl PerspectiveInstance {
         let service = Arc::new(service);
         let query_clone = query.clone();
         let result_future = executor(service, pool_name, query_clone);
-        let result_with_timeout = tokio::time::timeout(timeout_duration, result_future).await;
+        let result_with_timeout = crate::rt::time::timeout(timeout_duration, result_future).await;
 
         // Cancel the logging task since query completed or timed out
         logging_handle.abort();
@@ -3620,7 +3644,7 @@ impl PerspectiveInstance {
     /// text is caller-supplied, so it uses `query_arbitrary` rather than
     /// `query` (no wire-format re-encoding of coincidentally-named
     /// `?target`/`?t` bindings; see `SparqlStore::query_arbitrary`).
-    pub fn sparql_query(&self, query: String) -> Result<String, deno_core::anyhow::Error> {
+    pub fn sparql_query(&self, query: String) -> Result<String, anyhow::Error> {
         self.sparql_query_stopped(&EvalStop::none(), &query)
     }
 
@@ -3631,7 +3655,7 @@ impl PerspectiveInstance {
         &self,
         stop: &EvalStop,
         query: &str,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         self.sparql_store.query_arbitrary(stop, query)
     }
 
@@ -3677,7 +3701,7 @@ impl PerspectiveInstance {
         &self,
         stop: EvalStop,
         query: String,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         self.sparql_store.query_cancellable(&stop, &query).await
     }
 
@@ -3986,7 +4010,7 @@ impl PerspectiveInstance {
         &self,
         class_name: &str,
         query_json: &str,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         let classes = super::model_query::QueryClasses::One(class_name.to_string());
         self.model_query_classes(&classes, query_json).await
     }
@@ -3996,7 +4020,7 @@ impl PerspectiveInstance {
         &self,
         classes: &super::model_query::QueryClasses,
         query_json: &str,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         self.model_query_classes_stopped(&EvalStop::none(), classes, query_json)
             .await
     }
@@ -4008,7 +4032,7 @@ impl PerspectiveInstance {
         stop: &EvalStop,
         classes: &super::model_query::QueryClasses,
         query_json: &str,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         self.run_model_query(stop, classes, query_json, MODEL_QUERY_SHAPE_WAIT)
             .await
     }
@@ -4021,7 +4045,7 @@ impl PerspectiveInstance {
         class_name: &str,
         query_json: &str,
         shape_wait: Duration,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         let classes = super::model_query::QueryClasses::One(class_name.to_string());
         self.run_model_query(&EvalStop::none(), &classes, query_json, shape_wait)
             .await
@@ -4036,9 +4060,9 @@ impl PerspectiveInstance {
         classes: &super::model_query::QueryClasses,
         query_json: &str,
         shape_wait: Duration,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         let mut query_input: super::model_query::ModelQueryInput = serde_json::from_str(query_json)
-            .map_err(|e| deno_core::anyhow::anyhow!("Failed to parse model query: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to parse model query: {}", e))?;
 
         // A malformed `after` fails the same way however the query would have
         // been answered: the empty results below (a hard-wired class nothing
@@ -4058,7 +4082,7 @@ impl PerspectiveInstance {
         // of N is N *valid* outputs, never N rows later thinned. Malformed or
         // mis-placed filters error rather than silently admit everything.
         let produced_by_flow = super::model_query::take_produced_by_flow(&mut query_input)
-            .map_err(deno_core::anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg)?;
 
         // Cross-peer safety: on a shared perspective we may be asked about
         // a class whose SHACL hasn't synced yet. Poll briefly rather than
@@ -4098,9 +4122,7 @@ impl PerspectiveInstance {
                 total_count: query_input.count.unwrap_or(false).then_some(0),
                 next_cursor: None,
             })
-            .map_err(|e| {
-                deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
-            });
+            .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
         }
         for class_name in classes.names() {
             // A built-in abstract class is not stored (#1446).
@@ -4130,9 +4152,7 @@ impl PerspectiveInstance {
                 total_count: query_input.count.unwrap_or(false).then_some(0),
                 next_cursor: None,
             })
-            .map_err(|e| {
-                deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
-            });
+            .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
         }
         // A built-in's own rows (`Container`) are read through its view.
         let shapes = classes
@@ -4181,7 +4201,7 @@ impl PerspectiveInstance {
                 .map(|v| v.output.id)
                 .collect();
             if !super::model_query::constrain_ids(&mut query_input, allowed)
-                .map_err(deno_core::anyhow::Error::msg)?
+                .map_err(anyhow::Error::msg)?
             {
                 // No valid output survives; answer directly rather than
                 // handing the store an empty VALUES block.
@@ -4190,9 +4210,7 @@ impl PerspectiveInstance {
                     total_count: query_input.count.unwrap_or(false).then_some(0),
                     next_cursor: None,
                 })
-                .map_err(|e| {
-                    deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
-                });
+                .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
             }
         }
 
@@ -4253,9 +4271,8 @@ impl PerspectiveInstance {
         self.finish_container_rows(stop, named, &query_input, &mut result)
             .await?;
 
-        serde_json::to_string(&result).map_err(|e| {
-            deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
-        })
+        serde_json::to_string(&result)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e))
     }
 
     /// Evaluate property getters for a batch of instances in-process.
@@ -4266,7 +4283,7 @@ impl PerspectiveInstance {
         class_name: &str,
         instance_ids: &[String],
         property_names: Option<&[String]>,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         self.evaluate_getters_stopped(&EvalStop::none(), class_name, instance_ids, property_names)
     }
 
@@ -4277,7 +4294,7 @@ impl PerspectiveInstance {
         class_name: &str,
         instance_ids: &[String],
         property_names: Option<&[String]>,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         let shape = self.get_shape(class_name)?;
         let result = super::model_query::evaluate_getters_batch(
             stop,
@@ -4287,9 +4304,8 @@ impl PerspectiveInstance {
             property_names,
         )?;
 
-        serde_json::to_string(&result).map_err(|e| {
-            deno_core::anyhow::anyhow!("Failed to serialize evaluate_getters result: {}", e)
-        })
+        serde_json::to_string(&result)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize evaluate_getters result: {}", e))
     }
 
     /// Returns what `ad4m://retracted` tombstones did on the way in
@@ -4501,7 +4517,7 @@ impl PerspectiveInstance {
             }
         }
         match unreadable {
-            Some(e) => Err(deno_core::anyhow::anyhow!(
+            Some(e) => Err(anyhow::anyhow!(
                 "re-check incomplete after {changed} rewrites: {e}"
             )),
             None => Ok(changed),
@@ -4644,7 +4660,7 @@ impl PerspectiveInstance {
     ) {
         let self_clone = self.clone();
 
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             // In Disabled, Simple, or SdnaOnly mode, just trigger subscription checks
             // (Pooled mode prolog updates don't apply - run_query_all only works in Pooled mode)
             if PROLOG_MODE == PrologMode::Disabled
@@ -4719,14 +4735,14 @@ impl PerspectiveInstance {
                 let _write_guard = self_clone.prolog_update_mutex.write().await;
                 //log::info!("🔧 PROLOG UPDATE: Acquired prolog_update_mutex after {:?}", mutex_wait_start.elapsed());
 
-                let query_start = std::time::Instant::now();
+                let query_start = crate::rt::time::Instant::now();
                 let query = format!("{}.", assertions.join(","));
                 //log::info!("🔧 PROLOG UPDATE: Running assertion query: {} chars", query.len());
 
                 let service_clone = service.clone();
                 let uuid_clone = uuid.clone();
                 let query_clone = query.clone();
-                tokio::spawn(async move {
+                crate::rt::spawn(async move {
                     if let Err(e) = service_clone
                         .run_query_all(notification_pool_name(&uuid_clone), query_clone)
                         .await
@@ -4758,7 +4774,7 @@ impl PerspectiveInstance {
                 let _write_guard = self_clone.prolog_update_mutex.write().await;
                 //log::info!("🔧 PROLOG UPDATE: Acquired prolog_update_mutex after {:?}", mutex_wait_start.elapsed());
 
-                let rebuild_start = std::time::Instant::now();
+                let rebuild_start = crate::rt::time::Instant::now();
                 match self_clone.update_prolog_engine_facts().await {
                     Ok(()) => {
                         log::trace!(
@@ -4994,7 +5010,7 @@ impl PerspectiveInstance {
             )
             .await?;
         let service_clone = service.clone();
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             let _ = service_clone
                 .update_perspective_links(
                     notification_pool_name(&uuid),
@@ -5072,7 +5088,7 @@ impl PerspectiveInstance {
         let has_link_language = link_language_clone.is_some();
         let remote = match link_language_clone {
             Some(mut link_language) => {
-                match time::timeout(
+                match crate::rt::time::timeout(
                     ONLINE_AGENTS_LANGUAGE_TIMEOUT,
                     link_language.get_online_agents(),
                 )
@@ -5242,9 +5258,9 @@ impl PerspectiveInstance {
         loopback: bool,
     ) -> Result<(), AnyError> {
         // Phases for `[call-diag] event=broadcast.slow` (`call_diag::phase`).
-        let mut mark = std::time::Instant::now();
+        let mut mark = crate::rt::time::Instant::now();
         let mut phase = |name: &'static str| {
-            let now = std::time::Instant::now();
+            let now = crate::rt::time::Instant::now();
             crate::call_diag::phase(name, now - mark);
             mark = now;
         };
@@ -5255,7 +5271,7 @@ impl PerspectiveInstance {
             // send back to all clients through neighbourhood signal subscription
             let payload_clone = payload.clone();
             let self_clone = self.clone();
-            tokio::spawn(async move {
+            crate::rt::spawn(async move {
                 self_clone
                     .telepresence_signal_from_link_language(payload_clone, None)
                     .await;
@@ -6945,7 +6961,7 @@ impl PerspectiveInstance {
                     // Update last successful sync time and increase interval
                     {
                         *self.last_successful_fallback_sync.lock().await =
-                            Some(tokio::time::Instant::now());
+                            Some(crate::rt::time::TimerInstant::now());
                         *self.fallback_sync_interval.lock().await = Duration::from_secs(300);
                     }
                     log::debug!("Fallback sync successful for perspective {}, increasing interval to 5 minutes", uuid);
@@ -7033,7 +7049,7 @@ impl PerspectiveInstance {
             idle_wait_ms, model_readiness, next_tick_delay_ms, wait_for_tick, TickOutcome, WaitEnd,
             WatcherState, AUTO_PROCESSOR_TICK_MS,
         };
-        use std::time::{SystemTime, UNIX_EPOCH};
+        use crate::rt::time::{SystemTime, UNIX_EPOCH};
 
         let uuid = self.uuid.clone();
         let mut watcher = WatcherState::new();
@@ -7044,7 +7060,7 @@ impl PerspectiveInstance {
         // generation. A write-woken idle tick runs no sooner than `idle_floor_ms`
         // after it: writes that add no turn must not make the loop read the
         // store more often than the idle back-off did.
-        let mut last_read: Option<(u64, tokio::time::Instant)> = None;
+        let mut last_read: Option<(u64, crate::rt::time::TimerInstant)> = None;
         let mut idle_floor_ms = AUTO_PROCESSOR_TICK_MS;
         // After a `NoModel` tick the idle wait also ends when a model may have
         // become available, so a model configured while turns wait is used at
@@ -7086,7 +7102,7 @@ impl PerspectiveInstance {
             // (the pass's own, or a peer's) wakes the next.
             let generation = *writes.borrow_and_update();
             if last_read.is_none_or(|(g, _)| g != generation) {
-                last_read = Some((generation, tokio::time::Instant::now()));
+                last_read = Some((generation, crate::rt::time::TimerInstant::now()));
             }
             let now_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
                 Ok(d) => d.as_millis() as i64,
@@ -7716,6 +7732,94 @@ mod tests {
 
         instance.teardown_background_tasks().await;
         task.await.unwrap();
+        crate::perspectives::unregister_perspective(&instance.uuid);
+    }
+
+    /// S13 (#2090): links the creator wrote before the link language
+    /// attached must still be pushed when the install failed first. The
+    /// failed install overwrites `NeighbourhoodCreationInitiated` with
+    /// `LinkLanguageFailedToInstall` (the language's own early "Synced" state
+    /// does the same), so attach cannot read the debt off the state; the push
+    /// was skipped and the links only left by a much later fallback sync. The
+    /// attach queues the shared links on the debt `ensure_link_language`
+    /// recorded.
+    #[tokio::test(start_paused = true)]
+    async fn the_publish_push_survives_a_failed_first_install() {
+        let mut instance = private_perspective();
+        let link = instance
+            .add_link(
+                create_link(),
+                LinkStatus::Shared,
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .unwrap();
+        let looping = instance.clone();
+        let task = tokio::spawn(async move { looping.ensure_link_language().await });
+        publish(&instance).await;
+        let address = instance
+            .persisted
+            .load()
+            .neighbourhood
+            .clone()
+            .unwrap()
+            .data
+            .link_language;
+
+        // The first install fails: nothing serves the language yet.
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while state_of(&instance).await != PerspectiveState::LinkLanguageFailedToInstall {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the first install did not fail");
+
+        // The commit of the link, with no link language yet, queued it.
+        // Clear that, as S13 saw on the creator (queue empty, link unsent):
+        // only the attach's queueing of the shared links can put it back.
+        let db = crate::db_backend::db_backend();
+        let (_, ids) = db.get_pending_diffs(&instance.uuid, None).unwrap();
+        db.clear_pending_diffs(&instance.uuid, ids).unwrap();
+
+        // Now the language is up; the retry attaches it and queues the
+        // shared links, where the pending-diffs loop sends them.
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        LanguageController::global_instance()
+            .set_runtime_for_test(
+                &address,
+                Some(
+                    crate::languages::language_runtime_handle::LanguageRuntimeHandle::from_channel(
+                        address.clone(),
+                        tx,
+                    ),
+                ),
+            )
+            .await;
+        let answering = tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                let _ = request.response_tx.send(Ok("null".to_string()));
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the link language did not attach")
+            .unwrap();
+
+        let (queued, _) = crate::db_backend::db_backend()
+            .get_pending_diffs(&instance.uuid, None)
+            .unwrap();
+        assert!(
+            queued.additions.iter().any(|l| l.data == link.data),
+            "the creator's pre-attach link was not pushed"
+        );
+
+        LanguageController::global_instance()
+            .set_runtime_for_test(&address, None)
+            .await;
+        answering.abort();
+        instance.teardown_background_tasks().await;
         crate::perspectives::unregister_perspective(&instance.uuid);
     }
 

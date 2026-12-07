@@ -22,8 +22,8 @@
 //! - "local" (default): [`LocalDb`]
 //! - "shared": [`SharedDb`]
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use serde_json::Value;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -411,6 +411,7 @@ macro_rules! ad4m_db_methods {
             fn join(&self, offer_id: &str) -> Ad4mDbResult<Option<JoinRow>>;
             fn set_join_accept(&self, offer_id: &str, accept: JoinAccept) -> Ad4mDbResult<bool>;
             fn cancel_join(&self, offer_id: &str, agent_did: &str) -> Ad4mDbResult<JoinCancel>;
+            fn accepted_joins(&self) -> Ad4mDbResult<Vec<(String, String)>>;
             // The pending unlinks of local agents' device keys (`identity.unlinkSelf`)
             fn set_unlink_intent(&self, agent_did: &str, scid: &str, set_at: u64) -> Ad4mDbResult<()>;
             fn unlink_intent(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;
@@ -767,6 +768,7 @@ impl DbBackend for LocalDb {
 /// method runs on the executor's SQLite database through `local`: the Worker holds only the
 /// records that executors share (users and perspective metadata, written and read through
 /// the key-value methods).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct SharedDb {
     base_url: String,
     token: String,
@@ -775,6 +777,7 @@ pub struct SharedDb {
     local: LocalDb,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const SHARED_DB_CACHE_TTL_SECS: u64 = 30;
 
 /// Cached single-row read from the platform DB.
@@ -792,11 +795,13 @@ const SHARED_DB_CACHE_TTL_SECS: u64 = 30;
 /// or add a shared invalidation channel (Worker-side write notifications).
 /// Do not simply raise the TTL; stale-read bugs of the form "data doesn't
 /// update until the user reconnects" are the failure mode.
+#[cfg(not(target_arch = "wasm32"))]
 struct CachedRow {
     data: Value,
-    fetched_at: std::time::Instant,
+    fetched_at: crate::rt::time::Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SharedDb {
     pub fn new(base_url: String, token: String) -> Self {
         SharedDb {
@@ -820,6 +825,7 @@ impl SharedDb {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DbBackend for SharedDb {
     ad4m_db_methods!(run_on_local_db);
 
@@ -901,7 +907,7 @@ impl DbBackend for SharedDb {
                 key,
                 CachedRow {
                     data: data.clone(),
-                    fetched_at: std::time::Instant::now(),
+                    fetched_at: crate::rt::time::Instant::now(),
                 },
             );
         }

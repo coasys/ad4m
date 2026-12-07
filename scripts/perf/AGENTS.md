@@ -67,7 +67,7 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   - `link-scale`: two files.
     - The link server's bench (`link-server/bench/large-room.ts`, `LINKS` 30000) writes
       `$PERF_RESULTS_DIR/link-server-bench.json`: `link_scale.bench.{render,sync}.{total_ms,
-      total_bytes,max_page_ms,max_page_bytes}`, params `{links, encoding, page_bytes, page_items}` (the server's page limits, `PAGE_BYTES` and `MAX_PAGE_ITEMS` in `link-server/src/routes.ts`).
+      total_bytes,max_page_ms,max_page_bytes}`, params `{links, batch, encoding, page_bytes, page_items}` (`batch`: links per commit, `BATCH`, default 1; the page limits are the server's, `PAGE_BYTES` and `MAX_PAGE_ITEMS` in `link-server/src/routes.ts`), and `link_scale.bench.server_bytes_per_link`, params `{links, batch}`, once at `BATCH` and once at 1000 links per commit (a bulk send).
     - `tests/js/tests/link-scale.test.ts` writes `$PERF_RESULTS_DIR/link-scale.json`, per
       network profile and room size (params `{links, profile}`): `link_scale.publish.accepted_ms`,
       `.join.{key_ms,first_query_ms,all_links_ms}`, `.join.small_call_latency_ms.{p50,p95}`
@@ -75,12 +75,16 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
       started before the render ended), `.commit.latency_ms.{p50,p95}`,
       `.catchup.all_links_ms`, `.server.commit_attempts`; and per profile
       `link_scale.max_received_diff_links`, the largest diff the other executor holds whole in
-      time (higher is better, params `{profile}`).
+      time (higher is better, params `{profile}`). The large room (`LINK_SCALE_LARGE`, 100000
+      in the nightly job, loopback) adds per member (params `{links, profile, member}`):
+      `link_scale.large.publish.accepted_ms` (alice), `.join.all_links_ms` (bob, carol),
+      `.catchup.all_links_ms` (bob), `.peak_rss_mib` (VmHWM) and
+      `.language_dir_bytes` (every member, without SQLite's `-wal` and `-shm` files; ceiling 1 MB).
 - A new nightly measurement writes a results JSON file (`{"metrics": [...]}`)
   into `$PERF_RESULTS_DIR`. Wrap the job's tests in `perf_setup` and
   `perf_finish` (`.circleci/config.yml`).
 - **Tests**: run `pnpm run test-perf-unit` in `tests/js`. It runs mocha for
-  `sfu-perf.unit.test.ts`, `agent-scale.unit.test.ts` and `throttle-proxy.unit.test.ts`, and `node --test 'scripts/perf/*.test.mjs'`. The git
+  `sfu-perf.unit.test.ts`, `sfu-renegotiation.unit.test.ts`, `agent-scale.unit.test.ts` and `throttle-proxy.unit.test.ts`, and `node --test 'scripts/perf/*.test.mjs'`. The git
   tests push only to bare repos in a temp directory. The `js-unit-tests` CI job
   runs them.
 

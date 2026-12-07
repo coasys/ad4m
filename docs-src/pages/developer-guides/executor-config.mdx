@@ -54,7 +54,7 @@ ignored, and the error names the key by its path, e.g.
 | `sfu_udp_port` | number | a free port, new at each start | `--sfu-udp-port` / `AD4M_SFU_UDP_PORT` |
 | `sfu_public_addr` | string (IP) | the STUN probe's address | `--sfu-public-addr` / `AD4M_SFU_PUBLIC_ADDR` |
 | `sfu_stun_server` | string (`host:port`) | no probe | `--sfu-stun-server` / `AD4M_SFU_STUN_SERVER` |
-| `sfu_ice_servers` | list of `{urls, username?, credential?}` | none: callers use public STUN | `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` (a JSON array) |
+| `sfu_ice_servers` | list of `{urls, username?, credential?, secret?}` | none: callers use public STUN | `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` (a JSON array) |
 | `ai_endpoints` | list of endpoints | none | file only, see below |
 | `ai_models` | list of models | none | file only, see below |
 | `ai_defaults` | object: `llm`, `embedding`, `transcription` → model name | none | file only, see below |
@@ -153,23 +153,62 @@ back to when it cannot send UDP to the other end. `sfu.getConfig` returns the
 list to the members of a neighbourhood, and the SDK takes a call's ICE servers
 from there only: no neighbourhood or app sets them. The list replaces the
 SDK's public STUN, so include a STUN server if callers need one. The executor
-does not use the list for its own media. Put a relay's user name and password
-in `username` and `credential`: a URL that holds them (`turn:user:pass@host`,
-as some relays' quick-starts print) stops the start.
+does not use the list for its own media. A relay entry takes one of two forms:
+a `secret`, from which the executor mints a short-lived credential for each
+member, or a fixed `username` and `credential`. An entry with both stops the
+start, and so does a URL that holds a user name and password
+(`turn:user:pass@host`, as some relays' quick-starts print).
 
 ```json
 { "sfu_ice_servers": [
     { "urls": ["stun:stun.example.org:3478"] },
-    { "urls": ["turn:turn.example.org:3478", "turns:turn.example.org:5349"],
-      "username": "ad4m", "credential": "relay-password" }
+    { "urls": ["turns:turn.example.org:443?transport=tcp",
+               "turn:turn.example.org:3478"],
+      "secret": "the-relays-static-auth-secret" }
 ] }
 ```
 
-Every member receives a TURN `username` and `credential`, so use ones made for
-the relay alone. A file that holds them should be readable by the executor's
-user only. `config print` and the log show the `credential` as `"<redacted>"`.
-The flag is visible to other users of the host through `ps`: prefer the file or
-the variable.
+**With `secret`** (the TURN REST API scheme, which coturn calls
+`use-auth-secret`), each `sfu.getConfig` returns the entry's `urls` with a pair
+minted for the calling member:
+
+```text
+username   = <expiry, unix seconds>:<member DID>
+credential = base64(HMAC-SHA1(secret, username))
+```
+
+The pair is valid for 24 hours. The relay checks the expiry when a connection to
+it first authenticates, so a call that is already relayed keeps running past it;
+a new allocation (a join, an ICE restart, a rebuilt connection) needs an
+unexpired pair. A call through the SFU reads `sfu.getConfig` again before each
+new connection (a join or a rebuild); an ICE restart that cannot allocate ends
+in a rebuild, which reads it. A mesh session keeps the `sfuConfig` it was created with, so an
+app that holds one for longer than that reads the config again and creates a new
+session. A member who is removed can use the relay until their pair expires.
+The secret never leaves the executor towards a member. The executor's clock and
+the relay's must agree.
+
+**With `username` and `credential`**, every member receives that pair, so use
+one made for the relay alone.
+
+A file that holds a `secret` or a `credential` should be readable by the
+executor's user only. `config print` and the log show both as `"<redacted>"`;
+`runtime.config` returns them to the operator. The flag is visible to other users
+of the host through `ps`: prefer the file or the variable.
+
+**A relay for callers whose UDP is blocked** is TURN over TLS on port 443. For
+[coturn](https://github.com/coturn/coturn), a `secret` entry needs:
+
+- `use-auth-secret` and `static-auth-secret=<the entry's secret>`;
+- `realm=<a name for the relay>`;
+- `cert` and `pkey`: a certificate for the name in the `turns:` URL that
+  callers' browsers trust;
+- a TLS listener that callers reach on TCP port 443: either
+  `tls-listening-port=443`, or coturn's TLS port behind a proxy on 443, such as
+  nginx `stream` with `ssl_preread`, which routes by SNI and passes TLS through;
+- a network path over UDP from the relay to an address the SFU offers (for mesh
+  calls, to the other callers or their relay). coturn refuses loopback peers by
+  default, and a `denied-peer-ip` rule must not cover that address.
 
 **The `ai_*` keys** register AI model servers and models at startup, before
 the AI service loads. The executor runs no model itself: without these keys (or
@@ -319,7 +358,7 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
 |---|---|---|
 | 0 | stopped: `runtime.quit`, SIGTERM, SIGINT, or stdin closed with `--watch-stdin true` | nothing |
 | 75 | `runtime.restart` | start the executor again with the same arguments |
-| 78 | the config or a flag is refused (also `--custody-channel` with multi-user mode, without a custody credential on the first line of stdin, with `AD4M_CUSTODY_CREDENTIAL` set, or with `--localhost false` and no TLS) | do not retry: it fails the same way |
+| 78 | the config or a flag is refused (also `--custody-channel` with multi-user mode, without a custody credential on the first line of stdin, with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set, or with `--localhost false` and no TLS) | do not retry: it fails the same way |
 | 79 | another executor holds this data folder (`<app_data_path>/executor.lock`) | report it |
 | 80 | the API port does not bind | pick another port and start again |
 | other, or a signal | a crash | restart with a delay |
@@ -407,9 +446,11 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
 
 The config file never holds one of the executor's own secrets. An
 `admin_credential` key or a `smtp_config.password` key stops `run` with an
-error that names the key. The one credential it does hold is a TURN server's,
-in `sfu_ice_servers`, which callers receive (and `runtime.config` returns to
-the operator). The executor's secrets come from files or environment variables:
+error that names the key. What it does hold is a TURN relay's, in
+`sfu_ice_servers`: a fixed `credential`, which callers receive, or a shared
+`secret`, from which callers get short-lived credentials (`runtime.config`
+returns either to the operator). The executor's secrets come from files or
+environment variables:
 
 | Secret | From a file | From a value | In the config file |
 |---|---|---|---|

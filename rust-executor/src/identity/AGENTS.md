@@ -16,14 +16,14 @@ identity each local agent's device key speaks for, the key logs it checked, and 
 | `head.rs` | `verify_head` (`ad4m_identity_core::HeadStatement` under a key of `identity.storeKeys`) |
 | `device.rs` | the agent's device key, its X25519 `enc` key (`did_key`, no second secret), `WalletSigner`, `store_request` (a store request signed by a device key at a store-signed head) and `body_bytes` (the JCS bytes its `bodyHash` covers) |
 | `operator.rs` | `admits_first_link`, `first_link_check`, `main_incept_check`, `record_operator_at_init` (`ad4m-executor init --operator`) |
-| `custody.rs` | The custody channel's guard `admit` (the custody credential = `Principal::Custody`, on a loopback listener of an executor started with `--custody-channel`; the admin credential and every other caller get 403 `no-custody-channel`) and `CUSTODY_METHODS` with `admit_call`: the custody credential is no operator and holds no capability; dispatch lets it reach only the calls on that list (403 `not-a-custody-call` for any other), and `Session::open` refuses it off a loopback listener. The credential is the first line of stdin at start (`config::read_custody_credential`), held in memory only and wiped on drop: never the environment or a flag, which `/proc/<pid>/environ` and `/proc/<pid>/cmdline` show to other processes and to the admin credential's host file reads. `run` exits 78 without the line, with an empty line, with the admin credential's value, or with `AD4M_CUSTODY_CREDENTIAL`/`_FILE` set, and `main_device_keys`; its calls are `identity.custodyStatus`, `identity.inboxSealed`, a `identity.claimOffer` with `canKeepMaster` and `enc`, a `identity.cosignIncept` listing the custody service's key, a `identity.prepareDevice` with `enc`, and `identity.acceptJoin` / `identity.cancelJoin` (the desktop's first-run claim), `identity.prepareDevice` / `identity.endPrepared` (the code screen) |
+| `record.rs` | `DevicePosition` (an agent's device key at its log's trusted seq: what a store request it signs names; `device_position`, `bound_position`), and the private record and request box calls (`identity.record`, `recordPut`, `signHolderFact`, `unwrapRecordKey` (with the wallet enc key; a custody service unwraps an entry sealed to its own enc key itself, and calls this only for one its key does not open, which a device linked without keeping the master key has: sealed to the wallet's), `requests`, `postRequest`, `deleteRequest`): the request the caller's master key signed, or one the agent's device key signs; a post is the device key's only. A caller's record request names its identity, so `record`/`recordPut` with one serve an agent bound to no identity yet (a restore from the words); it must be for `/v1/private/{scid}` with the call's method, else 400 before the store |
+| `custody.rs` | The custody channel's guard `admit` (the custody credential = `Principal::Custody`, on a loopback listener of an executor started with `--custody-channel`; the admin credential and every other caller get 403 `no-custody-channel`) and `CUSTODY_METHODS` with `admit_call`: the custody credential is no operator and holds no capability; dispatch lets it reach only the calls on that list (403 `not-a-custody-call` for any other), and `Session::open` refuses it off a loopback listener. The credential is the first line of stdin at start (`config::read_custody_credential`), held in memory only and wiped on drop: never the environment or a flag, which `/proc/<pid>/environ` and `/proc/<pid>/cmdline` show to other processes and to the admin credential's host file reads. `run` exits 78 without the line, with an empty line, with the admin credential's value, or with `AD4M_CUSTODY_CREDENTIAL`/`_FILE` set, and `main_device_keys`; its calls are `identity.custodyStatus`, `identity.inboxSealed`, `identity.signHolderFact`, a `identity.claimOffer` with `canKeepMaster` and `enc`, a `identity.cosignIncept` listing the custody service's key, a `identity.prepareDevice` with `enc`, and `identity.acceptJoin` / `identity.cancelJoin` (the desktop's first-run claim), `identity.prepareDevice` / `identity.endPrepared` (the code screen) |
 | `inbox.rs` | The device inbox: `Inbox` (the joined messages seen here, by id and times, never a body; one read of the joined inbox at a time; the open pre-join read; the pull's wake-up), `pull_inbox` (`identity.inbox`), `inbox_sealed` (`identity.inboxSealed`), `inbox_ack`, `inbox_put`, `prepare_device` (`identity.prepareDevice`: the device string and the pre-join read; `take_ticket` claims and, once claimed, sends `link-ticket`), `end_prepared` (`identity.endPrepared`: ends a device string's read and cancels its claims here, in its own task `end_claims`; the first answer kept in `Prepared::ended`), `run_pull` / `run_schedule` / `wake` (at start, at unlock and binding, every 15 minutes) |
-| `record.rs` | `DevicePosition` (an agent's device key at its log's trusted seq: what a store request it signs names; `device_position`, `bound_position`), and the private record and request box calls (`identity.record`, `recordPut`, `requests`, `postRequest`, `deleteRequest`): the request the caller's master key signed, or one the agent's device key signs; a post is the device key's only |
 | `rekey.rs` | `identity.rekey` (`.local_only()`): a new main wallet key, nothing in a log; the table of every place that holds the main agent's DID and how each moves. One re-key at a time, in its own task (a dropped caller does not stop it); owners move from every retired main key, so the next re-key repairs what an earlier one left |
 | `unlink.rs` | `identity.unlinkSelf` (`UserLoginOrOperator(agent:UPDATE)`: the operator or a user's own login, no app token): the device key unlinks itself from its identity, signed with its own wallet key (the core's `build::unlink_self`), no master key; then the key is dead here: the main agent re-keys (`rekey::rekey_main`), a managed agent's key is retired (`AgentService::retire_managed_key`) and its grants revoked, and in both cases the retired key's secret is deleted (`AgentService::destroy_retired_key` → `Wallet::destroy_secret`; the public key stays, so what it signed still verifies). Before the publish an intent is stored (`db/identity.rs` `identity_unlinks`) and the key is fenced (`agent/fence.rs`: `sign_for_context` refuses it; only the `unlink` signs through `sign_for_context_unfenced`). The device seed also derives the key's X25519 key, so the deletion destroys that too: anything sealed only to the old `did:key` cannot be opened on this executor afterwards. The deletion also removes the legacy keystore backup (`agent.json.legacy`), which holds the secret otherwise; when that fails the intent stays and the resume tries again. A sure refusal clears both only when the store said so (400, 403, key-taken, or a check before the append; `publish_classified`/`PublishFailure::refused`), the log read afresh shows no `unlink`, and this call made the intent; a refusal on top of an intent an earlier call left, a refusal whose log read fails, and every ambiguous failure (transport, 429, 5xx, a cache error after the append) keep both; a retry, startup (`load_local_identities`) and wallet unlock finish a pending intent (`resume_pending`), and a retry on a key the log shows unlinked or revoked whose secret is still here cleans it up instead of answering `key-dead`. Refused with 409 `no-identity`, `not-listed`, `key-dead` (already ended and cleaned up) or `cannot-retire-key` (a shared wallet). One at a time; the cleanup runs on its own task. `end_sessions_of`: when the cache learns that a key of an agent here was unlinked or revoked in its log (by another device, with the master key), that agent is ended the same way: grants end, the key is retired and its secret deleted (the main agent re-keys); an agent with a pending intent is left to its own cleanup. While the wallet is locked a key cannot be told live from absent, so the end is recorded as an intent and the key fenced, and the unlock's `resume_pending` finishes it (an intent whose key is no longer in the wallet is only cleaned up: grants, retired secret, intent). Reacts to the live `VerdictChange`s and to the keys found at start; on a lag, and after the held logs load, `sweep_dead_keys` checks every local agent against its own trusted log |
 | `person.rs` | the person's profile: `person_record` (the agent record under the `did:scid` and its signed request, by the device key at the trusted head), `IdentityService::publish_person_profile` |
 | `claim.rs` | `ClaimService::claim_for_main` (`already-linked`, first-link rule, claim with the main wallet key; `canKeepMaster` as the caller says, which only the custody channel may: `custody::admit` on the RPC path, the channel itself on the ticket path; a repeated claim keeps the offer's row: 409 `cancelled`, 409 `offer-conflict`), `join_status` (the main agent's claims only; `awaiting-accept`, `cancelled`), `accept_join` (`identity.acceptJoin`), `cancel_join` (`identity.cancelJoin`) |
-| `service.rs` | `IdentityService`: status (`revoked` and `unlinked` of the device key), log, resetLog, cosignIncept, publish, openOffer, offers, devices; error mapping |
+| `service.rs` | `IdentityService`: status (`revoked` and `unlinked` of the device key), log, resetLog, cosignIncept, publish, openOffer, offers, devices, keyOwner (`identity.keyOwner`: the store's key index for a key, `null` when no log lists it; `agent:READ` like the logs); error mapping |
 | `types.rs` | the RPC contracts (ts-rs) mirroring `ad4m_ldk::identity`'s JSON, `IdentityForkEvent`, `AgentWithIdentity`; the key session contracts (`KeyStatement`, `SignedKeyStatement`, `SessionChallenge`, `KeySessionResult`, `SessionInfo`, ...) |
 
 Rows in `db/identity.rs`, reached through `db_backend()` (`service::db`): `operator_record`, `identity_agents` (agent `did:key` → SCID),
@@ -190,7 +190,11 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   (nothing bound, nothing recorded) while it is claimed or spent and not accepted.
   `identity.acceptJoin` (`ClaimService::accept_join`; Operator, `.local_only()`, the custody
   credential too) sets `accepted`, before or after `spent`, and ends the pre-join reads,
-  cancelling their other held claims (`end_reads_for_accept`); only then does the main agent join
+  cancelling their other held claims (`end_reads_for_accept`). One claim is accepted at a
+  time: 409 `another-accepted` while a join row reads `accepted` and its offer has not ended
+  (`offer_ended`; a store that cannot answer ends nothing). An accepted claim the store
+  reports ended is cancelled at that check (`accepted_that_may_bind`), so a store cannot
+  call it gone now and serve it as `spent` later. Only once accepted does the main agent join
   (`join_status` on `spent`, `bind_agent_if_listed` with `Binding::FirstRun`) and that
   identity get recorded as operator (`OperatorSetBy::FirstRun`). The binding and the record
   are one transaction (`set_agent_identity_and_first_run_operator`, which also requires
@@ -233,9 +237,9 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   the main agent only the operator (the admin credential; the custody credential reaches them
   through `CUSTODY_METHODS`, acting as the main agent), never an
   app token on the main agent; a user's session (or an app the user approved) for its own
-  managed agent. `record`, `recordPut`, `requests`, `postRequest` and `deleteRequest` take
-  the same guard: a post, and any of the others without a given request, are signed by the
-  agent's device key alone, so they speak for this device to the identity's other devices
+  managed agent. `record`, `recordPut`, `requests`, `postRequest` and
+  `deleteRequest` take the same guard: a post, and any of the others without a
+  given request, are signed by the agent's device key alone, so they speak for this device to the identity's other devices
   (and read its request box and sealed record). `unlinkSelf` ends the device key for good, so its guard is
   `Guard::UserLoginOrOperator`: the operator, or a user's login on a managed agent
   (`LiveGrant::is_login`: a password login, whose `request_id` is its own id, or a key
@@ -560,8 +564,8 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
 
 - A message is sealed to the device's `enc` key in the log. On a server that is the X25519
   form of its wallet key: only `WalletBackend::open_sealed` opens it (the secret and its X25519
-  form stay in that call), and every opened payload (`Opened`) wipes its secret (an offer's
-  `s`) on drop. On a desktop (the custody channel) it is the custody service's own X25519
+  form stay in that call), and every opened payload (`Opened`) wipes its secret on drop (a
+  `MasterSecret` wipes itself; `Opened` zeroes an offer's `s`). On a desktop (the custody channel) it is the custody service's own X25519
   key, which the executor never holds: it opens no joined message there. A pre-join message
   is always sealed to the wallet's key (the device string's `enc`); a master key found there
   is opened, wiped and dropped. A locked wallet opens nothing and deletes nothing. The custody
@@ -612,7 +616,9 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   token, waits for its `turn`, and cancels each other claim of the reads that still waits for
   an accept, in a task of its own. Accepts take turns (`accept_turn`, held through that task),
   so a second claim of a read finds itself `cancelled`. A cancel that fails does not stop the
-  pass; the call answers the error, and the same accept again finishes it. `claim_for_main_with_r` (the first-link
+  pass; the call answers the error, and the same accept again finishes it. The claim left
+  uncancelled cannot be accepted beside the winner: the rule is read from the join rows
+  (`another-accepted`), so it holds after a restart. `claim_for_main_with_r` (the first-link
   rule) claims a ticket that passes `check_payload` (its signed offer checked against the
   identity's log, refreshed from the store). With `{enc}` (the custody service's own X25519
   key; the custody credential only, `custody::admit`, 403 otherwise; 400 for a key that is no
@@ -653,8 +659,33 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
 - The record and the request box pass a request the caller signed with the identity's master
   key (the custody service, a restoring app), or sign one with the agent's device key at its
   `DevicePosition`; `identity.postRequest` always signs with the device key (the store refuses
-  a master key's post). The executor never opens the record, so `identity.devices` has no
-  names: the app joins the opened record's entries by key id.
+  a master key's post). The executor never decrypts the record, so `identity.devices` has no
+  names: the app joins the opened record's entries by key id. The record key is wrapped to
+  the `enc` key the log lists for the device. The desktop's custody service opens its entry
+  with its own X25519 key when the log lists that key (`WithEncKey` in the client). Where the
+  log lists this executor's own `enc` key, **`identity.unwrapRecordKey`** (operator, local only)
+  opens the record key of the main agent's entry in the wallet (`WalletBackend::unwrap_record_key`,
+  the secret stays in that call) and answers it (`RecordKey`, wiped on drop); the app decrypts
+  the record with it (`record::decrypt_record`, which verifies the envelope against the log
+  first). The custody credential reaches it (`CUSTODY_METHODS`): the custody service reads and
+  writes the record. For the same reason the device key signs a record envelope here: an
+  **`identity.recordPut`** whose envelope has an empty `sig` must name the agent's device key
+  as `signer` (400 `signer` otherwise), and `DevicePosition::sign_envelope` signs it in the
+  wallet (`coasys:private-record`) before the put; a signed envelope (a master-signed write)
+  passes unchanged. The answer (`RecordStored`) is the store's `{version, receipt}` with the
+  stored envelope's `sig`, so the writer can check the receipt for what the store holds.
+- **`identity.signHolderFact`** `{masterIndex?, n}` (custody channel, `custody::admit`) signs the
+  main agent's holder fact in the wallet (`coasys:holder-fact`): which master key this device
+  keeps, or none without the index, and the fact's counter `n`. The caller picks `n`, above
+  every fact of this device it has seen; the executor keeps no counter and signs it as given.
+  The executor holds no master key: a fact that names one counts only once the app adds that
+  master's `masterSig` (`HolderFact::prove`).
+  Only the custody service keeps that key, and the fact
+  decides where the next one is sent and what counts as a copy, so every other caller (the
+  admin credential, an operator without a credential, a user) gets 403. The scid and the key
+  id come from the agent's `DevicePosition`, never from the caller, so a device speaks about
+  itself only; 409 `no-identity` without a position. The custody service puts the fact in this
+  device's entry of the private record.
 
 ## Do not
 

@@ -1,6 +1,7 @@
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
 use crate::languages::literal::RFC3986_COMPONENT_ENCODE;
+use crate::rt::time::Instant;
 use crate::types::LinkStatus;
 use crate::types::{
     DecoratedExpressionProof, DecoratedLinkExpression, ExpressionProof, Link, LinkExpression,
@@ -9,13 +10,16 @@ use anyhow::{anyhow, Error};
 use chrono::DateTime as ChronoDateTime;
 use oxigraph::model::*;
 use oxigraph::sparql::{QueryResults, SparqlEvaluator};
+#[cfg(not(target_arch = "wasm32"))]
 use oxigraph::store::{Store, StoreOptions, Transaction};
+#[cfg(target_arch = "wasm32")]
+use oxigraph::store::{Store, Transaction};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `StopInfo::kind`: how the evaluation carrying the stop ended, for the error
 /// it reports. `0` while it may still run; written once, first writer wins.
@@ -132,7 +136,7 @@ impl EvalStop {
         }
         let until_stopped = async {
             loop {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                crate::rt::time::sleep(Duration::from_millis(25)).await;
                 if let Some(err) = self.stopped_err(what) {
                     return err;
                 }
@@ -350,8 +354,7 @@ pub(crate) fn one_line(text: &str) -> String {
 /// not: `RUST_LOG=query_timing=debug`, or `log_config: {"query_timing": "debug"}`. The text is
 /// formatted only when the log is on. Every SPARQL evaluation of the store goes through it.
 fn timed<T>(text: &str, run: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-    let started =
-        log::log_enabled!(target: "query_timing", log::Level::Debug).then(std::time::Instant::now);
+    let started = log::log_enabled!(target: "query_timing", log::Level::Debug).then(Instant::now);
     let result = run();
     if let Some(started) = started {
         crate::call_diag::emit(
@@ -2384,6 +2387,7 @@ impl SparqlStore {
     /// If `data_path` is `None`, creates an in-memory store (useful for tests).
     pub fn new(data_path: Option<&str>) -> Result<Self, Error> {
         let store = match data_path {
+            #[cfg(not(target_arch = "wasm32"))]
             Some(path) => {
                 let store_path = std::path::PathBuf::from(path).join("sparql_store");
                 std::fs::create_dir_all(&store_path).map_err(|e| {
@@ -2405,6 +2409,13 @@ impl SparqlStore {
                         e
                     )
                 })?
+            }
+            #[cfg(target_arch = "wasm32")]
+            Some(path) => {
+                return Err(anyhow!(
+                    "A persistent SPARQL store is not available in the web executor (path {})",
+                    path
+                ))
             }
             None => Store::new()?,
         };
@@ -3657,8 +3668,8 @@ impl SparqlStore {
         let query = query_string.to_string();
         // The phase is recorded here, on the awaiting side: the blocking pool's thread is not
         // in the call's task, so `call_diag::phase` would find no call there.
-        let started = std::time::Instant::now();
-        let result = tokio::task::spawn_blocking(move || store.query(&stop, &query))
+        let started = crate::rt::time::Instant::now();
+        let result = crate::rt::spawn_blocking(move || store.query(&stop, &query))
             .await
             .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?;
         crate::call_diag::phase("sparql", started.elapsed());
@@ -3689,7 +3700,7 @@ impl SparqlStore {
         // external ?target/?t bindings into AD4M's internal literal:*: wire
         // format, which callers of an ad-hoc query string have no reason to
         // expect (CodeRabbit review, PR #855).
-        tokio::task::spawn_blocking(move || store.query_arbitrary(&stop, &query))
+        crate::rt::spawn_blocking(move || store.query_arbitrary(&stop, &query))
             .await
             .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
     }
@@ -3710,6 +3721,7 @@ impl SparqlStore {
     /// Flush pending writes to disk.
     /// This ensures RocksDB memtable data is written to SST files,
     /// allowing the memtable memory to be reclaimed.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn flush(&self) -> Result<(), Error> {
         self.store
             .flush()
@@ -3721,6 +3733,7 @@ impl SparqlStore {
     /// hard-linked when `target` is on the same filesystem. Copying the live
     /// store directory instead can capture files that do not belong together,
     /// because writes and compaction keep changing it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn backup(&self, target: &std::path::Path) -> Result<(), Error> {
         self.store
             .backup(target)
@@ -3753,6 +3766,8 @@ impl SparqlStore {
             }
             self.insert_link_triples(link, false)?;
         }
+        // wasm32 stores are in memory: there is no flush and nothing to flush.
+        #[cfg(not(target_arch = "wasm32"))]
         self.flush()?;
         Ok(())
     }

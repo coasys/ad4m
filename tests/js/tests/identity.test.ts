@@ -68,6 +68,53 @@ function serverLinkLanguageHash(): string {
     return hash;
 }
 
+/** One raw RPC on a fresh socket, with `token` when given: the SDK has no call for a method
+ *  the executor does not have. Rejects when the socket closes before the reply, or when none
+ *  comes within `timeoutMs`; resolves with the reply frame (result or error). */
+function rawCall(
+    port: number,
+    type: string,
+    params: unknown,
+    { headers = {}, token, timeoutMs = 10_000 }: { headers?: Record<string, string>; token?: string; timeoutMs?: number } = {},
+): Promise<any> {
+    return new Promise<any>((resolve, reject) => {
+        const query = token === undefined ? "" : `?token=${encodeURIComponent(token)}`;
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws${query}`, { headers });
+        let replied = false;
+        const timer = setTimeout(() => {
+            ws.terminate();
+            reject(new Error(`no reply to ${type} within ${timeoutMs} ms`));
+        }, timeoutMs);
+        ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
+        ws.on("message", (data) => {
+            let reply: any;
+            try {
+                reply = JSON.parse(String(data));
+            } catch (e) {
+                clearTimeout(timer);
+                ws.terminate();
+                reject(new Error(`${type}: unreadable reply: ${e}`));
+                return;
+            }
+            if (reply.id === "raw") {
+                replied = true;
+                clearTimeout(timer);
+                ws.close();
+                resolve(reply);
+            }
+        });
+        ws.on("close", (code, reason) => {
+            if (replied) return;
+            clearTimeout(timer);
+            reject(new Error(`socket closed before the reply to ${type}: ${code} ${String(reason)}`));
+        });
+        ws.on("error", (e) => {
+            clearTimeout(timer);
+            reject(e);
+        });
+    });
+}
+
 interface Node {
     name: string;
     dataPath: string;
@@ -330,38 +377,6 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         return { proof, app, session, client: new Ad4mClient(baseUrl(target.ports[0]), session.token) };
     }
 
-    /** One raw RPC on a fresh socket. Rejects when the socket closes before the reply, or when
-     *  none comes within `timeoutMs`; resolves with the reply frame (result or error). */
-    function rawCall(port: number, type: string, params: unknown, headers: Record<string, string> = {}, timeoutMs = 10_000): Promise<any> {
-        return new Promise<any>((resolve, reject) => {
-            const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, { headers });
-            let replied = false;
-            const timer = setTimeout(() => {
-                ws.terminate();
-                reject(new Error(`no reply to ${type} within ${timeoutMs} ms`));
-            }, timeoutMs);
-            ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
-            ws.on("message", (data) => {
-                const reply = JSON.parse(String(data));
-                if (reply.id === "raw") {
-                    replied = true;
-                    clearTimeout(timer);
-                    ws.close();
-                    resolve(reply);
-                }
-            });
-            ws.on("close", (code, reason) => {
-                if (replied) return;
-                clearTimeout(timer);
-                reject(new Error(`socket closed before the reply to ${type}: ${code} ${String(reason)}`));
-            });
-            ws.on("error", (e) => {
-                clearTimeout(timer);
-                reject(e);
-            });
-        });
-    }
-
     /** Resolves with the reason once the SDK client learns its token stopped working (a 401, or
      *  a socket closed with 1008); rejects after `timeoutMs`. Register it before the action. */
     function authFailed(client: Ad4mClient, timeoutMs = 15_000): Promise<string> {
@@ -421,7 +436,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
     // only its own loopback origins are accepted.
     it("refuses a key statement signed for another origin, whatever Host the connection sends", async () => {
         const port = a.ports[0];
-        const call = (host: string, type: string, params: unknown) => rawCall(port, type, params, { Host: host });
+        const call = (host: string, type: string, params: unknown) => rawCall(port, type, params, { headers: { Host: host } });
         const signed = async (audience: string) => {
             const challenge = await a.client.agent.sessionChallenge();
             return b.client.agent.signSessionStatement({
@@ -853,7 +868,10 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
  * holder scans it and pushes an offer ticket into its pre-join inbox, and the executor claims it
  * with the custody service's own X25519 key; then the holder seals the master key to that key, and
  * only the custody service (the custody credential, never the admin credential) reads the sealed
- * message and opens it (the holder plays the custody service). The executor never opens it.
+ * message and opens it: a second holder, connected with `custody: true`, plays the custody service
+ * through `WithEncKey`. The executor never opens it. The private record lists the desktop and
+ * whether it holds the master key; the desktop asks for the master key through the request box
+ * and the holder answers.
  */
 describe("Identity: the device inbox, a ticket in the pre-join inbox and a master key for the custody service", function () {
     this.timeout(600_000);
@@ -862,11 +880,15 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
 
     let store: IdentityStore;
     let holder: Holder;
+    // The desktop's custody service, connected to the desktop's executor.
+    let custody: Holder;
     const nodes: Node[] = [];
     let home: Node, desk: Node;
-    let custody: Ad4mClient;
+    // The custody service's own enc key (`connect` with `custody: true` answers it).
     let custodyEnc = "";
     let did = "";
+    // The 12 words the holder made the identity with.
+    let words = "";
 
     async function start(
         name: string,
@@ -917,11 +939,12 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         home = await start("inbox-home");
         holder = new Holder();
         await holder.send({ cmd: "connect", url: baseUrl(home.ports[0]), token: "" });
-        did = (await holder.send({ cmd: "create" })).did;
+        ({ did, words } = await holder.send({ cmd: "create" }));
     });
 
     after(async () => {
         await holder?.stop();
+        await custody?.stop();
         for (const node of nodes) {
             if (node.process) await quitExecutor(node.process, node.ports[0]);
             deregisterPorts(node.ports);
@@ -941,18 +964,27 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         const tickets: any[] = [];
         desk.client.on("link-ticket", (event) => tickets.push(event));
         const status = await desk.client.identity.status();
-        custody = new Ad4mClient(baseUrl(desk.ports[0]), CUSTODY);
-        custodyEnc = (await holder.send({ cmd: "custodyKey" })).enc;
+        // The custody service: the client library on the desktop's executor, with the custody
+        // credential over the loopback listener (the admin credential never opens the channel),
+        // and an enc key of its own that the executor never holds.
+        custody = new Holder();
+        const connected = await custody.send({ cmd: "connect", url: baseUrl(desk.ports[0]), token: CUSTODY, custody: true });
+        expect(connected.ok).to.be.true;
+        expect(connected.enc).to.match(/^z6LS/);
+        expect(connected.enc).to.not.equal(status.deviceEnc);
+        custodyEnc = connected.enc;
 
         // The custody service's key comes from the custody service alone.
         expect(await refused(desk.client.identity.prepareDevice(custodyEnc))).to.contain("no-custody-channel");
-        const prepared = await custody.identity.prepareDevice(custodyEnc);
+        // The custody holder's `prepareDevice` passes its enc key (`WithEncKey`).
+        const prepared = await custody.send({ cmd: "prepareDevice" });
         expect(prepared.device).to.match(/^coasys:device:1:/);
         expect(prepared.sign).to.equal(status.deviceKey);
         expect(prepared.enc).to.equal(status.deviceEnc);
         expect(prepared.expires - Math.floor(Date.now() / 1000)).to.be.within(200, 300);
 
-        const pushed = await holder.send({ cmd: "openBound", did, store: store.url, device: prepared.device });
+        // The holder scans the device string: a bound offer, its ticket in the pre-join inbox.
+        const pushed = await holder.send({ cmd: "scan", did, store: store.url, device: prepared.device });
         await pollUntil(() => tickets.length > 0, { timeoutMs: 30_000, intervalMs: 200, label: "link-ticket event" });
         expect(tickets[0].device).to.equal(prepared.device);
         expect(tickets[0].did).to.equal(did);
@@ -964,7 +996,11 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         const claimed = await holder.send({ cmd: "waitClaim" });
         expect(claimed.matchCode).to.equal(tickets[0].matchCode);
         expect(claimed.deviceKey).to.equal(status.deviceKey);
-        expect((await holder.send({ cmd: "confirm" })).seq).to.equal(1);
+        // The custody channel lets the desktop's executor say it may keep the master key.
+        expect(claimed.canKeepMaster).to.be.true;
+        const confirmed = await holder.send({ cmd: "confirm", name: "Desk", kind: "desktop-app" });
+        // Creating the identity wrote record version 1; the link writes version 2.
+        expect(confirmed).to.deep.equal({ seq: 1, keyId: "d2", master: null, record: 2 });
 
         // Confirmed but not accepted: nothing is bound.
         await pollUntil(
@@ -981,8 +1017,14 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         const joined = await desk.client.identity.status();
         expect(joined.did).to.equal(did);
         expect(joined.keyId).to.equal("d2");
+        // The record lists the desktop, read through the holder's executor.
+        const opened = await holder.send({ cmd: "record", did });
+        expect(opened.version).to.equal(2);
+        expect(opened.record.devices.d2).to.include({ name: "Desk", kind: "desktop-app", holdsMaster: false });
+        // The desktop has not written its own word on the master key yet.
+        expect(opened.record.devices.d2).to.not.have.property("holderFact");
         // `deviceEnc` still names the wallet's key; the log lists the custody service's key for
-        // d2, which the next test's seal to it shows.
+        // d2, which the next tests' seal to it shows.
         expect(joined.deviceEnc).to.equal(status.deviceEnc);
 
         // Ending the code now (a Cancel too late) does not undo the join, and says so each time.
@@ -999,7 +1041,9 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
     it("hands the master key sealed to the custody service's key to the custody service only, still sealed, until it acknowledges it", async () => {
         const announced: any[] = [];
         desk.client.on("inbox-message", (event) => announced.push(event));
-        const sealed = await holder.send({ cmd: "sealMaster", did, keyId: "d2" });
+        const sealed = await holder.send({ cmd: "sendMaster", did, keyId: "d2" });
+        expect(sealed.record).to.equal(3);
+        expect((await holder.send({ cmd: "record", did })).record.devices.d2.holdsMaster).to.equal("offered");
 
         const listed = await desk.client.identity.inbox();
         expect(listed.map((m) => m.id)).to.deep.equal([sealed.id]);
@@ -1015,34 +1059,178 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         expect(await refused(stranger.identity.inboxSealed())).to.match(/Admin credential required|403/);
         expect(await refused(desk.client.identity.inboxSealed())).to.contain("no-custody-channel");
 
-        // The executor answers the message as the store holds it, sealed; the custody service
-        // opens it with its own key.
-        const messages = await custody.identity.inboxSealed();
+        // The executor has no call that hands out a master key, to any credential.
+        for (const token of [CREDENTIAL, CUSTODY]) {
+            const reply = await rawCall(desk.ports[0], "identity.takeMaster", {}, { token });
+            expect(JSON.stringify(reply.error)).to.contain("Unknown type: identity.takeMaster");
+        }
+
+        // The executor answers the message as the store holds it, sealed, to the custody
+        // credential only. It waits until the custody service acknowledges it: answered again
+        // until then, and the admin credential (the renderer's) cannot delete it before custody
+        // stored it.
+        const service = new Ad4mClient(baseUrl(desk.ports[0]), CUSTODY);
+        const messages = await service.identity.inboxSealed();
         expect(messages.map((m) => [m.id, m.keyId])).to.deep.equal([[sealed.id, "d2"]]);
         expect(JSON.stringify(messages)).to.not.contain(sealed.secret);
-        const opened = await holder.send({ cmd: "openSealed", did, message: messages[0] });
-        expect(opened).to.deep.equal({ did, index: 0, secret: sealed.secret });
-        // It waits until the custody service acknowledges it: answered again until then, and
-        // the admin credential (the renderer's) cannot delete it before custody stored it.
         expect((await desk.client.identity.inbox()).map((m) => m.id)).to.deep.equal([sealed.id]);
-        expect(await custody.identity.inboxSealed()).to.deep.equal(messages);
+        expect(await service.identity.inboxSealed()).to.deep.equal(messages);
         expect(await refused(desk.client.identity.inboxAck(sealed.id))).to.contain("no-custody-channel");
         expect((await desk.client.identity.inbox()).map((m) => m.id)).to.deep.equal([sealed.id]);
         // The custody credential reaches the custody calls only.
-        expect(await refused(custody.agent.status())).to.contain("not-a-custody-call");
-        expect(await custody.identity.inboxAck(sealed.id)).to.be.true;
+        expect(await refused(service.agent.status())).to.contain("not-a-custody-call");
+        expect(await service.identity.inboxAck(sealed.id)).to.be.true;
         expect(await desk.client.identity.inbox()).to.deep.equal([]);
-        expect(await custody.identity.inboxSealed()).to.deep.equal([]);
+        expect(await service.identity.inboxSealed()).to.deep.equal([]);
+    });
+
+    it("the desktop's custody service takes the master key with its own key and the record shows it holds it", async () => {
+        // A holder on a plain connection has no enc key to open a seal with, and the executor
+        // has no `identity.takeMaster`: only the custody connection takes a master key.
+        expect(await refused(holder.send({ cmd: "takeMaster" }))).to.contain("custody connection");
+        expect(await custody.send({ cmd: "takeMaster" })).to.be.null;
+
+        const sent = await holder.send({ cmd: "sendMaster", did, keyId: "d2" });
+        // The executor relays it sealed: the custody service's adapter opens it
+        // (`identity.inboxSealed`, its own fold of the log) and acknowledges it.
+        const taken = await custody.send({ cmd: "takeMaster" });
+        // The record says the desktop holds the key, then the message is acknowledged.
+        expect(taken).to.deep.equal({ did, index: 0, record: sent.record + 1, acked: true });
+        expect(await desk.client.identity.inbox()).to.deep.equal([]);
+        // Both devices read the same record: the desktop holds the master key.
+        for (const reader of [holder, custody]) {
+            const opened = await reader.send({ cmd: "record", did });
+            expect(opened.version).to.equal(sent.record + 1);
+            expect(opened.record.devices.d2).to.include({ name: "Desk", holdsMaster: true });
+            // The desktop's own device key says so too (`identity.signHolderFact`), and the
+            // master it keeps proves it.
+            expect(opened.record.devices.d2.holderFact).to.include({ keyId: "d2", holdsMaster: true, masterIndex: 0 });
+            expect(opened.record.devices.d2.holderFact.masterSig).to.match(/^z/);
+        }
+    });
+
+    it("signs a device's holder fact about its own key of the identity, for the custody service only", async () => {
+        const scid = did.split(":").pop();
+        // Neither the admin credential (an app's window may hold it) nor a caller without a
+        // credential speaks for whether this device holds the master key.
+        expect(await refused(desk.client.identity.signHolderFact(1, 0))).to.contain("no-custody-channel");
+        const stranger = new Ad4mClient(baseUrl(desk.ports[0]));
+        expect(await refused(stranger.identity.signHolderFact(1, 0))).to.match(/Admin credential required|403/);
+        // The plain holder is not the custody service, so d1's entry carries no fact.
+        expect((await holder.send({ cmd: "record", did })).record.devices.d1).to.not.have.property("holderFact");
+
+        const service = new Ad4mClient(baseUrl(desk.ports[0]), CUSTODY);
+        // The caller picks the counter `n`; it is part of what the device signs.
+        const kept = await service.identity.signHolderFact(1, 0);
+        expect(kept).to.include({ scid, keyId: "d2", holdsMaster: true, masterIndex: 0, n: 1 });
+        expect(kept.sig).to.match(/^z/);
+        // The executor has no master key to prove the claim with.
+        expect(kept).to.not.have.property("masterSig");
+        const none = await service.identity.signHolderFact(2);
+        expect(none).to.include({ scid, keyId: "d2", holdsMaster: false, n: 2 });
+        expect(none).to.not.have.property("masterIndex");
+        expect(none.sig).to.not.equal(kept.sig);
+    });
+
+    it("answers the desktop's request for the master key from the holder", async () => {
+        const posted = await custody.send({ cmd: "postRequest", body: { kind: "send-master" } });
+        const listed = await holder.send({ cmd: "requests" });
+        expect(listed.map((r: any) => [r.id, r.by, r.body.kind])).to.deep.equal([[posted.id, "d2", "send-master"]]);
+
+        const answered = await holder.send({ cmd: "answer", did, id: posted.id });
+        expect(answered.answered).to.equal("send-master");
+        expect(answered.deleted).to.equal(true);
+        expect(await holder.send({ cmd: "requests" })).to.deep.equal([]);
+        // The desktop holds the master key already: an "offered" never replaces `true`, so
+        // the record is not written and still says it holds the key.
+        expect(answered.record).to.deep.equal({ error: "d2 holds the master key already" });
+        expect((await holder.send({ cmd: "record", did })).record.devices.d2.holdsMaster).to.equal(true);
+        expect((await desk.client.identity.inbox()).map((m) => m.id)).to.deep.equal([answered.id]);
+        const taken = await custody.send({ cmd: "takeMaster" });
+        expect(taken).to.include({ did, index: 0 });
+        expect((await holder.send({ cmd: "record", did })).record.devices.d2.holdsMaster).to.equal(true);
     });
 
     it("deletes a master key on an executor without the custody channel and never hands it out", async () => {
-        await holder.send({ cmd: "sealMaster", did, keyId: "d1" });
+        // The log decides who may keep the master key, never the record's kind: d1 made the
+        // identity (a standing key of the incept), so the holder sends it even though the record
+        // calls it a server; a key the log does not list is refused.
+        await holder.send({ cmd: "recordDevice", did, keyId: "d1", name: "Home", kind: "server" });
+        expect(await refused(holder.send({ cmd: "sendMaster", did, keyId: "d9" }))).to.contain("may not keep");
+        const sent = await holder.send({ cmd: "sendMaster", did, keyId: "d1" });
+        expect(store.holdsInboxMessage(sent.id)).to.equal(true);
         expect(await home.client.identity.inbox()).to.deep.equal([]);
+        // Deleted at the store, not only left out of the listing.
+        expect(store.holdsInboxMessage(sent.id)).to.equal(false);
         expect(await refused(home.client.identity.inboxSealed())).to.contain("no-custody-channel");
         // A claim saying it keeps the master key is refused there too, with or without a key.
         expect(await refused(home.client.identity.claimOffer("coasys:offer:1:x", undefined, true)))
             .to.contain("no-custody-channel");
         expect(await refused(home.client.identity.claimOffer("coasys:offer:1:x", undefined, true, custodyEnc)))
             .to.contain("no-custody-channel");
+    });
+
+    it("rotates the master key with the words and the desktop's custody service takes the new one", async () => {
+        const rotated = await holder.send({ cmd: "rotate", did });
+        expect(rotated).to.include({ index: 1, tries: 1 });
+        expect(rotated.unlinked).to.deep.equal([]);
+        expect(rotated.pushes.d2).to.be.a("string");
+        expect((await holder.send({ cmd: "record", did })).record.devices.d1.holdsMaster).to.equal(true);
+
+        // The custody service still keeps master #0: it takes #1 from its inbox.
+        const refreshed = await custody.send({ cmd: "refreshMaster", did });
+        expect(refreshed).to.include({ refreshed: "taken", index: 1 });
+        expect(await custody.send({ cmd: "refreshMaster", did })).to.deep.equal({ refreshed: "current" });
+        expect((await holder.send({ cmd: "record", did })).record.devices.d2.holdsMaster).to.equal(true);
+    });
+
+    it("removes the master key from one device, and refuses on the device left as its only holder", async () => {
+        const removed = await holder.send({ cmd: "removeMaster", did });
+        expect(removed.record).to.be.a("number");
+        expect((await holder.send({ cmd: "record", did })).record.devices.d1.holdsMaster).to.equal(false);
+        expect(await refused(custody.send({ cmd: "removeMaster", did }))).to.contain("only copy");
+    });
+
+    it("restores the identity from the 12 words on a new device, locking out the lost one", async () => {
+        // A restored computer keeps the master key, so it claims through the custody channel,
+        // with its custody service's own enc key (`custody: true`: `WithEncKey` adds it).
+        const laptop = await start("inbox-restored", {
+            credential: CREDENTIAL,
+            env: { AD4M_CUSTODY_CHANNEL: "true" },
+            custodyCredential: CUSTODY,
+            initArgs: ["--operator", did],
+        });
+        const restorer = new Holder();
+        try {
+            await restorer.send({ cmd: "connect", url: baseUrl(laptop.ports[0]), token: CUSTODY, custody: true });
+            // A wrong word is named by its position.
+            const typo = words.split(" ").map((w: string, i: number) => (i === 4 ? "zebrra" : w)).join(" ");
+            expect(await refused(restorer.send({ cmd: "restore", words: typo }))).to.contain("word 5 (\"zebrra\")");
+
+            const restored = await restorer.send({ cmd: "restore", words, name: "Laptop", kind: "desktop-app", lockOut: ["d1"] });
+            expect(restored.did).to.equal(did);
+            expect(restored.devices.map((d: any) => d.keyId)).to.deep.equal(["d1", "d2"]);
+            expect(restored).to.include({ index: 2, keyId: "d3" });
+            expect(restored.revoked).to.deep.equal(["d1"]);
+            expect(restored.pushes.d2).to.be.a("string");
+
+            const status = await laptop.client.identity.status();
+            expect(status.did).to.equal(did);
+            expect(status.keyId).to.equal("d3");
+            const devices = await laptop.client.identity.devices();
+            const dropped = devices.find((d) => d.keyId === "d1")!;
+            // A restore's lock-out rotates, unlinking the lost device, then revokes it by the new
+            // master.
+            expect(dropped.revokedSeq).to.equal(restored.seq);
+            expect(dropped.unlinkedSeq).to.equal(restored.seq - 1);
+            const opened = await restorer.send({ cmd: "record", did });
+            expect(opened.record.devices.d3).to.include({ name: "Laptop", kind: "desktop-app", holdsMaster: true });
+            expect(opened.record.devices.d1).to.be.undefined;
+
+            // The kept desktop takes master #2.
+            expect(await custody.send({ cmd: "refreshMaster", did })).to.include({ refreshed: "taken", index: 2 });
+        } finally {
+            await restorer.stop();
+        }
     });
 });

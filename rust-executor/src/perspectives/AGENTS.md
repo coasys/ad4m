@@ -159,11 +159,14 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   A language that does not know the remote returns null from `render()` or `missing` (skip).
   Every false return of `ensure_public_links_are_shared` is logged.
 - After a publish nothing asks the language which links it lacks: the new room is empty. The
-  links made before the neighbourhood existed were never sent, so `attach_link_language`, in
-  `NeighbourhoodCreationInitiated`, queues every Shared link no queued or parked diff holds
-  (`queue_unsent_shared_links`), and the pending-diffs loop sends them. When the store or the
+  links made before the neighbourhood existed were never sent, so `attach_link_language`, when
+  `ensure_link_language` saw `NeighbourhoodCreationInitiated` at any point before the attach,
+  queues every Shared link no queued or parked diff holds (`queue_unsent_shared_links`). A
+  failed install or the language's early state emit overwrites that state, so the attach does
+  not read it: the loop's flag carries the debt across install retries (memory-only: a restart
+  finds the state again). The pending-diffs loop sends the links, and the pending-diffs loop sends them. When the store or the
   queue fails, the attach retries with the `ensure_link_language` backoff (0.5 s, doubling up to
-  30 s) and the state stays `NeighbourhoodCreationInitiated`: after it, `fallback_push_refused`
+  30 s) and the state does not move on: after that, `fallback_push_refused`
   blocks most of the shared set, so a link not queued here is never sent. `publish` itself
   sends nothing: the link language attaches later, in the perspective's own task. The queueing
   holds `share_links_mutex` until the rows are written, so a fallback pass never finds the
