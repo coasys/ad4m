@@ -59,7 +59,9 @@ const cases = [
     child.stdout.on('data', (d) => { out += d; });
     const code = await within(10000, new Promise((resolve) => child.on('exit', resolve)), 'exit of the host process')
       .catch((e) => { child.kill('SIGKILL'); throw e; });
-    if (!/^rejected: web executor did not boot/.test(out.trim())) throw new Error(`start: ${out.trim()}`);
+    // Boot-phase timings (`[ad4m boot] phase files took …`) log ahead of the rejection —
+    // `quiet` silences error/warn, and these are console.log on purpose.
+    if (!/rejected: web executor did not boot/.test(out)) throw new Error(`start: ${out.trim()}`);
     if (code !== 0) throw new Error(`host process exit ${code}`);
     return 'start rejected, Worker stopped, host process ended';
   }],

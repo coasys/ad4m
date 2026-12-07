@@ -45,6 +45,15 @@ async fn the_agent_language_is_the_seed_pin() {
     )
     .expect("boot");
 
+    // `get_agent_language` waits on the pin's install record, which only
+    // lands once the language installed through the host. A test has no
+    // host to install through, so it registers the language itself — the
+    // state the install ends in.
+    rust_executor::language_host::register_language(
+        AGENT_LANGUAGE,
+        std::collections::HashSet::new(),
+    );
+
     let language = controller
         .get_agent_language()
         .await
