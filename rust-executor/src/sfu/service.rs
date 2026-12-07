@@ -2319,6 +2319,12 @@ impl SfuService {
 /// runtime there would answer every later RPC.
 #[cfg(test)]
 async fn fresh_test_service() -> Arc<SfuService> {
+    fresh_test_service_with(Arc::new(super::NoopGossip::new("did:node".into(), 8))).await
+}
+
+/// [`fresh_test_service`] on the given gossip transport.
+#[cfg(test)]
+async fn fresh_test_service_with(gossip: Arc<dyn CascadeGossip>) -> Arc<SfuService> {
     let server = SfuServer::start(SfuServerConfig::default()).await.unwrap();
     Arc::new(SfuService {
         cascade_manager: Arc::new(RwLock::new(CascadeManager::new(
@@ -2329,7 +2335,7 @@ async fn fresh_test_service() -> Arc<SfuService> {
         reachability: server.reachability.clone(),
         server,
         rooms: Arc::new(RwLock::new(RoomManager::new())),
-        gossip: Arc::new(super::NoopGossip::new("did:node".into(), 8)),
+        gossip,
         local_quality_preferences: RwLock::new(HashMap::new()),
         preferred_node: None,
         cascade_peer_dids: vec![],
@@ -4097,5 +4103,73 @@ mod tests {
             ..config("mesh")
         })
         .is_err());
+    }
+
+    /// T6 race: a pipe renegotiation offer (the one that adds the sessions'
+    /// tracks) sent before the gossip connection to the remote node exists
+    /// used to be dropped, leaving a connected pipe with no media. It must
+    /// reach the other node once that node listens.
+    #[tokio::test]
+    async fn a_pipe_offer_sent_before_the_gossip_connection_reaches_the_peer() {
+        use super::super::gossip::tcp::{GossipPeer, TcpGossip};
+        let free = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        };
+        let (addr_a, addr_b) = (free(), free());
+        let gossip_a = TcpGossip::start(
+            "did:a".into(),
+            8,
+            addr_a,
+            vec![GossipPeer {
+                did: "did:b".into(),
+                addr: addr_b,
+            }],
+        )
+        .await
+        .unwrap();
+        let svc = fresh_test_service_with(gossip_a).await;
+        tokio::spawn(svc.clone().run_pipe_renegotiation_offer_bridge());
+        // Let the bridge subscribe to the pipe bus.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let room = "n:t6-offer-before-connect";
+        super::super::pipe_bus::publish_offer(crate::sfu::types::SfuPipeRenegotiationOffer {
+            remote_did: "did:b".into(),
+            room_id: room.into(),
+            sdp_offer: "{}".into(),
+            track_mapping: vec![],
+        });
+        // The offer goes out while did:b does not listen yet.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let gossip_b = TcpGossip::start(
+            "did:b".into(),
+            8,
+            addr_b,
+            vec![GossipPeer {
+                did: "did:a".into(),
+                addr: addr_a,
+            }],
+        )
+        .await
+        .unwrap();
+        let mut rx = gossip_b.take_inbound().unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match rx.recv().await {
+                    Some(CascadeSignal::PipeOffer {
+                        from_did, room_id, ..
+                    }) if room_id == room => break from_did,
+                    Some(_) => continue,
+                    None => panic!("inbound closed"),
+                }
+            }
+        })
+        .await
+        .expect("the pipe offer must arrive once the peer listens");
+        assert_eq!(got, "did:a");
     }
 }
