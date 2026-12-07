@@ -38,14 +38,14 @@ Ownership rule (`can_access_perspective_with_did`):
 - The main agent reaches unowned perspectives and those it owns.
 - The operator skips the check.
 
-A bot's session passes two checks: its [bot grant](../identity/person-identity/bots/grant.md), at each method call, `events.watch` and event, and then the checks of this page. A bot can call only some [MCP](../interfaces/mcp-server.md) tools.
+A bot's session passes two checks: its [bot grant](../identity/person-identity/bots/grant.md), at each method call, `events.watch`, event and perspective that an MCP tool takes, and then the checks of this page. A bot can call only some [MCP](../interfaces/mcp-server.md) tools, and no HTTP route.
 
 </details>
 
 <details><summary>Where in the code</summary>
 
 - [rust-executor/src/api/guards.rs](../../../rust-executor/src/api/guards.rs): `Guard`, `Owner`, `IdParam`, `owns`, `OPERATOR_ONLY`, `LOCAL_ONLY`.
-- [rust-executor/src/api/ws_handler.rs](../../../rust-executor/src/api/ws_handler.rs): `HandlerMap::dispatch`, `admit`, `admit_entry` (the local-only check), `local_only`, `require_guards`, `shared_handler_map`.
+- [rust-executor/src/api/ws_handler.rs](../../../rust-executor/src/api/ws_handler.rs): `HandlerMap::dispatch`, `admit`, `admit_entry`, `admit_guarded` (the bot grant, the guard and the local-only check), `local_only`, `require_guards`, `shared_handler_map`.
 - [rust-executor/src/bots/mod.rs](../../../rust-executor/src/bots/mod.rs): `admit`, `admit_watch`, `delivery` (the checks of a bot's session).
 - [rust-executor/src/api/perspectives_ws.rs](../../../rust-executor/src/api/perspectives_ws.rs): `get_perspective_with_access`, `guarded_perspective`, `check_credits`.
 - [rust-executor/src/helpers.rs](../../../rust-executor/src/helpers.rs): `can_access_perspective`, `can_access_perspective_with_did`.

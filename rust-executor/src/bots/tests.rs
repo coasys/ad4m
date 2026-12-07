@@ -3,6 +3,7 @@
 
 use serde_json::json;
 
+use super::service::{CreateBotParams, CreatedBot};
 use super::*;
 use crate::api::ws_handler::{build_handler_map, HandlerMap, NoParams, WsFn};
 use crate::db::BotGrantRow;
@@ -673,8 +674,8 @@ async fn a_hosted_owner_pauses_its_bot() {
         .await;
 }
 
-/// An app on the main agent, and an app on a hosted owner's agent, narrow, pause and revoke;
-/// they never widen.
+/// An app on the main agent, and an app on a hosted owner's agent, narrow and pause; they
+/// neither widen nor revoke.
 #[tokio::test]
 async fn an_app_on_the_main_agent_cannot_widen_a_grant() {
     let _state = exclusive().await;
@@ -688,7 +689,8 @@ async fn an_app_on_the_main_agent_cannot_widen_a_grant() {
             true => AgentContext::managed(world.owner_agent.clone()),
             false => AgentContext::main_agent(),
         };
-        let app = owner_session(agent, &world.owner_agent, true);
+        let app = owner_session(agent.clone(), &world.owner_agent, true);
+        let login = owner_session(agent, &world.owner_agent, false);
         let operator = std::sync::Arc::new(crate::types::RequestContext::operator_for_test());
         let with = |items: &[String], more: &str| {
             let mut items = items.to_vec();
@@ -708,31 +710,34 @@ async fn an_app_on_the_main_agent_cannot_widen_a_grant() {
                 let narrowed = registered(&row.did).unwrap();
                 assert_eq!(narrowed.grant.state, "paused", "managed: {managed}");
 
-                for widening in [
+                for needs_login in [
                     json!({"spaces": with(&narrowed.grant.spaces, "another")}),
                     json!({"can": with(&narrowed.grant.can, "write")}),
                     json!({"expires": 3_000_000_001u64}),
                     json!({"expires": null}),
                     json!({"state": "active"}),
+                    // Revoked is final, so an app does not do it either.
+                    json!({"state": "revoked"}),
                 ] {
-                    let refused = set_grant(&narrowed, 2, widening.clone(), &app)
+                    let refused = set_grant(&narrowed, 2, needs_login.clone(), &app)
                         .await
-                        .expect_err(&widening.to_string());
-                    assert_eq!(refused.code, 403, "{widening}: {refused:?}");
+                        .expect_err(&needs_login.to_string());
+                    assert_eq!(refused.code, 403, "{needs_login}: {refused:?}");
                     assert!(
                         refused.message.starts_with("login-required: "),
                         "{refused:?}"
                     );
-                    assert_eq!(registered(&row.did).unwrap(), narrowed, "{widening}");
+                    assert_eq!(registered(&row.did).unwrap(), narrowed, "{needs_login}");
                 }
                 let resumed = set_grant(&narrowed, 2, json!({"state": "active"}), &operator)
                     .await
                     .unwrap();
                 assert_eq!(resumed["grant"]["state"], "active");
                 let current = registered(&row.did).unwrap();
-                set_grant(&current, 3, json!({"state": "revoked"}), &app)
+                let revoked = set_grant(&current, 3, json!({"state": "revoked"}), &login)
                     .await
                     .unwrap();
+                assert_eq!(revoked["grant"]["state"], "revoked");
             })
             .await;
     }
@@ -764,4 +769,198 @@ fn a_grant_widens_by_any_new_power_and_nothing_else() {
         &resumed,
         &bot("active", &["read"], &[], Some(5)).grant
     ));
+}
+
+/// What the HTTP extractor (`api/auth.rs`, behind `/v1` and the transcription feed) makes of
+/// a request with `token`.
+async fn over_http(
+    token: &str,
+) -> Result<crate::types::RequestContext, crate::api::errors::ApiError> {
+    use axum::extract::FromRequestParts;
+    let request = axum::http::Request::builder()
+        .uri("/v1/chat/completions")
+        .header("Authorization", format!("Bearer {token}"))
+        .extension(crate::agent::capabilities::ListenerReach::Network)
+        .body(())
+        .unwrap();
+    let (mut parts, _) = request.into_parts();
+    let state = crate::api::auth::AppState {
+        admin_credential: Some("the-admin-credential".into()),
+    };
+    crate::types::RequestContext::from_request_parts(&mut parts, &state).await
+}
+
+/// The HTTP routes run no handler-map method, so the extractor is where a bot is refused: its
+/// token holds the AI capabilities those routes ask for. A user's token passes.
+#[tokio::test]
+async fn a_bot_reaches_no_http_route() {
+    let _state = exclusive().await;
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let email = format!("bot-{}@bots.ad4m", uuid::Uuid::new_v4());
+    let did = crate::test_utils::create_test_user(&email);
+    let token = crate::user_management::generate_user_jwt(&email, "test").unwrap();
+    assert!(over_http(&token).await.is_ok(), "a user's token");
+
+    let mut row = bot("active", &["read", "write", "join"], &["p1"], None);
+    row.did = did;
+    remember(row);
+    match over_http(&token).await {
+        Err(crate::api::errors::ApiError::Forbidden(message)) => {
+            assert!(message.starts_with("bot-grant: "), "{message}")
+        }
+        other => panic!(
+            "a bot's token over HTTP: {:?}",
+            other.map(|_| "admitted").err()
+        ),
+    }
+    set_loaded(false);
+    let unclassified = over_http(&token).await;
+    set_loaded(true);
+    assert!(matches!(
+        unclassified,
+        Err(crate::api::errors::ApiError::Unavailable(_))
+    ));
+}
+
+/// A world whose owner's store answers a claim, with an offer string of that owner.
+async fn offering(seed: u8) -> (crate::identity::bot_key::tests::BotWorld, String) {
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let world = crate::identity::bot_key::tests::BotWorld::new(seed).await;
+    let offer = ad4m_identity_core::link::OfferString {
+        store: "https://store.example".to_string(),
+        scid: world.log.scid(),
+        offer_id: bs58::encode([seed; 16]).into_string(),
+        s: bs58::encode([seed; 32]).into_string(),
+    }
+    .encode();
+    (world, offer)
+}
+
+/// `bot.createAgent` with `offer`, against `world`'s store.
+async fn create_with(
+    world: &crate::identity::bot_key::tests::BotWorld,
+    offer: &str,
+) -> Result<CreatedBot, WsRpcError> {
+    let params = CreateBotParams {
+        offer: offer.to_string(),
+        name: "helper".to_string(),
+    };
+    crate::identity::TEST_SERVICE
+        .scope(world.service.clone(), super::service::create(params))
+        .await
+}
+
+/// The agent whose key made the last claim at `world`'s store.
+fn claimant(world: &crate::identity::bot_key::tests::BotWorld) -> String {
+    let claims = world.store.claims.lock().unwrap();
+    format!("did:key:{}", claims.last().expect("a claim").1.device_key)
+}
+
+/// What this executor holds of the agent `did`: its key, user, bot row and tokens.
+fn holdings(did: &str) -> [bool; 5] {
+    let agent = crate::agent::AgentContext::managed(did.to_string());
+    let db = crate::db_backend::db_backend();
+    [
+        crate::wallet::wallet_backend().key_exists(did),
+        db.get_username_by_did(did).unwrap().is_some(),
+        db.bot(did).unwrap().is_some(),
+        registered(did).is_some(),
+        !crate::agent::grants::Grants::global()
+            .list(&agent)
+            .is_empty(),
+    ]
+}
+
+/// A claim the store refuses, or one of a device offer, leaves nothing of the bot behind.
+#[tokio::test]
+async fn a_bot_that_was_not_made_leaves_nothing() {
+    let _state = exclusive().await;
+    let (world, offer) = offering(190).await;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let device_offer = create_with(&world, &offer).await.unwrap_err();
+    assert!(
+        device_offer.message.starts_with("not-a-bot-offer: "),
+        "{device_offer:?}"
+    );
+    assert_eq!(holdings(&claimant(&world)), [false; 5], "a device offer");
+
+    world.store.claim_down.store(true, SeqCst);
+    assert!(create_with(&world, &offer).await.is_err());
+    assert_eq!(holdings(&claimant(&world)), [false; 5], "a failed claim");
+
+    world.store.claim_down.store(false, SeqCst);
+    world.store.bot_offers.store(true, SeqCst);
+    let made = create_with(&world, &offer).await.unwrap();
+    assert_eq!(made.did, claimant(&world));
+    assert_eq!(holdings(&made.did), [true; 5], "a bot offer");
+}
+
+/// Puts `count` live bots of `owner` in the registry; `revoke` then takes them out of the count.
+fn crowd(owner: &str, count: usize, state: &str) {
+    for n in 0..count {
+        let mut row = bot(state, &[], &[], None);
+        row.did = format!("did:key:crowd-{owner}-{n}");
+        row.owner = owner.to_string();
+        remember(row);
+    }
+}
+
+fn assert_bot_limit(refused: Result<CreatedBot, WsRpcError>) {
+    let refused = refused.map(|made| made.did).unwrap_err();
+    assert_eq!(refused.code, 403, "{refused:?}");
+    assert!(refused.message.starts_with("bot-limit: "), "{refused:?}");
+}
+
+/// A person has at most 16 bots that are not revoked, and the executor at most 256.
+#[tokio::test]
+async fn bots_are_bounded_per_owner_and_per_executor() {
+    let _state = exclusive().await;
+    let (world, offer) = offering(193).await;
+    world
+        .store
+        .bot_offers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let owner = world.log.scid();
+    let live = || {
+        all()
+            .iter()
+            .filter(|bot| bot.grant.state != "revoked")
+            .count()
+    };
+
+    // The world's own bot and 15 more are the owner's 16.
+    crowd(&owner, 15, "paused");
+    let claims = world.store.claims.lock().unwrap().len();
+    assert_bot_limit(create_with(&world, &offer).await);
+    assert_eq!(
+        world.store.claims.lock().unwrap().len(),
+        claims,
+        "the offer is not spent"
+    );
+    // A revoked bot counts no more.
+    crowd(&owner, 1, "revoked");
+    create_with(&world, &offer).await.expect("15 live bots");
+    crowd(&owner, 15, "revoked");
+
+    crowd("others", 256 - live(), "active");
+    assert_bot_limit(create_with(&world, &offer).await);
+    crowd("others", 1, "revoked");
+    create_with(&world, &offer).await.expect("255 live bots");
+    crowd("others", 256, "revoked");
+}
+
+/// A bot being made holds its place: calls that run at once cannot pass the bound together.
+#[tokio::test]
+async fn a_bot_being_made_counts_against_the_bounds() {
+    let _state = exclusive().await;
+    let owner = "owner-being-made";
+    crowd(owner, super::service::MAX_BOTS_PER_OWNER - 1, "active");
+    let first = super::service::Place::take(owner).expect("the last place");
+    assert!(super::service::Place::take(owner).is_err());
+    drop(first);
+    assert!(super::service::Place::take(owner).is_ok());
+    crowd(owner, super::service::MAX_BOTS_PER_OWNER, "revoked");
 }

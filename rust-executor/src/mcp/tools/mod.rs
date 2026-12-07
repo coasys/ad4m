@@ -48,7 +48,8 @@ use crate::agent::capabilities::{
 use crate::agent::session::{AuthError, Session};
 use crate::agent::AgentContext;
 use crate::api::guards::Guard;
-use crate::api::ws_handler::{shared_handler_map, WsRpcError};
+use crate::api::ws_handler::{admit_guarded, shared_handler_map, WsRpcError};
+use crate::bots::log::Pending;
 use crate::perspectives::get_perspective;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use rmcp::{
@@ -275,9 +276,9 @@ impl Ad4mMcpHandler {
         if !AUTH_TOOLS.contains(&tool_name) {
             let refusal = match authenticated(caller) {
                 Err(refusal) => Some(refusal),
-                // A bot calls only the tools that run RPC methods, each of which its grant
-                // checks; the others reach the executor another way. A managed agent the
-                // registry cannot classify (not loaded) calls nothing: `classify`.
+                // A bot calls only the tools that make the bot check (`BOT_MCP_TOOLS`).
+                // A managed agent the registry cannot classify (not loaded) calls nothing:
+                // `classify`.
                 Ok(session) => match session.managed_did().map(crate::bots::classify) {
                     Some(Err(e)) => Some(e.message),
                     Some(Ok(Some(_))) if !crate::bots::BOT_MCP_TOOLS.contains(&tool_name) => {
@@ -677,46 +678,53 @@ impl Ad4mMcpHandler {
         resp.to_string()
     }
 
-    /// Whether the caller may read perspective `uuid`: the guard of the RPC methods that
-    /// read one. The dynamic tool list offers the classes of these perspectives only.
+    /// Whether the caller may read perspective `uuid`: the check of the RPC methods that
+    /// read one. The dynamic tool list offers the classes of these perspectives only; asking
+    /// is no call, so nothing goes to a bot's activity log.
     pub(crate) async fn may_read_perspective(&self, uuid: &str) -> bool {
-        self.admitted_perspective(uuid, perspective_query_capability)
+        self.admitted_perspective(uuid, perspective_query_capability, "mcp", false)
             .await
             .is_ok()
     }
 
-    /// Perspective `uuid` and the caller's session, if the caller passes
-    /// `Guard::perspective(capability)`, the guard of the RPC methods that read
-    /// (`perspective_query_capability`) or change (`perspective_update_capability`) a
-    /// perspective. The operator reaches every perspective, a user only its own, an app the
-    /// unowned ones and the main agent's; every caller but the operator needs the capability.
-    /// A refusal answers as [`method_error`] (404 for a perspective that is missing or not
-    /// the caller's); a caller without a working, authenticated session gets 401 (the
-    /// in-process harness does not go through `call_tool`).
+    /// Perspective `uuid` and the caller's session, if the caller passes what the handler map
+    /// checks for `Guard::perspective(capability)` ([`admit_guarded`]): a bot's grant, then the
+    /// guard of the RPC methods that read (`perspective_query_capability`) or change
+    /// (`perspective_update_capability`) a perspective. The operator reaches every perspective,
+    /// a user only its own, an app the unowned ones and the main agent's; every caller but the
+    /// operator needs the capability. A refusal answers as [`method_error`] (404 for a
+    /// perspective that is missing or not the caller's); a caller without a working,
+    /// authenticated session gets 401 (the in-process harness does not go through `call_tool`).
+    /// `tool` and `record` are [`admit_guarded`]'s: what a bot's activity log names the call,
+    /// and whether it is one.
     async fn admitted_perspective(
         &self,
         uuid: &str,
         capability: fn(Vec<String>) -> Capability,
-    ) -> Result<(PerspectiveInstance, Arc<Session>), String> {
+        tool: &str,
+        record: bool,
+    ) -> Result<(PerspectiveInstance, Arc<Session>, Option<Pending>), String> {
         let session = self
             .session()
             .await
             .map_err(|e| method_error(WsRpcError::unauthorized(e)))?;
-        Guard::perspective(capability)
-            .admit(
-                "this tool",
-                &json!({ "uuid": uuid }),
-                &request_context(session.clone()),
-            )
-            .await
-            .map_err(method_error)?;
+        let pending = admit_guarded(
+            &Guard::perspective(capability),
+            false,
+            tool,
+            &json!({ "uuid": uuid }),
+            &request_context(session.clone()),
+            record,
+        )
+        .await
+        .map_err(method_error)?;
         // Removed between the guard and here: missing, as the guard would answer.
         let perspective = get_perspective(uuid).ok_or_else(|| {
             method_error(WsRpcError::not_found(format!(
                 "Perspective {uuid} not found"
             )))
         })?;
-        Ok((perspective, session))
+        Ok((perspective, session, pending))
     }
 
     /// Perspective `perspective_id`, if the caller may read it: the guard of the perspective
@@ -725,8 +733,8 @@ impl Ad4mMcpHandler {
         &self,
         perspective_id: &str,
     ) -> Result<PerspectiveInstance, String> {
-        let (perspective, _) = self
-            .admitted_perspective(perspective_id, perspective_query_capability)
+        let (perspective, _, _) = self
+            .admitted_perspective(perspective_id, perspective_query_capability, "mcp", true)
             .await?;
         Ok(perspective)
     }
@@ -745,8 +753,8 @@ impl Ad4mMcpHandler {
         ),
         String,
     > {
-        let (perspective, session) = self
-            .admitted_perspective(perspective_id, perspective_query_capability)
+        let (perspective, session, _) = self
+            .admitted_perspective(perspective_id, perspective_query_capability, "mcp", true)
             .await?;
         let gate =
             crate::perspectives::sparql_store::query_gate(&request_context(session), &perspective)
@@ -755,16 +763,41 @@ impl Ad4mMcpHandler {
     }
 
     /// Perspective `perspective_id` and the agent the caller writes as, if the caller may
-    /// change it: the guard of the perspective RPC methods that write,
-    /// `Guard::perspective(perspective_update_capability)`.
+    /// change it: the check of the perspective RPC methods that write,
+    /// `Guard::perspective(perspective_update_capability)`. For a tool that settles no activity
+    /// entry, so a bot is refused: no bot write goes unlogged. A tool a bot may write with uses
+    /// [`Self::get_logged_writable_perspective`].
     pub(crate) async fn get_writable_perspective(
         &self,
         perspective_id: &str,
     ) -> Result<(PerspectiveInstance, AgentContext), String> {
-        let (perspective, session) = self
-            .admitted_perspective(perspective_id, perspective_update_capability)
+        let (perspective, agent_context, bot_write) = self
+            .get_logged_writable_perspective(perspective_id, "mcp")
             .await?;
-        Ok((perspective, session.acts_as()))
+        if let Some(entry) = bot_write {
+            let refusal = WsRpcError::forbidden(format!(
+                "{}: a bot does not write with this tool",
+                crate::bots::BOT_GRANT
+            ));
+            entry.finish(Err(&refusal));
+            return Err(method_error(refusal));
+        }
+        Ok((perspective, agent_context))
+    }
+
+    /// [`Self::get_writable_perspective`] for a tool that writes for a bot too. A bot's call
+    /// is checked against its grant, its key and the tool call's `reason`, and its activity
+    /// entry, named `tool`, is already written: the tool settles it with what the write
+    /// answered (`None` for any other caller).
+    pub(crate) async fn get_logged_writable_perspective(
+        &self,
+        perspective_id: &str,
+        tool: &str,
+    ) -> Result<(PerspectiveInstance, AgentContext, Option<Pending>), String> {
+        let (perspective, session, pending) = self
+            .admitted_perspective(perspective_id, perspective_update_capability, tool, true)
+            .await?;
+        Ok((perspective, session.acts_as(), pending))
     }
 
     /// Extract a required string argument from the args map (used by dynamic tools)

@@ -3438,6 +3438,12 @@ impl Ad4mDb {
         Ok(())
     }
 
+    pub fn delete_user(&self, username: &str) -> Ad4mDbResult<()> {
+        self.conn
+            .execute("DELETE FROM users WHERE username = ?1", params![username])?;
+        Ok(())
+    }
+
     // Internal function to get user with password_hash - only for internal use
     fn get_user_internal(&self, username: &str) -> Ad4mDbResult<User> {
         let mut stmt = self.conn.prepare(

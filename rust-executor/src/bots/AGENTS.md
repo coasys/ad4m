@@ -6,13 +6,17 @@ owner's grant (`db/bots.rs`) says where and what it may do now.
 
 | File | What |
 |---|---|
-| `mod.rs` | The registry (in memory, loaded by `init` at startup, written through), `reach` (what a method does for a grant), `decide_grant` / `decide_key` / `decide_reason`, `admit` (run by `HandlerMap::admit_entry` before the guard of every call from a bot's session), `MCP_REASON`, `BOT_MCP_TOOLS` |
+| `mod.rs` | The registry (in memory, loaded by `init` at startup, written through), `reach` (what a method does for a grant), `decide_grant` / `decide_key` / `decide_reason`, `admit` (run by `api::ws_handler::admit_guarded` before the guard), `MCP_REASON`, `BOT_MCP_TOOLS` |
 | `log.rs` | The activity log: writes, joins and refusals with the reason; 10,000 per bot, 30 days, hourly sweep. Revoking keeps it |
 | `service.rs` | `bot.createAgent`, `bot.setGrant`, `bot.grant`, `bot.list`, `bot.log` and their types (registered in `api/bots_ws.rs`) |
-| `tests.rs` | The decision's unit tests. The walk over every method is in `api/tests/method_matrix_tests.rs` |
+| `tests.rs` | The decision's unit tests, `bot.createAgent`, `bot.setGrant` and the HTTP refusal. The walk over every method is in `api/tests/method_matrix_tests.rs`, the MCP tools in `api/tests/method_matrix_mcp_tests.rs` |
 
 Rules:
 
+- **Every surface that reaches past the handler map needs its own admission and its own
+  test.** The handler map and MCP's perspective helpers run `admit_guarded`; the HTTP
+  extractor (`api/auth.rs`) refuses a bot outright; MCP also limits a bot to
+  `BOT_MCP_TOOLS`.
 - **Order of a bot's call:** revoked (`bot-revoked`), outside every grant (`bot-grant`), its
   own session (passes), paused (`bot-paused`), grant expired (`bot-expired`), action not in
   the grant (`not-in-can`), space not in the grant (`bot-grant`), then the owner's log
@@ -26,7 +30,8 @@ Rules:
   of the agent it acts as (404 otherwise), a managed session included. `widens` is the one
   definition of a wider grant (a new space or action, a later or removed expiry, paused to
   active): it needs the operator or a user's login (`LiveGrant::is_login`), never an app's
-  token (403 `login-required`). Narrowing, pausing and revoking take any such caller.
+  token (403 `login-required`). So does revoking, which is final. Narrowing and pausing
+  take any such caller.
 - **What acts in a space:** a `Guard::Owns { owner: Perspective }` method whose capability
   reads, subscribes, creates or updates (the perspective's UUID, or its neighbourhood URL,
   must be in the grant), and `neighbourhood.join` (its URL). Methods that change or run work on
@@ -63,7 +68,8 @@ Rules:
   (`CheckedLink::by_bot`, stored as the reifier's `ad4m://ontology/byBot`), so a reader can
   tell the person's own links from their bot's. In a flow's authority checks a bot never
   acts as its owner: its links count under the bot's own `did:key` only.
-- **Who records:** `dispatch` (`record: true`) and `admit_watch` (a refused `events.watch`).
+- **Who records:** `dispatch` and MCP's perspective helpers (`record: true`), and
+  `admit_watch` (a refused `events.watch`).
   `HandlerMap::admit` (a check without the call, as MCP's pre-check) records nothing, nor does
   MCP's refusal of a tool outside `BOT_MCP_TOOLS`. An allowed read or own-session call gets no
   entry. A refusal by the bot check is logged at once; an admitted write or join gets one entry
@@ -87,6 +93,15 @@ Rules:
 - **Known limit:** a grant scopes by space and action only. It names no class, predicate or
   subject: a bot that may write in a space may write any link there, so a bot with `write`
   can link an address it knows and then read it with `perspective.getLinkedExpression`.
+  The activity log records the answer of a call, and a write is not a transaction: one that
+  fails part way can leave applied links under a `failed` entry. An unlink of a bot key (not
+  a revoke) leaves a link anchored below it `valid`, also one signed later.
 - `bot.createAgent` claims through `ClaimService::claim_for_agent`, the path a hosted
   tenant's claim will reuse. It runs beside `--custody-channel` and without multi-user mode
   (`config::may_add_managed_user`).
+- **At most `MAX_BOTS_PER_OWNER` bots per owner and `MAX_BOTS_PER_EXECUTOR` in all**
+  (403 `bot-limit`), revoked ones not counted; a bot being made holds its place (`Place`).
+- **A bot that is not made leaves nothing** (`PartialBot`): a refused claim, a device offer
+  or a later error removes the bot row, the user and the key, also when the call is
+  cancelled. A shared wallet cannot delete a key, so there the key stays, with no user. The
+  offer string names no kind: a device offer is claimed (spent) before it is refused.

@@ -174,6 +174,14 @@ impl Ad4mDb {
         Ok(())
     }
 
+    /// Deletes the row of a bot that was not made. A bot that was made is never deleted: its
+    /// grant is revoked and stays.
+    pub fn delete_bot(&self, did: &str) -> Ad4mDbResult<()> {
+        self.conn
+            .execute("DELETE FROM bots WHERE did = ?1", params![did])?;
+        Ok(())
+    }
+
     /// The bot whose agent is `did`, if it is one.
     pub fn bot(&self, did: &str) -> Ad4mDbResult<Option<BotRow>> {
         Ok(self

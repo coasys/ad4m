@@ -13,7 +13,9 @@ pub struct AppState {
 }
 
 /// REST and the OpenAI-compatible API open a session per request from the `Authorization`
-/// header or the `token` query parameter.
+/// header or the `token` query parameter. These routes sit beside the handler map, where a
+/// bot's grant is checked, and none of them is inside a grant (`crate::bots`): a bot's
+/// session is refused here.
 impl<S: Send + Sync> FromRequestParts<S> for RequestContext
 where
     AppState: FromRef<S>,
@@ -52,6 +54,19 @@ where
             AuthError::Locked => ApiError::Unavailable(e.to_string()),
             e => ApiError::Unauthorized(e.to_string()),
         })?;
+
+        if let Some(did) = ctx.session.managed_did() {
+            match crate::bots::classify(did) {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Err(ApiError::Forbidden(format!(
+                        "{}: a bot may not call an HTTP route",
+                        crate::bots::BOT_GRANT
+                    )))
+                }
+                Err(e) => return Err(ApiError::Unavailable(e.message)),
+            }
+        }
 
         // Track last_seen for multi-user mode
         if let Some(did) = ctx.user_did() {

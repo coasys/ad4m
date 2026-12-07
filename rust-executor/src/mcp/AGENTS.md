@@ -17,9 +17,15 @@ Model Context Protocol server exposing AD4M to LLM agents (`rmcp`). Transport in
   listener's `ListenerReach` comes from the bound socket (`mcp_router` adds it as
   an extension); a request with a forwarding header reads as `Network`, as on RPC.
 - A bot's session (`bots::registered`) may call only `AUTH_TOOLS` and
-  `bots::BOT_MCP_TOOLS` (`bot-grant: ...` for any other tool); the tools it calls
-  dispatch through the map, where its grant applies. A tool call's `reason`
-  argument is the call's reason (`bots::MCP_REASON`), as `meta.reason` is on RPC.
+  `bots::BOT_MCP_TOOLS` (`bot-grant: ...` for any other tool). Its grant applies in
+  the handler map for the tools that dispatch through it, and in the perspective
+  helpers (below) for what reaches a perspective past the map: both run
+  `api::ws_handler::admit_guarded`. A tool call's `reason` argument is the call's
+  reason (`bots::MCP_REASON`), as `meta.reason` is on RPC.
+- A bot writes past the map only through `get_logged_writable_perspective`, which
+  returns the open activity log entry for the tool to settle (`execute_commands`).
+  `get_writable_perspective` refuses a bot. A tool added to `BOT_MCP_TOOLS` that
+  reaches past the map gets a row in the MCP matrix's bot tests.
 - `call_tool` resolves the caller on every call and refuses non-`AUTH_TOOLS`
   calls unless the session works and is not anonymous. Tools read it through
   `session()` / `get_agent_context()` and the perspective helpers, which run
@@ -90,7 +96,7 @@ causes no side effect.
   the shared typed results and errors, and their own guard (below, the same rule as the
   methods'), so the MCP matrix lists them with the perspective tools.
 - Tools with no RPC method keep their own logic: `describe_perspective`, `execute_commands`
-  (`PerspectiveInstance::execute_commands` after the `get_writable_perspective` guard),
+  (`PerspectiveInstance::execute_commands` after the `get_logged_writable_perspective` guard),
   `instance_query` /
   `instance_get`, `instance_transcript`, `add_child` and `get_children` (the built-in `Container`),
   `flow_state`, `flow_actions`, `generate_waker_query`, `get_mention_waker_config`, `get_documentation`, `auth_status`, and the dynamic per-class
@@ -114,7 +120,7 @@ causes no side effect.
 
 | File | Tools |
 |---|---|
-| `mod.rs` | `Ad4mMcpHandler`, dispatch, perspective access helpers (`get_readable_perspective`, `get_writable_perspective`), SHACL link helpers |
+| `mod.rs` | `Ad4mMcpHandler`, dispatch, perspective access helpers (`get_readable_perspective`, `get_writable_perspective`, `get_logged_writable_perspective`), SHACL link helpers |
 | `auth.rs` | login / capability request flow |
 | `perspectives.rs` | perspective + link CRUD |
 | `instances/` | the static instance surface (the writes word the results of `perspectives/instances/`, shared with the `perspective.mutate` RPC method): `instance_query` / `_get` / `_create` / `_update` / `_remove`, `instance_add_to_collection` / `_remove_from_collection`, `instance_transcript`, child links, and `describe_perspective`. Class-agnostic — the class is a parameter, not a tool name; `instance_transcript` takes no class at all, it is one model query on the built-in TextContent (#1446). Also `execute_commands` (`commands.rs`), the deliberate raw-SDNA escape hatch: it runs actions directly and does **not** go through the class's SHACL validation, so it is the one tool here that can write a shape the model would reject |

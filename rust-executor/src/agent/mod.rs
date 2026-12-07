@@ -735,6 +735,15 @@ impl AgentService {
             .ok_or_else(|| anyhow!("The wallet did not create a key for {}", user_email))
     }
 
+    /// Deletes the wallet key of the managed agent `did`. Its `users` row must still stand: a
+    /// shared wallet finds the key by it.
+    pub fn remove_managed_agent_key(did: &str) -> Result<(), AnyError> {
+        let name = Self::wallet_key_for_did(did)?;
+        let removed = wallet_backend().remove_key(&name);
+        forget_managed_key_names();
+        removed
+    }
+
     /// The DID of the managed agent of the user `user_email`, from the `users` table. On an
     /// executor with a shared database, a user created on another executor is imported first.
     pub fn did_for_email(user_email: &str) -> Result<String, AnyError> {

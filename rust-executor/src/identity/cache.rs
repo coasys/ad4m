@@ -2273,6 +2273,8 @@ pub(crate) mod tests {
         pub inbox_afters: StdMutex<Vec<u64>>,
         /// The claims made, with their offer id.
         pub claims: StdMutex<Vec<(String, Claim)>>,
+        /// A claim is answered as one of a bot offer, instead of a device offer.
+        pub bot_offers: AtomicBool,
         /// The state an offer reads as, by offer id, instead of `claimed`.
         pub offer_states: StdMutex<HashMap<String, String>>,
         /// The private record it holds, with the receipt it signed for it.
@@ -2312,6 +2314,7 @@ pub(crate) mod tests {
                 inbox_page_limit: StdMutex::new(None),
                 inbox_afters: StdMutex::new(vec![]),
                 claims: StdMutex::new(vec![]),
+                bot_offers: AtomicBool::new(false),
                 offer_states: StdMutex::new(HashMap::new()),
                 record: StdMutex::new(None),
                 requests: StdMutex::new(vec![]),
@@ -2536,7 +2539,10 @@ pub(crate) mod tests {
             }
             Ok(ClaimReceipt {
                 state: "claimed".into(),
-                kind: ad4m_ldk::identity::OfferKind::Device,
+                kind: match self.bot_offers.load(Ordering::SeqCst) {
+                    true => ad4m_ldk::identity::OfferKind::Bot,
+                    false => ad4m_ldk::identity::OfferKind::Device,
+                },
                 expires: u64::MAX / 2,
             })
         }
