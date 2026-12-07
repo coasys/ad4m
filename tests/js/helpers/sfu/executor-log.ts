@@ -3,6 +3,9 @@
  * nightly job copies only this scenario's run directory
  * (`<tmpdir>/ad4m-sfu-test-t21-*`, `ctx.tmpDirBase`). These helpers put one
  * log per node in that directory, so the copy runs before the job deletes it.
+ *
+ * Open the file before spawning the executor. A failed open must not leave
+ * a child running: the caller has not recorded it yet.
  */
 
 import type { ChildProcess } from "node:child_process";
@@ -14,14 +17,18 @@ export function t21ExecutorLogPath(runDir: string, nodeIndex: number): string {
   return path.join(runDir, `executor-node${nodeIndex + 1}.log`);
 }
 
+/** Create the log file. Call this before `spawn` so a throw starts no process. */
+export function openExecutorLog(logPath: string): number {
+  mkdirSync(path.dirname(logPath), { recursive: true });
+  return openSync(logPath, "w");
+}
+
 /**
- * Write this process's stdout and stderr to `logPath` from this call on.
+ * Append this process's stdout and stderr to an already opened log.
  * Call it before the process produces output. The file closes when the
  * process closes.
  */
-export function attachExecutorLog(proc: ChildProcess, logPath: string): void {
-  mkdirSync(path.dirname(logPath), { recursive: true });
-  const fd = openSync(logPath, "w");
+export function attachExecutorLogFd(proc: ChildProcess, fd: number): void {
   let closed = false;
   const close = () => {
     if (closed) return;
@@ -30,9 +37,19 @@ export function attachExecutorLog(proc: ChildProcess, logPath: string): void {
   };
   const write = (chunk: string | Buffer) => {
     if (closed) return;
-    try { writeSync(fd, chunk); } catch { close(); }
+    try {
+      // @types/node 18 types writeSync as two overloads. A string | Buffer
+      // argument matches neither, so narrow before the call.
+      if (typeof chunk === "string") writeSync(fd, chunk);
+      else writeSync(fd, chunk);
+    } catch { close(); }
   };
   proc.stdout?.on("data", write);
   proc.stderr?.on("data", write);
   proc.on("close", close);
+}
+
+/** Open `logPath` and write this process's stdout and stderr there. */
+export function attachExecutorLog(proc: ChildProcess, logPath: string): void {
+  attachExecutorLogFd(proc, openExecutorLog(logPath));
 }

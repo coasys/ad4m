@@ -16,8 +16,9 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   `executor-log.ts`). Nightly, `integration-tests-sfu` copies that directory
   into the `sfu-t21-logs` artifact on a pass and on a failure
   (`SFU_KEEP_LOGS`), then removes it. T21 starts no cascade nodes.
-  `tests/sfu-t21-logs.unit.test.mjs` (`pnpm run test-perf-unit`) checks the
-  files and that copy glob.
+  `tests/sfu-t21-logs.unit.test.ts` (`pnpm run test-perf-unit`) checks the
+  files and that copy glob. The log file is opened before the executor
+  starts.
 - **A scenario attaches its renegotiation wire before the join.** The SFU
   publishes a joining peer's first offer as soon as it processes
   `sfu.callJoin` and sends it again only 10 s later, so a wire attached after
