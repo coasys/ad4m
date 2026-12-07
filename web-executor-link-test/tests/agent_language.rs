@@ -6,10 +6,12 @@
 //! native start — merged over whatever `languageSettings` names.
 #![cfg(target_arch = "wasm32")]
 
+use rust_executor::language_host as host;
 use rust_executor::languages::error::LanguageError;
 use rust_executor::languages::LanguageController;
 use rust_executor::web::boot;
 use serde_json::json;
+use std::collections::HashSet;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 const AGENT_LANGUAGE: &str = "QmWebAgentLanguage";
@@ -44,6 +46,11 @@ async fn the_agent_language_is_the_seed_pin() {
         .to_string(),
     )
     .expect("boot");
+
+    // The address as its install ends it: registered, as the page's loader
+    // does once the bundle is evaluated (the seed carries no
+    // languageLanguageBundle, so no install can fetch it).
+    host::register_language(AGENT_LANGUAGE, HashSet::new());
 
     let language = controller
         .get_agent_language()
