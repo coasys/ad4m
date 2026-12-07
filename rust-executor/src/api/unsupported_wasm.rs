@@ -154,7 +154,8 @@ pub const UNSUPPORTED: &[&str] = &[
     "runtime.unytWalletHistory",
     "runtime.updateNotification",
     "runtime.verifySignature",
-    // sfu.* (no SFU client in the tab)
+    // sfu.* (no SFU client in the tab; `sfu.getConfig` is served: mesh mode
+    // and this node's ICE servers)
     "sfu.addIceCandidate",
     "sfu.callAnswerServerOffer",
     "sfu.callJoin",
@@ -164,7 +165,6 @@ pub const UNSUPPORTED: &[&str] = &[
     "sfu.callSetQualityPreference",
     "sfu.cascadeStatus",
     "sfu.ensureMembership",
-    "sfu.getConfig",
     "sfu.listRooms",
     "sfu.qualityPreferences",
     "sfu.sendData",

@@ -47,6 +47,13 @@ pub struct BootConfig {
     /// (`{"storagePath": "<dir>"}` gives a store language its shared dir).
     #[serde(default)]
     pub seed: Option<BootSeed>,
+    /// The ICE servers `sfu.getConfig` hands out for calls — the native
+    /// config's `sfu_ice_servers` over the boot channel instead of a file.
+    /// This node hosts no SFU, but the mesh calls it serves go over the same
+    /// servers; an entry's shared `secret` mints per-member credentials.
+    /// Absent or empty: the SDK falls back to public STUN.
+    #[serde(default)]
+    pub ice_servers: Option<Vec<crate::sfu::IceServerSetting>>,
 }
 
 /// `BootConfig.seed`: a `BootstrapSeed` (runtime_service/mod.rs) with the
@@ -172,6 +179,7 @@ pub fn boot(config_json: &str) -> Result<(), String> {
     config.connect_holochain = Some(false);
     config.language_language_only = Some(boot_config.language_language_only.unwrap_or(false));
     config.run_dapp_server = Some(false);
+    config.sfu_ice_servers = boot_config.ice_servers;
     crate::config::set_global_config(config);
 
     // On the backend `web::db::open_storage` chose before boot (phase A2); `:memory:` when

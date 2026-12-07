@@ -322,6 +322,41 @@ export function clearMode(): void {
 }
 
 /**
+ * localStorage key of the "Calls" setting: the ICE servers `sfu.getConfig`
+ * hands out (the boot config's `iceServers`: `stun:`/`turn:`/`turns:` urls
+ * with a `username`/`credential`, or a relay's shared `secret`), as a JSON
+ * array. Read at every executor start in place of the app's
+ * `config.iceServers` — the setting overrides the app's (e.g. a
+ * `VITE_ICE_SERVERS` build default).
+ */
+export const ICE_SERVERS_KEY = 'ad4m-ice-servers';
+
+/** The stored "Calls" ICE servers, or null when none is set (or the value does not parse). */
+export function readIceServers(): unknown[] | null {
+  return withStorage(null, () => {
+    const raw = localStorage.getItem(ICE_SERVERS_KEY);
+    if (raw === null) return null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
+}
+
+/** Store `servers` as the "Calls" setting; it applies at the next executor start. */
+export function writeIceServers(servers: unknown[]): void {
+  if (!Array.isArray(servers)) throw new Error('ICE servers must be a JSON array');
+  withStorage(undefined, () => localStorage.setItem(ICE_SERVERS_KEY, JSON.stringify(servers)));
+}
+
+/** Forget the "Calls" setting: the app's `config.iceServers` (or none) applies again. */
+export function clearIceServers(): void {
+  withStorage(undefined, () => localStorage.removeItem(ICE_SERVERS_KEY));
+}
+
+/**
  * Whether this browser holds a stored "Run ADAM in this browser" choice — an agent in this
  * origin's IndexedDB that a reload reconnects to. This is the app's read of the stored
  * session; no key of it is part of the API.
@@ -809,6 +844,11 @@ export async function startBrowserTab(
       : prepared.seed;
     if (seed !== undefined) config = { ...config, seed };
   }
+
+  // The "Calls" setting's ICE servers override the app's `config.iceServers`
+  // (e.g. a `VITE_ICE_SERVERS` build default) for `sfu.getConfig` to hand out.
+  const iceServers = readIceServers();
+  if (iceServers !== null) config = { ...config, iceServers };
 
   progress({ phase: 'worker' });
   const tab = mod.startTabExecutor({

@@ -41,7 +41,7 @@ vi.mock('./utils', async (importOriginal) => ({
 
 import Ad4mConnect from './core';
 import { Ad4mClient } from '@coasys/ad4m';
-import { assetSource, resolveSeedUrl, hasStoredBrowserSession, untarGz, paxRecords, MAX_PACKAGE_COMPRESSED_BYTES, MAX_DIR_FILE_BYTES } from './browserExecutor';
+import { assetSource, resolveSeedUrl, hasStoredBrowserSession, untarGz, paxRecords, MAX_PACKAGE_COMPRESSED_BYTES, MAX_DIR_FILE_BYTES, readIceServers, writeIceServers, clearIceServers } from './browserExecutor';
 import { getLocal } from './utils';
 
 const options = (webExecutor: object = {}) => ({
@@ -615,6 +615,62 @@ describe('Run ADAM in this browser', () => {
       const core = new Ad4mConnect(options());
       await expect(core.connectInBrowser()).rejects.toThrow(/seed.*404/);
       expect(startTabExecutor).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── The "Calls" ICE servers ─────────────────────────────────────────────────
+  //
+  // `sfu.getConfig` hands callers the executor's ICE servers. The app can set
+  // them as `webExecutor.config.iceServers`; the stored "Calls" setting
+  // (`ad4m-ice-servers`) overrides that at every executor start.
+
+  describe('the "Calls" ICE servers', () => {
+    const APP_SERVERS = [{ urls: ['stun:stun.l.google.com:19302'] }];
+    const SETTING_SERVERS = [
+      { urls: ['stun:stun.l.google.com:19302'] },
+      { urls: ['turns:turn.example.org:443?transport=tcp'], username: 'u', credential: 'c' },
+    ];
+
+    it('the stored setting overrides the app\'s config.iceServers', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      localStorage.setItem('ad4m-ice-servers', JSON.stringify(SETTING_SERVERS));
+      const core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config.iceServers).toEqual(SETTING_SERVERS);
+    });
+
+    it('the app\'s config.iceServers boots unchanged without a stored setting', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config.iceServers).toEqual(APP_SERVERS);
+    });
+
+    it('no setting and no config leaves iceServers unset', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config).not.toHaveProperty('iceServers');
+    });
+
+    it('a stored value that does not parse to an array is ignored', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      localStorage.setItem('ad4m-ice-servers', '{not an array');
+      const core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config.iceServers).toEqual(APP_SERVERS);
+    });
+
+    it('clearIceServers reverts the next boot to the app\'s list', async () => {
+      writeIceServers(SETTING_SERVERS);
+      expect(readIceServers()).toEqual(SETTING_SERVERS);
+      clearIceServers();
+      expect(readIceServers()).toBeNull();
+      expect(localStorage.getItem('ad4m-ice-servers')).toBeNull();
     });
   });
 

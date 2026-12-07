@@ -8,6 +8,7 @@ import { Ad4mLogo, ArrowLeftIcon, CreditIcon } from "./components/icons";
 import { fetchHosts } from "./services/hostIndex";
 import type { RemoteHost, UserInfo } from "./types";
 import type { BrowserProgress, BrowserStatus, BrowserStorage } from "./browserExecutor";
+import { readIceServers, writeIceServers, clearIceServers } from "./browserExecutor";
 
 import "./components/views/ConnectionOptions";
 import "./components/views/LocalAuthentication";
@@ -637,6 +638,27 @@ export class Ad4mConnectElement extends LitElement {
     window.location.reload();
   }
 
+  /** What the next executor start would use as its ICE servers: the stored "Calls" setting, else the app's `webExecutor.config.iceServers`. */
+  private get iceServersJson(): string {
+    const stored = readIceServers();
+    if (stored !== null) return JSON.stringify(stored, null, 2);
+    const webExecutor = this.core.options.webExecutor;
+    const configured = webExecutor
+      ? (webExecutor.config as { iceServers?: unknown[] } | undefined)?.iceServers
+      : undefined;
+    return JSON.stringify(configured ?? [], null, 2);
+  }
+
+  private saveIceServers(event: CustomEvent) {
+    writeIceServers(event.detail);
+    this.requestUpdate();
+  }
+
+  private resetIceServers() {
+    clearIceServers();
+    this.requestUpdate();
+  }
+
   private get backTarget(): Views | null {
     switch (this.currentView) {
       case "local-authentication": return "connection-options";
@@ -804,8 +826,11 @@ export class Ad4mConnectElement extends LitElement {
           .browserStorage=${this.browserStorage}
           .did=${this.core.browserAgent?.did ?? ''}
           .saveError=${this.core.browserSaveError ?? ''}
+          .iceServers=${this.iceServersJson}
           @close=${() => { this.modalOpen = false; }}
           @disconnect=${this.disconnect}
+          @save-ice-servers=${this.saveIceServers}
+          @reset-ice-servers=${this.resetIceServers}
         ></current-state>
       `;
     }
