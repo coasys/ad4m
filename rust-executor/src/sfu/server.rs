@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::Discriminant;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
@@ -12,9 +13,9 @@ use std::time::{Duration, Instant};
 use log::{debug, error, info, warn};
 use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
-use str0m::format::Codec;
+use str0m::format::{Codec, FormatParams};
 use str0m::media::{
-    KeyframeRequest, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid, Rid,
+    Frequency, KeyframeRequest, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid, Rid,
 };
 use str0m::net::Protocol;
 use str0m::stats::PeerStats;
@@ -23,11 +24,13 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use super::hosts::{socket_for, MediaSockets};
+use super::ice_servers::IceServerSetting;
 use super::reachability::{assess, stun_reflexive, Advertised, SfuReachability};
 use super::relay::MediaRelay;
 use super::room::{random_upper_half_u64, ParticipantId, RoomId};
 use super::simulcast::{is_keyframe, LayerSelector};
 use super::types::{SfuAnswerRefusal, SfuAnswerResult, SfuCallRenegotiationOffer};
+use str0m::bwe::{Bitrate, BweKind};
 
 /// The call session whose media a track carries, by the id the clients of
 /// this node know it by: a local session's own id, a remote one's
@@ -253,6 +256,10 @@ const PIPE_OFFER_RESEND_LIMIT: u32 = OFFER_BACKOFF_RESENDS;
 /// Wait between resends after the back-off, and after a `sfu.callResume`.
 const OFFER_RESEND_STEADY: Duration = Duration::from_secs(30);
 
+/// A client's bandwidth estimate before its first feedback (kbit/s). It
+/// budgets a low layer and the audio; the estimator probes up from there.
+const BWE_START_KBPS: u64 = 800;
+
 /// How often each client peer logs one stats line (str0m's `PeerStats`):
 /// bitrate and bytes in and out, loss each way, RTT, the simulcast layers it
 /// receives, and how long ago its media last arrived.
@@ -450,6 +457,25 @@ impl SfuPeer {
             Some(restart) => now >= restart.since + ICE_RESTART_GRACE,
             None => true,
         }
+    }
+
+    /// The next instant a sweep of ours has work for this peer with no event
+    /// to cause it: the offer deadline, the establishment window, the end of
+    /// the disconnect grace. The sweeps are [`sweep_offer_deadlines`] and
+    /// [`end_expired_peers`]; this is when each can first act. A deadline
+    /// the sweep has already acted on has moved or ended the peer.
+    pub fn next_sweep_at(&self) -> Option<Instant> {
+        let offer = self.pending.as_ref().map(|pending| pending.next_deadline);
+        let establish = (!self.had_path && self.end_reason.is_none())
+            .then(|| self.created_at + PEER_ESTABLISH_TIMEOUT);
+        let disconnect = self.disconnected_since.map(|since| {
+            let grace_end = since + ICE_DISCONNECT_GRACE;
+            match &self.ice_restart {
+                Some(restart) => grace_end.max(restart.since + ICE_RESTART_GRACE),
+                None => grace_end,
+            }
+        });
+        [offer, establish, disconnect].into_iter().flatten().min()
     }
 
     /// The session whose media this peer's inbound track `mid` carries. A
@@ -1115,6 +1141,8 @@ pub struct SfuServerConfig {
     pub preferred_node: Option<String>,
     /// DIDs of the configured cascade peers, as `sfu.getConfig` reports them.
     pub cascade_peer_dids: Vec<String>,
+    /// The executor's `sfu_ice_servers`; `sfu.getConfig` reports them per member.
+    pub ice_servers: Vec<IceServerSetting>,
 }
 
 impl Default for SfuServerConfig {
@@ -1127,6 +1155,7 @@ impl Default for SfuServerConfig {
             public_ip: None,
             preferred_node: None,
             cascade_peer_dids: Vec::new(),
+            ice_servers: Vec::new(),
         }
     }
 }
@@ -1277,6 +1306,18 @@ pub struct DeadPeer {
     pub healthy_stretch: bool,
 }
 
+/// How much work the event loop has done since it started. Monotonic: a
+/// reader takes two readings and divides by the time between them to get a
+/// rate (`sfu.status`).
+#[derive(Debug, Default)]
+pub struct MediaCounters {
+    /// Passes of the event loop: one per wake (a packet, a timer or a command).
+    pub loop_iterations: AtomicU64,
+    /// UDP datagrams the SFU sent (RTP, RTCP and ICE), to clients and pipes
+    /// alike. Counted when the socket accepted the datagram.
+    pub datagrams_sent: AtomicU64,
+}
+
 /// The SFU server. Owns the UDP sockets and drives the str0m event loop.
 pub struct SfuServer {
     /// The address the SFU reports as bound: the explicit one, or in the LAN
@@ -1294,6 +1335,8 @@ pub struct SfuServer {
     /// Notifications about peers whose RTC connection died. Unbounded: a
     /// dropped notification would leave the peer's room slot taken for good.
     pub dead_peer_rx: StdMutex<Option<mpsc::UnboundedReceiver<DeadPeer>>>,
+    /// What the event loop has done since it started.
+    pub counters: Arc<MediaCounters>,
 }
 
 impl SfuServer {
@@ -1347,7 +1390,13 @@ impl SfuServer {
         let (command_tx, command_rx) = mpsc::channel(256);
         let (dead_peer_tx, dead_peer_rx) = mpsc::unbounded_channel();
 
-        tokio::spawn(Self::event_loop(sockets.clone(), command_rx, dead_peer_tx));
+        let counters = Arc::new(MediaCounters::default());
+        tokio::spawn(Self::event_loop(
+            sockets.clone(),
+            command_rx,
+            dead_peer_tx,
+            counters.clone(),
+        ));
 
         Ok(Self {
             local_addr,
@@ -1356,6 +1405,7 @@ impl SfuServer {
             reachability,
             command_tx,
             dead_peer_rx: StdMutex::new(Some(dead_peer_rx)),
+            counters,
         })
     }
 
@@ -1375,9 +1425,31 @@ impl SfuServer {
         hosts: &[SocketAddr],
         advertised: Option<(SocketAddr, SocketAddr)>,
     ) -> Result<(Rtc, String), String> {
-        let mut rtc = Rtc::builder()
+        // The SFU does not transcode, and a browser may change its send codec
+        // within the negotiated list mid-call (libwebrtc does when an encoder
+        // fails). So a client leg negotiates only codecs every browser decodes:
+        // Opus, VP8, and VP9 profile 0 as the encoder's way out of VP8. H264
+        // is out because not every Firefox has it.
+        // A client's downlink is estimated (TWCC) so its video layers can
+        // follow it; see `simulcast`. Pipes, which this does not build, do not.
+        let mut config = Rtc::builder()
+            .clear_codecs()
+            .enable_opus(true, false)
+            .enable_vp8(true)
             .set_stats_interval(Some(PEER_STATS_INTERVAL))
-            .build(Instant::now());
+            .enable_bwe(Some(Bitrate::kbps(BWE_START_KBPS)));
+        config.codec_config().add_config(
+            98.into(),
+            Some(99.into()),
+            Codec::Vp9,
+            Frequency::NINETY_KHZ,
+            None,
+            FormatParams {
+                profile_id: Some(0),
+                ..FormatParams::default()
+            },
+        );
+        let mut rtc = config.build(Instant::now());
 
         if hosts.is_empty() {
             return Err("The SFU has no address to offer".to_string());
@@ -1417,6 +1489,7 @@ impl SfuServer {
         media: MediaSockets,
         mut command_rx: mpsc::Receiver<SfuCommand>,
         dead_peer_tx: mpsc::UnboundedSender<DeadPeer>,
+        counters: Arc<MediaCounters>,
     ) {
         let mut peers: HashMap<ParticipantId, SfuPeer> = HashMap::new();
         let mut relay = MediaRelay::new();
@@ -1426,6 +1499,16 @@ impl SfuServer {
         let (mut sockets_version, mut sockets) = media.snapshot();
         // The socket read first, rotated so a busy one cannot starve the rest.
         let mut first_read = 0usize;
+        // A command that ended the wait below; the drain at the top handles it.
+        let mut woken: Option<SfuCommand> = None;
+        // Which peer a packet's addresses belong to, and when each peer's
+        // str0m next needs `Input::Timeout`.
+        let mut routes = PeerRoutes::default();
+        let mut timers = PeerTimers::default();
+        // The peers str0m must be polled for before the loop waits: each one
+        // that took an input (packet, timer, command, written media) since
+        // its last poll.
+        let mut to_poll: HashSet<ParticipantId> = HashSet::new();
 
         info!(
             "SFU event loop started on {:?}",
@@ -1433,6 +1516,7 @@ impl SfuServer {
         );
 
         loop {
+            counters.loop_iterations.fetch_add(1, Ordering::Relaxed);
             if media.version() != sockets_version {
                 (sockets_version, sockets) = media.snapshot();
                 info!(
@@ -1440,9 +1524,14 @@ impl SfuServer {
                     sockets.iter().map(|(addr, _)| *addr).collect::<Vec<_>>()
                 );
             }
-            // Process commands
+            // Process commands: the one that ended the wait first, then
+            // whatever else is queued.
             loop {
-                match command_rx.try_recv() {
+                let next = woken
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| command_rx.try_recv());
+                match next {
                     Ok(SfuCommand::AddPeer(peer)) => {
                         let pid = peer.id.clone();
                         let room_id = peer.room_id.clone();
@@ -1453,6 +1542,10 @@ impl SfuServer {
 
                         // Existing origins are offered when a pipe becomes usable
                         // (ICE connected, or its control channel opens), not here.
+                        if !peer.is_pipe {
+                            layers.set_bwe(&pid);
+                        }
+                        to_poll.insert(pid.clone());
                         peers.insert(pid, peer);
                     }
                     Ok(SfuCommand::RemovePeer(pid)) => {
@@ -1461,7 +1554,10 @@ impl SfuServer {
                             info!("SFU: peer {} left room {}", pid, room_id);
                             relay.remove_participant(&pid);
                             quality_preferences.remove(&pid);
-                            layers.forget(&pid);
+                            layers.forget(Instant::now(), &pid);
+                            routes.forget(&pid);
+                            timers.forget(&pid);
+                            to_poll.remove(&pid);
                             clean_stale_track_refs(&mut peers, &pid, &room_id);
                         }
                     }
@@ -1473,9 +1569,14 @@ impl SfuServer {
                             "SFU: peer {} quality preference set to '{}'",
                             participant_id, preference
                         );
-                        // The layer selector switches on the next packets
-                        // and asks the senders for the keyframes it needs.
-                        quality_preferences.insert(participant_id, preference);
+                        // A peer that has left keeps nothing: ids are never
+                        // reused, so state made for it would never be freed.
+                        if peers.contains_key(&participant_id) {
+                            // The layer selector switches on the next packets
+                            // and asks the senders for the keyframes it needs.
+                            layers.set_ceiling(Instant::now(), &participant_id, &preference);
+                            quality_preferences.insert(participant_id, preference);
+                        }
                     }
                     Ok(SfuCommand::ApplyServerAnswer {
                         participant_id,
@@ -1495,6 +1596,7 @@ impl SfuServer {
                             });
                             // Settled before the deadline sweep below: an answer
                             // in the tick of a resend cancels that resend.
+                            to_poll.insert(participant_id.clone());
                             peer.settle_answer(&id, &sdp_answer_json)
                             // Deferred tracks drain AFTER poll_output — see
                             // the post-poll sweep below.  Draining here would
@@ -1533,6 +1635,7 @@ impl SfuServer {
                             );
                             continue;
                         }
+                        to_poll.insert(participant_id.clone());
                         apply_pipe_renegotiation_offer(
                             peer,
                             &sdp_offer_json,
@@ -1552,6 +1655,7 @@ impl SfuServer {
                             );
                             continue;
                         };
+                        to_poll.insert(participant_id.clone());
                         match parse_trickle_candidate(&candidate_sdp) {
                             Ok(None) => {
                                 debug!("SFU: end-of-candidates for {}", participant_id);
@@ -1607,6 +1711,7 @@ impl SfuServer {
                                             target_pid, channel_label, e
                                         );
                                     }
+                                    to_poll.insert(target_pid.clone());
                                 }
                             }
                         }
@@ -1678,9 +1783,18 @@ impl SfuServer {
             // this tick publishes it once.
             let now = Instant::now();
             let due_resends = sweep_offer_deadlines(&mut peers, now);
+            // A pending upgrade whose hold ended, or whose layer is measured.
+            layers.run_due(now);
+            // A peer whose str0m timeout came gets its `Input::Timeout`.
+            for pid in timers.take_due(now) {
+                if let Some(peer) = peers.get_mut(&pid) {
+                    let _ = peer.rtc.handle_input(Input::Timeout(now));
+                    to_poll.insert(pid);
+                }
+            }
 
-            // Poll all peers for output
-            let mut earliest_timeout = Instant::now() + Duration::from_millis(100);
+            // Poll the peers that took an input since their last poll, until
+            // each one reports its next timeout.
             let mut media_to_relay: Vec<(ParticipantId, MediaData)> = Vec::new();
             let mut tracks_opened: Vec<(ParticipantId, Mid, MediaKind)> = Vec::new();
             // Pipe peers that reached ICE Connected/Completed, or opened a
@@ -1692,7 +1806,11 @@ impl SfuServer {
             let mut data_received: Vec<(ParticipantId, crate::sfu::types::SfuDataMessage)> =
                 Vec::new();
 
-            for (pid, peer) in peers.iter_mut() {
+            for pid in std::mem::take(&mut to_poll) {
+                let pid = &pid;
+                let Some(peer) = peers.get_mut(pid) else {
+                    continue;
+                };
                 loop {
                     if !peer.rtc.is_alive() {
                         break;
@@ -1706,15 +1824,18 @@ impl SfuServer {
                                     .map(|_| ()),
                                 None => Err(std::io::Error::other("no socket")),
                             };
-                            if let Err(e) = sent {
-                                debug!(
+                            match sent {
+                                Ok(()) => {
+                                    counters.datagrams_sent.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => debug!(
                                     "SFU: failed to send UDP from {} to {}: {}",
                                     transmit.source, transmit.destination, e
-                                );
+                                ),
                             }
                         }
                         Ok(Output::Timeout(t)) => {
-                            earliest_timeout = earliest_timeout.min(t);
+                            timers.set(pid.clone(), t);
                             break;
                         }
                         Ok(Output::Event(event)) => match event {
@@ -1736,6 +1857,18 @@ impl SfuServer {
                             }
                             Event::KeyframeRequest(req) => {
                                 keyframe_requests.push((pid.clone(), req));
+                            }
+                            Event::EgressBitrateEstimate(BweKind::Twcc {
+                                estimate,
+                                can_probe,
+                            }) => {
+                                // REMB is ignored: the budget follows TWCC.
+                                layers.set_estimate(
+                                    Instant::now(),
+                                    pid,
+                                    estimate.as_u64(),
+                                    can_probe,
+                                );
                             }
                             Event::ChannelOpen(cid, label) => {
                                 info!(
@@ -1773,6 +1906,15 @@ impl SfuServer {
                                     );
                                     data_received.push((pid.clone(), payload));
                                 }
+                            }
+                            Event::MediaEgressStats(_) => {
+                                // Same timer as PeerStats (PEER_STATS_INTERVAL,
+                                // 30 s; str0m has no separate egress cadence).
+                                // A NACK delta over that interval can predate
+                                // the shortfall the selector is judging, so it
+                                // is not a step-down signal. The two rate
+                                // windows stand alone. Do not shorten the
+                                // interval: it is also the stats line.
                             }
                             Event::PeerStats(stats) => {
                                 // The layer of each video track this peer receives.
@@ -1831,7 +1973,9 @@ impl SfuServer {
                         info!("SFU: peer {} disconnected", pid);
                         relay.remove_participant(pid);
                         quality_preferences.remove(pid);
-                        layers.forget(pid);
+                        layers.forget(now, pid);
+                        routes.forget(pid);
+                        timers.forget(pid);
                         dead_peers.push(peer.dead_peer(now));
                         false
                     } else {
@@ -1870,8 +2014,16 @@ impl SfuServer {
                 }
 
                 let track = (origin_pid.clone(), data.mid);
-                layers.observe(now, &track, data.rid.as_ref());
                 let keyframe = is_keyframe(&data.codec_extra);
+                layers.observe(
+                    now,
+                    &track,
+                    data.rid.as_ref(),
+                    data.data.len(),
+                    // The frame's RTP packets (extended sequence numbers).
+                    (**data.seq_range.end()).saturating_sub(**data.seq_range.start()) + 1,
+                    data.params.spec().codec.is_audio(),
+                );
                 // A gap in the origin's sequence (e.g. after an outage or an
                 // ICE restart): receivers may need a keyframe to decode again.
                 if !data.contiguous
@@ -1895,14 +2047,8 @@ impl SfuServer {
                     // and needs no layer.
                     if let Some(&out_mid) = target_peer.tracks_out_rev.get(&track) {
                         // One simulcast layer per receiver (see `simulcast`).
-                        let route = layers.route(
-                            now,
-                            target_pid,
-                            &track,
-                            data.rid.as_ref(),
-                            keyframe,
-                            quality_preferences.get(target_pid).map(|s| s.as_str()),
-                        );
+                        let route =
+                            layers.route(now, target_pid, &track, data.rid.as_ref(), keyframe);
                         if let Some(rid) = route.request_keyframe {
                             layer_keyframes.push((origin_pid.clone(), data.mid, Some(rid)));
                         }
@@ -1918,6 +2064,7 @@ impl SfuServer {
                             data.time,
                         );
                         write_forwarded(target_peer, out_mid, data, time);
+                        to_poll.insert(target_pid.clone());
                     }
                 }
             }
@@ -1925,6 +2072,7 @@ impl SfuServer {
                 if let Some(mut writer) = peers.get_mut(&origin_pid).and_then(|p| p.rtc.writer(mid))
                 {
                     let _ = writer.request_keyframe(rid, KeyframeRequestKind::Pli);
+                    to_poll.insert(origin_pid);
                 }
             }
 
@@ -1959,6 +2107,9 @@ impl SfuServer {
                     if let Some((sdp_offer_json, track_mapping)) =
                         apply_deferred_tracks(peer, Instant::now())
                     {
+                        // Only an offer changed str0m. A drain that made none
+                        // would be tried again at once, and spin the loop.
+                        to_poll.insert(pid.clone());
                         let offer_id = peer
                             .pending
                             .as_ref()
@@ -1977,6 +2128,7 @@ impl SfuServer {
             }
 
             let adds_per_target = outbound_adds(&mut peers, &tracks_opened, &pipes_usable);
+            to_poll.extend(adds_per_target.keys().cloned());
 
             for (target_pid, sdp_offer_json, track_mapping) in
                 offer_new_tracks(&mut peers, adds_per_target)
@@ -2016,13 +2168,38 @@ impl SfuServer {
                     if let Some(origin_peer) = peers.get_mut(&origin_pid) {
                         if let Some(mut writer) = origin_peer.rtc.writer(origin_mid) {
                             let _ = writer.request_keyframe(rid, req.kind);
+                            to_poll.insert(origin_pid);
                         }
                     }
                 }
             }
 
-            // Read from the UDP sockets with timeout
-            let duration = (earliest_timeout - Instant::now()).max(Duration::from_millis(1));
+            // What each receiver's transport should probe for.
+            for (pid, bps) in layers.take_demands() {
+                if let Some(peer) = peers.get_mut(&pid) {
+                    peer.rtc.bwe().set_desired_bitrate(Bitrate::bps(bps));
+                    to_poll.insert(pid);
+                }
+            }
+
+            // Inputs made above are polled before the loop waits.
+            if !to_poll.is_empty() {
+                continue;
+            }
+
+            // Sleep until the earliest of: a peer's str0m timeout, a sweep
+            // deadline of ours, a pending layer upgrade or step-down sample
+            // (the estimator is silent on a steady link, so no event would
+            // run it). Nothing else is a timer: a packet or a command ends
+            // the wait.
+            let wake = [
+                timers.earliest(),
+                layers.next_wake(),
+                peers.values().filter_map(SfuPeer::next_sweep_at).min(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             first_read = first_read.wrapping_add(1);
 
             tokio::select! {
@@ -2041,12 +2218,19 @@ impl SfuServer {
                                     },
                                 );
 
-                                // Demultiplex: find which peer accepts this packet
-                                if let Some((_pid, peer)) = peers.iter_mut().find(|(_, p)| p.rtc.accepts(&input)) {
+                                // Demultiplex: the peer behind this address, or
+                                // the one that accepts it when it is new.
+                                let target = routes.resolve(
+                                    (destination, source),
+                                    |pid| peers.get(pid).is_some_and(|p| p.rtc.accepts(&input)),
+                                    peers.keys(),
+                                );
+                                if let Some(peer) = target.as_ref().and_then(|pid| peers.get_mut(pid)) {
                                     if let Err(e) = peer.rtc.handle_input(input) {
                                         warn!("SFU: peer input error: {:?}", e);
                                         peer.rtc.disconnect();
                                     }
+                                    to_poll.extend(target);
                                 }
                             }
                         }
@@ -2055,15 +2239,20 @@ impl SfuServer {
                         }
                     }
                 }
-                _ = tokio::time::sleep(duration) => {
-                    // Timeout — drive all peers forward
+                command = command_rx.recv() => {
+                    // A command ends the wait at once instead of at the next
+                    // packet or timer.
+                    match command {
+                        Some(command) => woken = Some(command),
+                        None => {
+                            info!("SFU command channel closed, shutting down");
+                            return;
+                        }
+                    }
                 }
-            }
-
-            // Drive time forward for all peers
-            let now = Instant::now();
-            for (_pid, peer) in peers.iter_mut() {
-                let _ = peer.rtc.handle_input(Input::Timeout(now));
+                _ = sleep_until_wake(wake) => {
+                    // A timer came: the top of the loop drives what is due.
+                }
             }
         }
     }
@@ -2697,6 +2886,97 @@ struct DueResend {
     track_mapping: Vec<crate::sfu::TrackMapEntry>,
 }
 
+/// The local and remote address of a packet, `(destination, source)` as the
+/// event loop reads them: the socket it arrived on and the sender.
+type PacketPath = (SocketAddr, SocketAddr);
+
+/// Which peer a packet's addresses belong to, so a packet finds its peer
+/// without asking every peer. An entry is a hint, never the answer: the peer
+/// it names must still accept the packet (str0m's `Rtc::accepts`), else the
+/// entry is dropped and the peers are searched again. A path that moved (ICE
+/// restart, a new candidate pair) therefore cannot send packets to the peer
+/// that used to own it.
+#[derive(Default)]
+struct PeerRoutes {
+    by_path: HashMap<PacketPath, ParticipantId>,
+}
+
+impl PeerRoutes {
+    /// The peer for a packet on `path`. `accepts` says whether a peer takes
+    /// the packet; `peers` is every peer, searched when `path` is unknown or
+    /// its entry no longer holds. The peer found is remembered for `path`.
+    fn resolve<'a>(
+        &mut self,
+        path: PacketPath,
+        accepts: impl Fn(&ParticipantId) -> bool,
+        peers: impl IntoIterator<Item = &'a ParticipantId>,
+    ) -> Option<ParticipantId> {
+        if let Some(known) = self.by_path.get(&path) {
+            if accepts(known) {
+                return Some(known.clone());
+            }
+            self.by_path.remove(&path);
+        }
+        let found = peers.into_iter().find(|pid| accepts(pid))?.clone();
+        self.by_path.insert(path, found.clone());
+        Some(found)
+    }
+
+    /// `pid` left: its paths go with it.
+    fn forget(&mut self, pid: &ParticipantId) {
+        self.by_path.retain(|_, owner| owner != pid);
+    }
+}
+
+/// When each peer's str0m next needs `Input::Timeout`: the last
+/// `Output::Timeout` it returned. A peer is polled after every input, so its
+/// entry is always the one str0m asked for last.
+#[derive(Default)]
+struct PeerTimers {
+    next: HashMap<ParticipantId, Instant>,
+}
+
+impl PeerTimers {
+    fn set(&mut self, pid: ParticipantId, at: Instant) {
+        self.next.insert(pid, at);
+    }
+
+    fn forget(&mut self, pid: &ParticipantId) {
+        self.next.remove(pid);
+    }
+
+    fn earliest(&self) -> Option<Instant> {
+        self.next.values().min().copied()
+    }
+
+    /// The peers whose timeout is at or before `now`, removed: each is
+    /// driven and polled, and the poll sets its next one.
+    fn take_due(&mut self, now: Instant) -> Vec<ParticipantId> {
+        let due: Vec<ParticipantId> = self
+            .next
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        for pid in &due {
+            self.next.remove(pid);
+        }
+        due
+    }
+}
+
+/// Sleep until `wake`, at least 1 ms (a deadline already past must not spin
+/// the loop), or forever when there is none.
+async fn sleep_until_wake(wake: Option<Instant>) {
+    match wake {
+        Some(at) => {
+            let at = at.max(Instant::now() + Duration::from_millis(1));
+            tokio::time::sleep_until(at.into()).await
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// Name and end every peer whose ICE time has run out. A peer already ended
 /// keeps its reason: an offer that expired on the tick its disconnect grace
 /// ran out stays `"offer"`, so the cascade still counts the failure.
@@ -3080,6 +3360,35 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("198.51.100.7 40000 typ srflx")),
             "{lines:?}"
+        );
+    }
+
+    /// The receiver's bandwidth estimate comes from the caller's transport-wide
+    /// congestion control reports: its answer must accept both the feedback
+    /// type and the header extension for video.
+    #[test]
+    fn a_video_answer_negotiates_transport_wide_congestion_control() {
+        let local: SocketAddr = "192.168.0.10:40000".parse().unwrap();
+        let mut caller = Rtc::builder().build(Instant::now());
+        let mut change = caller.sdp_api();
+        change.add_media(
+            str0m::media::MediaKind::Video,
+            str0m::media::Direction::SendRecv,
+            None,
+            None,
+            None,
+        );
+        let offer = change.apply().unwrap().0;
+        let (_, answer) = SfuServer::create_rtc_for_offer(offer, &[local], None).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        let sdp = answer["sdp"].as_str().unwrap();
+        assert!(
+            sdp.contains("transport-cc"),
+            "no transport-cc feedback: {sdp}"
+        );
+        assert!(
+            sdp.contains("transport-wide-cc-extensions"),
+            "no transport-wide-cc extension: {sdp}"
         );
     }
 
@@ -6108,6 +6417,49 @@ mod tests {
         assert!(server.reachability.is_public(), "{}", server.reachability);
     }
 
+    /// A command answered by the loop is at least one more pass; with nobody
+    /// connected, nothing was sent.
+    #[tokio::test]
+    async fn the_loop_counts_its_passes_on_an_idle_server() {
+        let server = SfuServer::start(SfuServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let passes = || server.counters.loop_iterations.load(Ordering::Relaxed);
+        let before = passes();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        server
+            .command_tx
+            .send(SfuCommand::GetQualityPreferences { reply })
+            .await
+            .unwrap();
+        answer.await.unwrap();
+        assert!(passes() > before, "the pass that answered was not counted");
+        assert_eq!(server.counters.datagrams_sent.load(Ordering::Relaxed), 0);
+        let _ = server.command_tx.send(SfuCommand::Shutdown).await;
+    }
+
+    /// A caller that connects makes the SFU answer its STUN and DTLS over UDP:
+    /// every datagram the socket accepted is counted.
+    #[tokio::test]
+    async fn the_datagrams_the_sfu_sent_are_counted() {
+        let server = SfuServer::start(SfuServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(server.counters.datagrams_sent.load(Ordering::Relaxed), 0);
+        call_through(&server, std::net::Ipv4Addr::LOCALHOST.into()).await;
+        assert!(
+            server.counters.datagrams_sent.load(Ordering::Relaxed) > 0,
+            "a connected caller got datagrams that were not counted"
+        );
+        let _ = server.command_tx.send(SfuCommand::Shutdown).await;
+    }
+
     #[tokio::test]
     async fn a_taken_fixed_port_fails_with_a_message_that_names_it() {
         let taken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -6336,6 +6688,283 @@ mod tests {
         let _ = server.command_tx.send(SfuCommand::Shutdown).await;
     }
 
+    /// Callers that reach the loop on the same socket at the same time are
+    /// told apart by address and by their ICE credentials: each one's STUN
+    /// and DTLS reach its own peer, and each is polled for its replies.
+    #[tokio::test]
+    async fn callers_connect_through_one_loop_at_the_same_time() {
+        let server = SfuServer::start(SfuServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let loopback = "127.0.0.1".parse::<std::net::IpAddr>().unwrap();
+        let (a, b, c) = tokio::join!(
+            call_through(&server, loopback),
+            call_through(&server, loopback),
+            call_through(&server, loopback),
+        );
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        let _ = server.command_tx.send(SfuCommand::Shutdown).await;
+    }
+
+    #[tokio::test]
+    async fn a_preference_for_a_peer_that_left_leaves_nothing_behind() {
+        let server = SfuServer::start(SfuServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let gone = ParticipantId::next();
+        server
+            .command_tx
+            .send(SfuCommand::SetQualityPreference {
+                participant_id: gone,
+                preference: "low".into(),
+            })
+            .await
+            .unwrap();
+        // The loop handles commands in order: the reply follows the set.
+        let (reply, kept) = tokio::sync::oneshot::channel();
+        server
+            .command_tx
+            .send(SfuCommand::GetQualityPreferences { reply })
+            .await
+            .unwrap();
+        assert!(kept.await.unwrap().is_empty());
+        let _ = server.command_tx.send(SfuCommand::Shutdown).await;
+    }
+
+    /// A command sent to an idle loop (no packet, no timer due) is handled
+    /// at once, not at the next timer. The clock is paused: tokio advances it
+    /// only when every task is idle, so a loop that waits for a timer moves
+    /// the clock, and one that wakes on the command does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_command_wakes_an_idle_loop_at_once() {
+        let server = SfuServer::start(SfuServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let ask = || async {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let sent = tokio::time::Instant::now();
+            server
+                .command_tx
+                .send(SfuCommand::GetQualityPreferences { reply })
+                .await
+                .unwrap();
+            answer.await.unwrap();
+            sent.elapsed()
+        };
+        // The first answer proves the loop is running; it then waits in select.
+        ask().await;
+        let mut slowest = Duration::ZERO;
+        for _ in 0..5 {
+            slowest = slowest.max(ask().await);
+        }
+        assert!(
+            slowest < Duration::from_millis(1),
+            "a command waited {slowest:?} of paused time on an idle loop"
+        );
+        let _ = server.command_tx.send(SfuCommand::Shutdown).await;
+    }
+
+    /// A fake `accepts`: which peer takes which path, and how often each
+    /// peer was asked.
+    #[derive(Default)]
+    struct FakeAccepts {
+        owners: std::cell::RefCell<HashMap<PacketPath, ParticipantId>>,
+        asked: std::cell::RefCell<HashMap<ParticipantId, usize>>,
+    }
+
+    impl FakeAccepts {
+        fn own(&self, path: PacketPath, pid: &ParticipantId) {
+            self.owners.borrow_mut().insert(path, pid.clone());
+        }
+
+        fn accepts(&self, path: PacketPath, pid: &ParticipantId) -> bool {
+            *self.asked.borrow_mut().entry(pid.clone()).or_default() += 1;
+            self.owners.borrow().get(&path) == Some(pid)
+        }
+
+        fn asked(&self, pid: &ParticipantId) -> usize {
+            self.asked.borrow().get(pid).copied().unwrap_or(0)
+        }
+    }
+
+    fn path(remote_port: u16) -> PacketPath {
+        (
+            "127.0.0.1:7000".parse().unwrap(),
+            SocketAddr::from(([10, 0, 0, 2], remote_port)),
+        )
+    }
+
+    /// A packet on a path the loop has seen asks one peer, not all of them,
+    /// so the packet drives that peer and no other.
+    #[test]
+    fn a_known_path_is_resolved_without_asking_the_other_peers() {
+        let (a, b, c) = (
+            ParticipantId::next(),
+            ParticipantId::next(),
+            ParticipantId::next(),
+        );
+        let all = [a.clone(), b.clone(), c.clone()];
+        let fake = FakeAccepts::default();
+        fake.own(path(1), &a);
+        fake.own(path(2), &b);
+        let mut routes = PeerRoutes::default();
+
+        // The first packet of a path searches.
+        assert_eq!(
+            routes.resolve(path(1), |pid| fake.accepts(path(1), pid), all.iter()),
+            Some(a.clone())
+        );
+        let (b_asked, c_asked) = (fake.asked(&b), fake.asked(&c));
+        let a_asked = fake.asked(&a);
+
+        // The next ones ask the owner alone.
+        for _ in 0..10 {
+            assert_eq!(
+                routes.resolve(path(1), |pid| fake.accepts(path(1), pid), all.iter()),
+                Some(a.clone())
+            );
+        }
+        assert_eq!(fake.asked(&a), a_asked + 10);
+        assert_eq!(
+            fake.asked(&b),
+            b_asked,
+            "peer B is not asked about A's path"
+        );
+        assert_eq!(
+            fake.asked(&c),
+            c_asked,
+            "peer C is not asked about A's path"
+        );
+    }
+
+    /// After an ICE restart A's old address belongs to B (or to nobody). The
+    /// entry for it names A, A no longer accepts it, so the packet goes to
+    /// B, never to A.
+    #[test]
+    fn a_path_that_moved_to_another_peer_is_not_misrouted() {
+        let (a, b) = (ParticipantId::next(), ParticipantId::next());
+        let all = [a.clone(), b.clone()];
+        let fake = FakeAccepts::default();
+        let mut routes = PeerRoutes::default();
+        fake.own(path(1), &a);
+        assert_eq!(
+            routes.resolve(path(1), |pid| fake.accepts(path(1), pid), all.iter()),
+            Some(a.clone())
+        );
+
+        // A restarts ICE and moves to port 9; B takes A's old port.
+        fake.own(path(9), &a);
+        fake.own(path(1), &b);
+        assert_eq!(
+            routes.resolve(path(1), |pid| fake.accepts(path(1), pid), all.iter()),
+            Some(b.clone()),
+            "the stale entry for A must not take the packet"
+        );
+        assert_eq!(
+            routes.resolve(path(9), |pid| fake.accepts(path(9), pid), all.iter()),
+            Some(a.clone())
+        );
+
+        // The old port is nobody's now: no peer, and no entry left behind.
+        fake.owners.borrow_mut().remove(&path(1));
+        assert_eq!(
+            routes.resolve(path(1), |pid| fake.accepts(path(1), pid), all.iter()),
+            None
+        );
+        assert!(!routes.by_path.contains_key(&path(1)));
+    }
+
+    #[test]
+    fn a_peer_that_left_keeps_no_route() {
+        let (a, b) = (ParticipantId::next(), ParticipantId::next());
+        let fake = FakeAccepts::default();
+        fake.own(path(1), &a);
+        fake.own(path(2), &b);
+        let mut routes = PeerRoutes::default();
+        let all = [a.clone(), b.clone()];
+        routes.resolve(path(1), |pid| fake.accepts(path(1), pid), all.iter());
+        routes.resolve(path(2), |pid| fake.accepts(path(2), pid), all.iter());
+        routes.forget(&a);
+        assert_eq!(routes.by_path.len(), 1);
+        assert_eq!(routes.by_path.get(&path(2)), Some(&b));
+    }
+
+    /// A silent peer wakes the loop only when its own str0m asks to, and an
+    /// empty loop does not wake at all: there is no fixed tick.
+    #[test]
+    fn the_peer_timers_wake_for_the_earliest_timeout_and_for_nothing_else() {
+        let now = Instant::now();
+        let (a, b) = (ParticipantId::next(), ParticipantId::next());
+        let mut timers = PeerTimers::default();
+        assert_eq!(timers.earliest(), None, "no peer, no wake");
+
+        timers.set(a.clone(), now + Duration::from_secs(5));
+        timers.set(b.clone(), now + Duration::from_secs(2));
+        assert_eq!(
+            timers.earliest(),
+            Some(now + Duration::from_secs(2)),
+            "the wake is the peer's own timeout, not capped at 100 ms"
+        );
+
+        // Only the peer whose time came is driven.
+        assert!(timers.take_due(now + Duration::from_secs(1)).is_empty());
+        assert_eq!(
+            timers.take_due(now + Duration::from_secs(2)),
+            vec![b.clone()]
+        );
+        assert_eq!(timers.earliest(), Some(now + Duration::from_secs(5)));
+        timers.forget(&a);
+        assert_eq!(timers.earliest(), None);
+    }
+
+    /// Each sweep deadline of a peer is a wake: the sweep can act at that
+    /// instant and not before.
+    #[test]
+    fn each_sweep_deadline_of_a_peer_is_a_wake() {
+        let (_caller, mut peer) = connected_pair();
+        // Never connected: the establishment window.
+        assert_eq!(
+            peer.next_sweep_at(),
+            Some(peer.created_at + PEER_ESTABLISH_TIMEOUT)
+        );
+        let at = peer.created_at + PEER_ESTABLISH_TIMEOUT;
+        assert!(!peer.never_established(at - Duration::from_millis(1)));
+        assert!(peer.never_established(at));
+
+        // Connected, nothing pending, not disconnected: nothing to wake for.
+        peer.had_path = true;
+        assert_eq!(peer.next_sweep_at(), None);
+
+        // Disconnected: the end of the grace.
+        let down = Instant::now();
+        peer.disconnected_since = Some(down);
+        let grace_end = down + ICE_DISCONNECT_GRACE;
+        assert_eq!(peer.next_sweep_at(), Some(grace_end));
+        assert!(!peer.stayed_disconnected(grace_end - Duration::from_millis(1)));
+        assert!(peer.stayed_disconnected(grace_end));
+
+        // An ICE restart in flight extends it to the restart's grace.
+        peer.ice_restart = Some(IceRestart {
+            since: down + Duration::from_secs(1),
+            again: false,
+            candidates: Vec::new(),
+        });
+        let restart_end = down + Duration::from_secs(1) + ICE_RESTART_GRACE;
+        assert_eq!(peer.next_sweep_at(), Some(restart_end));
+        assert!(!peer.stayed_disconnected(restart_end - Duration::from_millis(1)));
+        assert!(peer.stayed_disconnected(restart_end));
+    }
+
     #[test]
     fn test_stale_track_cleanup_after_peer_departure() {
         let room_id = RoomId::new("neighbourhood://test", "room1");
@@ -6457,8 +7086,9 @@ mod tests {
         use str0m::media::{Frequency, Pt};
 
         /// A caller whose codec config numbers PTs the way a browser does:
-        /// `firefox` gets opus 109 and VP8 120 (+RTX 121); otherwise str0m's
-        /// defaults, which are Chrome's (opus 111, VP8 96 + RTX 97).
+        /// `firefox` gets opus 109, VP8 120 (+RTX 121) and VP9 122 (+RTX
+        /// 123), and no H264; otherwise str0m's defaults, which are Chrome's
+        /// (opus 111, VP8 96 + RTX 97).
         /// `video_only` negotiates a VP8-only caller — one with no common
         /// codec for audio or for other video codecs.
         fn browser_rtc(firefox: bool, video_only: bool, addr: SocketAddr) -> Rtc {
@@ -6488,6 +7118,19 @@ mod tests {
                     None,
                     FormatParams::default(),
                 );
+                if !video_only {
+                    codecs.add_config(
+                        122.into(),
+                        Some(123.into()),
+                        Codec::Vp9,
+                        Frequency::NINETY_KHZ,
+                        None,
+                        FormatParams {
+                            profile_id: Some(0),
+                            ..FormatParams::default()
+                        },
+                    );
+                }
             }
             let mut rtc = config.build(Instant::now());
             rtc.add_local_candidate(Candidate::host(addr, "udp").unwrap());
@@ -6835,6 +7478,101 @@ mod tests {
             assert_eq!(vp8.pt, Pt::new_with_value(120));
             assert_eq!(at_b.len(), 1, "only VP8 may arrive: {at_b:?}");
             assert_eq!(b.peer.drops_logged.len(), 1, "two dropped packets log once");
+        }
+
+        /// The SFU does not transcode, so a caller's leg negotiates only codecs
+        /// every browser decodes, whatever else the caller offers.
+        #[test]
+        fn a_client_leg_negotiates_only_codecs_every_browser_decodes() {
+            let room = RoomId::new("neighbourhood://test", "room");
+            // Alice offers str0m's default codecs: opus, VP8, H264, VP9 and more.
+            let mut a = call_end(
+                false,
+                false,
+                "203.0.113.20:50000",
+                "192.168.0.10:40000",
+                "did:key:alice",
+                &room,
+            );
+            // Another caller's tracks, offered outbound by the SFU.
+            plumb(
+                &mut a,
+                &ParticipantId::next(),
+                &[
+                    (Mid::from("aud"), MediaKind::Audio),
+                    (Mid::from("vid"), MediaKind::Video),
+                ],
+            );
+
+            let codecs = |rtc: &mut Rtc, mid: Mid| -> Vec<Codec> {
+                rtc.writer(mid)
+                    .expect("a negotiated mid")
+                    .payload_params()
+                    .map(|p| p.spec().codec)
+                    .collect()
+            };
+            // What Alice may send on her own mids, in the order she tries them.
+            assert_eq!(codecs(&mut a.caller, a.mid_audio.unwrap()), [Codec::Opus]);
+            assert_eq!(codecs(&mut a.caller, a.mid_video), [Codec::Vp8, Codec::Vp9]);
+            // What the SFU may send her on the mids it offered.
+            let offered: Vec<Mid> = a.peer.tracks_out.keys().copied().collect();
+            assert_eq!(offered.len(), 2);
+            for mid in offered {
+                let negotiated = codecs(&mut a.peer.rtc, mid);
+                assert!(
+                    negotiated == [Codec::Opus] || negotiated == [Codec::Vp8, Codec::Vp9],
+                    "mid {mid} negotiated {negotiated:?}"
+                );
+            }
+        }
+
+        /// A browser whose encoder fails moves to the next codec it negotiated.
+        /// A receiver without H264 (some Firefox builds) still gets the video.
+        #[test]
+        fn a_sender_that_changes_codec_still_reaches_a_receiver_without_h264() {
+            let room = RoomId::new("neighbourhood://test", "room");
+            let mut a = call_end(
+                false,
+                false,
+                "203.0.113.20:50000",
+                "192.168.0.10:40000",
+                "did:key:alice",
+                &room,
+            );
+            let mut b = call_end(
+                true,
+                false,
+                "203.0.113.30:50000",
+                "192.168.0.10:40001",
+                "did:key:bob",
+                &room,
+            );
+            plumb(&mut b, &a.pid, &[(a.mid_video, MediaKind::Video)]);
+
+            const FRAME: &[u8] = b"alice's frame in her second codec";
+            let writer = a.caller.writer(a.mid_video).expect("Alice's video mid");
+            let second = writer
+                .payload_params()
+                .nth(1)
+                .expect("a codec to move to")
+                .pt();
+            writer
+                .write(second, Instant::now(), MediaTime::from_90khz(3_000), FRAME)
+                .unwrap();
+
+            let start = Instant::now();
+            let mut now = start;
+            for _ in 0..100 {
+                exchange(&mut a, now, start);
+                exchange(&mut b, now, start);
+                relay(&mut a, &mut b);
+                now += Duration::from_millis(1);
+            }
+            assert!(
+                b.caller_seen.media.iter().any(|d| &*d.data == FRAME),
+                "Bob never got Alice's second codec; dropped: {:?}",
+                b.peer.drops_logged
+            );
         }
     }
 }

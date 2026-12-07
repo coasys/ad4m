@@ -27,10 +27,11 @@ use super::run::{run_turn, TurnDeps};
 use super::store::{ai_session_store, AiSessionStore};
 use super::types::{
     assistant_content, user_content, AiSession, AiSessionChanged, AiSessionMessage,
-    AiSessionMessageRole, AiSessionUpdate, AiTurnStatus,
+    AiSessionMessageRole, AiSessionUpdate, AiTurnStatus, CUT_OFF_ERROR,
 };
 use crate::agent::capabilities::{caps_within, Capability};
 use crate::agent::AgentContext;
+use crate::ai_service::providers::http::{excerpt, UpstreamStatus};
 use crate::events::{Audience, Event, Topic};
 use crate::pubsub::get_global_pubsub_sync;
 use crate::types::RequestContext;
@@ -274,14 +275,6 @@ pub fn list(ctx: &RequestContext) -> Result<Vec<AiSession>, SessionError> {
         .map_err(SessionError::Failed)
 }
 
-/// `ai.session` / the read side: the session `id` of the caller's agent.
-pub fn get(ctx: &RequestContext, id: &str) -> Result<AiSession, SessionError> {
-    ai_session_store()
-        .session(ctx.acts_as().managed_did(), id)
-        .map_err(SessionError::Failed)?
-        .ok_or_else(|| SessionError::NotFound(id.to_string()))
-}
-
 /// `ai.sessionMessages`: the newest `limit` transcript entries of the session, or those older
 /// than `before` (`seq`).
 pub fn messages(
@@ -330,7 +323,10 @@ pub fn update(
     {
         return Err(SessionError::NotFound(id.to_string()));
     }
-    let session = get(ctx, id)?;
+    let session = store
+        .session(owner, id)
+        .map_err(SessionError::Failed)?
+        .ok_or_else(|| SessionError::NotFound(id.to_string()))?;
     publish_session(&ctx.acts_as(), "updated", &session);
     Ok(session)
 }
@@ -429,9 +425,7 @@ pub async fn send(
 
     // Rows still `running` here belong to a task that died (a panic lost its task without
     // the sweep having run): they are finished, whatever they say.
-    store
-        .interrupt_running(Some(session_id))
-        .map_err(SessionError::Failed)?;
+    cut_off_running(Some(session_id)).map_err(SessionError::Failed)?;
 
     let user = store
         .append_message(
@@ -484,31 +478,34 @@ pub async fn send(
             // A cancel or delete took the slot and settled the row already.
             return;
         }
-        match outcome {
-            Ok(Ok(text)) => settle(
-                &task_store,
-                &task_agent,
-                &task_reply_id,
-                AiTurnStatus::Done,
-                None,
-                Some(&serde_json::json!({ "text": text })),
-            ),
-            Ok(Err(e)) => settle(
-                &task_store,
-                &task_agent,
-                &task_reply_id,
-                AiTurnStatus::Failed,
-                Some(&format!("{e:#}")),
-                None,
-            ),
-            Err(_elapsed) => settle(
-                &task_store,
-                &task_agent,
-                &task_reply_id,
-                AiTurnStatus::Failed,
-                Some("the turn ran out of time"),
-                None,
-            ),
+        let (error, cause) = match outcome {
+            Ok(Ok(text)) => {
+                settle(
+                    &task_store,
+                    &task_agent,
+                    &task_reply_id,
+                    AiTurnStatus::Done,
+                    None,
+                    Some(&serde_json::json!({ "text": text })),
+                );
+                return;
+            }
+            Ok(Err(e)) => (format!("{e:#}"), turn_cause(&e)),
+            Err(_elapsed) => {
+                let error = "the turn ran out of time".to_string();
+                (error.clone(), error)
+            }
+        };
+        let ended = settle(
+            &task_store,
+            &task_agent,
+            &task_reply_id,
+            AiTurnStatus::Failed,
+            Some(&error),
+            None,
+        );
+        if let Some(row) = ended {
+            warn_ended_turn(&task_store, &row, "failed", &cause);
         }
     });
 
@@ -573,18 +570,16 @@ pub fn cancel(ctx: &RequestContext, session_id: &str) -> Result<bool, SessionErr
             // start will settle the row when it finds the slot gone.
             None => Ok(true),
         },
-        None => Ok(store
-            .interrupt_running(Some(session_id))
-            .map_err(SessionError::Failed)?
-            > 0),
+        None => Ok(cut_off_running(Some(session_id)).map_err(SessionError::Failed)? > 0),
     }
 }
 
 /// The startup sweep: every turn a previous run of this executor left `running` was cut
-/// off with the process — mark them so a client never waits on a dead row. Called once
-/// from `run()` after the database opens.
+/// off with the process — mark them so a client never waits on a dead row, and log one
+/// warn per assistant turn. Called once from `run()` after the database opens. The count
+/// line is the sweep as a whole; each turn still has its own line.
 pub fn startup_sweep() {
-    match ai_session_store().interrupt_running(None) {
+    match cut_off_running(None) {
         Ok(0) => {}
         Ok(n) => log::warn!("ai sessions: marked {n} turns interrupted that a restart cut off"),
         Err(e) => log::error!("ai sessions: the startup sweep failed: {e}"),
@@ -605,24 +600,123 @@ fn release(session_id: &str, reply: &str) -> bool {
 }
 
 /// The turn's end written on its row and told to the owner: `status`, `error`, and
-/// `content_patch` merged into the row's content.
-fn settle(
+/// `content_patch` merged into the row's content. Returns the row when this write ended
+/// it; `None` when the row had already left `running` (a cancel or a cut-off landed in
+/// the gap after the task released its slot), so the caller does not warn or publish
+/// over the status that stuck.
+pub(super) fn settle(
     store: &Arc<dyn AiSessionStore>,
     agent: &AgentContext,
     reply_id: &str,
     status: AiTurnStatus,
     error: Option<&str>,
     content_patch: Option<&serde_json::Value>,
-) {
+) -> Option<AiSessionMessage> {
     let owner = agent.managed_did();
-    if let Err(e) = store.finish_message(owner, reply_id, status, error, content_patch) {
-        log::error!("ai sessions: could not settle turn {reply_id}: {e}");
-        return;
-    }
+    let changed = match store.finish_message(owner, reply_id, status, error, content_patch) {
+        Ok(changed) => changed,
+        Err(e) => {
+            log::error!("ai sessions: could not settle turn {reply_id}: {e}");
+            return None;
+        }
+    };
     match store.message(owner, reply_id) {
-        Ok(Some(row)) => publish_step(agent, &row.session_id.clone(), row),
-        Ok(None) => log::warn!("ai sessions: turn {reply_id} settled but its row is gone"),
-        Err(e) => log::error!("ai sessions: could not read the settled turn {reply_id}: {e}"),
+        Ok(Some(row)) if changed => {
+            publish_step(agent, &row.session_id.clone(), row.clone());
+            Some(row)
+        }
+        Ok(Some(_)) => None,
+        Ok(None) => {
+            log::warn!("ai sessions: turn {reply_id} settled but its row is gone");
+            None
+        }
+        Err(e) => {
+            log::error!("ai sessions: could not read the settled turn {reply_id}: {e}");
+            None
+        }
+    }
+}
+
+/// Marks every `running` row of `session_id` (or of the whole table) `interrupted`, and
+/// logs one warn per assistant turn. Tool steps are marked with the rows and are not
+/// their own line: a turn that dies mid-call is one event.
+fn cut_off_running(session_id: Option<&str>) -> Result<u64, anyhow::Error> {
+    let store = ai_session_store();
+    let (caught, assistants) = store.interrupt_running(session_id)?;
+    for row in assistants {
+        let cause = row.error.as_deref().unwrap_or(CUT_OFF_ERROR);
+        warn_ended_turn(&store, &row, "interrupted", cause);
+    }
+    Ok(caught)
+}
+
+/// One warn for an assistant turn that ended `failed` or `interrupted`: session, turn,
+/// model, how many tool steps it took, and the cause. `kind` is `failed` or
+/// `interrupted`. The same string is what a test reads back.
+fn warn_ended_turn(
+    store: &Arc<dyn AiSessionStore>,
+    row: &AiSessionMessage,
+    kind: &str,
+    cause: &str,
+) {
+    let session = store.session_any(&row.session_id).ok().flatten();
+    let model = session
+        .as_ref()
+        .and_then(|session| session.model.as_deref())
+        .filter(|model| !model.is_empty())
+        .unwrap_or("default");
+    let steps = session
+        .as_ref()
+        .map(|session| turn_steps(store, session.owner_did.as_deref(), row))
+        .unwrap_or(0);
+    let line = format!(
+        "ai session {} turn {} model={model} steps={steps} {kind}: {}",
+        row.session_id, row.id, cause,
+    );
+    #[cfg(test)]
+    ENDED_TURN_WARNS.lock().unwrap().push(line.clone());
+    log::warn!("{line}");
+}
+
+/// Tool steps written after `row` and before the next message from the person.
+fn turn_steps(
+    store: &Arc<dyn AiSessionStore>,
+    owner: Option<&str>,
+    row: &AiSessionMessage,
+) -> usize {
+    let Ok(messages) = store.messages(owner, &row.session_id, 200, None) else {
+        return 0;
+    };
+    let next_user = messages
+        .iter()
+        .filter(|message| message.role == AiSessionMessageRole::User && message.seq > row.seq)
+        .map(|message| message.seq)
+        .min();
+    messages
+        .iter()
+        .filter(|message| {
+            message.role == AiSessionMessageRole::Tool
+                && message.seq > row.seq
+                && match next_user {
+                    Some(bound) => message.seq < bound,
+                    None => true,
+                }
+        })
+        .count()
+}
+
+/// The cause a failed turn's warn carries, one line. An upstream that answered with an
+/// error status is named by that status: the provider already logged an excerpt of its
+/// body (`log_upstream_error`), and the body can echo the prompt. Any other cause is the
+/// error's first line, cut like a provider log excerpt. Provider errors carry no key:
+/// `UpstreamStatus::read` and `UpstreamUnreachable::new` scrub it where they are made.
+fn turn_cause(error: &anyhow::Error) -> String {
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<UpstreamStatus>())
+    {
+        Some(answered) => format!("HTTP {}", answered.status),
+        None => excerpt(format!("{error:#}").lines().next().unwrap_or_default()),
     }
 }
 
@@ -649,6 +743,12 @@ impl Drop for SendHold {
         }
     }
 }
+
+/// Warn lines for a turn that ended `failed` or `interrupted`. A test cannot
+/// replace the process logger: another test's `try_init` may already own it,
+/// so the line recorded here is the same string `log::warn!` is given.
+#[cfg(test)]
+pub(crate) static ENDED_TURN_WARNS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Arms a pause inside `delete` for a test, between the session's running-turn slot
 /// being cleared and its rows being deleted — the gap a send once slipped a turn

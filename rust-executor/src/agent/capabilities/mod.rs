@@ -212,7 +212,7 @@ pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
     // Cache miss or stale - need to check database
     // Use spawn_blocking to avoid blocking the async runtime
     let agent_did_clone = agent_did.clone();
-    let should_update = tokio::task::spawn_blocking(move || {
+    let should_update = crate::rt::spawn_blocking(move || {
         let user = crate::db_backend::db_backend().get_user_by_did(&agent_did_clone);
         if let Ok(Some(user)) = user {
             if let Some(last_seen) = user.last_seen {
@@ -272,7 +272,7 @@ pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
 
         // Perform the update in spawn_blocking
         let agent_did_for_update = agent_did.clone();
-        let update_result = tokio::task::spawn_blocking(move || {
+        let update_result = crate::rt::spawn_blocking(move || {
             crate::db_backend::db_backend().update_agent_last_seen(&agent_did_for_update)
         })
         .await;
@@ -492,7 +492,11 @@ pub fn request_target(request_id: &str) -> Option<RequestTarget> {
 /// every capability: [`permit_capability_within`] with no limit beyond the request's agent.
 /// For the operator and dev-mode auto-permit; a session approves with its own capabilities.
 pub fn permit_capability(auth_info_extended: AuthInfoExtended) -> Result<String, String> {
-    permit_capability_within(auth_info_extended, std::slice::from_ref(&*ALL_CAPABILITY))
+    permit_capability_within(
+        auth_info_extended,
+        std::slice::from_ref(&*ALL_CAPABILITY),
+        None,
+    )
 }
 
 /// Approves a pending request with `auth_info_extended.auth`, which may grant less than the
@@ -501,10 +505,15 @@ pub fn permit_capability(auth_info_extended: AuthInfoExtended) -> Result<String,
 /// (`agent.permitCapability`'s guard, `api::guards::Owner::Request`, which MCP's auto-permit
 /// calls through as its caller). An approver grants no more than it holds itself (`approver`, its
 /// session's capabilities): an app with AGENT_PERMIT approves only within its own grant, so
-/// it cannot mint a wider one.
+/// it cannot mint a wider one. `session` is the approving session's grant: when it is
+/// key-bound, the approval carries its binding and the minted grant inherits it delegated,
+/// so the app's token ends with the device and the identity (`grants::mint`), and a
+/// request still waiting for its code ends with them too ([`pending::Approval`]). `None`
+/// when no key-bound session approves.
 pub fn permit_capability_within(
     auth_info_extended: AuthInfoExtended,
     approver: &[Capability],
+    session: Option<&crate::agent::grants::LiveGrant>,
 ) -> Result<String, String> {
     let mut auth = auth_info_extended.auth;
     if let Some(approved) = &auth.capabilities {
@@ -522,6 +531,12 @@ pub fn permit_capability_within(
         auth,
         Secret::new(code.clone()),
         now(),
+        session.and_then(|g| {
+            g.key.as_ref().map(|key| pending::Approval {
+                key: key.delegate(),
+                grant: g.id.clone(),
+            })
+        }),
     )?;
     Ok(code)
 }
@@ -594,7 +609,30 @@ fn capability_overlap(a: &Capability, b: &Capability) -> Option<Capability> {
 /// token goes only to the caller; the grant keeps its id.
 pub async fn generate_capability_token(request_id: String, code: String) -> Result<Secret, String> {
     let (token, grant) = PendingRequests::global()
-        .redeem(&request_id, &code, now(), |target, auth| {
+        .redeem(&request_id, &code, now(), |target, auth, approval| {
+            // The approving key session must still hold: a revocation that ended it ends
+            // what it approved, and a request approved just before (or by a session ended
+            // between the drop and the approval) mints nothing.
+            // The grant takes the binding of that live session: it holds the key check the
+            // session has now, which the copy the approval took does not.
+            let key = match approval {
+                Some(approval) => {
+                    let Some(approver) =
+                        crate::agent::grants::Grants::global().get(&approval.grant)
+                    else {
+                        return Err("The session that approved this request has ended; the \
+                                    request must be approved again"
+                            .to_string());
+                    };
+                    Some(
+                        approver
+                            .key
+                            .as_ref()
+                            .map_or_else(|| approval.key.clone(), |key| key.delegate()),
+                    )
+                }
+                None => None,
+            };
             let capabilities = match &auth.capabilities {
                 Some(approved) => {
                     let caps = grant_caps_for(target, approved);
@@ -617,6 +655,7 @@ pub async fn generate_capability_token(request_id: String, code: String) -> Resu
                 auth,
                 Some(request_id.clone()),
                 DEFAULT_TOKEN_VALID_PERIOD,
+                key,
             )
         })
         .map_err(|e| e.to_string())?;

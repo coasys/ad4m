@@ -227,7 +227,7 @@ impl PerspectiveInstance {
     /// in, and wrong for one the agent itself just started: its first settle
     /// would never be reported. `mint_flow_instance` seeds the row itself; a
     /// client mint (`FlowInstance.start` in the TS SDK writes the row's links
-    /// through `createSubject`) only reaches the executor as this diff, so
+    /// through `perspective.mutate`) only reaches the executor as this diff, so
     /// it is seeded here. Before #1424 the client wrote a `Local` cache link
     /// in the same call, which did the same job.
     ///
@@ -307,7 +307,7 @@ impl PerspectiveInstance {
             if has_did {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            crate::rt::time::sleep(Duration::from_secs(1)).await;
         }
         self.enqueue_flow_pass(FlowTouch {
             every_instance: true,
@@ -330,8 +330,8 @@ impl PerspectiveInstance {
             return;
         }
         let mut this = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(FLOW_PASS_DEBOUNCE).await;
+        crate::rt::spawn(async move {
+            crate::rt::time::sleep(FLOW_PASS_DEBOUNCE).await;
             let touch = this
                 .flow_pass_queue
                 .lock()
@@ -353,7 +353,7 @@ impl PerspectiveInstance {
     /// recorded what it expected to record. Panics after ten seconds.
     #[cfg(test)]
     pub(crate) async fn settle_flow_passes(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = crate::rt::time::Instant::now() + Duration::from_secs(10);
         loop {
             if self
                 .flow_pass_queue
@@ -364,10 +364,10 @@ impl PerspectiveInstance {
                 return;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                crate::rt::time::Instant::now() < deadline,
                 "a flow pass was still queued or running after 10 s"
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            crate::rt::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -596,8 +596,11 @@ mod tests {
                 signature: String::new(),
                 valid: Some(true),
                 invalid: Some(false),
+                anchor: None,
             },
             status: Some(LinkStatus::Shared),
+            verdict: None,
+            person: None,
         }
     }
 

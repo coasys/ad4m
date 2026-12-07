@@ -10,12 +10,14 @@ FAILED=0
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# Fake curl: records each URL it is asked for, then prints $FAKE_BODY or fails
+# Fake curl: records each URL it is asked for, runs $FAKE_PRE (what another job
+# of the workflow does while this lookup is in flight), then prints $FAKE_BODY or fails
 # like `curl -f` on an HTTP error when FAKE_FAIL is set.
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 for a in "$@"; do case "$a" in http*) echo "$a" >> "$FAKE_LOG" ;; esac; done
+[ -n "${FAKE_PRE:-}" ] && eval "$FAKE_PRE"
 [ -n "${FAKE_FAIL:-}" ] && exit 22
 printf '%s' "$FAKE_BODY"
 EOF
@@ -36,7 +38,7 @@ check() {
   local out rc=0
   out="$(env -i PATH="$TMP/bin:$PATH" HOME="$TMP" FAKE_LOG="$TMP/curl.log" \
     HEAVY_GATE_COMMIT_MSG="feat: something" HEAVY_GATE_CACHE_DIR="$TMP/cache" \
-    "$@" bash "$SCRIPT")" || rc=$?
+    "$@" bash "$SCRIPT" ${ARGS:-})" || rc=$?
   if [ "$rc" != "$want_rc" ] || ! grep -qE "$want_out" <<<"$out"; then
     echo "  FAIL: $name: exit $rc (want $want_rc), output: $out"
     FAILED=1
@@ -46,13 +48,14 @@ check() {
 }
 
 echo "should-run-heavy.sh"
+light() { ARGS=light check "$@"; } # the question every other job asks: does CI run at all?
 
 check "push to dev runs, no API call" 0 '^run: push to dev' CIRCLE_BRANCH=dev FAKE_FAIL=1
 [ -s "$TMP/curl.log" ] && { echo "  FAIL: push to dev called the API"; FAILED=1; }
 check "push to staging runs" 0 '^run: push to staging' CIRCLE_BRANCH=staging
 check "push to main runs" 0 '^run: push to main' CIRCLE_BRANCH=main
 check "tag runs" 0 '^run: tag v1' CIRCLE_TAG=v1 CIRCLE_BRANCH=
-check "nightly (forced) runs on any branch" 0 '^run: HEAVY_GATE_FORCE' \
+check "nightly (forced) runs on any branch" 0 '^force: HEAVY_GATE_FORCE' \
   CIRCLE_BRANCH=feat/x HEAVY_GATE_FORCE=true FAKE_BODY='[]'
 check "no branch runs" 0 '^run: no CIRCLE_BRANCH'
 
@@ -65,10 +68,10 @@ check "draft PR to dev skips" 10 '^skip: PR #13 is a draft' \
 check "PR to a stack branch skips" 10 '^skip: PR #14 targets feat/base, not dev' \
   CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 14 false feat/base)]"
 check "branch with no PR skips" 10 '^skip: no open PR' CIRCLE_BRANCH=spike/x FAKE_BODY='[]'
-check "[full-ci] in the commit message runs, no API call" 0 '^run: \[full-ci\]' \
+check "[full-ci] in the commit message runs, no API call" 0 '^force: \[full-ci\]' \
   CIRCLE_BRANCH=feat/x HEAVY_GATE_COMMIT_MSG=$'fix: y\n\n[full-ci]' FAKE_FAIL=1
 [ -s "$TMP/curl.log" ] && { echo "  FAIL: [full-ci] called the API"; FAILED=1; }
-check "full-ci label on a stacked draft runs" 0 '^run: PR #15 has the full-ci label' \
+check "full-ci label on a stacked draft runs" 0 '^force: PR #15 has the full-ci label' \
   CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 15 true feat/base full-ci)]"
 check "two PRs from one branch: any to dev runs" 0 '^run: PR #17 targets dev' \
   CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 16 false feat/base),$(pr 17 false dev)]"
@@ -96,8 +99,8 @@ else
   echo "  FAIL: jq missing: exit $rc_nojq (want 11), output: $out_nojq"; FAILED=1
 fi
 
-# One request per workflow: the second job reads the first one's answer; a failed
-# lookup is not kept, and another workflow (a rerun) asks again.
+# One verdict per workflow, first writer wins, failures included: the second job
+# reads the first one's answer; another workflow (a rerun) asks again.
 rm -rf "$TMP/cache"
 check "workflow cache: first job asks" 10 '^skip: PR #20 is a draft$' \
   CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wf1 FAKE_BODY="[$(pr 20 true dev)]"
@@ -106,10 +109,104 @@ check "workflow cache: second job reuses, no API call" 10 'cached for this workf
 [ -s "$TMP/curl.log" ] && { echo "  FAIL: cached answer still called the API"; FAILED=1; }
 check "workflow cache: a rerun asks again" 0 '^run: PR #20 targets dev$' \
   CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wf2 FAKE_BODY="[$(pr 20 false dev)]"
-check "workflow cache: a failure is not kept" 11 '^run: GitHub API request failed' \
+check "workflow cache: a failure is kept" 11 '^run: GitHub API request failed' \
   CIRCLE_BRANCH=feat/y CIRCLE_WORKFLOW_ID=wf3 FAKE_FAIL=1
-check "workflow cache: next job after a failure asks again" 10 '^skip: no open PR for this branch$' \
-  CIRCLE_BRANCH=feat/y CIRCLE_WORKFLOW_ID=wf3 FAKE_BODY='[]'
+check "workflow cache: next job after a failure is unsure too, not skip" 11 '^run: GitHub API request failed.*cached' \
+  CIRCLE_BRANCH=feat/y CIRCLE_WORKFLOW_ID=wf3 FAKE_BODY="[$(pr 51 true dev)]"
+light "workflow cache: the light question after a failure is unsure too" 11 '^run: GitHub API request failed.*cached' \
+  CIRCLE_BRANCH=feat/y CIRCLE_WORKFLOW_ID=wf3 FAKE_BODY="[$(pr 51 true dev)]"
+
+# The race: two jobs read the cache (a miss) before either writes. The one that
+# writes second must answer what the first wrote, and leave it in place.
+race_file="$TMP/cache/wfrace--feat_x"
+race_pre="printf 'skip: PR #50 is a draft\\nskip: PR #50 is a draft\\n' > '$race_file'"
+check "workflow race: the loser answers the winner's heavy skip" 10 '^skip: PR #50 is a draft' \
+  CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfrace FAKE_PRE="$race_pre" FAKE_BODY="[$(pr 50 false dev)]"
+light "workflow race: the loser answers the winner's light skip" 10 '^skip: PR #50 is a draft' \
+  CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfrace FAKE_BODY="[$(pr 50 false dev)]"
+if [ "$(cat "$race_file")" != "$(printf 'skip: PR #50 is a draft\nskip: PR #50 is a draft')" ]; then
+  echo "  FAIL: race: the cache was replaced: $(cat "$race_file")"; FAILED=1
+fi
+
+# A one-line file (before the second line existed) is a miss: the job asks and answers.
+mkdir -p "$TMP/cache"; printf 'skip: old\n' > "$TMP/cache/wfold--feat_x"
+check "workflow cache: a one-line file is a miss" 0 '^run: PR #52 targets dev$' \
+  CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfold FAKE_BODY="[$(pr 52 false dev)]"
+
+# `light`: the question of the jobs that run on every PR (build, fmt, clippy, ...).
+# Only a draft halts them; a stacked PR or a branch with no PR still runs them.
+echo "should-run-heavy.sh light"
+light "light: draft PR to dev skips" 10 '^skip: PR #30 is a draft' \
+  CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfd30 FAKE_BODY="[$(pr 30 true dev)]"
+light "light: draft PR to a stack branch skips" 10 '^skip: PR #31 is a draft' \
+  CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfd31 FAKE_BODY="[$(pr 31 true feat/base)]"
+# Without a shared verdict, one light job could run (a failed lookup) while the
+# next one halts: a light job halts only on the workflow's cached verdict.
+light "light: draft with no workflow cache runs, unsure" 11 '^run: PR #33 is a draft, but no workflow cache' \
+  CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 33 true dev)]"
+check "heavy: draft with no workflow cache still skips" 10 '^skip: PR #33 is a draft' \
+  CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 33 true dev)]"
+light "light: ready PR to dev runs" 0 '^run: PR #32 is ready' \
+  CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 32 false dev)]"
+light "light: ready PR to a stack branch runs" 0 '^run: PR #33 is ready' \
+  CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 33 false feat/base)]"
+light "light: branch with no PR runs" 0 '^run: no open PR' CIRCLE_BRANCH=spike/x FAKE_BODY='[]'
+light "light: full-ci label on a draft runs" 0 '^force: PR #34 has the full-ci label' \
+  CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 34 true dev full-ci)]"
+light "light: [full-ci] in the commit message on a draft runs, no API call" 0 '^force: \[full-ci\]' \
+  CIRCLE_BRANCH=feat/x HEAVY_GATE_COMMIT_MSG=$'fix: y\n\n[full-ci]' FAKE_FAIL=1
+light "light: two PRs from one branch, one ready: runs" 0 '^run: PR #36 is ready' \
+  CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 35 true dev),$(pr 36 false feat/base)]"
+light "light: dev, nightly and tags run, no API call" 0 '^run: push to dev' CIRCLE_BRANCH=dev FAKE_FAIL=1
+light "light: nightly (forced) runs" 0 '^force: HEAVY_GATE_FORCE' CIRCLE_BRANCH=feat/x HEAVY_GATE_FORCE=true FAKE_FAIL=1
+light "light: API failure runs (exit 11: unsure)" 11 '^run: GitHub API request failed' CIRCLE_BRANCH=feat/x FAKE_FAIL=1
+light "light: API garbage runs" 11 '^run: could not read' CIRCLE_BRANCH=feat/x FAKE_BODY='<html>'
+
+# One lookup answers both questions: the heavy jobs and the light jobs of a workflow
+# share the cache, whichever asks first.
+rm -rf "$TMP/cache"
+light "light cache: first job asks" 10 '^skip: PR #40 is a draft$' \
+  CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfl1 FAKE_BODY="[$(pr 40 true dev)]"
+check "light cache: a heavy job reuses it, no API call" 10 'cached for this workflow' \
+  CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfl1 FAKE_FAIL=1
+[ -s "$TMP/curl.log" ] && { echo "  FAIL: heavy job after a light one called the API"; FAILED=1; }
+light "light cache: a stacked ready PR: heavy skips, light runs, one request" 0 '^run: PR #41 is ready' \
+  CIRCLE_BRANCH=feat/z CIRCLE_WORKFLOW_ID=wfl2 FAKE_BODY="[$(pr 41 false feat/base)]"
+check "light cache: the heavy job of that workflow skips from the cache" 10 '^skip: PR #41 targets feat/base, not dev.*cached' \
+  CIRCLE_BRANCH=feat/z CIRCLE_WORKFLOW_ID=wfl2 FAKE_FAIL=1
+[ -s "$TMP/curl.log" ] && { echo "  FAIL: cached heavy answer called the API"; FAILED=1; }
+
+# The full-ci decision goes to HEAVY_GATE_EXPORT ($BASH_ENV in CI), so the path
+# gate in the next step honours it too. Only an override writes it, cached or not.
+# exported <name> <expected CI_FULL_CI value, empty: none>
+exported() {
+  local got=""
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  [ -s "$TMP/env" ] && got="$(env -i bash -c '. "$1"; printf %s "${CI_FULL_CI:-}"' _ "$TMP/env")"
+  if [ "$got" = "$2" ]; then echo "  ok: $1 -> CI_FULL_CI='$got'"
+  else echo "  FAIL: $1: CI_FULL_CI='$got' (want '$2'), file: $(cat "$TMP/env" 2>/dev/null)"; FAILED=1; fi
+  : > "$TMP/env"
+}
+: > "$TMP/env"
+check "export: full-ci label" 0 '^force: PR #21 has the full-ci label' CIRCLE_BRANCH=feat/x \
+  HEAVY_GATE_EXPORT="$TMP/env" FAKE_BODY="[$(pr 21 false dev full-ci)]"
+exported "full-ci label exported" "PR #21 has the full-ci label"
+check "export: [full-ci] in the commit message" 0 '^force: \[full-ci\]' CIRCLE_BRANCH=feat/x \
+  HEAVY_GATE_EXPORT="$TMP/env" HEAVY_GATE_COMMIT_MSG=$'fix: y\n\n[full-ci]'
+exported "[full-ci] message exported" "[full-ci] in the commit message"
+check "export: nightly force" 0 '^force: HEAVY_GATE_FORCE' CIRCLE_BRANCH=feat/x \
+  HEAVY_GATE_EXPORT="$TMP/env" HEAVY_GATE_FORCE=true
+exported "nightly force exported" "HEAVY_GATE_FORCE=true"
+check "export: a plain PR to dev" 0 '^run: PR #22 targets dev' CIRCLE_BRANCH=feat/x \
+  HEAVY_GATE_EXPORT="$TMP/env" FAKE_BODY="[$(pr 22 false dev)]"
+exported "a plain PR to dev exports nothing" ""
+rm -rf "$TMP/cache"
+check "export: label, first job" 0 'full-ci label' CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wf9 \
+  HEAVY_GATE_EXPORT="$TMP/env" FAKE_BODY="[$(pr 23 true feat/base full-ci)]"
+exported "label exported by the first job" "PR #23 has the full-ci label"
+check "export: label, second job from the cache" 0 '^force: PR #23 has the full-ci label .cached for this workflow.$' CIRCLE_BRANCH=feat/x \
+  CIRCLE_WORKFLOW_ID=wf9 HEAVY_GATE_EXPORT="$TMP/env" FAKE_FAIL=1
+exported "label exported from the cache" "PR #23 has the full-ci label"
 
 if [ "$FAILED" != 0 ]; then
   echo "FAILED"

@@ -155,12 +155,11 @@ when both apply. No per-call info logging is added. `kind=response` is an ordina
 reply; `kind=initial` is a live-query opening reply. Sizes are serialized UTF-8
 wire-envelope bytes, not just the embedded result JSON.
 
-`perspective.modelQuery` and `perspective.modelSubscribe` add `perspective`,
+`perspective.modelQuery` and `perspective.subscribe` with `model` add `perspective`,
 comma-joined `classes`, and `results` (returned instances, not totalCount;
 subscriptions use the initial result). Errors may lack results. Handlers write a
 request-task-local slot, collected by dispatch even when its handler is cancelled;
 no slot is shared between concurrent requests or inherited by spawned tasks.
-There is no unified `perspective.subscribe` model branch on this base.
 
 `shape` contains only limit, offset, order property/direction, scope presence
 (`parent`), where property/operator names, and include/projection keys. No filter
@@ -169,6 +168,15 @@ are not traversed. Nested where structure stops at depth 16. `shape_hash` is a
 16-hex-digit FNV-1a grouping hint over the sanitized JSON before display truncation
 (not a cryptographic identity); object keys are sorted. It deliberately ignores
 values and does not describe include/projection sub-query bodies.
+
+A triggered `rpc.slow` also carries `sparql_ms` and `sparql_n`: the time and the number of
+SPARQL queries (`SparqlStore::query_async`) the call awaited, reported as the `sparql` phase
+of `call_diag::phase`. They say whether a slow model call spent its time in the store. The
+text of each query is not in `rpc.slow`; turn on the `query_timing` target at debug
+(`RUST_LOG=…,query_timing=debug`, or `runtime.setLogFilter`) to log every store query
+(`event=store.query`, with its time and its text) and every model query (`event=model.query`,
+time and class only). That text holds ids and `where` values, so it is for a
+developer's machine or a short, deliberate window, not a standing setting.
 
 Raw field limits in UTF-8 bytes: shape 2048, classes 512, perspective 128. Truncated
 fields end in `...`; the common formatter escapes line breaks and quotes.

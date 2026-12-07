@@ -34,8 +34,9 @@ interface types {
     /// A Decentralized Identifier in any DID method, e.g. "did:key:z6Mk…".
     type did = string;
 
-    /// A Language-scoped address, e.g. "QmAbc123". Combined with a Language
-    /// hash this forms the global Expression URI `<lang-hash>://<address>`.
+    /// A Language-scoped address, e.g. "bafkreiAbc123". Combined with a
+    /// Language hash this forms the global Expression URI
+    /// `<lang-hash>://<address>`.
     type address = string;
 
     /// Cryptographic hash identifying a Language by its compiled bytecode.
@@ -549,14 +550,13 @@ interface language-context {
 /// Language instance by the host, so two Language instances cannot read
 /// each other's entries even if they pick the same key.
 ///
-/// **Durability is best-effort.** A runtime that has no persistent
-/// backend MAY implement this as in-memory-only; writes are visible to
-/// subsequent reads within the same Language instance but may not
-/// survive restarts. Languages MUST NOT rely on cross-instance
-/// durability semantics beyond "writes are visible to subsequent reads
-/// from the same Language instance." Languages that genuinely need
-/// filesystem-like semantics (shared paths, custom layouts, large
-/// blobs) import the optional `storage-fs-ext` extension (see below).
+/// **Durable.** A `put` or `delete` that returns `ok` survives a restart
+/// of the runtime; one that cannot be stored returns `error`, and the
+/// runtime does not keep it in memory instead. Reads go to the store per
+/// key. `list-keys` returns every key with the prefix, in key order.
+/// Languages that genuinely need filesystem-like semantics (shared paths,
+/// custom layouts) import the optional `storage-fs-ext` extension (see
+/// below).
 interface storage {
     use types.{error};
 
@@ -601,8 +601,10 @@ interface runtime-utils {
     /// as a string for the v1.0 JSON-boundary; a future revision with the
     /// Component Model will take `list<u8>`). Output is the deterministic
     /// address string derived from those bytes via the AD4M hash
-    /// algorithm: SHA-256 → CIDv1 (DAG-Protobuf) → base58btc, prefixed
-    /// with "Qm". Every content-addressed Language uses this to compute
+    /// algorithm: SHA-256 multihash → CIDv1 (raw codec 0x55) → base32-lower
+    /// multibase ("bafk…"). Addresses computed before the CIDv1 switch are
+    /// `ad4m-legacy-hash-v0` ("Qmz…") and stay verifiable. Every
+    /// content-addressed Language uses this to compute
     /// Expression addresses; runtimes MUST implement it identically so
     /// two runtimes produce the same address for the same content.
     hash: func(data: string) -> string;
@@ -627,7 +629,6 @@ interface runtime-utils {
 /// per-Language data. This extension exists for the cases core storage cannot
 /// express:
 ///   * Custom storage layouts (one file per expression, nested directories)
-///   * Large blobs where the KV's full-rewrite-on-put semantics are wasteful
 ///   * Paths OUTSIDE the per-Language storage scope, e.g. shared directories
 ///     that survive when per-agent data is wiped (test fixtures storing
 ///     Language bundles in a harness-shared path)

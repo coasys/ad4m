@@ -152,7 +152,7 @@ pub(crate) async fn mint_flow_instance(
         "subject": base_expression,
     });
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some(FLOW_INSTANCE_CLASS.to_string()),
                 query: None,
@@ -309,7 +309,7 @@ pub(crate) async fn write_flow_transition_proposal(
     }
 
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some(FLOW_TRANSITION_PROPOSAL_CLASS.to_string()),
                 query: None,
@@ -834,7 +834,7 @@ mod tests {
     /// Nothing of the `Gated` flow is stored: no `ad4m://has_flow` link naming
     /// it, no link under its namespace, and the loader does not return it.
     async fn assert_gated_flow_not_stored(perspective: &PerspectiveInstance) {
-        let gated_name = ad4m_client::literal::Literal::from_string("Gated".to_string())
+        let gated_name = ad4m_literal::Literal::from_string("Gated".to_string())
             .to_url()
             .expect("literal url");
         let links = perspective

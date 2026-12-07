@@ -226,6 +226,22 @@ macro_rules! __ad4m_cap {
             __ad4m_identity_claim_offer, identity_claim_offer, (did: String, offer_id: String), [claim: $crate::identity::Claim]);
         $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityOfferState",
             __ad4m_identity_offer_state, identity_offer_state, (did: String, offer_id: String, key: String), [], default [wait_s: u8]);
+        $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityInboxPut",
+            __ad4m_identity_inbox_put, identity_inbox_put, (), [address: $crate::identity::InboxAddress, write: $crate::identity::InboxWrite, req: $crate::identity::SignedRequest]);
+        $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityInboxList",
+            __ad4m_identity_inbox_list, identity_inbox_list, (), [address: $crate::identity::InboxAddress, auth: $crate::identity::InboxAuth], default [wait_s: u8, after: u64]);
+        $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityInboxAck",
+            __ad4m_identity_inbox_ack, identity_inbox_ack, (), [address: $crate::identity::InboxAddress, id: String, auth: $crate::identity::InboxAuth]);
+        $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityGetRecord",
+            __ad4m_identity_get_record, identity_get_record, (did: String), [req: $crate::identity::SignedRequest]);
+        $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityPutRecord",
+            __ad4m_identity_put_record, identity_put_record, (did: String), [record: $crate::identity::SealedRecord, req: $crate::identity::SignedRequest]);
+        $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityPostRequest",
+            __ad4m_identity_post_request, identity_post_request, (did: String), [post: $crate::identity::PostedRequest, req: $crate::identity::SignedRequest]);
+        $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityListRequests",
+            __ad4m_identity_list_requests, identity_list_requests, (did: String), [since: u64, req: $crate::identity::SignedRequest]);
+        $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityDeleteRequest",
+            __ad4m_identity_delete_request, identity_delete_request, (did: String, id: String), [req: $crate::identity::SignedRequest]);
     };
 
     (token, $lang:ty) => {
@@ -273,6 +289,22 @@ macro_rules! __ad4m_cap {
             let r = __ad4m_with("perspectiveSyncCurrentRevision", |l| <$lang as $crate::traits::PerspectiveSyncCapability>::perspective_sync_current_revision(l))??;
             Ok(match r {
                 Some(s) => ::wasm_bindgen::JsValue::from_str(&s),
+                None => ::wasm_bindgen::JsValue::NULL,
+            })
+        }
+    };
+
+    (perspective_missing, $lang:ty) => {
+        #[::wasm_bindgen::prelude::wasm_bindgen(js_name = "perspectiveSyncMissing")]
+        pub fn __ad4m_perspective_sync_missing(
+            links: ::wasm_bindgen::JsValue,
+        ) -> ::std::result::Result<::wasm_bindgen::JsValue, ::wasm_bindgen::JsValue> {
+            let links: ::std::vec::Vec<$crate::types::LinkExpression> =
+                ::serde_wasm_bindgen::from_value(links)
+                    .map_err($crate::errors::LanguageError::from)?;
+            let m = __ad4m_with("perspectiveSyncMissing", |l| <$lang as $crate::traits::PerspectiveMissingCapability>::perspective_sync_missing(l, links))??;
+            Ok(match m {
+                Some(v) => $crate::__serde::to_js(&v).map_err($crate::errors::LanguageError::from)?,
                 None => ::wasm_bindgen::JsValue::NULL,
             })
         }
@@ -326,6 +358,22 @@ macro_rules! __ad4m_cap {
             let mut guard = m.lock("languageGetSource").await?;
             Ok(<$lang as $crate::traits::LanguageSourceCapability>::language_get_source(&mut *guard, address).await?)
         }
+    };
+
+    (mount, $lang:ty) => {
+        // `mountShapes` is sync: building the shape envelope is pure
+        // JSON work plus `language_address()`, a sync host import.
+        #[::wasm_bindgen::prelude::wasm_bindgen(js_name = "mountShapes")]
+        pub fn __ad4m_mount_shapes() -> ::std::result::Result<::wasm_bindgen::JsValue, ::wasm_bindgen::JsValue> {
+            let s = __ad4m_with("mountShapes", |l| <$lang as $crate::traits::MountCapability>::mount_shapes(l))??;
+            Ok($crate::__serde::to_js(&s).map_err($crate::errors::LanguageError::from)?)
+        }
+
+        // `mountSnapshot` is async — the record list usually comes from
+        // async host imports, so the shim holds the slot lock across the
+        // await like the other async shims.
+        $crate::__ad4m_async_shim!($lang, MountCapability, "mountSnapshot",
+            __ad4m_mount_snapshot, mount_snapshot, (), []);
     };
 
     (telepresence, $lang:ty) => {
@@ -407,7 +455,9 @@ macro_rules! __ad4m_maybe_hc_signal {
         ) -> ::std::result::Result<(), ::wasm_bindgen::JsValue> {
             let s: ::serde_json::Value = ::serde_wasm_bindgen::from_value(signal)
                 .map_err($crate::errors::LanguageError::from)?;
-            __ad4m_with("handleHolochainSignal", |l| <$lang as $crate::traits::HolochainSignalHandler>::handle_holochain_signal(l, s))??;
+            __ad4m_with("handleHolochainSignal", |l| {
+                <$lang as $crate::traits::HolochainSignalHandler>::handle_holochain_signal(l, s)
+            })??;
             Ok(())
         }
     };

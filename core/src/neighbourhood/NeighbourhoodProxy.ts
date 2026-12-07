@@ -3,35 +3,28 @@ import { OnlineAgent } from "../language/Language";
 import { Perspective, PerspectiveExpression, PerspectiveUnsignedInput } from "../perspectives/Perspective";
 import { NeighbourhoodClient } from "./NeighbourhoodClient";
 import type {
-    CallSessionInfo,
-    SfuAnswerResult,
-    SfuCallRenegotiationOffer,
     SfuCascadeStatus,
     SfuConfig,
-    SfuDataMessage,
-    SfuMigrateEvent,
     SfuParticipantQualityPreference,
-    SfuQualityPreference,
     SfuRoomInfo,
-    SfuSessionReplaced,
-    SfuStatus,
 } from "./SfuTypes";
 import { createSession, type Session, type SessionCreateOptions } from "./Session";
 import { createTelepresenceChannel } from "./MeshManager";
 import { defaultDeviceId } from "./SfuManager";
+import type { ApiClient } from "../apiClient";
+import { agentDid as readAgentDid } from "../agent/statusEntry";
+import { sfuStatusEntry } from "../runtime/sfuStatus";
 
 export class NeighbourhoodProxy {
     #client: NeighbourhoodClient
     #pID: string
-    #agentDid: string
+    #apiClient: ApiClient
     #sessions: Session[] = []
-    /** Cached SFU status — fetched once per proxy lifetime. */
-    #sfuStatusCache: SfuStatus | null = null
 
-    constructor(client: NeighbourhoodClient, pID: string, agentDid: string = "") {
+    constructor(client: NeighbourhoodClient, pID: string, apiClient: ApiClient) {
         this.#client = client
         this.#pID = pID
-        this.#agentDid = agentDid
+        this.#apiClient = apiClient
     }
 
     // ── Telepresence ────────────────────────────────────────────────────
@@ -95,8 +88,8 @@ export class NeighbourhoodProxy {
     }
 
     /** Register a handler for incoming telepresence signals. */
-    async addSignalHandler(handler: (payload: PerspectiveExpression) => void): Promise<void> {
-        await this.#client.addSignalHandler(this.#pID, handler)
+    addSignalHandler(handler: (payload: PerspectiveExpression) => void): void {
+        this.#client.addSignalHandler(this.#pID, handler)
     }
 
     /** Remove a previously registered signal handler. */
@@ -118,44 +111,36 @@ export class NeighbourhoodProxy {
     /**
      * Create a WebRTC media session.  Call `session.join(localStream)` to connect.
      *
-     * Fetches the local executor's SFU status (cached after the first
-     * call): with `topology: "auto"`, a session uses the SFU only when it
+     * Reads the caller's DID (`client.agent.status()`) and the local executor's SFU status
+     * (`client.runtime.sfuStatus()`) together; the client keeps both, so a later session
+     * reads them locally. With `topology: "auto"`, a session uses the SFU only when it
      * is public and hosts every member of the neighbourhood.
      */
     async createSession(roomName: string, options?: SessionCreateOptions): Promise<Session> {
-        // `perspective.getNeighbourhoodProxy()` builds the proxy without a DID; the session needs
-        // the caller's own, so ask the executor once.
-        if (!this.#agentDid) {
-            this.#agentDid = (await this.#client.callerDid()) ?? ""
-        }
-        if (!this.#agentDid) {
+        const [agentDid, sfuStatus] = await Promise.all([
+            readAgentDid(this.#apiClient),
+            // Non-fatal: a session works without the SFU status.
+            sfuStatusEntry(this.#apiClient).then(undefined, (): undefined => undefined),
+        ])
+        if (!agentDid) {
             throw new Error("Cannot create a call session: the executor reports no agent DID")
-        }
-        // Fetch SFU status once — reachability only changes at executor restart.
-        if (!this.#sfuStatusCache) {
-            try {
-                this.#sfuStatusCache = await this.#client.sfuStatus()
-            } catch {
-                // Non-fatal — session works without SFU advertisement.
-            }
         }
         const proxy = this
         const deviceId = options?.deviceId || defaultDeviceId()
         const session = createSession({
             api: this.#client,
             roomId: roomName,
-            agentDid: this.#agentDid,
+            agentDid,
             neighbourhoodUrl: options?.neighbourhoodUrl ?? "",
             topology: options?.topology ?? "auto",
             sfuConfig: options?.sfuConfig,
-            iceServers: options?.iceServers,
             deviceId,
-            localSfuStatus: this.#sfuStatusCache ?? undefined,
+            localSfuStatus: sfuStatus,
             sfuServesAllMembers: () => proxy.#client.sfuServesAllMembers(proxy.#pID),
             // Mesh needs a signalling channel and presence callbacks.
             // SFU ignores these — they remain unused when the resolved
             // topology selects the SFU path.
-            channel: createTelepresenceChannel(proxy, proxy.#agentDid, deviceId),
+            channel: createTelepresenceChannel(proxy, agentDid, deviceId),
             ownOnlineStatus: () => proxy.ownOnlineStatus(),
             setOnlineStatus: (status) => proxy.setOnlineStatusU(status),
             onlineAgents: () => proxy.onlineAgents(),
@@ -203,116 +188,6 @@ export class NeighbourhoodProxy {
 
     async sfuListRooms(): Promise<SfuRoomInfo[]> {
         return await this.#client.sfuListRooms()
-    }
-
-    /** Join from `deviceId`: a join from the same device replaces this agent's session there. */
-    async callJoin(
-        neighbourhoodUrl: string,
-        roomName: string,
-        sdpOffer: string,
-        deviceId: string,
-        sessionKey: string,
-    ): Promise<CallSessionInfo> {
-        return await this.#client.sfuCallJoin(neighbourhoodUrl, roomName, sdpOffer, deviceId, sessionKey)
-    }
-
-    /** Leave the session `participantId` (the join's). */
-    async callLeave(neighbourhoodUrl: string, roomName: string, participantId: string): Promise<boolean> {
-        return await this.#client.sfuCallLeave(neighbourhoodUrl, roomName, participantId)
-    }
-
-    async callSetQualityPreference(
-        neighbourhoodUrl: string,
-        roomName: string,
-        participantId: string,
-        preference: SfuQualityPreference,
-    ): Promise<boolean> {
-        return await this.#client.sfuCallSetQualityPreference(
-            neighbourhoodUrl,
-            roomName,
-            participantId,
-            preference,
-        )
-    }
-
-    async callAnswerServerOffer(
-        neighbourhoodUrl: string,
-        roomName: string,
-        participantId: string,
-        offerId: string,
-        sdpAnswer: string,
-    ): Promise<SfuAnswerResult> {
-        return await this.#client.sfuCallAnswerServerOffer(neighbourhoodUrl, roomName, participantId, offerId, sdpAnswer)
-    }
-
-    /**
-     * Subscribe to the executor's notices that a session of this agent was
-     * replaced by a later join from the same device. Returns an unsubscribe
-     * function.
-     */
-    subscribeSessionReplaced(callback: (event: SfuSessionReplaced) => void): () => void {
-        return this.#client.subscribeSfuSessionReplaced(callback)
-    }
-
-    /**
-     * Subscribe to server-pushed renegotiation offers for `targetDid`.
-     * Returns an unsubscribe function.  See
-     * `NeighbourhoodClient.subscribeSfuCallRenegotiationOffer` for the
-     * underlying mechanism.
-     */
-    subscribeCallRenegotiationOffer(
-        targetDid: string,
-        callback: (payload: SfuCallRenegotiationOffer) => void,
-    ): () => void {
-        return this.#client.subscribeSfuCallRenegotiationOffer(targetDid, callback)
-    }
-
-    /**
-     * Subscribe to cascade rebalance migration events for `targetDid`.
-     * Returns an unsubscribe function.
-     */
-    subscribeMigrateEvent(
-        targetDid: string,
-        callback: (event: SfuMigrateEvent) => void,
-    ): () => void {
-        return this.#client.subscribeSfuMigrateEvent(targetDid, callback)
-    }
-
-    // ── SFU trickle ICE ─────────────────────────────────────────────────
-
-    async addIceCandidate(
-        neighbourhoodUrl: string,
-        roomName: string,
-        participantId: string,
-        candidate: string,
-    ): Promise<boolean> {
-        return await this.#client.sfuAddIceCandidate(neighbourhoodUrl, roomName, participantId, candidate)
-    }
-
-    // ── SFU data channel relay ────────────────────────────────────────
-
-    async sendData(
-        neighbourhoodUrl: string,
-        roomName: string,
-        participantId: string,
-        channelLabel: string,
-        data: string,
-        binary: boolean = false,
-    ): Promise<boolean> {
-        return await this.#client.sfuSendData(
-            neighbourhoodUrl,
-            roomName,
-            participantId,
-            channelLabel,
-            data,
-            binary,
-        )
-    }
-
-    subscribeDataChannel(
-        callback: (message: SfuDataMessage) => void,
-    ): () => void {
-        return this.#client.subscribeSfuDataChannel(callback)
     }
 
     // ── SFU diagnostic / test-harness ──────────────────────────────────

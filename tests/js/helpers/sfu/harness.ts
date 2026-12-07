@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { InstrumentedClient } from "./client.js";
 import { startExecutor, waitForHealth, stopExecutor, sleep, ExecutorConfig } from "./executor.js";
 import { Scenario, ScenarioContext } from "./scenario.js";
+import { writePerfResults } from "./perf.js";
 import { getFreePort, registerPorts, deregisterPorts } from "../ports.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -35,10 +36,11 @@ function repoRoot(): string {
  * Every scenario gets its own run directory,
  * `<tmpdir>/ad4m-sfu-test-<id>-XXXXXX` (passed as `ctx.tmpDirBase`), and
  * its executor a port the OS hands out, so two runs on one host share
- * neither.  Executor and cascade-node logs go in the run directory.  It is
- * removed when the scenario passes or is skipped; on a failure the logs
- * stay there (data dirs are removed) for CI's `/tmp/ad4m-sfu-test-*`
- * artifact collection.
+ * neither.  Executor and cascade-node logs go in the run directory.  T21
+ * starts its own executors and writes one log per node into that same
+ * directory.  The directory is removed when the scenario passes or is
+ * skipped, unless `SFU_KEEP_LOGS` is set; on a failure the logs stay there
+ * (data dirs are removed) for CI's `/tmp/ad4m-sfu-test-*` artifact collection.
  */
 export function sfuScenario(
   scenario: Scenario,
@@ -121,7 +123,7 @@ export function sfuScenario(
       }
       if (port) deregisterPorts([port]);
       if (runDir && existsSync(runDir)) {
-        if (succeeded) {
+        if (succeeded && !process.env.SFU_KEEP_LOGS) {
           rmSync(runDir, { recursive: true, force: true });
         } else {
           console.warn(`[${scenario.id}] logs kept in ${runDir}`);
@@ -141,6 +143,11 @@ export function sfuScenario(
         executorPath,
       };
       const result = await scenario.run(ctx);
+      // Numbers for the nightly performance history (only when PERF_RESULTS_DIR is set).
+      writePerfResults(scenario.id, result);
+      // mocha's diff view can cut an assertion message to its first word ("FAILED"),
+      // so the reason goes to the log in full as well.
+      if (!result.passed) console.error(`[${scenario.id}] ${result.summary}`);
       expect(result.passed, result.summary).to.be.true;
     });
   });

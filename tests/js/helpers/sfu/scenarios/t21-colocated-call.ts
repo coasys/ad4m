@@ -47,6 +47,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ad4mClient, Perspective, type MeshParticipant, type Session } from "@coasys/ad4m";
+import { t21ExecutorLogPath } from "../executor-log.js";
 import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
 import { specPeerConnection, syntheticAudio } from "./t20-mesh-manager-lossy.js";
 import {
@@ -115,7 +116,7 @@ export const t21ColocatedCall: Scenario = {
       throw new Error(`T21: executor binary not found at ${executor}. Build it or set EXECUTOR_PATH.`);
     }
 
-    const env = await startEnvironment(diffSyncHash);
+    const env = await startEnvironment(diffSyncHash, ctx.tmpDirBase);
     try {
       // The media runs in a child, as in T20: `@roamhq/wrtc` occasionally
       // segfaults in its own native teardown, and in-process that would end
@@ -176,8 +177,10 @@ function checkPreparedLanguages(): string {
   return hash;
 }
 
-/** Two executors with Holochain, three managed users, two shared neighbourhoods. */
-async function startEnvironment(diffSyncHash: string): Promise<{
+/** Two executors with Holochain, three managed users, two shared neighbourhoods.
+ *  Each executor's stdout and stderr go to `executor-node<N>.log` under `runDir`
+ *  (the harness run directory the nightly job copies). */
+async function startEnvironment(diffSyncHash: string, runDir: string): Promise<{
   config: Omit<T21Config, "branch" | "room">;
   stop: () => Promise<void>;
 }> {
@@ -200,7 +203,21 @@ async function startEnvironment(diffSyncHash: string): Promise<{
       procs.push(await startExecutor(
         path.join(TST_TMP, "agents", `t21-node${n + 1}`), BOOTSTRAP_SEED,
         // Multi-user mode needs an admin credential.
-        port, hcAdmin, hcApp, false, "t21-admin", local.proxyUrl!, local.bootstrapUrl!,
+        port, hcAdmin, hcApp,
+        false,              // languageLanguageOnly
+        "t21-admin",
+        local.proxyUrl!,
+        local.bootstrapUrl!,
+        undefined,          // relayUrl
+        false,              // enableMcp
+        undefined,          // mcpPort
+        false,              // dynamicClassTools
+        true,               // runHolochain
+        true,               // sharedStores
+        {},                 // env
+        [],                 // initArgs
+        undefined,          // stdinFirstLine
+        t21ExecutorLogPath(runDir, n),
       ));
       const admin = new Ad4mClient(baseUrl(port), "t21-admin");
       await admin.agent.generate("passphrase");
@@ -309,7 +326,8 @@ async function joinWithAudio(user: CallUser, neighbourhoodUrl: string, room: str
     else count.unverified += 1;
     signals.set(link.author, count);
   };
-  await proxy.addSignalHandler(countSignal);
+  // createSession is a call on this client, so the signal subscription is on the wire ahead of it.
+  proxy.addSignalHandler(countSignal);
   const session = await proxy.createSession(room);
   const audio = syntheticAudio(toneHz);
   const call: Call = {

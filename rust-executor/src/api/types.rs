@@ -346,12 +346,15 @@ pub struct ExportRequest {
 }
 
 #[derive(Deserialize, TS)]
+#[ts(optional_fields)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ImportRequest {
     #[serde(rename = "type")]
     pub import_type: String,
     pub file_path: String,
+    // Required when `type` is "perspective": the perspective to load into.
+    pub perspective_uuid: Option<String>,
 }
 
 #[derive(Deserialize, TS)]
@@ -477,17 +480,6 @@ pub struct NotificationGrantRequest {
 
 // ── Commands / Subjects ──
 
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct ExecuteCommandsRequest {
-    pub commands: String,
-    pub expression: String,
-    pub parameters: Option<String>,
-    pub batch_id: Option<String>,
-}
-
 // ── Hosting ──
 
 // ── Verify Signature ──
@@ -569,15 +561,15 @@ pub struct RunInterpretationRequest {
     #[serde(default)]
     #[ts(optional, type = "any")]
     pub existing_scope: Option<crate::perspectives::model_query::types::Scope>,
-    /// Optional parent-scope target for newly minted instances: when set,
-    /// every base URI the pass CREATES is additionally linked as a child of
-    /// `mintScope.id` via the scope's predicate. Upserts of pre-existing
-    /// instances are NOT linked (would multi-parent unrelated graph state).
-    /// Must be the `Raw` variant of `Scope` (id + predicate). Same semantics
-    /// as `AutoProcessorConfig.mintScope`.
+    /// Parent-scope targets for newly minted instances: every base URI the
+    /// pass CREATES is additionally linked from each scope's `id` via that
+    /// scope's predicate, in the same commit as the record. Upserts of
+    /// pre-existing instances are NOT linked (would multi-parent unrelated
+    /// graph state). Every entry must be the `Raw` variant of `Scope` (id +
+    /// predicate). Same semantics as `AutoProcessorConfig.mintScopes`.
     #[serde(default)]
-    #[ts(optional, type = "any")]
-    pub mint_scope: Option<crate::perspectives::model_query::types::Scope>,
+    #[ts(optional, type = "any[]")]
+    pub mint_scopes: Vec<crate::perspectives::model_query::types::Scope>,
     /// Opt into live observability for this one-shot pass, under an id the
     /// **caller** chooses.
     ///
@@ -711,15 +703,6 @@ pub struct DiscardBatchRequest {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct SubscribeQueryRequest {
-    pub query: String,
-    /// Minted by the client, so it can end the subscription without the reply.
-    pub subscription_id: String,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct ResyncSubscriptionRequest {
     pub subscription_id: String,
 }
@@ -729,42 +712,6 @@ pub struct ResyncSubscriptionRequest {
 #[ts(export)]
 pub struct DisposeQueryRequest {
     pub subscription_id: String,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct CreateSubjectRequest {
-    pub subject_class: String,
-    pub expression_address: String,
-    pub initial_values: Option<String>,
-    pub batch_id: Option<String>,
-}
-
-/// Through an abstract class (#1435), dispatched to the record's own classes.
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct UpdateSubjectRequest {
-    pub subject_class: String,
-    pub expression_address: String,
-    /// A JSON object: property name → value.
-    pub values: String,
-    pub batch_id: Option<String>,
-}
-
-/// Runs the class's destructor; through an abstract class (#1435), that of
-/// each of the record's classes it reads.
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct RemoveSubjectRequest {
-    pub subject_class: String,
-    pub expression_address: String,
-    pub batch_id: Option<String>,
 }
 
 #[derive(Deserialize, TS)]

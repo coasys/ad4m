@@ -8,9 +8,11 @@ that module, files here can use the instance's private fields.
 |---|---|
 | `subscriptions.rs` | Live query subscriptions: delta updates, resync state (`perspective.resyncSubscription`), disposal per subscription or per connection |
 | `runner.rs` | `run_model_query`: the one path of every model query (call, subscription's first run, re-check); identical in-flight runs share one store run on a `RECHECK_SLOTS` slot. See `../AGENTS.md` |
+| `commit_pending_row.rs` | One queued pending-diff row, a batch of at most `MAX_COMMIT_BYTES` at a time: `send_pending_row` (to the link language) and `checkpoint_pending_row` (the row keeps only what is not sent yet). The queue loop (`commit_pending_diffs`) stays in the parent |
 | `local_agents.rs` | Registering this executor's owners with the link language (`peersSetLocal`), one registration at a time |
 | `expected_links.rs` | `commit_batch_if` (`commit_batch` delegates to it): a batch commits only if the links it expects (`expect_links`) still stand, checked and written under `persist_lock`; else `LinksChanged` and nothing is written. Also `has_batch` |
 | `batch_view.rs` | A batch's effective graph: `get_links_effective` (committed + staged additions − staged removals, one `EffectiveLink` per link identity with `committed`/`staged` presences kept apart — `addLinkExpression` can restage the stored expression verbatim — for the validated write core's reads inside a caller's batch) and `cancel_batch_addition` (drop staged additions — the removal of a link that exists only inside the batch; a committed copy's removal is `remove_link`'s) |
+| `write_barrier.rs` | `wait_for_write_in_progress`: a re-check of a key's or a log's links (`recheck_links_paged`, scopes `Signers` and `Logged`; not `CantCheck`) waits once for `persist_lock` before its first page, so a write that judged its links before the re-check's cause and has not committed yet (a long bulk import) is in the pages |
 
 Invariants: same lock order as the parent (`batch_store` → `persisted`); never hold
 `subscribed_queries` across an await that takes another instance lock.
