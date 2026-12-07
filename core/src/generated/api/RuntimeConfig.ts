@@ -6,8 +6,10 @@ import type { ConfigKeyInfo } from "./ConfigKeyInfo";
  */
 export type RuntimeConfig = { 
 /**
- * The file's keys and values: what the next start reads. The file holds no secret (a
- * secret is named by a `*_file` path), and a secret pasted into it is left out.
+ * The file's keys and values: what the next start reads. The file holds no secret of the
+ * executor's own (each is named by a `*_file` path), and one pasted into it is left out.
+ * A TURN `credential` or shared `secret` in `sfu_ice_servers` is included: only the operator
+ * reads this, and writing `sfu_ice_servers` back needs them.
  */
 values: Record<string, unknown>, 
 /**

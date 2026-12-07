@@ -52,6 +52,22 @@ pub fn choose_port(preferred: Option<u16>, avoid: &[u16]) -> std::io::Result<u16
     ))
 }
 
+/// A loopback port that nothing answers on, for a test child that must never
+/// become ready. The socket is bound and not listening: a connection to the
+/// port is refused, and no other test or process can take the port while the
+/// socket lives. A port from [`choose_port`] is free only until it is chosen:
+/// another test's server can listen on it, and a probe then sees the child as
+/// ready.
+#[cfg(test)]
+pub fn silent_port() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
+    socket
+        .bind("127.0.0.1:0".parse().expect("an address"))
+        .expect("bind a loopback port");
+    let port = socket.local_addr().expect("the bound address").port();
+    (socket, port)
+}
+
 /// How many restarts a child gets, and when they are given back.
 #[derive(Debug, Clone)]
 pub struct RestartBudget {
@@ -643,7 +659,7 @@ mod tests {
     #[tokio::test]
     async fn a_child_that_keeps_crashing_is_restarted_three_times_then_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let port = choose_port(None, &[]).unwrap();
+        let (_held, port) = silent_port();
         let supervised = Supervised::start(
             spec(dir.path(), "echo crashing; exit 3", port),
             fast(),
@@ -704,7 +720,7 @@ mod tests {
     #[tokio::test]
     async fn a_child_that_never_answers_is_restarted_after_the_start_timeout() {
         let dir = tempfile::tempdir().unwrap();
-        let port = choose_port(None, &[]).unwrap();
+        let (_held, port) = silent_port();
         let timing = Timing {
             start_timeout: Duration::from_millis(300),
             ..fast()
@@ -725,7 +741,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_supervised_stops_its_child_and_its_supervision() {
         let dir = tempfile::tempdir().unwrap();
-        let port = choose_port(None, &[]).unwrap();
+        let (_held, port) = silent_port();
         let supervised = Supervised::start(
             spec(dir.path(), "exec sleep 60", port),
             fast(),

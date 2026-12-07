@@ -46,6 +46,8 @@ import type {
  *  manager calls.  NeighbourhoodClient satisfies this directly —
  *  pass the client through without an adapter. */
 export interface SfuNeighbourhoodApi {
+    /** The call config (`sfu.getConfig`); the manager reads its ICE servers. */
+    sfuGetConfig(neighbourhoodUrl: string): Promise<SfuConfig>
     sfuCallJoin(
         neighbourhoodUrl: string,
         roomName: string,
@@ -169,12 +171,6 @@ export interface SfuCallEnded {
 
 export type SfuEventCallback = (...args: any[]) => void
 
-/** ICE server configuration for SFU peer connections. */
-export interface SfuIceConfig {
-    /** Used as given, before `sfuConfig.iceServers`. */
-    servers?: RTCIceServer[]
-}
-
 // ── Constants ─────────────────────────────────────────────────────
 
 /** The last answer a connection produced for a server offer. The executor
@@ -200,6 +196,11 @@ function isSocketFault(err: unknown): boolean {
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
     { urls: "stun:stun.l.google.com:19302" },
 ]
+
+/** A call config's ICE servers; public STUN when it has none. */
+function iceServersOf(config?: SfuConfig): RTCIceServer[] {
+    return config?.iceServers?.length ? config.iceServers : DEFAULT_ICE_SERVERS
+}
 
 /**
  * Where a browser profile keeps its device id. The prefix versions the
@@ -310,7 +311,10 @@ export class SfuManager {
     private sessionKey: string = randomId()
     private state: SfuCallState
     private callbacks: Map<SfuEvent, SfuEventCallback[]> = new Map()
+    /** The ICE servers of the newest config read: see `refreshIceServers`. */
     private iceServers: RTCIceServer[]
+    /** How long a connection waits for the executor's ICE servers before it goes on with those it has. */
+    private static readonly ICE_SERVERS_TIMEOUT_MS = 5_000
     /** When each rebuild of this call started, those within the last
      *  REBUILD_WINDOW_MS. ICE connecting does not clear it: a socket that
      *  flaps can rebuild a call whose ICE connects every time. */
@@ -428,7 +432,6 @@ export class SfuManager {
         roomId: string,
         agentDid: string,
         neighbourhoodUrl?: string,
-        iceConfig?: SfuIceConfig,
         sfuConfig?: SfuConfig,
         /** This device; unset, `defaultDeviceId()`. Apps outside a browser profile (Electron, tests) pass their own. */
         deviceId?: string,
@@ -448,21 +451,22 @@ export class SfuManager {
             peerConnection: null,
         }
 
-        // Resolution order for ICE servers:
-        //   1. iceConfig.servers — the app's (Session's `iceServers`)
-        //   2. sfuConfig.iceServers
-        //   3. DEFAULT_ICE_SERVERS — public STUN fallback
-        let servers: RTCIceServer[] = []
-        if (iceConfig?.servers && iceConfig.servers.length > 0) {
-            servers = iceConfig.servers
-        } else if (sfuConfig?.iceServers && sfuConfig.iceServers.length > 0) {
-            servers = sfuConfig.iceServers.map((s) => ({
-                urls: s.urls,
-                username: s.username,
-                credential: s.credential,
-            }))
-        }
-        this.iceServers = servers.length > 0 ? servers : DEFAULT_ICE_SERVERS
+        // Used only while no read of the executor's has answered.
+        this.iceServers = iceServersOf(sfuConfig)
+    }
+
+    /**
+     * Read the executor's ICE servers again. A TURN credential expires, and
+     * the relay refuses a new allocation with an expired one, so each new
+     * connection (a join, a rebuild) reads them first. An ICE restart keeps
+     * the connection's servers: if it cannot allocate, its timeout rebuilds
+     * the call, and the rebuild reads them. A read that fails or takes too
+     * long keeps the servers the call has: it never holds up a join.
+     */
+    private refreshIceServers(): Promise<void> {
+        return this.timeBoxed(async () => {
+            this.iceServers = iceServersOf(await this.neighbourhood.sfuGetConfig(this.neighbourhoodUrl))
+        }, SfuManager.ICE_SERVERS_TIMEOUT_MS)
     }
 
     /**
@@ -669,6 +673,9 @@ export class SfuManager {
             this.rebuilds = []
         }
         this.state.localStream = localStream
+
+        await this.refreshIceServers()
+        if (generation !== this.generation) return // left or replaced meanwhile
 
         const pc = new RTCPeerConnection({ iceServers: this.iceServers })
         this.state.peerConnection = pc
@@ -1042,8 +1049,8 @@ export class SfuManager {
         for (const unsubscribe of previous) unsubscribe?.()
     }
 
-    /** Run one bounded RPC wait — the resume's ask; after `withinMs` whoever
-     *  waits on it goes on without it. Never an SDP step: one given up on
+    /** Run one bounded RPC wait — the resume's ask, a read of the ICE servers;
+     *  after `withinMs` whoever waits on it goes on without it. Never an SDP step: one given up on
      *  would go on changing the connection. */
     private timeBoxed(step: () => Promise<void>, withinMs: number): Promise<void> {
         let timer: ReturnType<typeof setTimeout> | undefined
@@ -1053,7 +1060,7 @@ export class SfuManager {
                 resolve()
             }, withinMs)
         })
-        const run = step().catch((err) => console.warn("SFU: a server-offer step failed:", err))
+        const run = step().catch((err) => console.warn("SFU: an RPC step failed:", err))
         return Promise.race([run, timeout]).finally(() => clearTimeout(timer))
     }
 

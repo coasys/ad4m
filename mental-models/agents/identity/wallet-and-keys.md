@@ -33,11 +33,11 @@ Life of the local keystore:
 | Cipher | XChaCha20-Poly1305, fresh nonce per write |
 | File write | atomic (`write_json_atomically`) |
 
-When a local agent's device key ends (`identity.unlinkSelf`, or its `unlink` or `revoke` in the log that the agent speaks for), the executor deletes its secret and keeps its public key under the retired name (`destroy_retired_key`).
+When a local agent's device key ends (`identity.unlinkSelf`, or the log that the agent speaks for shows the key unlinked or revoked), the executor deletes its secret and keeps its public key under the retired name (`destroy_retired_key`).
 
 DID documents leave the wallet with public keys only (`DID_DOCUMENT_CONFIG`). `AgentService::load` strips any private key it finds in `agent.json`.
 
-A locked wallet makes `Session::open` fail with `AuthError::Locked` for every token except the admin credential. The WebSocket closes with 1013; HTTP answers 503 ([Sessions](../access/sessions.md)).
+A locked wallet makes `Session::open` fail with `AuthError::Locked` for every token that reaches the wallet check except the admin credential and the custody credential. An empty token never reaches it ([Sessions](../access/sessions.md)). The WebSocket closes with 1013; HTTP answers 503 ([Sessions](../access/sessions.md)).
 
 </details>
 

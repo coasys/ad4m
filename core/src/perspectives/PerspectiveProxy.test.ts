@@ -1,4 +1,6 @@
 import { PerspectiveProxy } from './PerspectiveProxy';
+import { PerspectiveClient } from './PerspectiveClient';
+import { Mirror } from '../mirror/Mirror';
 import { Link, LinkExpression } from '../links/Links';
 import { LinkQuery } from './LinkQuery';
 import { Literal } from '../Literal';
@@ -15,23 +17,25 @@ function createProxy(client: any): PerspectiveProxy {
 describe('perspective.liveSparql', () => {
   function liveClient(subscribe: jest.Mock) {
     const reconnects = new Set<() => void>();
-    const client = {
+    // The real client over a bare mirror: it opens and shares live queries; its calls are the fakes below.
+    const client = Object.assign(new PerspectiveClient('http://localhost:0', undefined, { mirror: new Mirror(() => '', () => {}, () => null) } as any), {
       subscribe,
-      onQueryUpdate: () => () => {},
+      onQueryUpdate: (_cb: any) => () => {},
       onReconnect: (cb: () => void) => { reconnects.add(cb); return () => reconnects.delete(cb); },
       disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    } as any;
+    }) as any;
     return { client, reconnects };
   }
 
   it('opens through perspective.subscribe and resolves `first` with the rows, marked initial', async () => {
     const { client } = liveClient(jest.fn().mockResolvedValue({ subscriptionId: 'sub-1', result: [{ s: 'a' }], revision: 0 }));
-    const live = createProxy(client).liveSparql('SELECT * WHERE { ?s ?p ?o }');
+    const live = createProxy(client).liveSparql('SELECT * WHERE { ?s ?p ?o }', { keepAliveMs: 0 });
     await expect(live.first).resolves.toEqual([{ s: 'a' }]);
     expect(live.getSnapshot()).toMatchObject({ status: 'ready', data: [{ s: 'a' }], initial: true });
     expect(client.subscribe).toHaveBeenCalledWith(
       'test-uuid', { sparql: 'SELECT * WHERE { ?s ?p ?o }' }, { signal: expect.any(AbortSignal), timeoutMs: undefined });
     live.dispose();
+    await new Promise(r => setTimeout(r, 10));
     expect(client.disposeQuerySubscription).toHaveBeenCalledWith('test-uuid', 'sub-1');
   });
 
@@ -246,6 +250,69 @@ describe('PerspectiveProxy.interpretationOverlays coalescing', () => {
     resolvers[1]([]);
     expect(await after).toEqual([]);
     expect(await joiner).toEqual([]);
+  });
+
+  describe('scope', () => {
+    const parentA = { id: 'soa://parent-a', predicate: 'ad4m://has_child' };
+    const parentB = { id: 'soa://parent-b', predicate: 'ad4m://has_child' };
+
+    function deferredClient() {
+      const resolvers: Array<(v: any) => void> = [];
+      const client: any = {
+        interpretationOverlays: jest.fn(() => new Promise(r => { resolvers.push(r); })),
+      };
+      return { client, resolvers };
+    }
+
+    it('passes the scope to the client, and none when omitted', async () => {
+      const client: any = { interpretationOverlays: jest.fn(async () => overlayA) };
+      const proxy = createProxy(client);
+      await proxy.interpretationOverlays(parentA);
+      await proxy.interpretationOverlays();
+      expect(client.interpretationOverlays).toHaveBeenNthCalledWith(1, 'test-uuid', parentA);
+      expect(client.interpretationOverlays).toHaveBeenNthCalledWith(2, 'test-uuid', undefined);
+    });
+
+    it('sends one request per scope: different scopes, and a scoped and an unscoped call, do not share', async () => {
+      const { client, resolvers } = deferredClient();
+      const proxy = createProxy(client);
+      const a = proxy.interpretationOverlays(parentA);
+      const b = proxy.interpretationOverlays(parentB);
+      const all = proxy.interpretationOverlays();
+      expect(resolvers.length).toBe(3);
+      resolvers[0](overlayA);
+      resolvers[1](overlayB);
+      resolvers[2]([...overlayA, ...overlayB]);
+      expect(await a).toEqual(overlayA);
+      expect(await b).toEqual(overlayB);
+      expect(await all).toHaveLength(2);
+    });
+
+    it('shares one request between concurrent calls with the same scope', async () => {
+      const { client, resolvers } = deferredClient();
+      const proxy = createProxy(client);
+      const first = proxy.interpretationOverlays(parentA);
+      const second = proxy.interpretationOverlays({ ...parentA });
+      expect(resolvers.length).toBe(1);
+      resolvers[0](overlayA);
+      expect(await first).toEqual(overlayA);
+      expect(await second).toEqual(overlayA);
+      expect(client.interpretationOverlays).toHaveBeenCalledTimes(1);
+    });
+
+    it('a read after acceptInterpretation does not join an older scoped request', async () => {
+      const { client, resolvers } = deferredClient();
+      client.acceptInterpretation = jest.fn(async () => true);
+      const proxy = createProxy(client);
+      const before = proxy.interpretationOverlays(parentA);
+      await proxy.acceptInterpretation('a');
+      const after = proxy.interpretationOverlays(parentA);
+      expect(resolvers.length).toBe(2);
+      resolvers[0](overlayA);
+      resolvers[1]([]);
+      expect(await before).toEqual(overlayA);
+      expect(await after).toEqual([]);
+    });
   });
 });
 

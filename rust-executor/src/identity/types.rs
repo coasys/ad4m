@@ -1,4 +1,5 @@
-//! The `identity.*` RPC contracts and the `identity-fork` event.
+//! The `identity.*` RPC contracts and the `identity-fork`, `link-ticket` and `inbox-message`
+//! events.
 //!
 //! The agent language speaks `ad4m_ldk::identity`'s wire types; these mirror the ones an RPC
 //! method carries, with `ts_rs` for the SDK, and serialise to the same JSON (camelCase,
@@ -115,6 +116,32 @@ pub struct LogParams {
     #[ts(optional)]
     #[serde(default)]
     pub fresh: Option<bool>,
+}
+
+/// `identity.keyOwner` params.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyOwnerParams {
+    /// An Ed25519 multikey (`z6Mk…`): a device key or a master key.
+    pub key: String,
+}
+
+/// `identity.keyOwner`: the identity whose log lists a key, by the store's key index. A hint
+/// only: a caller reads the named log and checks the key there.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyOwner {
+    /// The owner's `did:scid:coasys:1:…`.
+    pub did: String,
+    /// The key's id in that log (`m0`, `d3`).
+    pub key_id: String,
+    /// The seq of the event that added it.
+    #[ts(type = "number")]
+    pub added: u64,
+    /// The seq of the revoke that ended it, the rotate that replaced it (a master key), or the
+    /// event that ended the log. `None` for a key that was only unlinked.
+    #[ts(type = "number | null")]
+    pub revoked: Option<u64>,
 }
 
 /// `identity.resetLog` params.
@@ -301,6 +328,18 @@ pub struct ClaimOfferParams {
     #[ts(optional)]
     #[serde(default)]
     pub hint: Option<String>,
+    /// The claim says this device may keep the master key: only the custody service of an
+    /// executor started with `--custody-channel` (the desktop app's) may say so, with `enc`.
+    /// Default `false`.
+    #[ts(optional)]
+    #[serde(default)]
+    pub can_keep_master: Option<bool>,
+    /// The custody service's own X25519 key (`z6LS…`): the claim carries it as `encKey`, so the
+    /// log lists it and a master key is sealed to it, never to a key this executor opens.
+    /// Required with `canKeepMaster: true` (`no-custody-enc`), refused without it.
+    #[ts(optional)]
+    #[serde(default)]
+    pub enc: Option<String>,
 }
 
 /// An executor's device keys from its one wallet key: the `did:key` it signs with, and the
@@ -324,6 +363,10 @@ pub struct ClaimOfferResult {
     pub kind: OfferKind,
     #[ts(type = "number")]
     pub expires: u64,
+    /// The claim would make its identity this executor's operator (a desktop app's first run:
+    /// `--custody-channel`, no operator record): it binds only after `identity.acceptJoin`.
+    /// Until then `identity.joinStatus` answers `awaiting-accept`, even once the offer is spent.
+    pub needs_accept: bool,
 }
 
 /// `identity.joinStatus` params.
@@ -333,8 +376,47 @@ pub struct JoinStatusParams {
     pub offer_id: String,
 }
 
-/// `identity.joinStatus`: the offer's state for this executor's key. On `spent` the log lists
-/// the key and the agent speaks for `did`.
+/// `identity.acceptJoin` params: the offer of the claim to accept.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptJoinParams {
+    pub offer_id: String,
+}
+
+/// `identity.acceptJoin`: the claim is accepted; the next `identity.joinStatus` that reads
+/// `spent` binds the main agent and records the operator. One claim is accepted at a time:
+/// 409 `another-accepted` (the message names its offer) while an accepted claim's offer has
+/// not ended at the store, also when the store cannot answer; `identity.cancelJoin` of that
+/// claim lifts it. 409 `already-joined` when the main agent speaks for another identity than
+/// the accepted claim's, through a held claim of the same read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinAccepted {
+    #[ts(type = "true")]
+    pub accepted: bool,
+}
+
+/// `identity.cancelJoin` params: the offer of the claim to cancel.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelJoinParams {
+    pub offer_id: String,
+}
+
+/// `identity.cancelJoin`: the claim never binds, even if the holder confirms it later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinCancelled {
+    #[ts(type = "true")]
+    pub cancelled: bool,
+}
+
+/// `identity.joinStatus`: the claim's state for this executor's key. The store's offer
+/// states (`open`, `claimed`, `spent`, `expired`, `cancelled`, `contested`, `superseded`),
+/// and two of this executor's: `awaiting-accept` while a claim that needs accept
+/// (`ClaimOfferResult.needsAccept`) is claimed or spent and not yet accepted (nothing is
+/// bound), and `cancelled` once `identity.cancelJoin` cancelled the claim (it never binds).
+/// On `spent` the log lists the key and the agent speaks for `did`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct JoinStatus {
@@ -355,7 +437,8 @@ pub struct BotView {
 }
 
 /// One device key of the identity, from its log. Names, places and the master-key holders
-/// will come from the private record, which the executor does not have yet.
+/// are in the private record, which only an app opens (the executor never does): the app
+/// joins its entries to these by `keyId`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceView {
@@ -372,6 +455,416 @@ pub struct DeviceView {
     pub unlinked_seq: Option<u64>,
     /// The key is this agent's device key.
     pub this_device: bool,
+}
+
+/// `identity.prepareDevice`: this executor's device string (`coasys:device:1:…`), shown as a QR
+/// code, and the keys it holds; the executor reads its pre-join inbox until `expires`. `enc` is
+/// the string's: the wallet's X25519 key, which opens the pre-join ticket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedDevice {
+    pub sign: String,
+    pub enc: String,
+    pub device: String,
+    #[ts(type = "number")]
+    pub expires: u64,
+}
+
+/// `identity.prepareDevice` params.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareDeviceParams {
+    /// The custody service's own X25519 key (custody channel only). With it a ticket's claim
+    /// says `canKeepMaster: true` and carries this key; without it the claim says `false` and
+    /// carries the wallet's X25519 key.
+    #[ts(optional)]
+    #[serde(default)]
+    pub enc: Option<String>,
+}
+
+/// `identity.endPrepared` params: the device string `identity.prepareDevice` answered.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EndPreparedParams {
+    pub device: String,
+}
+
+/// `identity.endPrepared`: how a device string's link ended. `ended`: its pre-join read is over
+/// and no claim it made binds this executor; `cancelled` names those claims' offers (none when no
+/// ticket was taken). The cancel is local: the store may still accept the holder's confirmation.
+/// `already-joined`: a claim it made already bound the main agent to `did`, which a cancel does
+/// not undo. Every later call answers the same while the executor keeps the device string
+/// (`PREPARED_KEPT_S` past its expiry, at most `PREPARED_KEPT` of them); then `not-found`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum PreparedEnded {
+    Ended {
+        cancelled: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    AlreadyJoined {
+        offer_id: String,
+        did: String,
+    },
+}
+
+/// An inbox's address: before the device joins `{pre}`, after it `{scid, keyId}`; one that
+/// names fields of both is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum InboxAddress {
+    Pre {
+        pre: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Joined {
+        scid: String,
+        key_id: String,
+    },
+}
+
+/// The bound offer a pre-join write is for. It carries no `r`: `r` is the secret the device
+/// string shares with the holder that scanned it, and never reaches the store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InboxBind {
+    pub scid: String,
+    pub offer_id: String,
+    pub sign: String,
+}
+
+/// `identity.inboxPut` params: a sealed message and the master-signed request of the write
+/// (with `bind` for a pre-join address).
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxPutParams {
+    pub address: InboxAddress,
+    pub sealed: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub bind: Option<InboxBind>,
+    /// Seconds the message lives. The store caps it at the message's normal life, which it
+    /// also is without `ttl`: pre-join, until the offer expires; joined, 30 days. The executor
+    /// adds none, so the sender of a master key sets 86400 (`InboxBody::ttl_s`): the device
+    /// refuses an older one, and without `ttl` the store keeps the sealed key for 30 days.
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub ttl: Option<u64>,
+    pub request: SignedRequest,
+}
+
+/// `identity.inboxPut`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxStored {
+    pub id: String,
+    #[ts(type = "number")]
+    pub expires: u64,
+}
+
+/// One message waiting in this executor's joined inbox (`identity.inbox`): its id and times,
+/// never its body or its type (the executor opens no joined message).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxEntry {
+    pub id: String,
+    #[ts(type = "number")]
+    pub stored_at: u64,
+    #[ts(type = "number")]
+    pub expires: u64,
+}
+
+/// `identity.inboxSealed`: one joined message of the main agent, as the store keeps it. The
+/// custody channel's call: the executor does not open it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedInboxMessage {
+    pub id: String,
+    /// base64url HPKE text, sealed to the enc key the log lists for this device key.
+    pub sealed: String,
+    /// The address the seal's `info` binds: `{scid, keyId}`.
+    pub scid: String,
+    pub key_id: String,
+    #[ts(type = "number")]
+    pub stored_at: u64,
+    #[ts(type = "number")]
+    pub expires: u64,
+}
+
+/// `identity.inboxAck` params.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxAckParams {
+    pub id: String,
+}
+
+/// The private details record as the store keeps it: the executor passes it and never
+/// opens it. Its writer signs the envelope (`signer`, `sig`), and a recovery key counts only
+/// with the current master's attestation (`ad4m_identity_core::record`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedRecord {
+    #[ts(type = "number")]
+    pub version: u64,
+    /// Key id or `"recovery"` → the record key sealed to that reader.
+    pub wrapped: std::collections::BTreeMap<String, String>,
+    /// sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds
+    /// another key.
+    pub key_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recovery_key: Option<String>,
+    /// The current master's attestation of `recovery_key`; present exactly when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recovery_attestation: Option<RecoveryAttestation>,
+    pub nonce: String,
+    pub ciphertext: String,
+    /// The writer's key id: a device key (`"d3"`) or the current master (`"m0"`).
+    pub signer: String,
+    /// That key's signature over the envelope, base58btc (`z…`).
+    pub sig: String,
+}
+
+/// A master key's attestation that a record's `recoveryKey` is the identity's recovery key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryAttestation {
+    /// The master key's id (`"m0"`).
+    pub key_id: String,
+    /// The master's counter for its attestations: a reader refuses a lower one than it has
+    /// seen.
+    #[ts(type = "number")]
+    pub n: u64,
+    /// base58btc (`z…`).
+    pub sig: String,
+}
+
+/// `identity.record` params: a request signed by a key of the identity, or none for one
+/// signed with this agent's device key.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request: Option<SignedRequest>,
+}
+
+/// `identity.recordPut` params.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordPutParams {
+    pub record: SealedRecord,
+    #[serde(default)]
+    #[ts(optional)]
+    pub request: Option<SignedRequest>,
+}
+
+/// The store's word that it accepted a record write: its head key (`store`, a did:key) over
+/// `{scid, version, envelope, seq, kelHash, time, store}` (domain `coasys:record-receipt`).
+/// `envelope` is the sha2-256 multihash of the signed envelope (with `sig`), `seq` and
+/// `kelHash` the log's head the write was checked against and `time` the store's clock then: a
+/// reader checks that its log holds `kelHash` at `seq`, checks the record's writer there, and
+/// refuses one revoked with `since` at or before `time`
+/// (`ad4m_identity_core::record::open_record`). The executor passes it unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordReceipt {
+    pub scid: String,
+    #[ts(type = "number")]
+    pub version: u64,
+    /// sha2-256 multihash of the signed envelope, base58btc.
+    pub envelope: String,
+    #[ts(type = "number")]
+    pub seq: u64,
+    /// sha2-256 multihash of the log's event at `seq`, base58btc.
+    pub kel_hash: String,
+    /// The store's clock when it accepted the write, in seconds: a reader refuses a writer
+    /// revoked with a `since` at or before it.
+    #[ts(type = "number")]
+    pub time: u64,
+    /// did:key of the store.
+    pub store: String,
+    /// The store's signature, base58btc (`z…`).
+    pub sig: String,
+}
+
+/// `identity.record`: the sealed record with the store's receipt for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredRecord {
+    pub record: SealedRecord,
+    pub receipt: RecordReceipt,
+}
+
+/// `identity.recordPut`: the version written, the signature of the stored envelope and the
+/// store's receipt for it. With `sig` the writer of an envelope the executor signed has the
+/// stored envelope, so it can check the receipt against it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordStored {
+    #[ts(type = "number")]
+    pub version: u64,
+    /// The signed envelope's `sig`: the device key's for an envelope sent with none, else
+    /// the one sent.
+    pub sig: String,
+    pub receipt: RecordReceipt,
+}
+
+/// `identity.signHolderFact` params: the index of the master key this device keeps (without it
+/// the device keeps none), and the fact's counter.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SignHolderFactParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub master_index: Option<u32>,
+    /// Higher than the `n` of every earlier fact of this device: a reader refuses a lower one
+    /// than it has seen. The caller, which reads the record, picks it.
+    #[ts(type = "number")]
+    pub n: u64,
+}
+
+/// `identity.signHolderFact`: this device's word on whether it keeps the master key, for its
+/// entry of the private record (`ad4m_identity_core::record::HolderFact`, domain
+/// `coasys:holder-fact`). Signed for the custody channel only, by the device key alone: a fact
+/// that names a master counts in the record once the app that keeps that master adds
+/// `masterSig`, its signature over the same bytes (the executor has no master key).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HolderFact {
+    pub scid: String,
+    /// This device's key id in the log (`d3`).
+    pub key_id: String,
+    pub holds_master: bool,
+    /// The index of the master key kept; absent when `holdsMaster` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub master_index: Option<u32>,
+    /// The counter of this device's facts, as the caller passed it.
+    #[ts(type = "number")]
+    pub n: u64,
+    /// The device key's signature, base58btc (`z…`).
+    pub sig: String,
+}
+
+/// `identity.unwrapRecordKey` params: this executor's entry of a record's `wrapped`.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct UnwrapRecordKeyParams {
+    pub wrapped: String,
+}
+
+/// `identity.unwrapRecordKey`: the record key of one version of the private record, for the
+/// app on this machine that opens the record. Wiped when dropped; `Debug` without the key.
+#[derive(PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordKey {
+    /// 32 bytes, base58btc.
+    pub key: String,
+}
+
+impl Drop for RecordKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
+}
+
+impl std::fmt::Debug for RecordKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordKey").finish_non_exhaustive()
+    }
+}
+
+/// What a device asks in the request box.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum DeviceRequestBody {
+    /// A device whose master key no longer counts asks for the current one.
+    SendMaster {},
+    /// An app without the master key asks one with it to sign a revocation.
+    #[serde(rename_all = "camelCase")]
+    ConfirmRevoke { key_ids: Vec<String>, rotate: bool },
+}
+
+/// `identity.postRequest` params. `expires` defaults to the longest a request lives. Only a
+/// device key posts (the store refuses a master key), so the agent's device key signs it.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PostRequestParams {
+    pub body: DeviceRequestBody,
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub expires: Option<u64>,
+}
+
+/// `identity.postRequest`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestPosted {
+    pub id: String,
+}
+
+/// `identity.requests` params.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestsParams {
+    /// Unix seconds: only requests made since then.
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub since: Option<u64>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub request: Option<SignedRequest>,
+}
+
+/// One request of the box; `signed` is the poster's own signed request, so a reader checks
+/// the poster without trusting the store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRequest {
+    pub id: String,
+    pub body: DeviceRequestBody,
+    /// The posting device key's id.
+    pub by: String,
+    #[ts(type = "number")]
+    pub created: u64,
+    #[ts(type = "number")]
+    pub expires: u64,
+    pub signed: SignedRequest,
+}
+
+/// `identity.deleteRequest` params.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteRequestParams {
+    pub id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub request: Option<SignedRequest>,
+}
+
+/// `link-ticket`: a holder sent this executor an offer bound to its key (`identity.prepareDevice`)
+/// and the executor claimed it; the device shows the identity and the claim's match code,
+/// which the holder shows too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkTicketEvent {
+    /// The device string (`identity.prepareDevice`) whose pre-join inbox held the ticket.
+    pub device: String,
+    pub did: String,
+    pub offer_id: String,
+    pub match_code: String,
+    /// The claim binds only after `identity.acceptJoin` (as `ClaimOfferResult.needsAccept`).
+    pub needs_accept: bool,
+}
+
+/// `inbox-message`: a message waits in this executor's joined inbox; the custody service reads
+/// it with `identity.inboxSealed` and opens it itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxMessageEvent {
+    pub id: String,
 }
 
 /// `identity-fork`: the cache found two different valid events at one seq of a log. It kept its
@@ -585,6 +1078,216 @@ pub struct DidBotScope {
     pub can: Vec<String>,
     #[ts(type = "number")]
     pub expires: u64,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Key sessions (`user.sessionChallenge`, `user.loginWithKey`, `user.renewSession`, ...)
+// ---------------------------------------------------------------------------------------------
+
+/// What a key statement asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyPurpose {
+    /// A new session.
+    Login,
+    /// One more hour for the session's grant that `grant` names.
+    Renew,
+}
+
+/// The app a key statement is signed for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SessionClient {
+    /// A native app that signed with its own device key (a desktop or phone shell).
+    Native,
+    /// A web page that signed through the auth domain. Not accepted yet: a web login answers a
+    /// one-time code, which this executor does not issue.
+    Web { origin: String },
+}
+
+/// A statement a device key signs to log in to one executor, or to renew a session there. The
+/// signed bytes are `signing_bytes("coasys:session", statement)`: JCS of the statement (absent
+/// optional fields left out, never `null`), with `"domain": "coasys:session"` added.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeyStatement {
+    /// `1`.
+    pub v: u8,
+    pub purpose: KeyPurpose,
+    /// The identity the key belongs to: `did:scid:coasys:1:…`.
+    pub scid: String,
+    /// The signing device key, a multikey (`z6Mk…`).
+    pub key: String,
+    /// The executor's DID, from `user.sessionChallenge`.
+    pub executor: String,
+    /// The origin the client dialed, `scheme://host[:port]` (e.g. `https://ad4m.example.org`):
+    /// chosen by the client, never taken from the server's answers. The executor accepts the
+    /// statement only when this is one of its configured `public_origins`, or, with none
+    /// configured, one of its own loopback origins (`http://127.0.0.1:<port>`,
+    /// `http://localhost:<port>`, `http://[::1]:<port>`) — and only on a loopback-only
+    /// listener, since a network listener without `public_origins` accepts none; so a
+    /// server that relays the
+    /// statement to another executor gets a refusal. Compared after normalising: `ws`/`wss`
+    /// read as `http`/`https`, the host lowercase, a default port left out.
+    pub audience: String,
+    /// The challenge from `user.sessionChallenge`.
+    pub challenge: String,
+    pub client: SessionClient,
+    /// PKCE for a web login; a native statement carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub code_challenge: Option<String>,
+    /// The grant id a `renew` statement renews; a `login` statement carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub grant: Option<String>,
+    /// Unix seconds; within 120 s of the executor's clock.
+    #[ts(type = "number")]
+    pub issued_at: u64,
+}
+
+/// A key statement with its signature (multibase base58btc, as a proof value).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedKeyStatement {
+    pub statement: KeyStatement,
+    pub sig: String,
+}
+
+/// `user.sessionChallenge`: a one-use challenge for a key statement, and the executor's DID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionChallenge {
+    /// 32 random bytes, base64url without padding.
+    pub challenge: String,
+    /// The audience a statement names: the DID of the executor's token signing key.
+    pub executor: String,
+    /// Unix seconds by the executor's clock; a statement's `issuedAt` may follow it.
+    #[ts(type = "number")]
+    pub expires_at: u64,
+}
+
+/// `user.loginWithKey` params.
+#[derive(Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginWithKeyParams {
+    pub proof: SignedKeyStatement,
+    /// The app the session is for: its name and the capabilities it asks for. The operator
+    /// role holds every capability whatever it asks.
+    pub app: crate::types::AuthInfoInput,
+}
+
+/// The role of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionRole {
+    /// The operator: the admin credential, the loopback caller, or a key login of the operator
+    /// record's identity.
+    Operator,
+    /// A session on a managed agent.
+    Tenant,
+    /// A grant on the main agent.
+    App,
+    /// The custody service: the custody credential on a loopback listener.
+    Custody,
+    Anonymous,
+}
+
+/// `user.loginWithKey`: the session a key login opened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct KeySessionResult {
+    pub token: String,
+    #[ts(type = "number")]
+    pub expires_at: u64,
+    pub grant_id: String,
+    pub role: SessionRole,
+    /// The DID of the agent the session acts as.
+    pub did: String,
+    /// The identity that logged in.
+    pub scid: String,
+}
+
+/// `user.renewSession` params: a `renew` statement naming the caller's grant.
+#[derive(Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RenewSessionParams {
+    pub proof: SignedKeyStatement,
+}
+
+/// `user.renewSession`: a token for the same grant (the same id), and its new expiry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RenewedSession {
+    pub token: String,
+    #[ts(type = "number")]
+    pub expires_at: u64,
+}
+
+/// `user.currentSession`: the caller's own session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    pub role: SessionRole,
+    /// The DID of the agent the session acts as.
+    pub did: Option<String>,
+    /// The identity of a key login.
+    pub scid: Option<String>,
+    /// The key id of a key login's device key in its log.
+    pub key_id: Option<String>,
+    pub grant_id: Option<String>,
+    #[ts(type = "number | null")]
+    pub expires_at: Option<u64>,
+    /// `credential`, `loopback`, `key` or `custody`, for the operator.
+    pub operator_source: Option<String>,
+}
+
+/// `user.endAllSessions` params.
+#[derive(Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EndAllSessionsParams {
+    /// Keep the caller's own grant.
+    pub keep_current: bool,
+    /// End only grants made before this (Unix seconds).
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub before: Option<u64>,
+}
+
+/// `user.endAllSessions`: how many active grants ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EndedSessions {
+    pub ended: u32,
+}
+
+/// A key statement for the executor's own device key to sign: `scid` and `key` are the main
+/// agent's identity and device key, which the executor fills in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnsignedKeyStatement {
+    pub v: u8,
+    pub purpose: KeyPurpose,
+    pub executor: String,
+    /// The origin the client dialed (see [`KeyStatement::audience`]), signed as given.
+    pub audience: String,
+    pub challenge: String,
+    pub client: SessionClient,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub code_challenge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub grant: Option<String>,
+    #[ts(type = "number")]
+    pub issued_at: u64,
+}
+
+/// `agent.signSessionStatement` params.
+#[derive(Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SignSessionStatementParams {
+    pub statement: UnsignedKeyStatement,
 }
 
 #[cfg(test)]

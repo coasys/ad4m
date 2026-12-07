@@ -10,6 +10,7 @@ import type { AISessionSendParams } from "./AISessionSendParams";
 import type { AISessionSendStarted } from "./AISessionSendStarted";
 import type { AISessionUpdateRequest } from "./AISessionUpdateRequest";
 import type { AITask } from "./AITask";
+import type { AcceptJoinParams } from "./AcceptJoinParams";
 import type { AddAgentInfosRequest } from "./AddAgentInfosRequest";
 import type { Agent } from "./Agent";
 import type { AgentAddEntanglementProofsParams } from "./AgentAddEntanglementProofsParams";
@@ -39,6 +40,7 @@ import type { AiUpstreamModelParams } from "./AiUpstreamModelParams";
 import type { ApplyTemplateRequest } from "./ApplyTemplateRequest";
 import type { Apps } from "./Apps";
 import type { CallSessionInfo } from "./CallSessionInfo";
+import type { CancelJoinParams } from "./CancelJoinParams";
 import type { ClaimOfferParams } from "./ClaimOfferParams";
 import type { ClaimOfferResult } from "./ClaimOfferResult";
 import type { ComputeLogEntry } from "./ComputeLogEntry";
@@ -48,12 +50,17 @@ import type { CreatePerspectiveRequest } from "./CreatePerspectiveRequest";
 import type { CreateUserRequest } from "./CreateUserRequest";
 import type { DecoratedLinkExpression } from "./DecoratedLinkExpression";
 import type { DecoratedPerspective } from "./DecoratedPerspective";
+import type { DeleteRequestParams } from "./DeleteRequestParams";
 import type { DetectedEndpoint } from "./DetectedEndpoint";
 import type { DeviceKeys } from "./DeviceKeys";
+import type { DeviceRequest } from "./DeviceRequest";
 import type { DeviceView } from "./DeviceView";
 import type { DidResolutionResult } from "./DidResolutionResult";
 import type { DiscoveredModel } from "./DiscoveredModel";
 import type { EmbedRequest } from "./EmbedRequest";
+import type { EndAllSessionsParams } from "./EndAllSessionsParams";
+import type { EndPreparedParams } from "./EndPreparedParams";
+import type { EndedSessions } from "./EndedSessions";
 import type { EntanglementProof } from "./EntanglementProof";
 import type { EntanglementProofPreflightRequest } from "./EntanglementProofPreflightRequest";
 import type { EntanglementProofsWrapper } from "./EntanglementProofsWrapper";
@@ -70,6 +77,7 @@ import type { FlowStateEntry } from "./FlowStateEntry";
 import type { FriendsListRequest } from "./FriendsListRequest";
 import type { GenerateAgentRequest } from "./GenerateAgentRequest";
 import type { GenerateJwtRequest } from "./GenerateJwtRequest";
+import type { HolderFact } from "./HolderFact";
 import type { HostRate } from "./HostRate";
 import type { HostingInfoResult } from "./HostingInfoResult";
 import type { HostingRequestPaymentResult } from "./HostingRequestPaymentResult";
@@ -78,11 +86,21 @@ import type { IdentityLog } from "./IdentityLog";
 import type { IdentityStatus } from "./IdentityStatus";
 import type { ImportAgentRequest } from "./ImportAgentRequest";
 import type { ImportRequest } from "./ImportRequest";
+import type { InboxAckParams } from "./InboxAckParams";
+import type { InboxEntry } from "./InboxEntry";
+import type { InboxPutParams } from "./InboxPutParams";
+import type { InboxStored } from "./InboxStored";
 import type { InteractionMeta } from "./InteractionMeta";
+import type { InterpretationOverlaysParams } from "./InterpretationOverlaysParams";
+import type { JoinAccepted } from "./JoinAccepted";
+import type { JoinCancelled } from "./JoinCancelled";
 import type { JoinNeighbourhoodRequest } from "./JoinNeighbourhoodRequest";
 import type { JoinStatus } from "./JoinStatus";
 import type { JoinStatusParams } from "./JoinStatusParams";
 import type { JsonValue } from "./serde_json/JsonValue";
+import type { KeyOwner } from "./KeyOwner";
+import type { KeyOwnerParams } from "./KeyOwnerParams";
+import type { KeySessionResult } from "./KeySessionResult";
 import type { LanguageAddressParams } from "./LanguageAddressParams";
 import type { LanguageHandle } from "./LanguageHandle";
 import type { LanguageListParams } from "./LanguageListParams";
@@ -100,6 +118,7 @@ import type { LogFilter } from "./LogFilter";
 import type { LogParams } from "./LogParams";
 import type { LogTail } from "./LogTail";
 import type { LogTailParams } from "./LogTailParams";
+import type { LoginWithKeyParams } from "./LoginWithKeyParams";
 import type { Model } from "./Model";
 import type { ModelStatus } from "./ModelStatus";
 import type { NeighbourhoodBroadcastParams } from "./NeighbourhoodBroadcastParams";
@@ -158,14 +177,26 @@ import type { PerspectiveUpdateLinkParams } from "./PerspectiveUpdateLinkParams"
 import type { PerspectiveUpdateParams } from "./PerspectiveUpdateParams";
 import type { PerspectiveUuidParams } from "./PerspectiveUuidParams";
 import type { PerspectiveVerifyFlowReceiptParams } from "./PerspectiveVerifyFlowReceiptParams";
+import type { PostRequestParams } from "./PostRequestParams";
+import type { PrepareDeviceParams } from "./PrepareDeviceParams";
+import type { PreparedDevice } from "./PreparedDevice";
+import type { PreparedEnded } from "./PreparedEnded";
 import type { PromptRequest } from "./PromptRequest";
 import type { ProposeOutcome } from "./ProposeOutcome";
 import type { PublishLanguageRequest } from "./PublishLanguageRequest";
 import type { PublishNeighbourhoodRequest } from "./PublishNeighbourhoodRequest";
 import type { PublishParams } from "./PublishParams";
+import type { RecordKey } from "./RecordKey";
+import type { RecordParams } from "./RecordParams";
+import type { RecordPutParams } from "./RecordPutParams";
+import type { RecordStored } from "./RecordStored";
 import type { RegisterResult } from "./RegisterResult";
+import type { RenewSessionParams } from "./RenewSessionParams";
+import type { RenewedSession } from "./RenewedSession";
 import type { RequestCapabilityRequest } from "./RequestCapabilityRequest";
 import type { RequestPaymentRequest } from "./RequestPaymentRequest";
+import type { RequestPosted } from "./RequestPosted";
+import type { RequestsParams } from "./RequestsParams";
 import type { ResetLogParams } from "./ResetLogParams";
 import type { ResolveParams } from "./ResolveParams";
 import type { RunAgentRequest } from "./RunAgentRequest";
@@ -183,7 +214,10 @@ import type { RuntimeSetFreeHostingEnabledParams } from "./RuntimeSetFreeHosting
 import type { RuntimeUnytSendHotParams } from "./RuntimeUnytSendHotParams";
 import type { RuntimeUnytWalletHistoryParams } from "./RuntimeUnytWalletHistoryParams";
 import type { RuntimeUpdateNotificationParams } from "./RuntimeUpdateNotificationParams";
+import type { SealedInboxMessage } from "./SealedInboxMessage";
 import type { SentMessage } from "./SentMessage";
+import type { SessionChallenge } from "./SessionChallenge";
+import type { SessionInfo } from "./SessionInfo";
 import type { SetConfigParams } from "./SetConfigParams";
 import type { SetConfigResult } from "./SetConfigResult";
 import type { SetHostRatesRequest } from "./SetHostRatesRequest";
@@ -214,10 +248,15 @@ import type { SfuSendDataParams } from "./SfuSendDataParams";
 import type { SfuSetConfigParams } from "./SfuSetConfigParams";
 import type { SfuStatus } from "./SfuStatus";
 import type { ShapeSummary } from "./ShapeSummary";
+import type { SignHolderFactParams } from "./SignHolderFactParams";
 import type { SignMessageRequest } from "./SignMessageRequest";
+import type { SignSessionStatementParams } from "./SignSessionStatementParams";
 import type { SignedHead } from "./SignedHead";
+import type { SignedKeyStatement } from "./SignedKeyStatement";
+import type { StoredRecord } from "./StoredRecord";
 import type { TrustedAgentsWrapper } from "./TrustedAgentsWrapper";
 import type { UnlockAgentRequest } from "./UnlockAgentRequest";
+import type { UnwrapRecordKeyParams } from "./UnwrapRecordKeyParams";
 import type { UnytVersionInfo } from "./UnytVersionInfo";
 import type { UpdateProfileRequest } from "./UpdateProfileRequest";
 import type { UserCreationResult } from "./UserCreationResult";
@@ -257,6 +296,7 @@ export interface RpcMethods {
   "agent.requestCapability": { params: RequestCapabilityRequest; result: string };
   "agent.revokeToken": { params: AgentRevokeTokenParams; result: Array<Apps> };
   "agent.sign": { params: SignMessageRequest; result: AgentSignature };
+  "agent.signSessionStatement": { params: SignSessionStatementParams; result: SignedKeyStatement };
   "agent.status": { params: Record<string, never>; result: AgentStatus };
   "agent.unlock": { params: UnlockAgentRequest; result: AgentStatus };
   "agent.updateProfile": { params: UpdateProfileRequest; result: Agent };
@@ -310,20 +350,36 @@ export interface RpcMethods {
   "hosting.setHotWallet": { params: SetHotWalletAddressRequest; result: boolean };
   "hosting.wallet": { params: Record<string, never>; result: HostingWalletResult };
   "hosting.walletHistory": { params: Record<string, never>; result: JsonValue };
+  "identity.acceptJoin": { params: AcceptJoinParams; result: JoinAccepted };
+  "identity.cancelJoin": { params: CancelJoinParams; result: JoinCancelled };
   "identity.claimOffer": { params: ClaimOfferParams; result: ClaimOfferResult };
   "identity.cosignIncept": { params: CosignInceptParams; result: JsonValue };
   "identity.custodyStatus": { params: Record<string, never>; result: DeviceKeys };
+  "identity.deleteRequest": { params: DeleteRequestParams; result: boolean };
   "identity.devices": { params: Record<string, never>; result: Array<DeviceView> };
+  "identity.endPrepared": { params: EndPreparedParams; result: PreparedEnded };
+  "identity.inbox": { params: Record<string, never>; result: Array<InboxEntry> };
+  "identity.inboxAck": { params: InboxAckParams; result: boolean };
+  "identity.inboxPut": { params: InboxPutParams; result: InboxStored };
+  "identity.inboxSealed": { params: Record<string, never>; result: Array<SealedInboxMessage> };
   "identity.joinStatus": { params: JoinStatusParams; result: JoinStatus };
+  "identity.keyOwner": { params: KeyOwnerParams; result: KeyOwner | null };
   "identity.log": { params: LogParams; result: IdentityLog };
   "identity.offers": { params: OffersParams; result: Array<OfferListing> };
   "identity.openOffer": { params: OpenOfferParams; result: OfferOpened };
+  "identity.postRequest": { params: PostRequestParams; result: RequestPosted };
+  "identity.prepareDevice": { params: PrepareDeviceParams; result: PreparedDevice };
   "identity.publish": { params: PublishParams; result: SignedHead };
+  "identity.record": { params: RecordParams; result: StoredRecord | null };
+  "identity.recordPut": { params: RecordPutParams; result: RecordStored };
   "identity.rekey": { params: Record<string, never>; result: DeviceKeys };
+  "identity.requests": { params: RequestsParams; result: Array<DeviceRequest> };
   "identity.resetLog": { params: ResetLogParams; result: boolean };
   "identity.resolve": { params: ResolveParams; result: DidResolutionResult };
+  "identity.signHolderFact": { params: SignHolderFactParams; result: HolderFact };
   "identity.status": { params: Record<string, never>; result: IdentityStatus };
   "identity.unlinkSelf": { params: Record<string, never>; result: SignedHead };
+  "identity.unwrapRecordKey": { params: UnwrapRecordKeyParams; result: RecordKey };
   "language.all": { params: LanguageListParams; result: Array<LanguageHandle> };
   "language.applyTemplate": { params: ApplyTemplateRequest; result: LanguageRef };
   "language.applyTemplateLocal": { params: ApplyTemplateRequest; result: LanguageRef };
@@ -360,7 +416,7 @@ export interface RpcMethods {
   "perspective.flowValidOutputs": { params: PerspectiveFlowValidOutputsParams; result: Array<ValidOutput> };
   "perspective.get": { params: PerspectiveUuidParams; result: PerspectiveHandle | null };
   "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
-  "perspective.interpretationOverlays": { params: PerspectiveUuidParams; result: Array<OverlayView> };
+  "perspective.interpretationOverlays": { params: InterpretationOverlaysParams; result: Array<OverlayView> };
   "perspective.linkMutations": { params: PerspectiveLinkMutationsParams; result: PerspectiveLinkDiff };
   "perspective.mintFlowReceipt": { params: PerspectiveMintFlowReceiptParams; result: PerspectiveMintFlowReceiptResult };
   "perspective.modelQuery": { params: PerspectiveModelQueryParams; result: string };
@@ -456,14 +512,19 @@ export interface RpcMethods {
   "sfu.stopRoom": { params: SfuRoomParams; result: boolean };
   "user.create": { params: CreateUserRequest; result: UserCreationResult };
   "user.credits": { params: UsersSetCreditsParams; result: boolean };
+  "user.currentSession": { params: Record<string, never>; result: SessionInfo };
   "user.emailTest": { params: UsersEmailTestParams; result: UsersEmailTestResult };
+  "user.endAllSessions": { params: EndAllSessionsParams; result: EndedSessions };
   "user.freeAccess": { params: SetUserFreeAccessRequest; result: boolean };
   "user.list": { params: Record<string, never>; result: Array<UserStatistics> };
   "user.login": { params: UsersLoginParams; result: string };
+  "user.loginWithKey": { params: LoginWithKeyParams; result: KeySessionResult };
   "user.logout": { params: Record<string, never>; result: boolean };
   "user.multiUserEnabled": { params: Record<string, never>; result: boolean };
+  "user.renewSession": { params: RenewSessionParams; result: RenewedSession };
   "user.requestVerification": { params: UsersRequestVerificationParams; result: VerificationRequestResult };
   "user.revokeAllSessions": { params: UsersRevokeAllSessionsParams; result: boolean };
+  "user.sessionChallenge": { params: Record<string, never>; result: SessionChallenge };
   "user.setMultiUserEnabled": { params: SetMultiUserRequest; result: boolean };
   "user.verifyEmail": { params: UsersVerifyEmailParams; result: string };
   "user.wallet": { params: UsersEmailParams; result: string };
@@ -503,9 +564,13 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "hosting.walletHistory",
   "identity.custodyStatus",
   "identity.devices",
-  "identity.joinStatus",
+  "identity.inbox",
+  "identity.inboxSealed",
+  "identity.keyOwner",
   "identity.log",
   "identity.offers",
+  "identity.record",
+  "identity.requests",
   "identity.resolve",
   "identity.status",
   "language.all",
@@ -562,6 +627,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "sfu.sfuPeerForNeighbourhood",
   "sfu.sfuPeersForNeighbourhood",
   "sfu.status",
+  "user.currentSession",
   "user.list",
   "user.multiUserEnabled",
   "user.wallet",

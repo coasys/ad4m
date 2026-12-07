@@ -8,6 +8,7 @@ import {
 } from "../helpers/sfu/browser/browsers.js";
 import type { PageReport } from "../helpers/sfu/browser/page.js";
 import { startWorld, type World } from "../helpers/sfu/e2e/world.js";
+import { InstrumentedClient } from "../helpers/sfu/client.js";
 
 /**
  * SFU capacity: what the executor spends on calls of growing size, in real
@@ -193,15 +194,19 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
         }
 
         // The window. The SFU's counters and the executor's CPU are read together, at both ends.
-        const sfu = world!.users.u1.client.neighbourhood;
+        // A raw `sfu.status` call: `client.runtime.sfuStatus()` keeps its first answer for the executor's process.
+        const sfu = new InstrumentedClient({ port: world!.users.u1.port, adminToken: world!.users.u1.token });
+        await sfu.connect();
+        const readCounters = () => sfu.call<{ datagramsSent: number; loopIterations: number }>("sfu.status", {});
         const reportsStart = await reports(users);
         const offAtStart = offSfu(reportsStart);
         if (offAtStart.length > 0) throw new Error(`not on the SFU before the window:\n  ${offAtStart.slice(0, 10).join("\n  ")}`);
-        const countersStart = await sfu.sfuStatus();
+        const countersStart = await readCounters();
         const ticksStart = cpuTicks(pid);
         const t0 = performance.now();
         await new Promise((r) => setTimeout(r, STEADY_MS));
-        const countersEnd = await sfu.sfuStatus();
+        const countersEnd = await readCounters();
+        await sfu.disconnect();
         const ticksEnd = cpuTicks(pid);
         const windowS = (performance.now() - t0) / 1000;
         const reportsEnd = await reports(users);

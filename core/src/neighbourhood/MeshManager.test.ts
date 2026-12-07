@@ -2438,6 +2438,36 @@ describe("an unordered transport", () => {
         expect(alice.live().candidates[0]?.candidate).toBe("c0")
     })
 
+    // WebKit creates a VP9 encoder only for a format that is exactly
+    // profile-id. With Firefox's receive limits in the description it sends
+    // nothing once it moves to VP9, which it does when its VP8 encoder fails.
+    it.each(["offer", "answer"] as const)("applies a peer's %s without receive limits on VP9", async (type) => {
+        const alice = await makeMesh(bus, "did:alice", CALL_ID)
+        alice.mesh.setRoster(["did:alice", "did:aaron"])
+        await settle()
+
+        // As Firefox writes it, and (121) a profile the limits sit beside.
+        const sdp = (vp9: string[]) => [
+            "v=0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 120 121 123",
+            "a=fmtp:120 max-fs=12288;max-fr=60",
+            "a=rtpmap:120 VP8/90000",
+            ...vp9,
+            "a=rtpmap:121 VP9/90000",
+            "a=rtpmap:123 VP9/90000",
+            "",
+        ].join("\r\n")
+        bus.deliver("did:aaron", {
+            ...offerFrom("did:aaron"),
+            description: { type, sdp: sdp(["a=fmtp:121 max-fs=12288;max-fr=60", "a=fmtp:123 profile-id=2;MAX-FS=12288;Max-Fr=60"]) },
+        })
+        await settle()
+        await settle()
+
+        expect(alice.live().remoteDescription).toEqual({ type, sdp: sdp(["a=fmtp:123 profile-id=2"]) })
+        expect(alice.errors).toEqual([])
+    })
+
     it("applies signalling one message at a time", async () => {
         // Two descriptions in one tick used to run concurrently and read the
         // collision state at a moment that was already stale.
@@ -2454,6 +2484,51 @@ describe("an unordered transport", () => {
         await settle()
 
         expect(alice.live().remoteDescription?.sdp).toBe("second-offer")
+        expect(alice.errors).toEqual([])
+    })
+
+    it.each([
+        // The polite side answers on a new connection (`reseat`): the offer
+        // it discards came from one that is closed.
+        ["on a new connection", true],
+        ["on the same connection", false],
+    ])("ignores an offer arriving after the answer that replaced it, answered %s", async (_, separateSections) => {
+        // Both offer at once. Bob is polite: he drops his offer and answers
+        // Alice's. The answer overtakes the offer he sent before it, which
+        // reaches Alice with nothing out, so it does not look like glare.
+        FakePeerConnection.separateSections = separateSections
+        const lost = (payload: unknown) => (payload as { kind?: string }).kind === "description"
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { drop: lost })
+        const bob = await makeMesh(bus, "did:bob", CALL_ID, { drop: lost })
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        bob.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+
+        bus.deliverTo("did:bob", "did:alice", descriptions(alice.sent)[0])
+        await settleAll()
+        const [offer, answer] = descriptions(bob.sent)
+        expect([offer.description.type, answer.description.type]).toEqual(["offer", "answer"])
+
+        bus.deliverTo("did:alice", "did:bob", answer)
+        await settleAll()
+        bus.deliverTo("did:alice", "did:bob", offer)
+        await settleAll()
+
+        expect(alice.live().remoteDescription).toEqual(answer.description)
+        expect(descriptions(alice.sent).map((message) => message.description.type)).toEqual(["offer"])
+        expect(alice.errors).toEqual([])
+
+        // Bob's next offer is newer than that answer, and is answered.
+        bob.live().setConnectionState("connected")
+        bob.live().restartIce()
+        await settleAll()
+        const next = descriptions(bob.sent).slice(-1)[0]
+        expect(next.description.type).toBe("offer")
+        bus.deliverTo("did:alice", "did:bob", next)
+        await settleAll()
+
+        expect(alice.live().remoteDescription).toEqual(next.description)
+        expect(descriptions(alice.sent).map((message) => message.description.type)).toEqual(["offer", "answer"])
         expect(alice.errors).toEqual([])
     })
 })
@@ -3080,10 +3155,10 @@ describe("a connected pair whose renegotiation went unanswered", () => {
     }
 
     it("repairs a renegotiation reordered behind the answer it follows", async () => {
-        // The case T20 found, pinned without timing: Bob answers Alice's
-        // offer, then offers his own media. His offer reaches Alice first,
-        // while hers is still out; Alice is impolite, so she reads it as glare
-        // and ignores it. Then the answer lands and the pair looks settled.
+        // Pinned without timing: Bob answers Alice's offer, then offers again.
+        // His offer reaches Alice first, while hers is still out; Alice is
+        // impolite, so she reads it as glare and ignores it. Then the answer
+        // lands and the pair looks settled.
         const { clock, alice, bob, bobLoses } = await connectedPair()
         bobLoses.description = true
 
@@ -3274,10 +3349,9 @@ describe("a connected pair whose renegotiation went unanswered", () => {
     })
 
     it("resends an offer that never got its answer, though the pair reads connected", async () => {
-        // The answerer's media travels in an offer of its own, sent once the
-        // pair is up. Reordered behind the answer it follows, an impolite peer
-        // reads it as glare and ignores it; lost, it never arrives. Either way
-        // the pair reads `connected` with one direction silent. Found by T20.
+        // A renegotiating offer reordered behind an answer it follows is read
+        // as glare by an impolite peer and ignored; lost, it never arrives.
+        // Either way the pair reads `connected` with the offer still out.
         const { clock, alice, bob, bobLoses } = await connectedPair()
 
         bobLoses.description = true

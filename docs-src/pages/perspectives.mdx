@@ -108,6 +108,37 @@ const links = await perspective.get({
 });
 ```
 
+### The Perspective List and Other Live Values
+
+`ad4m.perspective.all()` returns a live value. Await it for the current list, or
+subscribe to it to follow every change:
+
+```typescript
+const perspectives = await ad4m.perspective.all();
+
+const list = ad4m.perspective.all();
+// Called on each change of the list or of its state
+const stop = list.subscribe(({ value }) => {
+  if (value) console.log(value.map((p) => p.name));
+});
+// What the client holds now; `value` is undefined until the first list arrives
+const { state, value, error } = list.getSnapshot();
+// later
+stop();
+```
+
+The client keeps one `PerspectiveProxy` per perspective: `all()`, `byUUID()`,
+`add()` and `update()` give the same object, and a change the list takes
+(subscribe to keep it current) updates it in place. Do not change the returned
+array. A proxy's `dispose()` removes the `on()` listeners of every part of your app that
+holds it, so remove your own with the function `on()` returned.
+
+`ad4m.agent.status()`, `ad4m.agent.me()`, `ad4m.agent.byDID(did)`,
+`ad4m.agent.hostingUserInfo()` and `ad4m.runtime.sfuStatus()` work the same
+way. A live value has `getSnapshot()`, `subscribe(fn)` and `then()`, and sends
+nothing until you await it or subscribe. It is not a `Promise`: for `.catch()`
+or `.finally()`, call them on the result of `.then()`.
+
 ### SPARQL Query Engine
 
 Every Perspective includes a high-performance **SPARQL query engine** powered by Oxigraph, executing entirely server-side in Rust. SPARQL is the recommended query method for most use cases:
@@ -188,11 +219,18 @@ Live queries provide real-time updates but require proper cleanup:
 2. **Updates**: receive each change through `subscribe()`; the opening value has `initial: true` and every later one `false`
 3. **Cleanup**: call `dispose()` when done to:
    - Unsubscribe from updates
-   - End the backend subscription
+   - Release your handle on the backend subscription
    - Prevent memory leaks
 
-Every subscriber gets its own backend subscription, tied to the connection that
-opened it. Disposing one never interrupts another subscriber of the same query.
+Every handle of one client with the same perspective and the same query shares one
+backend subscription, tied to the connection that opened it. Disposing one handle
+never interrupts another. When the last handle is disposed the subscription stays open
+for `keepAliveMs` (option of the query, default 30000), so a view opened again in that
+time answers at once from the current result and costs no request; then it ends.
+A one-shot `Model.query` or `querySparql` with the same query as a ready live one
+is answered from it, except after a write of this client (until an update arrives that
+came after the write), after the connection was lost (until the resync's result), and while
+a resync's result is being applied: those go to the executor.
 The backend also ends every subscription of a connection when that connection
 closes, so a page closed without disposing leaves nothing behind.
 

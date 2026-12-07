@@ -18,7 +18,7 @@ import { AIClient } from "../ai/AIClient";
 
 import { getPropertiesMetadata, getRelationsMetadata } from "../model/decorators";
 import { AllInstancesResult } from "../model/types";
-import { LiveOptions, LiveQuery, SparqlRows } from "./LiveQuery";
+import type { LiveOptions, LiveQuery, SparqlRows } from "./LiveQuery";
 import type { TranscriptTurn } from "../generated/api";
 import type { AgentMessage } from "../generated/api/AgentMessage";
 import type { AgentReply } from "../generated/api/AgentReply";
@@ -123,8 +123,8 @@ export class PerspectiveProxy {
 
     /** Releases of the handlers `on()` registered and has not released yet. */
     #releases = new Set<() => void>()
-    /** The `interpretationOverlays()` RPC currently in flight, shared by concurrent callers. */
-    #overlaysInFlight: Promise<InterpretationOverlayInfo[]> | null = null
+    /** The `interpretationOverlays()` RPCs currently in flight, by scope, shared by concurrent callers of that scope. */
+    #overlaysInFlight = new Map<string, Promise<InterpretationOverlayInfo[]>>()
 
     /**
      * Creates a new PerspectiveProxy instance.
@@ -205,7 +205,7 @@ export class PerspectiveProxy {
         classes?: string[],
         options?: CallOptions & {
             existingScope?: RawScope,
-            mintScope?: RawScope,
+            mintScopes?: RawScope[],
             /** Report progress while the pass runs — see {@link RunInterpretationObserveOptions}. */
             observe?: RunInterpretationObserveOptions,
         },
@@ -214,14 +214,14 @@ export class PerspectiveProxy {
         // The scopes were already unreachable from here for that reason, and a fourth, fifth and
         // sixth positional parameter would have made `undefined, undefined, { … }` the normal way
         // to ask for the only one of them most callers want.
-        const { existingScope, mintScope, observe, ...callOptions } = options ?? {}
+        const { existingScope, mintScopes, observe, ...callOptions } = options ?? {}
         return await this.#client.runInterpretation(
             this.#handle.uuid,
             transcript,
             basePrefix,
             classes,
             existingScope,
-            mintScope,
+            mintScopes,
             observe,
             callOptions,
         )
@@ -325,24 +325,31 @@ export class PerspectiveProxy {
      * Pending interpretation overlays on this perspective — LLM suggestions the
      * §4 divergence gate staged rather than applied, awaiting human accept/reject.
      *
-     * Concurrent callers share one in-flight RPC. Nothing is kept after it
-     * settles, so every call made after that fetches from the executor again.
-     * {@link acceptInterpretation} and {@link rejectInterpretation} detach the
-     * in-flight RPC, so a read issued after they resolve never joins a read
-     * that started before the write.
+     * With a `scope` (`{ id, predicate }`), only the overlays on the records the links
+     * `<scope.id> <scope.predicate> ?` point to are listed; the executor filters, so a
+     * review list of one collection or one call does not read every overlay of the
+     * perspective. Without one, every overlay is listed.
+     *
+     * Concurrent callers with the same scope (or none) share one in-flight RPC; callers
+     * with different scopes do not. Nothing is kept after it settles, so every call made
+     * after that fetches from the executor again.
+     * {@link acceptInterpretation} and {@link rejectInterpretation} detach every in-flight
+     * RPC, so a read issued after they resolve never joins a read that started before the write.
      * Each caller gets its own copy of the array.
      */
-    async interpretationOverlays(): Promise<InterpretationOverlayInfo[]> {
-        if (this.#overlaysInFlight) {
-            return [...(await this.#overlaysInFlight)]
+    async interpretationOverlays(scope?: RawScope): Promise<InterpretationOverlayInfo[]> {
+        const key = JSON.stringify(scope ? [scope.id, scope.predicate] : null)
+        const shared = this.#overlaysInFlight.get(key)
+        if (shared) {
+            return [...(await shared)]
         }
-        const pending = this.#client.interpretationOverlays(this.#handle.uuid)
-        this.#overlaysInFlight = pending
+        const pending = this.#client.interpretationOverlays(this.#handle.uuid, scope)
+        this.#overlaysInFlight.set(key, pending)
         try {
             return [...(await pending)]
         } finally {
-            if (this.#overlaysInFlight === pending) {
-                this.#overlaysInFlight = null
+            if (this.#overlaysInFlight.get(key) === pending) {
+                this.#overlaysInFlight.delete(key)
             }
         }
     }
@@ -357,7 +364,7 @@ export class PerspectiveProxy {
             return await this.#client.acceptInterpretation(this.#handle.uuid, base, property)
         } finally {
             // A read already in flight may predate this write; later callers must not join it.
-            this.#overlaysInFlight = null
+            this.#overlaysInFlight.clear()
         }
     }
 
@@ -371,7 +378,7 @@ export class PerspectiveProxy {
             return await this.#client.rejectInterpretation(this.#handle.uuid, base, property)
         } finally {
             // A read already in flight may predate this write; later callers must not join it.
-            this.#overlaysInFlight = null
+            this.#overlaysInFlight.clear()
         }
     }
 
@@ -1307,11 +1314,11 @@ export class PerspectiveProxy {
      *  ```
      */
     liveSparql<T = SparqlRows>(sparql: string, options: LiveOptions = {}): LiveQuery<T> {
-        return new LiveQuery<T>(
-            this.#client, this.uuid,
-            signal => this.#client.subscribe(this.uuid, { sparql }, { signal, timeoutMs: options.timeoutMs }),
-            // A copy: LiveQuery keeps the raw result to apply later diffs to.
+        return this.#client.liveQuery<T>(
+            this.uuid, { sparql },
+            // A copy: the subscription keeps the raw result to apply later diffs to.
             rows => structuredClone(rows),
+            options,
         );
     }
 
