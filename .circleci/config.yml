@@ -1847,7 +1847,9 @@ jobs:
           command: |
             start=$(date +%s%3N)
             status=0
-            (cd ./tests/js && pnpm run test-sfu) || status=$?
+            # SFU_KEEP_LOGS keeps every scenario's run directory when it passes
+            # (the harness removes it otherwise), so the step below can store T21's.
+            (cd ./tests/js && SFU_KEEP_LOGS=1 pnpm run test-sfu) || status=$?
             jq -n --argjson ms "$(( $(date +%s%3N) - start ))" \
               '{metrics: [{metric: "sfu.suite.duration_ms", value: $ms, unit: "ms", better: "lower"}]}' \
               > "$PERF_RESULTS_DIR/sfu-suite.json"
@@ -1861,10 +1863,24 @@ jobs:
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
             cp -r /tmp/ad4m-sfu-test-* "$TEST_ARTIFACTS/" 2>/dev/null || true
+      - run:
+          # T21's executor logs show how long the cascade pipe took to connect,
+          # also on a pass (a slow pass is the signal). Only T21's directories, to
+          # keep the artifact small, in a directory of their own because `test-artifacts/perf`
+          # is stored by perf_finish.
+          name: Collect T21 logs
+          when: always
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}/sfu-t21-logs"
+            cp -r /tmp/ad4m-sfu-test-t21-* "$TEST_ARTIFACTS/sfu-t21-logs/" 2>/dev/null || true
       - store_artifacts:
           when: on_fail
           path: test-artifacts
           destination: sfu-test-logs
+      - store_artifacts:
+          when: always
+          path: test-artifacts/sfu-t21-logs
+          destination: sfu-t21-logs
 
   # Agent harness scenarios (tests/agent-harness): A2 provision & connect, A4
   # waker and A5 mocked A/V loop, each route in its own Docker pod (executor +
