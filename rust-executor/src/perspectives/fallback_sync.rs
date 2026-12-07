@@ -324,7 +324,7 @@ impl PerspectiveInstance {
     }
 
     /// After a publish, when the link language attaches
-    /// (`attach_link_language` with `owes_publish_push`): queues
+    /// (`attach_link_language` in `NeighbourhoodCreationInitiated`): queues
     /// every Shared link that no queued or parked diff holds, for the
     /// pending-diffs loop to send. The links made before the neighbourhood
     /// existed were never sent, and the new room is empty, so the language is

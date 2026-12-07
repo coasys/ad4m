@@ -160,14 +160,15 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   Every false return of `ensure_public_links_are_shared` is logged.
 - After a publish nothing asks the language which links it lacks: the new room is empty. The
   links made before the neighbourhood existed were never sent, so `attach_link_language`, when
-  `ensure_link_language` saw `NeighbourhoodCreationInitiated` at any point before the attach,
-  queues every Shared link no queued or parked diff holds (`queue_unsent_shared_links`). A
-  failed install or the language's early state emit overwrites that state, so the attach does
-  not read it: the loop's flag carries the debt across install retries (memory-only: a restart
-  finds the state again). The pending-diffs loop sends the links, and the pending-diffs loop sends them. When the store or the
-  queue fails, the attach retries with the `ensure_link_language` backoff (0.5 s, doubling up to
-  30 s) and the state does not move on: after that, `fallback_push_refused`
-  blocks most of the shared set, so a link not queued here is never sent. `publish` itself
+  it finds the state `NeighbourhoodCreationInitiated`, queues every Shared link no queued or
+  parked diff holds (`queue_unsent_shared_links`). The pending-diffs loop sends them. That
+  state is the persisted record that the links are not queued yet: it stays until the attach
+  has queued them, and nothing else moves it out (`update_perspective_state` holds back every
+  other state, a failed install and the language's own `Synced` included), so a restart reads
+  it again. When the store or the queue fails, the attach retries with the
+  `ensure_link_language` backoff (0.5 s, doubling up to 30 s): once the state has moved on,
+  `fallback_push_refused` blocks most of the shared set, so a link not queued here is never
+  sent. `publish` itself
   sends nothing: the link language attaches later, in the perspective's own task. The queueing
   holds `share_links_mutex` until the rows are written, so a fallback pass never finds the
   links neither sent nor queued.

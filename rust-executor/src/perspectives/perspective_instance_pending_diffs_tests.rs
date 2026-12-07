@@ -1587,7 +1587,6 @@ async fn the_attach_after_a_publish_queues_the_shared_set_for_the_loop() {
         .attach_link_language(
             &DecoratedNeighbourhoodExpression::default(),
             missing_language(&fake, &remote),
-            true,
         )
         .await;
 
@@ -1623,36 +1622,41 @@ async fn the_attach_after_a_publish_queues_the_shared_set_for_the_loop() {
     );
 }
 
-/// The attach queues the shared links for the perspective that was published
-/// here (`owes_publish_push`), whatever its state is by then; a perspective
-/// that was not (it joined, or restarted after the debt was paid) queues none.
+/// The state decides whether the attach queues the shared links: a perspective
+/// in `NeighbourhoodCreationInitiated` (published here, links not queued yet)
+/// queues them; any other (it joined, or the links were queued before) queues
+/// none.
 #[tokio::test(start_paused = true)]
-async fn the_attach_queues_the_shared_set_only_when_the_publish_is_owed() {
+async fn the_attach_queues_the_shared_set_only_in_the_creation_state() {
     let fake = Arc::new(FakeLanguage::default());
     let perspective = published_perspective(&fake).await;
     store_many_shared(&perspective, "owed-", 5);
-    perspective
-        .persisted
-        .update(|h| h.state = PerspectiveState::LinkLanguageFailedToInstall)
-        .await;
     let remote = MissingRemote::holding(vec![]);
     let nh = DecoratedNeighbourhoodExpression::default();
+    let set_state = |state: PerspectiveState| perspective.persisted.update(|h| h.state = state);
 
+    set_state(PerspectiveState::NeighbourhoodJoinInitiated).await;
     perspective
-        .attach_link_language(&nh, missing_language(&fake, &remote), false)
+        .attach_link_language(&nh, missing_language(&fake, &remote))
         .await;
-    assert!(queued_rows(&perspective).is_empty(), "no debt, nothing queued");
+    assert!(
+        queued_rows(&perspective).is_empty(),
+        "a join queues nothing"
+    );
 
+    set_state(PerspectiveState::NeighbourhoodCreationInitiated).await;
     perspective
-        .attach_link_language(&nh, missing_language(&fake, &remote), true)
+        .attach_link_language(&nh, missing_language(&fake, &remote))
         .await;
     let queued: usize = queued_rows(&perspective).iter().map(Vec::len).sum();
-    assert_eq!(queued, 5, "the debt queues the set although the state moved");
+    assert_eq!(queued, 5, "a publish queues the shared set");
 }
 
-/// The state stays `NeighbourhoodCreationInitiated` and the attach retries:
-/// after this state, a fallback pass refuses most of the shared set
-/// (`fallback_push_refused`), so links not queued here are never sent. The
+/// While a queue write fails, the attach retries and the state stays
+/// `NeighbourhoodCreationInitiated`, also against a state another writer sets
+/// (the sync loop, or the link language's own `Synced`): after this state, a
+/// fallback pass refuses most of the shared set (`fallback_push_refused`) and
+/// a restart queues nothing, so links not queued here are never sent. The
 /// retry queues each shared link once, then the state moves on.
 #[tokio::test(start_paused = true)]
 async fn a_failed_queue_write_in_the_attach_is_retried_before_the_state_moves_on() {
@@ -1677,24 +1681,36 @@ async fn a_failed_queue_write_in_the_attach_is_retried_before_the_state_moves_on
          SELECT RAISE(FAIL, 'disk I/O error'); END;");
 
     let nh = DecoratedNeighbourhoodExpression::default();
-    let attach = perspective.attach_link_language(&nh, missing_language(&fake, &remote), true);
+    let attach = perspective.attach_link_language(&nh, missing_language(&fake, &remote));
     // An attempt writes its rows with no await between them: one row queued
     // is the state between the failed attempt and the retry.
     let while_failed = async {
         run_until(Duration::from_secs(60), || pending(&perspective) == 1)
             .await
             .expect("the second queue write fails");
-        assert_eq!(
-            perspective.persisted.load().state,
-            PerspectiveState::NeighbourhoodCreationInitiated,
-            "the state waits for the shared links to be queued"
-        );
+        for state in [
+            PerspectiveState::Synced,
+            PerspectiveState::LinkLanguageInstalledButNotSynced,
+        ] {
+            perspective.update_perspective_state(state).await.unwrap();
+            assert_eq!(
+                perspective.persisted.load().state,
+                PerspectiveState::NeighbourhoodCreationInitiated,
+                "the state waits for the shared links to be queued"
+            );
+        }
     };
     tokio::join!(attach, while_failed);
     let state = perspective.persisted.load().state.clone();
+    assert_eq!(state, PerspectiveState::LinkLanguageInstalledButNotSynced);
+    // Once the links are queued, other writers move the state again.
+    perspective
+        .update_perspective_state(PerspectiveState::Synced)
+        .await
+        .unwrap();
+    assert_eq!(perspective.persisted.load().state, PerspectiveState::Synced);
     crate::perspectives::unregister_perspective(&perspective.uuid);
 
-    assert_eq!(state, PerspectiveState::LinkLanguageInstalledButNotSynced);
     let rows = queued_rows(&perspective);
     assert!(rows.len() >= 3, "{} rows", rows.len());
     let mut queued: Vec<String> = rows.into_iter().flatten().collect();
@@ -1807,7 +1823,6 @@ async fn a_link_removed_while_the_publish_queues_the_shared_set_stays_removed() 
         .attach_link_language(
             &DecoratedNeighbourhoodExpression::default(),
             rendering_language(&fake, vec![]),
-            true,
         )
         .await;
     if let Some(removal) = removing.lock().unwrap().take() {
@@ -1930,7 +1945,6 @@ async fn the_attach_after_a_publish_does_not_queue_a_queued_link_again() {
         .attach_link_language(
             &DecoratedNeighbourhoodExpression::default(),
             rendering_language(&fake, vec![]),
-            true,
         )
         .await;
 
