@@ -6,12 +6,10 @@
 //! native start — merged over whatever `languageSettings` names.
 #![cfg(target_arch = "wasm32")]
 
-use rust_executor::language_host as host;
 use rust_executor::languages::error::LanguageError;
 use rust_executor::languages::LanguageController;
 use rust_executor::web::boot;
 use serde_json::json;
-use std::collections::HashSet;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 const AGENT_LANGUAGE: &str = "QmWebAgentLanguage";
@@ -47,16 +45,14 @@ async fn the_agent_language_is_the_seed_pin() {
     )
     .expect("boot");
 
-    // The address as its install ends it: registered, as the page's loader
-    // does once the bundle is evaluated (the seed carries no
-    // languageLanguageBundle, so no install can fetch it).
-    host::register_language(AGENT_LANGUAGE, HashSet::new());
-
-    let language = controller
-        .get_agent_language()
-        .await
-        .expect("a seeded executor answers its agent language");
-    assert_eq!(language.address(), AGENT_LANGUAGE);
+    // A seeded executor resolves the pin and waits on that address's
+    // install record (#2120): with no language language in this seed the
+    // install fails, and the error names the pinned address.
+    match controller.get_agent_language().await {
+        Ok(language) => assert_eq!(language.address(), AGENT_LANGUAGE),
+        Err(LanguageError::LoadError { address, .. }) => assert_eq!(address, AGENT_LANGUAGE),
+        Err(other) => panic!("a seeded executor resolves its agent language pin: {other}"),
+    }
 
     // The seed's `identityStore` wins over `languageSettings[address]`, as
     // `write_agent_language_settings` wins on native; other fields stay.

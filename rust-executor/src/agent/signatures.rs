@@ -84,17 +84,52 @@ fn signature_holds_<T: Serialize>(expr: &Expression<T>) -> bool {
 /// not rebuild at boot — and a check is still recorded (the meter costs one `Instant` read).
 pub(crate) mod verify_meter {
     use std::cell::Cell;
+    #[cfg(target_arch = "wasm32")]
+    use std::cell::RefCell;
 
     thread_local! {
         static TOTAL: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        #[cfg(target_arch = "wasm32")]
+        static GOAL: RefCell<(u64, String)> = const { RefCell::new((0, String::new())) };
+    }
+
+    /// The number of checks the current thread's span will run — a restore's
+    /// rows to rejudge — and the boot progress phase it reports under. With a
+    /// goal set, `add` posts "rechecking signatures (n of m)"; a check the
+    /// span did not cause (a concurrent language's meta proof) clamps at it.
+    #[cfg(target_arch = "wasm32")]
+    pub fn goal(count: u64, phase: &str) {
+        GOAL.with(|g| g.replace((count, phase.to_string())));
+    }
+
+    /// Ends the reporting [`goal`] set; the span's own `take` still counts.
+    #[cfg(target_arch = "wasm32")]
+    pub fn clear_goal() {
+        GOAL.with(|g| g.replace((0, String::new())));
     }
 
     /// One signature check of `nanos`.
     pub fn add(nanos: u64) {
-        TOTAL.with(|t| {
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
+        let count = TOTAL.with(|t| {
             let (count, total) = t.get();
-            t.set((count + 1, total.saturating_add(nanos)));
+            let count = count + 1;
+            t.set((count, total.saturating_add(nanos)));
+            count
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let goal = GOAL.with(|g| g.borrow().clone());
+            if goal.0 > 0 && (count % 32 == 0 || count >= goal.0) {
+                crate::language_host::install::emit_step(
+                    &goal.1,
+                    Some("verifying"),
+                    Some(count.min(goal.0) as u32),
+                    Some(goal.0 as u32),
+                    None,
+                );
+            }
+        }
     }
 
     /// The checks since the last `take`, `(count, nanos)`, reset to none.

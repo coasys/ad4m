@@ -101,12 +101,18 @@ export function resolveSeedUrl(
 /**
  * One boot-progress update of the in-tab executor (web-executor's `BootProgress`; the
  * `boot-progress` RPC event carries the same payload). The page reports its own phases
- * first — `download` (the package/files fetch, or `status` `'cached'` when the verified
- * asset cache answered), `verify` (the digest check), `worker` (the Worker start) — then
- * the Worker's `phase` walks wasm → files → storage → boot → ready, then `perspective
- * <name>` once per stored perspective while its links restore, then `languages` —
- * one update per language install — until `done`. `index`/`total` is the seed's "n of m"
- * plan; `pending` the addresses still installing; `error` a failed step's reason.
+ * first — `cache` (the verified asset cache check), `download` (the package/files
+ * fetch — `index`/`total` bytes once the body's Content-Length is in — or `status`
+ * `'cached'` when the cache answered), `verify` (the digest check), `worker` (the
+ * Worker start) — then the Worker's `phase` walks wasm → files → storage → boot →
+ * ready, then `perspective <name>` once per stored perspective while its links
+ * restore (`index`/`total` the boot's "n of m", and `status` `'restoring'` the rows
+ * written, `'verifying'` the proofs rechecked), then `languages` — one update per
+ * language install, `index`/`total` the seed's "n of m" plan — until `done`; a
+ * neighbourhood's link language posts `sync <name>` on its first sync ('synced' when
+ * it lands). `pending` the addresses still installing; `error` a failed step's reason.
+ * `phase` `'passphrase'` is Connect's own: `done` arrived while the agent still waits
+ * for its passphrase.
  */
 export interface BrowserProgress {
   phase: string;
@@ -420,9 +426,14 @@ function base64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/** `bytes`' sha512 in the SRI form (`sha512-<base64>`). */
+async function sha512Sri(bytes: Uint8Array): Promise<string> {
+  return `sha512-${base64(new Uint8Array(await crypto.subtle.digest('SHA-512', bytes)))}`;
+}
+
 /** Throws unless `bytes` hash to `expected` (`sha512-<base64>`, the SRI form). */
 async function verifyDigest(name: string, bytes: Uint8Array, expected: string, from: URL): Promise<void> {
-  const actual = `sha512-${base64(new Uint8Array(await crypto.subtle.digest('SHA-512', bytes)))}`;
+  const actual = await sha512Sri(bytes);
   if (actual !== expected) {
     throw new Error(`the web executor's ${name} from ${from} does not match this build's digest (expected ${expected}, got ${actual}); refusing to start it`);
   }
@@ -464,11 +475,12 @@ function logPhase(phase: string, startedAt: number, note = ''): void {
 // ── The verified-asset cache ─────────────────────────────────────────────
 // The executor's files in Cache Storage, one entry per file, keyed by the
 // sha512 digest it was verified against: a reload that asks for the same build
-// reads them here and skips the fetch, the untar and the verify. A digest-keyed
-// entry is trusted — only bytes that matched their digest are ever put under
-// that key — so a hit needs no re-check. No Cache API (insecure context), a
-// miss, or a read error falls back to the network path; a failed `put` only
-// loses the cache. `cache.keys()` is pruned to the wanted digest set so old
+// reads them here and skips the fetch and the untar. Only bytes that matched
+// their digest are ever put under that key, but a hit is still hashed again
+// (one sha512 per file): a corrupt or truncated entry is dropped and the boot
+// takes the network path, so the cache heals itself instead of failing every
+// reload. No Cache API (insecure context), a miss, a mismatch or a read error
+// falls back to the network path; a failed `put` only loses the cache. `cache.keys()` is pruned to the wanted digest set so old
 // builds do not pile up (~20 MB each).
 
 const ASSET_CACHE = 'ad4m-executor-assets';
@@ -486,7 +498,11 @@ async function openAssetCache(): Promise<Cache | null> {
   }
 }
 
-/** The `names` found in the cache under their digests — all of them, or null on any miss. */
+/**
+ * The `names` found in the cache under their digests, each re-hashed against its digest — all
+ * of them, or null on any miss. An entry whose bytes do not match is deleted and counts as a
+ * miss.
+ */
 async function readAssetCache(names: string[], digests: Record<string, string>): Promise<Map<string, Uint8Array> | null> {
   const cache = await openAssetCache();
   if (!cache) return null;
@@ -495,9 +511,16 @@ async function readAssetCache(names: string[], digests: Record<string, string>):
     for (const name of names) {
       const digest = digests[name];
       if (typeof digest !== 'string') return null;
-      const hit = await cache.match(assetCacheKey(name, digest));
+      const key = assetCacheKey(name, digest);
+      const hit = await cache.match(key);
       if (!hit) return null;
-      files.set(name, new Uint8Array(await hit.arrayBuffer()));
+      const bytes = new Uint8Array(await hit.arrayBuffer());
+      if (await sha512Sri(bytes) !== digest) {
+        console.warn(`[ad4m boot] cached ${name} does not match its digest: dropped, fetching again`);
+        await cache.delete(key).catch(() => false);
+        return null;
+      }
+      files.set(name, bytes);
     }
     return files;
   } catch {
@@ -583,13 +606,14 @@ type RemoteAssets = {
  * the digests, and handed over as blob: URLs (a Worker script cannot come from another origin,
  * and a file the Worker fetched itself would be unchecked). The default seed is fetched and
  * checked the same way; an explicit `seedUrl` is the app's own choice and is fetched as before.
- * The digest-keyed cache is read first: a hit skips the fetch and the verify.
+ * The digest-keyed cache is read first: a hit (each file re-hashed) skips the fetch.
  */
 async function remoteDir(base: URL, options: WebExecutorOptions, progress: (update: BrowserProgress) => void): Promise<RemoteAssets> {
   const digests = digestsFor(options, base);
   const withSeed = options.seedUrl === undefined && !(options.config && 'seed' in options.config);
   const names = withSeed ? EXECUTOR_FILES : EXECUTOR_FILES.filter((name) => name !== SEED_FILE);
   const cacheAt = performance.now();
+  progress({ phase: 'cache' });
   const cached = await readAssetCache(names, digests);
   logPhase('cache', cacheAt, cached ? ` (hit: ${cached.size} files)` : ' (miss)');
   if (cached) {
@@ -599,10 +623,23 @@ async function remoteDir(base: URL, options: WebExecutorOptions, progress: (upda
   progress({ phase: 'download' });
   const downloadAt = performance.now();
   const files = new Map<string, Uint8Array>();
-  // Fetch each file with a per-file ceiling: do not buffer an oversize response.
+  // Fetch each file with a per-file ceiling: do not buffer an oversize response. The byte
+  // count is determinate once every file's Content-Length is in.
+  const lengths = new Map<string, number>();
+  let received = 0;
   await Promise.all(names.map(async (name) => {
     const response = await fetchOk(new URL(name, base), name);
-    const buf = await streamBounded(response, MAX_DIR_FILE_BYTES, name, new URL(name, base));
+    let fileDone = 0;
+    const buf = await streamBounded(response, MAX_DIR_FILE_BYTES, name, new URL(name, base), (done, total) => {
+      received += done - fileDone;
+      fileDone = done;
+      if (total != null) lengths.set(name, total);
+      progress({
+        phase: 'download',
+        index: received,
+        ...(lengths.size === names.length ? { total: [...lengths.values()].reduce((a, b) => a + b, 0) } : {}),
+      });
+    });
     files.set(name, new Uint8Array(buf));
   }));
   logPhase('download', downloadAt);
@@ -626,6 +663,7 @@ async function remotePackage(url: URL, options: WebExecutorOptions, progress: (u
   // The digest-keyed cache is read first; the seed counts only while the boot wants it.
   const names = EXECUTOR_FILES.filter((name) => name !== SEED_FILE || !seedOptedOut);
   const cacheAt = performance.now();
+  progress({ phase: 'cache' });
   const cached = await readAssetCache(names, digests);
   logPhase('cache', cacheAt, cached ? ` (hit: ${cached.size} files)` : ' (miss)');
   if (cached) {
@@ -637,7 +675,8 @@ async function remotePackage(url: URL, options: WebExecutorOptions, progress: (u
   const downloadAt = performance.now();
   const response = await fetchOk(url, 'package');
   // Stream the body: cancel before the ceiling, do not buffer the whole oversize response.
-  const compressed = await streamBounded(response, MAX_PACKAGE_COMPRESSED_BYTES, 'package', url);
+  const compressed = await streamBounded(response, MAX_PACKAGE_COMPRESSED_BYTES, 'package', url, (done, total) =>
+    progress({ phase: 'download', index: done, ...(total != null ? { total } : {}) }));
   logPhase('download', downloadAt);
   const untarAt = performance.now();
   const keep = EXECUTOR_FILES.map((name) => `package/dist/${name}`);
@@ -664,20 +703,34 @@ const UTF8 = new TextDecoder();
 /**
  * Reads a `Response` body as a stream, cancelling it once more than `maxBytes` arrive.
  * Unlike `response.arrayBuffer()` this refuses an oversize body before it is fully buffered.
+ * `onBytes` gets the count received after each chunk, and the body's Content-Length when
+ * it is known — the download's "n of m" for the boot bar.
  */
-async function streamBounded(response: Response, maxBytes: number, what: string, url: URL): Promise<ArrayBuffer> {
+async function streamBounded(
+  response: Response,
+  maxBytes: number,
+  what: string,
+  url: URL,
+  onBytes?: (done: number, total?: number) => void,
+): Promise<ArrayBuffer> {
   const cl = response.headers?.get('content-length') ?? null;
+  let expected: number | undefined;
   if (cl !== null) {
     const length = parseInt(cl, 10);
-    if (Number.isFinite(length) && length > maxBytes) {
-      await response.body?.cancel();
-      throw new Error(
-        `the web executor's ${what} (${url}) reports ${length} bytes, larger than the ${maxBytes}-byte limit`);
+    if (Number.isFinite(length)) {
+      if (length > maxBytes) {
+        await response.body?.cancel();
+        throw new Error(
+          `the web executor's ${what} (${url}) reports ${length} bytes, larger than the ${maxBytes}-byte limit`);
+      }
+      expected = length;
     }
   }
   if (!response.body) {
     // Fallback for environments (tests) where body is null but arrayBuffer is provided.
-    return response.arrayBuffer();
+    const buf = await response.arrayBuffer();
+    onBytes?.(buf.byteLength, buf.byteLength);
+    return buf;
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -692,6 +745,7 @@ async function streamBounded(response: Response, maxBytes: number, what: string,
         `the web executor's ${what} (${url}) exceeds the ${maxBytes}-byte limit`);
     }
     chunks.push(value);
+    onBytes?.(total, expected);
   }
   const result = new Uint8Array(total);
   let at = 0;

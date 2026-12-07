@@ -58,7 +58,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
     assert_eq!(languages, ["language.applyTemplate", "language.get"]);
     let mut expressions: Vec<&str> = methods
         .iter()
-        .filter(|m| m.starts_with("expression."))
+        .filter(|m| m.starts_with("expression.") && !unsupported.contains(m))
         .copied()
         .collect();
     expressions.sort();
@@ -68,9 +68,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
             "expression.create",
             "expression.get",
             "expression.getMany",
-            "expression.getRaw",
-            "expression.interact",
-            "expression.interactions"
+            "expression.getRaw"
         ]
     );
     // The calls the in-memory boot (S9) answers first, and the S13 installs.

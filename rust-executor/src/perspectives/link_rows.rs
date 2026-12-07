@@ -13,10 +13,13 @@
 //! the store last kept for it, versioned with the judge that wrote it
 //! ([`crate::identity::verdict::VERIFIER_VERSION`]). A row is keyed on the target as the
 //! store normalises it, so a removal by any spelling of the target finds it. The rebuild
-//! trusts the persisted verdict — it is the store's own judgement of that proof, and on
-//! wasm32 the judge's inputs (the signature, `SignerLog::Unknown`) do not change — so
+//! trusts the persisted verdict — it is the store's own judgement of that proof — so
 //! [`restore`] re-judges only a row whose verdict is missing or another version's, and
-//! writes the verdict it computes back with the row.
+//! writes the verdict it computes back with the row. A persisted verdict is not final for
+//! a listed signer: the judge's inputs (the signer's key log) change while the executor
+//! runs and between runs, the re-check judges the link again when they do, what the
+//! re-check writes is mirrored back to the row, and once after boot every link stored
+//! with a person is re-judged on a refreshed log.
 //!
 //! A row write that fails is returned to the caller and latched: the next
 //! [`crate::web::db::flush`] (the host's `files.flush`, which `terminate` runs) reports it,
@@ -57,7 +60,7 @@ fn latched<T>(
     result.map_err(|e| {
         // The store already took the write; put it back to the committed rows so it serves
         // what a restart would, and the caller's early return leaves nothing half-published.
-        let rolled_back = match restore(perspective_uuid, store) {
+        let rolled_back = match restore(perspective_uuid, store, None) {
             Ok(_) => "the live store was rolled back to the stored rows".to_string(),
             Err(r) => format!(
                 "rolling the live store back to the stored rows also failed, so it holds the write until the next restart: {r}"
@@ -192,8 +195,17 @@ pub struct RestoreStats {
 /// ([`crate::identity::verdict::LinkVerdict::from_versioned`]); the rest are judged on the
 /// rebuild and the verdict the store keeps for them is written back with the row, so the
 /// next start trusts them too.
+///
+/// `progress_label` is the perspective's name for the boot progress events: with it, the
+/// rebuild posts its row count (`status: restoring`) and, while rows are judged again,
+/// the proofs checked (`status: verifying`, through `verify_meter`). `latched` passes
+/// `None`: it is no boot step.
 #[cfg(target_arch = "wasm32")]
-pub fn restore(perspective_uuid: &str, store: &SparqlStore) -> Result<RestoreStats, anyhow::Error> {
+pub fn restore(
+    perspective_uuid: &str,
+    store: &SparqlStore,
+    progress_label: Option<&str>,
+) -> Result<RestoreStats, anyhow::Error> {
     let read_at = crate::rt::time::Instant::now();
     let rows = crate::db_backend::db_backend().get_link_rows(perspective_uuid)?;
     let read_ms = read_at.elapsed().as_millis() as u64;
@@ -210,7 +222,30 @@ pub fn restore(perspective_uuid: &str, store: &SparqlStore) -> Result<RestoreSta
         }
         reloads.push((row.link, row.own, verdict));
     }
-    store.reload_rows(reloads)?;
+    let phase = progress_label.map(|label| format!("perspective {label}"));
+    if let Some(phase) = &phase {
+        if !rejudged.is_empty() {
+            crate::agent::signatures::verify_meter::goal(rejudged.len() as u64, phase);
+        }
+    }
+    let result = store.reload_rows_progress(
+        reloads,
+        phase.as_ref().map(|phase| {
+            |done: usize| {
+                crate::language_host::install::emit_step(
+                    phase,
+                    Some("restoring"),
+                    Some(done as u32),
+                    Some(count as u32),
+                    None,
+                );
+            }
+        }),
+    );
+    if phase.is_some() {
+        crate::agent::signatures::verify_meter::clear_goal();
+    }
+    result?;
     let rebuild_ms = rebuild_at.elapsed().as_millis() as u64;
     let (verified, verify_ns) = crate::agent::signatures::verify_meter::take();
 

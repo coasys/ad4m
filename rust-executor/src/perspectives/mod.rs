@@ -173,7 +173,10 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
         .get_all_perspectives()
         .expect("Couldn't get perspectives from db");
 
-    for handle in handles {
+    // wasm32: the boot bar's "restoring <space> (n of m)" — each task's index in the plan.
+    #[cfg(target_arch = "wasm32")]
+    let total = handles.len() as u32;
+    for (index, handle) in handles.into_iter().enumerate() {
         let handle_clone = handle.clone();
 
         // Check if perspective already exists (initial quick check)
@@ -201,7 +204,13 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                 .clone()
                 .unwrap_or_else(|| handle_clone.uuid.clone());
             #[cfg(target_arch = "wasm32")]
-            crate::language_host::install::emit_phase(&format!("perspective {label}"), None);
+            crate::language_host::install::emit_step(
+                &format!("perspective {label}"),
+                None,
+                Some(index as u32 + 1),
+                Some(total),
+                None,
+            );
 
             let p = PerspectiveInstance::new(handle_clone.clone(), None);
 
@@ -210,9 +219,7 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
             // executor's own, not a pre-SPARQL store: the migration below must not read them
             // again (as peers' links, which would drop the verdict of the agent's own links).
             #[cfg(target_arch = "wasm32")]
-            let mut restored = None;
-            #[cfg(target_arch = "wasm32")]
-            match link_rows::restore(&handle_clone.uuid, &p.sparql_store).and_then(|stats| {
+            let restored = match link_rows::restore(&handle_clone.uuid, &p.sparql_store, Some(&label)).and_then(|stats| {
                 crate::db_backend::db_backend().mark_perspective_as_migrated(&handle_clone.uuid)?;
                 Ok(stats)
             }) {
@@ -224,7 +231,7 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                             handle_clone.uuid
                         );
                     }
-                    restored = Some(stats);
+                    Some(stats)
                 }
                 Err(e) => {
                     log::error!(
@@ -234,7 +241,7 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                     );
                     return;
                 }
-            }
+            };
 
             // Run literal:// → literal: URI migration (idempotent)
             match migration::migrate_links_from_rusqlite_to_sparql(
@@ -343,8 +350,11 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
             // the last perspective's at `languages`/`ready`).
             #[cfg(target_arch = "wasm32")]
             if let Some(stats) = &restored {
-                crate::language_host::install::emit_phase(
+                crate::language_host::install::emit_step(
                     &format!("perspective {label}"),
+                    None,
+                    Some(index as u32 + 1),
+                    Some(total),
                     Some(format!(
                         "perspective {label}: {} rows read {} ms, rebuilt {} ms ({} proofs verified in {} ms, {} rejudged), opened {} ms",
                         stats.rows,
