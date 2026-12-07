@@ -23,7 +23,7 @@
 | `run [flags]` | merges config file, `AD4M_*` and flags ([Executor config](../executor/config.md)), calls `rust_executor::run`, optionally `unlock_agent_at_startup`, then `exit_when_api_fails` |
 | `config print` | prints the merged config with secrets redacted |
 | `claim <offer> [--hint] [--no-wait]` | with the admin credential, claims an identity's offer (`identity.claimOffer`), prints the match code and waits for the confirmation (`identity.joinStatus`) |
-| `link-code` | with the admin credential, on a loopback address only: shows a device string, claims the offer a holder sends, and waits for the person to accept and the holder to confirm ([Joining](../identity/person-identity/joining.md)) |
+| `link-code` | with the admin credential, on a loopback address only: shows a device string, claims the offer a holder sends, asks the person to accept a held claim, and waits for the holder to confirm ([Joining](../identity/person-identity/joining.md)) |
 | `rekey` | with the admin credential, on a loopback address only: gives the executor a new main wallet key (`identity.rekey`) |
 | `local-ai install --store --state [--device] [--services]` | downloads the local AI runtimes and models without a running executor |
 
