@@ -60,14 +60,23 @@ GZ=$(gzip -9 -c "$WASM" | wc -c)
 mib() { awk -v b="$1" 'BEGIN { printf "%.1f MiB", b / 1048576 }'; }
 echo "wasm32 size: raw $RAW bytes ($(mib "$RAW")), gzip $GZ bytes ($(mib "$GZ"))"
 
-# 4. Tests under Node.
+# 4. Tests under Node. A test that never completes would hang the runner (the Node path has no
+#    test deadline), so the whole run is bounded from outside: a timeout fails the script.
+#    A missing wasm-bindgen-test-runner fails the script.
+TEST_DEADLINE="${WEB_EXECUTOR_TEST_DEADLINE:-900}"
 if command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+        TEST_WRAPPER=(timeout --kill-after=30 "$TEST_DEADLINE")
+    else
+        TEST_WRAPPER=()
+    fi
     if CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
-        cargo test -p web-executor-link-test --target "$TARGET" >"$LOG_DIR/test.log" 2>&1; then
+        "${TEST_WRAPPER[@]}" cargo test -p web-executor-link-test --target "$TARGET" \
+        >"$LOG_DIR/test.log" 2>&1; then
         PASSED=$(grep -oE '[0-9]+ passed' "$LOG_DIR/test.log" | awk '{ n += $1 } END { print n + 0 }')
         echo "wasm32 tests: $PASSED passed"
     else
-        echo "wasm32 tests: failed"
+        echo "wasm32 tests: failed (no result within ${TEST_DEADLINE}s)"
         echo "  log: $LOG_DIR/test.log"
         STATUS=1
     fi
