@@ -13,7 +13,7 @@ A stub is the wasm32 stand-in for a module the [web executor](README.md) does no
 | `languages` | `capability`, `error`, `literal` and `byte_array` are the native files. `call_stats` returns an empty list. `global_instance` returns the controller. A language the [web language host](languages.md) registered takes its calls through that channel. `language_by_ref` and `install_language` install by address through the host's install records; `load_core_system_languages` waits for the seed's system languages there. `is_language_loaded` and `language_by_address` answer for a registered language whose install is not running. `create_neighbourhood_with_context`, `get_neighbourhood` and `get_language_name` go through the seed's languages. Every other `LanguageController` call returns `LanguageError::RuntimeError` (the language runtime is not available in the web executor). `Language` has the capability set the host reported: `has` answers for it, and a capability it lacks gets the native absent answer (`commit` returns `None`, `sync` returns `Ok`). |
 | `identity` | The signature check is real (`signature_holds`, then `verdict::judge`). There are no key logs. [Link verdicts](../../../perspectives/links/verdicts.md) states the rule. `service()` returns 503. `anchor_for` returns `None`. `admit_call` refuses every custody call. |
 | `prolog_service` | `PrologService` has the native signatures. `PROLOG_MODE` is `Disabled`. Every query on the service returns the error `Prolog is not available in the web executor`. `ensure_perspective_pool` and `update_perspective_links` return the same error. `mark_dirty` does nothing. `has_perspective_pool` returns false. `_remove_perspective_pool` returns `Ok`. |
-| `ai_service` | `AIService::global_instance` returns an error. No model server runs. |
+| `ai_service` | The native module, not a stub: the `ai.*` handlers run, and the providers reach their model servers with `fetch` from the Worker — the tab still runs no model itself. Its `local` (child-process model servers) and `harness` (tool-calling loop) submodules are the stubs (`web/stubs/ai_local.rs`, `web/stubs/ai_harness.rs`), so `ai.local*` stays unavailable and no interpretation or agent session runs. |
 | `ai_sessions` | `types` is the native file. `session_any` reads the database. No `ai.session*` method is registered. |
 | `interpretation`, `agent_session` | Declared from `perspectives/mod.rs` by path. A run returns an error. |
 | `holochain_service` | `load_core_languages` returns `NotAvailable("Holochain")`. |
@@ -22,7 +22,7 @@ A stub is the wasm32 stand-in for a module the [web executor](README.md) does no
 | `mcp` | No MCP server. `shacl` is the native file. |
 | `sfu` | Re-exports the native event payloads and `IceServerSetting`. No call is hosted. |
 | `config_rpc` | The `ConfigChanged` payload only. `runtime.config` is not registered. |
-| other RPC namespaces | `register_ws_handlers` is empty except for the `unsupported_wasm` table: a method the SDK knows answers 501 "not supported in the web executor"; a name outside the SDK answers 404. |
+| other RPC namespaces | A method the SDK knows that no module registered answers 501 "not supported in the web executor" (`unsupported_wasm.rs`: `ai.local*`, `ai.session*` and the rest); a name outside the SDK answers 404. |
 
 `entanglement_service` is the native module, not a stub.
 

@@ -53,6 +53,7 @@ export interface WebExecutorCore {
   ): void
   attach_link_language(uuid: string, linkLanguage: string, creator: boolean): Promise<void>
   detach_link_language(uuid: string): Promise<void>
+  transcription_feed(streamIdsJson: string, body: Uint8Array): Promise<string>
 }
 
 export interface CoreConnection {
@@ -309,6 +310,11 @@ export function serveCore(
         'files.status': async () => ({ persistent: core.files_persistent() }),
         // Phase A2: the database's backend, `{ backend, persistent, skipped }`.
         'storage.status': async () => JSON.parse(core.storage_status()),
+        // The binary transcription feed — on the native executor
+        // `POST /api/v1/ai/transcription/feed`, which a WS frame cannot carry.
+        // The page's `fetchImpl` routes that URL here (`AIClient.feedTranscriptionStream`).
+        'ai.transcriptionFeed': async (args: { streamIds: string[]; audio: Uint8Array }) =>
+          core.transcription_feed(JSON.stringify(args.streamIds), args.audio),
         // A planned stop (stop.ts): flush once more, end every connection, take no new one,
         // and ack; the entry's `closed` then ends the Worker (its OPFS handles with it).
         'worker.close': async () => {

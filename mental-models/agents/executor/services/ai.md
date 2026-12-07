@@ -28,7 +28,7 @@ The **AI service** (`AIService`) sends LLM, embedding, transcription and speech 
 
    | Caller | Entry |
    |---|---|
-   | WebSocket RPC | `ai.prompt` (through an AI task), `ai.embed`, `ai.transcriptionOpen` / `ai.transcriptionClose`. Audio goes in through `POST /api/v1/ai/transcription/feed`. Text comes back as `transcription-text`. |
+   | WebSocket RPC | `ai.prompt` (through an AI task), `ai.embed`, `ai.transcriptionOpen` / `ai.transcriptionClose`. Audio goes in through `POST /api/v1/ai/transcription/feed` (on the web executor, the `ai.transcriptionFeed` worker op — same `feed_utterance`). Text comes back as `transcription-text`. |
    | `/v1` aggregator (OpenAI-shaped) | `/models`, `/chat/completions`, `/completions`, `/embeddings`, `/audio/transcriptions`, `/audio/speech`, `/realtime`. A chat for a model on an OpenAI-shaped endpoint goes to that endpoint as the client wrote it (`passthrough.rs`). The executor answers the other chats itself. |
    | the [harness](../../../perspectives/social-dna/interpretation/README.md), the tool-calling loop | `run_with_tools`, for interpretation, agent sessions ([MCP server](../../interfaces/mcp-server.md)) and AI sessions |
    | AI sessions | `ai.sessionCreate`, `ai.sessionSend`, `ai.sessionCancel`, `ai.sessionMessages`. `ai.sessionSend` starts a turn in a detached task and returns at once. The turn writes its answer and each tool call to `ai_messages` and sends `ai-session-changed`. One turn runs per session, at most 8 per caller, for at most 15 minutes. At start, the executor marks each `running` row `interrupted`. |

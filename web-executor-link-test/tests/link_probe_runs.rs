@@ -21,7 +21,9 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
     // expressions_ws the native `expression.*` reads and creates; languages_ws
     // registers `language.get` and `language.applyTemplate`; neighbourhoods_ws
     // the `neighbourhood.*` handlers (S13 install-by-address and join),
-    // runtime_ws `runtime.linkLanguageTemplates`. `unsupported_wasm` registers
+    // runtime_ws `runtime.linkLanguageTemplates`, ai_ws the `ai.*` handlers of
+    // the configured endpoints (the `ai.local*`/`ai.session*` names stay
+    // stubs). `unsupported_wasm` registers
     // every other SDK method as a 501 stub — including names inside these
     // namespaces (`language.publish`, `perspective.runAgent`), which is why
     // "outside the set" reads by namespace minus the stub table. Anything
@@ -35,6 +37,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
                 && !m.starts_with("language.")
                 && !m.starts_with("neighbourhood.")
                 && !m.starts_with("expression.")
+                && !m.starts_with("ai.")
                 && **m != "runtime.linkLanguageTemplates"
                 && !unsupported.contains(m)
         })

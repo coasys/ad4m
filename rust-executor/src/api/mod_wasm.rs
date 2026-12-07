@@ -38,6 +38,11 @@ pub mod expressions_ws;
 #[path = "unsupported_wasm.rs"]
 pub mod unsupported_wasm;
 
+// `ai.*` is the native file: the ai_service's model servers are reachable by fetch.
+// Its `local*` methods are native-only (registered 501 by `unsupported_wasm`), and the
+// binary transcription feed is `web::ai` (there is no axum server here).
+pub mod ai_ws;
+
 /// Handler modules outside ring 2: each registers no method on wasm32.
 macro_rules! no_handlers {
     ($($module:ident),* $(,)?) => {
@@ -52,7 +57,6 @@ macro_rules! no_handlers {
 no_handlers!(
     agent_session_ws,
     ai_sessions_ws,
-    ai_ws,
     config_ws,
     hosting_ws,
     key_login_ws,

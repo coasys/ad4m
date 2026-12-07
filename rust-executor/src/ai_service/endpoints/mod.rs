@@ -7,9 +7,10 @@
 //! 60-second health loop, the `model-status` / `ai-endpoint-status` events, and the
 //! per-request limits an operator sets on an endpoint (timeout, concurrency cap).
 
+use crate::rt::time::Instant;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use super::providers::discovery::{
@@ -359,10 +360,18 @@ impl FailureSays {
             };
         }
         // A client that keeps reqwest's error (transcription) rather than wrapping it.
+        // wasm32's fetch backend types a refused connection as a request error, the
+        // closest it reports.
+        #[cfg(not(target_arch = "wasm32"))]
         let refused = error
             .chain()
             .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
             .any(reqwest::Error::is_connect);
+        #[cfg(target_arch = "wasm32")]
+        let refused = error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+            .any(reqwest::Error::is_request);
         refused.then_some(Self::CheckEndpoint)
     }
 }
@@ -377,7 +386,7 @@ pub fn after_failed_request(endpoint_id: &str, remote_model: &str, error: &anyho
         return;
     };
     let (endpoint_id, remote_model) = (endpoint_id.to_string(), remote_model.to_string());
-    tokio::spawn(async move {
+    crate::rt::spawn(async move {
         match says {
             FailureSays::CheckEndpoint => {
                 // The stored endpoint: a client's copy holds the health of when it was built.
@@ -404,8 +413,10 @@ pub fn after_failed_request(endpoint_id: &str, remote_model: &str, error: &anyho
 /// Check every endpoint now and then every [`HEALTH_INTERVAL`], for as long as the
 /// executor runs.
 pub fn spawn_health_loop() {
-    tokio::spawn(async {
-        let mut interval = tokio::time::interval(HEALTH_INTERVAL);
+    crate::rt::spawn(async {
+        let mut interval = crate::rt::time::interval(HEALTH_INTERVAL);
+        // wasm32's interval is Burst-only (web::time); Delay is the native setting.
+        #[cfg(not(target_arch = "wasm32"))]
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
@@ -754,7 +765,7 @@ mod tests {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(1), next)
+        crate::rt::time::timeout(Duration::from_secs(1), next)
             .await
             .ok()
             .flatten()
@@ -858,7 +869,7 @@ mod tests {
         topic: Topic,
         endpoint_id: &str,
     ) -> std::sync::Arc<Event> {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        crate::rt::time::timeout(Duration::from_secs(10), async {
             loop {
                 let event = events.recv().await.expect("the event channel stays open");
                 if event.topic == topic && event.payload["endpointId"] == endpoint_id {

@@ -35,8 +35,10 @@ pub(crate) const MAX_UTTERANCE_SAMPLES: usize = MAX_UTTERANCE_BYTES / std::mem::
 pub(super) const MAX_WAITING_UTTERANCES: usize = 8;
 
 /// Silero's window at [`SAMPLE_RATE`]: 512 samples, 32 ms.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const VAD_WINDOW: usize = 512;
 /// A window is speech above this probability (dev: the Kalosm rechunker's start threshold).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const VAD_SPEECH_PROBABILITY: f32 = 0.6;
 /// An utterance is speech when at least this share of its windows is (dev: rejects
 /// transients).
@@ -47,10 +49,28 @@ pub(crate) const VAD_MIN_SPEECH_RATIO: f32 = 0.33;
 /// on macOS, where ONNX Runtime is loaded at run time, until an explicit local AI install
 /// put it in the store (`local::onnx_runtime`; a stream never downloads it). Every
 /// utterance passes then, with a warning at open, rather than the stream refusing all audio.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct SpeechGate {
     vad: Option<voice_activity_detector::VoiceActivityDetector>,
 }
 
+/// wasm32: no VAD model and no ONNX Runtime — the gate is always open (`speech_ratio` 1.0),
+/// the same state `SpeechGate` is in where ONNX Runtime is absent.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct SpeechGate;
+
+#[cfg(target_arch = "wasm32")]
+impl SpeechGate {
+    pub(crate) fn new() -> Self {
+        SpeechGate
+    }
+
+    pub(crate) fn speech_ratio(&mut self, _samples: &[f32]) -> f32 {
+        1.0
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl SpeechGate {
     /// Without ONNX Runtime (macOS, before local AI is set up with transcription) the gate
     /// is open; nothing is downloaded.
@@ -143,6 +163,8 @@ pub(crate) fn endpoint_transcriber(model_id: &str) -> Result<(OpenAiTranscribe, 
 /// How long one upstream call of the transcription model `model_id` may take: its
 /// endpoint's `request_timeout_secs`, else the provider's
 /// [`REQUEST_TIMEOUT`](super::providers::audio::REQUEST_TIMEOUT).
+/// The realtime `/v1` route reads it; the stream workers bound each call themselves.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn call_timeout(model_id: &str) -> std::time::Duration {
     let default = super::providers::audio::REQUEST_TIMEOUT;
     let db = crate::db_backend::db_backend();
@@ -270,7 +292,7 @@ pub(super) struct Utterance {
     pub samples: Vec<f32>,
     pub done: oneshot::Sender<Result<()>>,
     /// When admission accepted it. Queue wait starts here.
-    pub enqueued_at: tokio::time::Instant,
+    pub enqueued_at: crate::rt::time::TimerInstant,
 }
 
 /// A stream on an endpoint. Its worker takes the utterances in the order they were fed.
@@ -391,7 +413,7 @@ impl RemoteStream {
                 audio_ms,
             );
         };
-        let (gate, samples, speech_ratio) = match tokio::task::spawn_blocking(move || {
+        let (gate, samples, speech_ratio) = match crate::rt::spawn_blocking(move || {
             let mut gate = gate;
             let ratio = gate.speech_ratio(&samples);
             (gate, samples, ratio)
@@ -431,7 +453,7 @@ impl RemoteStream {
             file_name: "utterance.wav".into(),
             mime: "audio/wav".into(),
         };
-        let started = tokio::time::Instant::now();
+        let started = crate::rt::time::TimerInstant::now();
         let (pieces_tx, mut pieces) = mpsc::unbounded_channel::<String>();
         let call = self
             .client
@@ -604,7 +626,8 @@ mod tests {
     /// An upstream that must not be called.
     struct NoUpstream;
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl RemoteTranscribe for NoUpstream {
         async fn transcribe(
             &self,

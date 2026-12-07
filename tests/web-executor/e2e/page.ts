@@ -20,6 +20,7 @@ let socket: WebSocket | null = null
 let opening: Promise<WebSocket> | null = null
 let nextId = 0
 const pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
+const pushedEvents: { type: string; [k: string]: unknown }[] = []
 
 function open(): Promise<WebSocket> {
   if (socket && socket.readyState === 1) return Promise.resolve(socket)
@@ -31,7 +32,11 @@ function open(): Promise<WebSocket> {
     ws.onmessage = (event: MessageEvent) => {
       const msg = JSON.parse(event.data)
       const waiter = msg.id !== undefined ? pending.get(msg.id) : undefined
-      if (!waiter) return
+      if (!waiter) {
+        // A pushed event carries `type` and no `id` (`transcription-text`, ...).
+        if (msg.type !== undefined) pushedEvents.push(msg)
+        return
+      }
       pending.delete(msg.id)
       if (msg.error) waiter.reject(new Error(`${msg.error.code} ${msg.error.message}`))
       else waiter.resolve(msg.result)
@@ -140,6 +145,16 @@ const e2e = {
   releaseBlock: () => new BroadcastChannel(RELEASE_CHANNEL).postMessage('go'),
   /** A worker op (`storage.status`, `files.flush`, `localLanguage.load`, ...). */
   call: (name: string, args?: unknown) => (tab ? tab.call(name, args) : executor!.host.call(name, args)),
+  /** The binary utterance feed: Float32 samples to the `ai.transcriptionFeed` op — the
+   * worker-op half of `POST /api/v1/ai/transcription/feed` (connect's `makeBrowserFetch`
+   * routes to the same op). */
+  feed: (streamIds: string[], samples: number[]) => {
+    const audio = new Uint8Array(new Float32Array(samples).buffer)
+    return tab ? tab.call('ai.transcriptionFeed', { streamIds, audio })
+               : executor!.host.call('ai.transcriptionFeed', { streamIds, audio })
+  },
+  /** The pushed event frames the socket got ({type, ...payload}), in order. */
+  events: () => pushedEvents.slice(),
   rpc,
   opfsEntries,
   persisted: () => navigator.storage.persisted(),

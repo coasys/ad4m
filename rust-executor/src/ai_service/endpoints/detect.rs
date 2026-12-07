@@ -18,8 +18,8 @@ use crate::types::{AiCapability, DetectedEndpoint, EndpointKind};
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Ollama; llama-server (default, and the Docker examples' 8080, which whisper.cpp also
-/// uses); vLLM and speaches; the Parakeet server.
-const PORTS: [u16; 5] = [11434, 9931, 8080, 8000, 5092];
+/// uses); vLLM and speaches; the Parakeet server; LM Studio.
+const PORTS: [u16; 6] = [11434, 9931, 8080, 8000, 5092, 1234];
 
 /// IPv4 first: a server on both answers once, as its IPv4 address.
 const HOSTS: [&str; 2] = ["127.0.0.1", "[::1]"];
@@ -41,7 +41,7 @@ pub async fn detect_endpoints() -> Vec<DetectedEndpoint> {
 }
 
 /// The ports detection probes, for the local AI supervisor to stay off.
-pub const PROBED_PORTS: [u16; 5] = PORTS;
+pub const PROBED_PORTS: [u16; 6] = PORTS;
 
 /// The loopback ports of the managed endpoints (`Endpoint::managed`).
 fn managed_ports() -> Vec<u16> {
@@ -71,7 +71,12 @@ pub async fn detect_on(candidates: Vec<Url>) -> Vec<DetectedEndpoint> {
 }
 
 async fn get_json(http: &reqwest::Client, url: String) -> Option<Value> {
-    let response = http.get(url).send().await.ok()?;
+    // wasm32's fetch backend has no request timeout: a port that accepts and never
+    // answers would hold the scan, so the send is bounded the same way on it.
+    let response = crate::rt::time::timeout(PROBE_TIMEOUT, http.get(url).send())
+        .await
+        .ok()?
+        .ok()?;
     if !response.status().is_success() {
         return None;
     }

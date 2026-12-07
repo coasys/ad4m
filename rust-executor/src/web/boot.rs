@@ -197,6 +197,20 @@ pub fn boot(config_json: &str) -> Result<(), String> {
     // the Oxigraph stores themselves are in memory and are rebuilt from SQLite link rows at boot.
     crate::perspectives::open_at_start();
 
+    // The AI service, in the background — native `run()` awaits it, the page's first `ai.*`
+    // call waits on `global_instance()` instead. The health loop follows it, as native.
+    // `endpoints::config::apply` is not run: `Ad4mConfig::unprepared` names no AI settings
+    // (a seed cannot carry one — `ai_endpoints`' keys come from the environment, which a
+    // Worker has none of). The page registers its endpoints through `ai.addEndpoint`, into
+    // the same `ai_endpoints` table the config would.
+    crate::rt::spawn(async {
+        if let Err(e) = crate::ai_service::AIService::init_global_instance().await {
+            log::warn!("the AI service did not start: {e}");
+            return;
+        }
+        crate::ai_service::endpoints::spawn_health_loop();
+    });
+
     let operator = RequestContext::open("", &None, ListenerReach::Loopback)
         .map_err(|e| format!("operator session: {e}"))?;
     debug_assert!(operator.is_operator());
@@ -219,6 +233,12 @@ pub fn boot(config_json: &str) -> Result<(), String> {
 /// The handler map, once booted: every connection dispatches through it.
 pub(crate) fn handlers() -> Option<Arc<HandlerMap>> {
     CORE.with(|core| core.borrow().as_ref().map(|core| core.handlers.clone()))
+}
+
+/// The boot's operator context: every `ai.*` call the page's own ops make
+/// (`web::ai::transcription_feed`) runs as it, as a WorkerSocket connection does.
+pub(crate) fn operator() -> Option<Arc<RequestContext>> {
+    CORE.with(|core| core.borrow().as_ref().map(|core| core.operator.clone()))
 }
 
 /// One request frame in, its reply frame out, as on the RPC socket (`api/ws_rpc.rs`):

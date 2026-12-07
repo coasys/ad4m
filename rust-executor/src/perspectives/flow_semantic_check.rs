@@ -13,7 +13,8 @@ use crate::perspectives::flow_evaluator::SatisfiedTransition;
 use anyhow::Result;
 
 /// The one LLM call the gate needs, behind a trait so tests can script it.
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait SemanticCheckLlm: Send + Sync {
     async fn confirm(&self, prompt: &str) -> Result<String>;
 }
@@ -105,7 +106,8 @@ pub struct AIServiceSemanticCheck {
     pub task_id: String,
 }
 
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl SemanticCheckLlm for AIServiceSemanticCheck {
     async fn confirm(&self, prompt: &str) -> Result<String> {
         let ai = crate::ai_service::AIService::global_instance()

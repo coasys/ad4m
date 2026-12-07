@@ -35,6 +35,12 @@
 //   9. the package source, a reload in between: the cold boot logs download → untar → verify
 //      and misses the asset cache; the warm one hits it (no second fetch) — a cold-vs-warm
 //      boot timeline (`[ad4m boot]` lines + `browserprogress` events).
+//  10. the AI surface against a local stub OpenAI-compatible server: `ai.addEndpoint` /
+//      `addModel` / `addTask`, `ai.prompt` over `/v1/chat/completions`, and a transcription
+//      stream fed through the `ai.transcriptionFeed` op answering `transcription-text`.
+//  11. Connect's settings AI section in browser mode: "Scan this device" finds the stub on a
+//      well-known port (`ai.detectEndpoints`), "Use" registers the endpoint and models, and
+//      the defaults land in the dialog. E2E_SCREENSHOTS saves the scan and section shots.
 
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
@@ -167,6 +173,66 @@ function serve(headers = {}) {
     }
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
+}
+
+// --- stub OpenAI-compatible server ----------------------------------------------------------
+// What the AI case needs: an OpenAI-shaped endpoint the Worker's reqwest (fetch) can reach —
+// `/v1/chat/completions` for `ai.prompt`, `/v1/audio/transcriptions` for the utterance feed,
+// `/v1/models` for the endpoint scan. CORS-open like a local Ollama (OLLAMA_ORIGINS=*).
+// `ports` (default just any free port): tried in order first — `ai.detectEndpoints` only
+// probes the well-known local ports, so the scan case binds one of them.
+function serveOpenAiStub(ports = []) {
+  const requests = [];
+  const server = createServer((req, res) => {
+    const cors = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': '*',
+      'access-control-allow-methods': '*',
+    };
+    const url = new URL(req.url, 'http://x');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      if (req.method === 'OPTIONS') { res.writeHead(204, cors).end(); return; }
+      requests.push(`${req.method} ${url.pathname}`);
+      const json = (payload) => res.writeHead(200, { ...cors, 'content-type': 'application/json' }).end(JSON.stringify(payload));
+      if (url.pathname === '/v1/models') {
+        json({ object: 'list', data: [{ id: 'stub-llm', object: 'model' }, { id: 'stub-whisper', object: 'model' }] });
+      } else if (url.pathname === '/v1/chat/completions') {
+        let stream = false;
+        try { stream = JSON.parse(body.toString()).stream === true; } catch { /* not JSON */ }
+        if (stream) {
+          // The interpretation/session paths stream; `ai.prompt` does not, but answer both.
+          res.writeHead(200, { ...cors, 'content-type': 'text/event-stream' }).end(
+            'data: {"choices":[{"delta":{"role":"assistant","content":"stub LLM reply"}}]}\n\n' +
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' +
+            'data: [DONE]\n\n');
+        } else {
+          json({ id: 'chatcmpl-1', object: 'chat.completion', created: 0, model: 'stub-llm',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'stub LLM reply' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
+        }
+      } else if (url.pathname === '/v1/audio/transcriptions') {
+        json({ text: 'stub transcript of the utterance' });
+      } else {
+        res.writeHead(404, cors).end();
+      }
+    });
+  });
+  return new Promise((resolve, reject) => {
+    // `ports`: probe ports in order (the detect case needs a well-known one), then any.
+    const candidates = [...ports, 0];
+    const attempt = (i) => {
+      const onError = (err) => (i + 1 < candidates.length ? attempt(i + 1) : reject(err));
+      server.once('error', onError);
+      server.listen(candidates[i], '127.0.0.1', () => {
+        server.removeListener('error', onError);
+        resolve({ server, requests });
+      });
+    };
+    attempt(0);
+  });
 }
 
 // --- browser helpers ----------------------------------------------------------------------
@@ -691,6 +757,107 @@ const cases = [
       return `1 package fetch; ready at ${readyAt(coldProgress)} ms cold, ${readyAt(warmProgress)} ms warm`;
     } finally {
       await context.close();
+    }
+  }],
+
+  // The AI surface end to end in a real browser: the page registers an OpenAI-compatible
+  // endpoint + models over `ai.add*` RPCs, an `ai.prompt` runs chat/completions, and a
+  // transcription stream's utterance feed (`ai.transcriptionFeed` worker op — the web
+  // executor's half of `POST /api/v1/ai/transcription/feed`) comes back as a pushed
+  // `transcription-text` event. Against the stub server, in the real Worker.
+  ['AI: endpoint registration, ai.prompt, and a fed utterance returns transcription-text', async () => {
+    const stub = await serveOpenAiStub();
+    const context = await diskContext();
+    try {
+      const baseUrl = `http://127.0.0.1:${stub.server.address().port}`;
+      const page = await openPage(context, 'ai');
+      await e(page, () => globalThis.e2e.single());
+      await rpc(page, 'agent.generate', { passphrase: PASS });
+      const endpoint = await rpc(page, 'ai.addEndpoint', {
+        name: 'stub', kind: 'OPEN_AI_COMPATIBLE', baseUrl, apiKey: 'sk-stub',
+        capabilities: ['chat', 'transcription'],
+      });
+      if (!endpoint?.id) fail(`addEndpoint: ${JSON.stringify(endpoint)}`);
+      const llmId = await rpc(page, 'ai.addModel', { model: { name: 'stub llm', modelType: 'LLM', endpointId: endpoint.id, remoteModel: 'stub-llm' } });
+      const whisperId = await rpc(page, 'ai.addModel', { model: { name: 'stub whisper', modelType: 'TRANSCRIPTION', endpointId: endpoint.id, remoteModel: 'stub-whisper' } });
+      const task = await rpc(page, 'ai.addTask', { task: { name: 'stub task', modelId: llmId, systemPrompt: 'You are a stub.', promptExamples: [] } });
+      const answer = await rpc(page, 'ai.prompt', { taskId: task.taskId, prompt: 'say hi' });
+      if (answer !== 'stub LLM reply') fail(`ai.prompt answered ${JSON.stringify(answer)}`);
+      // The pushed event needs an opt-in first (events.watch), like any other event.
+      await rpc(page, 'events.watch', { 'transcription-text': null });
+      const streamId = await rpc(page, 'ai.transcriptionOpen', { modelId: whisperId });
+      await e(page, (id) => globalThis.e2e.feed([id], new Array(16000).fill(0.01)), streamId);
+      const event = await waitFor('a transcription-text event', () =>
+        e(page, () => globalThis.e2e.events().find((ev) => ev.type === 'transcription-text')), 15000);
+      const text = event.text ?? event.data?.text;
+      if (text !== 'stub transcript of the utterance') fail(`transcription-text ${JSON.stringify(event)}`);
+      await rpc(page, 'ai.transcriptionClose', { streamId });
+      const got = stub.requests.join(', ');
+      for (const path of ['/v1/chat/completions', '/v1/audio/transcriptions'])
+        if (!stub.requests.some((r) => r.endsWith(path))) fail(`stub never saw POST ${path} (got ${got})`);
+      return `endpoint ${endpoint.id.slice(0, 8)}…; prompt answered "${answer}"; fed 16000 samples, ` +
+        `transcription-text "${text}" pushed; stub saw ${got}`;
+    } finally {
+      await context.close();
+      stub.server.close();
+    }
+  }],
+
+  // Connect's browser-mode settings AI section, for real: the "Scan this device" button runs
+  // `ai.detectEndpoints` — the Worker probes the well-known local ports, finds the stub on
+  // one, and "Use" registers the endpoint and its models (LLM + transcription defaults).
+  ['connect: the AI section detects a local server and registers its models', async () => {
+    if (!existsSync(path.join(out, 'connect.js'))) {
+      throw new Skip("connect/ deps missing (pnpm install at the root): Connect's page was not built");
+    }
+    // `ai.detectEndpoints` probes the well-known local ports only.
+    const stub = await serveOpenAiStub([8000, 11434, 1234, 8080, 5092, 9931]);
+    const shots = process.env.E2E_SCREENSHOTS;
+    const shot = async (page, name) => {
+      if (!shots) return;
+      await mkdir(shots, { recursive: true });
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: path.join(shots, `connect-${name}.png`) });
+    };
+    const context = await diskContext();
+    try {
+      const baseUrl = `http://127.0.0.1:${stub.server.address().port}`;
+      const page = await context.newPage();
+      await page.setViewportSize({ width: 900, height: 1100 });
+      page.on('pageerror', (err) => logs.push(`[connect-ai] pageerror ${err.message}`));
+      page.on('console', (msg) => { if (msg.type() === 'error') logs.push(`[connect-ai] ${msg.text()}`); });
+      await page.goto(`${origin}/connect.html?log=${process.env.E2E_CORE_LOG ?? 'error'}`);
+      await page.waitForFunction(() => document.title.endsWith('ready'));
+      const c = (fn) => page.evaluate(fn);
+      await page.locator('[data-testid=run-in-browser]').click({ timeout: 20000 });
+      await page.locator('browser-agent input[name=repeat]').waitFor({ timeout: 60000 });
+      await page.locator('browser-agent input[name=passphrase]').fill(PASS);
+      await page.locator('browser-agent input[name=repeat]').fill(PASS);
+      await page.locator('browser-agent button[type=submit]').click();
+      await waitFor('authenticated after create', () => c(() => globalThis.connectE2E.authState() === 'authenticated'), 60000);
+      await waitFor('client promise', () => c(() => globalThis.connectE2E.ready()));
+
+      await page.locator('[aria-label="Open settings"]').click();
+      await page.locator('[data-testid=ai-section]').waitFor({ timeout: 10000 });
+      await page.locator('[data-testid=ai-scan]').click();
+      // The detect probes run from the Worker against this machine's loopback ports.
+      const detected = page.locator('[data-testid=ai-detected]').filter({ hasText: '127.0.0.1' });
+      await detected.waitFor({ timeout: 60000 });
+      if (!(await detected.textContent()).includes(baseUrl))
+        fail(`detected ${await detected.textContent()}, want ${baseUrl}`);
+      await shot(page, 'ai-scan');
+      await detected.locator('button').click(); // "Use": register endpoint + its models
+      await waitFor('the stub llm as LLM default', async () =>
+        (await page.locator('[data-testid=ai-default-LLM]').textContent())?.includes('stub-llm'), 30000);
+      await waitFor('the stub whisper as transcription default', async () =>
+        (await page.locator('[data-testid=ai-default-TRANSCRIPTION]').textContent())?.includes('stub-whisper'), 15000);
+      await shot(page, 'ai-section');
+      const endpoints = await page.locator('[data-testid=ai-endpoint]').count();
+      return `scan found ${baseUrl}; "Use" registered it — LLM default stub-llm, ` +
+        `transcription default stub-whisper, ${endpoints} endpoint row(s) in the dialog`;
+    } finally {
+      await context.close();
+      stub.server.close();
     }
   }],
 ];

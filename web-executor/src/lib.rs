@@ -418,6 +418,29 @@ pub fn unregister_language(address: String) {
     rust_executor::language_host::unregister_language(&address);
 }
 
+/// Feeds one utterance of PCM Float32 little-endian samples to the open transcription
+/// streams named in `stream_ids_json` (a JSON array of strings).
+///
+/// This is what `POST /api/v1/ai/transcription/feed` is on the native executor — the
+/// binary feed `AIClient.feedTranscriptionStream` posts. There is no HTTP listener here,
+/// so the page's `fetchImpl` routes that URL to this export through the Worker. Resolves
+/// when every stream took the utterance; rejects with the first failure's message, as the
+/// feed's error is.
+#[wasm_bindgen]
+pub fn transcription_feed(stream_ids_json: String, body: &[u8]) -> js_sys::Promise {
+    let stream_ids: Vec<String> = match serde_json::from_str(&stream_ids_json) {
+        Ok(ids) => ids,
+        Err(e) => return js_sys::Promise::reject(&JsValue::from_str(&format!("stream ids: {e}"))),
+    };
+    let body = body.to_vec();
+    wasm_bindgen_futures::future_to_promise(async move {
+        rust_executor::web::ai::transcription_feed(stream_ids, &body)
+            .await
+            .map(|()| JsValue::from_str("true"))
+            .map_err(|e| JsValue::from_str(&e))
+    })
+}
+
 /// `neighbourhood.publish`/`join` on the web executor: gives `uuid` a
 /// neighbourhood over the already-registered `link_language` address.
 /// `creator` is the publish path: the perspective's shared links go out once

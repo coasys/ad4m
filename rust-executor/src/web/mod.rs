@@ -1,5 +1,6 @@
 //! Code that exists only in the web executor (wasm32). Declared in `lib_wasm.rs` only.
 
+pub mod ai;
 pub mod boot;
 pub mod db;
 pub mod fs;

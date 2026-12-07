@@ -13,7 +13,6 @@
 //! [`discovery::discover_for`] from its [`EndpointKind`](crate::types::EndpointKind).
 
 use anyhow::{anyhow, Result};
-use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::types::{Endpoint, ModelApiType};
@@ -318,7 +317,8 @@ pub struct ChatReply {
 /// One instance per configured model, built once when the model loads and called
 /// concurrently for every prompt on it — so an implementation may hold a
 /// connection pool, but must not hold per-request state.
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait RemoteChat: Send + Sync {
     /// Whether tools can be handed to this provider as structured
     /// definitions, and calls read back as structured blocks.

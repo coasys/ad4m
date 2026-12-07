@@ -499,9 +499,12 @@ async fn close_transcription_stream(
 }
 
 // ── Local AI ──
+// Native only: the web executor runs no child processes. `unsupported_wasm` answers the
+// `ai.local*` methods 501.
 
 /// The answer to a failed local AI call: an install while one runs, a plan that does not
 /// fit, nothing installed to start, or a write to a managed endpoint is a bad request.
+#[cfg(not(target_arch = "wasm32"))]
 fn local_error(e: anyhow::Error) -> WsRpcError {
     if e.downcast_ref::<local::LocalAiRefused>().is_some()
         || e.downcast_ref::<crate::db::InvalidEndpoint>().is_some()
@@ -513,6 +516,7 @@ fn local_error(e: anyhow::Error) -> WsRpcError {
 }
 
 /// This device: OS, CPU, memory, GPUs, the backends a runtime can use, the memory budget.
+#[cfg(not(target_arch = "wasm32"))]
 async fn local_hardware(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     Ok(serde_json::to_value(
         local::hardware().await.map_err(local_error)?,
@@ -520,18 +524,21 @@ async fn local_hardware(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
 }
 
 /// What `ai.localInstall` would download and run here, and whether it fits.
+#[cfg(not(target_arch = "wasm32"))]
 async fn local_plan(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     Ok(serde_json::to_value(
         local::current_plan().await.map_err(local_error)?,
     )?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn local_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     Ok(serde_json::to_value(local::status().await)?)
 }
 
 /// Downloads the plan's runtimes and models (progress as `ai-local-progress`), then starts
 /// and registers them. Minutes for a first install.
+#[cfg(not(target_arch = "wasm32"))]
 async fn local_install(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: local::InstallParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {e}")))?;
@@ -540,16 +547,19 @@ async fn local_install(params: Value, _ctx: Arc<RequestContext>) -> Result<Value
     )?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn local_start(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     Ok(serde_json::to_value(
         local::start().await.map_err(local_error)?,
     )?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn local_stop(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     Ok(serde_json::to_value(local::stop().await)?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn local_remove(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: local::RemoveParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {e}")))?;
@@ -603,25 +613,29 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // ── Local AI: reads for the main agent's sessions, process control for the operator.
     // Installing downloads gigabytes and starts processes on this machine: no app token
     // does that, only the admin credential (or a loopback executor without one).
-    map.method::<NoParams, local::hardware::LocalHardware>("ai.localHardware", local_hardware)
-        .read()
-        .guard(Guard::Executor(AI_READ_CAPABILITY.clone()));
-    map.method::<NoParams, local::plan::LocalPlan>("ai.localPlan", local_plan)
-        .read()
-        .guard(Guard::Executor(AI_READ_CAPABILITY.clone()));
-    map.method::<NoParams, local::LocalStatus>("ai.localStatus", local_status)
-        .read()
-        .guard(Guard::Executor(AI_READ_CAPABILITY.clone()));
-    map.method::<local::InstallParams, local::LocalStatus>("ai.localInstall", local_install)
-        .long()
-        .guard(Guard::Operator);
-    map.method::<NoParams, local::LocalStatus>("ai.localStart", local_start)
-        .long()
-        .guard(Guard::Operator);
-    map.method::<NoParams, local::LocalStatus>("ai.localStop", local_stop)
-        .guard(Guard::Operator);
-    map.method::<local::RemoveParams, bool>("ai.localRemove", local_remove)
-        .guard(Guard::Operator);
+    // wasm32: unsupported_wasm answers these 501.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        map.method::<NoParams, local::hardware::LocalHardware>("ai.localHardware", local_hardware)
+            .read()
+            .guard(Guard::Executor(AI_READ_CAPABILITY.clone()));
+        map.method::<NoParams, local::plan::LocalPlan>("ai.localPlan", local_plan)
+            .read()
+            .guard(Guard::Executor(AI_READ_CAPABILITY.clone()));
+        map.method::<NoParams, local::LocalStatus>("ai.localStatus", local_status)
+            .read()
+            .guard(Guard::Executor(AI_READ_CAPABILITY.clone()));
+        map.method::<local::InstallParams, local::LocalStatus>("ai.localInstall", local_install)
+            .long()
+            .guard(Guard::Operator);
+        map.method::<NoParams, local::LocalStatus>("ai.localStart", local_start)
+            .long()
+            .guard(Guard::Operator);
+        map.method::<NoParams, local::LocalStatus>("ai.localStop", local_stop)
+            .guard(Guard::Operator);
+        map.method::<local::RemoveParams, bool>("ai.localRemove", local_remove)
+            .guard(Guard::Operator);
+    }
 
     // Ollama only. Progress goes out as `model-status`.
     map.method::<AiUpstreamModelParams, bool>("ai.pullModel", pull_model)
@@ -689,38 +703,29 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 }
 
 // ── HTTP-only: binary transcription feed ────────────────────────────────────
-// This endpoint receives raw PCM Float32 LE bytes via HTTP POST.
-// It cannot go through WS JSON, so it stays as a regular Axum handler.
+// This endpoint receives raw PCM Float32 LE bytes. It cannot go through WS JSON, so on
+// native it is an axum handler and on wasm32 a worker op (web::ai).
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::auth::AppState;
 use super::errors::ApiError;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::extract::State;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::response::Json;
 
-/// POST /ai/transcription/feed
-///
-/// Accepts raw PCM Float32 little-endian bytes (application/octet-stream).
-/// Stream IDs are passed via `X-Stream-Ids` header (comma-separated).
-pub async fn feed_transcription_stream(
-    State(_state): State<AppState>,
-    context: RequestContext,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> Result<Json<String>, ApiError> {
+/// Feed one utterance of raw PCM Float32 little-endian bytes to `stream_ids`, as
+/// `context`: the checks and the per-stream errors of the HTTP feed, shared with the web
+/// executor's worker op.
+pub(crate) async fn feed_utterance(
+    context: &RequestContext,
+    stream_ids: Vec<String>,
+    body: &[u8],
+) -> Result<(), ApiError> {
     context
         .require(&AI_TRANSCRIBE_CAPABILITY)
-        .map_err(|e| ApiError::Forbidden(e))?;
+        .map_err(ApiError::Forbidden)?;
     check_credits(context.user_did()).map_err(|e| ApiError::Forbidden(e.message))?;
-
-    let stream_ids_header = headers
-        .get("x-stream-ids")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let stream_ids: Vec<String> = stream_ids_header
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
 
     if stream_ids.is_empty() {
         return Err(ApiError::BadRequest(
@@ -756,10 +761,11 @@ pub async fn feed_transcription_stream(
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     // Concurrently: a stream on an endpoint answers once its utterance is transcribed.
-    let outcomes = futures::future::join_all(stream_ids.iter().map(|stream_id| {
-        service.feed_transcription_stream(stream_id, audio_f32.clone(), &context)
-    }))
-    .await;
+    let outcomes =
+        futures::future::join_all(stream_ids.iter().map(|stream_id| {
+            service.feed_transcription_stream(stream_id, audio_f32.clone(), context)
+        }))
+        .await;
     let errors: Vec<String> = stream_ids
         .iter()
         .zip(outcomes)
@@ -770,7 +776,30 @@ pub async fn feed_transcription_stream(
         })
         .collect();
 
-    feed_outcome(&errors, stream_ids.len())?;
+    feed_outcome(&errors, stream_ids.len())
+}
+
+/// POST /ai/transcription/feed
+///
+/// Accepts raw PCM Float32 little-endian bytes (application/octet-stream).
+/// Stream IDs are passed via `X-Stream-Ids` header (comma-separated).
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn feed_transcription_stream(
+    State(_state): State<AppState>,
+    context: RequestContext,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<String>, ApiError> {
+    let stream_ids_header = headers
+        .get("x-stream-ids")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let stream_ids: Vec<String> = stream_ids_header
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    feed_utterance(&context, stream_ids, &body).await?;
     Ok(Json("true".to_string()))
 }
 

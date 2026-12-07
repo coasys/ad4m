@@ -40,7 +40,9 @@ pub use secret::Secret;
 pub mod web;
 
 // ---- outside ring 2: hand-written stubs (src/web/stubs/), only the items ring 2 names ----
-#[path = "web/stubs/ai_service.rs"]
+// The real `ai_service` compiles: its `local` (child processes) and `harness` (tool-calling
+// loop) modules are stubbed inside `ai_service/mod.rs` (`web/stubs/ai_local.rs`,
+// `web/stubs/ai_harness.rs`); the providers talk to model servers over `fetch`.
 pub mod ai_service;
 #[path = "web/stubs/ai_sessions.rs"]
 pub mod ai_sessions;
