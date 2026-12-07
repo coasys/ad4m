@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="940" height="420" viewBox="0 0 940 420">
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="470" viewBox="0 0 640 470">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="0.35">
       <stop offset="0" stop-color="#1B1D3A"/>
@@ -10,66 +10,61 @@
       <stop offset="1" stop-color="#2F6F5F" stop-opacity="0"/>
     </radialGradient>
   </defs>
-  <rect x="0" y="0" width="940" height="420" rx="16" fill="url(#bg)"/>
-  <rect x="0" y="0" width="940" height="420" rx="16" fill="url(#glow)"/>
+  <rect x="0" y="0" width="640" height="470" rx="16" fill="url(#bg)"/>
+  <rect x="0" y="0" width="640" height="470" rx="16" fill="url(#glow)"/>
 
   <g fill="none" stroke="#A78BFA" stroke-width="1.5">
-    <line x1="210" y1="190" x2="250" y2="190"/>
-    <line x1="410" y1="190" x2="450" y2="190"/>
-    <line x1="610" y1="190" x2="650" y2="190"/>
-    <line x1="735" y1="300" x2="735" y2="214" stroke-dasharray="4 3"/>
+    <line x1="99" y1="64" x2="99" y2="94"/>
+    <line x1="99" y1="140" x2="99" y2="170"/>
+    <line x1="99" y1="216" x2="99" y2="246"/>
+    <line x1="99" y1="340" x2="99" y2="298" stroke-dasharray="4 3"/>
   </g>
   <g fill="#A78BFA">
-    <polygon points="256,190 247,186 247,194"/>
-    <polygon points="456,190 447,186 447,194"/>
-    <polygon points="656,190 647,186 647,194"/>
-    <polygon points="735,208 731,217 739,217"/>
+    <polygon points="99,100 95,91 103,91"/>
+    <polygon points="99,176 95,167 103,167"/>
+    <polygon points="99,252 95,243 103,243"/>
+    <polygon points="99,292 95,301 103,301"/>
   </g>
 
   <g fill="#0B0B14" stroke="#A78BFA" stroke-width="1" stroke-dasharray="4 3">
-    <rect x="60" y="170" width="150" height="40"/>
-    <rect x="260" y="170" width="150" height="40"/>
-    <rect x="460" y="170" width="150" height="40"/>
-    <rect x="660" y="170" width="150" height="40"/>
-    <rect x="660" y="300" width="150" height="40"/>
+    <rect x="24" y="24" width="150" height="40"/>
+    <rect x="24" y="100" width="150" height="40"/>
+    <rect x="24" y="176" width="150" height="40"/>
+    <rect x="24" y="252" width="150" height="40"/>
+    <rect x="24" y="340" width="150" height="40"/>
   </g>
-  <g font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#FFFFFF" text-anchor="middle">
-    <text x="135" y="195">Incept</text>
-    <text x="335" y="195">Add device</text>
-    <text x="535" y="195">Revoke</text>
-    <text x="735" y="195">Rotate</text>
-    <text x="735" y="325">Restore</text>
+  <g font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#FFFFFF" text-anchor="middle">
+    <text x="99" y="49">Incept</text>
+    <text x="99" y="125">Add device</text>
+    <text x="99" y="201">Revoke</text>
+    <text x="99" y="277">Rotate</text>
+    <text x="99" y="365">Restore</text>
   </g>
 
   <g stroke="#FFFFFF" stroke-width="1">
-    <line x1="135" y1="120" x2="135" y2="170"/>
-    <line x1="335" y1="120" x2="335" y2="170"/>
-    <line x1="535" y1="120" x2="535" y2="170"/>
-    <line x1="735" y1="120" x2="735" y2="170"/>
-    <line x1="640" y1="320" x2="660" y2="320"/>
+    <line x1="174" y1="44" x2="214" y2="44"/>
+    <line x1="174" y1="120" x2="214" y2="120"/>
+    <line x1="174" y1="196" x2="214" y2="196"/>
+    <line x1="174" y1="272" x2="214" y2="272"/>
+    <line x1="174" y1="360" x2="214" y2="360"/>
   </g>
 
-  <g font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#FFFFFF">
-    <text x="60" y="62"><tspan text-decoration="underline">Incept</tspan>:</text>
-    <text x="60" y="84">First event. It fixes</text>
-    <text x="60" y="106">the <tspan font-family="Georgia, 'Times New Roman', serif" font-style="italic">DID</tspan>.</text>
+  <g font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#FFFFFF">
+    <text x="222" y="40"><tspan text-decoration="underline">Incept</tspan>:</text>
+    <text x="222" y="60">First event. It fixes the <tspan font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="15">DID</tspan>.</text>
 
-    <text x="260" y="62"><tspan text-decoration="underline">Add device</tspan>:</text>
-    <text x="260" y="84">The master key lists</text>
-    <text x="260" y="106">a new device key.</text>
+    <text x="222" y="116"><tspan text-decoration="underline">Add device</tspan>:</text>
+    <text x="222" y="136">The master key lists a new device key.</text>
 
-    <text x="460" y="62"><tspan text-decoration="underline">Revoke</tspan>:</text>
-    <text x="460" y="84">A device key stops</text>
-    <text x="460" y="106">speaking for the person.</text>
+    <text x="222" y="192"><tspan text-decoration="underline">Revoke</tspan>:</text>
+    <text x="222" y="212">A device key stops speaking for the person.</text>
 
-    <text x="660" y="62"><tspan text-decoration="underline">Rotate</tspan>:</text>
-    <text x="660" y="84">The next master key</text>
-    <text x="660" y="106">takes over.</text>
+    <text x="222" y="268"><tspan text-decoration="underline">Rotate</tspan>:</text>
+    <text x="222" y="288">The next master key takes over.</text>
 
-    <text x="630" y="313" text-anchor="end"><tspan text-decoration="underline">Restore</tspan>:</text>
-    <text x="630" y="335" text-anchor="end">The <tspan font-family="Georgia, 'Times New Roman', serif" font-style="italic">12 words</tspan> give back</text>
-    <text x="630" y="357" text-anchor="end">the master key. A rotate follows.</text>
+    <text x="222" y="356"><tspan text-decoration="underline">Restore</tspan>:</text>
+    <text x="222" y="376">The <tspan font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="15">12 words</tspan> give back the master key.</text>
 
-    <text x="60" y="390" font-size="15">Each event links to the one before it.</text>
+    <text x="24" y="440" font-size="13">Each event links to the one before it.</text>
   </g>
 </svg>
