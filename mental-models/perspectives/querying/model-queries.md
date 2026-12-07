@@ -20,7 +20,7 @@ Every model query goes through `run_model_query` ([perspective_instance/runner.r
 
 Query input (`ModelQueryInput`): `where`, `order`, `limit`, `offset`, `after`, `count`, `properties`, `include`, `projections`, `parent` scope, `deepQuery`, `polymorphic`, `preferClasses`, `linkStatus`, `includeUnverified`, `links` (the links behind named properties or predicates, under `__links`).
 
-`parent: { id }` reads the children of `id` through `Container`. `ad4m://has_child` counts on any node. A different `children` predicate counts only on instances of an installed class that conforms to `Container`. A class without a conformance pattern adds no such predicate. The child's class does not decide containment; the query's class filters the result. A traversal without a predicate uses the same containment edges.
+`parent: { id }` reads the children of `id` through `Container`. `ad4m://has_child` counts on any node. A different `children` predicate counts only on instances of an installed class whose conformance pattern makes it a `Container`. The child's class does not decide containment; the query's class filters the result. A traversal without a predicate uses the same containment edges.
 
 `after` is a keyset cursor: `""` for the first page, then the previous reply's `nextCursor`, for the timestamp order only; any other query that sends it is refused ([model_query/cursor.rs](../../../rust-executor/src/perspectives/model_query/cursor.rs), `KeysetCursor`).
 By default only `valid` links are read ([Link verdicts](../links/verdicts.md)). Several classes in one query go through `execute_union_query`. Abstract classes (for example the built-ins `ad4m://TextContent` and `ad4m://Mentioning`) resolve to the concrete classes that implement them.
