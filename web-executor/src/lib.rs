@@ -60,9 +60,10 @@ pub fn boot(config_json: &str, log_level: Option<String>) -> Result<(), JsValue>
             .parse()
             .map_err(|_| JsValue::from_str(&format!("unknown log level {name:?}")))?,
     };
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(level);
-    }
+    // The level applies on every call: a boot that failed after installing the logger left it
+    // installed, and a corrected retry then only sets its own level.
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(level);
     boot::boot(config_json).map_err(|e| JsValue::from_str(&e))
 }
 
@@ -75,8 +76,8 @@ pub fn dispatch(frame_json: String) -> js_sys::Promise {
     })
 }
 
-/// Calls `callback(frame)` with every event the core publishes, as a JSON string
-/// (`{"type", ...payload}`).
+/// Calls `callback(frame)` with each event its listener receives, as a JSON string
+/// (`{"type", ...payload}`): parse it before reading `type`.
 #[wasm_bindgen]
 pub fn on_event(callback: js_sys::Function) {
     boot::on_event(move |frame| {
