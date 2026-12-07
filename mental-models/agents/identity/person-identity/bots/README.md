@@ -1,6 +1,6 @@
 # Bots
 
-A **bot** is a managed agent that acts for a person under a **bot grant** that the person controls. The person's key log lists the bot's `did:key` with the **bot mark** (the actions it may take, and until when), so the bot signs with its own key and never speaks for the person.
+A **bot** is a managed agent that acts for a person under a **bot grant** that the person controls. The person's key log lists the bot's `did:key` with the **bot mark** (the actions it may take, and until when), so the bot signs with its own key and never speaks for the person. The [web executor](../../../executor/web/stubs.md) runs no bots.
 
 **Why:** A person can let a program act for them and give it no key that speaks for them. The key log gives every executor the same limit on the key. The bot grant lets the person pause, narrow or revoke the bot on its executor with no change to the log.
 
