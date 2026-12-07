@@ -1623,7 +1623,6 @@ async fn the_attach_after_a_publish_queues_the_shared_set_for_the_loop() {
     );
 }
 
-/// After a publish, the attach's queue write fails once, after the first row.
 /// The attach queues the shared links for the perspective that was published
 /// here (`owes_publish_push`), whatever its state is by then; a perspective
 /// that was not (it joined, or restarted after the debt was paid) queues none.
