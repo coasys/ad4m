@@ -1,4 +1,5 @@
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
+use crate::identity::resolver::ImportSigners;
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
 use crate::languages::literal::RFC3986_COMPONENT_ENCODE;
 use crate::rt::time::Instant;
@@ -2170,6 +2171,56 @@ fn segment_elements(
     }
 }
 
+fn open_import_file(path: &std::path::Path) -> Result<std::io::BufReader<std::fs::File>, Error> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow!("Failed to open perspective import file {:?}: {}", path, e))?;
+    Ok(std::io::BufReader::with_capacity(1 << 20, file))
+}
+
+/// The distinct `(did:key, anchor)` pairs of an export file whose signature holds: the signers
+/// whose logs the import reads before it judges the links
+/// ([`crate::identity::resolver::Resolver::read_import_signers`]). Streams the file as the load
+/// does, and checks one signature per pair. An element that does not parse is left to the load,
+/// which refuses the file.
+pub fn import_file_signers(path: &std::path::Path) -> Result<Vec<(String, Option<u64>)>, Error> {
+    /// What names an element's signer, read without building the link.
+    #[derive(serde::Deserialize)]
+    struct Signed {
+        author: String,
+        proof: Anchored,
+    }
+    #[derive(serde::Deserialize)]
+    struct Anchored {
+        anchor: Option<u64>,
+    }
+
+    let file = open_import_file(path)?;
+    let (seg_tx, seg_rx) = std::sync::mpsc::sync_channel::<LinkSegment>(1);
+    std::thread::scope(|scope| {
+        let scanner = scope.spawn(move || segment_elements(file, seg_tx));
+        let mut found = HashSet::new();
+        for segment in seg_rx {
+            for &(start, end) in &segment.elements {
+                let element = &segment.bytes[start as usize..end as usize];
+                let Ok(signed) = serde_json::from_slice::<Signed>(element) else {
+                    continue;
+                };
+                if found.contains(&(signed.author, signed.proof.anchor)) {
+                    continue;
+                }
+                let Ok(link) = serde_json::from_slice::<DecoratedLinkExpression>(element) else {
+                    continue;
+                };
+                found.extend(crate::identity::signers_to_prepare(&[link.into()]));
+            }
+        }
+        scanner
+            .join()
+            .map_err(|_| anyhow!("Perspective import: the file scanner panicked"))??;
+        Ok(found.into_iter().collect())
+    })
+}
+
 /// One worker's share of the load: per element, what the loader thread
 /// does with it ([`ImportElement`]). The loader consumes segments as
 /// they arrive — the import's checks are order-independent.
@@ -2227,6 +2278,7 @@ enum ImportKind {
 fn build_segment_quads(
     store: &SparqlStore,
     ends_keys: &HashSet<u64>,
+    signers: &ImportSigners,
     segment: &LinkSegment,
 ) -> Result<SegmentQuads, Error> {
     let mut out = Vec::with_capacity(segment.elements.len());
@@ -2296,10 +2348,10 @@ fn build_segment_quads(
                 let status = link.status.clone().unwrap();
                 // Judged as `write_link_quads_proof` judges a link that arrives already
                 // signed (never `own`), for a reifier the store does not hold: no stored
-                // `valid` to keep, so no entry order is known. One difference: the import
-                // is offline and prepares no signers, so a signer whose log the key map
-                // does not hold leaves an unanchored link `cantCheck`
-                // ([`LinkExpression::check_imported`]), for the periodic re-check to judge.
+                // `valid` to keep, so no entry order is known. The signers were read before
+                // the load; a signer that reading got no answer for leaves an unanchored
+                // link `cantCheck` ([`LinkExpression::check_imported`]), for the periodic
+                // re-check to judge.
                 // The receipt is the statement's, held or new, and a new one is loaded
                 // with the link.
                 let (received_at, receipt) = match store.received_at(&link)? {
@@ -2310,7 +2362,7 @@ fn build_segment_quads(
                     }
                     None => (None, None),
                 };
-                let checked = link.check_imported(received_at);
+                let checked = link.check_imported(signers, received_at);
                 let judgement = Judgement {
                     valid: checked.verdict.counts(),
                     verdict: checked.verdict.stored(),
@@ -3914,15 +3966,14 @@ impl SparqlStore {
     /// not written — as `ended_by_stored` decides; a link without a
     /// status imports as [`LinkStatus::Shared`]; and each link's verdict
     /// is computed from its signature as [`write_link_quads_proof`] does — a
-    /// forged file cannot import a `true` verdict. One difference: the import
-    /// is offline and, unlike a received diff, prepares none of its signers
-    /// (no log fetched, no signer held pending). A link whose signer's key log
-    /// the key map does not hold would be judged `valid` if unanchored (the
-    /// live path fetches the log first, so it never is, unseen); the import
-    /// stores it `cantCheck` ([`LinkExpression::check_imported`]), and the
-    /// periodic re-check ([`PerspectiveInstance::recheck_links`], scope
-    /// `CantCheck`) fetches the log and judges it. A tombstone
-    /// that ends nothing bulk-loads like any link.
+    /// forged file cannot import a `true` verdict. The load itself reads no
+    /// key log: the caller reads the file's signers first
+    /// ([`import_file_signers`]) and hands in the answers as `signers`. A link
+    /// whose signer has no answer there or in the key map is stored `cantCheck`
+    /// if unanchored ([`LinkExpression::check_imported`]), and the periodic
+    /// re-check ([`PerspectiveInstance::recheck_links`], scope `CantCheck`)
+    /// reads the log and judges it. A tombstone that ends nothing bulk-loads
+    /// like any link.
     ///
     /// A refusal of the file's content is an [`ImportRefused`] error (the
     /// RPC answers 400); a failure of the load itself (disk, worker,
@@ -3943,12 +3994,16 @@ impl SparqlStore {
     /// exactly a `{"links":[…]}` document (another top-level member, a
     /// non-object element, a stray comma, an unclosed array, trailing
     /// garbage, a truncated file) fails, and nothing of it is committed.
-    pub fn import_links_file(&self, path: &std::path::Path) -> Result<LinkImportStats, Error> {
+    pub fn import_links_file(
+        &self,
+        path: &std::path::Path,
+        signers: &ImportSigners,
+    ) -> Result<LinkImportStats, Error> {
         let _writer = self
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let stats = self.import_segmented(path)?;
+        let stats = self.import_segmented(path, signers)?;
         if stats.imported > 0 {
             // The load wrote no diff: the generation moves here, under the writer lock, so a
             // reader keyed on it (the auto-processor's transcript rows) reads the new links.
@@ -3962,7 +4017,11 @@ impl SparqlStore {
     /// A segment lost to a dead worker is caught by counting: the scanner
     /// reports how many it sent and this thread counts how many it
     /// consumed.
-    fn import_segmented(&self, path: &std::path::Path) -> Result<LinkImportStats, Error> {
+    fn import_segmented(
+        &self,
+        path: &std::path::Path,
+        signers: &ImportSigners,
+    ) -> Result<LinkImportStats, Error> {
         // The signature check is the load's one CPU-bound step; quad
         // building and element parsing ride along on the same workers.
         let n_workers = std::thread::available_parallelism()
@@ -3977,13 +4036,10 @@ impl SparqlStore {
         // check is a set lookup instead of a `query_links` per link.
         let ends_keys = Arc::new(crate::perspectives::monotonic::stored_tombstone_keys(self)?);
 
-        let file = std::fs::File::open(path)
-            .map_err(|e| anyhow!("Failed to open perspective import file {:?}: {}", path, e))?;
+        let file = open_import_file(path)?;
 
         std::thread::scope(|scope| -> Result<LinkImportStats, Error> {
-            let parser = scope.spawn(move || {
-                segment_elements(std::io::BufReader::with_capacity(1 << 20, file), seg_tx)
-            });
+            let parser = scope.spawn(move || segment_elements(file, seg_tx));
             for _ in 0..n_workers {
                 let seg_rx = Arc::clone(&seg_rx);
                 let quad_tx = quad_tx.clone();
@@ -3996,7 +4052,7 @@ impl SparqlStore {
                     };
                     let Ok(segment) = segment else { return };
                     if quad_tx
-                        .send(build_segment_quads(store, &ends_keys, &segment))
+                        .send(build_segment_quads(store, &ends_keys, signers, &segment))
                         .is_err()
                     {
                         return;
@@ -8657,7 +8713,9 @@ mod tests {
         let file = export_file(svc.get_all_links(&EvalStop::none()).unwrap());
 
         let fresh = new_service();
-        let stats = fresh.import_links_file(file.path()).unwrap();
+        let stats = fresh
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (links.len(), 0));
 
         let mut expected = svc.get_all_links(&EvalStop::none()).unwrap();
@@ -8701,7 +8759,9 @@ mod tests {
         let file = export_file(vec![genuine, forged]);
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (2, 0));
         let mut links = svc.get_all_links(&EvalStop::none()).unwrap();
         links.sort_by_key(|l| l.data.target.clone());
@@ -8733,7 +8793,9 @@ mod tests {
         );
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (1, 2));
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
@@ -8752,7 +8814,8 @@ mod tests {
         let file = export_file(vec![decorated]);
 
         let svc = new_service();
-        svc.import_links_file(file.path()).unwrap();
+        svc.import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         let links = svc.get_all_links(&EvalStop::none()).unwrap();
         assert_eq!(links[0].status, Some(LinkStatus::Shared));
     }
@@ -8780,7 +8843,9 @@ mod tests {
 
             let file = export_file(vec![(link.clone(), LinkStatus::Shared).into()]);
             let bulk_store = new_service();
-            bulk_store.import_links_file(file.path()).unwrap();
+            bulk_store
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap();
 
             // Each store stamps its own receipt time (the moment it first saw the
             // statement), so the receipt is compared by its node, not its time.
@@ -8810,7 +8875,9 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "{\"links\": [not json").unwrap();
         let svc = new_service();
-        assert!(svc.import_links_file(file.path()).is_err());
+        assert!(svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .is_err());
     }
 
     /// A document that is not an export — `links` not an array, an
@@ -8821,7 +8888,10 @@ mod tests {
             let file = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(file.path(), input).unwrap();
             let svc = new_service();
-            let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+            let err = svc
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("is not a perspective export"),
                 "{input}: {err}"
@@ -8852,7 +8922,12 @@ mod tests {
         )
         .unwrap();
         let svc = new_service();
-        assert_eq!(svc.import_links_file(escaped.path()).unwrap().imported, 1);
+        assert_eq!(
+            svc.import_links_file(escaped.path(), &ImportSigners::default())
+                .unwrap()
+                .imported,
+            1
+        );
 
         for spelling in [
             "\"l\\inks\"",
@@ -8863,7 +8938,8 @@ mod tests {
             std::fs::write(bad.path(), json.replacen("\"links\"", spelling, 1)).unwrap();
             let svc = new_service();
             assert!(
-                svc.import_links_file(bad.path()).is_err(),
+                svc.import_links_file(bad.path(), &ImportSigners::default())
+                    .is_err(),
                 "{spelling} was taken for links"
             );
             assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 0);
@@ -8892,7 +8968,12 @@ mod tests {
             LinkStatus::Shared,
         )
             .into()]);
-        assert_eq!(svc.import_links_file(file.path()).unwrap().imported, 1);
+        assert_eq!(
+            svc.import_links_file(file.path(), &ImportSigners::default())
+                .unwrap()
+                .imported,
+            1
+        );
         assert_eq!(svc.write_generation(), before + 1);
         assert!(
             svc.additions_since(before, before + 1).is_none(),
@@ -8901,7 +8982,12 @@ mod tests {
 
         let empty = export_file(vec![]);
         let now = svc.write_generation();
-        assert_eq!(svc.import_links_file(empty.path()).unwrap().imported, 0);
+        assert_eq!(
+            svc.import_links_file(empty.path(), &ImportSigners::default())
+                .unwrap()
+                .imported,
+            0
+        );
         assert_eq!(svc.write_generation(), now);
     }
 
@@ -8928,7 +9014,10 @@ mod tests {
             (other.clone(), LinkStatus::Shared).into(),
             (fact.clone(), LinkStatus::Shared).into(),
         ]);
-        let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+        let err = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("repeats a reifier the file already used"),
             "{err}"
@@ -8986,7 +9075,7 @@ mod tests {
 
             let imported = new_service();
             let err = imported
-                .import_links_file(file.path())
+                .import_links_file(file.path(), &ImportSigners::default())
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -9030,7 +9119,7 @@ mod tests {
         imported.add_link(&stored).unwrap();
         let before = quads_of(&imported);
         let err = imported
-            .import_links_file(file.path())
+            .import_links_file(file.path(), &ImportSigners::default())
             .unwrap_err()
             .to_string();
         assert!(err.contains("repeats a reifier"), "{err}");
@@ -9089,7 +9178,9 @@ mod tests {
                 (fact.clone(), LinkStatus::Shared).into(),
                 (other.clone(), LinkStatus::Shared).into(),
             ]);
-            let stats = svc.import_links_file(file.path()).unwrap();
+            let stats = svc
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap();
             assert_eq!(
                 (stats.imported, stats.covered, stats.skipped),
                 (1, 1, 0),
@@ -9150,7 +9241,10 @@ mod tests {
             );
 
             let svc = new_service();
-            let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+            let err = svc
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("ends"), "{err}");
             assert!(
                 svc.get_all_links(&EvalStop::none()).unwrap().is_empty(),
@@ -9185,7 +9279,10 @@ mod tests {
         let svc = new_service();
         svc.add_link(&fact).unwrap();
         let before = quads_of(&svc);
-        let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+        let err = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("ends a link the store already holds"), "{err}");
         assert_eq!(quads_of(&svc), before, "a refused file commits nothing");
     }
@@ -9215,7 +9312,9 @@ mod tests {
         );
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.covered, stats.skipped), (2, 0, 0));
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 2);
     }
@@ -9251,7 +9350,8 @@ mod tests {
             std::fs::write(file.path(), &input).unwrap();
             let svc = new_service();
             assert!(
-                svc.import_links_file(file.path()).is_err(),
+                svc.import_links_file(file.path(), &ImportSigners::default())
+                    .is_err(),
                 "{input:?} must refuse"
             );
             assert_eq!(
@@ -9364,7 +9464,9 @@ mod tests {
         std::fs::write(file.path(), serde_json::to_string(&snapshot).unwrap()).unwrap();
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (1, 0));
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
@@ -9418,7 +9520,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let svc = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
         let t = Instant::now();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         let elapsed = t.elapsed();
         eprintln!(
             "imported {} (skipped {}, covered {}) in {:?} — {:.0} links/s",

@@ -16,7 +16,7 @@
 //! only, connecting only to public addresses ([`is_public`]) and following no redirect, unless
 //! `identity.allowPrivateSrc` is set (see `src_fetch.rs` and `AGENTS.md`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -345,34 +345,43 @@ pub fn check_signed_with_provenance<T: serde::Serialize>(
     now: u64,
     own: impl Fn(&str) -> bool,
 ) -> CheckedLink {
-    check_signed_inner(
-        expr,
-        map,
-        entered_after_revoke,
-        received_at,
-        now,
-        own,
-        false,
-    )
+    check_signed_inner(expr, map, entered_after_revoke, received_at, now, own, None)
 }
 
-/// [`check_signed_with_provenance`] for the bulk import, which runs offline and never prepares
-/// the file's signers (no log is fetched, no signer held pending). A signer whose log the map
-/// does not hold is not a key no log lists: the live path would have fetched it, so an
-/// unanchored link from it would have waited or been judged by its log. The import cannot tell,
-/// so such a link is `CantCheck` (the periodic re-check fetches the log and judges it). Never
-/// `own`: an import hands in links already signed.
+/// What the bulk import read about its file's signers before it judges their links
+/// ([`Resolver::read_import_signers`]). A load outlasts [`ADMIT_FRESHNESS`], and a large one
+/// the map's "no log" answers, so the answers read for it hold until its last link. The logs
+/// themselves are read from the live key map, which keeps them while this lives: a revocation
+/// that reaches it during the load counts. `default` is nothing read (no identity module).
+#[derive(Debug, Default)]
+pub struct ImportSigners {
+    /// When the reading began (unix seconds).
+    read_since: Option<u64>,
+    /// Multikeys the store said no log lists.
+    no_log: HashSet<String>,
+    /// Every signer of the file, held in the key map ([`KeyMap::hold`]): a file with more
+    /// signers than the map's bound must not drop the logs of its earlier batches.
+    _hold: PendingHold,
+}
+
+/// [`check_signed_with_provenance`] for the bulk import. A listed signer is admitted on a head
+/// confirmed for this import (within [`ADMIT_FRESHNESS`] of the start of `signers`' reading),
+/// and a signer `signers` found no log for is one no log lists. A signer neither `map` nor
+/// `signers` has an answer for was never read: its unanchored link is `CantCheck` (the periodic
+/// re-check reads the log and judges it). Never `own`: an import hands in links already signed.
 pub fn check_signed_import_with<T: serde::Serialize>(
     expr: &crate::types::Expression<T>,
     map: &KeyMap,
+    signers: &ImportSigners,
     received_at: Option<u64>,
     now: u64,
 ) -> CheckedLink {
-    check_signed_inner(expr, map, None, received_at, now, |_| false, true)
+    check_signed_inner(expr, map, None, received_at, now, |_| false, Some(signers))
 }
 
-/// The one judgement behind both. `unknown_waits`: a signer the map has never been asked about
-/// waits (`CantCheck`) for its unanchored link, as a signer held pending does.
+/// The one judgement behind both. `import`: the link is a bulk import's, whose answers about
+/// its signers `import` holds; a signer with no answer waits (`CantCheck`) for its unanchored
+/// link, as a signer held pending does.
 fn check_signed_inner<T: serde::Serialize>(
     expr: &crate::types::Expression<T>,
     map: &KeyMap,
@@ -380,11 +389,17 @@ fn check_signed_inner<T: serde::Serialize>(
     received_at: Option<u64>,
     now: u64,
     own: impl Fn(&str) -> bool,
-    unknown_waits: bool,
+    import: Option<&ImportSigners>,
 ) -> CheckedLink {
     let signature_holds = crate::agent::signatures::signature_holds(expr);
     let signer = multikey_of(&expr.author);
-    let lookup = signer.map_or(KeyLookup::NoLog, |key| map.lookup(key));
+    let mut lookup = signer.map_or(KeyLookup::NoLog, |key| map.lookup(key));
+    if matches!(lookup, KeyLookup::Unknown)
+        && signer.is_some_and(|key| import.is_some_and(|i| i.no_log.contains(key)))
+    {
+        lookup = KeyLookup::NoLog;
+    }
+    let admit_at = import.and_then(|i| i.read_since).unwrap_or(now);
     let log = match &lookup {
         KeyLookup::Listed { log, .. } => SignerLog::Listed {
             state: &log.state,
@@ -409,7 +424,7 @@ fn check_signed_inner<T: serde::Serialize>(
     let verdict = match (&verdict, &lookup) {
         (LinkVerdict::Valid, KeyLookup::Listed { scid, .. })
             if entered_after_revoke != Some(false)
-                && !map.admits(scid, now, ADMIT_FRESHNESS)
+                && !map.admits(scid, admit_at, ADMIT_FRESHNESS)
                 && !own(&expr.author) =>
         {
             LinkVerdict::CantCheck
@@ -419,7 +434,8 @@ fn check_signed_inner<T: serde::Serialize>(
         // a local identity's log is pinned in the map, so an own key the map does not know has
         // none.
         (LinkVerdict::Valid, KeyLookup::Unknown)
-            if signer.is_some_and(|k| unknown_waits || map.is_pending(k)) && !own(&expr.author) =>
+            if signer.is_some_and(|k| import.is_some() || map.is_pending(k))
+                && !own(&expr.author) =>
         {
             LinkVerdict::CantCheck
         }
@@ -1254,6 +1270,35 @@ impl Resolver {
             }
         }
         hold
+    }
+
+    /// Reads the signers of a bulk import's file ([`Resolver::prepare`], in batches of
+    /// [`DISCOVERY_PER_BATCH`], so every one is asked about) and keeps the answers for the
+    /// import to judge by: keep the result until the last link is judged. One key index call
+    /// per signer the key map does not know, plus a log read per listed signer. Until the
+    /// result drops, the key map keeps the log of every listed signer, past its bound for a
+    /// file with more of them.
+    pub async fn read_import_signers(&self, signers: &[(String, Option<u64>)]) -> ImportSigners {
+        let map = self.cache.key_map();
+        let mut read = ImportSigners {
+            read_since: Some(super::service::now()),
+            no_log: HashSet::new(),
+            _hold: map.hold(
+                signers
+                    .iter()
+                    .filter_map(|(did, _)| multikey_of(did))
+                    .map(str::to_string),
+            ),
+        };
+        for batch in signers.chunks(DISCOVERY_PER_BATCH) {
+            let _hold = self.prepare(batch).await;
+            for key in batch.iter().filter_map(|(did, _)| multikey_of(did)) {
+                if matches!(map.lookup(key), KeyLookup::NoLog) {
+                    read.no_log.insert(key.to_string());
+                }
+            }
+        }
+        read
     }
 
     /// What the log of `scid` says about the device key `key` (a multikey) that asks for a
@@ -4755,6 +4800,44 @@ mod link_check_tests {
         );
     }
 
+    /// A file with more signers than the key map's bound: the logs the later batches load must
+    /// not drop those of the earlier ones before the import has judged by them. Once the import
+    /// is done, the bound drops them as any other.
+    #[tokio::test]
+    async fn an_import_keeps_its_signers_logs_past_the_key_map_bound() {
+        use super::super::cache::KEY_MAP_BOUND;
+        let log = TestLog::new(177);
+        let resolver = resolver_on(Arc::new(FakeStore::new(log.events.clone())));
+        let expr = signed_with(&log.device, Some(0));
+        let signers = resolver
+            .read_import_signers(&[(expr.author.clone(), Some(0))])
+            .await;
+        let map = resolver.cache.key_map();
+        // Logs that list no key of this import, a bound's worth and one more.
+        let fill = |name: &str| {
+            let mut state = log.chain().state().clone();
+            state.masters.clear();
+            state.keys.clear();
+            for i in 0..=KEY_MAP_BOUND {
+                let other = TrustedLog {
+                    state: state.clone(),
+                    trusted: 0,
+                };
+                map.publish(&format!("{name}{i}"), other);
+            }
+        };
+        fill("during");
+        let now = super::super::service::now();
+        assert_eq!(
+            check_signed_import_with(&expr, map, &signers, None, now).verdict,
+            LinkVerdict::Valid,
+            "the log and its confirmation are still there"
+        );
+        drop(signers);
+        fill("after");
+        assert!(map.log(&log.scid()).is_none(), "nothing holds the log now");
+    }
+
     /// The bound of the key map's pending marks never drops a mark a batch just made. One
     /// prepare with more unknown signers than the bound, the key index down: every signer is
     /// noted pending, the first one before the set fills. Its unanchored link is `cantCheck`,
@@ -4822,9 +4905,9 @@ mod link_check_tests {
         assert!(!map.is_pending(&key), "the batch is done: its hold went");
     }
 
-    /// The import prepares no signer: an unanchored link from a key the map was never asked
-    /// about is `cantCheck` there, `valid` on the live path (which prepares first); a key
-    /// answered "no log" is `valid` on both, and a bad signature is `invalid` on both.
+    /// An unanchored link from a key nobody asked about is `cantCheck` on import, `valid` on
+    /// the live path (which prepares first); a key answered "no log" is `valid` on both, and a
+    /// bad signature is `invalid` on both.
     #[test]
     fn an_import_waits_on_an_unasked_signer_the_live_path_would_count() {
         let signer = TestSigner::generate();
@@ -4835,20 +4918,31 @@ mod link_check_tests {
             LinkVerdict::Valid,
             "as before"
         );
+        let unread = ImportSigners::default();
         assert_eq!(
-            check_signed_import_with(&expr, &map, None, NOW).verdict,
+            check_signed_import_with(&expr, &map, &unread, None, NOW).verdict,
             LinkVerdict::CantCheck
+        );
+        let read = ImportSigners {
+            read_since: Some(NOW),
+            no_log: HashSet::from([signer.multikey()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_signed_import_with(&expr, &map, &read, None, NOW).verdict,
+            LinkVerdict::Valid,
+            "read for this import, though the map holds no answer any more"
         );
         map.note_no_log(&signer.multikey());
         assert_eq!(
-            check_signed_import_with(&expr, &map, None, NOW).verdict,
+            check_signed_import_with(&expr, &map, &unread, None, NOW).verdict,
             LinkVerdict::Valid,
             "asked, and no log lists it"
         );
         let mut forged = expr.clone();
         forged.data.target = "ad4m://other".into();
         assert_eq!(
-            check_signed_import_with(&forged, &KeyMap::new(), None, NOW).verdict,
+            check_signed_import_with(&forged, &KeyMap::new(), &read, None, NOW).verdict,
             LinkVerdict::Invalid(InvalidReason::BadSignature)
         );
     }

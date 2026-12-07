@@ -7,11 +7,13 @@
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use anyhow::Error;
 
 use super::{notification_pool_name, ChangedPredicates, PerspectiveInstance};
-use crate::perspectives::sparql_store::LinkImportStats;
+use crate::identity::resolver::{ImportSigners, Resolver};
+use crate::perspectives::sparql_store::{import_file_signers, LinkImportStats};
 use crate::prolog_service::{get_prolog_service, PrologMode, PROLOG_MODE};
 
 impl PerspectiveInstance {
@@ -30,18 +32,40 @@ impl PerspectiveInstance {
     /// (`share_links_missing_remotely`) may publish the ones peers lack
     /// later. Local links never leave the store.
     ///
+    /// The file's signers are read first ([`Resolver::read_import_signers`]),
+    /// so a link is judged by its signer's log as a written or synced one is.
+    /// That costs one more pass over the file and, under no lock, one key
+    /// index call per signer the key map does not know.
+    ///
     /// A task of its own runs the load and everything after it: the RPC that
     /// asked may be cancelled (the socket drops the handler's future), and a
     /// committed import must still clear the caches and queue its checks.
     pub(crate) async fn import_links_file(&self, path: &Path) -> Result<LinkImportStats, Error> {
         let this = self.clone();
         let path = path.to_path_buf();
-        crate::rt::spawn(async move { this.import_and_refresh(&path).await })
+        // Taken here: a test's resolver is local to the calling task.
+        let resolver = crate::identity::current_resolver();
+        crate::rt::spawn(async move { this.import_and_refresh(&path, resolver).await })
             .await
             .map_err(|e| anyhow::anyhow!("import task join: {}", e))?
     }
 
-    async fn import_and_refresh(&self, path: &Path) -> Result<LinkImportStats, Error> {
+    async fn import_and_refresh(
+        &self,
+        path: &Path,
+        resolver: Option<Arc<Resolver>>,
+    ) -> Result<LinkImportStats, Error> {
+        // Before any lock: reading a signer's log may wait on the key index.
+        let signers = match resolver {
+            Some(resolver) => {
+                let file = path.to_path_buf();
+                let pairs = crate::rt::spawn_blocking(move || import_file_signers(&file))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("import task join: {}", e))??;
+                resolver.read_import_signers(&pairs).await
+            }
+            None => ImportSigners::default(),
+        };
         let this = self.clone();
         let path = path.to_path_buf();
         let stats = crate::rt::spawn_blocking(move || {
@@ -52,7 +76,7 @@ impl PerspectiveInstance {
                 .persist_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let stats = this.sparql_store.import_links_file(&path)?;
+            let stats = this.sparql_store.import_links_file(&path, &signers)?;
             // In the write itself, with no await after the store write: a shape cached
             // from the old graph must not outlive the load.
             this.clear_shape_cache();
