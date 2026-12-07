@@ -40,7 +40,7 @@ On the RPC WebSocket, the inline control messages `events.watch`, `events.unwatc
 | `reach` | who can connect to the listener the session arrived on (loopback or network); an in-process session reads as network |
 | `operator_source` | how the operator proved it: `Credential`, `Loopback` or `Key`; `None` for other callers |
 
-`is_operator_on_this_machine()` (the operator on a loopback listener, not from a key login) is the one test of a `.local_only()` method for every caller but the custody service, whose method list takes its place ([Access checks](checks.md)).
+`is_operator_on_this_machine()` (the operator on a loopback listener, not from a key login) is the one test of a `.local_only()` method for every caller but the custody service ([Custody channel](../identity/person-identity/custody-channel.md)).
 
 The request context (`RequestContext`) wraps one `Arc<Session>`, a per-request cancel token, the RPC connection id, the call's reason (`meta.reason`, for a [bot](../identity/person-identity/bots/README.md)) and the caller's address. It carries no token. Interpretation hands the caller's `Session` to its in-process MCP client, or an in-process session for a pass without a caller.
 

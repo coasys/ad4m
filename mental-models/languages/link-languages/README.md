@@ -1,6 +1,6 @@
 # Link languages
 
-A **link language** holds and syncs the shared links of one **neighbourhood**, and carries its telepresence. The perspective commits its shared diffs to it; the language pushes other agents' diffs back. Each neighbourhood normally has its own templated copy. The executor routes the diffs of one link-language address to one perspective. Two agents who join one neighbourhood on one executor share that perspective as co-owners; their local links are a layer on top of it.
+A **link language** syncs the shared links of one **neighbourhood** with other agents (the local link language keeps them on this executor only), and carries its telepresence. The perspective commits its shared diffs to it; the language pushes other agents' diffs back. Each neighbourhood normally has its own templated copy. The executor routes the diffs of one link-language address to one perspective. Two agents who join one neighbourhood on one executor share that perspective as co-owners; their local links are a layer on top of it.
 
 **Why:** The sync protocol is the part that changes most: a Holochain distributed hash table (DHT), a self-hosted server, or local only. In a language, it can differ per neighbourhood without a change to the executor.
 
