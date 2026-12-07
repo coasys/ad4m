@@ -157,6 +157,29 @@ pub fn create_user(email: &str, password: &str) -> Result<String, String> {
     Ok(did)
 }
 
+/// Undoes [`create_user`] for an account that was not finished: its agent's key, the saved
+/// wallet's copy of it, and the user in the DB. Each step runs whatever the others answer; a
+/// failure is logged and leaves that part behind.
+pub fn delete_user(email: &str, did: &str) {
+    if let Err(e) = AgentService::remove_managed_agent_key(did) {
+        log::warn!("Failed to delete the key of {did}: {e}");
+    }
+    AgentService::with_global_instance(|s| {
+        if let Some(p) = &s.passphrase {
+            s.save(p.clone());
+        }
+    });
+    let backend = crate::db_backend::db_backend();
+    if let Err(e) = backend.delete_user(email) {
+        log::warn!("Failed to delete the user of {did}: {e}");
+    }
+    if crate::config::get_global_config().db_backend.as_deref() == Some("shared") {
+        if let Err(e) = backend.delete("shared:platform", "users", email) {
+            log::warn!("Failed to delete the user of {did} from the shared DB: {e}");
+        }
+    }
+}
+
 /// A token for the user `email` with the default user capabilities, for the app `app_name`,
 /// and its grant: a login is an auto-approved grant on the user's managed agent, which the
 /// user lists and revokes like any other (`agent.getApps`, `agent.revokeToken`).

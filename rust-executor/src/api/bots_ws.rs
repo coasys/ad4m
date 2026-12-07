@@ -2,8 +2,9 @@
 //! caller other than the operator only the bots owned by the identity of the agent it acts as.
 //!
 //! `bot.setGrant`, `bot.grant` and `bot.list` are `Guard::Cap`, so the owner of a bot reaches
-//! them from a managed session too. An app there or on the main agent may narrow, pause or
-//! revoke; only the operator or a user's login widens (`bots::widens`). `bot.createAgent` and
+//! them from a managed session too. An app there or on the main agent may narrow or pause;
+//! only the operator or a user's login widens (`bots::widens`) or revokes, which is final.
+//! `bot.createAgent` and
 //! `bot.log` take the operator or a grant on the main agent (`Guard::Executor`). A bot never
 //! sets its own grant: no `bot.*` method is in any grant (`bots::reach`).
 
@@ -58,7 +59,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .long()
         .guard(Guard::Executor(AGENT_UPDATE_CAPABILITY.clone()));
     // The owner's own session: the capability, then `bots::service` checks the owner (404)
-    // and, for a change that widens, the operator or a login (403).
+    // and, for a change that widens or revokes, the operator or a login (403).
     map.method::<SetGrantParams, BotAgent>("bot.setGrant", set_grant)
         .guard(Guard::Cap(AGENT_UPDATE_CAPABILITY.clone()));
     // What a change of the grant starts from (its version): the same owner check.

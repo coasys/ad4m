@@ -25,6 +25,9 @@
 //! `Guard::perspective(perspective_query_capability | perspective_update_capability)`
 //! ([`every_perspective_tool_without_a_method_follows_the_perspective_rule`]).
 //!
+//! The bot tests at the end run the tools as a bot co-owning a perspective outside its grant:
+//! every tool a bot may call, and every tool that takes a perspective, holds it to the grant.
+//!
 //! [`main_agent_apps_reach_no_managed_agents_ai_task_through_mcp`]: no MCP tool names an AI
 //! task, so an MCP session reaches one only through the shared handler map; that path follows
 //! `Owns { Task }`.
@@ -49,7 +52,9 @@ use crate::agent::session::{Principal, Session};
 use crate::agent::AgentContext;
 use crate::api::guards::{Guard, Owner};
 use crate::api::ws_handler::shared_handler_map;
-use crate::mcp::tools::test_support::{handler_as, status, RuntimeService};
+use crate::mcp::tools::test_support::{
+    clean_up, handler_as, links_of, status, two_perspectives_of, RuntimeService,
+};
 use crate::mcp::tools::{auth, flows, instances, languages, neighbourhoods, perspectives};
 use crate::mcp::tools::{profiles, request_context, subscriptions, Ad4mMcpHandler, AUTH_TOOLS};
 
@@ -1181,4 +1186,268 @@ async fn main_agent_apps_reach_no_managed_agents_ai_task_through_mcp() {
     assert!(!ids.contains(&users_task.as_str()), "{ids:?}");
     assert!(ids.contains(&main_task.as_str()), "{ids:?}");
     world.remove().await;
+}
+
+// ── Bots ────────────────────────────────────────────────────────────────────────
+
+/// The MCP tools a bot may call that act on its own session only.
+const BOT_OWN_TOOLS: [&str; 2] = ["get_my_did", "get_agent_profile"];
+
+/// A bot with a real agent key, co-owner of two perspectives of which its grant names one.
+/// Take `crate::bots::exclusive` first.
+struct BotWorld {
+    did: String,
+    granted: String,
+    outside: String,
+}
+
+impl BotWorld {
+    async fn new() -> Self {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let did = crate::test_utils::create_test_user(&format!(
+            "bot-{}@bots.ad4m",
+            uuid::Uuid::new_v4().simple()
+        ));
+        crate::user_management::init_user_profile(&did).expect("the bot's profile");
+        let (granted, outside, _) = two_perspectives_of(&did).await;
+        BotWorld {
+            did,
+            granted,
+            outside,
+        }
+    }
+
+    /// The grant and the owner's log: `state`, the grant's `can`, the key's scope.
+    fn grant(&self, state: &str, can: &[&str], scope: &[&str]) {
+        let strings = |items: &[&str]| items.iter().map(|a| a.to_string()).collect();
+        crate::bots::remember(crate::db::BotRow {
+            did: self.did.clone(),
+            username: "bot-matrix@bots.ad4m".to_string(),
+            name: "matrix".to_string(),
+            owner: "matrix-scid".to_string(),
+            offer_id: "matrix-offer".to_string(),
+            created_at: 1,
+            grant: crate::db::BotGrantRow {
+                spaces: vec![self.granted.clone()],
+                can: strings(can),
+                expires: None,
+                state: state.to_string(),
+                version: 1,
+                updated_at: 1,
+            },
+        });
+        crate::bots::set_test_key(
+            &self.did,
+            Ok(crate::identity::bot_key::BotKey {
+                key_id: "d2".into(),
+                verdict: crate::identity::verdict::KeyVerdict::Valid,
+                scope: Some(ad4m_identity_core::BotScope {
+                    can: strings(scope),
+                    expires: u64::MAX,
+                }),
+            }),
+        );
+    }
+
+    /// The bot's MCP handler: its managed agent with a user's default capabilities, as the
+    /// token `bot.createAgent` mints holds them.
+    fn handler(&self) -> Ad4mMcpHandler {
+        handler_as(
+            Session::for_test(Principal::Agent(AgentContext::managed(self.did.clone())))
+                .with_caps(crate::agent::capabilities::get_user_default_capabilities())
+                .with_did(&self.did),
+        )
+    }
+
+    /// Its activity entries, newest first.
+    fn activity(&self) -> Vec<crate::db::BotActivityRow> {
+        crate::db_backend::db_backend()
+            .bot_activity(&self.did, None, 1000)
+            .unwrap()
+    }
+
+    async fn remove(self) {
+        clean_up(vec![self.granted, self.outside]).await;
+    }
+}
+
+/// `answer` is a refusal with `status` and the error code `code`.
+fn refused_as(answer: &str, status_code: u64, code: &str) -> bool {
+    status(answer) == Some(status_code)
+        && serde_json::from_str::<Value>(answer)
+            .ok()
+            .and_then(|v| {
+                v["error"]
+                    .as_str()
+                    .map(|e| e.starts_with(&format!("{code}: ")))
+            })
+            .unwrap_or(false)
+}
+
+/// Runs `tool` as `call_tool` runs a call whose `reason` argument is `reason`.
+async fn with_reason(reason: Option<&str>, tool: Answer) -> String {
+    crate::bots::MCP_REASON
+        .scope(reason.map(str::to_string), tool)
+        .await
+}
+
+/// Every MCP tool a bot may call that names a space refuses a space outside the grant (one the
+/// bot co-owns) and refuses a paused bot, whether it reaches the space through its RPC method
+/// or past the handler map.
+#[tokio::test]
+async fn every_bot_tool_refuses_outside_the_grant_and_when_paused() {
+    let _state = crate::bots::exclusive().await;
+    let bot = BotWorld::new().await;
+    let wrapped = tools();
+    let direct = perspective_tools();
+    let mut failures = Vec::new();
+    for name in crate::bots::BOT_MCP_TOOLS {
+        if BOT_OWN_TOOLS.contains(name) {
+            continue;
+        }
+        let run = wrapped
+            .iter()
+            .find(|t| t.name == *name)
+            .map(|t| t.run)
+            .or_else(|| direct.iter().find(|t| t.name == *name).map(|t| t.run))
+            .unwrap_or_else(|| panic!("no matrix row runs the bot tool {name}"));
+        // A join names a neighbourhood URL, every other tool a perspective.
+        let join = *name == "neighbourhood_join_from_url";
+        let space = |uuid: &str| match join {
+            true => "neighbourhood://outside".to_string(),
+            false => uuid.to_string(),
+        };
+        let can = ["read", "write", "join"];
+
+        bot.grant("active", &can, &can);
+        let answer = with_reason(Some("matrix"), run(bot.handler(), space(&bot.outside))).await;
+        if !refused_as(&answer, 403, crate::bots::BOT_GRANT) {
+            failures.push(format!("{name} outside the grant: {answer}"));
+        }
+
+        bot.grant("paused", &can, &can);
+        let answer = with_reason(Some("matrix"), run(bot.handler(), space(&bot.granted))).await;
+        if !refused_as(&answer, 403, crate::bots::BOT_PAUSED) {
+            failures.push(format!("{name} while paused: {answer}"));
+        }
+    }
+    let links = links_of(&bot.outside).await;
+    let paused_links = links_of(&bot.granted).await;
+    bot.remove().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(links, vec![], "nothing was written outside the grant");
+    assert_eq!(paused_links, vec![], "a paused bot wrote nothing");
+}
+
+/// `execute_commands` writes past the handler map, so it makes the bot check itself: the
+/// grant's `can`, the key's scope, the reason and the activity log.
+#[tokio::test]
+async fn a_bots_execute_commands_write_is_checked_and_logged() {
+    let _state = crate::bots::exclusive().await;
+    let bot = BotWorld::new().await;
+    let run = perspective_tools()
+        .into_iter()
+        .find(|t| t.name == "execute_commands")
+        .expect("execute_commands has a row")
+        .run;
+    let call =
+        |reason: Option<&'static str>| with_reason(reason, run(bot.handler(), bot.granted.clone()));
+    let both = ["read", "write"];
+    let outcome = || bot.activity().first().map(|e| e.outcome.clone());
+
+    bot.grant("active", &["read"], &both);
+    let answer = call(Some("tidy")).await;
+    assert!(
+        refused_as(&answer, 403, "not-in-can"),
+        "read grant: {answer}"
+    );
+    assert_eq!(outcome().as_deref(), Some("not-in-can"));
+
+    bot.grant("active", &both, &["read"]);
+    let answer = call(Some("tidy")).await;
+    assert!(refused_as(&answer, 403, "not-in-can"), "read key: {answer}");
+
+    bot.grant("active", &both, &both);
+    let answer = call(None).await;
+    assert!(
+        refused_as(&answer, 400, crate::bots::REASON_REQUIRED),
+        "no reason: {answer}"
+    );
+    assert_eq!(links_of(&bot.granted).await, vec![], "nothing was written");
+
+    let before = bot.activity().len();
+    let answer = call(Some("tidy the board")).await;
+    assert!(answer.contains("\"executed\": true"), "{answer}");
+    assert_eq!(links_of(&bot.granted).await.len(), 1, "the link is there");
+    let entries = bot.activity();
+    assert_eq!(entries.len(), before + 1, "one entry per call");
+    let entry = &entries[0];
+    assert_eq!(entry.method, "execute_commands");
+    assert_eq!(entry.action.as_deref(), Some("write"));
+    assert_eq!(entry.space.as_deref(), Some(bot.granted.as_str()));
+    assert_eq!(entry.reason.as_deref(), Some("tidy the board"));
+    assert_eq!(entry.outcome, crate::bots::log::ALLOWED);
+
+    // A log that cannot be written stops the write.
+    crate::bots::log::set_fail_writes(true);
+    let answer = call(Some("tidy again")).await;
+    crate::bots::log::set_fail_writes(false);
+    assert!(
+        refused_as(&answer, 503, crate::bots::LOG_UNAVAILABLE),
+        "{answer}"
+    );
+    assert_eq!(links_of(&bot.granted).await.len(), 1, "it did not run");
+    bot.remove().await;
+}
+
+/// The in-process harness runs a tool without `call_tool`'s list of bot tools, so the
+/// perspective helpers themselves hold a bot to its grant: no tool reaches a space outside it,
+/// only `execute_commands` writes, and the dynamic class tools are listed for granted spaces
+/// only.
+#[tokio::test]
+async fn the_perspective_helpers_hold_a_bot_to_its_grant() {
+    let _state = crate::bots::exclusive().await;
+    let bot = BotWorld::new().await;
+    let can = ["read", "write", "join"];
+    bot.grant("active", &can, &can);
+    let mut failures = Vec::new();
+    for tool in perspective_tools() {
+        let answer = with_reason(
+            Some("matrix"),
+            (tool.run)(bot.handler(), bot.outside.clone()),
+        )
+        .await;
+        if !refused_as(&answer, 403, crate::bots::BOT_GRANT) {
+            failures.push(format!("{} outside the grant: {answer}", tool.name));
+        }
+        if tool.name == "execute_commands" {
+            continue;
+        }
+        let answer = with_reason(
+            Some("matrix"),
+            (tool.run)(bot.handler(), bot.granted.clone()),
+        )
+        .await;
+        let refused = refused_as(&answer, 403, crate::bots::BOT_GRANT);
+        if refused != matches!(tool.access, Access::Write) {
+            failures.push(format!(
+                "{} ({:?}) in the grant: {answer}",
+                tool.name, tool.access
+            ));
+        }
+    }
+    let handler = bot.handler();
+    let logged = bot.activity().len();
+    let listed = (
+        handler.may_read_perspective(&bot.granted).await,
+        handler.may_read_perspective(&bot.outside).await,
+    );
+    let logged_by_listing = bot.activity().len() - logged;
+    let written = links_of(&bot.granted).await;
+    bot.remove().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(written, vec![], "no other tool wrote");
+    assert_eq!(listed, (true, false), "dynamic tools: granted spaces only");
+    assert_eq!(logged_by_listing, 0, "listing tools is not a call");
 }

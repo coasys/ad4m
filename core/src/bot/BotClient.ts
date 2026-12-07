@@ -29,10 +29,11 @@ export interface BotGrantInput {
  * `bot-grant`, a paused bot `bot-paused`, an action outside the grant `not-in-can`.
  *
  * `setGrant`, `grant` and `list` are the operator's and the owner's: any other caller sees
- * only the bots of the identity of the agent it acts as. An app may narrow, pause and revoke;
- * a change that widens a grant (a new space or action, a later or removed expiry, `resume`)
- * takes the operator or the user's login, else 403 `login-required`. `createAgent` and `log`
- * are the operator's, or an app's on the main agent.
+ * only the bots of the identity of the agent it acts as. An app may narrow and pause; a change
+ * that widens a grant (a new space or action, a later or removed expiry, `resume`) and `revoke`
+ * take the operator or the user's login, else 403 `login-required`. `createAgent` and `log`
+ * are the operator's, or an app's on the main agent. An executor holds a bounded number of
+ * bots that are not revoked (403 `bot-limit`).
  */
 export class BotClient {
     #apiClient: ApiClient;

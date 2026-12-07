@@ -15,7 +15,7 @@ Authentication (per MCP session, `McpContext.caller`, a `Caller`):
 3. With no token, `Session::open("")` runs again on every call: the operator on a loopback listener of an executor without an admin credential, anonymous otherwise. A request with a forwarding header reads as `Network`.
 4. `call_tool` resolves the caller on every call (`Caller::resolve`, which runs `Session::check`). A tool outside `AUTH_TOOLS` needs a working session that is not anonymous. A [bot](../identity/person-identity/bots/README.md)'s session may call only `AUTH_TOOLS` and `BOT_MCP_TOOLS`. A tool's `reason` argument is the reason of the call.
 5. `request_capability` always asks for `{*, [*], [*]}`. It returns the code inline only if `agent.permitCapability`'s guard admits the caller: the operator, or a session that holds `agent/PERMIT` and acts as the requested agent. The approval is capped at the caller's capabilities.
-6. Tools read the agent from the session (`get_agent_context`). Tools without an RPC method reach perspectives through `get_readable_perspective` / `get_writable_perspective`, which run the perspective guards ([Access checks](../access/checks.md)).
+6. Tools read the agent from the session (`get_agent_context`). Tools without an RPC method reach perspectives through `get_readable_perspective` / `get_writable_perspective`, which run the perspective guards ([Access checks](../access/checks.md)) and, for a bot, its [bot grant](../identity/person-identity/bots/grant.md). A bot writes past the handler map only with `execute_commands`.
 
 Listeners: the server runs in its own thread when `enable_mcp` is set, on `mcp_port` (default 3001). It adds HTTPS on `mcp_port + 1` when TLS is configured.
 

@@ -70,6 +70,7 @@ macro_rules! ad4m_db_methods {
                 did: &str,
                 password_hash: &str
             ) -> Ad4mDbResult<()>;
+            fn delete_user(&self, username: &str) -> Ad4mDbResult<()>;
             fn get_user(&self, username: &str) -> Ad4mDbResult<UserInfo>;
             fn get_username_by_did(&self, did: &str) -> Ad4mDbResult<Option<String>>;
             fn update_user_last_seen(&self, email: &str) -> Ad4mDbResult<()>;
@@ -421,6 +422,7 @@ macro_rules! ad4m_db_methods {
 
             // Bots: the bot agents, their grants and their activity log (`db/bots.rs`)
             fn add_bot(&self, bot: &BotRow) -> Ad4mDbResult<()>;
+            fn delete_bot(&self, did: &str) -> Ad4mDbResult<()>;
             fn bot(&self, did: &str) -> Ad4mDbResult<Option<BotRow>>;
             fn bots(&self) -> Ad4mDbResult<Vec<BotRow>>;
             fn set_bot_grant(&self, did: &str, grant: &BotGrantRow, read_version: u64) -> Ad4mDbResult<bool>;

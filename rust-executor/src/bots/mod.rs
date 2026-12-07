@@ -7,7 +7,9 @@
 //! here (`db/bots.rs`), says where and what the bot may do now: spaces, actions, expiry, and
 //! whether it is active, paused or revoked.
 //!
-//! Every call from a bot's session passes [`admit`] before its guard (`api/ws_handler.rs`):
+//! Every call from a bot's session passes [`admit`] before its guard
+//! (`api/ws_handler.rs`'s `admit_guarded`, which the handler map and the MCP perspective
+//! helpers run):
 //!
 //! 1. [`reach`]: what the call does. Its own agent and session ([`Reach::Own`]) is allowed
 //!    unless the grant is revoked. Reading or writing one perspective, or joining one
@@ -174,8 +176,10 @@ const PERSPECTIVE_ADMIN: &[&str] = &[
     "neighbourhood.publish",
 ];
 
-/// The MCP tools a bot may call: each runs RPC methods through the handler map, so
-/// [`admit`] sees every call. The auth tools run for every caller.
+/// The MCP tools a bot may call. Each makes the bot check ([`admit`]) for what it does: it
+/// runs RPC methods through the handler map, or, for `execute_commands`, which has none, it
+/// takes its perspective from the MCP write helper that makes the same check and logs the write
+/// (`Ad4mMcpHandler::get_logged_writable_perspective`). The auth tools run for every caller.
 pub const BOT_MCP_TOOLS: &[&str] = &[
     "add_link",
     "query_links",
@@ -277,7 +281,8 @@ pub fn now() -> u64 {
 
 /// Whether the grant `new` lets the bot do anything `old` did not: a space or an action added,
 /// a later expiry (no expiry is the latest), or a paused grant made active. Spaces are compared
-/// as written. A change that widens needs the operator or a user's login (`bot.setGrant`).
+/// as written. A change that widens needs the operator or a user's login (`bot.setGrant`), as
+/// does a revocation, which is final.
 pub fn widens(old: &BotGrantRow, new: &BotGrantRow) -> bool {
     let added = |new: &[String], old: &[String]| new.iter().any(|item| !old.contains(item));
     let later = old
@@ -459,6 +464,13 @@ pub(crate) fn set_loaded(loaded: bool) {
 pub(crate) async fn exclusive() -> tokio::sync::MutexGuard<'static, ()> {
     static BOT_STATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     BOT_STATE.lock().await
+}
+
+/// Takes the bot `did`, which was not made, out of the registry.
+fn forget(did: &str) {
+    if let Ok(mut bots) = BOTS.write() {
+        bots.remove(did);
+    }
 }
 
 /// Keeps `bot` (new, or with a changed grant) in the registry.

@@ -63,8 +63,10 @@ back with `AgentService::email_for_did` or a join on `users.did`.
 `RequestContext` (`types/domain.rs`) is the caller for one request: `session: Arc<Session>`
 and the per-request `cancel_token`. It carries no token: a handler acts as the session. The RPC socket opens one per connection (`RequestContext::open`); REST and the
 OpenAI-compatible API take it as an axum extractor (`auth.rs`), which answers 401 for a token
-that opens no session and 503 while the wallet is locked. `auto_permit_cap_requests` is read
-from the global config where `agent.requestCapability` uses it.
+that opens no session and 503 while the wallet is locked. The extractor refuses a bot's
+session (403 `bot-grant`): these routes sit beside the handler map and none is in a grant.
+`auto_permit_cap_requests` is read from the global config where `agent.requestCapability`
+uses it.
 
 ## Guards (`guards.rs`)
 
@@ -88,7 +90,9 @@ map.method::<AiIdParams, bool>("ai.removeTask", remove_task)
 `bot-paused`, `not-in-can`, ...; see `src/bots/AGENTS.md`) → the guard's capability (403) →
 the guard's rule (403, or 404 for a resource) → the handler. `HandlerMap::admit` runs the
 steps before the handler alone and writes nothing to the bot's activity log; `dispatch`
-writes it, and so does `bots::admit_watch` (a refused `events.watch`).
+writes it, and so does `bots::admit_watch` (a refused `events.watch`). The bot check and
+the guard are `ws_handler::admit_guarded`, which MCP's perspective helpers run too for a
+tool that reaches a perspective past the map.
 
 | Guard | Rule after the capability |
 |---|---|

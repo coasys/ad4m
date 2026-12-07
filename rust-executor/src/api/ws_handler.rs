@@ -594,32 +594,7 @@ impl HandlerMap {
                 Ok(None)
             }
             Some(guard) => {
-                // A bot's session acts within its owner's grant first, whatever its
-                // capabilities: a bot's token holds a user's default ones. A managed agent
-                // is refused while the registry has not loaded (`classify`): one that
-                // cannot be told a bot must not pass as a user.
-                let mut pending = None;
-                if let Some(did) = ctx.session.managed_did() {
-                    if let Some(bot) = crate::bots::classify(did)? {
-                        pending =
-                            crate::bots::admit(&bot, msg_type, guard, params, ctx, record).await?;
-                    }
-                }
-                let checked = match guard.admit(msg_type, params, ctx).await {
-                    Ok(()) if entry.local_only && !ctx.session.is_operator_on_this_machine() => {
-                        Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY))
-                    }
-                    checked => checked,
-                };
-                match checked {
-                    Ok(()) => Ok(pending),
-                    Err(e) => {
-                        if let Some(pending) = pending {
-                            pending.finish(Err(&e));
-                        }
-                        Err(e)
-                    }
-                }
+                admit_guarded(guard, entry.local_only, msg_type, params, ctx, record).await
             }
             // `require_guards` stops a map with such a method at start-up; a map built
             // without it still refuses the call.
@@ -655,6 +630,45 @@ impl HandlerMap {
 }
 
 // ── Build the handler map ───────────────────────────────────────────────────
+
+/// Whether `ctx` may make the call `msg_type` guarded by `guard`: a bot's grant, then the
+/// guard. The handler map runs this for every method, and the MCP perspective helpers for what
+/// a tool does past the map. `record`: the call runs if admitted, so a bot's refusal goes to its
+/// activity log, and an admitted write or join comes back as the [`crate::bots::log::Pending`]
+/// the caller settles with its answer.
+pub(crate) async fn admit_guarded(
+    guard: &Guard,
+    local_only: bool,
+    msg_type: &str,
+    params: &Value,
+    ctx: &RequestContext,
+    record: bool,
+) -> Result<Option<crate::bots::log::Pending>, WsRpcError> {
+    // A bot's session acts within its owner's grant first, whatever its capabilities: a bot's
+    // token holds a user's default ones. A managed agent is refused while the registry has not
+    // loaded (`classify`): one that cannot be told a bot must not pass as a user.
+    let mut pending = None;
+    if let Some(did) = ctx.session.managed_did() {
+        if let Some(bot) = crate::bots::classify(did)? {
+            pending = crate::bots::admit(&bot, msg_type, guard, params, ctx, record).await?;
+        }
+    }
+    let checked = match guard.admit(msg_type, params, ctx).await {
+        Ok(()) if local_only && !ctx.session.is_operator_on_this_machine() => {
+            Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY))
+        }
+        checked => checked,
+    };
+    match checked {
+        Ok(()) => Ok(pending),
+        Err(e) => {
+            if let Some(pending) = pending {
+                pending.finish(Err(&e));
+            }
+            Err(e)
+        }
+    }
+}
 
 /// Build the complete handler map by calling each module's registration function.
 ///

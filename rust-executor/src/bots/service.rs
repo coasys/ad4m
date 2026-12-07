@@ -1,13 +1,13 @@
 //! The `bot.*` calls: make a bot agent that claims its owner's bot offer, set its grant, read
 //! it and its activity log. The RPC registration and guards are in `api/bots_ws.rs`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ad4m_identity_core::did_of;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::{now, remember, widens, BotAction, GrantState, NOT_AUTHORIZED, NOT_IN_CAN};
+use super::{forget, now, remember, widens, BotAction, GrantState, NOT_AUTHORIZED, NOT_IN_CAN};
 use crate::agent::capabilities::{
     get_user_default_capabilities, AuthInfo, DEFAULT_TOKEN_VALID_PERIOD,
 };
@@ -28,8 +28,16 @@ pub const LOG_PAGE_MAX: usize = 200;
 pub const LOG_PAGE_DEFAULT: usize = 50;
 /// The longest bot name.
 pub const NAME_MAX: usize = 64;
-/// A change that widens a grant, asked by an app.
+/// A change that widens or revokes a grant, asked by an app.
 pub const LOGIN_REQUIRED: &str = "login-required";
+/// The most bots of one person that are not revoked. Each is a managed agent with a key, a
+/// user and a token, and the executor reads each live bot's key from the store every re-check
+/// pass, so an app that may add bots must not add them without end. A person runs a few.
+pub const MAX_BOTS_PER_OWNER: usize = 16;
+/// The most bots of the executor that are not revoked: the same cost, over every owner.
+pub const MAX_BOTS_PER_EXECUTOR: usize = 256;
+/// A new bot over one of the two bounds.
+pub const BOT_LIMIT: &str = "bot-limit";
 
 /// `bot.createAgent` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -256,7 +264,83 @@ async fn find(did: &str, ctx: &RequestContext) -> Result<BotRow, WsRpcError> {
         .ok_or_else(|| WsRpcError::not_found(format!("not-found: no bot {did}")))
 }
 
-/// `bot.createAgent`.
+/// The owners of the bots being made: each counts against the bounds until its bot is in the
+/// registry, so calls that run at the same time cannot pass them together.
+static BEING_MADE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A bot's place under the bounds, while it is being made.
+pub(super) struct Place {
+    owner: String,
+}
+
+impl Place {
+    pub(super) fn take(owner: &str) -> Result<Place, WsRpcError> {
+        let mut being_made = BEING_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut owners: Vec<String> = super::all()
+            .into_iter()
+            .filter(|bot| bot.grant.state != GrantState::Revoked.as_str())
+            .map(|bot| bot.owner)
+            .collect();
+        owners.extend(being_made.iter().cloned());
+        if owners.iter().filter(|o| *o == owner).count() >= MAX_BOTS_PER_OWNER {
+            return Err(WsRpcError::forbidden(format!(
+                "{BOT_LIMIT}: the owner has {MAX_BOTS_PER_OWNER} bots here, the most one has; revoke one first"
+            )));
+        }
+        if owners.len() >= MAX_BOTS_PER_EXECUTOR {
+            return Err(WsRpcError::forbidden(format!(
+                "{BOT_LIMIT}: this executor has {MAX_BOTS_PER_EXECUTOR} bots, the most it runs"
+            )));
+        }
+        being_made.push(owner.to_string());
+        Ok(Place {
+            owner: owner.to_string(),
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut being_made = BEING_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = being_made.iter().position(|o| *o == self.owner) {
+            being_made.swap_remove(at);
+        }
+    }
+}
+
+/// The user of a bot that is not made yet. Dropped before [`PartialBot::made`] (an error, or a
+/// cancelled call), it removes the bot row, the user and the key.
+struct PartialBot {
+    username: String,
+    did: String,
+    made: bool,
+}
+
+impl PartialBot {
+    fn made(mut self) {
+        self.made = true;
+    }
+}
+
+impl Drop for PartialBot {
+    fn drop(&mut self) {
+        if self.made {
+            return;
+        }
+        // The row first: while it stands, the agent is a bot and never passes for a user.
+        match db_backend().delete_bot(&self.did) {
+            Ok(()) => {
+                forget(&self.did);
+                crate::user_management::delete_user(&self.username, &self.did);
+            }
+            Err(e) => ::log::warn!("bots: removing the unfinished bot {}: {e}", self.did),
+        }
+    }
+}
+
+/// `bot.createAgent`. The offer string names no kind, so a device offer shows only in the
+/// store's answer to the claim, and the claim is signed by the bot's key: the agent is made
+/// first, and removed again when the claim is refused or anything after it fails.
 pub async fn create(params: CreateBotParams) -> Result<CreatedBot, WsRpcError> {
     crate::config::may_add_managed_user(
         crate::config::UserKind::Bot,
@@ -273,17 +357,29 @@ pub async fn create(params: CreateBotParams) -> Result<CreatedBot, WsRpcError> {
     let offer = crate::identity::service::parse_offer(&params.offer)?;
     let identity = crate::identity::service()?;
     identity.refuse_without_store_keys()?;
+    let place = Place::take(&offer.scid)?;
 
     let username = format!("bot-{}@bots.ad4m", uuid::Uuid::new_v4());
     let password = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     let did =
         crate::user_management::create_user(&username, &password).map_err(WsRpcError::internal)?;
-    // The profile is stored now; its publish runs in the background, as for `user.create`.
-    if let Err(e) = crate::user_management::init_user_profile(&did) {
-        ::log::warn!("bots: the profile of {did}: {e}");
+    let partial = PartialBot {
+        username: username.clone(),
+        did: did.clone(),
+        made: false,
+    };
+    let agent = AgentContext::managed(did.clone());
+    let claimed = identity
+        .claims()
+        .claim_for_agent(&agent, &offer, None, Some(name.clone()), None, || Ok(false))
+        .await?;
+    if claimed.kind != OfferKind::Bot {
+        return Err(WsRpcError::bad_request(
+            "not-a-bot-offer: the holder opened this offer for a device, not a bot",
+        ));
     }
     let at = now();
-    let mut bot = BotRow {
+    let bot = BotRow {
         did: did.clone(),
         username: username.clone(),
         name: name.clone(),
@@ -300,37 +396,8 @@ pub async fn create(params: CreateBotParams) -> Result<CreatedBot, WsRpcError> {
         },
     };
     db_backend().add_bot(&bot).map_err(db_error)?;
-    remember(bot.clone());
-
-    let agent = AgentContext::managed(did.clone());
-    let claimed = identity
-        .claims()
-        .claim_for_agent(&agent, &offer, None, Some(name.clone()), None, || Ok(false))
-        .await;
-    let refusal = match &claimed {
-        Ok(result) if result.kind == OfferKind::Bot => None,
-        Ok(_) => Some(WsRpcError::bad_request(
-            "not-a-bot-offer: the holder opened this offer for a device, not a bot",
-        )),
-        Err(e) => Some(WsRpcError {
-            code: e.code,
-            message: e.message.clone(),
-            data: e.data.clone(),
-        }),
-    };
-    if let Some(refusal) = refusal {
-        // The agent stays (its key may be in a claim), as a bot that may do nothing.
-        bot.grant.state = GrantState::Revoked.as_str().to_string();
-        bot.grant.version += 1;
-        if db_backend()
-            .set_bot_grant(&did, &bot.grant, 1)
-            .map_err(db_error)?
-        {
-            remember(bot);
-        }
-        return Err(refusal);
-    }
-    let claimed = claimed?;
+    remember(bot);
+    drop(place);
     // The bot's links anchor in its owner's log (`identity::anchor_for`): keep that log in the
     // key map, as the startup load does for the owners of the bots already here.
     if let Err(e) = identity.cache.keep_local(&offer.scid).await {
@@ -351,6 +418,11 @@ pub async fn create(params: CreateBotParams) -> Result<CreatedBot, WsRpcError> {
     let (token, _) =
         crate::agent::grants::mint(agent, auth, None, DEFAULT_TOKEN_VALID_PERIOD, None)
             .map_err(WsRpcError::internal)?;
+    partial.made();
+    // The profile is stored now; its publish runs in the background, as for `user.create`.
+    if let Err(e) = crate::user_management::init_user_profile(&did) {
+        ::log::warn!("bots: the profile of {did}: {e}");
+    }
     Ok(CreatedBot {
         key: did.strip_prefix("did:key:").unwrap_or(&did).to_string(),
         did,
@@ -421,9 +493,10 @@ pub async fn set_grant(
     // The write below replaces only the version `bot` was read at, so what this compares is
     // what changes.
     let user = ctx.is_operator() || ctx.session.grant().is_some_and(|g| g.is_login());
-    if !user && widens(&bot.grant, &grant) {
+    let final_or_wider = params.state == GrantState::Revoked || widens(&bot.grant, &grant);
+    if !user && final_or_wider {
         return Err(WsRpcError::forbidden(format!(
-            "{LOGIN_REQUIRED}: only the operator or a user's login widens a bot's grant, not an app"
+            "{LOGIN_REQUIRED}: only the operator or a user's login widens or revokes a bot's grant, not an app"
         )));
     }
     if !db_backend()
