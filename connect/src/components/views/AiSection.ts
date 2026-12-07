@@ -14,9 +14,10 @@ import type {
 } from "@coasys/ad4m";
 
 /**
- * The AI section of the Connect dialog (browser mode): the executor's model servers —
- * a scan of this machine's usual local ports (`ai.detectEndpoints`), and a manual
- * OpenAI-compatible entry for transcription and for LLM separately. Everything is
+ * The AI tab of the Connect dialog (browser mode): the executor's model servers —
+ * a scan of this machine's usual local ports (`ai.detectEndpoints`) listed first, and a
+ * manual OpenAI-compatible entry for transcription and for LLM separately under
+ * "Add manually". Everything is
  * registered with the executor (`ai.addEndpoint`/`ai.addModel`/`ai.setDefaultModel`), so
  * it lives in the executor's database — the same place the native executor keeps it.
  *
@@ -89,6 +90,8 @@ export class AiSection extends LitElement {
 
   @state() private _llm: ManualForm = emptyForm();
   @state() private _transcription: ManualForm = emptyForm();
+  /** The manual forms are collapsed until "Add manually" is pressed. */
+  @state() private _manualOpen = false;
 
   static styles = [
     sharedStyles,
@@ -97,6 +100,31 @@ export class AiSection extends LitElement {
         display: flex;
         flex-direction: column;
         gap: 10px;
+      }
+
+      .ai-forms[hidden] {
+        display: none;
+      }
+
+      /* The two manual forms stay out of the way until asked for. */
+      .ai-manual-toggle {
+        width: 100%;
+        height: 36px;
+        padding: 0 12px;
+        font-size: 13px;
+        justify-content: flex-start;
+        background: rgba(128, 178, 201, 0.08);
+        color: var(--ac-primary-color);
+        border: 1px solid var(--ac-border-color-light);
+      }
+
+      .ai-manual-toggle::before {
+        content: "▸";
+        font-size: 11px;
+      }
+
+      .ai-manual-toggle[aria-expanded="true"]::before {
+        content: "▾";
       }
 
       .ai-form {
@@ -439,7 +467,15 @@ export class AiSection extends LitElement {
         ${this._error ? html`<p class="hint error" data-testid="ai-error">${this._error}</p>` : ""}
         ${this._notice ? html`<p class="hint ok" data-testid="ai-notice">${this._notice}</p>` : ""}
 
-        <div class="ai-forms">
+        <button
+          type="button"
+          class="ai-manual-toggle"
+          data-testid="ai-manual-toggle"
+          aria-expanded=${this._manualOpen ? "true" : "false"}
+          aria-controls="ai-manual-forms"
+          @click=${() => { this._manualOpen = !this._manualOpen; }}
+        >Add manually</button>
+        <div id="ai-manual-forms" class="ai-forms" ?hidden=${!this._manualOpen}>
           ${this._manualForm(
             "Transcription",
             "TRANSCRIPTION",

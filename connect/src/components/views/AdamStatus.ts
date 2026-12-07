@@ -4,16 +4,15 @@ import { sharedStyles } from "../../styles/shared-styles";
 import type { BrowserStatus } from "../../browserExecutor";
 
 /**
- * The "ADAM status" section of the Connect dialog, for browser mode: what the in-tab
- * executor is doing — while it boots, while it asks to unlock, and when the dialog is
- * reopened on a connected session. `status` is a snapshot; `refresh` asks the parent for
- * a new one and `copy` for the diagnostics text (status JSON plus the log tail).
+ * The "ADAM status" panel of the Connect dialog, for browser mode: what the in-tab
+ * executor is doing — while it boots, while it asks to unlock, and in the Status tab of
+ * a connected session. `status` is a snapshot; `refresh` asks the parent for a new one.
+ * The actions that act on the executor (take over, copy diagnostics) are the dialog's
+ * Advanced tab, not this panel's.
  */
 @customElement("adam-status")
 export class AdamStatus extends LitElement {
   @property({ attribute: false }) status: BrowserStatus | null = null;
-  /** Copy feedback the parent reports: 'idle' | 'busy' | 'copied' | 'failed'. */
-  @property({ type: String }) copyState: "idle" | "busy" | "copied" | "failed" = "idle";
   /** A `refresh` is being answered. */
   @property({ type: Boolean }) refreshing = false;
 
@@ -28,7 +27,6 @@ export class AdamStatus extends LitElement {
         border-radius: 8px;
         padding: 14px;
         gap: 10px;
-        margin-top: 20px;
         font-size: 13px;
       }
 
@@ -128,7 +126,6 @@ export class AdamStatus extends LitElement {
       }
 
       .actions button {
-        flex: 1;
         height: 32px;
         padding: 0 12px;
         font-size: 12px;
@@ -138,14 +135,6 @@ export class AdamStatus extends LitElement {
 
   private refresh() {
     this.dispatchEvent(new CustomEvent("refresh", { bubbles: true, composed: true }));
-  }
-
-  private copy() {
-    this.dispatchEvent(new CustomEvent("copy", { bubbles: true, composed: true }));
-  }
-
-  private takeover() {
-    this.dispatchEvent(new CustomEvent("takeover", { bubbles: true, composed: true }));
   }
 
   private leaderBuild(): string {
@@ -273,19 +262,8 @@ export class AdamStatus extends LitElement {
         </div>
 
         <div class="actions">
-          ${s && !s.leader ? html`
-            <button class="secondary" type="button" data-testid="adam-takeover" @click=${this.takeover}>
-              Run ADAM in this tab
-            </button>
-          ` : ""}
           <button class="secondary" type="button" ?disabled=${this.refreshing} @click=${this.refresh}>
             ${this.refreshing ? "…" : "Refresh"}
-          </button>
-          <button class="secondary" type="button" data-testid="adam-copy" ?disabled=${this.copyState === "busy"} @click=${this.copy}>
-            ${this.copyState === "busy" ? "Copying…"
-              : this.copyState === "copied" ? "Copied"
-              : this.copyState === "failed" ? "Copy failed"
-              : "Copy diagnostics"}
           </button>
         </div>
       </div>

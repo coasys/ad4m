@@ -56,6 +56,7 @@ const styles = css`
     top: 0;
     left: 0;
     height: 100vh;
+    height: 100dvh;
     width: 100vw;
     z-index: 99999;
   }
@@ -65,6 +66,7 @@ const styles = css`
     top: 0;
     left: 0;
     height: 100vh;
+    height: 100dvh;
     width: 100vw;
     background-color: rgba(0, 0, 0, 0.5);
   }
@@ -78,11 +80,18 @@ const styles = css`
     width: calc(100vw - 30px);
     max-width: 480px;
     max-height: calc(100vh - 30px);
+    max-height: calc(100dvh - 30px);
     overflow-y: auto;
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px); /* Safari */
     display: flex;
     flex-direction: column;
+  }
+
+  /* The connected view brings its own compact header and scrolls inside its panels. */
+  .modal.connected {
+    padding: 20px;
+    overflow: hidden;
   }
 
   .modal-header {
@@ -92,6 +101,8 @@ const styles = css`
     justify-content: center;
     color: var(--ac-primary-color);
     margin: 10px 0 30px 0;
+    /* Never squeezed: a shrunk header spills its logo over the content below it. */
+    flex: 0 0 auto;
   }
 
   .modal-header > svg {
@@ -124,7 +135,19 @@ const styles = css`
   .modal-content {
     display: flex;
     flex-direction: column;
-    justify-content: center;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  /* Auto margins centre a short view and start an overflowing one at the top, where the
+     modal's scroll reaches it; justify-content: center would spill the top of a long view
+     over the header. */
+  .modal-content > * {
+    margin-block: auto;
+  }
+
+  .modal.connected .modal-content > * {
+    margin-block: 0;
     flex: 1 1 auto;
     min-height: 0;
   }
@@ -229,6 +252,8 @@ export class Ad4mConnectElement extends LitElement {
   @state() private adamStatusRefreshing = false;
   @state() private adamCopyState: "idle" | "busy" | "copied" | "failed" = "idle";
   private adamCopyReset?: ReturnType<typeof setTimeout>;
+  /** "Keep this data" in the Advanced tab: 'idle' | 'busy' | 'granted' | 'denied'. */
+  @state() private persistState: "idle" | "busy" | "granted" | "denied" = "idle";
   /** Aborts the background retry of the stored session (see `connectWhenReachable`). */
   private storedSessionRetry: AbortController | null = null;
 
@@ -415,7 +440,9 @@ export class Ad4mConnectElement extends LitElement {
     this.currentView = this.core.connectedHost ? "logged-in-dashboard" : "current-state";
     this.modalOpen = true;
     this.browserStorage = null;
+    this.persistState = "idle";
     await this.refreshBrowserStorage();
+    void this.refreshAdamStatus();
   }
 
   private async refreshBrowserStorage() {
@@ -449,6 +476,16 @@ export class Ad4mConnectElement extends LitElement {
       this.adamCopyState = "failed";
     }
     this.adamCopyReset = setTimeout(() => { this.adamCopyState = "idle"; }, 2500);
+  }
+
+  /** "Keep this data": ask the browser not to clear this origin's storage under pressure. */
+  private async persistStorage() {
+    if (this.persistState === "busy") return;
+    this.persistState = "busy";
+    const granted = await this.core.persistBrowserStorage();
+    this.persistState = granted ? "granted" : "denied";
+    await this.refreshBrowserStorage();
+    void this.refreshAdamStatus();
   }
 
   private async verifyLocalAd4mCode(event: CustomEvent) {
@@ -638,7 +675,7 @@ export class Ad4mConnectElement extends LitElement {
     window.location.reload();
   }
 
-  /** What the next executor start would use as its ICE servers: the stored "Calls" setting, else the app's `webExecutor.config.iceServers`. */
+  /** What the next executor start would use as its ICE servers: the stored "Calls" setting, else the app's `webExecutor.config.iceServers`. Empty when neither sets any — the field shows its placeholder, not `[]`. */
   private get iceServersJson(): string {
     const stored = readIceServers();
     if (stored !== null) return JSON.stringify(stored, null, 2);
@@ -646,7 +683,7 @@ export class Ad4mConnectElement extends LitElement {
     const configured = webExecutor
       ? (webExecutor.config as { iceServers?: unknown[] } | undefined)?.iceServers
       : undefined;
-    return JSON.stringify(configured ?? [], null, 2);
+    return configured?.length ? JSON.stringify(configured, null, 2) : "";
   }
 
   private saveIceServers(event: CustomEvent) {
@@ -828,10 +865,18 @@ export class Ad4mConnectElement extends LitElement {
           .did=${this.core.browserAgent?.did ?? ''}
           .saveError=${this.core.browserSaveError ?? ''}
           .iceServers=${this.iceServersJson}
+          .adamStatus=${this.adamStatus}
+          .adamRefreshing=${this.adamStatusRefreshing}
+          .adamCopyState=${this.adamCopyState}
+          .persistState=${this.persistState}
           @close=${() => { this.modalOpen = false; }}
           @disconnect=${this.disconnect}
           @save-ice-servers=${this.saveIceServers}
           @reset-ice-servers=${this.resetIceServers}
+          @refresh=${this.refreshAdamStatus}
+          @copy=${this.copyAdamDiagnostics}
+          @takeover=${() => this.core.takeoverBrowserTab()}
+          @persist-storage=${this.persistStorage}
         ></current-state>
       `;
     }
@@ -839,28 +884,29 @@ export class Ad4mConnectElement extends LitElement {
 
   render() {
     if (this.modalOpen) {
+      // The connected view brings its own compact header (logo, agent, lock state, Disconnect).
+      const connected = this.currentView === "current-state";
       // Show modal
       return html`
         <div class="wrapper">
-          <div class="modal">
-            <header class="modal-header">
-              ${this.backTarget ? html`
-                <button class="back-button" aria-label="Go back" @click=${this.handleBack}>
-                  ${ArrowLeftIcon()} Back
-                </button>
-              ` : ''}
-              ${Ad4mLogo()}
-            </header>
+          <div class="modal ${connected ? 'connected' : ''}">
+            ${connected ? '' : html`
+              <header class="modal-header">
+                ${this.backTarget ? html`
+                  <button class="back-button" aria-label="Go back" @click=${this.handleBack}>
+                    ${ArrowLeftIcon()} Back
+                  </button>
+                ` : ''}
+                ${Ad4mLogo()}
+              </header>
+            `}
             <main class="modal-content">
               ${this.renderViews()}
-              ${this.core.browserTab ? html`
+              ${!connected && this.core.browserTab ? html`
                 <adam-status
                   .status=${this.adamStatus}
                   .refreshing=${this.adamStatusRefreshing}
-                  .copyState=${this.adamCopyState}
                   @refresh=${this.refreshAdamStatus}
-                  @copy=${this.copyAdamDiagnostics}
-                  @takeover=${() => this.core.takeoverBrowserTab()}
                 ></adam-status>
               ` : ''}
             </main>
