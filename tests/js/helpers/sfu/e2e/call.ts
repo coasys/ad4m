@@ -164,7 +164,7 @@ export class Call {
     const started = Date.now();
     const deadline = started + timeoutMs;
     let problems: string[] = [];
-    let last: Map<string, Snapshot>;
+    let last = new Map<string, Snapshot>();
     for (;;) {
       try {
         last = await within(deadline - Date.now(), this.snapshots(), `${label}: snapshots`);

@@ -29,7 +29,6 @@
  */
 
 import { all, type Check } from "../call.js";
-import { CAMERA } from "../media.js";
 import { e2eScenario } from "../scenario.js";
 import { within } from "../time.js";
 import { RunChecks, WsShaper, matchEvent, parse, reconnected, replyTo } from "../../faults/index.js";
@@ -109,7 +108,8 @@ export const e30MissedState = e2eScenario({
         const remaining = left();
         if (remaining <= 0) throw new Error(`resume: the ${RESUME_MS}ms bound from the link coming back had passed`);
         try {
-          await call.eventually(all(call.rosterIsEveryone(), call.hearsEveryone(), call.seesEveryone(CAMERA)), remaining, "resume");
+          // Any layer: the row tests the resume, not the bandwidth estimate (as e17 after its switch).
+          await call.eventually(all(call.rosterIsEveryone(), call.hearsEveryone(), call.seesEveryone()), remaining, "resume");
         } catch (error) {
           throw new Error(`${error instanceof Error ? error.message : error} (state events eaten: ${suppressed()})`);
         }
@@ -126,7 +126,8 @@ export const e30MissedState = e2eScenario({
           .filter(([me, other]) => !baseline.get(me)?.remotes[call.who(other).did])
           .map(([me, other]) => `${me} had no frame counters for ${other} in the baseline`);
         const grow: Check = (snaps, holding) => call.framesGrow(baseline, Date.now() - since, ["carol", "dave"])(snaps, holding);
-        await call.eventually(all(baselined, grow, call.hearsEveryone(["carol", "dave"]), call.seesEveryone(CAMERA, ["carol", "dave"])), left(), "frames");
+        await call.eventually(all(baselined, grow, call.hearsEveryone(["carol", "dave"]), call.seesEveryone(undefined, ["carol", "dave"])), left(), "frames");
+        await checks!.untilJudged(fault);
         fault.end();
       });
 

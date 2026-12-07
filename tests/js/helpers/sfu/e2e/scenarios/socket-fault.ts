@@ -13,7 +13,6 @@
  */
 
 import { all } from "../call.js";
-import { CAMERA } from "../media.js";
 import { e2eScenario } from "../scenario.js";
 import { RunChecks, WsShaper, reconnected } from "../../faults/index.js";
 import { SETTLE_MS } from "../../faults/timing.js";
@@ -59,7 +58,10 @@ export function socketFaultRow(row: SocketFaultRow): ReturnType<typeof e2eScenar
           const faulted = row.apply(proxy);
           if (faulted.length === 0) throw new Error(`carol had no connection to fault (${row.kind})`);
           await reconnected(proxy, call.who("carol"), faulted, row.reconnectMs);
-          await call.holds(all(call.hearsEveryone(), call.seesEveryone(CAMERA)), SETTLE_MS, "media on the new socket");
+          // Any layer: the row tests the redial, not the bandwidth estimate (as e17 after its switch).
+          await call.holds(all(call.hearsEveryone(), call.seesEveryone()), SETTLE_MS, "media on the new socket");
+          // Where the hold is skipped, a quick redial would end the window before any sample in it could judge media.
+          await checks!.untilJudged(fault);
           fault.end();
         });
         await step("the call kept carol, and media still flows on every pair", async () => {

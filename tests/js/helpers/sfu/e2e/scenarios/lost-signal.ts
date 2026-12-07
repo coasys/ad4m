@@ -23,7 +23,6 @@
  */
 
 import { all } from "../call.js";
-import { CAMERA } from "../media.js";
 import { e2eScenario, type E2eDefinition } from "../scenario.js";
 import { within } from "../time.js";
 import { RunChecks, WsShaper, type InterceptedMessage } from "../../faults/index.js";
@@ -71,7 +70,8 @@ export function lostSignalRow(row: LostSignalRow): ReturnType<typeof e2eScenario
         const fault = checks.fault(row.kind, ["carol"], { uninterrupted: true });
         const { first, what } = row.arm(proxy);
         let droppedAt = 0;
-        const everyone = all(call.rosterIsEveryone(), call.hearsEveryone(), call.seesEveryone(CAMERA));
+        // Any layer: the row tests the signalling's recovery, not the bandwidth estimate (as e17 after its switch).
+        const everyone = all(call.rosterIsEveryone(), call.hearsEveryone(), call.seesEveryone());
 
         await step(`dave joins; ${what} is lost`, async () => {
           // The wait for the drop starts now, beside the join: the drop can come before the join returns.
@@ -91,6 +91,8 @@ export function lostSignalRow(row: LostSignalRow): ReturnType<typeof e2eScenario
 
         await step("the call holds past the dropped call's timeout", async () => {
           await call.holds(everyone, Math.max(0, droppedAt + row.holdMs - Date.now()), "the call after the drop");
+          // Where the hold is skipped, a quick recovery would end the window before any sample in it could judge media.
+          await checks!.untilJudged(fault);
           fault.end();
           await call.now(everyone, "after the hold");
         });

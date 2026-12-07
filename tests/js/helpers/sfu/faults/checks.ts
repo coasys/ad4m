@@ -41,7 +41,7 @@ import { all, type Call } from "../e2e/call.js";
 import type { Participant } from "../e2e/participant.js";
 import type { Snapshot } from "../e2e/protocol.js";
 import { POLL_MS, sleep, within } from "../e2e/time.js";
-import { GROWTH_MS, MAX_DEPARTURES, PROBE_MS, RUN_RECOVER_MS, SAMPLE_MS } from "./timing.js";
+import { GROWTH_MS, JUDGED_SAMPLE_MS, MAX_DEPARTURES, PROBE_MS, RUN_RECOVER_MS, SAMPLE_MS } from "./timing.js";
 import type { WsShaper } from "./wsproxy.js";
 
 export interface FaultWindow {
@@ -132,6 +132,23 @@ export class RunChecks {
   }
 
   /**
+   * Wait until the open window `w` holds a sample that can judge media, at most
+   * JUDGED_SAMPLE_MS. An `uninterrupted` window ended before that has no
+   * evidence media flowed, so a row whose steps can finish sooner waits here
+   * before `end()`.
+   */
+  async untilJudged(w: FaultWindow): Promise<void> {
+    const deadline = Date.now() + JUDGED_SAMPLE_MS;
+    while (this.inside(w).judged === 0) {
+      if (Date.now() >= deadline) {
+        const failed = this.samples.find((s) => s.snaps === null && s.t >= w.start);
+        throw new Error(`no sample inside ${w.kind} could judge media within ${JUDGED_SAMPLE_MS}ms` + (failed ? `: ${failed.error}` : ""));
+      }
+      await sleep(POLL_MS);
+    }
+  }
+
+  /**
    * Sample on until every ended window shows its recovery or its bound has
    * passed, then stop and return every violation found, earliest first. An
    * empty array means the call behaved. Idempotent: later calls return the
@@ -198,6 +215,39 @@ export class RunChecks {
     return { recovered: null, problems };
   }
 
+  /**
+   * The samples inside `w` (all since its start while it is open): how many
+   * could judge media, up to the first that shows a problem, and that problem.
+   * A pair of participants already in the call when the window began owes media,
+   * both ways, from the start. A pair with a joiner owes it from the first
+   * sample in which that pair itself carried media both ways: from then on a
+   * stall on it counts, whatever the joiner's other pairs do. Until then the pair
+   * is judged by the recovery after the window.
+   */
+  private inside(w: FaultWindow): { judged: number; broken: { t: number; problems: string[] } | null } {
+    const good = this.good();
+    const owing = new Set([...good].reverse().find((s) => s.t <= w.start)?.snaps.keys() ?? []);
+    const ready = new Set<string>();
+    let judged = 0;
+    for (const s of good.filter((s) => s.t >= w.start && s.t <= (w.endAt ?? Infinity))) {
+      let problems: string[] | null = null;
+      const names = [...s.snaps.keys()];
+      for (const [i, a] of names.entries()) {
+        for (const b of names.slice(i + 1)) {
+          const found = this.mediaProblems(good, s, 0, new Set([a, b]));
+          if (!found) continue;
+          const key = [a, b].sort().join("|");
+          if (found.length === 0 || (owing.has(a) && owing.has(b))) ready.add(key);
+          if (ready.has(key)) (problems ??= []).push(...found);
+        }
+      }
+      if (problems === null) continue;
+      judged++;
+      if (problems.length) return { judged, broken: { t: s.t, problems } };
+    }
+    return { judged, broken: null };
+  }
+
   private violations(): string[] {
     const violations: string[] = [];
     const t0 = this.samples[0].t;
@@ -239,34 +289,10 @@ export class RunChecks {
       const endAt = w.endAt;
       const what = `${w.kind} on ${w.users.join("+")}`;
       if (w.uninterrupted) {
-        // Inside the window, a pair of participants already in the call when it began owes media, both ways, from
-        // the start. A pair with a joiner owes it from the first sample in which that pair itself carried media both ways:
-        // from then on a stall on it is a violation, whatever the joiner's other pairs do. Until then the pair is
-        // judged by the recovery after the window.
-        const owing = new Set([...good].reverse().find((s) => s.t <= w.start)?.snaps.keys() ?? []);
-        const ready = new Set<string>();
         const missing = this.samples.find((s) => s.snaps === null && s.t >= w.start && s.t <= endAt);
         if (missing) violations.push(`no snapshot at t+${missing.t - w.start}ms into ${what} (${missing.error}): no evidence media flowed`);
-        let judged = 0;
-        for (const s of good.filter((s) => s.t >= w.start && s.t <= endAt)) {
-          let problems: string[] | null = null;
-          const names = [...s.snaps.keys()];
-          for (const [i, a] of names.entries()) {
-            for (const b of names.slice(i + 1)) {
-              const found = this.mediaProblems(good, s, 0, new Set([a, b]));
-              if (!found) continue;
-              const key = [a, b].sort().join("|");
-              if (found.length === 0 || (owing.has(a) && owing.has(b))) ready.add(key);
-              if (ready.has(key)) (problems ??= []).push(...found);
-            }
-          }
-          if (problems === null) continue;
-          judged++;
-          if (problems.length) {
-            violations.push(`during ${what} (t+${s.t - w.start}ms): ${problems.join("; ")}`);
-            break;
-          }
-        }
+        const { judged, broken } = this.inside(w);
+        if (broken) violations.push(`during ${what} (t+${broken.t - w.start}ms): ${broken.problems.join("; ")}`);
         if (judged === 0) violations.push(`no sample inside ${what} could judge media: no evidence it flowed`);
       }
       const { recovered, problems } = this.recovery(w);
