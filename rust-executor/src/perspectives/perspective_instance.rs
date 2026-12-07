@@ -1420,17 +1420,6 @@ impl PerspectiveInstance {
                 }
             }
         }
-        // Leave the creation state before the language is set: every writer
-        // that sees the language (the sync loop, the language's callbacks)
-        // then meets no hold. The sync loop for a language without
-        // `PerspectiveSync` writes `Synced` once and stops; held back, it
-        // would never write it.
-        if let Err(e) = self
-            .write_perspective_state(PerspectiveState::LinkLanguageInstalledButNotSynced)
-            .await
-        {
-            log::error!("Error updating perspective state: {:?}", e);
-        }
         let registered = self.register_local_agents(&mut language, None).await;
 
         *self.link_language.write().await = Some(language.clone());
@@ -1449,6 +1438,16 @@ impl PerspectiveInstance {
                 );
             })
             .await;
+        // Callers read this state as "the language is usable", so it follows
+        // the language. The sync loop waits for it (it skips its turns in
+        // `NeighbourhoodCreationInitiated`), and this wake runs its first
+        // sync.
+        if let Err(e) = self
+            .write_perspective_state(PerspectiveState::LinkLanguageInstalledButNotSynced)
+            .await
+        {
+            log::error!("Error updating perspective state: {:?}", e);
+        }
         self.wakes.sync.notify_one();
     }
 
@@ -1474,29 +1473,37 @@ impl PerspectiveInstance {
                 // perspective-sync capability, the sync loop has nothing
                 // to do — mark the perspective synced and stop polling
                 // so we don't burn a task slot on a no-op tick forever.
+                // In `NeighbourhoodCreationInitiated` that one write would be
+                // held back and lost: the attach sets the language before it
+                // leaves that state, so wait for its wake.
                 if !link_language.has(crate::languages::capability::Capability::PerspectiveSync) {
-                    let _ = self
-                        .update_perspective_state(PerspectiveState::Synced)
-                        .await;
-                    return;
-                }
-                match link_language.sync().await {
-                    Ok(_) => {
-                        current_interval = BASE_INTERVAL;
-                        // Transition to Synced state on successful sync
+                    if self.persisted.load().state
+                        != PerspectiveState::NeighbourhoodCreationInitiated
+                    {
                         let _ = self
                             .update_perspective_state(PerspectiveState::Synced)
                             .await;
+                        return;
                     }
-                    Err(e) => {
-                        log::error!("Error calling sync on link language: {:?}", e);
-                        current_interval =
-                            std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL);
-                        let _ = self
-                            .update_perspective_state(
-                                PerspectiveState::LinkLanguageInstalledButNotSynced,
-                            )
-                            .await;
+                } else {
+                    match link_language.sync().await {
+                        Ok(_) => {
+                            current_interval = BASE_INTERVAL;
+                            // Transition to Synced state on successful sync
+                            let _ = self
+                                .update_perspective_state(PerspectiveState::Synced)
+                                .await;
+                        }
+                        Err(e) => {
+                            log::error!("Error calling sync on link language: {:?}", e);
+                            current_interval =
+                                std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL);
+                            let _ = self
+                                .update_perspective_state(
+                                    PerspectiveState::LinkLanguageInstalledButNotSynced,
+                                )
+                                .await;
+                        }
                     }
                 }
             }

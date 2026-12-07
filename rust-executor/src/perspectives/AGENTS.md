@@ -168,10 +168,12 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   it again. When the store or the queue fails, the attach retries with the
   `ensure_link_language` backoff (0.5 s, doubling up to 30 s): once the state has moved on,
   `fallback_push_refused` blocks most of the shared set, so a link not queued here is never
-  sent. The attach queues and leaves the creation state before it sets the link language:
-  while a retry waits, the pending-diffs loop and the fallback sync (both send only through
-  the language) send no row that the retry would queue again, and the sync loop, which writes
-  `Synced` once and stops for a language without `PerspectiveSync`, never meets the hold.
+  sent. The attach queues before it sets the link language: while a retry waits, the
+  pending-diffs loop and the fallback sync (both send only through the language) send no row
+  that the retry would queue again. It writes `LinkLanguageInstalledButNotSynced` after it sets
+  the language, as callers read that state as "the language is usable". In between, the sync
+  loop for a language without `PerspectiveSync` (it writes `Synced` once and stops) skips its
+  turn while the state is `NeighbourhoodCreationInitiated`, and runs again on the attach's wake.
   `publish` itself
   sends nothing: the link language attaches later, in the perspective's own task. The queueing
   holds `share_links_mutex` until the rows are written, so a fallback pass never finds the

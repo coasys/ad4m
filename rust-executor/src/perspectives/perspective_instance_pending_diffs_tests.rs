@@ -1544,6 +1544,43 @@ async fn published_perspective(fake: &Arc<FakeLanguage>) -> PerspectiveInstance 
     perspective
 }
 
+/// A language without `PerspectiveSync`: the sync loop writes `Synced` once
+/// and stops. The attach sets the language before it leaves
+/// `NeighbourhoodCreationInitiated`; a loop turn in between would have its
+/// one write held back and never write it again. The loop waits for the
+/// attach's wake instead.
+#[tokio::test(start_paused = true)]
+async fn the_sync_loop_waits_for_the_attach_to_leave_the_creation_state() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = published_perspective(&fake).await;
+    crate::perspectives::register_perspective(perspective.uuid.clone(), perspective.clone());
+    let remote = MissingRemote::holding(vec![]);
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+    let looping = perspective.clone();
+    let task = tokio::spawn(async move { looping.nh_sync_loop().await });
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        perspective.persisted.load().state,
+        PerspectiveState::NeighbourhoodCreationInitiated
+    );
+
+    perspective
+        .write_perspective_state(PerspectiveState::LinkLanguageInstalledButNotSynced)
+        .await
+        .unwrap();
+    perspective.wakes.sync.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("the loop stops after its one write")
+        .unwrap();
+    assert_eq!(
+        perspective.persisted.load().state,
+        PerspectiveState::Synced,
+        "the loop's Synced lands once the attach left the creation state"
+    );
+    crate::perspectives::unregister_perspective(&perspective.uuid);
+}
+
 /// The targets of each queued row, one list per row, oldest first.
 fn queued_rows(perspective: &PerspectiveInstance) -> Vec<Vec<String>> {
     let (_, ids) =

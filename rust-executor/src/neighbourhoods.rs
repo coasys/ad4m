@@ -33,6 +33,17 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
 ) -> Result<String, AnyError> {
     let _total = span(format!("publish {}", link_language));
     let perspective = get_perspective(uuid).ok_or(anyhow!("Perspective not found"))?;
+    // A perspective has one neighbourhood. Its link language attaches once,
+    // and only that attach queues the shared links and leaves
+    // `NeighbourhoodCreationInitiated`: a second publish would stay in that
+    // state and send nothing to the new neighbourhood.
+    if let Some(url) = perspective.persisted.load().shared_url.clone() {
+        return Err(anyhow!(
+            "Perspective {} is already shared as neighbourhood {}",
+            uuid,
+            url
+        ));
+    }
 
     // The creator's link language loads before the URL exists: loading it is
     // what claims the neighbourhood's backing store (a server-link room makes
@@ -280,6 +291,36 @@ mod tests {
             );
         }
         // Other tests expect the global perspective map to start empty.
+        crate::perspectives::remove_perspective(&handle.uuid).await;
+    }
+
+    /// A shared perspective is not published again: nothing would attach the
+    /// new link language or queue the shared links, and the perspective would
+    /// stay `NeighbourhoodCreationInitiated`. The refusal changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publishing_a_shared_perspective_is_refused() {
+        crate::test_utils::setup_wallet();
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        AgentService::init_global_test_instance();
+        let url = "neighbourhood://already-shared".to_string();
+        let mut handle = PerspectiveHandle::new_from_name("already shared".to_string());
+        handle.shared_url = Some(url.clone());
+        handle.state = PerspectiveState::Synced;
+        add_perspective(handle.clone(), None).await.unwrap();
+
+        let error = neighbourhood_publish_from_perspective_with_context(
+            &handle.uuid,
+            "another-link-language".to_string(),
+            Perspective::default(),
+            &AgentContext::main_agent(),
+        )
+        .await
+        .expect_err("a shared perspective was published again");
+        assert!(error.to_string().contains("already shared"), "{error}");
+
+        let after = get_perspective(&handle.uuid).unwrap().persisted.snapshot();
+        assert_eq!(after.shared_url, Some(url));
+        assert_eq!(after.state, PerspectiveState::Synced);
         crate::perspectives::remove_perspective(&handle.uuid).await;
     }
 
