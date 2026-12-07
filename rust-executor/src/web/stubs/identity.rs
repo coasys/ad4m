@@ -77,11 +77,13 @@ pub mod resolver {
     use super::verdict::LinkVerdict;
 
     /// The verdict of a signed expression and the person it counts for. `person` is always
-    /// `None` here: no log names a person in the web executor.
+    /// `None` and `by_bot` always false here: no log names a person or a bot key in the web
+    /// executor.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct CheckedLink {
         pub verdict: LinkVerdict,
         pub person: Option<String>,
+        pub by_bot: bool,
     }
 
     /// What native's bulk import read about a file's signers. Empty here: the web executor
@@ -168,6 +170,7 @@ fn check<T: serde::Serialize>(
     resolver::CheckedLink {
         verdict,
         person: None,
+        by_bot: false,
     }
 }
 

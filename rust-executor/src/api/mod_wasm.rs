@@ -32,6 +32,7 @@ no_handlers!(
     agent_session_ws,
     ai_sessions_ws,
     ai_ws,
+    bots_ws,
     config_ws,
     expressions_ws,
     hosting_ws,
