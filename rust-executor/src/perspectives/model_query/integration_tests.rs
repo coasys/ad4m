@@ -8,33 +8,23 @@ use super::projection::{
 use super::shape::parse_shape_from_json;
 use super::sparql_builder::{build_instance_sparql, LinkGuard};
 use super::test_helpers::{
-    evaluate_getters_batch_from_json, execute_model_query_from_json, StaticShapeResolver,
+    evaluate_getters_batch_from_json, execute_model_query_from_json, signed_link,
+    StaticShapeResolver,
 };
 use super::types::{ModelQueryInput, ModelShape, Scope, ScopeDirection, ShapeProperty};
 use super::utils::literal_percent_encode;
 use super::*;
 use crate::perspectives::sparql_store::SparqlStore;
-use crate::types::{ExpressionProof, Link, LinkExpression};
+use crate::types::LinkExpression;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
+/// Signed for real: the classifier these fixtures feed (`subject_classes_of`,
+/// the polymorphic include) counts a link only when its stored verdict is
+/// `valid`, so a fake proof reads as no link at all. `ts` stays the stored
+/// timestamp verbatim when it names a date.
 fn make_link(source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpression {
-    LinkExpression {
-        author: "did:key:test123".to_string(),
-        timestamp: ts.to_string(),
-        data: Link {
-            source: source.to_string(),
-            predicate: Some(predicate.to_string()),
-            target: target.to_string(),
-        },
-        proof: ExpressionProof {
-            key: "key".to_string(),
-            signature: "sig".to_string(),
-        },
-        // The store refuses status-less inserts; Shared is the plain case,
-        // `make_link_with_status` overrides for the local-property tests.
-        status: Some(crate::types::LinkStatus::Shared),
-    }
+    signed_link(source, predicate, target, ts)
 }
 
 /// `make_link` with an explicit [`LinkStatus`], for the local-property read tests.
@@ -4020,7 +4010,7 @@ async fn test_perf_large_dataset_paginated_query() {
         WhereCondition::String("test://channel-1".to_string()),
     );
 
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     let result = fixture_query_from_json(
         &store,
         "Message",
@@ -4129,7 +4119,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
     }"#;
 
     // Query: get 30 most recent messages from channel-2 (ORDER BY createdAt DESC)
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     let result = fixture_query_from_json(
         &store,
         "Message",
@@ -4185,7 +4175,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
 
     // --- Raw SPARQL comparison: flag-reifier vs parent-reifier vs no ORDER ---
     // Test 1: No ORDER BY (just the conformance)
-    let t_no_order = std::time::Instant::now();
+    let t_no_order = web_time::Instant::now();
     let q_no_order = r#"SELECT DISTINCT ?source WHERE {
         <test://channel-2> <ad4m://has_child> ?source .
         ?source <flux://entry_type> <flux://has_message> .
@@ -4199,7 +4189,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
     eprintln!("[RAW] no ORDER BY: {:?}", t_no_order.elapsed());
 
     // Test 2: Flag-reifier probe (what we currently generate)
-    let t_flag = std::time::Instant::now();
+    let t_flag = web_time::Instant::now();
     let q_flag = r#"SELECT DISTINCT ?source ?_first_ts WHERE {
         <test://channel-2> <ad4m://has_child> ?source .
         ?source <flux://entry_type> <flux://has_message> .
@@ -4212,7 +4202,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
     eprintln!("[RAW] flag-reifier ORDER BY: {:?}", t_flag.elapsed());
 
     // Test 3: Parent-reifier probe (uses the fully-bound parent IRI)
-    let t_parent = std::time::Instant::now();
+    let t_parent = web_time::Instant::now();
     let q_parent = r#"SELECT DISTINCT ?source ?_first_ts WHERE {
         <test://channel-2> <ad4m://has_child> ?source .
         ?source <flux://entry_type> <flux://has_message> .
@@ -4228,7 +4218,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
     eprintln!("[RAW] parent-reifier ORDER BY: {:?}", t_parent.elapsed());
 
     // Test 4: Wildcard reifier (the old expensive pattern)
-    let t_wild = std::time::Instant::now();
+    let t_wild = web_time::Instant::now();
     let q_wild = r#"SELECT DISTINCT ?source ?_first_ts WHERE {
         <test://channel-2> <ad4m://has_child> ?source .
         ?source <flux://entry_type> <flux://has_message> .
@@ -4242,7 +4232,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
     eprintln!("[RAW] wildcard-reifier ORDER BY: {:?}", t_wild.elapsed());
 
     // Test 5: Full outer query (the actual generated pattern)
-    let t_full = std::time::Instant::now();
+    let t_full = web_time::Instant::now();
     let q_full = r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {
         {
             SELECT DISTINCT ?source ?_first_ts WHERE {
@@ -4291,7 +4281,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
         .map(|s| format!("<{s}>"))
         .collect::<Vec<_>>()
         .join(" ");
-    let t_outer = std::time::Instant::now();
+    let t_outer = web_time::Instant::now();
     let q_outer = format!(
         r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
         VALUES ?source {{ {source_values} }}
@@ -5330,7 +5320,7 @@ async fn test_sort_by_relation_property_with_missing_relation() {
 
 #[test]
 fn bench_indexed_literal_vs_str_filter() {
-    use std::time::Instant;
+    use web_time::Instant;
 
     // Skip in debug builds — comparing per-row function call to an index probe
     // is meaningless without optimisations.
@@ -8868,7 +8858,7 @@ const LOOSE_SHAPE_JSON: &str = r#"{
 fn lopsided_property_store() -> SparqlStore {
     let store = SparqlStore::new(None).unwrap();
     let mut t = 1000;
-    let mut link = |s: &str, p: &str, o: &str, t: &mut i32| {
+    let link = |s: &str, p: &str, o: &str, t: &mut i32| {
         *t += 1;
         store
             .add_link(&make_link(s, p, o, &format!("2026-01-01T00:00:{:04}Z", t)))
@@ -9364,8 +9354,15 @@ fn link_by(author: &str, source: &str, predicate: &str, target: &str, ts: &str) 
 }
 
 /// Role instance created at T0 (type + name by admin), one member added at T1
-/// by admin, and — when `revoked` — a tombstone on the instance at T2.
-fn seed_role(store: &SparqlStore, role: &str, member: &str, revoked: bool) {
+/// by admin, and — when `revoked` — a tombstone on the instance at T2, which
+/// the caller gets back: each one is signed fresh, so a test comparing a row
+/// against it needs the very link that landed, not a second mint of it.
+fn seed_role(
+    store: &SparqlStore,
+    role: &str,
+    member: &str,
+    revoked: bool,
+) -> Option<LinkExpression> {
     for l in [
         link_by(ROLE_ADMIN, role, "ad4m://type", "role://Reviewer", ROLE_T0),
         link_by(
@@ -9380,9 +9377,11 @@ fn seed_role(store: &SparqlStore, role: &str, member: &str, revoked: bool) {
         store.add_link(&l).unwrap();
     }
     if revoked {
-        store
-            .add_link(&link_by(ROLE_ADMIN, role, REVOKED, member, ROLE_T2))
-            .unwrap();
+        let tombstone = link_by(ROLE_ADMIN, role, REVOKED, member, ROLE_T2);
+        store.add_link(&tombstone).unwrap();
+        Some(tombstone)
+    } else {
+        None
     }
 }
 
@@ -9407,7 +9406,7 @@ async fn a_revocation_tombstone_is_reachable_through_links() {
     let store = SparqlStore::new(None).unwrap();
     let role = "role://instance/1";
     let member = "did:key:zMember";
-    seed_role(&store, role, member, true);
+    let tombstone = seed_role(&store, role, member, true).expect("seeded");
 
     let result = fixture_query_from_json(
         &store,
@@ -9432,7 +9431,7 @@ async fn a_revocation_tombstone_is_reachable_through_links() {
     // deserialize it and check the signature, which is what the flow engine's
     // revocation rule does.
     let parsed: LinkExpression = serde_json::from_value(rows[0].clone()).expect("LinkExpression");
-    assert_eq!(parsed, link_by(ROLE_ADMIN, role, REVOKED, member, ROLE_T2));
+    assert_eq!(parsed, tombstone);
 }
 
 /// A `__links` row carries the link's status, spelled as `perspective.get`

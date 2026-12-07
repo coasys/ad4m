@@ -8,7 +8,7 @@ An **access check** applies a session's grant to one call: a capability check pl
 
 <details><summary>How it works</summary>
 
-`HandlerMap::dispatch`: method (404) → params fit the contract (400) → the guard's capability, for every guard but `Open` and `Operator` (403) → the guard's rule → for a `.local_only()` method, the operator on this machine only (403 `LOCAL_ONLY`) → the handler.
+`HandlerMap::dispatch`: method (404) → params fit the contract (400) → the guard's capability, for every guard but `Open` and `Operator` (403) → the guard's rule → for a `.local_only()` method, the operator on this machine only (403 `LOCAL_ONLY`) → the handler. A custody session meets its own method list instead ([Custody channel](../identity/person-identity/custody-channel.md)).
 
 | Guard | Rule after the capability |
 |---|---|
@@ -17,7 +17,8 @@ An **access check** applies a session's grant to one call: a capability check pl
 | `Cap(cap)` | none: any session that holds `cap`; the handler acts as `ctx.acts_as()` |
 | `CapAnyPointer(cap)` | none, but `cap` needs to match on one pointer only; the handler narrows its answer to the pointers the session may read (`perspective.all`) |
 | `Executor(cap)` | the operator or a grant on the main agent, else 403 (calls on the executor itself) |
-| `UserOrOperator(cap)` | the operator or a session on a managed agent; a grant on the main agent gets 403 (`identity.cosignIncept`, `identity.publish`) |
+| `UserOrOperator(cap)` | the operator or a session on a managed agent; a grant on the main agent gets 403 (`identity.cosignIncept`, `identity.publish`, `identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`) |
+| `UserLoginOrOperator(cap)` | the operator or a managed agent's login session; every other grant gets 403 (`identity.unlinkSelf`) |
 | `Owns { cap, id, owner }` | the resource that `id` names exists and the session's agent owns it (`guards::owns`), else 404; the operator reaches all |
 
 `Owner` kinds: `Perspective` (its `owners`; none: the main agent), `Task` (`tasks.agent_did`; none: the main agent), `Grant` (`agent.revokeToken`, `agent.removeApp`), `Request` (a pending capability request, `agent.permitCapability`), `AiSession` (its `owner_did`; none: the main agent). A method flagged `.or_null()` (`perspective.get`, `perspective.snapshot`) answers `null` in place of 404.
@@ -27,7 +28,7 @@ An **access check** applies a session's grant to one call: a capability check pl
 | RPC method | its `Guard` | its `Guard` (`Owns` → `get_perspective_with_access` → `can_access_perspective_with_did` for a perspective) | 403, or 404 for a resource |
 | MCP tool that wraps an RPC method | the method's guard, through the shared handler map (`shared_handler_map`) | the same | the method's status, as JSON (`method_error`) |
 | MCP tool without an RPC method | `Guard::perspective(perspective_query_capability)` to read, `perspective_update_capability` to write | the same guard (`get_readable_perspective`, `get_writable_perspective`) | the same |
-| Event stream ([Events](../interfaces/events.md)) | any authenticated session; per event `Event::capability` (`Topic::capability`) | the event's `Audience`, which the publisher names; `Session::may_receive` | event not sent |
+| Event stream ([Events](../interfaces/events.md)) | any authenticated session; per event `Event::capability` (`Topic::capability`), except for the custody service | the event's `Audience`, which the publisher names; `Session::may_receive` | event not sent |
 | Live query updates | at subscribe | the subscribing RPC connection only | — |
 | Language ops (JS) | none: language code is trusted with the ops; it cannot publish executor events | signs as the call's agent (its call token); `agent_create_signed_expression_for_user` checks the call's user | error |
 

@@ -4,10 +4,21 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 
 | Suite | Languages | CI |
 |---|---|---|
-| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | every push, `integration-tests-sfu-e2e` |
+| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | `SFU_E2E_SET=pr\|timing\|all` (unset: `all`) picks the scenarios and whether their holds run (`e2e/sets.ts`): `pr` runs every scenario but the timed-throughout `TIMED_SCENARIOS` (E6: outages past the disconnect grace; E24: a rate over a 20 s window), and a hold (`call.holds`) there checks its condition once and logs the skip; `timing` runs, in full, `TIMED_SCENARIOS` and `HOLD_SCENARIOS` (E19, E20, E21, E23: timed only in their holds, E23's one past the 90 s stale bound). Nightly, `integration-tests-sfu-e2e-timing` runs the `timing` set. `integration-tests-sfu-e2e` runs the `pr` set: on every PR that passes `heavy_gate` (a draft PR, or one not targeting dev, halts there first), except one whose changed files are all on `.circleci/sfu-e2e-skip-paths` (docs, other apps, other suites; syntax in the header of `.circleci/scripts/paths-changed.sh`; the path gate runs only after `heavy_gate`), and on every dev push. The `full-ci` label or `[full-ci]` forces it through the path gate (`CI_FULL_CI`, written to `$BASH_ENV` by `heavy_gate`). A red run of either job on dev opens the GitHub issue `dev red: <job>` (`.circleci/AGENTS.md`) |
+| `test-sfu-turn`: calls through a real TURN relay with executor-minted credentials (under a minute after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-turn` does both); Docker | no CI job: run it by hand when `sfu_ice_servers`, credential minting or the SDK's ICE server handling changes |
 | `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
+| `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
+- **A scenario attaches its renegotiation wire before the join.** The SFU
+  publishes a joining peer's first offer as soon as it processes
+  `sfu.callJoin` and sends it again only 10 s later, so a wire attached after
+  the join leaves the peer without media for most of a media window. Join
+  with `joinWithRenegotiation` (`renegotiation.ts`; `clusterJoinNode` in
+  `users.ts` builds its node argument): it attaches the wire, follows cascade
+  redirects to `redirectTargets`, and holds offers until the join answer is
+  applied. `tests/sfu-renegotiation.unit.test.ts` (`pnpm run test-perf-unit`)
+  pins it.
 - **Browser suite (`tests/js/tests/sfu-browsers.test.ts`, helpers in
   `tests/js/helpers/sfu/browser/`).** Each user calls from its own
   Playwright browser context, loading `core/lib/index.js` from a loopback
@@ -18,13 +29,34 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   canvas (not black; headless WebKit never plays a `<video>`, so not there).
   On the SFU, Chromium + Firefox also asserts the payload types differ per
   leg and each receiver gets its own numbers (#1684).
+- **Capacity measurement (`tests/js/tests/sfu-capacity.test.ts`).** Not a
+  pass/fail suite: it fails only when a call does not converge, a tab stops
+  receiving in the window or the counters do not move. Per call size, once every
+  tab receives every other, it reads `sfu.status` and the executor's `/proc`
+  CPU time before and after `SFU_CAP_STEADY_S` (30) seconds and records, per
+  size (`SFU_CAP_SIZES`, default `3,8,16`; camera `SFU_CAP_VIDEO`,
+  `320x240`): `sfu_capacity.cpu_percent` (of one core), `datagrams_per_s`
+  (UDP datagrams the SFU sent: RTP, RTCP and ICE), `loop_iterations_per_s` (passes of
+  `SfuServer::event_loop`) and `cpu_ms_per_kdatagram`. The counters are
+  `MediaCounters` in `rust-executor/src/sfu/server.rs`, reported as
+  `loopIterations` and `datagramsSent` by `sfu.status`: monotonic since the
+  SFU started, so a reader divides a difference by the time. The window runs on
+  one host with the browsers, so the CPU figure holds the executor only
+  (`/proc/<pid>/stat`), not the tabs. 16 tabs need two Chromium processes: one
+  headless Chromium starts at most 16 fake microphones, the test puts 8 tabs to
+  a process. Set `PERF_RESULTS_DIR` to get `sfu-capacity.json`.
 - The page keeps one muted `<video>` per session (`participantId`), as an
   app keeps one tile per participant, and removes it when the session
   leaves the list. Never one per agent DID: an agent listed twice (two
   devices, or a lost tab beside its successor) then swaps two streams on
   one element at every render, and headless WebKit's tab hangs or crashes
   (`Target crashed`). A tab that crashes or does not report within 30 s
-  fails with its user, browser and last console errors.
+  fails with its user, browser and last console errors. A failed report
+  also carries, per connection, the video sender's direction, track state,
+  packets sent and frames encoded (`sendVideo`): a sender that stopped
+  differs from a path that dropped its packets. To keep the browser's own
+  output for a crash (`Target crashed`), run the suite with
+  `DEBUG=pw:browser`.
 - On a host with no audio server (CI's runner: no PulseAudio or PipeWire),
   Firefox keeps every `AudioContext` `suspended` (`currentTime` 0) and its
   analyser reads silence, though the audio arrives and decodes. No Firefox
@@ -51,6 +83,12 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   packages (`apt-get download`, `dpkg -x`) and list the `.so` files,
   dependencies first, in `WEBKIT_LD_PRELOAD`. `SFU_BROWSERS_DEBUG=1` dumps
   every tab's SDPs when a wait times out.
+- CI installs the browsers' system libraries with
+  `tests/js/scripts/install-browser-deps.sh` (sfu-browsers, sfu-capacity, coasys-spaces,
+  feed-scale). Nightly jobs share one runner host and run it at the same time. apt fails at
+  once on a held lists or archives lock, so the script runs `apt-get update` itself and tries
+  again while apt is busy, within one 600 s budget (`APT_LOCK_BUDGET_S`) shared by all tries.
+  Call only the script, never a bare `apt-get`.
 - Each test hangs up (`session.leave()`) before closing its tabs: a tab
   closed mid-call keeps its SFU slot until the server drops it, and a DID
   is in at most 4 calls per node.
@@ -76,13 +114,22 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   (`setNetemOnPorts`: executor API and SFU UDP), and skips without
   passwordless `sudo -n tc`. Never impair the whole of `lo` in a PR job:
   machine runners on one host share it, and every other job's localhost
-  RPC times out (seen as `executeCommands`/`otherAgents` 30 s timeouts).
+  RPC times out (seen as `otherAgents` 30 s timeouts).
 - E14 runs the SFU behind a simulated NAT: the executor binds 127.0.0.1 on a
   fixed port and advertises 127.0.0.2 (`executorEnv` in the world spec);
   `reachOnlyThrough` DNATs 127.0.0.2:P to 127.0.0.1:P and drops direct UDP
   to 127.0.0.1:P, for that port only. It asserts each caller's selected
   candidate pair (`Snapshot.selectedRemotes`, from WebRTC stats) is the
   advertised address. Skips without passwordless `sudo -n iptables -t nat`.
+- `sfu-turn.test.ts` runs coturn (`coturn.ts`: `docker run --network host`,
+  `--use-auth-secret`, TCP only) and one executor whose `sfu_ice_servers`
+  entry holds its secret. It checks the minted pair, that the relay refuses a
+  pair made with another secret, and that a participant joined with
+  `relayOnly` (`iceTransportPolicy: "relay"`) has media both ways through a
+  `relay`/`tcp` candidate pair (`Snapshot.selectedLocals`). It fails without
+  Docker or a LAN address. A CI job for it needs Docker, which not every
+  runner host has. TLS is not covered: libwebrtc refuses a self-signed
+  certificate.
 - E17 switches one participant's network: `socketPorts(pid)` reads the
   participant process's TCP and UDP sockets from `/proc`, and the lease
   drops all their traffic (netem 100 % loss, matched by protocol and port)
@@ -117,7 +164,15 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   and do not read a state change from the binding's event alone.
 - A participant process killed by a signal nobody sent (the libwebrtc binding
   crashes rarely while closing) reruns the scenario once; an assertion failure
-  never does.
+  never does. A process that dies of a signal before it sends `ready` (the
+  binding crashes while many processes load it at once) is started again
+  once by `Participant.start`, before any step has acted on it; an exit with
+  a code, or a second signal, fails the step.
+- A failed `eventually` or `holds` ends its message with each participant's
+  state, peer states, recoveries, errors, packets sent and selected media
+  address (`connectionState`); a silence names how many audio packets the
+  sender had sent and how long each process stood still, to tell a starved
+  harness process from a call that lost audio.
 - Set `E2E_DEBUG=1` to trace each description (connection, SDP version,
   DTLS role, refusals), tracks, sent simulcast layers, peer states and
   recoveries per participant, and world phase timings. `E2E_DEBUG=stack`
@@ -297,39 +352,74 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   from the selector or a gap. A receiver's own PLI is not limited.
 - F: per audio track the larger of `AUDIO_RESERVE_BPS` 64 kbit/s and its
   measured rate, plus each video without simulcast; it is never touched.
-- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 4 s: the band between the
-  step-down line (C + F > E) and the upgrade line (E >= H * (C + F + step)).
-  The step-down line is the traffic itself: with no bottleneck, str0m's
-  estimate settles near the traffic it carries (about 1.5 times at full
-  state), and a line below the estimate (the earlier 0.85 * E) stepped
-  receivers down after almost every upgrade.
+- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 2 s, `STEP_DOWN_IMMEDIATE`
+  0.50, `STEP_DOWN_CONFIRM` 4 s (`2 * RATE_WINDOW`). A shortfall is an
+  estimate strictly under the traffic (E < C + F). At the traffic a link
+  with no bottleneck settles, and that is not a cap. At or under 0.50 of
+  the traffic the step is immediate and backdated by `STEP_DOWN_CONFIRM`,
+  so the next layer does not wait while the collapse continues. Above that
+  and under the traffic the same step waits until two fresh rate windows
+  have both shown the shortfall. Downlink NACKs are not a separate signal:
+  str0m emits `MediaEgressStats` on this same 30 s stats timer, and a NACK
+  in that interval can predate the shortfall. An upgrade hold starts at
+  E >= H * (C + F + step), and the step is granted at its end only if the
+  latest estimate is at E >= C + F + step, so an earlier reading alone never
+  buys a layer. With no bottleneck, str0m's estimate settles near the traffic it carries
+  (about 1.5 times at full state). An overuse sets the estimate to 0.85 of
+  the observed throughput and holds it there. That reading is under the
+  traffic, so a cap that holds it for two windows is stepped down, and a
+  single window of it is not: a loaded runner's send-rate spike sat in the
+  old 0.50–0.80 band for about 4 s and then recovered (one of them at 0.86
+  of the traffic, two seconds after a grant). Stepping at the first window,
+  or at the traffic itself, undid that grant and the climb back outlasted
+  the e2e waits. A shaped downlink still forwarding layers the cap cannot
+  carry is far below the immediate line (700 kbit/s against two high layers
+  is about 0.2).
 
 Rules, per receiver, run on an estimate event, a track-set or ceiling change,
 a committed switch, a change in a track's set of live layers (a layer starts,
 or stops after `LAYER_TIMEOUT`), a layer or video that resumes after
 `LAYER_TIMEOUT`, or a deadline. There is no periodic tick: the earliest
-deadline (the hold's end, or the moment a live layer's rate is first measured)
-lowers the loop's timeout.
+deadline (the hold's end, the step-down confirmation's next rate window, or
+the moment a live layer's rate is first measured) lowers the loop's timeout.
 
-- When C + F > E, one video track drops one live layer (largest saving first,
-  ties by stable id), one per run.
-- Upgrades: the receiver has one hold (`hold_since`). It runs while the
-  cheapest step fits E >= H * (C + F + step), is re-checked at every run, and
-  a dip, ceiling change, track-set change or completed switch resets it. When
-  it ends, every step the headroom covers is granted in one run, cheapest
-  first, one layer per track, each checked with the steps granted before it;
-  then the hold starts again. Upgrades wait while the target layer, a
-  forwarded video or an audio track has no measured rate (its first packet +
-  `RATE_WINDOW` wakes the allocation), while a switch is pending, before the
-  first estimate and while the last one has `can_probe: false`. A peer that
-  never reports stays on the lowest layer.
+- When E <= 0.50 * (C + F) (`STEP_DOWN_IMMEDIATE`), one video track drops
+  one live layer at once (largest saving first, ties by stable id), one per
+  run, and the shortfall is backdated by `STEP_DOWN_CONFIRM`. A network cut
+  and a shaped link still forwarding the high layers land on the immediate
+  line. When the estimate is above half and strictly under the traffic, the
+  same step waits for two fresh `RATE_WINDOW`s (`STEP_DOWN_CONFIRM`, 4 s).
+  The window that armed the shortfall is `(since - RATE_WINDOW, since]`.
+  The next window, `(since, since + RATE_WINDOW]`, already shares no
+  packets with it. The loop wakes there and does not step. The step is one
+  window later. While the shortfall keeps holding, the next layer does not
+  wait again. One fresh window under the traffic, including a reading on
+  the 0.85 floor, does not step down. No estimate, or zero traffic, clears
+  the timers and never steps.
+- Upgrades: the receiver has one hold (`hold_since`), and one hold grants one
+  step. It starts when the estimate fits the cheapest step,
+  E >= H * (C + F + step), and lasts `UPGRADE_HOLD`. A dip does not end it,
+  because a loaded host's estimate is a sawtooth: a probe reads far above the
+  line and overuse drops it within a second or two. At its end only the
+  cheapest step is granted, and only if the latest estimate covers
+  E >= C + F + step (no headroom); str0m reports only changes, so the latest
+  report is the current one. This check is for a capped link, whose estimate
+  sits over the traffic and under the traffic with a step: one probe spike
+  must not buy that layer. Else nothing is granted, and a later estimate that
+  fits starts a new hold. A further step needs a new hold. A collapse
+  (`STEP_DOWN_IMMEDIATE`), a ceiling change, a track-set change, a completed
+  switch, or no step left to take ends the hold. So does anything that blocks
+  upgrades: the target layer, a forwarded video or an audio track without a
+  measured rate (its first packet + `RATE_WINDOW` wakes the allocation), a
+  pending switch, no estimate yet, or a last one with `can_probe: false`. A
+  peer that never reports stays on the lowest layer.
 - A switch commits on a keyframe of the new layer. The old layer's cost counts
   until then, and a track with a pending switch is not switched again.
 - New tracks start on the lowest live layer, which is also the floor (video is
   never paused).
 - When a switch commits on a layer below the receiver's cap (the layer it
   wanted stopped), the cap drops to that layer: a layer that returns is
-  measured again (2 s) and earns its upgrade again (4 s hold, `can_probe`).
+  measured again (2 s) and earns its upgrade again (2 s hold, `can_probe`).
 - `SetQualityPreference` is a ceiling, not a choice: `high`, `auto` and unset
   let the estimate decide up to high. The estimate and the hold choose the
   layer at or below the ceiling; with no live layer there, the receiver gets
@@ -388,12 +478,26 @@ config file too; a build without them refuses them as unknown keys.
 
 Mesh signalling rules the scenarios pin (`core/src/neighbourhood/MeshManager.ts`):
 offers are numbered per connection and answers name theirs, so a late answer
-or an overtaken offer is dropped; `onnegotiationneeded` only ever offers and
+or an overtaken offer is dropped; an answer also names its sender's own last
+offer (`superseded`), so an offer it replaced is dropped when it arrives after
+it (the polite side may have closed the connection that made it);
+`onnegotiationneeded` only ever offers and
 the answering path only ever answers (an implicit description picked from the
 state swaps them during a rollback); the answerer holds its own first offer
 until the pair connects; `join` waits for the channel to listen before the
 session announces presence; the buffer for not-yet-listed peers never drops a
-description.
+description. The opening offer and answer carry both sides' media, so a
+connected pair renegotiates only for an ICE restart (a network change) or for a
+section `replaceTrack` has to add; the offerer's sweep resends such an offer
+while it stays unanswered. T20 pins that with a lost ICE restart offer, which
+it causes through `onNetworkChange`.
+
+Mesh codecs: the two browsers negotiate with each other. Before the mesh
+applies a peer's description, it removes `max-fs` and `max-fr` from the VP9
+lines (`core/src/neighbourhood/meshSdp.ts`). Firefox adds them, and WebKit on
+GStreamer creates no VP9 encoder for a format that has them: it negotiates VP9
+and sends no video. WebKit moves to VP9 when its VP8 encoder fails mid-call
+(`Failed to encode frame`, seen under CPU load).
 
 Mesh presence (`core/src/neighbourhood/Session.ts`): each device in a mesh
 call puts two links into its agent's one online status, once, at join: a

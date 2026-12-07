@@ -133,6 +133,27 @@ fn a_claim_verifies_and_its_cosig_covers_enc_key_and_can_keep_master() {
     assert_eq!(verify_claim("QmOther", &claim), Err(LinkError::CoSig));
 }
 
+/// The log decides which device may keep the master key: a standing key of the incept, or an
+/// `add` whose co-signature is over a claim that said `canKeepMaster`. A claim that said no, a
+/// co-signature that is no claim's, a bot key and a key the log does not list are not let.
+#[test]
+fn the_log_says_which_device_may_keep_the_master_key() {
+    let mut log = Log::new();
+    let offer = link_offer(&log, OfferKind::Device, None);
+    for (n, can_keep_master) in [(2, true), (3, false)] {
+        let view = claim_view(&link_claim(&log, n, can_keep_master), LINK_NOW + 5);
+        let add = build::add_claimed(&log.chain, &master(0), &offer, &view).unwrap();
+        log.push(add);
+    }
+    let d4 = log.add(KeyLife::Standing);
+    let d5 = log.add(bot(&["read"], 1_800_000_000));
+    assert_eq!(
+        ["d1", "d2", "d3", d4.as_str(), d5.as_str(), "d9", "m0"]
+            .map(|id| may_keep_master(&log.events, id)),
+        [true, true, false, false, false, false, false]
+    );
+}
+
 #[test]
 fn the_holder_checks_the_stores_claim_view_before_signing_the_add() {
     let log = Log::new();
@@ -236,10 +257,13 @@ fn the_match_code_is_the_same_on_both_sides_and_names_the_key() {
     let log = Log::new();
     let scid = log.chain.state().scid.clone();
     let claim = link_claim(&log, 2, false);
-    let holder = match_code(&scid, &link_offer_id(), &claim.device_key);
-    let device = match_code(&scid, &claim.offer_id, &mk(&dev(2)));
+    let holder = match_code(&scid, &link_offer_id(), &claim.device_key, None);
+    let device = match_code(&scid, &claim.offer_id, &mk(&dev(2)), None);
     assert_eq!(holder, device);
-    assert_ne!(holder, match_code(&scid, &link_offer_id(), &mk(&dev(3))));
+    assert_ne!(
+        holder,
+        match_code(&scid, &link_offer_id(), &mk(&dev(3)), None)
+    );
 }
 
 fn claimed(log: &Log, n: u32) -> ClaimView {
@@ -375,7 +399,7 @@ fn the_offer_string_round_trips_bare_and_as_a_link() {
     assert!(string.encode().starts_with("coasys:offer:1:"));
     assert!(string
         .link()
-        .starts_with("https://id.coasys.org/o#coasys:offer:1:"));
+        .starts_with("https://coasys.id/o#coasys:offer:1:"));
     assert_eq!(OfferString::parse(&string.encode()).unwrap(), string);
     assert_eq!(OfferString::parse_link(&string.link()).unwrap(), string);
     assert_eq!(OfferString::parse_link(&string.encode()).unwrap(), string);
@@ -404,9 +428,9 @@ fn the_offer_string_parser_refuses_other_prefixes_short_codes_and_extra_fields()
 #[test]
 fn an_offer_link_with_the_string_in_a_query_or_path_is_refused() {
     let string = offer_string().encode();
-    assert!(OfferString::parse_link(&format!("https://id.coasys.org/o?o={string}")).is_err());
-    assert!(OfferString::parse_link(&format!("https://id.coasys.org/o?x=1#{string}")).is_err());
-    assert!(OfferString::parse_link(&format!("https://id.coasys.org/{string}#{string}")).is_err());
+    assert!(OfferString::parse_link(&format!("https://coasys.id/o?o={string}")).is_err());
+    assert!(OfferString::parse_link(&format!("https://coasys.id/o?x=1#{string}")).is_err());
+    assert!(OfferString::parse_link(&format!("https://coasys.id/{string}#{string}")).is_err());
 }
 
 #[test]
@@ -539,7 +563,8 @@ fn a_device_string_up_to_the_envelope_limit_parses_and_a_longer_one_is_refused()
     // The largest device string with an empty store: the room left for the store's URL.
     let worst = DeviceString {
         sign: ad4m_hash_chain::encode_ed25519_multikey(&[0xff; 32]),
-        enc: ad4m_identity_core::encode_x25519_multikey(&[0xff; 32]),
+        // The high bytes of the largest canonical key.
+        enc: ad4m_identity_core::encode_x25519_multikey(&[0x7e; 32]),
         r: bs58::encode([0xff; 16]).into_string(),
         exp: ad4m_hash_chain::MAX_SAFE_INTEGER,
         hint: Some("\u{1}".repeat(HINT_MAX_CHARS)),

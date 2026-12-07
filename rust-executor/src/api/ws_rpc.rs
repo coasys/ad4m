@@ -20,6 +20,7 @@ use futures::stream::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
@@ -78,6 +79,8 @@ pub async fn ws_rpc(
         512,
     );
     let token = query.token.unwrap_or_default();
+    // The socket's own peer: `user.sessionChallenge` budgets by it.
+    let peer = connect.as_ref().map(|info| info.0 .0.ip());
     let remote = match connect {
         Some(axum::extract::Extension(axum::extract::ConnectInfo(peer))) => {
             client_ip(peer, &headers, &trusted_proxies_from_env())
@@ -85,7 +88,7 @@ pub async fn ws_rpc(
         // No socket peer: a forwarding header has nothing to be checked against.
         None => "-".to_string(),
     };
-    match connection_context(&token, &state.admin_credential, reach) {
+    match connection_context(&token, &state.admin_credential, reach, peer) {
         Ok(ctx) => ws.on_upgrade(move |socket| handle_ws(socket, handler_map, ctx, remote, origin)),
         Err(e) => {
             let code = e.close_code();
@@ -125,18 +128,15 @@ fn forwarding_ip(headers: &axum::http::HeaderMap) -> Option<std::net::IpAddr> {
     if let Some(value) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         return last_ip(value);
     }
+    // One address. A list or any other extra text is not that address.
     headers
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(first_ip)
+        .and_then(parse_ip)
 }
 
 fn last_ip(value: &str) -> Option<std::net::IpAddr> {
     value.split(',').next_back().and_then(parse_ip)
-}
-
-fn first_ip(value: &str) -> Option<std::net::IpAddr> {
-    value.split(',').next().and_then(parse_ip)
 }
 
 fn parse_ip(value: &str) -> Option<std::net::IpAddr> {
@@ -252,10 +252,12 @@ fn connection_context(
     token: &str,
     admin_credential: &Option<Secret>,
     reach: ListenerReach,
+    peer: Option<IpAddr>,
 ) -> Result<Arc<RequestContext>, AuthError> {
     let mut ctx = RequestContext::open(token, admin_credential, reach)?;
     // Live queries opened on this connection belong to it and end when it closes.
     ctx.connection_id = Some(uuid::Uuid::new_v4().to_string());
+    ctx.peer = peer;
     Ok(Arc::new(ctx))
 }
 
@@ -277,7 +279,8 @@ pub(crate) fn token_ended_frame() -> CloseFrame {
 
 /// How long a connection whose token stopped working still waits for the replies of calls
 /// in flight before it closes. The call that ended the session (`user.logout`) gets its
-/// reply this way.
+/// reply this way. A refused socket ([`close_refused`]) waits as long, at most, for the
+/// client's close.
 const REPLY_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Close code for a connection refused because the executor's wallet is locked (RFC 6455 "try
@@ -296,6 +299,18 @@ pub(crate) async fn close_refused(mut socket: WebSocket, code: u16, reason: Stri
         reason: close_reason(&reason).into(),
     };
     let _ = socket.send(Message::Close(Some(close))).await;
+    // A client writes as soon as the socket opens. Dropping the connection now would make
+    // those writes fail, and a client whose write fails aborts the socket (1006) without
+    // reading the close above. So the connection stays until the client's close, or
+    // `REPLY_GRACE` at most; what the client sent meanwhile is read and ignored.
+    let _ = tokio::time::timeout(REPLY_GRACE, async {
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 /// Closes a socket whose token stopped working while it was open.
@@ -570,9 +585,17 @@ async fn write_to<S>(
                         _ = &mut grace => None,
                     };
                     let Some(msg) = msg else { break };
+                    // Count a reply that leaves during shutdown the same way as
+                    // one that left before it. A failed send is not counted.
+                    let len = msg.len();
+                    let pong = msg == PONG;
                     if sink.send(Message::Text(msg.into())).await.is_err() {
                         return;
                     }
+                    if pong {
+                        diag.stats.pong_left(diag.ctx.as_deref(), rx.len());
+                    }
+                    diag.stats.sent(len);
                 }
                 let _ = sink.send(Message::Close(Some(token_ended_frame()))).await;
                 return;
@@ -825,15 +848,18 @@ impl Connection {
         // - `drop_token` drops the call's future in the select below, on
         //   `request.cancel` or the session ending — and, for a call that
         //   opens a live query, on the connection closing too (#1595: its
-        //   first result has nobody left to receive it). Other calls still
-        //   finish once the socket closes: their evals end on `ctx_token`,
-        //   and a subscribe that still completes is swept as the call ends
-        //   (the dispose loop in `serve`).
+        //   first result has nobody left to receive it). So is a key login: its
+        //   minted grant needs the connection to reach its answer, so it is
+        //   dropped (and the grant ended) with it rather than left live without
+        //   one. Other calls still finish once the socket closes: their evals
+        //   end on `ctx_token`, and a subscribe that still completes is swept as
+        //   the call ends (the dispose loop in `serve`).
         // - `ctx_token` (a `closed` child) rides `req_ctx` into the eval gate:
         //   a `request.cancel`, the connection closing, a revocation or an
         //   expiry stops the call's eval — for every query-running method, not
         //   only live-query openers (#1736). `request.cancel` cancels both.
-        let drop_token = if opens_live_query {
+        let ends_with_connection = opens_live_query || msg_type == "user.loginWithKey";
+        let drop_token = if ends_with_connection {
             self.closed.child_token()
         } else {
             self.session_over.child_token()
@@ -898,7 +924,7 @@ impl Connection {
             // A socket that merely closed does not fire `drop_token`:
             // `ctx_token` still stops the call's eval, and the call ends
             // with it.
-            let (response, model_fields) = crate::call_diag::model::collect(async {
+            let ((response, model_fields), phases) = crate::call_diag::timed(crate::call_diag::model::collect(async {
                 tokio::select! {
                 biased;
                 _ = drop_token.cancelled() => {
@@ -948,7 +974,7 @@ impl Connection {
                     }
                 }
                 }
-            }).await;
+            })).await;
             // Clean up the registry entry BEFORE sending the response —
             // otherwise a late `request.cancel` arriving between the send
             // and the remove would find the token, cancel it, and report
@@ -972,6 +998,13 @@ impl Connection {
                     ("outcome", outcome(&response)),
                 ];
                 fields.extend(model_fields);
+                // Where the store's share went: the SPARQL queries the call awaited (the
+                // `query_timing` debug log has their text).
+                let sparql_n = phases.iter().filter(|(n, _)| *n == "sparql").count();
+                if sparql_n > 0 {
+                    fields.push(("sparql_ms", crate::call_diag::phase_ms(&phases, "sparql").to_string()));
+                    fields.push(("sparql_n", sparql_n.to_string()));
+                }
                 crate::call_diag::emit(log::Level::Warn, module_path!(), "rpc.slow", &fields);
             }
             let _ = tx.send(response);
@@ -1069,13 +1102,17 @@ where
     let over = conn.ctx.session.over();
     tokio::pin!(incoming, over);
     loop {
+        // Biased: a request already received is answered before the session's end is: it
+        // gets its 401 from the session check rather than no answer. `over` is ready at once
+        // for a grant that expired before the connection opened.
         let text = tokio::select! {
+            biased;
             _ = conn.session_over.cancelled() => break,
+            text = incoming.next() => text,
             _ = &mut over => {
                 conn.session_over.cancel();
                 break;
             }
-            text = incoming.next() => text,
         };
         let Some(text) = text else { break };
         conn.handle_text(&text).await;
@@ -1141,7 +1178,7 @@ mod connection_context_tests {
         for token in &refused {
             for reach in [ListenerReach::Loopback, ListenerReach::Network] {
                 assert!(
-                    connection_context(token, &Some(ADMIN.into()), reach).is_err(),
+                    connection_context(token, &Some(ADMIN.into()), reach, None).is_err(),
                     "token {token:.20}…, {reach:?}"
                 );
             }
@@ -1155,10 +1192,13 @@ mod connection_context_tests {
         setup_wallet();
         setup_agent();
         let admin = Some(crate::secret::Secret::from(ADMIN.to_string()));
-        let a = connection_context(ADMIN, &admin, ListenerReach::Network).unwrap();
-        let b = connection_context(ADMIN, &admin, ListenerReach::Network).unwrap();
+        let peer: IpAddr = "203.0.113.7".parse().unwrap();
+        let a = connection_context(ADMIN, &admin, ListenerReach::Network, Some(peer)).unwrap();
+        let b = connection_context(ADMIN, &admin, ListenerReach::Network, None).unwrap();
         assert!(a.connection_id.is_some());
         assert_ne!(a.connection_id, b.connection_id);
+        // The address it comes from, which `user.sessionChallenge` budgets by.
+        assert_eq!(a.peer, Some(peer));
         let http = RequestContext::open(ADMIN, &admin, ListenerReach::Network).unwrap();
         assert_eq!(http.connection_id, None);
     }
@@ -1169,7 +1209,8 @@ mod connection_context_tests {
         setup_agent();
         let token = jwt(Some(vec![AGENT_READ_CAPABILITY.clone()]));
 
-        let ctx = connection_context(&token, &Some(ADMIN.into()), ListenerReach::Network).unwrap();
+        let ctx =
+            connection_context(&token, &Some(ADMIN.into()), ListenerReach::Network, None).unwrap();
         assert!(ctx.session.check().is_ok());
         revoke(&token);
         assert_eq!(
@@ -1196,7 +1237,7 @@ mod connection_context_tests {
             crate::agent::AgentContext::managed(user_did),
         ];
         for (token, expected) in tokens.iter().zip(expected) {
-            let ctx = connection_context(token, &Some(ADMIN.into()), ListenerReach::Network)
+            let ctx = connection_context(token, &Some(ADMIN.into()), ListenerReach::Network, None)
                 .unwrap_or_else(|e| panic!("token {token:.20}… opens a session: {e}"));
             assert_eq!(ctx.acts_as(), expected, "token {token:.20}…");
         }
@@ -1640,6 +1681,47 @@ mod socket_tests {
             assert!(
                 !close.reason.is_empty(),
                 "{name}: the close names the reason"
+            );
+        }
+    }
+
+    // A client writes its first frames as soon as the socket opens, before it reads the
+    // refusal. A server that dropped the connection right after its close frame made those
+    // writes fail (broken pipe, then a reset), and a client whose write fails aborts the
+    // socket (1006) without reading the close it already received: it never learned that its
+    // token was refused. The server keeps the connection until the client's close.
+    #[tokio::test]
+    async fn the_refusal_survives_frames_the_client_sends_before_it_reads_it() {
+        let addr = start_server().await;
+        for attempt in 0..3 {
+            let mut ws = connect(addr, "invalid-jwt").await;
+            // The server has sent its close by now.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for id in ["1", "2"] {
+                let request = json!({"id": id, "type": "agent.status", "params": {}}).to_string();
+                ws.send(WsMessage::Text(request.into()))
+                    .await
+                    .unwrap_or_else(|e| panic!("{attempt}: write {id} failed: {e}"));
+                // Time for a reset to come back from a connection that is gone.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let close = loop {
+                match tokio::time::timeout(Duration::from_secs(10), ws.next())
+                    .await
+                    .expect("the socket stayed open")
+                {
+                    Some(Ok(WsMessage::Close(frame))) => break frame,
+                    Some(Ok(WsMessage::Text(text))) => panic!("{attempt}: got a reply: {text}"),
+                    Some(Ok(_)) => continue,
+                    other => panic!("{attempt}: no close frame: {other:?}"),
+                }
+            };
+            let close = close.unwrap_or_else(|| panic!("{attempt}: a close frame without a code"));
+            assert_eq!(u16::from(close.code), CLOSE_TOKEN_ENDED, "{attempt}");
+            assert!(
+                close.reason.contains("InvalidToken"),
+                "{attempt}: {}",
+                close.reason
             );
         }
     }
@@ -2113,6 +2195,57 @@ mod liveness_tests {
         stats.pong_left(Some(&ctx), 0);
         assert_eq!(capture::lines("ws.pong-late", &[conn]).len(), before);
     }
+
+    /// A reply already queued when the session ends still leaves, and that send
+    /// is counted. The close frame is not a reply. A send that fails adds nothing.
+    #[tokio::test]
+    async fn a_reply_sent_after_the_session_ends_is_counted() {
+        let reply = r#"{"id":"1","error":{"code":401,"message":"ended"}}"#;
+
+        let stats = Arc::new(ConnStats::default());
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        tx.send(reply.to_string()).unwrap();
+        drop(tx);
+        let session_over = CancellationToken::new();
+        session_over.cancel();
+        let sink = futures::sink::unfold((), |(), _msg: Message| async {
+            Ok::<(), std::convert::Infallible>(())
+        });
+        write_to(
+            Box::pin(sink),
+            rx,
+            session_over,
+            fresh(),
+            WriterDiag {
+                stats: stats.clone(),
+                ctx: None,
+            },
+        )
+        .await;
+        assert_eq!(stats.frames_sent(), 1);
+        assert_eq!(stats.bytes_sent(), reply.len() as u64);
+
+        let stats = Arc::new(ConnStats::default());
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        tx.send(reply.to_string()).unwrap();
+        drop(tx);
+        let session_over = CancellationToken::new();
+        session_over.cancel();
+        let sink = futures::sink::unfold((), |(), _msg: Message| async { Err::<(), ()>(()) });
+        write_to(
+            Box::pin(sink),
+            rx,
+            session_over,
+            fresh(),
+            WriterDiag {
+                stats: stats.clone(),
+                ctx: None,
+            },
+        )
+        .await;
+        assert_eq!(stats.frames_sent(), 0);
+        assert_eq!(stats.bytes_sent(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -2180,6 +2313,18 @@ mod client_ip_tests {
         let headers = headers(&[("x-forwarded-for", "198.51.100.7")]);
         assert_eq!(client_ip(peer, &headers, &trusted), "198.51.100.7");
         assert_eq!(client_ip(peer, &headers, &[]), "192.0.2.10");
+    }
+
+    /// `X-Real-IP` is one address. A trusted peer that sends anything else, including
+    /// `198.51.100.7, garbage`, is treated as if the header were missing.
+    #[test]
+    fn a_trusted_peer_x_real_ip_with_extra_text_keeps_the_socket_peer() {
+        let peer = peer("192.0.2.10:443");
+        let trusted = parse_trusted_proxies("192.0.2.10");
+        let malformed = headers(&[("x-real-ip", "198.51.100.7, garbage")]);
+        assert_eq!(client_ip(peer, &malformed, &trusted), "192.0.2.10");
+        let one = headers(&[("x-real-ip", "198.51.100.7")]);
+        assert_eq!(client_ip(peer, &one, &trusted), "198.51.100.7");
     }
 }
 

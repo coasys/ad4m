@@ -212,7 +212,7 @@ An interaction that a call runs returns a delta:
 ```
 
 The executor applies it at once. For a create, `address` is the new
-record, and `createSubject` returns `<language address>://t2`.
+record, and the create returns `<language address>://t2`.
 
 ### Pushing changes
 
@@ -249,7 +249,7 @@ provide them (the wrappers throw a clear error at call time).
 - **Storage File I/O** — `readStorageFile`, `writeStorageFile`. Raw
   path-based read/write. Prefer the core KV (`storageGet` /
   `storagePut`) unless you specifically need filesystem-like
-  semantics (custom layouts, large blobs).
+  semantics (custom layouts, shared paths).
 
 ## Reference Languages
 

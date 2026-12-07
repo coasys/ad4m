@@ -45,15 +45,23 @@ pub enum Op {
         offer: String,
         co_sig: String,
     },
+    /// `since` (ms since the epoch) is the time from which the person no longer trusts the
+    /// keys; left out of the JSON when absent, meaning the revoke's own append time.
     Revoke {
         revoke: Vec<KeyId>,
+        since: Option<u64>,
     },
-    /// `revoke` is left out of the JSON when empty; an explicit `"revoke": []` is refused.
+    /// One active device, node or bot key signs nothing new from this seq on. Signed by the
+    /// master key or by the key itself.
+    Unlink { unlink: KeyId },
+    /// `unlink` lists device keys the rotation drops: each is unlinked at this seq, as by an
+    /// `unlink` event (never revoked: links it made earlier stay valid). Left out of the JSON
+    /// when empty; an explicit `"unlink": []` is refused.
     Rotate {
         master: Multikey,
         salt: String,
         next: Option<Hash>,
-        revoke: Vec<KeyId>,
+        unlink: Vec<KeyId>,
     },
     /// A bot key only.
     Scope {
@@ -70,6 +78,7 @@ impl Op {
             Op::Incept { .. } => "incept",
             Op::Add { .. } => "add",
             Op::Revoke { .. } => "revoke",
+            Op::Unlink { .. } => "unlink",
             Op::Rotate { .. } => "rotate",
             Op::Scope { .. } => "scope",
         }
@@ -176,18 +185,24 @@ impl Serialize for Event {
                 map.serialize_entry("offer", offer)?;
                 map.serialize_entry("coSig", co_sig)?;
             }
-            Op::Revoke { revoke } => map.serialize_entry("revoke", revoke)?,
+            Op::Revoke { revoke, since } => {
+                map.serialize_entry("revoke", revoke)?;
+                if let Some(since) = since {
+                    map.serialize_entry("since", since)?;
+                }
+            }
+            Op::Unlink { unlink } => map.serialize_entry("unlink", unlink)?,
             Op::Rotate {
                 master,
                 salt,
                 next,
-                revoke,
+                unlink,
             } => {
                 map.serialize_entry("master", master)?;
                 map.serialize_entry("salt", salt)?;
                 map.serialize_entry("next", next)?;
-                if !revoke.is_empty() {
-                    map.serialize_entry("revoke", revoke)?;
+                if !unlink.is_empty() {
+                    map.serialize_entry("unlink", unlink)?;
                 }
             }
             Op::Scope { key, can, expires } => {
@@ -352,8 +367,9 @@ impl Event {
         let op_fields: &[&str] = match op_name.as_str() {
             "incept" => &["kind", "master", "next", "add"],
             "add" => &["add", "offer", "coSig"],
-            "revoke" => &["revoke"],
-            "rotate" => &["master", "salt", "next", "revoke"],
+            "revoke" => &["revoke", "since"],
+            "unlink" => &["unlink"],
+            "rotate" => &["master", "salt", "next", "unlink"],
             "scope" => &["key", "can", "expires"],
             _ => return Err(format_err(FormatError::UnknownOp(op_name))),
         };
@@ -376,18 +392,25 @@ impl Event {
             },
             "revoke" => Op::Revoke {
                 revoke: strings(map, "revoke")?,
+                since: match map.get("since") {
+                    None => None,
+                    Some(_) => Some(integer(map, "since")?),
+                },
+            },
+            "unlink" => Op::Unlink {
+                unlink: string(map, "unlink")?,
             },
             "rotate" => Op::Rotate {
                 master: string(map, "master")?,
                 salt: string(map, "salt")?,
                 next: optional_string(map, "next")?,
-                revoke: match map.get("revoke") {
+                unlink: match map.get("unlink") {
                     None => Vec::new(),
                     Some(_) => {
-                        let list = strings(map, "revoke")?;
+                        let list = strings(map, "unlink")?;
                         if list.is_empty() {
                             return Err(format_err(FormatError::NotCanonical(
-                                "an empty `revoke` on rotate must be left out".into(),
+                                "an empty `unlink` on rotate must be left out".into(),
                             )));
                         }
                         list

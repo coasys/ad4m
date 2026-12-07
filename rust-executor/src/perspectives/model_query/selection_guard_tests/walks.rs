@@ -248,7 +248,7 @@ async fn test_perf_guarded_selection_paginated_query() {
         by_name.clone(),
         opted_in(by_name),
     ] {
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         let got = run(&store, q.clone()).await;
         let elapsed = start.elapsed();
         assert_eq!(got.instances.len(), 50, "{q}");
@@ -270,6 +270,9 @@ async fn test_perf_guarded_selection_paginated_query() {
 /// valid reifier: 1.8 s here for 3000 rows over 9000 signed links, and a full
 /// scan per hydrated relation on staging's 76k-link neighbourhood. Nested, it
 /// is a lookup per row. Same rows as the join form either way.
+///
+/// Holds a time budget, so it runs in the nightly; the rows are checked on PRs by
+/// `exists_guard_drops_a_forged_link_and_keeps_the_join_rows`.
 #[tokio::test]
 async fn test_perf_exists_guard_binds_the_reifier() {
     let store = SparqlStore::new(None).unwrap();
@@ -303,29 +306,74 @@ async fn test_perf_exists_guard_binds_the_reifier() {
             1,
         )],
     );
-    let guard = verified_link_exists("?s", "sg://member", "?o", None, None);
-    let guarded = format!("SELECT ?s WHERE {{ ?s <sg://member> ?o .{guard} }}");
-    let joined = "SELECT DISTINCT ?s WHERE { ?s <sg://member> ?o . \
-         ?_r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s <sg://member> ?o )>> . \
-         ?_r <ad4m://ontology/proofValid> \"true\" . }";
-    let rows = |q: &str| {
-        let mut rows: Vec<String> = serde_json::from_str::<Vec<Value>>(
-            &store
-                .query_arbitrary(&crate::perspectives::sparql_store::EvalStop::none(), q)
-                .unwrap(),
-        )
-        .unwrap()
-        .iter()
-        .map(|r| r.to_string())
-        .collect();
-        rows.sort();
-        rows
-    };
-    let start = std::time::Instant::now();
-    let got = rows(&guarded);
+    let start = web_time::Instant::now();
+    let got = member_rows(&store, &exists_guarded_members());
     let elapsed = start.elapsed();
     eprintln!("exists guard over 3000 rows, 9001 signed links: {elapsed:?}");
     assert_eq!(got.len(), 3000, "the forged link is dropped");
-    assert_eq!(got, rows(joined));
+    assert_eq!(got, member_rows(&store, JOINED_MEMBERS));
     assert!(elapsed.as_millis() < 1000, "{elapsed:?}");
+}
+
+/// The `sg://member` subjects whose link passes `LinkGuard::exists`.
+fn exists_guarded_members() -> String {
+    let guard = verified_link_exists("?s", "sg://member", "?o", None, None);
+    format!("SELECT ?s WHERE {{ ?s <sg://member> ?o .{guard} }}")
+}
+
+/// The same subjects by the join form: a valid reifier of the link.
+const JOINED_MEMBERS: &str = "SELECT DISTINCT ?s WHERE { ?s <sg://member> ?o . \
+     ?_r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s <sg://member> ?o )>> . \
+     ?_r <ad4m://ontology/proofValid> \"true\" . }";
+
+/// The rows `query` gives on `store`, sorted.
+fn member_rows(store: &SparqlStore, query: &str) -> Vec<String> {
+    let mut rows: Vec<String> = serde_json::from_str::<Vec<Value>>(
+        &store
+            .query_arbitrary(&crate::perspectives::sparql_store::EvalStop::none(), query)
+            .unwrap(),
+    )
+    .unwrap()
+    .iter()
+    .map(|r| r.to_string())
+    .collect();
+    rows.sort();
+    rows
+}
+
+/// The nested guard of `test_perf_exists_guard_binds_the_reifier`, with no time budget:
+/// it drops a forged link, and its rows are the join form's.
+#[tokio::test]
+async fn exists_guard_drops_a_forged_link_and_keeps_the_join_rows() {
+    let store = SparqlStore::new(None).unwrap();
+    let admin = TestSigner::generate();
+    for i in 0..3u32 {
+        add(
+            &store,
+            [signed(
+                &admin,
+                &format!("sg://m-{i}"),
+                "sg://member",
+                "sg://channel",
+                i + 1,
+            )],
+        );
+    }
+    add(
+        &store,
+        [forged(
+            &admin,
+            "sg://forged",
+            "sg://member",
+            "sg://channel",
+            1,
+        )],
+    );
+    let got = member_rows(&store, &exists_guarded_members());
+    assert_eq!(got.len(), 3, "the forged link is dropped: {got:?}");
+    assert!(
+        !got.iter().any(|row| row.contains("sg://forged")),
+        "{got:?}"
+    );
+    assert_eq!(got, member_rows(&store, JOINED_MEMBERS));
 }

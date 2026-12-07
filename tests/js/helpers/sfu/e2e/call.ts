@@ -42,6 +42,7 @@ export class Call {
   /**
    * `clients` names the participants beyond one per user: `user:client`, another
    * client of that user (a second tab, a phone), sending its own tone.
+   * `runsHolds` says whether `holds` waits out its period (helpers/sfu/e2e/sets.ts).
    */
   constructor(
     private world: World,
@@ -50,6 +51,7 @@ export class Call {
     private onStart: (participant: Participant) => void = () => {},
     private video: Size | null = CAMERA,
     clients: string[] = [],
+    private runsHolds: () => boolean = () => true,
   ) {
     // Every participant the call may ever hold gets its tone up front, so receivers can name them all.
     for (const [index, name] of [...Object.keys(world.users), ...clients].entries()) this.tones.set(name, toneFor(index));
@@ -57,14 +59,19 @@ export class Call {
 
   /**
    * Bring `names` into the call: each starts a process and joins. Concurrently unless `oneByOne`.
-   * `device` is the device they call from (unset: each process its own); `failOffer` makes the join fail.
+   * `device` is the device they call from (unset: each process its own); `failOffer` makes the join fail;
+   * `relayOnly` lets their media take only the relay of the call's ICE servers.
    */
-  async join(names: string[], { oneByOne = false, device, failOffer }: { oneByOne?: boolean; device?: string; failOffer?: boolean } = {}): Promise<void> {
+  async join(names: string[], { oneByOne = false, device, failOffer, relayOnly }: { oneByOne?: boolean; device?: string; failOffer?: boolean; relayOnly?: boolean } = {}): Promise<void> {
     const joinOne = async (name: string) => {
       // A participant whose process ended (killed, or crashed) comes back as a new process.
       const existing = this.who(name, false);
       const participant = existing && !existing.exit ? existing : await this.start(name);
-      await participant.join({ ...this.options(participant, device), ...(failOffer ? { failOffer } : {}) });
+      await participant.join({
+        ...this.options(participant, device),
+        ...(failOffer ? { failOffer } : {}),
+        ...(relayOnly ? { relayOnly } : {}),
+      });
       this.present.add(name);
     };
     if (oneByOne) for (const name of names) await joinOne(name);
@@ -157,9 +164,11 @@ export class Call {
     const started = Date.now();
     const deadline = started + timeoutMs;
     let problems: string[] = [];
+    let last: Map<string, Snapshot>;
     for (;;) {
       try {
-        problems = check(await within(deadline - Date.now(), this.snapshots(), `${label}: snapshots`), false);
+        last = await within(deadline - Date.now(), this.snapshots(), `${label}: snapshots`);
+        problems = check(last, false);
       } catch (error) {
         // Keep what the last snapshots showed: that, not the late snapshot, is why the check failed.
         problems = [...problems, error instanceof Error ? error.message : String(error)];
@@ -176,7 +185,7 @@ export class Call {
       if (Date.now() >= deadline) break;
     }
     const shown = problems.slice(0, 12).join("; ") + (problems.length > 12 ? `; … ${problems.length - 12} more` : "");
-    throw new Error(`${label}: not true within ${timeoutMs} ms — ${shown}`);
+    throw new Error(`${label}: not true within ${timeoutMs} ms — ${shown}; ${connectionState(last)}`);
   }
 
   /** `check` is true now, on one set of snapshots: there is no bound to wait out. */
@@ -187,12 +196,22 @@ export class Call {
     throw new Error(`${label}: not true — ${shown}`);
   }
 
-  /** `check` stays true for all of `durationMs`: the first problem fails it. */
+  /**
+   * `check` stays true for all of `durationMs`: the first problem fails it.
+   * Where holds do not run (the PR set), `check` must hold once, now.
+   */
   async holds(check: Check, durationMs: number, label: string): Promise<void> {
-    const until = Date.now() + durationMs;
-    while (Date.now() < until) {
+    if (!this.runsHolds()) {
       const problems = check(await this.snapshots(), true);
       if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}`);
+      console.log(`[${this.room}] hold of ${durationMs} ms skipped (${label}): checked once; the timing set runs it`);
+      return;
+    }
+    const until = Date.now() + durationMs;
+    while (Date.now() < until) {
+      const snapshots = await this.snapshots();
+      const problems = check(snapshots, true);
+      if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}; ${connectionState(snapshots)}`);
       await new Promise((r) => setTimeout(r, 500));
     }
   }
@@ -262,7 +281,9 @@ export class Call {
       }
       if (theirs.length === 0) return `hears nothing from ${other}`;
       const heard = theirs.map((s) => (s.tone == null ? "silence" : `${s.tone} Hz (${this.toneOwner(s.tone)})`)).join(", ");
-      return `hears ${heard} from ${other}, who sends ${expected} Hz`;
+      // Where the silence began: the sender's process starved, the sender sent nothing, or only this receiver heard none.
+      const at = (name: string) => `${name} sent ${snapshots.get(name)?.sent?.audio.packets ?? "?"} audio packets, stood still ${snapshots.get(name)?.pausedMs ?? "?"} ms`;
+      return `hears ${heard} from ${other}, who sends ${expected} Hz (${at(other)}; ${at(me)})`;
     }, among);
   }
 
@@ -376,6 +397,19 @@ export class Call {
   async end(): Promise<void> {
     await Promise.all(this.participants.map((p) => p.close()));
   }
+}
+
+/**
+ * What each participant's connections were doing when a check failed: whether a call that never
+ * recovered still looked up, and where its media went (a flake's first question).
+ */
+export function connectionState(snapshots: Map<string, Snapshot>): string {
+  const states = [...snapshots].map(([name, s]) => {
+    const video = Object.values(s.sent?.video ?? {}).reduce((n, layer) => n + layer.packets, 0);
+    const sent = s.sent ? `, sent ${s.sent.audio.packets} audio ${video} video packets` : "";
+    return `${name}: ${s.state}, peers ${JSON.stringify(s.peerStates)}, ${s.recoveries} recoveries, ${s.errors.length} errors${sent}, media via ${s.selectedRemotes.join(" ") || "none"}`;
+  });
+  return `state: ${states.join(" | ")}`;
 }
 
 /** The user a participant name belongs to: `u1:phone` is u1's. */

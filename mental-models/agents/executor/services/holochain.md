@@ -19,6 +19,8 @@ The **Holochain service** (`HolochainService`) runs an embedded Holochain **cond
    | local | a lane of 4 |
    | zome call | a lane of 32 |
 
+   DNA and hApp pack and unpack run in the lane of 32 with a 60 s timeout (`BUNDLE_TIMEOUT`): they read, compress and write files, which a loaded host does slowly. The extension's 90 s limit still bounds the caller.
+
 5. Signals from all cells go into one `StreamMap`. `lib.rs::holochain_signal_receiver` routes each signal to its language's `__handleHolochainSignal__`, or to `unyt_service::handle_signal` for the alliance cell. A user cell's signal goes to its language as that managed agent (`UserCells::route_for_cell`).
 
 | Accessor | Behaviour |

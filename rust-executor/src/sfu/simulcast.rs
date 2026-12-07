@@ -29,15 +29,29 @@
 //! - the fixed traffic is each audio track ([`AUDIO_RESERVE_BPS`], or its
 //!   measured rate when larger) and each video without simulcast (its
 //!   measured rate). It is never touched;
-//! - when the layers forwarded plus the fixed traffic cost more than the
-//!   estimate (the estimate says the path carries less than is sent), one
-//!   track steps down one flowing layer: the one that saves the most;
-//! - upgrades wait for one hold per receiver: the estimate must cover
-//!   [`UPGRADE_HEADROOM`] times the traffic with the cheapest step up (fixed
-//!   traffic included) for [`UPGRADE_HOLD`] without a dip, and only once an estimate arrived that
-//!   can probe. When the hold ends, every step the headroom covers is granted
-//!   in one run, the cheapest first, one layer per track, each checked with
-//!   the ones granted before it; then a new hold starts for further steps.
+//! - when the estimate falls to [`STEP_DOWN_IMMEDIATE`] of the layers
+//!   forwarded plus the fixed traffic, or below it, one track steps down one
+//!   flowing layer at once: the one that saves the most. Otherwise a
+//!   shortfall is an estimate strictly under the traffic, and it steps down
+//!   only once two fresh [`RATE_WINDOW`]s have both shown it
+//!   ([`STEP_DOWN_CONFIRM`]). At the traffic the estimate of a link with no
+//!   bottleneck settles, and that is not a cap. A single window of a
+//!   send-rate spike is not one either. Downlink loss is not a separate
+//!   signal: the only sample str0m emits is the 30 s stats event, and a
+//!   NACK in that interval may predate the shortfall;
+//! - upgrades wait for one hold per receiver, one step per hold. It starts when
+//!   an estimate covers [`UPGRADE_HEADROOM`] times the traffic with the cheapest
+//!   step up (fixed traffic included), only once an estimate arrived that can
+//!   probe, and lasts [`UPGRADE_HOLD`]. A dip does not end it: a loaded host's
+//!   estimate is a sawtooth that clears the line for under a second at a time.
+//!   At its end only the cheapest step is granted, and only if the latest
+//!   estimate covers the traffic with it, without headroom; str0m reports an
+//!   estimate only when it changes, so the latest report is the current one.
+//!   Else nothing is granted, and a later estimate that fits starts a new hold.
+//!   A further step needs a new hold. A collapse ([`STEP_DOWN_IMMEDIATE`]), a
+//!   change of tracks or ceiling, a committed switch, no step left to take, or
+//!   anything that blocks upgrades (a pending switch, a forwarded track not
+//!   measured, an estimator that cannot probe) ends the hold too.
 //!   The layer to go to must have a measured rate; a layer not measured yet
 //!   (video that starts or resumes) counts as 0 for a window, so for up to
 //!   [`RATE_WINDOW`] a resumed high stream can stay high through an
@@ -48,8 +62,10 @@
 //! There is no timer. An allocation runs when a receiver's estimate arrives,
 //! its tracks or ceiling change, or a switch commits, and at the one
 //! [`LayerSelector::next_wake`] instant of a receiver with a pending upgrade
-//! (the hold's end, or the moment a layer's rate is first measured). The
-//! estimator is silent on a steady link, so its events cannot be the clock.
+//! or a step-down waiting on its next rate window (the hold's end, the
+//! confirmation's next sample, or the moment a layer's rate is first
+//! measured). The estimator is silent on a steady link, so its events cannot
+//! be the clock.
 //!
 //! A receiver the selector does not manage (a cascade pipe has no
 //! estimate) gets the best layer its ceiling allows.
@@ -91,17 +107,50 @@ const RATE_WINDOW: Duration = Duration::from_secs(2);
 /// counted into a layer's cost once per packet.
 const PACKET_OVERHEAD_BYTES: u64 = 32;
 /// An upgrade needs an estimate this many times the traffic with the new
-/// layer. With forwarded cost C and fixed traffic F the receiver steps down
-/// only when C + F > E (the path carries less than is sent), and an upgrade
-/// needs E >= H * (C + F + step): H is the hysteresis band above the
-/// step-down line. On loopback, which has no bottleneck, the app-limited
-/// estimate stays within about 1.5 times the traffic acked (the estimator's
-/// ramp-up bound): at full state it read 1.2 times the traffic at p10 and 1.5
-/// at p50, so a rule that steps down above the traffic is unstable; the line
-/// must be the traffic itself, and H only keeps an upgrade from landing on it.
+/// layer. With forwarded cost C and fixed traffic F an upgrade needs
+/// E >= H * (C + F + step) when its hold starts; the latest estimate at the
+/// hold's end needs only E >= C + F + step.
+/// On loopback, which has no bottleneck, the
+/// app-limited estimate stays within about 1.5 times the traffic acked (the
+/// estimator's ramp-up bound): at full state it read 1.2 times the traffic at
+/// p10 and 1.5 at p50, so a rule that steps down above the traffic is
+/// unstable. H only keeps an upgrade from landing on the traffic. A lower H
+/// was measured worse: at 1.05 (with an immediate step-down line at 0.85 of
+/// the traffic) upgrades landed on the line and stepped straight back down,
+/// and e9 on a loaded host passed 9 of 12 runs, against 10 of 12 at 1.25.
 const UPGRADE_HEADROOM: f64 = 1.25;
-/// How long that headroom must hold, without a dip, before an upgrade.
-const UPGRADE_HOLD: Duration = Duration::from_secs(4);
+/// Step down at once when E is at or under this fraction of C + F.
+///
+/// A network cut, and a shaped link that is still being sent the high
+/// layers, land here. The step is backdated by [`STEP_DOWN_CONFIRM`], so
+/// the next layer does not wait while the collapse continues. A loopback
+/// send-rate spike bottomed just above this line; that spike is a single
+/// rate window and does not step down.
+const STEP_DOWN_IMMEDIATE: f64 = 0.50;
+/// How long a shortfall strictly under the traffic must show before a step,
+/// unless it has collapsed.
+///
+/// Two fresh [`RATE_WINDOW`]s after the one that armed the shortfall. That
+/// window is `(since - RATE_WINDOW, since]`. The next one,
+/// `(since, since + RATE_WINDOW]`, already shares no packets with it: a
+/// packet timestamped at `since` is age [`RATE_WINDOW`] one window later,
+/// and [`Meter::rate`] drops it. Sampling that window does not step. One
+/// fresh window is the send-rate spike this wait exists to ignore. The
+/// step is at `since + 2 * RATE_WINDOW`, after
+/// `(since + RATE_WINDOW, since + 2 * RATE_WINDOW]` as well. A cap that
+/// holds, moderate (about 0.6 to 0.80 of the traffic) or mild (under the
+/// traffic, including a reading that stays on str0m's 0.85 overuse floor),
+/// is still there. At the traffic the estimate of a link with no bottleneck
+/// settles, and that is not a cap. No second meter.
+const STEP_DOWN_CONFIRM: Duration = Duration::from_secs(4);
+/// How long after an estimate first covers an upgrade it is decided.
+///
+/// Long enough for a probe that read more than the link carries to be taken
+/// back: overuse lowers the estimate within a second or two, and the hold's
+/// end checks the latest estimate against the traffic with the step. It is one
+/// [`RATE_WINDOW`], and under [`STEP_DOWN_CONFIRM`], so a hold cannot span a
+/// shortfall that stepped down.
+const UPGRADE_HOLD: Duration = Duration::from_secs(2);
 /// What each forwarded audio track is budgeted at least.
 const AUDIO_RESERVE_BPS: u64 = 64_000;
 /// The layers' rids, lowest first. A layer's rank is its index.
@@ -247,9 +296,14 @@ struct Receiver {
     tracks: HashSet<Track>,
     /// The highest layer rank the budget allows each simulcast track.
     caps: HashMap<Track, usize>,
-    /// Since when the cheapest upgrade step has fit the headroom, without a
-    /// dip. One start per receiver, re-checked at every allocation run.
+    /// When the pending upgrade hold started ([`UPGRADE_HOLD`]); one per
+    /// receiver.
     hold_since: Option<Instant>,
+    /// Since when the estimate has been strictly under the traffic. A
+    /// committed switch does not clear it: the shortfall is the estimate's,
+    /// and the next layer steps as soon as [`STEP_DOWN_CONFIRM`] has elapsed.
+    /// A collapse backdates it by that long.
+    under_since: Option<Instant>,
     /// When the next allocation is due without an event.
     wake: Option<Instant>,
     /// The last probing demand handed out.
@@ -265,6 +319,7 @@ impl Default for Receiver {
             tracks: HashSet::new(),
             caps: HashMap::new(),
             hold_since: None,
+            under_since: None,
             wake: None,
             demand: 0,
         }
@@ -629,14 +684,51 @@ impl LayerSelector {
 
         let Some((estimate, can_probe)) = state.estimate.filter(|_| state.bwe) else {
             state.hold_since = None;
+            state.under_since = None;
             return demand;
         };
         let spent: u64 = videos.iter().map(|v| v.cost).sum();
+        let traffic = spent + fixed;
 
-        if (spent + fixed) as f64 > estimate as f64 {
-            // The traffic exceeds the estimate: one track, one layer down, the
-            // largest saving first.
-            state.hold_since = None;
+        // A shortfall is an estimate strictly under the traffic. At the
+        // traffic a link with no bottleneck settles, and that is not a cap.
+        // At or under half, step now and backdate so the next layer does not
+        // wait. Otherwise two fresh rate windows have to agree. Downlink
+        // loss is not consulted: str0m's only sample is the 30 s stats
+        // event, and a NACK in it may predate this shortfall.
+        let short = traffic > 0 && (estimate as f64) < traffic as f64;
+        let collapsed = traffic > 0 && (estimate as f64) <= traffic as f64 * STEP_DOWN_IMMEDIATE;
+        if short {
+            // A dip keeps the upgrade hold. A collapse ends it, so does an
+            // estimator that cannot probe, and so does its end finding the
+            // estimate under the traffic: nothing is granted.
+            let hold_end = state.hold_since.map(|since| since + UPGRADE_HOLD);
+            let hold_end = hold_end.filter(|&end| can_probe && !collapsed && now < end);
+            if hold_end.is_none() {
+                state.hold_since = None;
+            }
+            let since = if collapsed {
+                now.checked_sub(STEP_DOWN_CONFIRM).unwrap_or(now)
+            } else {
+                *state.under_since.get_or_insert(now)
+            };
+            state.under_since = Some(since);
+            let due = since + STEP_DOWN_CONFIRM;
+            if now < due {
+                // `(since, since + RATE_WINDOW]` shares no packets with the
+                // window that armed this. One such window does not step.
+                // The step is one window later.
+                let sample = if now < since + RATE_WINDOW {
+                    since + RATE_WINDOW
+                } else {
+                    due
+                };
+                state.wake = [state.wake, Some(sample), hold_end]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                return demand;
+            }
             let lowered = videos
                 .iter()
                 .filter(|v| !v.pending)
@@ -660,8 +752,9 @@ impl LayerSelector {
             }
             return demand;
         }
+        state.under_since = None;
 
-        // Within the estimate: look for an upgrade, never while a switch is pending,
+        // At or above the traffic: look for an upgrade, never while a switch is pending,
         // before the transport can probe, or while a forwarded track's cost is
         // unknown (audio, video or a layer not measured yet counts as 0 or as
         // its reserve, so the budget would be judged on too little).
@@ -669,7 +762,8 @@ impl LayerSelector {
             state.hold_since = None;
             return demand;
         }
-        let candidates: Vec<_> = videos
+        // The cheapest step up; the first of the stable order of tracks on a tie.
+        let cheapest = videos
             .iter()
             .filter_map(|v| {
                 let higher = (v.current + 1..=state.ceiling.min(HIGHEST))
@@ -678,16 +772,15 @@ impl LayerSelector {
                 let cost = meter.rate(now)?;
                 Some((cost.saturating_sub(v.cost), v, higher))
             })
-            .collect();
-        // Cheapest step first; the stable order of tracks on a tie.
-        let mut steps = candidates;
-        steps.sort_by_key(|(delta, _, _)| *delta);
-        // The hold runs while the cheapest step fits the headroom.
-        let cheapest_fits = steps.first().is_some_and(|(delta, _, _)| {
-            estimate as f64 >= UPGRADE_HEADROOM * (spent + fixed + delta) as f64
-        });
-        if !cheapest_fits {
+            .min_by_key(|(delta, _, _)| *delta);
+        let Some((delta, video, higher)) = cheapest else {
             state.hold_since = None;
+            return demand;
+        };
+        // A hold starts when the estimate covers the step with headroom. A
+        // later dip keeps it.
+        let fits = estimate as f64 >= UPGRADE_HEADROOM * (traffic + delta) as f64;
+        if state.hold_since.is_none() && !fits {
             return demand;
         }
         let since = *state.hold_since.get_or_insert(now);
@@ -696,15 +789,10 @@ impl LayerSelector {
             state.wake = Some(state.wake.map_or(due, |at| at.min(due)));
             return demand;
         }
-        // The hold is over: grant every step the headroom covers, the
-        // cheapest first, each checked with the ones granted before it.
+        // The hold is over: grant the one step if the latest estimate covers
+        // the traffic with it.
         state.hold_since = None;
-        let mut granted = 0u64;
-        for (delta, video, higher) in steps {
-            if (estimate as f64) < UPGRADE_HEADROOM * (spent + fixed + granted + delta) as f64 {
-                break;
-            }
-            granted += delta;
+        if estimate >= traffic + delta {
             set_cap(
                 receiver,
                 state,
@@ -1316,8 +1404,12 @@ mod tests {
     fn a_falling_estimate_lowers_one_track_one_layer_per_run_the_largest_saving_first() {
         let mut sim = Sim::new(&[RATES, BIG_HIGH, RATES]);
         sim.place(2);
-        // 1.5 + 2.5 + 1.5 Mbit/s against an estimate of 4: over.
+        // 1.5 + 2.5 + 1.5 Mbit/s against an estimate of 4: 0.73 of the
+        // traffic, so the step waits out the two windows, and the next run does not.
         sim.estimate(4_000_000, true);
+        assert_eq!(sim.caps(), [2, 2, 2]);
+        sim.advance(STEP_DOWN_CONFIRM.as_millis() as u64);
+        sim.s.run_due(sim.now);
         // The track that saves the most steps down, one layer.
         assert_eq!(sim.caps(), [2, 1, 2]);
         // It has not switched yet: its old cost still counts, so the next
@@ -1333,8 +1425,12 @@ mod tests {
     fn the_old_layers_cost_counts_until_the_switch_commits() {
         let mut sim = Sim::new(&[RATES, BIG_HIGH]);
         sim.place(2);
-        // 1.5 + 2.5 = 4.0 against an estimate of 2.8: the big one steps down.
+        // 1.5 + 2.5 = 4.0 against an estimate of 2.8 (0.70): the two windows,
+        // then the big one steps down.
         sim.estimate(2_800_000, true);
+        assert_eq!(sim.caps(), [2, 2]);
+        sim.advance(STEP_DOWN_CONFIRM.as_millis() as u64);
+        sim.s.run_due(sim.now);
         assert_eq!(sim.caps(), [2, 1]);
         // With its new cost (1.5 + 0.6 = 2.1) the estimate would carry it, but
         // its high layer still flows: the other track steps down too.
@@ -1359,12 +1455,16 @@ mod tests {
         sim.advance(WARM_UP_MS);
         sim.place(1);
         assert_eq!(sim.s.route(sim.now, &RECEIVER, &audio, None, None), FORWARD);
-        // 0.72 Mbit/s carries medium (0.6) and the audio's rate (105.6
-        // kbit/s, above the 64 kbit/s reserve): 0.7056.
+        // 0.72 Mbit/s is above medium (0.6) plus the audio's rate
+        // (105.6 kbit/s, above the 64 kbit/s reserve): the traffic is 0.706.
         sim.estimate(720_000, true);
         assert_eq!(sim.caps(), [1]);
-        // 0.70 Mbit/s would carry medium alone, not with the audio.
-        sim.estimate(700_000, true);
+        // 0.50 Mbit/s is under that traffic and above half of it, so the
+        // audio puts it in the confirmed band rather than an immediate drop.
+        sim.estimate(500_000, true);
+        assert_eq!(sim.caps(), [1]);
+        sim.advance(STEP_DOWN_CONFIRM.as_millis() as u64);
+        sim.s.run_due(sim.now);
         assert_eq!(sim.caps(), [0]);
         // Zero estimate: video at the floor, audio still forwarded.
         sim.estimate(0, true);
@@ -1379,7 +1479,7 @@ mod tests {
         let start = sim.now;
         // One event, and the loop is told when to wake.
         assert_eq!(sim.s.next_wake(), Some(start + UPGRADE_HOLD));
-        sim.advance(3_990);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64 - 10);
         // The same estimate again (an event) does not restart the hold.
         sim.estimate(3_000_000, true);
         sim.s
@@ -1398,7 +1498,7 @@ mod tests {
     fn each_further_upgrade_needs_a_new_hold_after_the_switch_commits() {
         let mut sim = Sim::new(&[RATES]);
         sim.estimate(3_000_000, true);
-        sim.advance(4_000);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64);
         sim.s.run_due(sim.now);
         assert_eq!(sim.caps(), [1]);
         sim.advance(100);
@@ -1407,7 +1507,7 @@ mod tests {
         let committed = sim.now;
         // The commit started a new hold; it is not the old one.
         assert_eq!(sim.s.next_wake(), Some(committed + UPGRADE_HOLD));
-        sim.advance(3_990);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64 - 10);
         sim.s
             .run_due(committed + UPGRADE_HOLD - Duration::from_millis(1));
         assert_eq!(sim.caps(), [1]);
@@ -1416,24 +1516,21 @@ mod tests {
     }
 
     #[test]
-    fn a_dip_restarts_the_hold() {
+    fn a_dip_keeps_the_hold_and_its_deadline() {
         let mut sim = Sim::new(&[RATES]);
         sim.estimate(3_000_000, true);
-        sim.advance(2_000);
-        // The estimate falls below the headroom (and above the traffic):
-        // the hold is dropped.
-        sim.estimate(500_000, true);
-        assert_eq!(sim.s.next_wake(), None);
+        let start = sim.now;
         sim.advance(1_000);
-        sim.estimate(3_000_000, true);
-        let again = sim.now;
-        assert_eq!(sim.s.next_wake(), Some(again + UPGRADE_HOLD));
-        // The first hold's deadline passes with no upgrade.
-        sim.advance(1_000);
-        sim.s.run_due(sim.now);
+        // Below the headroom line (750k), over the traffic with the step (600k):
+        // the same hold, and no upgrade before its end.
+        sim.estimate(700_000, true);
+        assert_eq!(sim.s.next_wake(), Some(start + UPGRADE_HOLD));
+        sim.advance(UPGRADE_HOLD.as_millis() as u64 - 1_010);
+        sim.s
+            .run_due(start + UPGRADE_HOLD - Duration::from_millis(1));
         assert_eq!(sim.caps(), [0]);
-        sim.advance(2_990);
-        sim.s.run_due(again + UPGRADE_HOLD);
+        sim.advance(10);
+        sim.s.run_due(sim.now);
         assert_eq!(sim.caps(), [1]);
     }
 
@@ -1441,7 +1538,7 @@ mod tests {
     fn a_ceiling_or_track_change_restarts_the_hold() {
         let mut sim = Sim::new(&[RATES]);
         sim.estimate(3_000_000, true);
-        sim.advance(2_000);
+        sim.advance(1_000);
         // A ceiling change (low, then back to high) starts the hold over.
         sim.s.set_ceiling(sim.now, &RECEIVER, "low");
         assert_eq!(sim.s.next_wake(), None);
@@ -1465,12 +1562,71 @@ mod tests {
         assert_eq!(sim.s.next_wake(), Some(sim.now + RATE_WINDOW));
     }
 
+    /// A loaded host's estimate is a sawtooth: a probe reads far above the
+    /// line, overuse drops it within a second, and it creeps back. Some holds
+    /// end on a low reading and grant nothing; one soon ends on a reading that
+    /// carries the step.
+    #[test]
+    fn a_sawtooth_estimate_still_steps_up() {
+        // Two mediums: 1.4M of traffic. A step to high adds 1.8M: an estimate
+        // of 4.0M starts a hold, and 3.2M at its end takes the step.
+        let mut sim = Sim::new(&[[200_000, 700_000, 2_500_000]; 2]);
+        sim.place(1);
+        let start = sim.now;
+        let mut upgraded_after = None;
+        // One reading every 500 ms. The first peak's hold ends at 2 s on 2.9M.
+        // The second peak, at 2.5 s, starts one that ends at 4.5 s on 3.5M.
+        for estimate in [
+            8_000_000, 2_700_000, 3_000_000, 2_900_000, 3_500_000, 6_000_000, 2_700_000, 2_900_000,
+            3_500_000, 3_600_000,
+        ] {
+            sim.estimate(estimate, true);
+            for _ in 0..50 {
+                sim.advance(10);
+                sim.s.run_due(sim.now);
+                if upgraded_after.is_none() && sim.caps() != [1, 1] {
+                    upgraded_after = Some(sim.now - start);
+                }
+            }
+        }
+        assert_eq!(upgraded_after, Some(Duration::from_millis(4_500)));
+        assert_eq!(sim.caps(), [2, 1]);
+    }
+
+    /// A capped link: the estimate sits at the cap, over the traffic and under
+    /// the traffic with a step. One short probe passes the shaper's burst and
+    /// reads far above the line.
+    #[test]
+    fn a_probe_spike_on_a_capped_link_does_not_step_up() {
+        // Two lows: 500k of traffic, and a step to medium adds 600k. The cap
+        // reads 700k.
+        let mut sim = Sim::new(&[[250_000, 850_000, 2_000_000]; 2]);
+        sim.estimate(700_000, true);
+        assert_eq!(sim.s.next_wake(), None);
+        sim.estimate(1_500_000, true);
+        assert_eq!(sim.s.next_wake(), Some(sim.now + UPGRADE_HOLD));
+        sim.advance(200);
+        sim.estimate(700_000, true);
+        for _ in 0..1_000 {
+            sim.advance(10);
+            sim.s.run_due(sim.now);
+            assert_eq!(sim.caps(), [0, 0]);
+        }
+        assert_eq!(sim.s.next_wake(), None);
+        // The spike is spent: a later estimate over the line holds afresh.
+        sim.estimate(1_500_000, true);
+        assert_eq!(sim.s.next_wake(), Some(sim.now + UPGRADE_HOLD));
+        sim.advance(UPGRADE_HOLD.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [1, 0]);
+    }
+
     #[test]
     fn an_estimate_that_cannot_probe_blocks_upgrades() {
         let mut sim = Sim::new(&[RATES]);
         sim.estimate(3_000_000, true);
         assert!(sim.s.next_wake().is_some());
-        sim.advance(2_000);
+        sim.advance(1_000);
         // The estimator lost its ability to probe: the hold is dropped.
         sim.estimate(3_000_000, false);
         assert_eq!(sim.s.next_wake(), None);
@@ -1480,6 +1636,26 @@ mod tests {
         // It can again.
         sim.estimate(3_000_000, true);
         assert_eq!(sim.s.next_wake(), Some(sim.now + UPGRADE_HOLD));
+    }
+
+    #[test]
+    fn a_dip_that_cannot_probe_ends_the_hold() {
+        // One low: 200k of traffic, 600k with the step, 750k with headroom.
+        let mut sim = Sim::new(&[[200_000, 600_000, 1_500_000]]);
+        sim.estimate(3_000_000, true);
+        let start = sim.now;
+        sim.advance(500);
+        // Under the traffic, over half of it: a dip, not a collapse.
+        sim.estimate(150_000, false);
+        assert!(sim.s.receivers[&RECEIVER].hold_since.is_none());
+        // It can probe again, under the headroom line: no new hold, and the
+        // 3M read before buys nothing.
+        sim.advance(1_000);
+        sim.estimate(700_000, true);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64 - 1_500);
+        assert_eq!(sim.now, start + UPGRADE_HOLD);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [0]);
     }
 
     #[test]
@@ -1525,12 +1701,27 @@ mod tests {
         sim.advance(10);
         let first = sim.now;
         sim.s.route(sim.now, &RECEIVER, &audio, None, None);
-        // 0.68 Mbit/s: medium (0.6) and the reserve (0.064) fit, medium and
-        // the audio's real rate (0.1056) do not.
+        // 0.68 Mbit/s is above medium plus the 64 kbit/s reserve (0.664) and
+        // under medium plus the audio's real rate (0.706). The measurement
+        // is what starts the confirmation; the step lands when it elapses.
         sim.estimate(680_000, true);
         assert_eq!(sim.caps(), [1]);
         // The measurement is the wake: the allocation runs when it is known.
         assert_eq!(sim.s.next_wake(), Some(first + RATE_WINDOW));
+        sim.advance(RATE_WINDOW.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [1]);
+        // The measurement armed the shortfall. The next wake is the first
+        // fresh window, not the step.
+        let armed = sim.now;
+        assert_eq!(sim.s.next_wake(), Some(armed + RATE_WINDOW));
+        sim.advance(RATE_WINDOW.as_millis() as u64 - 10);
+        sim.estimate(680_000, true);
+        assert_eq!(sim.caps(), [1]);
+        sim.advance(10);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [1], "one fresh window is not a confirmation");
+        assert_eq!(sim.s.next_wake(), Some(armed + STEP_DOWN_CONFIRM));
         sim.advance(RATE_WINDOW.as_millis() as u64);
         sim.s.run_due(sim.now);
         assert_eq!(sim.caps(), [0]);
@@ -1567,53 +1758,94 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_end_with_headroom_for_three_steps_grants_all_three_in_one_run() {
+    fn headroom_for_three_steps_grants_one_per_hold() {
         let mut sim = Sim::new(&[RATES, RATES, RATES]);
-        // Three low -> medium steps of 400 kbit/s on 600 kbit/s: the estimate
-        // 2.3M covers 1.25 * 1.8M = 2.25M.
-        sim.estimate(2_300_000, true);
-        let start = sim.now;
-        assert_eq!(sim.s.next_wake(), Some(start + UPGRADE_HOLD));
-        sim.advance(3_990);
-        sim.s
-            .run_due(start + UPGRADE_HOLD - Duration::from_millis(1));
-        assert_eq!(sim.caps(), [0, 0, 0]);
-        sim.s.run_due(start + UPGRADE_HOLD);
-        assert_eq!(sim.caps(), [1, 1, 1]);
-        // The steps are pending: no further one stacks on them.
-        assert_eq!(sim.s.next_wake(), None);
+        // Far above the headroom of all three low -> medium steps.
+        sim.estimate(10_000_000, true);
+        for expected in [[1, 0, 0], [1, 1, 0], [1, 1, 1]] {
+            let start = sim.now;
+            assert_eq!(sim.s.next_wake(), Some(start + UPGRADE_HOLD));
+            let before = sim.caps();
+            sim.advance(UPGRADE_HOLD.as_millis() as u64 - 10);
+            sim.s
+                .run_due(start + UPGRADE_HOLD - Duration::from_millis(1));
+            assert_eq!(sim.caps(), before);
+            sim.advance(10);
+            sim.s.run_due(sim.now);
+            assert_eq!(sim.caps(), expected);
+            // The step is pending: no further one stacks on it. The commit
+            // starts the next hold.
+            assert_eq!(sim.s.next_wake(), None);
+            sim.commit();
+        }
     }
 
     #[test]
-    fn headroom_for_two_of_three_steps_grants_exactly_the_cheapest_two() {
-        // The third track's step costs more than the others'.
+    fn headroom_for_two_of_three_steps_takes_the_cheapest_two_over_two_holds() {
+        // The second track's step costs more than the others'.
         let dear = [200_000, 700_000, 1_500_000];
         let mut sim = Sim::new(&[RATES, dear, RATES]);
-        // Spent 600k. Steps: 400k, 400k, 500k. Two cheapest need
+        // Spent 600k. Steps: 400k, 500k, 400k. Two cheapest need
         // 1.25 * 1.4M = 1.75M; all three would need 1.25 * 1.9M = 2.375M.
         // The estimate 2.0M is in between.
         sim.estimate(2_000_000, true);
-        sim.advance(4_000);
-        sim.s.run_due(sim.now);
-        assert_eq!(sim.caps(), [1, 0, 1]);
+        for expected in [[1, 0, 0], [1, 0, 1]] {
+            sim.advance(UPGRADE_HOLD.as_millis() as u64);
+            sim.s.run_due(sim.now);
+            assert_eq!(sim.caps(), expected);
+            sim.commit();
+        }
+        // The dear step does not fit the headroom: no third hold.
+        assert!(sim.s.receivers[&RECEIVER].hold_since.is_none());
+        assert_eq!(sim.s.next_wake(), None);
     }
 
     #[test]
-    fn a_dip_during_the_hold_grants_nothing() {
+    fn a_collapse_or_a_hold_end_under_the_traffic_grants_nothing() {
+        // Three lows: 600k of traffic.
         let mut sim = Sim::new(&[RATES, RATES, RATES]);
         sim.estimate(3_200_000, true);
-        let start = sim.now;
-        sim.advance(2_000);
-        // A dip below the headroom (still above the traffic): no hold.
-        sim.estimate(1_200_000, true);
+        sim.advance(1_000);
+        // At half the traffic the hold ends at once.
+        sim.estimate(300_000, true);
+        assert!(sim.s.receivers[&RECEIVER].hold_since.is_none());
         assert_eq!(sim.s.next_wake(), None);
-        sim.advance(1_000);
-        // The first hold's deadline passes with the estimate back, and the
-        // hold is only 1 s old.
+        // A new estimate that fits starts a new hold.
         sim.estimate(3_200_000, true);
+        let start = sim.now;
+        assert_eq!(sim.s.next_wake(), Some(start + UPGRADE_HOLD));
+        // A shortfall above half keeps it, and its end is still due.
         sim.advance(1_000);
-        sim.s.run_due(start + UPGRADE_HOLD);
+        sim.estimate(500_000, true);
+        assert_eq!(sim.s.next_wake(), Some(start + UPGRADE_HOLD));
+        sim.advance(UPGRADE_HOLD.as_millis() as u64 - 1_000);
+        sim.s.run_due(sim.now);
+        // Still short at the end: nothing granted, the hold is over.
         assert_eq!(sim.caps(), [0, 0, 0]);
+        assert!(sim.s.receivers[&RECEIVER].hold_since.is_none());
+    }
+
+    #[test]
+    fn a_hold_end_grants_on_the_latest_estimate_without_headroom() {
+        // 600k of traffic, 1.0M with the cheapest step, 1.25M with headroom.
+        let run = |latest: u64| {
+            let mut sim = Sim::new(&[RATES, RATES, RATES]);
+            sim.estimate(2_300_000, true);
+            sim.advance(500);
+            sim.estimate(latest, true);
+            sim.advance(UPGRADE_HOLD.as_millis() as u64 - 500);
+            sim.s.run_due(sim.now);
+            assert!(sim.s.receivers[&RECEIVER].hold_since.is_none());
+            sim
+        };
+        assert_eq!(run(1_000_000).caps(), [1, 0, 0]);
+        // Over the traffic, under it with the step: nothing, however high the
+        // estimate that started the hold was.
+        let mut sim = run(999_999);
+        assert_eq!((sim.caps(), sim.s.next_wake()), (vec![0, 0, 0], None));
+        // A later estimate that fits starts a new hold.
+        sim.estimate(1_250_000, true);
+        assert_eq!(sim.s.next_wake(), Some(sim.now + UPGRADE_HOLD));
     }
 
     #[test]
@@ -1623,15 +1855,14 @@ mod tests {
         let demand = sim.s.take_demands()[&RECEIVER];
         // The estimator settles at the demand and stays silent.
         sim.estimate(demand, true);
-        sim.advance(4_000);
-        sim.s.run_due(sim.now);
-        assert_eq!(sim.caps(), [1, 1]);
-        sim.advance(100);
-        sim.commit();
-        assert_eq!(sim.forwarded(), [1, 1]);
-        sim.advance(4_000);
-        sim.s.run_due(sim.now);
-        assert_eq!(sim.caps(), [2, 2]);
+        for expected in [[1, 0], [1, 1], [2, 1], [2, 2]] {
+            sim.advance(UPGRADE_HOLD.as_millis() as u64);
+            sim.s.run_due(sim.now);
+            assert_eq!(sim.caps(), expected);
+            sim.advance(100);
+            sim.commit();
+            assert_eq!(sim.forwarded(), expected);
+        }
     }
 
     #[test]
@@ -1730,7 +1961,7 @@ mod tests {
         let mut sim = Sim::new(&[MIDDLE_HEAVY]);
         sim.estimate(demand, true);
         for _ in 0..2 {
-            sim.advance(4_000);
+            sim.advance(UPGRADE_HOLD.as_millis() as u64);
             sim.s.run_due(sim.now);
             sim.commit();
         }
@@ -1761,7 +1992,7 @@ mod tests {
         // high happens, after the hold, on that estimate alone.
         sim.estimate(demand, true);
         let start = sim.now;
-        sim.advance(3_990);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64 - 10);
         sim.s
             .run_due(start + UPGRADE_HOLD - Duration::from_millis(1));
         assert_eq!(sim.caps(), [1]);
@@ -1770,7 +2001,7 @@ mod tests {
         // An estimate 100 bit/s short of it does not.
         let mut sim = with_audio();
         sim.estimate(demand - 100, true);
-        sim.advance(4_000);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64);
         sim.s.run_due(sim.now);
         assert_eq!(sim.caps(), [1]);
     }
@@ -1809,8 +2040,43 @@ mod tests {
         let rate = sim.s.meters[&track].layers[&Some(high)]
             .rate(sim.now)
             .expect("a rate");
-        assert!(rate > 1_800_000, "{rate}");
-        sim.estimate(1_800_000, true);
+        // The keyframe rate is above the steady 1.5, so the keyframe is what
+        // puts an estimate under the traffic. At the rate itself, where a
+        // link with no bottleneck settles, nothing steps down.
+        assert!(rate > RATES[2], "{rate}");
+        sim.estimate(rate, true);
+        assert_eq!(sim.caps(), [2]);
+        // Four fifths of the inflated rate is under the traffic and still
+        // above the steady rate. The keyframe leaves the 2 s window before
+        // two fresh windows agree, so the steady rate is under the estimate
+        // and nothing steps.
+        let line = rate * 4 / 5;
+        assert!(line > RATES[2], "{rate}");
+        sim.estimate(line, true);
+        assert_eq!(sim.caps(), [2]);
+        sim.advance(STEP_DOWN_CONFIRM.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [2]);
+        // The keyframe has left the window. An estimate above the steady
+        // rate clears the timer, so the next phase starts from nothing.
+        sim.estimate(RATES[2] + 1, true);
+        assert!(sim.s.receivers[&RECEIVER].under_since.is_none());
+        // Keyframes that keep every fresh window under the estimate do.
+        sim.s
+            .observe(sim.now, &track, Some(&high), 150_000, 105, false);
+        let rate = sim.s.meters[&track].layers[&Some(high)]
+            .rate(sim.now)
+            .expect("a rate");
+        let line = rate * 4 / 5;
+        assert!(line > RATES[2], "{rate}");
+        sim.estimate(line, true);
+        assert_eq!(sim.caps(), [2]);
+        for _ in 0..STEP_DOWN_CONFIRM.as_secs() {
+            sim.advance(1_000);
+            sim.s
+                .observe(sim.now, &track, Some(&high), 150_000, 105, false);
+        }
+        sim.s.run_due(sim.now);
         assert_eq!(sim.caps(), [1]);
     }
 
@@ -1839,7 +2105,7 @@ mod tests {
         // Once the transport can probe, it takes the hold, and only then.
         sim.estimate(10_000_000, true);
         let start = sim.now;
-        sim.advance(3_990);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64 - 10);
         sim.s
             .run_due(start + UPGRADE_HOLD - Duration::from_millis(1));
         assert_eq!(sim.caps(), [1]);
@@ -1869,14 +2135,14 @@ mod tests {
         };
         feed(&mut sim, WARM_UP_MS, true);
         sim.s.route(sim.now, &RECEIVER, &plain, None, None);
-        // 1.5 + 1.0 Mbit/s fit the estimate: nothing is lowered.
+        // 1.5 + 1.0 Mbit/s: 3.2 is above the traffic, so nothing is lowered.
         sim.estimate(3_200_000, false);
         assert_eq!(sim.caps(), [2]);
         // The plain video freezes for longer than a layer may be silent, and
-        // the estimate falls (with the video not flowing: nothing
-        // to lower for).
+        // the estimate falls to the high layer's own rate. That is not under
+        // the traffic, and the frozen video is not there to lower.
         feed(&mut sim, LAYER_TIMEOUT.as_millis() as u64 + 500, false);
-        sim.estimate(2_000_000, false);
+        sim.estimate(1_500_000, false);
         assert_eq!(sim.caps(), [2]);
         // It resumes: no estimate event follows. Its rate is unknown until a
         // window has passed, and the loop is told when that is.
@@ -1886,7 +2152,15 @@ mod tests {
         assert_eq!(sim.s.next_wake(), Some(measured));
         feed(&mut sim, RATE_WINDOW.as_millis() as u64 - 10, true);
         sim.s.run_due(measured);
-        // 1.5 + 1.0 Mbit/s exceed the estimate of 2 Mbit/s: the step-down.
+        // High (1.5) plus the resumed video (1.0) is 2.5 Mbit/s. The estimate
+        // of 1.5 is under that and above half, so the measurement starts the
+        // confirmation and the step waits it out.
+        assert_eq!(sim.caps(), [2]);
+        // The measurement armed the shortfall. The next wake samples the
+        // first fresh window; the step is a window after that.
+        assert_eq!(sim.s.next_wake(), Some(measured + RATE_WINDOW));
+        feed(&mut sim, STEP_DOWN_CONFIRM.as_millis() as u64 + 10, true);
+        sim.s.run_due(measured + STEP_DOWN_CONFIRM);
         assert_eq!(sim.caps(), [1]);
     }
 
@@ -1922,7 +2196,7 @@ mod tests {
         sim.advance(RATE_WINDOW.as_millis() as u64 - 10);
         sim.s.run_due(measured);
         assert_eq!(sim.s.next_wake(), Some(measured + UPGRADE_HOLD));
-        sim.advance(3_990);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64 - 10);
         sim.s
             .run_due(measured + UPGRADE_HOLD - Duration::from_millis(1));
         assert_eq!(sim.caps(), [0]);
@@ -1951,12 +2225,165 @@ mod tests {
     }
 
     #[test]
-    fn an_estimate_just_below_the_traffic_steps_one_layer_down() {
+    fn the_step_down_confirmation_is_two_rate_windows() {
+        assert_eq!(STEP_DOWN_CONFIRM, 2 * RATE_WINDOW);
+    }
+
+    /// One high layer, already forwarded, and `estimate` just applied.
+    fn on_high(estimate: u64) -> Sim {
+        let mut sim = Sim::new(&[RATES]);
+        sim.place(2);
+        sim.estimate(estimate, true);
+        sim
+    }
+
+    /// The shortfall is already on. One fresh window does not step; the
+    /// second does.
+    fn steps_on_the_second_window(sim: &mut Sim) {
+        let start = sim.now;
+        assert_eq!(sim.caps(), [2]);
+        assert_eq!(sim.s.next_wake(), Some(start + RATE_WINDOW));
+        sim.advance(RATE_WINDOW.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [2], "one fresh window is not a confirmation");
+        assert_eq!(sim.s.next_wake(), Some(start + STEP_DOWN_CONFIRM));
+        // An estimate event runs the allocation whenever it arrives. Ten
+        // milliseconds early is still the first fresh window.
+        sim.advance(RATE_WINDOW.as_millis() as u64 - 10);
+        let estimate = sim.s.receivers[&RECEIVER].estimate.unwrap().0;
+        sim.estimate(estimate, true);
+        assert_eq!(sim.caps(), [2]);
+        sim.advance(10);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [1]);
+    }
+
+    #[test]
+    fn a_single_rate_window_dip_then_recovery_does_not_step_down() {
+        let mut sim = on_high((RATES[2] as f64 * 0.65) as u64);
+        let start = sim.now;
+        // The first fresh window agrees. A runner spike looks like this and
+        // then the measured rate falls back.
+        sim.advance(RATE_WINDOW.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [2]);
+        assert_eq!(sim.s.next_wake(), Some(start + STEP_DOWN_CONFIRM));
+        // Back at the traffic: the timer is gone, and the old deadline does
+        // not step down.
+        sim.estimate(RATES[2], true);
+        assert!(sim.s.receivers[&RECEIVER].under_since.is_none());
+        sim.advance(STEP_DOWN_CONFIRM.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [2]);
+    }
+
+    #[test]
+    fn two_agreeing_windows_in_the_moderate_band_step_down() {
+        // 0.65 and the old 0.80 line. Both are under the traffic and above
+        // half, so each waits for two fresh windows and then drops one layer.
+        for ratio in [0.65, 0.80] {
+            let mut sim = on_high((RATES[2] as f64 * ratio) as u64);
+            steps_on_the_second_window(&mut sim);
+        }
+    }
+
+    #[test]
+    fn a_mild_cap_steps_down_after_two_windows() {
+        // (0.80, 1.0) of the traffic, open at 1. str0m's overuse floor is
+        // 0.85 of throughput, and a loaded loopback also read 0.98. One
+        // window of either is the spike above. Two fresh windows that still
+        // show it are a cap: the receiver is over budget, and nothing else
+        // ever steps it down.
+        //
+        // The step does not oscillate with the upgrade. High is 1.5 Mbit/s
+        // and medium 0.6. Climbing back needs 1.25 * 1.5 = 1.875. An estimate
+        // under 1.5 cannot.
+        for estimate in [
+            (RATES[2] as f64 * 0.85) as u64,
+            (RATES[2] as f64 * 0.90) as u64,
+            RATES[2] - 1,
+        ] {
+            let mut sim = on_high(estimate);
+            steps_on_the_second_window(&mut sim);
+        }
+        // At the traffic, and above it, there is no shortfall.
+        for estimate in [RATES[2], RATES[2] + 1] {
+            let mut sim = on_high(estimate);
+            sim.advance(STEP_DOWN_CONFIRM.as_millis() as u64);
+            sim.s.run_due(sim.now);
+            assert_eq!(sim.caps(), [2], "at {estimate}");
+            assert!(sim.s.receivers[&RECEIVER].under_since.is_none());
+        }
+    }
+
+    #[test]
+    fn exact_half_steps_at_once_and_just_above_half_waits() {
+        let half = (RATES[2] as f64 * STEP_DOWN_IMMEDIATE) as u64;
+        assert_eq!(half, RATES[2] / 2);
+        let sim = on_high(half);
+        assert_eq!(sim.caps(), [1]);
+        let at = sim.now;
+        // on_high estimated at `at`, which is still `now`.
+        let since = sim.s.receivers[&RECEIVER].under_since.unwrap();
+        assert_eq!(at.saturating_duration_since(since), STEP_DOWN_CONFIRM);
+
+        let mut sim = on_high(half + 1);
+        let at = sim.now;
+        assert_eq!(sim.caps(), [2], "one bit over half is not a collapse");
+        assert_eq!(sim.s.receivers[&RECEIVER].under_since, Some(at));
+        steps_on_the_second_window(&mut sim);
+
+        // Two highs, exactly half: the step is immediate, and the backdate
+        // lets the other track step on the next run without waiting.
         let mut sim = Sim::new(&[RATES, RATES]);
-        sim.place(1);
-        sim.estimate(1_199_999, true);
-        // One track, one layer.
-        assert_eq!(sim.caps(), [0, 1]);
+        sim.place(2);
+        let at = sim.now;
+        sim.estimate(RATES[2], true);
+        assert_eq!(sim.caps(), [1, 2]);
+        let since = sim.s.receivers[&RECEIVER].under_since.unwrap();
+        assert_eq!(at.saturating_duration_since(since), STEP_DOWN_CONFIRM);
+        sim.estimate(RATES[2], true);
+        assert_eq!(sim.caps(), [1, 1]);
+
+        // One bit over half of the two highs waits.
+        let mut sim = Sim::new(&[RATES, RATES]);
+        sim.place(2);
+        sim.estimate(RATES[2] + 1, true);
+        assert_eq!(sim.caps(), [2, 2]);
+    }
+
+    #[test]
+    fn recovery_above_the_traffic_clears_the_step_down_timer() {
+        let mut sim = on_high((RATES[2] as f64 * 0.65) as u64);
+        assert!(sim.s.receivers[&RECEIVER].under_since.is_some());
+        sim.advance(RATE_WINDOW.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [2]);
+        sim.estimate(RATES[2] + 1, true);
+        assert!(sim.s.receivers[&RECEIVER].under_since.is_none());
+        sim.advance(STEP_DOWN_CONFIRM.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [2]);
+    }
+
+    #[test]
+    fn no_estimate_or_zero_traffic_clears_the_timers_and_does_not_step_down() {
+        let mut sim = Sim::new(&[RATES]);
+        sim.place(2);
+        assert!(sim.s.receivers[&RECEIVER].estimate.is_none());
+        assert!(sim.s.receivers[&RECEIVER].under_since.is_none());
+        sim.advance(STEP_DOWN_CONFIRM.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [2]);
+
+        sim.estimate((RATES[2] as f64 * 0.65) as u64, true);
+        assert!(sim.s.receivers[&RECEIVER].under_since.is_some());
+        // The video goes silent. The next allocation sees no traffic and
+        // drops the timer, and low is not forced by a zero cost.
+        sim.advance_layers(LAYER_TIMEOUT.as_millis() as u64 + 500, &[]);
+        sim.estimate((RATES[2] as f64 * 0.65) as u64, true);
+        assert!(sim.s.receivers[&RECEIVER].under_since.is_none());
+        assert_eq!(sim.caps(), [2]);
     }
 
     #[test]
@@ -1997,19 +2424,22 @@ mod tests {
     }
 
     #[test]
-    fn each_grant_of_a_run_is_checked_at_exactly_the_headroom() {
-        // Two lows to mediums: the second grant needs H * (0.4 + 0.8)M.
+    fn a_further_hold_starts_at_exactly_the_headroom_over_the_new_traffic() {
+        // Two lows to mediums: after the first step the traffic is 0.8M, and
+        // the second hold needs H * (0.8 + 0.4)M.
         let line = (UPGRADE_HEADROOM * 1_200_000.0) as u64;
-        let mut sim = Sim::new(&[RATES, RATES]);
-        sim.estimate(line - 1, true);
-        sim.advance(UPGRADE_HOLD.as_millis() as u64);
-        sim.s.run_due(sim.now);
-        assert_eq!(sim.caps(), [1, 0]);
-        let mut sim = Sim::new(&[RATES, RATES]);
-        sim.estimate(line, true);
-        sim.advance(UPGRADE_HOLD.as_millis() as u64);
-        sim.s.run_due(sim.now);
-        assert_eq!(sim.caps(), [1, 1]);
+        let after_two_holds = |estimate: u64| {
+            let mut sim = Sim::new(&[RATES, RATES]);
+            sim.estimate(estimate, true);
+            for _ in 0..2 {
+                sim.advance(UPGRADE_HOLD.as_millis() as u64);
+                sim.s.run_due(sim.now);
+                sim.commit();
+            }
+            sim.caps()
+        };
+        assert_eq!(after_two_holds(line - 1), [1, 0]);
+        assert_eq!(after_two_holds(line), [1, 1]);
     }
 
     #[test]

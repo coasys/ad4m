@@ -18,7 +18,7 @@ FlowReceipt
 ```
 
 1. **Mint**: run `fold_read_set` on this replica; refuse unless the derived state is terminal and not contested; refuse outputs that do not hash to the commitment every counted vote signed.
-2. **Verify**: re-verify every signature, rebuild role windows from the carried grant links, re-run the fold against the verifier's own flow definition, re-hash the outputs. The result is a `ReceiptVerdict`.
+2. **Verify**: read the signers' key logs, judge every carried link again ([Link verdicts](../../links/verdicts.md)), rebuild role windows from the carried grant links, re-run the fold against the verifier's own flow definition, re-hash the outputs. The result is a `ReceiptVerdict`.
 3. Voters bind outputs before they sign: each voter loads every named output through its class on its own replica and recomputes `outputs_hash` (`check_outputs_commitment`).
 4. **Consume** (`produced.rs`): an instance is a valid output of flow F when some receipt in the perspective verifies, names F and the instance, and (if asked) settled in state S. Three readers use this: the `producedByFlow` role gate (`grant.rs`), `perspective.flowValidOutputs`, and the model-query filter `where: { producedByFlow }`. `load_flow_receipts` has no count cap. It takes an index entry only when its target is `ad4m://flow/receipt/` plus 64 lowercase hex characters, a body under it parses within `MAX_RECEIPT_BYTES` (256 KiB), the body hashes to that URI, and it names the flow. It skips every other entry with a warning. A per-perspective `VerdictMemo` (LRU) keeps the verdicts of verified receipts by `(receipt URI, hash of the held flow definition)`, so a repeat read does not verify again.
 

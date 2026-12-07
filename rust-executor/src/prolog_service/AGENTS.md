@@ -35,8 +35,7 @@ the complete pool holds data, a query on a perspective above `FILTERING_THRESHOL
 filtered pool, and every other query to the complete pool.
 
 Fact generators live in `perspectives/sdna.rs` (`get_data_facts`, `get_sdna_facts`,
-`get_static_infrastructure_facts`) and `perspectives/shacl_to_prolog.rs` (SHACL →
-`subject_class/…` facts). Term → JSON marshalling is in `perspectives/utils.rs`
+`get_static_infrastructure_facts`). Term → JSON marshalling is in `perspectives/utils.rs`
 (moving here as `term_json.rs`).
 
 ## Rules

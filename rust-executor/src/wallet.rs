@@ -1,9 +1,9 @@
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use argon2::{self, Argon2};
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
 use did_key::{CoreSign, DIDCore, Ed25519KeyPair, KeyMaterial, PatchedKeyPair};
 use lazy_static::lazy_static;
 use once_cell::sync::OnceCell;
@@ -161,13 +161,13 @@ pub(crate) fn reencrypt_as_legacy(cipher: &str, passphrase: &str) -> String {
 /// reused a zero nonce.
 mod legacy {
     use super::B64;
+    use anyhow::anyhow;
+    use anyhow::Error as AnyError;
     use argon2::password_hash::Salt;
     use argon2::{Argon2, PasswordHasher};
     use base64::Engine;
     use crypto_box::aead::Aead;
     use crypto_box::{Nonce, PublicKey, SalsaBox, SecretKey};
-    use deno_core::anyhow::anyhow;
-    use deno_core::error::AnyError;
     use zeroize::Zeroizing;
 
     pub(super) fn slice_to_u8_array(slice: &[u8]) -> [u8; 32] {
@@ -326,27 +326,35 @@ impl Wallet {
             .as_ref()?
             .by_name
             .get(name)
+            .filter(|key| !key.secret.is_empty())
             .map(|key| key.secret.clone())
     }
 
     pub fn get_did_document(&self, name: &String) -> Option<did_key::Document> {
         self.keys.as_ref()?.by_name.get(name).map(|key| {
+            // A key whose secret was destroyed still has its public side and its document.
+            let secret = Some(&key.secret).filter(|secret| !secret.is_empty());
             let key = did_key::from_existing_key::<Ed25519KeyPair>(
                 &key.public.clone(),
-                Some(&key.secret.clone()),
+                secret.map(|s| s.as_slice()),
             );
             key.get_did_document(DID_DOCUMENT_CONFIG)
         })
     }
 
     pub fn sign(&self, name: &String, message: &[u8]) -> Option<Vec<u8>> {
-        self.keys.as_ref()?.by_name.get(name).map(|key| {
-            let key = did_key::from_existing_key::<Ed25519KeyPair>(
-                &key.public.clone(),
-                Some(&key.secret.clone()),
-            );
-            key.sign(message)
-        })
+        self.keys
+            .as_ref()?
+            .by_name
+            .get(name)
+            .filter(|key| !key.secret.is_empty())
+            .map(|key| {
+                let key = did_key::from_existing_key::<Ed25519KeyPair>(
+                    &key.public.clone(),
+                    Some(&key.secret.clone()),
+                );
+                key.sign(message)
+            })
     }
 
     pub fn lock(&mut self, passphrase: String) {
@@ -426,6 +434,28 @@ impl Wallet {
         keys.by_name.insert(retired_name.to_string(), key);
         Ok(())
     }
+
+    /// Deletes the secret of the key `name` and keeps its public key under that name, so what
+    /// the key signed still verifies and the key is still listed. Nothing can sign with it
+    /// again, and the next [`Wallet::lock`] or [`Wallet::export`] writes the keystore without
+    /// the secret. Idempotent.
+    pub fn destroy_secret(&mut self, name: &str) -> Result<(), AnyError> {
+        let keys = self
+            .keys
+            .as_mut()
+            .ok_or_else(|| anyhow!("wallet is locked"))?;
+        let key = keys
+            .by_name
+            .get_mut(name)
+            .ok_or_else(|| anyhow!("no key named {}", name))?;
+        // Overwritten before it is dropped: a plain `clear` would leave the bytes in the
+        // allocation.
+        for byte in key.secret.iter_mut() {
+            *byte = 0;
+        }
+        key.secret = Vec::new();
+        Ok(())
+    }
 }
 
 // ── Key name constants ─────────────────────────────────────────────────────
@@ -436,6 +466,19 @@ pub const KEY_NAME_MAIN: &str = "main";
 pub const KEY_NAME_PLATFORM: &str = "platform";
 
 // ── WalletBackend trait ─────────────────────────────────────────────────────
+
+/// Every address [`WalletBackend::open_sealed`] was asked to open, by any wallet: a test shows
+/// with it that an inbox the executor must not open never was.
+#[cfg(test)]
+pub(crate) static OPENED_FOR_TEST: Mutex<Vec<ad4m_identity_core::inbox::InboxAddress>> =
+    Mutex::new(Vec::new());
+
+/// [`WalletBackend::open_sealed`] or [`WalletBackend::unwrap_record_key`] could not read the
+/// key (the wallet is locked, or holds no such secret). It says nothing about the sealed text,
+/// which may open later.
+#[derive(Debug, thiserror::Error)]
+#[error("{0} key not found")]
+pub struct KeyUnavailable(pub String);
 
 /// Abstracts key operations so different wallet implementations can coexist.
 /// `Send + Sync` required — accessed from multiple Deno worker threads.
@@ -533,6 +576,65 @@ pub trait WalletBackend: Send + Sync {
     fn retire_key(&self, _name: &str, _retired_name: &str) -> Result<(), AnyError> {
         Err(anyhow!("this wallet backend cannot rename keys"))
     }
+
+    /// Opens a device-inbox message sealed for `address` to the X25519 `enc` key of the key
+    /// `name` (the key `did_key` derives from the Ed25519 key, no second secret). `r` is the
+    /// device string's `r` for a pre-join address (it enters the seal's `info`), `None` for a
+    /// joined one. The secret and its X25519 form stay inside this call and are wiped; only the
+    /// payload leaves, and the caller wipes a secret it carries.
+    fn open_sealed(
+        &self,
+        name: &str,
+        address: &ad4m_identity_core::inbox::InboxAddress,
+        r: Option<&str>,
+        sealed: &str,
+    ) -> Result<ad4m_identity_core::inbox::InboxPayload, AnyError> {
+        #[cfg(test)]
+        OPENED_FOR_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(address.clone());
+        let enc = enc_secret_of(self.get_secret_key(name), name)?;
+        ad4m_identity_core::inbox::open(&enc, address, r, sealed).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Opens the private record's key that `wrapped` (one entry of a record of identity
+    /// `scid`) seals to the X25519 `enc` key of the key `name`. As in [`Self::open_sealed`],
+    /// the secret and its X25519 form stay inside this call and are wiped.
+    fn unwrap_record_key(
+        &self,
+        name: &str,
+        scid: &str,
+        wrapped: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, AnyError> {
+        let enc = enc_secret_of(self.get_secret_key(name), name)?;
+        ad4m_identity_core::record::unwrap_key(wrapped, scid, &enc).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Deletes the secret of the key `name` and keeps its public key under that name (a key
+    /// that signed links and must never sign again: `identity.unlinkSelf`). The keystore the
+    /// next save writes no longer holds the secret. Shared mode keeps keys server-side and
+    /// cannot.
+    fn destroy_secret(&self, _name: &str) -> Result<(), AnyError> {
+        Err(anyhow!("this wallet backend cannot delete a key's secret"))
+    }
+}
+
+/// The X25519 `enc` secret of the wallet key `name`, whose secret is `secret`: the form
+/// `did_key` derives from its Ed25519 key. The secret and the seed are wiped here.
+fn enc_secret_of(
+    secret: Option<Vec<u8>>,
+    name: &str,
+) -> Result<ad4m_identity_core::X25519Secret, AnyError> {
+    let secret = Zeroizing::new(secret.ok_or_else(|| KeyUnavailable(name.to_string()))?);
+    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+        secret
+            .get(..32)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| anyhow!("the {name} key is not an Ed25519 secret"))?,
+    );
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    Ok(ad4m_identity_core::x25519_secret_of_ed25519(&key))
 }
 
 // ── Global accessor ─────────────────────────────────────────────────────────
@@ -712,19 +814,26 @@ impl WalletBackend for LocalWallet {
         let mut wallet = self.inner.lock().expect("wallet lock");
         wallet.retire_key(name, retired_name)
     }
+
+    fn destroy_secret(&self, name: &str) -> Result<(), AnyError> {
+        let mut wallet = self.inner.lock().expect("wallet lock");
+        wallet.destroy_secret(name)
+    }
 }
 
 // ── SharedWallet ────────────────────────────────────────────────────────────
 
 /// Cached key material fetched from the external wallet service.
+#[cfg(not(target_arch = "wasm32"))]
 struct CachedKey {
     secret: Vec<u8>,
     public: Vec<u8>,
-    fetched_at: std::time::Instant,
+    fetched_at: crate::rt::time::Instant,
 }
 
 /// TTL for cached key material (30 seconds).
 /// Kept short to limit JWT-verification asymmetry during key rotation.
+#[cfg(not(target_arch = "wasm32"))]
 const SHARED_WALLET_CACHE_TTL_SECS: u64 = 30;
 
 /// Wallet backend that delegates key operations to an external HTTP service.
@@ -734,6 +843,7 @@ const SHARED_WALLET_CACHE_TTL_SECS: u64 = 30;
 /// Key material fetched over HTTP gets cached in-process with a 30-second TTL.
 /// Signing always happens locally — the secret key bytes come over the wire
 /// but the actual Ed25519 sign operation runs in this process.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct SharedWallet {
     base_url: String,
     token: String,
@@ -741,6 +851,7 @@ pub struct SharedWallet {
     cache: RwLock<std::collections::HashMap<String, CachedKey>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SharedWallet {
     pub fn new(base_url: String, token: String) -> Self {
         SharedWallet {
@@ -787,7 +898,7 @@ impl SharedWallet {
                 CachedKey {
                     secret: secret.clone(),
                     public: public.clone(),
-                    fetched_at: std::time::Instant::now(),
+                    fetched_at: crate::rt::time::Instant::now(),
                 },
             );
         }
@@ -810,6 +921,7 @@ impl SharedWallet {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WalletBackend for SharedWallet {
     fn generate_keypair(&self, name: &str) -> Result<(), AnyError> {
         let url = format!("{}/keys/{}", self.base_url, urlencoding::encode(name));
@@ -928,6 +1040,41 @@ impl WalletBackend for SharedWallet {
 mod tests {
     //Test the encryption and decryption of a string
     use super::*;
+
+    /// A key whose secret was destroyed keeps its public side, and the keystore a save writes
+    /// and a restart reads holds no secret of it: nothing can sign with it again.
+    #[test]
+    fn a_destroyed_secret_is_gone_from_memory_and_from_the_keystore() {
+        let mut wallet = Wallet::new();
+        wallet.generate_keypair("dead".into());
+        wallet.generate_keypair("live".into());
+        let public = wallet.get_public_key(&"dead".to_string()).unwrap();
+        let live_secret = wallet.get_secret_key(&"live".to_string()).unwrap();
+        let id = wallet.get_did_document(&"dead".to_string()).unwrap().id;
+
+        wallet.destroy_secret("dead").unwrap();
+        wallet.destroy_secret("dead").unwrap();
+        assert!(wallet.destroy_secret("missing").is_err());
+
+        let mut restarted = Wallet::new();
+        restarted.load(wallet.export("pw".into()));
+        restarted.unlock("pw".into()).unwrap();
+        for wallet in [&wallet, &restarted] {
+            assert_eq!(wallet.get_secret_key(&"dead".to_string()), None);
+            assert_eq!(wallet.sign(&"dead".to_string(), b"a link"), None);
+            assert_eq!(
+                wallet.get_public_key(&"dead".to_string()),
+                Some(public.clone())
+            );
+            assert_eq!(wallet.get_did_document(&"dead".to_string()).unwrap().id, id);
+            assert_eq!(wallet.list_key_names(), vec!["dead", "live"]);
+            assert_eq!(
+                wallet.get_secret_key(&"live".to_string()),
+                Some(live_secret.clone())
+            );
+            assert!(wallet.sign(&"live".to_string(), b"a link").is_some());
+        }
+    }
 
     #[test]
     fn test_slice_to_u8_array() {
