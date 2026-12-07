@@ -935,15 +935,6 @@ impl CascadeManager {
             .map(|(k, _)| k.clone())
             .collect()
     }
-
-    /// Like [`Self::established_pipes`], with the local pipe participant.
-    pub fn established_pipe_participants(&self) -> Vec<(String, String, ParticipantId)> {
-        self.pipes
-            .iter()
-            .filter(|(_, p)| p.established)
-            .map(|((room, did), p)| (room.clone(), did.clone(), p.participant_id.clone()))
-            .collect()
-    }
 }
 
 #[cfg(test)]

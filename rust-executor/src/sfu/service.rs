@@ -1969,37 +1969,6 @@ impl SfuService {
         mgr.established_pipes()
     }
 
-    /// Signalled pipes as `(room_id, remote_did, connected)`. `connected`
-    /// is true once the pipe transport is usable (ICE up or the control
-    /// channel open). A pipe is signalled as soon as the offer/answer
-    /// exchange is done, before any media can cross it.
-    pub async fn cascade_pipes_with_state(&self) -> Vec<(String, String, bool)> {
-        let pipes = self
-            .cascade_manager
-            .read()
-            .await
-            .established_pipe_participants();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let connected = if self
-            .server
-            .command_tx
-            .send(SfuCommand::GetConnectedPipes { reply: tx })
-            .await
-            .is_ok()
-        {
-            rx.await.unwrap_or_default()
-        } else {
-            Default::default()
-        };
-        pipes
-            .into_iter()
-            .map(|(room, did, pid)| {
-                let up = connected.contains(&pid);
-                (room, did, up)
-            })
-            .collect()
-    }
-
     /// Query the quality preferences map from the SFU event loop.
     /// Returns `(participant_id_string, preference)` pairs.  Used by
     /// wind tunnel tests to verify cascade quality preference propagation.
