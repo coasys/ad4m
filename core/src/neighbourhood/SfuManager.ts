@@ -964,6 +964,11 @@ export class SfuManager {
      * and no reports — the call is rebuilt, and that rebuild is one of
      * `rebuilds`: a stall no rebuild cures ends with the rebuild budget.
      *
+     * While `pc` may not be read (`mayWatchReceiving`), both windows are
+     * dropped but the last read is kept: the first read after the pause is
+     * compared with it, so media or a report that arrived meanwhile ends the
+     * stall.
+     *
      * The interval lives as long as `pc` is the call's: a leave, a
      * replacement, a rebuild or `pc` closing stops it.
      */
@@ -988,7 +993,7 @@ export class SfuManager {
             }
             if (sampling) return
             if (!this.mayWatchReceiving(pc)) {
-                rtp = reports = last = null
+                rtp = reports = null
                 return
             }
             sampling = true
@@ -1001,7 +1006,7 @@ export class SfuManager {
                 sampling = false
             }
             if (this.receiveWatch !== watch || !this.mayWatchReceiving(pc)) {
-                rtp = reports = last = null
+                rtp = reports = null
                 return
             }
             const now = Date.now()

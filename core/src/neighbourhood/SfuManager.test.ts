@@ -4085,6 +4085,28 @@ describe("the receive-stall watchdog", () => {
         expect(api.sfuCallLeave).not.toHaveBeenCalled()
     })
 
+    test("media that came back during a pause clears the stall", async () => {
+        const { api, pc } = await flowingCall()
+        cutOff(pc)
+        await jest.advanceTimersByTimeAsync(7_000)
+        expect(api.sfuCallRestartIce).toHaveBeenCalledTimes(1)
+
+        // The watchdog does not read a connection that is not `connected`: media and
+        // reports arrive meanwhile (a read of the fake's stats moves its counters),
+        // and stop again before it is back.
+        pc.connectionState = "connecting"
+        await jest.advanceTimersByTimeAsync(2_000)
+        pc.flow = { inbound: true, outbound: true, video: true, feedback: true }
+        await pc.getStats()
+        cutOff(pc)
+        pc.connectionState = "connected"
+        await jest.advanceTimersByTimeAsync(7_000)
+
+        expect(api.sfuCallLeave).not.toHaveBeenCalled()
+        expect(api.sfuCallJoin).toHaveBeenCalledTimes(1)
+        expect(api.sfuCallRestartIce).toHaveBeenCalledTimes(2)
+    })
+
     test("media from the old path does not end the restart a network change put in the stall restart's place", async () => {
         const { api, pc } = await flowingCall()
         cutOff(pc)
