@@ -444,6 +444,18 @@ async fn run_recheck(
     // A lag recovery's sweep of the links stored with a person failed somewhere: run again on
     // the next tick.
     let mut logged_failed = false;
+    // A persisted link verdict is not final for a listed signer: its log may have moved
+    // while the web executor was off, and `load_held` reads only what the cache already
+    // holds. One sweep of the links stored with a person refreshes each one's log — every
+    // log is past `ADMIT_FRESHNESS` at start — and re-judges their links, so a revocation
+    // or expiry that landed while away is caught. Native's service refreshes the logs it
+    // watches all the time; the tab refreshes them here, retried on the next tick when it
+    // fails, as the lag path's sweep is.
+    #[cfg(target_arch = "wasm32")]
+    {
+        logged_failed =
+            !crate::perspectives::recheck_links(&crate::perspectives::Recheck::Logged).await;
+    }
     loop {
         tokio::select! {
             change = changes.recv() => {

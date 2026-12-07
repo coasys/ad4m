@@ -281,6 +281,9 @@ export function serveCore(
       }
       phaseStartedAt = { phase: update.phase, at: now }
     }
+    // A phase's own free-form line (a restore's split: rows, rebuild, the proofs it
+    // verified) — logged as sent, since `phase` repeats across updates.
+    if (update.detail) console.log(`[ad4m boot] ${update.detail}`)
     port.post({ op: 'progress', progress: update })
   }
 

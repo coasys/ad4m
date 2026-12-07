@@ -26,20 +26,31 @@
 
 /**
  * Where boot stands: `phase` walks wasm -> files -> storage -> boot -> ready, then
- * `languages` — one update per language install, `status` 'installing' | 'loaded' |
+ * `perspective <name>` — one update per stored perspective while its links restore —
+ * then `languages` — one update per language install, `status` 'installing' | 'loaded' |
  * 'failed', the address in `language`, and for a language the seed's plan names the
  * `index`/`total` ("n of m") — until `done`. `pending` lists the addresses still
- * installing; `error` carries a failed step's reason. The same payload is the
+ * installing; `error` carries a failed step's reason; `detail` a free-form line the
+ * worker logs (`[ad4m boot] …`) — the split a restore measured. The same payload is the
  * `boot-progress` RPC event (core's generated `BootProgressEvent`).
  */
 export interface BootProgress {
-  phase: 'wasm' | 'files' | 'storage' | 'boot' | 'ready' | 'languages' | 'done'
+  phase:
+    | 'wasm'
+    | 'files'
+    | 'storage'
+    | 'boot'
+    | 'ready'
+    | 'languages'
+    | 'done'
+    | `perspective ${string}`
   language?: string
   status?: 'installing' | 'loaded' | 'failed'
   index?: number
   total?: number
   pending?: string[]
   error?: string
+  detail?: string
 }
 
 export type ToWorker =

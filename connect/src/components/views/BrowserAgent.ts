@@ -61,6 +61,8 @@ export class BrowserAgent extends LitElement {
     const name = (address: string) =>
       address.length > 14 ? `…${address.slice(-8)}` : address;
     const plan = p.total ? ` (${p.index ?? "?"} of ${p.total})` : "";
+    if (p.phase.startsWith("perspective "))
+      return `Restoring ${p.phase.slice(12)}…`;
     switch (p.phase) {
       case "download": return p.status === "cached" ? "Loading the cached executor…" : "Downloading the executor…";
       case "verify": return "Verifying the executor…";

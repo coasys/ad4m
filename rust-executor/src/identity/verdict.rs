@@ -116,7 +116,36 @@ impl LinkVerdict {
                 .map(LinkVerdict::Invalid),
         }
     }
+
+    /// The verdict with the judge's version, `<stored>@<VERIFIER_VERSION>`: what the link rows
+    /// persist (`perspectives/link_rows.rs`), so a reload can tell whether a stored verdict is
+    /// this judge's own or one a rebuild must decide again.
+    pub fn versioned(&self) -> String {
+        format!("{}@{}", self.stored(), VERIFIER_VERSION)
+    }
+
+    /// The verdict a link row persisted, or `None` when it must be judged again: no stored
+    /// verdict, an older [`VERIFIER_VERSION`], or a stored form [`LinkVerdict::from_stored`]
+    /// rejects.
+    pub fn from_versioned(s: Option<&str>) -> Option<LinkVerdict> {
+        let (stored, version) = s?.rsplit_once('@')?;
+        if version.parse::<u32>().ok() != Some(VERIFIER_VERSION) {
+            return None;
+        }
+        LinkVerdict::from_stored(stored)
+    }
 }
+
+/// The version of the judge a persisted verdict carries (`versioned`): `1` since verdicts
+/// were persisted with the link rows; `2` since the web executor's judge reads the signer's
+/// real key log through the agent language — a `1` verdict was judged with `SignerLog`
+/// always `Unknown` and is decided again on the next load.
+///
+/// The web executor keeps the store's `ad4m:linkVerdict` with each link row it mirrors to
+/// SQLite, so a restart reloads the store without re-judging every proof. A row whose
+/// verdict another version wrote is judged once more on load and re-persisted; changing how
+/// [`judge`] decides means bumping this number.
+pub const VERIFIER_VERSION: u32 = 2;
 
 /// What the signer's log says, as the key map holds it.
 #[derive(Clone, Copy, Debug)]
@@ -612,6 +641,25 @@ mod tests {
         }
         assert_eq!(LinkVerdict::from_stored("true"), None);
         assert_eq!(LinkVerdict::from_stored("invalid:other"), None);
+    }
+
+    /// A link row's verdict is trusted only at the version of the judge that wrote it:
+    /// a missing verdict, another version's, or a stored form `from_stored` rejects is
+    /// judged again on reload.
+    #[test]
+    fn a_versioned_verdict_reads_back_only_at_its_own_version() {
+        for v in [
+            LinkVerdict::Valid,
+            LinkVerdict::CantCheck,
+            LinkVerdict::Flagged,
+            LinkVerdict::Invalid(InvalidReason::BadSignature),
+        ] {
+            assert_eq!(LinkVerdict::from_versioned(Some(&v.versioned())), Some(v));
+        }
+        assert_eq!(LinkVerdict::from_versioned(None), None);
+        assert_eq!(LinkVerdict::from_versioned(Some("valid")), None);
+        assert_eq!(LinkVerdict::from_versioned(Some("valid@0")), None);
+        assert_eq!(LinkVerdict::from_versioned(Some("bogus@1")), None);
     }
 
     #[test]
