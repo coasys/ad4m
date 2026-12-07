@@ -1142,7 +1142,7 @@ jobs:
               cargo test --release -p identity-store
           no_output_timeout: 30m
       - run:
-          # ad4m-hash-chain on wasm32 under Node: the shared vectors, the RFC 8785 data, the
+          # ad4m-hash-chain and the web executor on wasm32 under Node. hash-chain: the shared vectors, the RFC 8785 data, the
           # text checks and the wasm-bindgen exports. The test runner must be the locked
           # wasm-bindgen version; it is installed once into the (persistent) target dir.
           # with-release-root mounts release-units/target over this workdir's target when
@@ -1162,6 +1162,9 @@ jobs:
             CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
               bash .circleci/scripts/with-release-root.sh \
               cargo test -p ad4m-hash-chain --target wasm32-unknown-unknown --features wasm
+            # The web executor's own tests (link verdicts, JWT, probes) through boot and dispatch.
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
+              cargo test -p web-executor-link-test --target wasm32-unknown-unknown
           no_output_timeout: 30m
       - run:
           # ad4m-literal (moved out of ad4m-client, which re-exports it): its tests, and the
@@ -1847,7 +1850,9 @@ jobs:
           command: |
             start=$(date +%s%3N)
             status=0
-            (cd ./tests/js && pnpm run test-sfu) || status=$?
+            # SFU_KEEP_LOGS keeps every scenario's run directory when it passes
+            # (the harness removes it otherwise), so the step below can store T21's.
+            (cd ./tests/js && SFU_KEEP_LOGS=1 pnpm run test-sfu) || status=$?
             jq -n --argjson ms "$(( $(date +%s%3N) - start ))" \
               '{metrics: [{metric: "sfu.suite.duration_ms", value: $ms, unit: "ms", better: "lower"}]}' \
               > "$PERF_RESULTS_DIR/sfu-suite.json"
@@ -1861,10 +1866,32 @@ jobs:
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
             cp -r /tmp/ad4m-sfu-test-* "$TEST_ARTIFACTS/" 2>/dev/null || true
+      - run:
+          # T21's executor logs show how long the cascade pipe took to connect,
+          # also on a pass (a slow pass is the signal). T21 writes
+          # executor-node1.log and executor-node2.log into its run directory.
+          # Only those directories, to keep the artifact small, outside
+          # test-artifacts: the on_fail upload of test-artifacts already holds
+          # every run directory, and perf_finish stores test-artifacts/perf.
+          name: Collect T21 logs
+          when: always
+          command: |
+            mkdir -p /tmp/sfu-t21-logs
+            cp -r /tmp/ad4m-sfu-test-t21-* /tmp/sfu-t21-logs/ 2>/dev/null || true
       - store_artifacts:
           when: on_fail
           path: test-artifacts
           destination: sfu-test-logs
+      - store_artifacts:
+          when: always
+          path: /tmp/sfu-t21-logs
+          destination: sfu-t21-logs
+      - run:
+          # SFU_KEEP_LOGS leaves every scenario's run directory behind; clear them
+          # once the artifacts are stored.
+          name: Remove SFU run directories
+          when: always
+          command: rm -rf /tmp/ad4m-sfu-test-* /tmp/sfu-t21-logs
 
   # Agent harness scenarios (tests/agent-harness): A2 provision & connect, A4
   # waker and A5 mocked A/V loop, each route in its own Docker pod (executor +
