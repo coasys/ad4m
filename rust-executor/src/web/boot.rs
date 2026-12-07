@@ -118,17 +118,18 @@ fn error_frame(id: &Value, code: u16, message: &str) -> String {
     json!({ "id": id, "error": { "code": code, "message": message } }).to_string()
 }
 
-/// Calls `callback` with every event the executor publishes, as the socket's event frame
-/// (`{"type": <event>, ...payload}`), from now until the Worker ends. Every event: the
+/// Calls `callback` with each event this listener receives, as the socket's event frame
+/// (`{"type": <event>, ...payload}`), from now until the Worker ends. Unfiltered: the
 /// per-session filter (`events.watch`, audiences, live queries of one connection) is the
-/// transport's (S10).
+/// transport's (S10). Not every published event: a listener that lags behind the broadcast
+/// channel loses events, which are logged, not delivered.
 pub fn on_event(callback: impl Fn(String) + 'static) {
     let mut events = crate::pubsub::get_global_pubsub_sync().subscribe_events();
     wasm_bindgen_futures::spawn_local(async move {
         use tokio::sync::broadcast::error::RecvError;
         loop {
             match events.recv().await {
-                Ok(event) => callback(event_frame(&event)),
+                Ok(event) => callback(crate::api::events_ws::wire_message(&event)),
                 Err(RecvError::Lagged(missed)) => {
                     log::warn!("on_event: {missed} events dropped, the listener was too slow")
                 }
@@ -136,17 +137,4 @@ pub fn on_event(callback: impl Fn(String) + 'static) {
             }
         }
     });
-}
-
-fn event_frame(event: &crate::events::Event) -> String {
-    let mut frame = match &event.payload {
-        Value::Object(fields) => fields.clone(),
-        other => {
-            let mut fields = serde_json::Map::new();
-            fields.insert("payload".to_string(), other.clone());
-            fields
-        }
-    };
-    frame.insert("type".to_string(), json!(event.topic.as_str()));
-    Value::Object(frame).to_string()
 }
