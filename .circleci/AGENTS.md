@@ -64,7 +64,9 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   compile-only stubs and no stamp (`.circleci/scripts/clippy-snapshot.sh`).
   `dapp/dist` is created only when it is absent. The release tests that used
   to run in this job are `rust-crate-tests`.
-- `rust-crate-tests` (after `build`, beside `rust-tests`) runs the release
+- `rust-crate-tests` (after `build`, beside `rust-tests`, on
+  `coasys/marvin-host`: it restores the stash `build` wrote on that host, and
+  its mounts need root) runs the release
   tests of the cli, the identity crates and ad4m-literal, and the wasm32
   checks. ad4m-ldk is its own workspace and runs on the test profile
   (`cd ad4m-ldk/rust && cargo test`), not `--release`. The job restores the

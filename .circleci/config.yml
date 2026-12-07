@@ -1088,8 +1088,10 @@ jobs:
   # the restored units makes this job the short one.
   #
   # `draft_gate`, not `heavy_gate`: these tests ran for every non-draft PR,
-  # including one whose base is not dev. The resource class is coasys/marvin
-  # because a miss still compiles.
+  # including one whose base is not dev. The resource class is
+  # coasys/marvin-host, the host that ran `build`: the job restores the stash
+  # `build` wrote to that host's CI_ARTIFACT_DIR, and `with-release-root.sh`
+  # needs root for its mounts. A miss still compiles.
   #
   # The units restored are the ones `build`'s `cargo build --release` produced
   # (default features on ad4m-executor: identity-core with `build` only), plus
@@ -1109,7 +1111,7 @@ jobs:
   # `--release`: that directory is its own workspace.
   rust-crate-tests:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: coasys/marvin-host
     steps:
       - fix_workdir
       - checkout
