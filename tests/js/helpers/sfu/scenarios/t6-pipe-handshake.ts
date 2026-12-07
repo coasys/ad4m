@@ -220,6 +220,10 @@ export const t6PipeHandshake: Scenario = {
       }
       await disconnectClusterPeers(sessions);
 
+      console.log(
+        `[t6] pipes=${JSON.stringify(perNodePipeCounts)} handshake ${pipeWaitMs} ms, ` +
+          `media on every peer after ${mediaWaitMs} ms, downloads=${JSON.stringify(downloads)}`,
+      );
       const endTime = Date.now();
       return {
         scenario: "t6-pipe-handshake",

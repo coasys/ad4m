@@ -558,7 +558,7 @@ export async function runColocatedCall(config: T21Config): Promise<ScenarioResul
     samples,
     summary: passed
       ? `co-located pair found each other in ${metrics["colocated_roster_ms"]} ms with audio both ways, leave seen in ${metrics["leave_ms"]} ms; ` +
-        `mixed trio in ${metrics["mixed_roster_ms"]} ms with audio on every pair`
+        `mixed trio in ${metrics["mixed_roster_ms"]} ms with audio on every pair in ${metrics["mixed_audio_ms"]} ms`
       : `FAILED: ${failures.join("; ")} — ${JSON.stringify(metrics)}`,
   };
 }
