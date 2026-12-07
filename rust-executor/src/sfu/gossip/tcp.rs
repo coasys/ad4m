@@ -26,16 +26,19 @@
 //! startup.  The transport doesn't try to maintain global mesh
 //! topology.
 //!
-//! Every configured peer has one outbound queue. A directed message
-//! (pipe offer, answer, quality preference) waits in that queue until a
-//! connection to the peer exists, so a send before the peer listens, or
-//! during a reconnect, is delivered on connect. The queue is bounded
-//! ([`PEER_QUEUE_CAP`]) and an entry expires after [`PEER_QUEUE_TTL`];
-//! both drops log a warning. A broadcast (Announce) goes only to peers
-//! that are connected now: the heartbeat repeats it.
+//! Every configured peer has one outbound mpsc channel, created at start
+//! and kept across reconnects. A directed message (pipe offer, answer,
+//! quality preference) waits in it until a connection to the peer exists,
+//! so a send before the peer listens, or during a reconnect, is delivered
+//! on connect. The channel is bounded ([`PEER_QUEUE_CAP`]; on overflow
+//! the new message is dropped) and a message older than
+//! [`PEER_QUEUE_TTL`] is dropped when the writer receives it; both drops
+//! log a warning. A broadcast (Announce) goes only to peers that are
+//! connected now: the heartbeat repeats it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -43,7 +46,7 @@ use async_trait::async_trait;
 use log::{debug, info, warn};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
@@ -59,89 +62,73 @@ pub struct GossipPeer {
     pub addr: SocketAddr,
 }
 
-/// Most messages one peer's outbound queue holds. On overflow the oldest
+/// Most messages one peer's outbound channel holds. On overflow the new
 /// message is dropped with a warning.
 pub const PEER_QUEUE_CAP: usize = 256;
 
-/// How long a queued message stays deliverable. A pipe offer older than
-/// this is answered by the offer resend anyway.
+/// How long a queued message stays deliverable. `apply_pipe_renegotiation_offer`
+/// applies a pipe offer with no age check, so an old one must not arrive
+/// late; the offer resend covers what expires.
 pub const PEER_QUEUE_TTL: Duration = Duration::from_secs(30);
 
-/// One peer's outbound queue. The writer task of the peer pops it while a
-/// connection exists; `send` pushes and wakes the writer.
-#[derive(Default)]
-struct PeerQueue {
-    connected: bool,
-    items: VecDeque<(Instant, CascadeSignal)>,
-}
+type Queued = (Instant, CascadeSignal);
 
+/// One peer's outbound side. `connect_loop` owns the receiver.
 struct PeerOutbound {
-    queue: StdMutex<PeerQueue>,
-    wake: Notify,
+    tx: mpsc::Sender<Queued>,
+    connected: AtomicBool,
 }
 
 impl PeerOutbound {
-    fn new() -> Self {
-        Self {
-            queue: StdMutex::new(PeerQueue::default()),
-            wake: Notify::new(),
-        }
+    fn new() -> (Self, mpsc::Receiver<Queued>) {
+        let (tx, rx) = mpsc::channel(PEER_QUEUE_CAP);
+        (
+            Self {
+                tx,
+                connected: AtomicBool::new(false),
+            },
+            rx,
+        )
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, PeerQueue> {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Queue `signal`. A broadcast is queued only while connected.
+    /// Queue `signal`. A broadcast is skipped while the peer is disconnected.
     fn push(&self, local: &str, did: &str, signal: CascadeSignal, broadcast: bool) {
-        {
-            let mut q = self.lock();
-            if broadcast && !q.connected {
-                return;
-            }
-            if q.items.len() >= PEER_QUEUE_CAP {
-                if let Some((_, dropped)) = q.items.pop_front() {
-                    warn!(
-                        "TcpGossip[{}] queue to {} full ({} messages): dropped oldest {}",
-                        local,
-                        did,
-                        PEER_QUEUE_CAP,
-                        dropped.variant_name()
-                    );
-                }
-            }
-            q.items.push_back((Instant::now(), signal));
+        if broadcast && !self.connected.load(Ordering::Acquire) {
+            return;
         }
-        self.wake.notify_one();
-    }
-
-    /// The next deliverable message; expired ones are dropped with a warning.
-    fn pop(&self, did: &str) -> Option<CascadeSignal> {
-        let mut q = self.lock();
-        while let Some((at, signal)) = q.items.pop_front() {
-            if at.elapsed() <= PEER_QUEUE_TTL {
-                return Some(signal);
-            }
-            warn!(
-                "TcpGossip: {} to {} expired after {:?} without a connection",
-                signal.variant_name(),
-                did,
-                PEER_QUEUE_TTL
-            );
+        let variant = signal.variant_name();
+        match self.tx.try_send((Instant::now(), signal)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => warn!(
+                "TcpGossip[{}] queue to {} full ({} messages): dropped {}",
+                local, did, PEER_QUEUE_CAP, variant
+            ),
+            Err(mpsc::error::TrySendError::Closed(_)) => warn!(
+                "TcpGossip[{}] writer for {} is gone: dropped {}",
+                local, did, variant
+            ),
         }
-        None
-    }
-
-    fn requeue_front(&self, signal: CascadeSignal) {
-        self.lock().items.push_front((Instant::now(), signal));
-    }
-
-    fn set_connected(&self, connected: bool) {
-        self.lock().connected = connected;
     }
 }
 
-/// Peer DID → outbound queue. Fixed at start: the peer set is static.
+/// The next message from `rx` that is not older than [`PEER_QUEUE_TTL`];
+/// expired ones are dropped with a warning. `None` once the channel closes.
+async fn recv_fresh(rx: &mut mpsc::Receiver<Queued>, did: &str) -> Option<CascadeSignal> {
+    while let Some((at, signal)) = rx.recv().await {
+        if at.elapsed() <= PEER_QUEUE_TTL {
+            return Some(signal);
+        }
+        warn!(
+            "TcpGossip: {} to {} expired after {:?} without a connection",
+            signal.variant_name(),
+            did,
+            PEER_QUEUE_TTL
+        );
+    }
+    None
+}
+
+/// Peer DID → outbound side. Fixed at start: the peer set is static.
 type OutboundMap = Arc<HashMap<String, Arc<PeerOutbound>>>;
 
 pub struct TcpGossip {
@@ -176,13 +163,14 @@ impl TcpGossip {
         info!("TcpGossip[{}] listening on {}", local_did, actual_bind);
 
         let (inbound_tx, inbound_rx) = mpsc::channel::<CascadeSignal>(256);
-        let outbound: OutboundMap = Arc::new(
-            peers
-                .iter()
-                .filter(|p| p.did != local_did)
-                .map(|p| (p.did.clone(), Arc::new(PeerOutbound::new())))
-                .collect(),
-        );
+        let mut receivers: HashMap<String, mpsc::Receiver<Queued>> = HashMap::new();
+        let mut map: HashMap<String, Arc<PeerOutbound>> = HashMap::new();
+        for p in peers.iter().filter(|p| p.did != local_did) {
+            let (out, rx) = PeerOutbound::new();
+            map.insert(p.did.clone(), Arc::new(out));
+            receivers.insert(p.did.clone(), rx);
+        }
+        let outbound: OutboundMap = Arc::new(map);
 
         let mut tasks: Vec<JoinHandle<()>> = Vec::new();
 
@@ -231,13 +219,14 @@ impl TcpGossip {
             if peer.did == local_did {
                 continue;
             }
-            let Some(queue) = outbound.get(&peer.did).cloned() else {
+            let (Some(out), Some(rx)) = (outbound.get(&peer.did).cloned(), receivers.remove(&peer.did))
+            else {
                 continue;
             };
             let did = peer.did.clone();
             let addr = peer.addr;
             tasks.push(tokio::spawn(async move {
-                connect_loop(did, addr, queue).await;
+                connect_loop(did, addr, out, rx).await;
             }));
         }
 
@@ -387,18 +376,23 @@ async fn reader_loop(
 }
 
 /// Connector: retry-forever loop that keeps an outbound connection to
-/// one peer. While connected it writes the peer's queue to the socket; a
-/// message whose write fails goes back to the front of the queue for the
-/// next connection.
-async fn connect_loop(did: String, addr: SocketAddr, queue: Arc<PeerOutbound>) {
+/// one peer. It owns the peer's receiver across reconnects, so messages
+/// sent while disconnected are written once a connection exists. A
+/// message whose write fails is lost with the dead connection; the pipe
+/// offer resend covers that.
+async fn connect_loop(
+    did: String,
+    addr: SocketAddr,
+    out: Arc<PeerOutbound>,
+    mut rx: mpsc::Receiver<Queued>,
+) {
     loop {
         if let Ok(mut socket) = TcpStream::connect(addr).await {
             debug!("TcpGossip connected to {} @ {}", did, addr);
-            queue.set_connected(true);
+            out.connected.store(true, Ordering::Release);
             loop {
-                let Some(signal) = queue.pop(&did) else {
-                    queue.wake.notified().await;
-                    continue;
+                let Some(signal) = recv_fresh(&mut rx, &did).await else {
+                    return; // TcpGossip dropped
                 };
                 let mut bytes = match serde_json::to_vec(&signal) {
                     Ok(b) => b,
@@ -409,12 +403,16 @@ async fn connect_loop(did: String, addr: SocketAddr, queue: Arc<PeerOutbound>) {
                 };
                 bytes.push(b'\n');
                 if let Err(e) = socket.write_all(&bytes).await {
-                    debug!("TcpGossip write to {} failed: {}", did, e);
-                    queue.requeue_front(signal);
+                    warn!(
+                        "TcpGossip write of {} to {} failed: {}",
+                        signal.variant_name(),
+                        did,
+                        e
+                    );
                     break;
                 }
             }
-            queue.set_connected(false);
+            out.connected.store(false, Ordering::Release);
         }
         // Peer not up yet, or the connection broke: try again shortly.
         sleep(Duration::from_millis(500)).await;
@@ -554,31 +552,50 @@ mod tests {
         assert!(matches!(got, CascadeSignal::PipeAnswer { ref from_did, .. } if from_did == "did:a"));
     }
 
-    #[test]
-    fn a_full_queue_drops_the_oldest_and_keeps_the_newest() {
-        let q = PeerOutbound::new();
-        for i in 0..PEER_QUEUE_CAP + 3 {
-            q.push(
-                "did:a",
-                "did:b",
-                CascadeSignal::Leave {
-                    did: "did:a".into(),
-                    room_id: format!("r{i}"),
-                },
-                false,
-            );
+    fn leave(room: String) -> CascadeSignal {
+        CascadeSignal::Leave {
+            did: "did:a".into(),
+            room_id: room,
         }
-        assert_eq!(q.lock().items.len(), PEER_QUEUE_CAP);
-        match q.pop("did:b") {
-            Some(CascadeSignal::Leave { room_id, .. }) => assert_eq!(room_id, "r3"),
+    }
+
+    #[test]
+    fn a_full_queue_drops_the_newest_and_keeps_the_oldest() {
+        let (q, mut rx) = PeerOutbound::new();
+        for i in 0..PEER_QUEUE_CAP + 3 {
+            q.push("did:a", "did:b", leave(format!("r{i}")), false);
+        }
+        let mut got = Vec::new();
+        while let Ok((_, s)) = rx.try_recv() {
+            got.push(s);
+        }
+        assert_eq!(got.len(), PEER_QUEUE_CAP);
+        match got.first() {
+            Some(CascadeSignal::Leave { room_id, .. }) => assert_eq!(room_id, "r0"),
             other => panic!("unexpected {other:?}"),
         }
     }
 
     #[test]
     fn a_broadcast_is_not_queued_for_a_disconnected_peer() {
-        let q = PeerOutbound::new();
-        q.push("did:a", "did:b", CascadeSignal::Leave { did: "did:a".into(), room_id: "r".into() }, true);
-        assert!(q.pop("did:b").is_none());
+        let (q, mut rx) = PeerOutbound::new();
+        q.push("did:a", "did:b", leave("r".into()), true);
+        assert!(rx.try_recv().is_err());
+        q.connected.store(true, Ordering::Release);
+        q.push("did:a", "did:b", leave("r".into()), true);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_expired_message_is_dropped_on_receive() {
+        let (q, mut rx) = PeerOutbound::new();
+        q.tx
+            .try_send((Instant::now() - PEER_QUEUE_TTL - Duration::from_secs(1), leave("old".into())))
+            .unwrap();
+        q.push("did:a", "did:b", leave("new".into()), false);
+        match recv_fresh(&mut rx, "did:b").await {
+            Some(CascadeSignal::Leave { room_id, .. }) => assert_eq!(room_id, "new"),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }
