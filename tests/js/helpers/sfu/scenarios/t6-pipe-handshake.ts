@@ -39,9 +39,11 @@ const MAX_PER_NODE = 4;
 interface CascadeStatusPipe {
   roomId: string;
   remoteDid: string;
+  connected: boolean;
 }
 interface CascadeStatus {
   establishedCount: number;
+  connectedCount: number;
   pipes: CascadeStatusPipe[];
 }
 
@@ -123,7 +125,10 @@ export const t6PipeHandshake: Scenario = {
           cluster.nodes.map((n) =>
             n.client
               .call<CascadeStatus>("sfu.cascadeStatus", {})
-              .then((s) => s.establishedCount)
+              // connectedCount, not establishedCount: a pipe counts as
+              // established once offer/answer are exchanged, before its
+              // transport is up and before any media can cross it.
+              .then((s) => s.connectedCount)
               .catch(() => 0),
           ),
         );
@@ -150,6 +155,7 @@ export const t6PipeHandshake: Scenario = {
         nodeId: cluster.nodes[i].id,
         nodeDid: cluster.nodes[i].did,
         establishedCount: s.establishedCount,
+        connectedCount: s.connectedCount,
         pipes: s.pipes,
       }));
 
@@ -159,7 +165,7 @@ export const t6PipeHandshake: Scenario = {
       // OTHER node's DID.
       const linksValid = finalStatuses.every((status, i) => {
         const otherDid = cluster.nodes[1 - i].did;
-        return status.pipes.some((p) => p.remoteDid === otherDid);
+        return status.pipes.some((p) => p.remoteDid === otherDid && p.connected);
       });
       metrics["linksValid"] = linksValid;
 

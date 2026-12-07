@@ -476,18 +476,21 @@ async fn cascade_status(_params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     let room_neighbourhoods = svc.room_neighbourhoods().await;
     let pipes: Vec<SfuCascadePipe> = visible_to(
         &ctx,
-        svc.cascade_established_pipes().await,
-        |(room_id, _)| room_neighbourhoods.get(room_id).cloned(),
+        svc.cascade_pipes_with_state().await,
+        |(room_id, _, _)| room_neighbourhoods.get(room_id).cloned(),
     )?
     .into_iter()
-    .map(|(room_id, remote_did)| SfuCascadePipe {
+    .map(|(room_id, remote_did, connected)| SfuCascadePipe {
         room_id,
         remote_did,
+        connected,
     })
     .collect();
     let established_count = pipes.len();
+    let connected_count = pipes.iter().filter(|p| p.connected).count();
     Ok(serde_json::to_value(SfuCascadeStatus {
         established_count,
+        connected_count,
         pipes,
     })?)
 }
@@ -808,8 +811,13 @@ pub struct SfuStatus {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SfuCascadeStatus {
+    /// Pipes whose offer/answer exchange is done.
     #[ts(type = "number")]
     pub established_count: usize,
+    /// Of those, the pipes whose transport is usable (ICE connected or
+    /// the control channel open). Media can cross only these.
+    #[ts(type = "number")]
+    pub connected_count: usize,
     pub pipes: Vec<SfuCascadePipe>,
 }
 
@@ -819,6 +827,8 @@ pub struct SfuCascadeStatus {
 pub struct SfuCascadePipe {
     pub room_id: String,
     pub remote_did: String,
+    /// The pipe transport is usable now.
+    pub connected: bool,
 }
 
 /// One entry of `sfu.qualityPreferences`.
@@ -949,15 +959,21 @@ mod tests {
         assert_eq!(behind_nat["advertisedAddress"], "198.51.100.7:40000");
         let cascade = serde_json::to_value(SfuCascadeStatus {
             established_count: 1,
+            connected_count: 1,
             pipes: vec![SfuCascadePipe {
                 room_id: "room".into(),
                 remote_did: "did:x".into(),
+                connected: true,
             }],
         })
         .unwrap();
         assert_eq!(
             cascade,
-            json!({ "establishedCount": 1, "pipes": [{ "roomId": "room", "remoteDid": "did:x" }] })
+            json!({
+                "establishedCount": 1,
+                "connectedCount": 1,
+                "pipes": [{ "roomId": "room", "remoteDid": "did:x", "connected": true }]
+            })
         );
         let pref = serde_json::to_value(SfuParticipantQualityPreference {
             participant_id: "p".into(),

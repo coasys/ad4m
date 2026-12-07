@@ -1104,6 +1104,11 @@ pub enum SfuCommand {
     GetQualityPreferences {
         reply: tokio::sync::oneshot::Sender<HashMap<ParticipantId, String>>,
     },
+    /// The pipe peers whose transport is usable now (ICE connected or the
+    /// control channel open, and not disconnected since).
+    GetConnectedPipes {
+        reply: tokio::sync::oneshot::Sender<HashSet<ParticipantId>>,
+    },
     /// Shut down the SFU server.
     Shutdown,
 }
@@ -1761,6 +1766,15 @@ impl SfuServer {
                     }
                     Ok(SfuCommand::GetQualityPreferences { reply }) => {
                         let _ = reply.send(quality_preferences.clone());
+                    }
+                    Ok(SfuCommand::GetConnectedPipes { reply }) => {
+                        let _ = reply.send(
+                            peers
+                                .values()
+                                .filter(|p| p.is_pipe && p.usable_since.is_some())
+                                .map(|p| p.id.clone())
+                                .collect(),
+                        );
                     }
                     Ok(SfuCommand::Shutdown) => {
                         info!("SFU event loop shutting down");
