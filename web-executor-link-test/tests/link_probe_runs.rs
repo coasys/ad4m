@@ -21,8 +21,9 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
     // expressions_ws the native `expression.*` reads and creates; languages_ws
     // registers `language.get` and `language.applyTemplate`; neighbourhoods_ws
     // the `neighbourhood.*` handlers (S13 install-by-address and join),
-    // runtime_ws `runtime.linkLanguageTemplates`, ai_ws the `ai.*` handlers of
-    // the configured endpoints (the `ai.local*`/`ai.session*` names stay
+    // runtime_ws `runtime.linkLanguageTemplates`, sfu_ws `sfu.getConfig` (mesh
+    // calls on the stored ICE servers), ai_ws the `ai.*` handlers of the
+    // configured endpoints (the `ai.local*`/`ai.session*` names stay
     // stubs). `unsupported_wasm` registers
     // every other SDK method as a 501 stub — including names inside these
     // namespaces (`language.publish`, `perspective.runAgent`), which is why
@@ -39,6 +40,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
                 && !m.starts_with("expression.")
                 && !m.starts_with("ai.")
                 && **m != "runtime.linkLanguageTemplates"
+                && **m != "sfu.getConfig"
                 && !unsupported.contains(m)
         })
         .collect();
@@ -59,7 +61,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
     assert_eq!(languages, ["language.applyTemplate", "language.get"]);
     let mut expressions: Vec<&str> = methods
         .iter()
-        .filter(|m| m.starts_with("expression."))
+        .filter(|m| m.starts_with("expression.") && !unsupported.contains(m))
         .copied()
         .collect();
     expressions.sort();
@@ -69,9 +71,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
             "expression.create",
             "expression.get",
             "expression.getMany",
-            "expression.getRaw",
-            "expression.interact",
-            "expression.interactions"
+            "expression.getRaw"
         ]
     );
     // The calls the in-memory boot (S9) answers first, and the S13 installs.
@@ -86,6 +86,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
         "neighbourhood.publish",
         "neighbourhood.join",
         "runtime.linkLanguageTemplates",
+        "sfu.getConfig",
         "expression.get",
         "expression.getMany",
         "expression.create",

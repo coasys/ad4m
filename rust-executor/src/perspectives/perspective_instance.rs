@@ -1429,6 +1429,21 @@ impl PerspectiveInstance {
         )
         .await;
         self.wakes.sync.notify_one();
+
+        // wasm32: the boot bar's "syncing <space>" — the first `Synced`
+        // state (update_perspective_state) posts it done.
+        #[cfg(target_arch = "wasm32")]
+        crate::language_host::install::emit_phase(&format!("sync {}", self.progress_name()), None);
+    }
+
+    /// The name the boot progress events show for this perspective.
+    #[cfg(target_arch = "wasm32")]
+    fn progress_name(&self) -> String {
+        self.persisted
+            .load()
+            .name
+            .clone()
+            .unwrap_or_else(|| self.uuid.clone())
     }
 
     async fn nh_sync_loop(&self) {
@@ -1741,6 +1756,21 @@ impl PerspectiveInstance {
             let handle = update_perspective_with(&self.uuid, |h| h.state = state.clone())
                 .await
                 .map_err(|e| anyhow!(e))?;
+
+            // wasm32: "syncing <space>" ends (its start is attach_link_language's emit).
+            #[cfg(target_arch = "wasm32")]
+            if state == PerspectiveState::Synced {
+                crate::language_host::install::emit_step(
+                    &format!(
+                        "sync {}",
+                        handle.name.clone().unwrap_or_else(|| handle.uuid.clone())
+                    ),
+                    Some("synced"),
+                    None,
+                    None,
+                    None,
+                );
+            }
 
             let audience = Audience::Dids(super::event_recipients(&handle));
             get_global_pubsub().await.publish_event(Event::new(
@@ -4616,6 +4646,22 @@ impl PerspectiveInstance {
             after.verdict = Some(now.verdict);
             after.person = now.person;
             rewritten.push((before, after));
+        }
+        // The durable rows take the verdicts the re-check wrote, still under
+        // `persist_lock`: a stored verdict is not final for a listed signer, so a restart
+        // must not resurrect the verdict the re-check replaced (no-op on native).
+        if !rewritten.is_empty() {
+            let links: Vec<LinkExpression> = rewritten
+                .iter()
+                .map(|(_, after)| LinkExpression::from(after.clone()))
+                .collect();
+            super::link_rows::mirror(
+                &self.persisted.load().uuid,
+                &self.sparql_store,
+                &[],
+                &links,
+                false,
+            )?;
         }
         Ok(rewritten)
     }

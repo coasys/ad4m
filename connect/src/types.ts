@@ -64,7 +64,12 @@ export type WebExecutorOptions = {
   files?: string | null;
   /** The core's log level in the Worker. */
   logLevel?: string;
-  /** Executor config passed to the core at boot. */
+  /**
+   * Executor config passed to the core at boot. `iceServers` sets the ICE
+   * servers `sfu.getConfig` hands out for calls (`[{urls: [...],
+   * username?, credential?}]`, or a relay's shared `secret`); the stored
+   * "Calls" setting overrides it (`ad4m-ice-servers` in localStorage).
+   */
   config?: object;
   /**
    * URL of the mainnet bootstrap seed JSON to fetch and merge into `config.seed` at boot.

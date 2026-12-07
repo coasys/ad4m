@@ -32,6 +32,10 @@ pub mod runtime_ws;
 // `expression.*` is the native file: every method the SDK calls is the
 // channel-backed `LanguageController`, which the web host serves.
 pub mod expressions_ws;
+// `sfu.*` gets only `sfu.getConfig`: the mesh-mode call config with this
+// node's ICE servers — rooms and call signalling have no web path.
+#[path = "sfu_ws_wasm.rs"]
+pub mod sfu_ws;
 
 /// The methods the SDK may send that the web executor does not serve, each
 /// registered to answer a clear 501 instead of 404.
@@ -60,7 +64,6 @@ no_handlers!(
     config_ws,
     hosting_ws,
     key_login_ws,
-    sfu_ws,
     users_ws,
 );
 

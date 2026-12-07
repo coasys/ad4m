@@ -6,7 +6,7 @@
 //! The list is `core/src/generated/api/RpcMethods.ts` minus what the wasm
 //! handler map registers (`api/mod_wasm.rs`): agent.*, perspective.*,
 //! neighbourhood.*, language.get, language.applyTemplate,
-//! runtime.linkLanguageTemplates and expression.* are real, and
+//! runtime.linkLanguageTemplates and expression.* (but the interactions) are real, and
 //! `events.watch`/`events.unwatch` are served by the socket reader, not the
 //! map. A new method the SDK gains registers here until the web executor
 //! serves it.
@@ -43,6 +43,10 @@ pub const UNSUPPORTED: &[&str] = &[
     "ai.sessionMessages",
     "ai.sessionSend",
     "ai.sessionUpdate",
+    // expression.* interactions (the language host's export table has no
+    // interaction dispatch; get/getMany/getRaw/create are real)
+    "expression.interact",
+    "expression.interactions",
     // hosting.* (no hosting service)
     "hosting.info",
     "hosting.requestPayment",
@@ -135,7 +139,8 @@ pub const UNSUPPORTED: &[&str] = &[
     "runtime.unytWalletHistory",
     "runtime.updateNotification",
     "runtime.verifySignature",
-    // sfu.* (no SFU client in the tab)
+    // sfu.* (no SFU client in the tab; `sfu.getConfig` is served: mesh mode
+    // and this node's ICE servers)
     "sfu.addIceCandidate",
     "sfu.callAnswerServerOffer",
     "sfu.callJoin",
@@ -145,7 +150,6 @@ pub const UNSUPPORTED: &[&str] = &[
     "sfu.callSetQualityPreference",
     "sfu.cascadeStatus",
     "sfu.ensureMembership",
-    "sfu.getConfig",
     "sfu.listRooms",
     "sfu.qualityPreferences",
     "sfu.sendData",

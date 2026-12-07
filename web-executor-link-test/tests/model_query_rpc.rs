@@ -1,10 +1,13 @@
 //! `perspective.modelQuery` on the web executor through `boot`/`dispatch`, as
 //! We's record reads issue them: a registered shape, matching links, and the
 //! query must return the instance (a browser-only run of
-//! perspectives/model_query over the same SparqlStore). The instance links go
-//! in already signed, through `perspective.addLinkExpression` — the path a
-//! neighbourhood sync takes — so the test stands for a peer's data: its links
-//! must count (`valid`), not wait on a key log the web executor does not hold.
+//! perspectives/model_query over the same SparqlStore). An instance this
+//! executor writes (`perspective.addLink`) counts and is found. One whose links
+//! arrive already signed (`perspective.addLinkExpression`, the path a
+//! neighbourhood sync takes) is checked as a peer's against the signer's log,
+//! resolved as native resolves it (`verdict_identity.rs`): booted without a
+//! trusted store every signer is `NoLog`, and an anchored link by one is
+//! `invalid:notListed` — the model read does not see it.
 #![cfg(target_arch = "wasm32")]
 
 use rust_executor::agent::{create_signed_expression_anchored, AgentContext};
@@ -57,20 +60,32 @@ async fn model_query_finds_registered_instances() {
     let listed = call("perspective.shapes", json!({ "uuid": uuid })).await;
     assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
 
-    // Signed and handed in, as a synced link arrives: checked as a peer's.
+    // Written by this executor: signed in the write call, so they count.
+    for (predicate, target) in [
+        ("we://flag", "we://text_block"),
+        ("we://text", "literal:string:hello"),
+    ] {
+        call(
+            "perspective.addLink",
+            json!({ "uuid": uuid, "link": { "source": "ad4m://obj/m1", "predicate": predicate, "target": target } }),
+        )
+        .await;
+    }
+    // Signed over an anchor and handed in, as a synced link arrives: checked
+    // as a peer's — `invalid` where the signer has no log to name.
     for link in [
         Link {
-            source: "ad4m://obj/m1".into(),
+            source: "ad4m://obj/m2".into(),
             predicate: Some("we://flag".into()),
             target: "we://text_block".into(),
         },
         Link {
-            source: "ad4m://obj/m1".into(),
+            source: "ad4m://obj/m2".into(),
             predicate: Some("we://text".into()),
-            target: "literal:string:hello".into(),
+            target: "literal:string:synced".into(),
         },
     ] {
-        let signed = create_signed_expression_anchored(link, &AgentContext::main_agent(), None)
+        let signed = create_signed_expression_anchored(link, &AgentContext::main_agent(), Some(0))
             .expect("sign the link");
         call(
             "perspective.addLinkExpression",
@@ -79,15 +94,22 @@ async fn model_query_finds_registered_instances() {
         .await;
     }
 
-    // The link is in the store — both raw paths agree.
+    // Both are in the store — the raw path sees them (`invalid` links only
+    // with `includeUnverified`).
     let links = call(
         "perspective.queryLinks",
         json!({ "uuid": uuid, "source": "ad4m://obj/m1" }),
     )
     .await;
-    assert_eq!(links.as_array().map(Vec::len), Some(2), "{links}");
+    assert_eq!(links.as_array().map(Vec::len), Some(2), "m1: {links}");
+    let links = call(
+        "perspective.queryLinks",
+        json!({ "uuid": uuid, "source": "ad4m://obj/m2", "includeUnverified": true }),
+    )
+    .await;
+    assert_eq!(links.as_array().map(Vec::len), Some(2), "m2: {links}");
 
-    // The model read must see it.
+    // The model read sees the counted instance only.
     let found = call(
         "perspective.modelQuery",
         json!({ "uuid": uuid, "class_name": "we://TextBlock", "query_json": "{\"deepQuery\":true}" }),
@@ -95,9 +117,10 @@ async fn model_query_finds_registered_instances() {
     .await;
     let found: Value =
         serde_json::from_str(found.as_str().expect("modelQuery answers a string")).expect("parses");
-    assert_eq!(
-        found["instances"].as_array().map(Vec::len),
-        Some(1),
-        "{found}"
+    let instances = found["instances"].as_array().cloned().unwrap_or_default();
+    assert_eq!(instances.len(), 1, "{found}");
+    assert!(
+        found.to_string().contains("ad4m://obj/m1") && !found.to_string().contains("ad4m://obj/m2"),
+        "only the executor's own instance counts: {found}"
     );
 }

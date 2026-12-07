@@ -82,6 +82,29 @@ pub(crate) enum CallKind {
 /// link-test fills exactly the lane instead of guessing a number.
 pub const MAX_CONCURRENT_CALLS: usize = 16;
 
+/// What a served call answered: the JSON result, or `undefined` — which the
+/// host marks (its answer is `{"ok": <result>, "undefined": <bool>}`, so an
+/// `undefined` result is not `null` on the wire) for the caller that judges
+/// it: the identity backend, for which an `undefined` answer from an export
+/// whose contract knows none is `read_answer`'s `Invalid` on native, never a
+/// missing value. `call` and `call_concurrent` read it as `null`, the answer
+/// the channel has always given.
+pub enum CallAnswer {
+    Value(JsonValue),
+    Undefined,
+}
+
+impl CallAnswer {
+    /// The result with `undefined` read as `null` — every caller but the
+    /// identity reads an `undefined` answer as the absence of a value.
+    fn into_value(self) -> JsonValue {
+        match self {
+            CallAnswer::Value(value) => value,
+            CallAnswer::Undefined => JsonValue::Null,
+        }
+    }
+}
+
 /// The concurrent calls in flight on one language, and the wake a finished
 /// one gives a waiter for its slot.
 struct ConcurrentCalls {
@@ -98,7 +121,7 @@ struct HostRequest {
     export: &'static str,
     args: Vec<JsonValue>,
     sent_at: TimerInstant,
-    reply: oneshot::Sender<Result<JsonValue, String>>,
+    reply: oneshot::Sender<Result<CallAnswer, String>>,
 }
 
 /// The call a language's owner task is running: its request id and when it
@@ -301,11 +324,11 @@ pub fn register_language_with_deadline(
 }
 
 /// The capabilities the JS host's dispatch table serves
-/// (web-executor/js/language-host.ts `EXPORTS`): the 15 flat exports it can
-/// actually call. `handleHolochainSignal` and the identity/token exports are
-/// real capabilities but the web host has no dispatch case for them;
+/// (web-executor/js/language-host.ts `EXPORTS`): the 17 flat exports it can
+/// actually call. `handleHolochainSignal` and the other identity/token exports
+/// are real capabilities but the web host has no dispatch case for them;
 /// registering them would claim a capability that can never be invoked.
-const DISPATCHED: [Capability; 15] = [
+const DISPATCHED: [Capability; 17] = [
     Capability::ExpressionGet,
     Capability::ExpressionCreate,
     Capability::LanguageGetSource,
@@ -321,6 +344,8 @@ const DISPATCHED: [Capability; 15] = [
     Capability::TelepresenceGetAgents,
     Capability::TelepresenceSendSignal,
     Capability::TelepresenceSendBroadcast,
+    Capability::IdentityLog,
+    Capability::IdentityKeyOwner,
 ];
 
 /// `register_language` from the JS side: `exports` are flat export names the
@@ -586,6 +611,14 @@ fn spawn_concurrent_serve(
                 return;
             }
         }
+        // Checked again at the actual start, as the ordered path and native
+        // `LanguageRuntime::begin` do: a caller that gave up while the call
+        // waited for a slot is never served; the slot goes to the next one.
+        if request.reply.is_canceled() {
+            concurrent.in_flight.fetch_sub(1, Ordering::AcqRel);
+            concurrent.free.notify_one();
+            return;
+        }
         let answer = serve(&call, &language, &request).await;
         concurrent.in_flight.fetch_sub(1, Ordering::AcqRel);
         concurrent.free.notify_one();
@@ -603,7 +636,9 @@ pub async fn call(
     export: &'static str,
     args: Vec<JsonValue>,
 ) -> Result<JsonValue, LanguageError> {
-    call_kind(language, export, args, CallKind::Ordered).await
+    call_answer(language, export, args, CallKind::Ordered)
+        .await
+        .map(CallAnswer::into_value)
 }
 
 /// `call` scheduled `CallKind::Concurrent`: starts beside the language's
@@ -616,15 +651,19 @@ pub async fn call_concurrent(
     export: &'static str,
     args: Vec<JsonValue>,
 ) -> Result<JsonValue, LanguageError> {
-    call_kind(language, export, args, CallKind::Concurrent).await
+    call_answer(language, export, args, CallKind::Concurrent)
+        .await
+        .map(CallAnswer::into_value)
 }
 
-async fn call_kind(
+/// `call`/`call_concurrent` for the caller that judges `undefined` itself —
+/// the identity backend ([`CallAnswer`]).
+pub(crate) async fn call_answer(
     language: &str,
     export: &'static str,
     args: Vec<JsonValue>,
     kind: CallKind,
-) -> Result<JsonValue, LanguageError> {
+) -> Result<CallAnswer, LanguageError> {
     if !host_registered() {
         return Err(unavailable(language));
     }
@@ -696,8 +735,8 @@ async fn wait_for_call(
     language: &str,
     queue: &CallSide,
     id: u64,
-    mut answer: oneshot::Receiver<Result<JsonValue, String>>,
-) -> Result<JsonValue, String> {
+    mut answer: oneshot::Receiver<Result<CallAnswer, String>>,
+) -> Result<CallAnswer, String> {
     // Created before the flag is read so a close between the two still wakes.
     let mut closed = std::pin::pin!(queue.closed_wake.notified());
     loop {
@@ -766,12 +805,21 @@ fn unregistered_error(language: &str) -> String {
     format!("language {language} was unregistered")
 }
 
+/// The answer's wire shape: `{"ok": <result>, "undefined": <bool>}` — an
+/// `undefined` result is marked, not serialized as `null` (see [`CallAnswer`]).
+#[derive(serde::Deserialize)]
+struct AnswerEnvelope {
+    ok: JsonValue,
+    #[serde(default)]
+    undefined: bool,
+}
+
 /// One request through the host: `call` invoked once, its answer sent once.
 async fn serve(
     call: &js_sys::Function,
     language: &str,
     request: &HostRequest,
-) -> Result<JsonValue, String> {
+) -> Result<CallAnswer, String> {
     let args = serde_json::to_string(&request.args).map_err(|e| e.to_string())?;
     let promise = call
         .call3(
@@ -788,7 +836,13 @@ async fn serve(
     let text = value
         .as_string()
         .ok_or_else(|| "the language host did not answer a string".to_string())?;
-    serde_json::from_str(&text).map_err(|e| format!("the language host answered invalid JSON: {e}"))
+    let envelope: AnswerEnvelope = serde_json::from_str(&text)
+        .map_err(|e| format!("the language host answered invalid JSON: {e}"))?;
+    Ok(if envelope.undefined {
+        CallAnswer::Undefined
+    } else {
+        CallAnswer::Value(envelope.ok)
+    })
 }
 
 fn describe_error(error: JsValue) -> String {
@@ -797,7 +851,13 @@ fn describe_error(error: JsValue) -> String {
     } else if let Some(text) = error.as_string() {
         text
     } else {
-        format!("{error:?}")
+        // A structured throw — an LDK language rejects with its `LanguageError`
+        // object, whose `message` carries the refusal (its identity refusals
+        // arrive this way, `IdentityErrorCode` as JSON).
+        js_sys::Reflect::get(&error, &JsValue::from_str("message"))
+            .ok()
+            .and_then(|message| message.as_string())
+            .unwrap_or_else(|| format!("{error:?}"))
     }
 }
 

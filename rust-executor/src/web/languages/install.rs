@@ -179,6 +179,32 @@ fn emit_progress(
         .and_then(|address| BOOT_PLAN.with(|plan| plan.borrow().get(address).copied()))
         .map(|(index, total)| (Some(index), Some(total)))
         .unwrap_or((None, None));
+    emit(phase, language, status, index, total, error, detail);
+}
+
+/// The counted update of a step that is no language install: a perspective's
+/// rows restored or proofs rejudged (`index` of `total`), the boot plan's
+/// "perspective n of m", a space's `synced`. `status` names which counter
+/// `index`/`total` is when a phase carries more than one.
+pub(crate) fn emit_step(
+    phase: &str,
+    status: Option<&str>,
+    index: Option<u32>,
+    total: Option<u32>,
+    detail: Option<String>,
+) {
+    emit(phase, None, status, index, total, None, detail);
+}
+
+fn emit(
+    phase: &str,
+    language: Option<String>,
+    status: Option<&str>,
+    index: Option<u32>,
+    total: Option<u32>,
+    error: Option<String>,
+    detail: Option<String>,
+) {
     let progress = BootProgressEvent {
         phase: phase.to_string(),
         language,
@@ -477,10 +503,14 @@ pub async fn language_by_address(address: &str) -> Result<LanguageMeta, String> 
 }
 
 /// Waits on the language language's own record:
-/// `load_core_system_languages(true)`, the flag's scope.
+/// `load_core_system_languages(true)`, the flag's scope. Bounded by
+/// `LANGUAGE_READY_TIMEOUT` like every other per-language wait, so a
+/// language-language init that never resolves answers "still installing"
+/// instead of hanging `runtime.linkLanguageTemplates`.
 pub async fn wait_language_language(seed: &BootSeed) -> Result<(), String> {
-    let record = ensure_install(&language_language_address(seed), Pipeline::HashOnly);
-    wait_ready(&record).await
+    let address = language_language_address(seed);
+    let record = ensure_install(&address, Pipeline::HashOnly);
+    wait_ready_timeout(&record, &address).await
 }
 
 /// `system_addresses.neighbourhood_language` on native, for the
@@ -590,14 +620,25 @@ async fn run_system_load_inner() -> Result<(), String> {
         }
     });
 
+    let language_language_only = crate::config::get_global_config()
+        .language_language_only
+        .unwrap_or(false);
+    // The system slots are set before the language language is waited on:
+    // a neighbourhood join or publish made while it is still loading reads
+    // `neighbourhood_language()` and waits on that address's own record
+    // (bounded, and failing with the language language's error), rather
+    // than answering "not loaded" for a slot boot just had not reached.
+    if !language_language_only {
+        for (slot, address) in &slots {
+            set_system_language(*slot, address.clone());
+        }
+    }
+
     let first = ensure_install(&language_language, Pipeline::HashOnly);
     wait_ready(&first)
         .await
         .map_err(|error| format!("the language language did not load: {error}"))?;
 
-    let language_language_only = crate::config::get_global_config()
-        .language_language_only
-        .unwrap_or(false);
     if language_language_only {
         emit_phase("done", None);
         return Ok(());
@@ -605,13 +646,13 @@ async fn run_system_load_inner() -> Result<(), String> {
 
     // The rest of the plan installs at once: a call that needs one of them
     // waits on its record only, and the first to finish is the first to
-    // serve. Each address's slot is set at the kick — whatever the outcome,
-    // as `sys.*_language = Some(...)` is unconditional on native — so a
-    // caller that reads `system_addresses` finds the record and waits on
-    // it rather than answering "not loaded".
+    // serve. Each address's slot was set above, before the language
+    // language's wait — whatever the outcome, as `sys.*_language =
+    // Some(...)` is unconditional on native — so a caller that reads
+    // `system_addresses` finds the record and waits on it rather than
+    // answering "not loaded".
     let mut records = Vec::with_capacity(slots.len() + seed.known_link_languages.len());
-    for (slot, address) in slots {
-        set_system_language(slot, address.clone());
+    for (_, address) in slots {
         records.push((
             address.clone(),
             ensure_install(&address, Pipeline::HashOnly),

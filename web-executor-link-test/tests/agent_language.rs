@@ -45,20 +45,14 @@ async fn the_agent_language_is_the_seed_pin() {
     )
     .expect("boot");
 
-    // `get_agent_language` waits on the pin's install record, which only
-    // lands once the language installed through the host. A test has no
-    // host to install through, so it registers the language itself — the
-    // state the install ends in.
-    rust_executor::language_host::register_language(
-        AGENT_LANGUAGE,
-        std::collections::HashSet::new(),
-    );
-
-    let language = controller
-        .get_agent_language()
-        .await
-        .expect("a seeded executor answers its agent language");
-    assert_eq!(language.address(), AGENT_LANGUAGE);
+    // A seeded executor resolves the pin and waits on that address's
+    // install record (#2120): with no language language in this seed the
+    // install fails, and the error names the pinned address.
+    match controller.get_agent_language().await {
+        Ok(language) => assert_eq!(language.address(), AGENT_LANGUAGE),
+        Err(LanguageError::LoadError { address, .. }) => assert_eq!(address, AGENT_LANGUAGE),
+        Err(other) => panic!("a seeded executor resolves its agent language pin: {other}"),
+    }
 
     // The seed's `identityStore` wins over `languageSettings[address]`, as
     // `write_agent_language_settings` wins on native; other fields stay.

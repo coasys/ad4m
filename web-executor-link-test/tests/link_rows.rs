@@ -45,7 +45,7 @@ fn targets(store: &SparqlStore) -> Vec<(String, Option<LinkStatus>, Option<u64>)
 async fn booted() {
     thread_local!(static BOOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
     if !BOOTED.with(|b| b.replace(true)) {
-        db::open_storage(true).await;
+        db::open_storage(true).await.expect("open_storage");
         boot::boot("{}").expect("boot");
     }
 }
@@ -84,7 +84,12 @@ async fn links_written_through_the_mirror_come_back_in_a_new_store() {
     // A new, empty store: what a restarted Worker has before the rebuild.
     let store = SparqlStore::new(None).expect("in-memory store");
     assert!(targets(&store).is_empty());
-    assert_eq!(link_rows::restore(uuid, &store).expect("restore").rows, 2);
+    assert_eq!(
+        link_rows::restore(uuid, &store, None)
+            .expect("restore")
+            .rows,
+        2
+    );
     assert_eq!(targets(&store), targets(&live));
     assert_eq!(
         targets(&store),
@@ -97,14 +102,21 @@ async fn links_written_through_the_mirror_come_back_in_a_new_store() {
     // Another perspective's rows stay out.
     let other = SparqlStore::new(None).expect("in-memory store");
     assert_eq!(
-        link_rows::restore("another", &other).expect("restore").rows,
+        link_rows::restore("another", &other, None)
+            .expect("restore")
+            .rows,
         0
     );
 
     // Dropping the perspective's rows leaves nothing to restore.
     link_rows::forget(uuid).unwrap();
     let empty = SparqlStore::new(None).expect("in-memory store");
-    assert_eq!(link_rows::restore(uuid, &empty).expect("restore").rows, 0);
+    assert_eq!(
+        link_rows::restore(uuid, &empty, None)
+            .expect("restore")
+            .rows,
+        0
+    );
 }
 
 /// Lal P1 (#2092): the row holds the proof the store kept and never loses `own`.
@@ -163,5 +175,10 @@ async fn a_removal_by_the_canonical_spelling_removes_the_row() {
     link_rows::mirror(uuid, &live, std::slice::from_ref(&canonical), &[], false).unwrap();
 
     let store = SparqlStore::new(None).expect("in-memory store");
-    assert_eq!(link_rows::restore(uuid, &store).expect("restore").rows, 0);
+    assert_eq!(
+        link_rows::restore(uuid, &store, None)
+            .expect("restore")
+            .rows,
+        0
+    );
 }

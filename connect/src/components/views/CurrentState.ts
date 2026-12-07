@@ -1,5 +1,5 @@
 import { LitElement, html, css } from "lit";
-import { customElement, property } from "lit/decorators.js";
+import { customElement, property, state } from "lit/decorators.js";
 import { sharedStyles } from "../../styles/shared-styles";
 import { BrowserIcon, CrossIcon, LocalIcon, RemoteIcon } from "../icons";
 import type { Ad4mClient } from "@coasys/ad4m";
@@ -19,6 +19,8 @@ export class CurrentState extends LitElement {
   @property({ attribute: false }) browserStorage: BrowserStorage | null = null;
   @property({ type: String }) did = "";
   @property({ type: String }) saveError = "";
+  /** The ICE servers calls would boot with next, as JSON (the "Calls" setting or the app's default). */
+  @property({ type: String }) iceServers = "";
 
   static styles = [
     sharedStyles,
@@ -75,6 +77,26 @@ export class CurrentState extends LitElement {
         background: rgba(244, 54, 127, 0.2);
         color: var(--ac-danger-color);
       }
+
+      textarea {
+        width: 100%;
+        min-height: 80px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        box-shadow: 0 0 0 1px var(--ac-border-color-light);
+        background: #00091e5c;
+        color: #ffffff;
+        font-family: monospace;
+        font-size: 12px;
+        border: none;
+        outline: none;
+        resize: vertical;
+        box-sizing: border-box;
+      }
+
+      textarea:focus, textarea:hover {
+        box-shadow: 0 0 0 1px var(--ac-primary-color);
+      }
     `
   ];
 
@@ -84,12 +106,62 @@ export class CurrentState extends LitElement {
       : 'remote';
   }
 
+  @state() private iceServersError = "";
+
   private close() {
     this.dispatchEvent(new CustomEvent("close", { bubbles: true, composed: true }));
   }
 
   private disconnect() {
     this.dispatchEvent(new CustomEvent("disconnect", { bubbles: true, composed: true }));
+  }
+
+  private saveIceServers() {
+    const text = this.iceServersInput?.value ?? "";
+    let servers: unknown;
+    try {
+      servers = JSON.parse(text || "[]");
+    } catch (e) {
+      this.iceServersError = `Invalid JSON: ${e instanceof Error ? e.message : e}`;
+      return;
+    }
+    if (!Array.isArray(servers)) {
+      this.iceServersError = "ICE servers must be a JSON array";
+      return;
+    }
+    this.iceServersError = "";
+    this.dispatchEvent(new CustomEvent("save-ice-servers", {
+      detail: servers, bubbles: true, composed: true,
+    }));
+  }
+
+  private resetIceServers() {
+    this.iceServersError = "";
+    this.dispatchEvent(new CustomEvent("reset-ice-servers", { bubbles: true, composed: true }));
+  }
+
+  private get iceServersInput(): HTMLTextAreaElement | null {
+    return this.renderRoot.querySelector<HTMLTextAreaElement>("#ice-servers");
+  }
+
+  private renderCalls() {
+    return html`
+      <div class="box">
+        <div class="box-header">
+          <h3>Calls</h3>
+        </div>
+        <p class="hint">ICE servers (STUN/TURN) calls go over, as a JSON array
+          — <code>[{"urls": ["turn:…"], "username": "…", "credential": "…"}]</code>.
+          Overrides the app's defaults; applies at the next start of the in-tab executor.</p>
+        <textarea id="ice-servers" data-testid="ice-servers" spellcheck="false"
+          .value=${this.iceServers}></textarea>
+        ${this.iceServersError ? html`<p class="hint error" data-testid="ice-servers-error">${this.iceServersError}</p>` : ''}
+        <div class="row">
+          <button class="secondary" @click=${this.saveIceServers}>Save</button>
+          <button class="secondary" @click=${this.resetIceServers}>Reset to default</button>
+        </div>
+      </div>
+    `;
   }
 
   private renderBrowser() {
@@ -131,6 +203,7 @@ export class CurrentState extends LitElement {
           <span class="auth-status ${this.authState}">${this.authState}</span>
         </div>
       </div>
+      ${this.renderCalls()}
       ${this.authState === 'authenticated' ? html`
         <ai-section .client=${this.client}></ai-section>
       ` : ''}

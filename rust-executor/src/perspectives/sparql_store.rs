@@ -3929,8 +3929,23 @@ impl SparqlStore {
         &self,
         links: Vec<(LinkExpression, bool, Option<LinkVerdict>)>,
     ) -> Result<(), Error> {
+        self.reload_rows_progress(links, None::<fn(usize)>)
+    }
+
+    /// [`Self::reload_rows`] that reports the rows it wrote: `progress` gets
+    /// the count done on the first, every 64th and the last link — the boot
+    /// bar's "restoring <space> — n of m rows" (wasm32 callers pass it).
+    pub fn reload_rows_progress<F>(
+        &self,
+        links: Vec<(LinkExpression, bool, Option<LinkVerdict>)>,
+        progress: Option<F>,
+    ) -> Result<(), Error>
+    where
+        F: Fn(usize),
+    {
+        let total = links.len();
         self.clear()?;
-        for (link, own, verdict) in &links {
+        for (done, (link, own, verdict)) in links.iter().enumerate().map(|(i, l)| (i + 1, l)) {
             if refuse_link_metadata(link).is_err() {
                 log::warn!(
                     "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
@@ -3943,6 +3958,11 @@ impl SparqlStore {
             match verdict {
                 Some(verdict) => self.write_link_kept(link, verdict)?,
                 None => self.insert_link_triples(link, *own)?,
+            }
+            if let Some(report) = &progress {
+                if done == 1 || done == total || done % 64 == 0 {
+                    report(done);
+                }
             }
         }
         // wasm32 stores are in memory: there is no flush and nothing to flush.

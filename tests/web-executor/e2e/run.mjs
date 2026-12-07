@@ -329,6 +329,35 @@ const cases = [
     }
   }],
 
+  ['early peek answers before boot; restore reads the store under the storage lock', async () => {
+    const context = await diskContext();
+    try {
+      const page = await openPage(context, 'peek');
+      const AGENT = '/ad4m-web/ad4m/agent.json';
+      // A previous owner still holds the storage lock: this tab's Worker boots up to it.
+      await e(page, () => globalThis.e2e.holdStorageLock());
+      await page.evaluate(([p]) => globalThis.e2e.putStoredFile(p, JSON.stringify({ did: 'did:key:zBeforeFlush', didDocument: '', signingKeyId: '', keystore: '' })), [AGENT]);
+      await e(page, () => globalThis.e2e.startTab());
+      // The peek reaches this tab's booting Worker, not the relay that waits for a leader.
+      const peek = await page.evaluate(() => Promise.race([
+        globalThis.e2e.call('agent.peek'),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('agent.peek waited for boot')), 10000)),
+      ]));
+      if (peek.did !== 'did:key:zBeforeFlush') fail(`early peek ${JSON.stringify(peek)}`);
+      const role = await e(page, () => globalThis.e2e.role());
+      if (role !== 'follower') fail(`the tab is ${role} while the storage lock is held`);
+      // The old owner's last flush lands, then it lets go: the restore must see that write.
+      await page.evaluate(([p]) => globalThis.e2e.putStoredFile(p, JSON.stringify({ did: 'did:key:zAfterFlush', didDocument: '', signingKeyId: '', keystore: '' })), [AGENT]);
+      await e(page, () => globalThis.e2e.releaseStorageLock());
+      await e(page, () => globalThis.e2e.leading());
+      const live = await call(page, 'agent.peek');
+      if (live.did !== 'did:key:zAfterFlush') fail(`restored ${JSON.stringify(live)}, want the post-lock image`);
+      return `peek answered with the lock held (${peek.did}); restore read the store after the lock (${live.did})`;
+    } finally {
+      await context.close();
+    }
+  }],
+
   ['two tabs: follower writes through leader, takes over on close', async () => {
     const context = await diskContext();
     try {
@@ -377,6 +406,60 @@ const cases = [
     }
   }],
 
+  ['storage lock is never stolen: a boot that cannot get it fails, it does not run beside the holder', async () => {
+    const context = await diskContext();
+    try {
+      const page = await openPage(context, 'no-steal');
+      // A previous owner that never lets go (a Worker that cannot run its stepdown).
+      await e(page, () => globalThis.e2e.holdStorageLock());
+      const startedAt = Date.now();
+      const refused = await e(page, () => globalThis.e2e.trySingle());
+      const waited = Date.now() - startedAt;
+      if (refused.ok) fail(`booted without the storage lock: ${storageText(refused.storage)}`);
+      if (!/still held by a previous Worker/.test(refused.error)) fail(`error: ${refused.error}`);
+      if (waited < 29000) fail(`gave up after ${waited} ms, before the wait`);
+      await e(page, () => globalThis.e2e.releaseStorageLock());
+      const after = await e(page, () => globalThis.e2e.trySingle());
+      if (!after.ok) fail(`after the release: ${after.error}`);
+      return `refused after ${waited} ms (${refused.error.slice(0, 70)}…); boots once released`;
+    } finally {
+      await context.close();
+    }
+  }],
+
+  ['held OPFS: the boot waits for the handles, then fails loudly; never a memory database', async () => {
+    const context = await diskContext();
+    try {
+      const page = await openPage(context, 'held-opfs');
+      const first = await e(page, () => globalThis.e2e.single());
+      if (first.storage.backend !== 'opfs') fail(`first boot backend ${storageText(first.storage)}`);
+      await rpc(page, 'agent.generate', { passphrase: PASS });
+      await call(page, 'files.flush');
+      await e(page, () => globalThis.e2e.stopSingle());
+      // Another Worker still holds the pool (a previous executor that has not ended yet).
+      const held = await e(page, () => globalThis.e2e.holdOpfs());
+      if (!(held > 0)) fail(`held ${held} OPFS handles`);
+      const startedAt = Date.now();
+      const refused = await e(page, () => globalThis.e2e.trySingle());
+      const waited = Date.now() - startedAt;
+      if (refused.ok) fail(`booted beside a held pool: ${storageText(refused.storage)}`);
+      if (!/held by another Worker/.test(refused.error)) fail(`error: ${refused.error}`);
+      if (waited < 9000) fail(`failed after ${waited} ms, before the held wait`);
+      // Released during the wait: the boot gets the pool.
+      const retry = e(page, () => globalThis.e2e.trySingle());
+      await new Promise((r) => setTimeout(r, 1500));
+      await e(page, () => globalThis.e2e.releaseOpfs());
+      const second = await retry;
+      if (!second.ok) fail(`after the release: ${second.error}`);
+      if (second.storage.backend !== 'opfs') fail(`after the release backend ${storageText(second.storage)}`);
+      const status = await rpc(page, 'agent.status');
+      if (!status.isInitialized) fail('the agent is gone after the held wait');
+      return `held ${held} handles: refused after ${waited} ms (${refused.error.slice(0, 60)}…); released mid-wait: opfs, agent back`;
+    } finally {
+      await context.close();
+    }
+  }],
+
   ['blocked leader: a frozen tab is flagged, stolen and demoted; usable <10 s, data intact', async () => {
     const context = await diskContext();
     try {
@@ -413,7 +496,8 @@ const cases = [
       // The silence shows up as `unresponsive` on what the follower knows of its leader...
       await waitFor('leader flagged unresponsive',
         async () => (await e(tab2, () => globalThis.e2e.leader()))?.unresponsive === true, 15000);
-      // ...then stepdown + lock steal + the Worker boot: tab 2 leads and answers RPCs.
+      // ...then stepdown (the old Worker quiesces, flushes, ends: its storage lock goes) + the
+      // tab-lock steal + the Worker boot: tab 2 leads and answers RPCs.
       await waitFor('tab 2 leads', () => e(tab2, () => globalThis.e2e.role() === 'leader'), 30000);
       await e(tab2, () => globalThis.e2e.leading());
       const status = await rpc(tab2, 'agent.status');
@@ -438,7 +522,7 @@ const cases = [
       // Through tab 1 — a follower relaying to tab 2's Worker now — the data is intact.
       const links = await rpc(tab1, 'perspective.queryLinks', { uuid, query: { source: 'test://a5/blocked' } });
       if (links.length !== 2) fail(`${links.length} links after the drain (want 2)`);
-      return `tab 2 usable in ${usableIn} ms (detect + steal + boot), backend ${storageText(s2)}; ` +
+      return `tab 2 usable in ${usableIn} ms (detect + stepdown + boot), backend ${storageText(s2)}; ` +
         'tab 1 drained to follower; same DID, 2 links read back through its relay';
     } finally {
       await context.close();

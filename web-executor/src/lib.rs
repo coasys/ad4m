@@ -106,12 +106,15 @@ pub fn set_database_directory(directory: String) -> Result<(), JsValue> {
 /// Chooses where the database lives (phase A2: OPFS, a snapshot in the file store,
 /// memory, or the backend recorded by an earlier boot; `rust_executor::web::db`) and installs it. Call once, after `restore_files`
 /// (when there is a store) and before `boot`. Resolves to the choice as JSON (see
-/// `storage_status`); never rejects: the last choice is memory. `persist: false` (the page
-/// asked for no storage) chooses memory.
+/// `storage_status`). Rejects only when the OPFS database stays held by another Worker
+/// (`db::OPFS_HELD_WAIT`): the boot then fails with that reason instead of serving an empty
+/// in-memory database. `persist: false` (the page asked for no storage) chooses memory.
 #[wasm_bindgen]
 pub fn open_storage(persist: bool) -> js_sys::Promise {
     wasm_bindgen_futures::future_to_promise(async move {
-        rust_executor::web::db::open_storage(persist).await;
+        rust_executor::web::db::open_storage(persist)
+            .await
+            .map_err(|e| JsValue::from_str(&e))?;
         Ok(JsValue::from_str(&storage_status()))
     })
 }

@@ -47,6 +47,13 @@ pub struct BootConfig {
     /// (`{"storagePath": "<dir>"}` gives a store language its shared dir).
     #[serde(default)]
     pub seed: Option<BootSeed>,
+    /// The ICE servers `sfu.getConfig` hands out for calls — the native
+    /// config's `sfu_ice_servers` over the boot channel instead of a file.
+    /// This node hosts no SFU, but the mesh calls it serves go over the same
+    /// servers; an entry's shared `secret` mints per-member credentials.
+    /// Absent or empty: the SDK falls back to public STUN.
+    #[serde(default)]
+    pub ice_servers: Option<Vec<crate::sfu::IceServerSetting>>,
 }
 
 /// `BootConfig.seed`: a `BootstrapSeed` (runtime_service/mod.rs) with the
@@ -82,22 +89,12 @@ pub struct BootSeed {
     /// them (a JSON object, e.g. `{"storagePath": "<dir>"}`).
     #[serde(default)]
     pub language_settings: std::collections::HashMap<String, serde_json::Value>,
-    /// The seed's `identityStore` (`runtime_service::IdentityStoreSeed` on
-    /// native, the same wire shape): the store URL and keys the agent
-    /// language's `storeUrl`/`storeKeys` settings carry.
+    /// The seed's `identityStore` (`runtime_service::IdentityStoreSeed` —
+    /// the native wire type, shared through the stub's `seed` re-export):
+    /// the store URL and keys the agent language's `storeUrl`/`storeKeys`
+    /// settings carry.
     #[serde(default)]
-    pub identity_store: Option<IdentityStoreSeed>,
-}
-
-/// `IdentityStoreSeed` (runtime_service/mod.rs) for the web executor's own
-/// seed: its module is a stub here, so the wire type lives with the seed
-/// that carries it. Same fields, same names.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IdentityStoreSeed {
-    pub url: String,
-    #[serde(default)]
-    pub keys: Vec<String>,
+    pub identity_store: Option<crate::runtime_service::IdentityStoreSeed>,
 }
 
 thread_local! {
@@ -172,6 +169,7 @@ pub fn boot(config_json: &str) -> Result<(), String> {
     config.connect_holochain = Some(false);
     config.language_language_only = Some(boot_config.language_language_only.unwrap_or(false));
     config.run_dapp_server = Some(false);
+    config.sfu_ice_servers = boot_config.ice_servers;
     crate::config::set_global_config(config);
 
     // On the backend `web::db::open_storage` chose before boot (phase A2); `:memory:` when
@@ -191,6 +189,28 @@ pub fn boot(config_json: &str) -> Result<(), String> {
             log::info!("agent file restored from the file store; locked until agent.unlock");
         }
     });
+
+    // The key-log cache and the resolver behind the link verdicts, as native
+    // `run()` starts them after the database. The cache's database is the
+    // same `ad4m_db.sqlite` under OPFS; under the file-store backend the
+    // snapshot holds only `Ad4mDb`'s own connection, so the cache is in
+    // memory and rebuilt from the store (a cache loses nothing but reads).
+    let kel_path = match crate::web::db::backend() {
+        Some(crate::web::db::Backend::Opfs) => std::path::PathBuf::from(crate::web::db::DB_FILE),
+        _ => std::path::PathBuf::from(":memory:"),
+    };
+    let identity_settings = crate::identity::IdentitySettings::from_config(
+        &crate::config::get_global_config(),
+        boot_config
+            .seed
+            .as_ref()
+            .and_then(|seed| seed.identity_store.as_ref()),
+    );
+    crate::identity::init(&kel_path, &identity_settings).map_err(|e| format!("identity: {e}"))?;
+    // The local identities' logs load on the event loop (it reads the cache,
+    // which an empty database answers empty): `identity::init`'s STARTED is
+    // set, so the link paths never wait on this.
+    crate::rt::spawn(crate::identity::load_local_identities());
 
     // The perspectives the database kept (phase A2), as native `run()` opens them. Their
     // links come from the database's `link` rows where any are left (the SPARQL migration);
