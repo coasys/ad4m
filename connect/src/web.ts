@@ -142,11 +142,15 @@ const styles = css`
   /* Auto margins centre a short view and start an overflowing one at the top, where the
      modal's scroll reaches it; justify-content: center would spill the top of a long view
      over the header. */
-  .modal-content > * {
+  .modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
     margin-block: auto;
   }
 
-  .modal.connected .modal-content > * {
+  /* The connected view fills the modal and scrolls inside its own panels. */
+  .modal.connected .modal-body {
     margin-block: 0;
     flex: 1 1 auto;
     min-height: 0;
@@ -901,14 +905,16 @@ export class Ad4mConnectElement extends LitElement {
               </header>
             `}
             <main class="modal-content">
-              ${this.renderViews()}
-              ${!connected && this.core.browserTab ? html`
-                <adam-status
-                  .status=${this.adamStatus}
-                  .refreshing=${this.adamStatusRefreshing}
-                  @refresh=${this.refreshAdamStatus}
-                ></adam-status>
-              ` : ''}
+              <div class="modal-body">
+                ${this.renderViews()}
+                ${!connected && this.core.browserTab ? html`
+                  <adam-status
+                    .status=${this.adamStatus}
+                    .refreshing=${this.adamStatusRefreshing}
+                    @refresh=${this.refreshAdamStatus}
+                  ></adam-status>
+                ` : ''}
+              </div>
             </main>
           </div>
           <div class="backdrop" />
