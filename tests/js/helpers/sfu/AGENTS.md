@@ -4,12 +4,30 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 
 | Suite | Languages | CI |
 |---|---|---|
-| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | `SFU_E2E_SET=pr\|timing\|all` (unset: `all`) picks the scenarios and whether their holds run (`e2e/sets.ts`): `pr` runs every scenario but the timed-throughout `TIMED_SCENARIOS` (E6: outages past the disconnect grace; E24: a rate over a 20 s window), and a hold (`call.holds`) there checks its condition once and logs the skip; `timing` runs, in full, `TIMED_SCENARIOS` and `HOLD_SCENARIOS` (E19, E20, E21, E23: timed only in their holds, E23's one past the 90 s stale bound). Nightly, `integration-tests-sfu-e2e-timing` runs the `timing` set. `integration-tests-sfu-e2e` runs the `pr` set: on every PR that passes `heavy_gate` (a draft PR, or one not targeting dev, halts there first), except one whose changed files are all on `.circleci/sfu-e2e-skip-paths` (docs, other apps, other suites; syntax in the header of `.circleci/scripts/paths-changed.sh`; the path gate runs only after `heavy_gate`), and on every dev push. The `full-ci` label or `[full-ci]` forces it through the path gate (`CI_FULL_CI`, written to `$BASH_ENV` by `heavy_gate`). A red run of either job on dev opens the GitHub issue `dev red: <job>` (`.circleci/AGENTS.md`) |
+| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | `SFU_E2E_SET=pr\|timing\|all` (unset: `all`) picks the scenarios and whether their holds run (`e2e/sets.ts`): `pr` runs every scenario but the timed-throughout `TIMED_SCENARIOS` (E6: outages past the disconnect grace; E24: a rate over a 20 s window), and a hold (`call.holds`) there checks its condition once and logs the skip; `timing` runs, in full, `TIMED_SCENARIOS` and `HOLD_SCENARIOS` (E19, E20, E21, E23, E25–E29: timed only in their holds, E23's one past the 90 s stale bound, E27–E29's past the 30 s RPC timeout or offer resend). Nightly, `integration-tests-sfu-e2e-timing` runs the `timing` set. `integration-tests-sfu-e2e` runs the `pr` set: on every PR that passes `heavy_gate` (a draft PR, or one not targeting dev, halts there first), except one whose changed files are all on `.circleci/sfu-e2e-skip-paths` (docs, other apps, other suites; syntax in the header of `.circleci/scripts/paths-changed.sh`; the path gate runs only after `heavy_gate`), and on every dev push. The `full-ci` label or `[full-ci]` forces it through the path gate (`CI_FULL_CI`, written to `$BASH_ENV` by `heavy_gate`). A red run of either job on dev opens the GitHub issue `dev red: <job>` (`.circleci/AGENTS.md`) |
 | `test-sfu-turn`: calls through a real TURN relay with executor-minted credentials (under a minute after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-turn` does both); Docker | no CI job: run it by hand when `sfu_ice_servers`, credential minting or the SDK's ICE server handling changes |
 | `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
+- **T21 executor logs.** T21 starts its own two executors. Each one's stdout
+  and stderr go to `executor-node1.log` and `executor-node2.log` in the
+  scenario run directory `ctx.tmpDirBase` (`<tmpdir>/ad4m-sfu-test-t21-*`,
+  `executor-log.ts`). Nightly, `integration-tests-sfu` copies that directory
+  into the `sfu-t21-logs` artifact on a pass and on a failure
+  (`SFU_KEEP_LOGS`), then removes it. T21 starts no cascade nodes.
+  `tests/sfu-t21-logs.unit.test.ts` (`pnpm run test-perf-unit`) checks the
+  files and that copy glob. The log file is opened before the executor
+  starts.
+- **A scenario attaches its renegotiation wire before the join.** The SFU
+  publishes a joining peer's first offer as soon as it processes
+  `sfu.callJoin` and sends it again only 10 s later, so a wire attached after
+  the join leaves the peer without media for most of a media window. Join
+  with `joinWithRenegotiation` (`renegotiation.ts`; `clusterJoinNode` in
+  `users.ts` builds its node argument): it attaches the wire, follows cascade
+  redirects to `redirectTargets`, and holds offers until the join answer is
+  applied. `tests/sfu-renegotiation.unit.test.ts` (`pnpm run test-perf-unit`)
+  pins it.
 - **Browser suite (`tests/js/tests/sfu-browsers.test.ts`, helpers in
   `tests/js/helpers/sfu/browser/`).** Each user calls from its own
   Playwright browser context, loading `core/lib/index.js` from a loopback
@@ -128,6 +146,29 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   E18 makes the same cut, then fires `online` in the participant process
   (`Participant.networkChanged`). Both assert the call came back in place:
   u2 saw no departures, so no rebuild.
+- E25-E30 fault one participant's executor WebSocket and need no `sudo`. The
+  participant (carol) dials a `WsShaper` (`helpers/sfu/faults/wsproxy.ts`) that
+  forwards to the executor; `world.routeThrough(name, port)` swaps her port.
+  The proxy can `cut()` the sockets (E25), `silence()` them (forward nothing,
+  E26), `blackout()` (hold new dials until `restore()`, E30), and
+  `intercept({ direction, match, once, action })` a whole WebSocket message,
+  fragments included, so the stream stays valid: a lost answer request (E27), a
+  lost offer event (E28), a lost answer reply (E29, `replyTo(method)`), and the
+  state events eaten while only the `sfu.callResume` reply may bring them (E30).
+  Matching raw RPCs on the wire is exempt from the "no raw call RPCs" rule: the
+  participants still call only through the SDK. They settle at full size
+  first; after the fault they accept video on any layer, as E17 does after its
+  switch: they test the signalling's recovery, not the bandwidth estimate
+  (E9 and E24 cover the layer choice). `RunChecks`
+  (`faults/checks.ts`) samples media through each fault window and fails on a
+  departure or a media stall; it is the seed of the shared Monitor of #1891
+  slice 2b. An `uninterrupted` window with no sample that could judge media
+  fails too, so every row (E25-E30) waits for one (`untilJudged`) before it
+  ends its window: the PR set skips the holds, and a quick recovery would end
+  the window before a sample could judge media. Every bound
+  is in `faults/timing.ts`, with its source named. Unit tests of the frame
+  parser, the whole-message drop and `RunChecks`:
+  `tests/sfu-faults.unit.test.ts` (`test-perf-unit`).
 - `@roamhq/wrtc` fires `iceconnectionstatechange` when libwebrtc's legacy
   ICE state changes, but `iceConnectionState` returns the standardized
   state, which libwebrtc changes just after. On a loaded host a listener
@@ -171,8 +212,9 @@ room, and a room created again, continues it, so a roster from an earlier
 life of the room is older), so a client can drop a roster whose
 `revision` is older than one it already applied. The SDK
 keys participants by participant id from it; when the roster stops listing
-this session (its `participantId`) for 3 s and `sfu.callResume` does not list
-it either, the SDK rebuilds the call, but a replaced session never does; tracks are attributed only by the `trackMapping`
+this session (its `participantId`), the SDK asks `sfu.callResume` at once and
+rebuilds the call when the reply does not list it either (unless a roster
+newer than the ask lists it), but a replaced session never does; tracks are attributed only by the `trackMapping`
 mids (which name
 the participant id); a session never receives its own media or its own
 `sfu-data` (`senderParticipantId`), but does receive its agent's other
@@ -224,14 +266,14 @@ rooms lock, so a join that holds the lock counts, and it covers the resume
 roster publish as well as the command waiting for a slot in the bounded queue.
 on ICE `disconnected` or a network change the SDK restarts ICE in place (the
 SFU stays the only offerer: the restart comes as a server renegotiation
-offer), and rebuilds the call if that has not reconnected within 15 s; after
-a socket reconnect with no network change it restarts ICE only if ICE is not
-connected 2 s later; a failed connection is rebuilt at once, a rebuild
+offer), and the restart ends when ICE says `connected` or `failed`; after
+a socket reconnect the SDK asks `sfu.callResume`, and ICE state alone
+decides whether anything is restarted; a failed connection is rebuilt at once, a rebuild
 retries the join for 120 s, and either terminal give-up — the 120 s spent
 without a rejoin, or a 4th rebuild inside 2 min — ends the call, in this
 order: `participant-left` for each participant, then `error`, then the
 connection closes, the `sfu.callLeave` request starts (the end does not wait
-for its reply) and `call-ended` (`{ reason: "gave-up" }`, also on the
+for its reply) and `ended` (`{ reason: "gave-up", error }`, also on the
 `Session`, which goes idle) is emitted for the UI to show; a new `join`
 starts over. A rebuild keeps the participants and clears only their media:
 it refreshes `hasAudio` and `hasVideo`, then emits one `stream-removed` per
@@ -247,19 +289,33 @@ again from the cache when the executor resends its offer or the resume
 reply carries it. Once the socket is back, `sfu.callResume` returns what went by — the
 session's pending offer and the room's roster, applied like the events
 that carry them; a resume the socket fails keeps the call, and a 403 ends
-it (`call-ended`, `{ reason: "refused" }`: the executor refused the
+it (`ended`, `{ reason: "refused", error }`: the executor refused the
 resume — the session is another agent's, or this agent is no longer a
 member). Of the server offers waiting, only the newest
 is applied; no RPC runs on the offer queue (an answer is sent without
 waiting for its reply) and SDP steps run to their end; a resume's ask
-waits off the queue, bounded by `RESUME_STEP_TIMEOUT_MS` (10 s) and
-by the restart's remaining window when one is in flight, so the restart
-offer it triggers is answered while the reply is still out. The restart names the session's `participantId` (only that session
+waits off the queue, so the restart
+offer it triggers is answered while the reply is still out.
+The call layer's one media-monitoring timer is the receive-stall watchdog
+(RTP statistics raise no event, so it polls them once a second): a
+connected call that has received a track from another participant and sends
+media, but has received no RTP for 5 s, and no
+receiver report (`remote-inbound-rtp`, the SFU's report on this client's own
+media) for more than two report intervals (video 1 s, audio 5 s: so more than
+10 s with audio only), restarts ICE; both windows start again when this client's
+media turns back on after a silence, and the video interval counts from when
+video starts going out. A stall again after that restart rebuilds
+the call, counted in the rebuild budget. A call that sends nothing is never
+judged. The rejoin back-off of a rebuild stays a timer too: no event says
+the executor can take a join. Mesh calls keep their own media check
+(`MeshManager`). The restart names the session's `participantId` (only that session
 restarts, never another device of the agent), and a manager with no session
 (join not back, left, replaced) sends none. A room roster that leaves this
-session out for 3 s asks `sfu.callResume` and rebuilds the call when its
-reply says the session is not listed — an ask the socket fails is asked
-again within the grace while the roster still omits it; a roster that
+session out asks `sfu.callResume` and rebuilds the call when its
+reply says the session is not listed. An ask that times out (408) on an open
+socket is asked once more, and a second timeout rebuilds the call (a departed
+session gets no more rosters, so no event may come); an ask the closed socket
+fails (503) waits for the reconnect. A roster that
 lists it, as during a restart in place, changes nothing.
 `ApiClient` drops an executor socket whose ping stays unanswered for a ping
 interval (10 s, `PING_INTERVAL_MS`; longer while a large write it sent may
@@ -291,8 +347,8 @@ request on a socket that keeps delivering fails as an RPC timeout, not a
 dead socket. A probe that gives up only redials, at once and without
 backoff — socket evidence is not a network change, so no `onNetworkChange`
 fires for it; `onReconnect` on the new socket is its signal, and the SFU
-answers that with `socketBack` (resend what a fault kept, `sfu.callResume`,
-`checkIceSoon`), not an immediate ICE restart. The call layer never probes
+answers that with `socketBack` (resend what a fault kept, `sfu.callResume`),
+not an immediate ICE restart. The call layer never probes
 the socket: ICE `disconnected` is media evidence, and its whole answer is
 the ICE restart.
 
@@ -454,6 +510,13 @@ section `replaceTrack` has to add; the offerer's sweep resends such an offer
 while it stays unanswered. T20 pins that with a lost ICE restart offer, which
 it causes through `onNetworkChange`.
 
+Mesh codecs: the two browsers negotiate with each other. Before the mesh
+applies a peer's description, it removes `max-fs` and `max-fr` from the VP9
+lines (`core/src/neighbourhood/meshSdp.ts`). Firefox adds them, and WebKit on
+GStreamer creates no VP9 encoder for a format that has them: it negotiates VP9
+and sends no video. WebKit moves to VP9 when its VP8 encoder fails mid-call
+(`Failed to encode frame`, seen under CPU load).
+
 Mesh presence (`core/src/neighbourhood/Session.ts`): each device in a mesh
 call puts two links into its agent's one online status, once, at join: a
 presence link (source `did#device`, `ad4m://session/in-call`, target the
@@ -485,7 +548,7 @@ kind without a word) never goes stale. Status writes are join, leave, and
 one repair when a poll finds a stale device of this agent (its links go) or
 this device's presence link or marker missing (a sibling took them out while it missed
 beats; they go back), at most once per 90 s; nothing is written over a
-status that reads as none. The beat stops on leave, destroy and `replaced`.
+status that reads as none. The beat stops on leave, destroy and `ended`.
 A tab reopened in the same browser profile keeps its device id
 (`localStorage`) and simply takes its links over. `sfu-browsers.test.ts` pins
 both: the same-profile rejoin lists the user once, and a dead second device
