@@ -414,9 +414,9 @@ tests name them by these names.
   one, an absent record counting as version 0 so the first write is version 1 (`409 {version}`). A `recoveryKey` needs the current master's
   attestation (`record::verify_attestation`, `400 attestation`). A device-signed write copies
   the stored record's counting recovery key and attestation unchanged (`record::recovery_of`),
-  or carries none when that is none (`400 recovery-key`). Only a master-signed write installs,
-  replaces or drops it. After a rotation the old master's attestation is refused, and a device
-  write drops the key until the new master attests it again. A kept write gets a receipt
+  or carries none when the stored record names none (`400 recovery-key`). Only a master-signed
+  write installs, replaces or drops it. After a rotation the old master's attestation no longer
+  counts, and the store takes no device write until the new master attests the key again. A kept write gets a receipt
   signed by the store's head key (`StoreKey::sign_receipt`, `record::RecordReceipt`,
   `coasys:record-receipt` over `{scid, version, envelope, seq, kelHash, time, store}`, `seq` and
   `kelHash` the head the write was checked at and `time` the store's clock then), stored in `records.receipt` and

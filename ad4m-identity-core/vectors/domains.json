@@ -222,6 +222,23 @@
       }
     },
     {
+      "domain": "coasys:holder-fact",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "8eabff8e825bc092996d53a31ca7a32c8085f0e3124a5b55dc697dcbc33ab493f9238196f20ec8a84a1fdd2286f8b202a16461d7a881caab102c8c8c60eb6e09",
+      "signingBytes": "{\"domain\":\"coasys:holder-fact\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:holder-fact\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:holder-fact"
+      }
+    },
+    {
       "domain": "coasys:session",
       "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
       "signature": "a36cce78dcadc5590745741c2f9a15a3cfc14ffc7d4231a57cdeb56c42184e01ec528c822ec9dbb410553e8644912c7fe6034b9d0f08ebb24211bbfa8e365600",
@@ -359,6 +376,11 @@
     },
     {
       "name": "coasys:record-receipt",
+      "owner": "device linking",
+      "scheme": "domain-field"
+    },
+    {
+      "name": "coasys:holder-fact",
       "owner": "device linking",
       "scheme": "domain-field"
     },

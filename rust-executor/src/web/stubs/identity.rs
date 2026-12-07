@@ -83,6 +83,24 @@ pub mod resolver {
         pub verdict: LinkVerdict,
         pub person: Option<String>,
     }
+
+    /// What native's bulk import read about a file's signers. Empty here: the web executor
+    /// reads no key log, so an import judges every signer as unknown.
+    #[derive(Default)]
+    pub struct ImportSigners(());
+
+    /// Native's resolver. Never built in the web executor ([`super::current_resolver`] is
+    /// `None`), so an import never reads signers.
+    pub enum Resolver {}
+
+    impl Resolver {
+        pub async fn read_import_signers(
+            &self,
+            _signers: &[(String, Option<u64>)],
+        ) -> ImportSigners {
+            match *self {}
+        }
+    }
 }
 
 /// The key map of native `identity::cache`: only the hold [`prepare_link_signers`] returns.
@@ -170,6 +188,7 @@ pub fn check_signed_entered<T: serde::Serialize>(
 /// [`check_signed`] for the bulk import.
 pub fn check_signed_import<T: serde::Serialize>(
     expr: &Expression<T>,
+    _signers: &resolver::ImportSigners,
     received_at: Option<u64>,
 ) -> resolver::CheckedLink {
     check(expr, None, received_at, false)
@@ -213,6 +232,16 @@ pub async fn read_logs_of(_people: &[&str]) -> Result<(), String> {
 /// No log to fetch: there is no key index.
 pub async fn prepare_link_signers(_links: &[LinkExpression]) -> cache::PendingHold {
     cache::PendingHold::none()
+}
+
+/// No resolver runs in the web executor: an import reads no signers.
+pub(crate) fn current_resolver() -> Option<std::sync::Arc<resolver::Resolver>> {
+    None
+}
+
+/// No key log is read, so no signer needs preparing.
+pub(crate) fn signers_to_prepare(_links: &[LinkExpression]) -> Vec<(String, Option<u64>)> {
+    Vec::new()
 }
 
 /// No agent is bound to an identity, so a link carries no anchor.
