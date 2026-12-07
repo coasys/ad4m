@@ -7,7 +7,7 @@ import autoBind from "auto-bind";
 
 import { Ad4mConnectOptions, ConnectionStates, AuthStates, ConfigStates, RemoteHost, UserInfo } from './types';
 import { toUserInfo, requestPayment } from './services/hostIndex';
-import { BROWSER_MODE, clearMode, leaderBuildMismatch, peekToStatus, readBrowserStorage, readExecutorStatus, readLogTail, readMode, writeMode, startBrowserTab, type AgentPeek, type BrowserExecutorStatus, type BrowserPerspectiveStatus, type BrowserProgress, type BrowserStatus, type BrowserStorage, type BrowserTab } from './browserExecutor';
+import { BROWSER_MODE, clearMode, leaderBuildMismatch, peekToStatus, readBrowserStorage, readExecutorStatus, readLogTail, readMode, requestPersistentStorage, writeMode, startBrowserTab, type AgentPeek, type BrowserExecutorStatus, type BrowserPerspectiveStatus, type BrowserProgress, type BrowserStatus, type BrowserStorage, type BrowserTab } from './browserExecutor';
 
 const DEFAULT_PORT = 12000;
 /** What the executor says, in words, when a call needs keys a locked wallet cannot open. */
@@ -597,6 +597,15 @@ export default class Ad4mConnect extends EventTarget {
   /** Storage backend and persistence of the in-tab executor; null when not running. */
   async browserStorage(): Promise<BrowserStorage | null> {
     return this.browserTab ? readBrowserStorage(this.browserTab, this.options.webExecutor || {}) : null;
+  }
+
+  /**
+   * Ask this browser to keep the origin's data under storage pressure ("Keep this data" in the
+   * dialog's Advanced tab). The browser may refuse; `browserStorage()` then still reports
+   * `persistent: false`.
+   */
+  async persistBrowserStorage(): Promise<boolean> {
+    return requestPersistentStorage();
   }
 
   /**

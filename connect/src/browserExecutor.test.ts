@@ -41,7 +41,7 @@ vi.mock('./utils', async (importOriginal) => ({
 
 import Ad4mConnect from './core';
 import { Ad4mClient } from '@coasys/ad4m';
-import { assetSource, resolveSeedUrl, hasStoredBrowserSession, untarGz, paxRecords, MAX_PACKAGE_COMPRESSED_BYTES, MAX_DIR_FILE_BYTES, readIceServers, writeIceServers, clearIceServers } from './browserExecutor';
+import { assetSource, resolveSeedUrl, hasStoredBrowserSession, untarGz, paxRecords, MAX_PACKAGE_COMPRESSED_BYTES, MAX_DIR_FILE_BYTES, readIceServers, writeIceServers, clearIceServers, requestPersistentStorage } from './browserExecutor';
 import { getLocal } from './utils';
 
 const options = (webExecutor: object = {}) => ({
@@ -674,6 +674,32 @@ describe('Run ADAM in this browser', () => {
       clearIceServers();
       expect(readIceServers()).toBeNull();
       expect(localStorage.getItem('ad4m-ice-servers')).toBeNull();
+    });
+  });
+
+  describe('keeping the browser\'s data', () => {
+    /** Give the tab's navigator a StorageManager, which happy-dom has none of. */
+    const withStorageManager = (manager: unknown) => {
+      Object.defineProperty(navigator, 'storage', { value: manager, configurable: true });
+      return () => { delete (navigator as unknown as Record<string, unknown>).storage; };
+    };
+
+    it('asks the browser to keep the data and answers what it said', async () => {
+      const restore = withStorageManager({ persist: vi.fn().mockResolvedValue(true) });
+      expect(await requestPersistentStorage()).toBe(true);
+
+      const refusing = withStorageManager({ persist: vi.fn().mockResolvedValue(false) });
+      expect(await requestPersistentStorage()).toBe(false);
+      refusing();
+
+      // A browser without the API, or one whose answer throws, counts as a refusal.
+      withStorageManager({ persist: vi.fn().mockRejectedValue(new Error('nope')) });
+      expect(await requestPersistentStorage()).toBe(false);
+      restore();
+    });
+
+    it('a browser without storage.persist refuses', async () => {
+      expect(await requestPersistentStorage()).toBe(false);
     });
   });
 

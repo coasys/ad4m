@@ -928,3 +928,12 @@ export async function readBrowserStorage(tab: BrowserTab, options: WebExecutorOp
   const persistent = await navigator.storage?.persisted?.().catch(() => false) ?? false;
   return { backend: status.backend, persistent, role: tab.role, filesSaved: options.files !== null };
 }
+
+/**
+ * `navigator.storage.persist()`: ask the browser to keep this origin's data when it is short
+ * of storage. It may refuse (a site the person does not use often, or never installed), and a
+ * browser without the API refuses too — `false` in both cases.
+ */
+export async function requestPersistentStorage(): Promise<boolean> {
+  return await navigator.storage?.persist?.().catch(() => false) ?? false;
+}
