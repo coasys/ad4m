@@ -13,10 +13,13 @@
 //! the store last kept for it, versioned with the judge that wrote it
 //! ([`crate::identity::verdict::VERIFIER_VERSION`]). A row is keyed on the target as the
 //! store normalises it, so a removal by any spelling of the target finds it. The rebuild
-//! trusts the persisted verdict — it is the store's own judgement of that proof, and on
-//! wasm32 the judge's inputs (the signature, `SignerLog::Unknown`) do not change — so
+//! trusts the persisted verdict — it is the store's own judgement of that proof — so
 //! [`restore`] re-judges only a row whose verdict is missing or another version's, and
-//! writes the verdict it computes back with the row.
+//! writes the verdict it computes back with the row. A persisted verdict is not final for
+//! a listed signer: the judge's inputs (the signer's key log) change while the executor
+//! runs and between runs, the re-check judges the link again when they do, what the
+//! re-check writes is mirrored back to the row, and once after boot every link stored
+//! with a person is re-judged on a refreshed log.
 //!
 //! A row write that fails is returned to the caller and latched: the next
 //! [`crate::web::db::flush`] (the host's `files.flush`, which `terminate` runs) reports it,

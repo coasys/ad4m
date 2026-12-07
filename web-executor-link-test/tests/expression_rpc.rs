@@ -2,9 +2,8 @@
 //! a page calls them: `expression.get`, `expression.getRaw`,
 //! `expression.getMany` and `expression.create` run on a language the host
 //! registered — the reads a join needs (the 404 "Unknown type: expression.get"
-//! they used to answer). `expression.interact`/`interactions` reach the same
-//! handlers but the controller answers that interactions are not available in
-//! the web executor — the host's export table has no interaction dispatch.
+//! they used to answer). `expression.interact`/`interactions` answer 501: the
+//! host's export table has no interaction dispatch.
 //! And a method the SDK knows that the executor does not serve answers 501
 //! ("not supported in the web executor", api/unsupported_wasm.rs), where a
 //! name outside the SDK still answers 404.
@@ -58,6 +57,10 @@ fn fixture_host() -> js_sys::Function {
                     };
                     match answer {
                         Ok(text) => {
+                            // The host's reply envelope (`language-host.ts`:
+                            // `{ok, undefined}`); the fixture never answers
+                            // `undefined`.
+                            let text = format!("{{\"ok\":{text},\"undefined\":false}}");
                             let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(&text));
                         }
                         Err(message) => {
@@ -125,21 +128,21 @@ async fn expression_calls_reach_the_registered_language() {
     .await;
     assert_eq!(url, json!(format!("{LANG}://created-1")), "{url}");
 
-    // Interactions reach the handler, but the host has no interaction
-    // dispatch: the controller's not-available error, not 404.
-    let reply = frame(
-        "expression.interact",
-        json!({ "url": format!("{LANG}://message-1"), "interactionCall": { "name": "vote", "parametersStringified": "{}" } }),
-    )
-    .await;
-    assert_eq!(reply["error"]["code"], 500, "{reply}");
-    assert!(
-        reply["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("not available in the web executor"),
-        "{reply}"
-    );
+    // Interactions are not served (the host has no interaction dispatch):
+    // both answer 501, as every other SDK method the web executor lacks.
+    for (method, params) in [
+        (
+            "expression.interact",
+            json!({ "url": format!("{LANG}://message-1"), "interactionCall": { "name": "vote", "parametersStringified": "{}" } }),
+        ),
+        (
+            "expression.interactions",
+            json!({ "url": format!("{LANG}://message-1") }),
+        ),
+    ] {
+        let reply = frame(method, params).await;
+        assert_eq!(reply["error"]["code"], 501, "{method}: {reply}");
+    }
 
     // The SDK-known methods the web executor cannot serve answer 501 —
     // the answer a caller can tell from "this method does not exist".

@@ -6,7 +6,7 @@
 //! The list is `core/src/generated/api/RpcMethods.ts` minus what the wasm
 //! handler map registers (`api/mod_wasm.rs`): agent.*, perspective.*,
 //! neighbourhood.*, language.get, language.applyTemplate,
-//! runtime.linkLanguageTemplates and expression.* are real, and
+//! runtime.linkLanguageTemplates and expression.* (but the interactions) are real, and
 //! `events.watch`/`events.unwatch` are served by the socket reader, not the
 //! map. A new method the SDK gains registers here until the web executor
 //! serves it.
@@ -62,6 +62,10 @@ pub const UNSUPPORTED: &[&str] = &[
     "ai.updateEndpoint",
     "ai.updateModel",
     "ai.updateTask",
+    // expression.* interactions (the language host's export table has no
+    // interaction dispatch; get/getMany/getRaw/create are real)
+    "expression.interact",
+    "expression.interactions",
     // hosting.* (no hosting service)
     "hosting.info",
     "hosting.requestPayment",

@@ -159,6 +159,8 @@ async fn create_expression(params: Value, ctx: Arc<RequestContext>) -> Result<Va
     Ok(Value::String(url))
 }
 
+// Native only: the web executor answers 501 (`api/unsupported_wasm.rs`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 async fn get_interactions(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let url = params.require_str("url")?;
     let decoded_url = urlencoding::decode(&url)
@@ -184,6 +186,7 @@ async fn get_interactions(params: Value, _ctx: Arc<RequestContext>) -> Result<Va
     Ok(serde_json::to_value(Vec::<InteractionMeta>::new())?)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 async fn interact_expression(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let url = params.require_str("url")?;
     let body: InteractionCallWrapper = serde_json::from_value(params.clone())
@@ -238,15 +241,20 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // The caller signs the new expression as itself (`ctx.acts_as()`).
     map.method::<CreateExpressionRequest, String>("expression.create", create_expression)
         .guard(Guard::Cap(EXPRESSION_CREATE_CAPABILITY.clone()));
-    map.method::<ExpressionUrlRequest, Vec<InteractionMeta>>(
-        "expression.interactions",
-        get_interactions,
-    )
-    .read()
-    .guard(read());
-    // The interaction's result, JSON-encoded (`"null"` when it returns nothing).
-    map.method::<ExpressionInteractRequest, String>("expression.interact", interact_expression)
-        .guard(Guard::Cap(EXPRESSION_UPDATE_CAPABILITY.clone()));
+    // The web executor answers both 501 (`api/unsupported_wasm.rs`): its
+    // language host has no interaction dispatch.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        map.method::<ExpressionUrlRequest, Vec<InteractionMeta>>(
+            "expression.interactions",
+            get_interactions,
+        )
+        .read()
+        .guard(read());
+        // The interaction's result, JSON-encoded (`"null"` when it returns nothing).
+        map.method::<ExpressionInteractRequest, String>("expression.interact", interact_expression)
+            .guard(Guard::Cap(EXPRESSION_UPDATE_CAPABILITY.clone()));
+    }
 }
 
 #[cfg(test)]

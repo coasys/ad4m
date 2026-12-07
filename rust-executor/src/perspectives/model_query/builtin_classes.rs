@@ -104,8 +104,8 @@ fn read_back(name: &str, sdna: &str) -> ModelShape {
     // — a link whose signature does not hold never counts. These are the
     // executor's own bundled definitions with no agent to sign as, so they
     // carry a throwaway `did:key` signature: verified at insert, judged
-    // `valid`, never trusted elsewhere. An unanchored `did:key` with no log
-    // counts on both targets.
+    // `valid` (an unanchored `did:key` with no log counts), never trusted
+    // elsewhere.
     let signer = scratch_signer();
     for link in parse_shacl_to_links(sdna, name)
         .unwrap_or_else(|e| panic!("built-in class {name}: invalid SHACL: {e}"))

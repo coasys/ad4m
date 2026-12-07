@@ -18,7 +18,9 @@ import type { WebExecutorCore } from './worker.ts'
 
 // The flat exports a language may provide (rust-executor
 // languages/capability.rs `export_name`), minus the agent-language-only
-// identity and token exports.
+// identity writes and the token exports. `identityLog` and
+// `identityKeyOwner` are the reads `IdentityBackend` makes through the
+// channel — the agent language's key-log and key-index answers.
 export const EXPORTS = [
   'expressionGet',
   'expressionCreate',
@@ -35,6 +37,8 @@ export const EXPORTS = [
   'telepresenceGetOnlineAgents',
   'telepresenceSendSignal',
   'telepresenceSendBroadcast',
+  'identityLog',
+  'identityKeyOwner',
 ] as const
 
 type ExportName = (typeof EXPORTS)[number]
@@ -83,7 +87,12 @@ export function createLanguageHost(core: WebExecutorCore): LanguageHost {
         throw new Error(`language ${language} has no export ${exportName}`)
       }
       const args = JSON.parse(argsJson) as unknown[]
-      return JSON.stringify((await fn.apply(hosted, args)) ?? null)
+      const result = await fn.apply(hosted, args)
+      // `undefined` is marked, not collapsed to `null`: for an export whose
+      // contract has no `undefined` answer it is a refusal, which the
+      // identity reads must tell from a `null` result (`identityLog` with no
+      // log answers `null`).
+      return JSON.stringify({ ok: result ?? null, undefined: result === undefined })
     },
   }
 }

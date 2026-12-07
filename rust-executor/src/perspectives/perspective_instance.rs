@@ -4647,6 +4647,22 @@ impl PerspectiveInstance {
             after.person = now.person;
             rewritten.push((before, after));
         }
+        // The durable rows take the verdicts the re-check wrote, still under
+        // `persist_lock`: a stored verdict is not final for a listed signer, so a restart
+        // must not resurrect the verdict the re-check replaced (no-op on native).
+        if !rewritten.is_empty() {
+            let links: Vec<LinkExpression> = rewritten
+                .iter()
+                .map(|(_, after)| LinkExpression::from(after.clone()))
+                .collect();
+            super::link_rows::mirror(
+                &self.persisted.load().uuid,
+                &self.sparql_store,
+                &[],
+                &links,
+                false,
+            )?;
+        }
         Ok(rewritten)
     }
 

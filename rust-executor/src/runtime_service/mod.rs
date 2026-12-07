@@ -34,16 +34,8 @@ pub struct BootstrapSeed {
     pub identity_store: Option<IdentityStoreSeed>,
 }
 
-/// A seed's `identityStore`: the store's base URL and the keys (bare Ed25519 multikeys, `z6Mk…`)
-/// its signed heads must carry. A list, so the store's key can rotate. Both are required; a
-/// field this build does not know (one a newer seed adds) is ignored, so a newer seed stays
-/// readable to an older executor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IdentityStoreSeed {
-    pub url: String,
-    pub keys: Vec<String>,
-}
+mod seed;
+pub use seed::IdentityStoreSeed;
 
 use serde::{Deserialize, Serialize};
 
