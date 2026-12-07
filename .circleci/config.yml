@@ -1865,9 +1865,10 @@ jobs:
             cp -r /tmp/ad4m-sfu-test-* "$TEST_ARTIFACTS/" 2>/dev/null || true
       - run:
           # T21's executor logs show how long the cascade pipe took to connect,
-          # also on a pass (a slow pass is the signal). Only T21's directories, to
-          # keep the artifact small, in a directory of their own because `test-artifacts/perf`
-          # is stored by perf_finish.
+          # also on a pass (a slow pass is the signal). T21 writes
+          # executor-node1.log and executor-node2.log into its run directory.
+          # Only those directories, to keep the artifact small, in a directory
+          # of their own because `test-artifacts/perf` is stored by perf_finish.
           name: Collect T21 logs
           when: always
           command: |

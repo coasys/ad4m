@@ -6,6 +6,7 @@ import path from "path";
 import { fileURLToPath } from 'url';
 import { dirname } from 'path';
 import { configureSharedStores } from './sharedStores';
+import { attachExecutorLog } from '../helpers/sfu/executor-log';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -273,6 +274,9 @@ export async function startExecutor(dataPath: string,
     initArgs: string[] = [],
     // The first line of the executor's stdin: the custody credential of `--custody-channel`.
     stdinFirstLine?: string,
+    // Stdout and stderr from the first byte. T21 points this at a file in the
+    // scenario run directory, which is the only path the nightly job copies.
+    logPath?: string,
 ): Promise<ChildProcess> {
     if (runHolochain && (!proxyUrl || !bootstrapUrl)) {
         const services = await ensureSharedLocalServices();
@@ -351,7 +355,7 @@ export async function startExecutor(dataPath: string,
     if (adminCredential) { args.push('--admin-credential', adminCredential); }
     else { args.push('--insecure-no-admin-credential'); }
 
-    return spawnExecutor(args, apiPort, { enableMcp, env, stdinFirstLine });
+    return spawnExecutor(args, apiPort, { enableMcp, env, stdinFirstLine, logPath });
 }
 
 /** The `ad4m-executor` binary the suites run: `EXECUTOR_PATH` if set (as in
@@ -380,9 +384,11 @@ export async function spawnExecutor(
          * from its environment or command line, which other processes can read).
          */
         stdinFirstLine?: string;
+        /** Stdout and stderr, from the first byte. */
+        logPath?: string;
     } = {},
 ): Promise<ChildProcess> {
-    const { enableMcp = false, env = {}, onOutput, stdinFirstLine } = opts;
+    const { enableMcp = false, env = {}, onOutput, stdinFirstLine, logPath } = opts;
     const executorProcess = spawn(executorBinary(), args, {
         stdio: [stdinFirstLine === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         // AD4M_EXIT_WITH_PARENT: the executor ends with this process, however it ends. A
@@ -398,6 +404,7 @@ export async function spawnExecutor(
     // survives in the startup-failure tail. Every data handler below gets strings.
     executorProcess.stdout!.setEncoding('utf8');
     executorProcess.stderr!.setEncoding('utf8');
+    if (logPath) attachExecutorLog(executorProcess, logPath);
     // The last output lines, for the error when the executor never gets ready.
     const recentOutput: string[] = [];
     const recordOutput = (data: any) => {
