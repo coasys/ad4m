@@ -6,7 +6,7 @@ import autoBind from "auto-bind";
 
 import { Ad4mConnectOptions, ConnectionStates, AuthStates, ConfigStates, RemoteHost, UserInfo } from './types';
 import { toUserInfo, requestPayment } from './services/hostIndex';
-import { BROWSER_MODE, clearMode, leaderBuildMismatch, peekToStatus, readBrowserStorage, readExecutorStatus, readLogTail, readMode, writeMode, startBrowserTab, type AgentPeek, type BrowserExecutorStatus, type BrowserPerspectiveStatus, type BrowserStatus, type BrowserStorage, type BrowserTab } from './browserExecutor';
+import { BROWSER_MODE, clearMode, leaderBuildMismatch, peekToStatus, readBrowserStorage, readExecutorStatus, readLogTail, readMode, writeMode, startBrowserTab, type AgentPeek, type BrowserExecutorStatus, type BrowserPerspectiveStatus, type BrowserProgress, type BrowserStatus, type BrowserStorage, type BrowserTab } from './browserExecutor';
 
 const DEFAULT_PORT = 12000;
 /** What the executor says, in words, when a call needs keys a locked wallet cannot open. */
@@ -489,8 +489,8 @@ export default class Ad4mConnect extends EventTarget {
       this.browserProgress = tab.progress ?? this.browserProgress ?? null;
       tab.onProgress = (update) => {
         if (this.browserTab !== tab) return;
-        this.browserProgress = update;
-        this.dispatchEvent(new CustomEvent('browserprogress', { detail: update }));
+        this.browserProgress = this.withPassphraseWait(update);
+        this.dispatchEvent(new CustomEvent('browserprogress', { detail: this.browserProgress }));
       };
       tab.onRoleChange = (role) => {
         if (this.browserTab !== tab) return;
@@ -706,10 +706,24 @@ export default class Ad4mConnect extends EventTarget {
     const before = this.browserAgent;
     const auth = status.isUnlocked ? 'authenticated' : 'locked';
     this.browserAgent = { initialized: !!status.isInitialized, did: status.did };
+    // `done` can land before the agent's first status read: the boot view's last step is
+    // then "waiting for the passphrase" once the locked state is in.
+    if (auth === 'locked' && this.browserProgress?.phase === 'done') {
+      this.browserProgress = { ...this.browserProgress, phase: 'passphrase' };
+      this.dispatchEvent(new CustomEvent('browserprogress', { detail: this.browserProgress }));
+    }
     // The live entry repeats a status: dispatch only what changed.
     if (before?.initialized === this.browserAgent.initialized && before?.did === this.browserAgent.did
       && this.authState === auth) return;
     this.notifyAuthChange(auth);
+  }
+
+  /**
+   * `done` with the agent still locked reads "waiting for the passphrase" on the boot
+   * view — `passphrase` is Connect's own phase, past the Worker's last.
+   */
+  private withPassphraseWait(update: BrowserProgress): BrowserProgress {
+    return update.phase === 'done' && this.authState === 'locked' ? { ...update, phase: 'passphrase' } : update;
   }
 
   // Disconnect and clean up

@@ -859,8 +859,22 @@ describe('Run ADAM in this browser', () => {
         warmPhases.push(`${e.detail.phase}:${e.detail.status ?? ''}`));
       await second.connectInBrowser();
 
-      expect(coldPhases).toEqual(['download:', 'verify:', 'worker:']);
-      expect(warmPhases).toEqual(['download:cached', 'worker:']);
+      // Byte counts make several `download` updates a step: the phase sequence counts it once.
+      const uniq = (list: string[]) => list.filter((p, i) => p !== list[i - 1]);
+      expect(uniq(coldPhases)).toEqual(['cache:', 'download:', 'verify:', 'worker:']);
+      expect(uniq(warmPhases)).toEqual(['cache:', 'download:cached', 'worker:']);
+    });
+
+    it('reports download bytes once the body size is known', async () => {
+      const updates: any[] = [];
+      const core = new Ad4mConnect(packageOptions());
+      core.addEventListener('browserprogress', (e: any) => updates.push(e.detail));
+      await core.connectInBrowser();
+
+      const counted = updates.filter((u) => u.phase === 'download' && u.index != null);
+      expect(counted.length).toBeGreaterThan(0);
+      expect(counted.at(-1).index).toBe(tarball.byteLength);
+      expect(counted.at(-1).total).toBe(tarball.byteLength);
     });
 
     it('logs each boot step as [ad4m boot] phase <name> took N ms', async () => {
@@ -1146,6 +1160,45 @@ describe('Run ADAM in this browser', () => {
         .toEqual(new Map([['path', value], ['size', '3']]));
       expect(() => paxRecords(enc.encode('99 path=x\n'))).toThrow(/pax/);
       expect(() => paxRecords(enc.encode('-5 path=x\n'))).toThrow(/pax/);
+    });
+  });
+
+  describe('the boot step line and bar', () => {
+    it('names every step of a boot', async () => {
+      const { bootStepText, bootStepFill } = await import('./components/views/BrowserAgent');
+      const text = bootStepText as (p: any) => string | null;
+      expect(text({ phase: 'cache' })).toBe('Checking the cached executor…');
+      expect(text({ phase: 'download' })).toBe('Downloading the executor…');
+      expect(text({ phase: 'download', status: 'cached' })).toBe('Loading the cached executor…');
+      expect(text({ phase: 'download', index: 2 * 1024 * 1024, total: 5 * 1024 * 1024 }))
+        .toBe('Downloading the executor — 2.0 MB of 5.0 MB…');
+      expect(text({ phase: 'download', index: 1024 })).toBe('Downloading the executor — 1 KB…');
+      expect(text({ phase: 'verify' })).toBe('Verifying the executor…');
+      expect(text({ phase: 'worker' })).toBe('Starting the executor worker…');
+      expect(text({ phase: 'wasm' })).toBe('Loading the executor module…');
+      expect(text({ phase: 'files' })).toBe('Restoring your data…');
+      expect(text({ phase: 'storage' })).toBe('Opening the database…');
+      expect(text({ phase: 'boot' })).toBe('Booting the core…');
+      expect(text({ phase: 'ready' })).toBe('The core is up.');
+      expect(text({ phase: 'perspective My space', index: 2, total: 3 })).toBe('Restoring My space (2 of 3)…');
+      expect(text({ phase: 'perspective My space', status: 'restoring', index: 512, total: 20000 }))
+        .toBe(`Restoring My space — ${(512).toLocaleString()} of ${(20000).toLocaleString()} rows…`);
+      expect(text({ phase: 'perspective My space', status: 'verifying', index: 40, total: 90 }))
+        .toBe(`Rechecking My space signatures — ${(40).toLocaleString()} of ${(90).toLocaleString()} proofs…`);
+      expect(text({ phase: 'languages', status: 'installing', language: 'abc', index: 1, total: 4 }))
+        .toBe('Installing a language abc (1 of 4)…');
+      expect(text({ phase: 'sync My space' })).toBe('Syncing My space…');
+      expect(text({ phase: 'sync My space', status: 'synced' })).toBe('My space is in sync.');
+      expect(text({ phase: 'passphrase' })).toBe('Waiting for your passphrase…');
+      expect(text({ phase: 'done' })).toBeNull();
+    });
+
+    it('is determinate once a step names its total', async () => {
+      const { bootStepFill } = await import('./components/views/BrowserAgent');
+      expect(bootStepFill({ phase: 'download' })).toEqual({ max: 100 });
+      expect(bootStepFill({ phase: 'download', index: 5, total: 10 })).toEqual({ now: 5, max: 10 });
+      // A count past its total clamps at full.
+      expect(bootStepFill({ phase: 'download', index: 11, total: 10 })).toEqual({ now: 10, max: 10 });
     });
   });
 });
