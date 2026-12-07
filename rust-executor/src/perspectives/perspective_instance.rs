@@ -1394,27 +1394,12 @@ impl PerspectiveInstance {
         nh: &crate::types::DecoratedNeighbourhoodExpression,
         mut language: Language,
     ) {
-        let registered = self.register_local_agents(&mut language, None).await;
-
-        *self.link_language.write().await = Some(language.clone());
-        // A user who joined while this attached (`install_neighbourhood_with_context`
-        // adds them as an owner) found no link language to tell, and joins
-        // now land straight after a publish. From here on the join tells it
-        // itself; before here, tell it now.
-        self.register_local_agents(&mut language, registered.as_deref())
-            .await;
-        // Cache language→perspective mapping for fast signal routing
-        self.persisted
-            .update(|handle| {
-                crate::perspectives::register_link_language_perspective(
-                    nh.data.link_language.clone(),
-                    handle.clone(),
-                );
-            })
-            .await;
         // After a publish: the links made before the neighbourhood existed
-        // were never sent. The pending-diffs loop polls the queue every tick,
-        // so it needs no wake. The state moves on only after they are
+        // were never sent. They are queued before the language is set, so
+        // neither the pending-diffs loop nor a fallback pass (both need the
+        // language) sends a row while a retry waits: the retry would queue
+        // the sent links again. The pending-diffs loop polls the queue every
+        // tick, so it needs no wake. The state moves on only after they are
         // queued: after that, a fallback pass refuses to send most of the
         // shared set (`fallback_push_refused`), and a restart queues them
         // again only when it finds `NeighbourhoodCreationInitiated`.
@@ -1435,12 +1420,35 @@ impl PerspectiveInstance {
                 }
             }
         }
+        // Leave the creation state before the language is set: every writer
+        // that sees the language (the sync loop, the language's callbacks)
+        // then meets no hold. The sync loop for a language without
+        // `PerspectiveSync` writes `Synced` once and stops; held back, it
+        // would never write it.
         if let Err(e) = self
             .write_perspective_state(PerspectiveState::LinkLanguageInstalledButNotSynced)
             .await
         {
             log::error!("Error updating perspective state: {:?}", e);
         }
+        let registered = self.register_local_agents(&mut language, None).await;
+
+        *self.link_language.write().await = Some(language.clone());
+        // A user who joined while this attached (`install_neighbourhood_with_context`
+        // adds them as an owner) found no link language to tell, and joins
+        // now land straight after a publish. From here on the join tells it
+        // itself; before here, tell it now.
+        self.register_local_agents(&mut language, registered.as_deref())
+            .await;
+        // Cache language→perspective mapping for fast signal routing
+        self.persisted
+            .update(|handle| {
+                crate::perspectives::register_link_language_perspective(
+                    nh.data.link_language.clone(),
+                    handle.clone(),
+                );
+            })
+            .await;
         self.wakes.sync.notify_one();
     }
 

@@ -1688,6 +1688,13 @@ async fn a_failed_queue_write_in_the_attach_is_retried_before_the_state_moves_on
         run_until(Duration::from_secs(60), || pending(&perspective) == 1)
             .await
             .expect("the second queue write fails");
+        // The pending-diffs loop and the fallback sync send only through the
+        // language: without it, no row leaves before the retry, which would
+        // queue that row's links again.
+        assert!(
+            !perspective.has_link_language().await,
+            "no sender has the language while the queueing retries"
+        );
         for state in [
             PerspectiveState::Synced,
             PerspectiveState::LinkLanguageInstalledButNotSynced,
