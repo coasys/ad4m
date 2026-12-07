@@ -65,6 +65,10 @@ There is no `executor/` package any more: ignore references to it in older docs.
     PR numbers or history. Relative links to code, no line numbers.
   - Use the terms in `mental-models/GLOSSARY.md`; add a term there when a page
     needs a new ADAM term (general technical terms get no entry).
+  - Before you add a sentence to a page, search `mental-models/` for the fact. If
+    another page already states it, that page owns it: change it there, and here
+    write at most one clause with a link. A fact the PR adds goes on one page
+    only, the owner of its concept (`mental-models/README.md` Index).
   - Before pushing, check that every relative link in the changed pages resolves.
 - **RPC contracts are generated.** Every executor method registers
   `map.method::<Params, Result>(name, handler)` (`.read()`, `.long()`). After
