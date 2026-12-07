@@ -804,6 +804,42 @@ impl CascadeManager {
         &self.local_did
     }
 
+    /// Whether this node dials the pipe to `remote_did` for `room_id` now.
+    /// The lexically-higher DID dials; the other side waits for the offer.
+    pub fn should_dial(&self, room_id: &str, remote_did: &str) -> bool {
+        self.local_did.as_str() > remote_did && !self.has_pipe(room_id, remote_did)
+    }
+
+    /// Dial every node that already announced `room_id` and that this node
+    /// dials by the DID rule. Call it when a local room appears or a local
+    /// participant joins: the Announce of the remote node can arrive before
+    /// the local room exists, and its next Announce comes only with the
+    /// 10 s heartbeat. Returns `(remote_did, pipe_peer, offer)` per new
+    /// pipe. A node whose dial fails (for example redial backoff) is skipped.
+    pub fn dial_known_nodes(&mut self, room_id: &RoomId) -> Vec<(String, SfuPeer, CascadeSignal)> {
+        let room_key = room_id.to_string();
+        let mut remotes: Vec<String> = self
+            .known_nodes
+            .get(&room_key)
+            .map(|nodes| nodes.keys().cloned().collect())
+            .unwrap_or_default();
+        remotes.sort();
+        let mut dials = Vec::new();
+        for remote in remotes {
+            if remote == self.local_did || !self.should_dial(&room_key, &remote) {
+                continue;
+            }
+            match self.establish_pipe(&remote, room_id) {
+                Ok((peer, offer)) => dials.push((remote, peer, offer)),
+                Err(e) => debug!(
+                    "SFU cascade: dial on local join to {} skipped: {}",
+                    remote, e
+                ),
+            }
+        }
+        dials
+    }
+
     /// Is there an active pipe to `remote_did` for `room_id`?
     pub fn has_pipe(&self, room_id: &str, remote_did: &str) -> bool {
         self.pipes
@@ -897,6 +933,15 @@ impl CascadeManager {
             .iter()
             .filter(|(_, p)| p.established)
             .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Like [`Self::established_pipes`], with the local pipe participant.
+    pub fn established_pipe_participants(&self) -> Vec<(String, String, ParticipantId)> {
+        self.pipes
+            .iter()
+            .filter(|(_, p)| p.established)
+            .map(|((room, did), p)| (room.clone(), did.clone(), p.participant_id.clone()))
             .collect()
     }
 }
@@ -1053,6 +1098,36 @@ mod tests {
             describe_frame("not json"),
             "unknown type from unknown sender"
         );
+    }
+
+    /// t21 race: the Announce of the lower-DID node arrives before this
+    /// node has the room. The local join must dial at once, not wait for
+    /// the next heartbeat Announce.
+    #[test]
+    fn local_join_dials_node_that_announced_before_the_room_existed() {
+        let mut node_hi = CascadeManager::new("did:key:node1".into(), test_addr(10040), 8);
+        let room = RoomId::new("test-nh", "room1");
+        node_hi.handle_sfu_announce("did:key:node0".into(), room.to_string(), 2, 8, Vec::new());
+        assert!(!node_hi.has_pipe(&room.to_string(), "did:key:node0"));
+
+        let dials = node_hi.dial_known_nodes(&room);
+        assert_eq!(dials.len(), 1, "local join must dial the known node");
+        let (remote, peer, offer) = &dials[0];
+        assert_eq!(remote, "did:key:node0");
+        assert!(peer.is_pipe);
+        assert!(matches!(offer, CascadeSignal::PipeOffer { to_did, .. } if to_did == "did:key:node0"));
+        assert!(node_hi.has_pipe(&room.to_string(), "did:key:node0"));
+        // A second join in the same room does not dial again.
+        assert!(node_hi.dial_known_nodes(&room).is_empty());
+    }
+
+    /// The lower DID never dials on join; it waits for the offer.
+    #[test]
+    fn local_join_does_not_dial_a_higher_did() {
+        let mut node_lo = CascadeManager::new("did:key:node0".into(), test_addr(10041), 8);
+        let room = RoomId::new("test-nh", "room1");
+        node_lo.handle_sfu_announce("did:key:node1".into(), room.to_string(), 1, 8, Vec::new());
+        assert!(node_lo.dial_known_nodes(&room).is_empty());
     }
 
     #[test]

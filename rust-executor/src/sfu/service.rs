@@ -582,10 +582,7 @@ impl SfuService {
                         // announcer.  Tie-break by DID order so only ONE
                         // side initiates: the lexically-higher DID is the
                         // dialer; the other waits for the offer.
-                        if pre_has_room
-                            && mgr.local_did() > remote_did.as_str()
-                            && !mgr.has_pipe(&room_id, &remote_did)
-                        {
+                        if pre_has_room && mgr.should_dial(&room_id, &remote_did) {
                             let room = RoomId::parse(&room_id);
                             match mgr.establish_pipe(&remote_did, &room) {
                                 Ok((pipe_peer, offer_signal)) => {
@@ -988,6 +985,30 @@ impl SfuService {
         }
     }
 
+    /// Dial the pipes to nodes that announced `room_id` before this node
+    /// had the room. Without this, the dialer waits for the next Announce
+    /// of the remote node, which is the 10 s heartbeat (t21, nightly 13973).
+    async fn dial_known_nodes(&self, room_id: &RoomId) {
+        let dials = self.cascade_manager.write().await.dial_known_nodes(room_id);
+        for (remote_did, peer, offer) in dials {
+            info!(
+                "SFU cascade: initiating pipe to {} for room {} on local join",
+                remote_did, room_id
+            );
+            if let Err(e) = self.server.command_tx.send(SfuCommand::AddPeer(peer)).await {
+                warn!("SFU cascade: failed to enqueue pipe peer: {}", e);
+                continue;
+            }
+            if let Err(e) = self
+                .gossip
+                .send(GossipTarget::PeerDid(remote_did), offer)
+                .await
+            {
+                warn!("SFU cascade: pipe offer send failed: {}", e);
+            }
+        }
+    }
+
     /// Broadcast our local room-state update.  Called from the
     /// participant add/remove path and the heartbeat; pushes an Announce
     /// through the gossip transport so peers can keep cross-node counts
@@ -1261,6 +1282,7 @@ impl SfuService {
         // BEFORE any clients join.  Without this, pick_redirect_node
         // sees an empty known_nodes map and accepts all joins locally.
         self.announce_room(&room_id).await;
+        self.dial_known_nodes(&room_id).await;
         Ok(info)
     }
 
@@ -1552,6 +1574,7 @@ impl SfuService {
         };
 
         self.announce_room(&room_id).await;
+        self.dial_known_nodes(&room_id).await;
         self.publish_roster(&room_id, None, "join").await;
 
         Ok(CallSessionInfo {
@@ -1944,6 +1967,37 @@ impl SfuService {
     pub async fn cascade_established_pipes(&self) -> Vec<(String, String)> {
         let mgr = self.cascade_manager.read().await;
         mgr.established_pipes()
+    }
+
+    /// Signalled pipes as `(room_id, remote_did, connected)`. `connected`
+    /// is true once the pipe transport is usable (ICE up or the control
+    /// channel open). A pipe is signalled as soon as the offer/answer
+    /// exchange is done, before any media can cross it.
+    pub async fn cascade_pipes_with_state(&self) -> Vec<(String, String, bool)> {
+        let pipes = self
+            .cascade_manager
+            .read()
+            .await
+            .established_pipe_participants();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let connected = if self
+            .server
+            .command_tx
+            .send(SfuCommand::GetConnectedPipes { reply: tx })
+            .await
+            .is_ok()
+        {
+            rx.await.unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        pipes
+            .into_iter()
+            .map(|(room, did, pid)| {
+                let up = connected.contains(&pid);
+                (room, did, up)
+            })
+            .collect()
     }
 
     /// Query the quality preferences map from the SFU event loop.
