@@ -12,6 +12,10 @@ REST/WS shim. Split plan: spec item 6.
 | `GET /metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
 | `/v1/*`, `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
 
+Every connection the API accepts, cleartext or TLS, has `TCP_NODELAY` set. The socket writes
+small frames back to back, and with Nagle's algorithm on, the second frame waits for the
+client's delayed ACK (about 40 ms on Linux). A new listener must set it too.
+
 ## Handler modules
 
 `*_ws.rs`, one per RPC namespace: `agent`, `ai`, `expressions`, `hosting`,
@@ -136,7 +140,7 @@ move the whole data folder. `agent.import` is not local only either — but it i
 implemented: its handler answers "Agent import not yet implemented". The guard table marks
 the local-only methods "local only". `runtime.setConfig` is not local only as a whole: it refuses each `machine` key to a caller
 off this machine (`config_rpc`). `identity.custodyStatus`, `identity.inboxSealed` (the
-joined inbox still sealed to the custody service's key), the custody key in
+joined inbox still sealed to the custody service's key), `identity.signHolderFact`, the custody key in
 `identity.claimOffer` and `identity.prepareDevice` (when they carry a custody key), and, with the
 channel on, `identity.inboxAck` add the
 custody channel's own check (`identity::custody::admit`: the custody credential on a loopback
@@ -208,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-248 methods: Cap 85, CapAnyPointer 1, Executor 43, Open 9, Operator 38, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 13.
+251 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 40, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -298,6 +302,7 @@ the guard checked:
 | `identity.inboxPut` | `Cap(agent:UPDATE)` |
 | `identity.inboxSealed` | `Operator`, local only |
 | `identity.joinStatus` | `Cap(agent:READ)` |
+| `identity.keyOwner` | `Cap(agent:READ)` |
 | `identity.log` | `Cap(agent:READ)` |
 | `identity.offers` | `Cap(agent:READ)` |
 | `identity.openOffer` | `Cap(agent:UPDATE)` |
@@ -310,8 +315,10 @@ the guard checked:
 | `identity.requests` | `UserOrOperator(agent:READ)` |
 | `identity.resetLog` | `Operator` |
 | `identity.resolve` | `Cap(agent:READ)` |
+| `identity.signHolderFact` | `Operator`, local only |
 | `identity.status` | `Cap(agent:READ)` |
 | `identity.unlinkSelf` | `UserLoginOrOperator(agent:UPDATE)` |
+| `identity.unwrapRecordKey` | `Operator`, local only |
 | `language.all` | `Cap(language:READ)` |
 | `language.applyTemplate` | `Cap(language:CREATE)` |
 | `language.applyTemplateLocal` | `Cap(language:CREATE)` |

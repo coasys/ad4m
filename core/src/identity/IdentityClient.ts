@@ -3,11 +3,13 @@ import type { ClaimOfferResult } from "../generated/api/ClaimOfferResult";
 import type { DeviceKeys } from "../generated/api/DeviceKeys";
 import type { DeviceView } from "../generated/api/DeviceView";
 import type { DidResolutionResult } from "../generated/api/DidResolutionResult";
+import type { HolderFact } from "../generated/api/HolderFact";
 import type { IdentityLog } from "../generated/api/IdentityLog";
 import type { IdentityStatus } from "../generated/api/IdentityStatus";
 import type { JoinAccepted } from "../generated/api/JoinAccepted";
 import type { JoinCancelled } from "../generated/api/JoinCancelled";
 import type { JoinStatus } from "../generated/api/JoinStatus";
+import type { KeyOwner } from "../generated/api/KeyOwner";
 import type { OfferListing } from "../generated/api/OfferListing";
 import type { OfferOpened } from "../generated/api/OfferOpened";
 import type { SignedHead } from "../generated/api/SignedHead";
@@ -160,7 +162,10 @@ export class IdentityClient {
      * this executor's operator): the next `joinStatus` that reads `spent` joins. Before or
      * after the holder confirms; again is a no-op. 404 when no claim on `offerId` awaits
      * accept, 409 `cancelled` once cancelled. Accepting ends the device string's read and
-     * cancels the other claims it holds for accept. The operator on this machine only.
+     * cancels the other claims it holds for accept. One claim is accepted at a time: 409
+     * `another-accepted` (the message names its offer) until that offer ends at the store or
+     * `cancelJoin` cancels the claim; a claim whose offer ended at the store is cancelled then.
+     * The operator on this machine only.
      */
     async acceptJoin(offerId: string): Promise<JoinAccepted> {
         return this.#apiClient.call("identity.acceptJoin", { offerId });
@@ -173,6 +178,15 @@ export class IdentityClient {
      */
     async cancelJoin(offerId: string): Promise<JoinCancelled> {
         return this.#apiClient.call("identity.cancelJoin", { offerId });
+    }
+
+    /**
+     * The identity whose log lists `key` (a multikey), from the store's key index; `null` when
+     * no log lists it. A restore from the 12 words finds its identity by master #0 this way.
+     * A hint only: read the named log and check the key there.
+     */
+    async keyOwner(key: string): Promise<KeyOwner | null> {
+        return this.#apiClient.call("identity.keyOwner", { key });
     }
 
     /**
@@ -268,9 +282,25 @@ export class IdentityClient {
         return this.#apiClient.call("identity.record", { request });
     }
 
-    /** Writes the next version of the sealed record: the version and the store's receipt for it. */
+    /**
+     * Writes the next version of the sealed record: the version, the stored envelope's `sig`
+     * (the executor signs an envelope sent with an empty one) and the store's receipt for it.
+     */
     async recordPut(record: SealedRecord, request?: SignedRequest): Promise<RecordStored> {
         return this.#apiClient.call("identity.recordPut", { record, request });
+    }
+
+    /**
+     * This device's signed word on the master key it keeps (`masterIndex`; none without it),
+     * for its entry of the private record, as its fact number `n`: higher than that of every
+     * earlier fact of this device, since a reader refuses a lower one than it has seen. The
+     * executor takes the identity and the key id from the device itself, and signs for the
+     * custody channel only: every other caller gets 403. The device key alone signs: a fact
+     * that names a master counts in the record once the app that keeps that master adds
+     * `masterSig`, its signature over the same bytes.
+     */
+    async signHolderFact(n: number, masterIndex?: number): Promise<HolderFact> {
+        return this.#apiClient.call("identity.signHolderFact", { masterIndex, n });
     }
 
     /** The request box, since `since` (unix seconds). */

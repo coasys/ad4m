@@ -4,7 +4,7 @@
 
 use std::sync::PoisonError;
 
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
 
 use super::PerspectiveInstance;
 
@@ -16,7 +16,7 @@ impl PerspectiveInstance {
     /// lock later judges by the map as it is now.
     pub(super) async fn wait_for_write_in_progress(&self) -> Result<(), AnyError> {
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::rt::spawn_blocking(move || {
             drop(
                 this.persist_lock
                     .lock()

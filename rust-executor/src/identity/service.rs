@@ -15,7 +15,7 @@ use super::cache::{CacheError, KelCache};
 use super::device::{device_key, enc_key_of, WalletSigner};
 use super::operator::{main_incept_check, FirstLinkRefusal};
 use super::types::{
-    convert, BotView, DeviceView, ForkRecord, IdentityLog, IdentityStatus, OfferListing,
+    convert, BotView, DeviceView, ForkRecord, IdentityLog, IdentityStatus, KeyOwner, OfferListing,
     OfferOpened, PublishParams, SignedHead, SignedOffer, SignedRequest, StoreInfo,
 };
 use crate::agent::AgentContext;
@@ -360,6 +360,27 @@ impl IdentityService {
             head: accepted.as_ref().map(mirror_head).transpose()?,
             fork: first_fork(&self.cache.forks(&scid).await.map_err(cache_error)?),
         })
+    }
+
+    /// `identity.keyOwner`: the identity the store's key index lists `key` under (a master key
+    /// too: a restore finds its identity by master #0, which the words derive); `None` when no
+    /// log lists it.
+    pub async fn key_owner(&self, key: &str) -> Result<Option<KeyOwner>, WsRpcError> {
+        if !ad4m_identity_core::is_ed25519_multikey(key) {
+            return Err(WsRpcError::bad_request(format!(
+                "{key} is not an Ed25519 multikey"
+            )));
+        }
+        match self.backend.key_owner(key, 0).await {
+            Ok(Some(entry)) => Ok(Some(KeyOwner {
+                did: entry.did,
+                key_id: entry.key_id,
+                added: entry.added,
+                revoked: entry.revoked,
+            })),
+            Ok(None) | Err(IdentityError::NotFound) => Ok(None),
+            Err(e) => Err(backend_error(e)),
+        }
     }
 
     /// `identity.resetLog` (the operator): drops this executor's copy of `did`'s log (its
@@ -866,6 +887,33 @@ mod tests {
     use super::*;
     use crate::db::Ad4mDb;
     use crate::identity::cache::tests::TestLog;
+
+    /// `identity.keyOwner` answers the key index's entry, `None` for a key no log lists, and
+    /// refuses what is not an Ed25519 multikey before asking the store.
+    #[tokio::test]
+    async fn key_owner_answers_the_key_index() {
+        let world = crate::identity::record::tests::Bound::new(74).await;
+        let owner = world.service.key_owner(&world.key).await.unwrap().unwrap();
+        assert_eq!(owner.did, did_of(world.log.chain().id()));
+        assert_eq!((owner.key_id.as_str(), owner.revoked), ("d2", None));
+        let stranger = ad4m_identity_core::build::Signer::key(
+            &ed25519_dalek::SigningKey::from_bytes(&[75; 32]),
+        );
+        assert!(world.service.key_owner(&stranger).await.unwrap().is_none());
+        let calls = world
+            .store
+            .key_owner_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let refused = world.service.key_owner("not-a-key").await.unwrap_err();
+        assert_eq!(refused.code, 400);
+        assert_eq!(
+            world
+                .store
+                .key_owner_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            calls
+        );
+    }
 
     #[test]
     fn device_views_follow_the_log() {
@@ -2346,6 +2394,9 @@ mod tests {
         let (main_did, _) = device_key(&main).unwrap();
         Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
         Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        // Claims left by other tests: this store answers one state for every offer, so an
+        // accepted one would read as live.
+        Ad4mDb::with_global_instance(|db| db.clear_joins()).unwrap();
         let incept = test_service()
             .cosign_incept(&main, &incept_listing(&main, seed), false)
             .await
@@ -2354,7 +2405,7 @@ mod tests {
         let backend = Arc::new(RecordingStore::new(vec![incept.clone()], false));
         let service = service_on(backend.clone());
         let channel = crate::config::CustodyChannelForTest::on();
-        for id in offers {
+        for (i, id) in offers.iter().enumerate() {
             let offer = OfferString {
                 store: "https://store.example".into(),
                 scid: incept.scid.clone(),
@@ -2366,12 +2417,17 @@ mod tests {
                 .claim_for_main(&offer, Some(CUSTODY_ENC), None)
                 .await
                 .expect("a desktop's claim before the join goes ahead");
-            if accept {
+            if accept && i == 0 {
                 service
                     .claims()
                     .accept_join(&main, &offer.offer_id)
                     .await
                     .expect("the person here accepts");
+            } else if accept {
+                // `acceptJoin` takes one claim at a time; the further rows are written as
+                // they are, so a test can race two first-run bindings.
+                db(|db| db.set_join_accept(&offer.offer_id, crate::db::JoinAccept::Accepted))
+                    .unwrap();
             }
         }
         *backend.offer.lock().unwrap() = "claimed".into();
@@ -2831,6 +2887,8 @@ mod tests {
         let (main_did, _) = device_key(&main).unwrap();
         Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
         Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        // Only this test's claims: its store would call another test's accepted one live.
+        Ad4mDb::with_global_instance(|db| db.clear_joins()).unwrap();
         let channel = crate::config::CustodyChannelForTest::on();
         let log = TestLog::new(69);
         let backend = Arc::new(RecordingStore::new(log.events.clone(), false));
@@ -2884,6 +2942,8 @@ mod tests {
         let (main_did, _) = device_key(&main).unwrap();
         Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
         Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        // Only this test's claims: its store would call another test's accepted one live.
+        Ad4mDb::with_global_instance(|db| db.clear_joins()).unwrap();
         let channel = crate::config::CustodyChannelForTest::on();
         let log = TestLog::new(70);
         let service = service_on(Arc::new(RecordingStore::new(log.events.clone(), false)));
