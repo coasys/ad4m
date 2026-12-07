@@ -506,6 +506,8 @@ impl SfuService {
             // server's event loop via `SfuCommand::AddPeer` once the
             // cascade lock is released.
             let mut new_pipe_peers: Vec<SfuPeer> = Vec::new();
+            // Pipes this node dials: (remote DID, pipe peer, offer).
+            let mut dials: Vec<(String, SfuPeer, CascadeSignal)> = Vec::new();
             // Pipes whose remote answered our offer.  Once we know the
             // ParticipantId of the dialer-side pipe peer we route the
             // SDP answer into the SFU event loop the same way client
@@ -590,9 +592,7 @@ impl SfuService {
                                         "SFU cascade: initiating pipe to {} for room {}",
                                         remote_did, room_id
                                     );
-                                    new_pipe_peers.push(pipe_peer);
-                                    outbound
-                                        .push((GossipTarget::PeerDid(remote_did), offer_signal));
+                                    dials.push((remote_did, pipe_peer, offer_signal));
                                 }
                                 Err(e) => {
                                     debug!(
@@ -716,6 +716,9 @@ impl SfuService {
                 if let Err(e) = self.server.command_tx.send(SfuCommand::AddPeer(peer)).await {
                     warn!("SFU cascade: failed to enqueue pipe peer: {}", e);
                 }
+            }
+            for (remote_did, peer, offer) in dials {
+                self.dial_pipe(remote_did, peer, offer).await;
             }
             // For dialer-side answer application — the pipe peer is
             // already in the event loop's peers map; the answer goes
@@ -995,17 +998,24 @@ impl SfuService {
                 "SFU cascade: initiating pipe to {} for room {} on local join",
                 remote_did, room_id
             );
-            if let Err(e) = self.server.command_tx.send(SfuCommand::AddPeer(peer)).await {
-                warn!("SFU cascade: failed to enqueue pipe peer: {}", e);
-                continue;
-            }
-            if let Err(e) = self
-                .gossip
-                .send(GossipTarget::PeerDid(remote_did), offer)
-                .await
-            {
-                warn!("SFU cascade: pipe offer send failed: {}", e);
-            }
+            self.dial_pipe(remote_did, peer, offer).await;
+        }
+    }
+
+    /// Start a pipe this node dials: hand the pipe peer to the event loop,
+    /// then send the offer to `remote_did`. Both dial paths (an Announce
+    /// and [`Self::dial_known_nodes`]) go through here.
+    async fn dial_pipe(&self, remote_did: String, peer: SfuPeer, offer: CascadeSignal) {
+        if let Err(e) = self.server.command_tx.send(SfuCommand::AddPeer(peer)).await {
+            warn!("SFU cascade: failed to enqueue pipe peer: {}", e);
+            return;
+        }
+        if let Err(e) = self
+            .gossip
+            .send(GossipTarget::PeerDid(remote_did), offer)
+            .await
+        {
+            warn!("SFU cascade: pipe offer send failed: {}", e);
         }
     }
 
