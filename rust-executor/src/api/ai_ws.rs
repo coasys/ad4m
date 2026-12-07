@@ -15,8 +15,8 @@ use crate::ai_service::providers::http::{
 use crate::ai_service::AIService;
 use crate::secret::Secret;
 use crate::types::{
-    AITask, AITaskInput, DetectedEndpoint, DiscoveredModel, EndpointInput, EndpointKind,
-    EndpointView, ModelInput, ModelStatus, ModelType, ModelView, RequestContext,
+    AITask, AITaskInput, DiscoveredModel, EndpointInput, EndpointKind, EndpointScan, EndpointView,
+    ModelInput, ModelStatus, ModelType, ModelView, RequestContext,
 };
 use base64::Engine;
 
@@ -158,10 +158,11 @@ async fn remove_endpoint(params: Value, _ctx: Arc<RequestContext>) -> Result<Val
     Ok(Value::Bool(true))
 }
 
-/// Probes this machine's loopback ports for model servers. Saves nothing.
+/// Probes this machine's loopback ports for model servers and reports what each
+/// probe saw. Saves nothing.
 async fn detect_endpoints(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let detected = crate::ai_service::endpoints::detect::detect_endpoints().await;
-    Ok(serde_json::to_value(detected)?)
+    let scan = crate::ai_service::endpoints::detect::detect_endpoints().await;
+    Ok(serde_json::to_value(scan)?)
 }
 
 async fn pull_model(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -607,7 +608,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .long()
         .guard(Guard::Executor(AI_DELETE_CAPABILITY.clone()));
     // Requests to this machine's loopback ports; saves nothing.
-    map.method::<NoParams, Vec<DetectedEndpoint>>("ai.detectEndpoints", detect_endpoints)
+    map.method::<NoParams, EndpointScan>("ai.detectEndpoints", detect_endpoints)
         .read()
         .guard(Guard::Executor(AI_CREATE_CAPABILITY.clone()));
     // ── Local AI: reads for the main agent's sessions, process control for the operator.

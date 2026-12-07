@@ -7,6 +7,8 @@ import type {
   AiEndpoint,
   DetectedEndpoint,
   EndpointKind,
+  EndpointProbe,
+  EndpointScan,
   AIModel,
   ModelType,
 } from "@coasys/ad4m";
@@ -18,9 +20,9 @@ import type {
  * registered with the executor (`ai.addEndpoint`/`ai.addModel`/`ai.setDefaultModel`), so
  * it lives in the executor's database — the same place the native executor keeps it.
  *
- * The scan's probes are fetches from this tab's Worker: a local server that does not
- * answer cross-origin requests (no CORS headers, e.g. Ollama without `OLLAMA_ORIGINS`)
- * is invisible to it — the hint says so when a scan finds nothing.
+ * The scan's probes are fetches from this tab's Worker and report per port: a local
+ * server that answers but refuses this site's reads (no CORS headers, e.g. Ollama
+ * without `OLLAMA_ORIGINS`) comes back `BLOCKED`, with how to let it through.
  */
 
 /** One capability as the model type it serves (what `ai.addModel` asks for). */
@@ -50,6 +52,15 @@ function endpointName(baseUrl: string): string {
   }
 }
 
+/** The port of a probed base URL — two probe hosts on one port are one server. */
+function portOf(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).port;
+  } catch {
+    return baseUrl;
+  }
+}
+
 interface ManualForm {
   baseUrl: string;
   apiKey: string;
@@ -68,7 +79,7 @@ export class AiSection extends LitElement {
   @state() private _defaults = new Map<ModelType, AIModel>();
   @state() private _loaded = false;
 
-  @state() private _detected: DetectedEndpoint[] | null = null;
+  @state() private _scanResult: EndpointScan | null = null;
   @state() private _scanning = false;
   @state() private _scanDone = false;
 
@@ -167,7 +178,7 @@ export class AiSection extends LitElement {
     this._scanning = true;
     this._error = "";
     try {
-      this._detected = await this.client.ai.detectEndpoints();
+      this._scanResult = await this.client.ai.detectEndpoints();
       this._scanDone = true;
     } catch (error) {
       this._error = errorText(error);
@@ -281,6 +292,43 @@ export class AiSection extends LitElement {
     }
   }
 
+  /**
+   * What the scan's probes saw, per port, besides the servers already listed with a
+   * Use button: a CORS-blocked listener gets the line that unblocks it, a dead port
+   * says nothing was there. A second probe host on a found port adds no line.
+   */
+  private _probeReport(scan: EndpointScan) {
+    const serverPorts = new Set(scan.endpoints.map((e) => portOf(e.baseUrl)));
+    const probes = scan.probes.filter((probe) => !serverPorts.has(portOf(probe.baseUrl)));
+    const rows = (state: EndpointProbe["state"], note: unknown) =>
+      probes
+        .filter((probe) => probe.state === state)
+        .map(
+          (probe) => html`
+            <p class="hint" data-testid="ai-probe" data-state=${state.toLowerCase()}>
+              <span class="mono">${endpointName(probe.baseUrl)}</span> — ${note}
+            </p>
+          `,
+        );
+    const refused = probes.filter((probe) => probe.state === "REFUSED");
+    return html`
+      ${rows(
+        "BLOCKED",
+        html`something is listening, but it blocks this site — let it answer this
+          page's origin (<span class="mono">OLLAMA_ORIGINS="*"</span> for Ollama,
+          <span class="mono">--cors "*"</span> for speaches) and scan again`,
+      )}
+      ${rows("ANSWERED", "answers, but is no model server")}
+      ${rows("SILENT", "took the connection but never answered")}
+      ${refused.length
+        ? html`<p class="hint" data-testid="ai-scan-empty">
+            Nothing answered on
+            <span class="mono">${refused.map((probe) => endpointName(probe.baseUrl)).join(", ")}</span>.
+          </p>`
+        : ""}
+    `;
+  }
+
   private _manualForm(
     label: string,
     modelType: ModelType,
@@ -367,7 +415,7 @@ export class AiSection extends LitElement {
           </button>
         </div>
 
-        ${this._detected?.map(
+        ${this._scanResult?.endpoints.map(
           (detected) => html`
             <div class="detected" data-testid="ai-detected">
               <div class="row">
@@ -386,15 +434,7 @@ export class AiSection extends LitElement {
             </div>
           `,
         )}
-        ${this._scanDone && !this._detected?.length
-          ? html`<p class="hint" data-testid="ai-scan-empty">
-              Nothing answered on the usual ports (Ollama 11434, llama.cpp 8080,
-              LM Studio 1234, whisper/speaches 8000). A server you run may be
-              refusing the probe because of <b>CORS</b> — allow this page's
-              origin and rescan, e.g. <span class="mono">OLLAMA_ORIGINS="*"</span>
-              for Ollama.
-            </p>`
-          : ""}
+        ${this._scanDone && this._scanResult ? this._probeReport(this._scanResult) : ""}
 
         ${this._error ? html`<p class="hint error" data-testid="ai-error">${this._error}</p>` : ""}
         ${this._notice ? html`<p class="hint ok" data-testid="ai-notice">${this._notice}</p>` : ""}

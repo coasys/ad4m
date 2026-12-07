@@ -80,8 +80,12 @@ import { Ad4mClient } from '@coasys/ad4m';
 
 const client = new Ad4mClient(executorUrl, token);
 
-// Model servers on this machine's loopback ports. Nothing is saved.
-const detected = await client.ai.detectEndpoints();
+// Model servers on this machine's loopback ports. Nothing is saved. `scan.probes`
+// reports what every probed host:port saw: ANSWERED (a server — a model server is
+// also in `endpoints`), REFUSED (nothing listens), BLOCKED (the web executor only:
+// a server answers but its CORS policy refuses this site — allow the page's origin,
+// e.g. OLLAMA_ORIGINS="*") or SILENT (no answer inside the probe timeout).
+const scan = await client.ai.detectEndpoints();
 
 // Save one. The executor lists its models once first and answers with its health.
 const ollama = await client.ai.addEndpoint({

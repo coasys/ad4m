@@ -180,7 +180,22 @@ function serve(headers = {}) {
 // `/v1/chat/completions` for `ai.prompt`, `/v1/audio/transcriptions` for the utterance feed,
 // `/v1/models` for the endpoint scan. CORS-open like a local Ollama (OLLAMA_ORIGINS=*).
 // `ports` (default just any free port): tried in order first — `ai.detectEndpoints` only
-// probes the well-known local ports, so the scan case binds one of them.
+// probes the well-known local ports, so the scan case binds one of them — then any.
+function listenOn(server, ports = []) {
+  return new Promise((resolve, reject) => {
+    const candidates = [...ports, 0];
+    const attempt = (i) => {
+      const onError = (err) => (i + 1 < candidates.length ? attempt(i + 1) : reject(err));
+      server.once('error', onError);
+      server.listen(candidates[i], '127.0.0.1', () => {
+        server.removeListener('error', onError);
+        resolve(server);
+      });
+    };
+    attempt(0);
+  });
+}
+
 function serveOpenAiStub(ports = []) {
   const requests = [];
   const server = createServer((req, res) => {
@@ -220,19 +235,17 @@ function serveOpenAiStub(ports = []) {
       }
     });
   });
-  return new Promise((resolve, reject) => {
-    // `ports`: probe ports in order (the detect case needs a well-known one), then any.
-    const candidates = [...ports, 0];
-    const attempt = (i) => {
-      const onError = (err) => (i + 1 < candidates.length ? attempt(i + 1) : reject(err));
-      server.once('error', onError);
-      server.listen(candidates[i], '127.0.0.1', () => {
-        server.removeListener('error', onError);
-        resolve({ server, requests });
-      });
-    };
-    attempt(0);
+  return listenOn(server, ports).then(() => ({ server, requests }));
+}
+
+// A listening HTTP server that answers no CORS headers, like an Ollama without
+// OLLAMA_ORIGINS: the scan's reads fail, its `no-cors` probe answers opaque — the
+// probe reports BLOCKED ("listening, but this site may not read it"), not refused.
+function serveUncorsed(ports = []) {
+  const server = createServer((req, res) => {
+    res.writeHead(404).end();
   });
+  return listenOn(server, ports);
 }
 
 // --- browser helpers ----------------------------------------------------------------------
@@ -889,13 +902,16 @@ const cases = [
 
   // Connect's browser-mode settings AI section, for real: the "Scan this device" button runs
   // `ai.detectEndpoints` — the Worker probes the well-known local ports, finds the stub on
-  // one, and "Use" registers the endpoint and its models (LLM + transcription defaults).
+  // one, reports the CORS-closed stub's port BLOCKED and the dead ports refused, and "Use"
+  // registers the endpoint and its models (LLM + transcription defaults).
   ['connect: the AI section detects a local server and registers its models', async () => {
     if (!existsSync(path.join(out, 'connect.js'))) {
       throw new Skip("connect/ deps missing (pnpm install at the root): Connect's page was not built");
     }
-    // `ai.detectEndpoints` probes the well-known local ports only.
+    // `ai.detectEndpoints` probes the well-known local ports only: the CORS-open stub is
+    // found, the CORS-closed one comes back BLOCKED (its `no-cors` probe saw it answer).
     const stub = await serveOpenAiStub([8000, 11434, 1234, 8080, 5092, 9931]);
+    const closed = await serveUncorsed([11434, 1234, 8080, 5092, 9931, 8000]);
     const shots = process.env.E2E_SCREENSHOTS;
     const shot = async (page, name) => {
       if (!shots) return;
@@ -906,6 +922,7 @@ const cases = [
     const context = await diskContext();
     try {
       const baseUrl = `http://127.0.0.1:${stub.server.address().port}`;
+      const closedPort = String(closed.address().port);
       const page = await context.newPage();
       await page.setViewportSize({ width: 900, height: 1100 });
       page.on('pageerror', (err) => logs.push(`[connect-ai] pageerror ${err.message}`));
@@ -929,6 +946,14 @@ const cases = [
       await detected.waitFor({ timeout: 60000 });
       if (!(await detected.textContent()).includes(baseUrl))
         fail(`detected ${await detected.textContent()}, want ${baseUrl}`);
+      // The same scan's per-port report: the CORS-closed stub's port is BLOCKED (one row
+      // per probe host — `localhost` may answer here too), and the dead ports get theirs.
+      const blocked = page.locator('[data-testid=ai-probe][data-state=blocked]').filter({ hasText: closedPort });
+      await blocked.first().waitFor({ timeout: 15000 });
+      if (!(await blocked.first().textContent()).includes('blocks this site'))
+        fail(`the blocked row does not say why: ${await blocked.first().textContent()}`);
+      if (!(await page.locator('[data-testid=ai-scan-empty]').count()))
+        fail('no refused line for the dead ports');
       await shot(page, 'ai-scan');
       await detected.locator('button').click(); // "Use": register endpoint + its models
       await waitFor('the stub llm as LLM default', async () =>
@@ -937,11 +962,12 @@ const cases = [
         (await page.locator('[data-testid=ai-default-TRANSCRIPTION]').textContent())?.includes('stub-whisper'), 15000);
       await shot(page, 'ai-section');
       const endpoints = await page.locator('[data-testid=ai-endpoint]').count();
-      return `scan found ${baseUrl}; "Use" registered it — LLM default stub-llm, ` +
-        `transcription default stub-whisper, ${endpoints} endpoint row(s) in the dialog`;
+      return `scan found ${baseUrl}, reported :${closedPort} blocked; "Use" registered it — ` +
+        `LLM default stub-llm, transcription default stub-whisper, ${endpoints} endpoint row(s) in the dialog`;
     } finally {
       await context.close();
       stub.server.close();
+      closed.close();
     }
   }],
 ];

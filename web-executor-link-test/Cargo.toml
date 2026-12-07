@@ -28,6 +28,8 @@ serde_json = "1"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
+# The endpoint-scan test names probed URLs (`detect_on` takes `url::Url`).
+url = "2"
 # The storage tests build and read SQLite images (phase A2).
 rusqlite = { version = "0.40.0", features = ["serialize"] }
 # The verdict test builds real key logs (`ad4m-identity-core`'s `build` feature) and
