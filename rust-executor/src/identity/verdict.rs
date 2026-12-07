@@ -293,7 +293,7 @@ pub fn key_verdict(state: &KeyState, trusted: u64, key: &str, now: u64) -> KeyVe
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::identity::cache::tests::TestLog;
