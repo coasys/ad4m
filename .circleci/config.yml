@@ -382,16 +382,8 @@ commands:
           name: Install core dependencies
           command: cd ./core && pnpm install --no-frozen-lockfile
       - run:
-          # A previous job on this runner may have restored another workdir's
-          # units into target/. They stay fresh, and rustc then rejects the
-          # rmeta (E0460). Drop the fingerprint with the file so Cargo rebuilds.
-          name: Drop release units restored from another workdir
-          command: bash .circleci/scripts/drop-foreign-units.sh
-      - run:
           name: Remove stale binaries (self-hosted runner incremental cache)
-          command: |
-            rm -f target/release/ad4m target/release/ad4m-executor
-            bash .circleci/scripts/drop-mismatched-rlibs.sh
+          command: rm -f target/release/ad4m target/release/ad4m-executor
       - run:
           # Makes the Deno snapshot too: build-libs runs @coasys/rust-ad4m-executor#build
           # (`build-deno-snapshot`) before the cli builds the executor. The script
@@ -804,16 +796,6 @@ jobs:
           name: Test release-units.sh does not reuse a stale function body
           command: bash .circleci/scripts/release-units-stale.test.sh
       - run:
-          # Fake target/, no Rust compile. Units whose dep-info names another
-          # workdir are removed, fingerprint included. A local unit stays.
-          name: Test drop-foreign-units.sh
-          command: bash .circleci/scripts/drop-foreign-units.test.sh
-      - run:
-          # Fake target/, no Rust compile. A path rlib whose metadata hash is
-          # not the registry file on disk is removed; a matching one stays.
-          name: Test drop-mismatched-rlibs.sh
-          command: bash .circleci/scripts/drop-mismatched-rlibs.test.sh
-      - run:
           # No Rust compile. The recorded build path is bind-mounted only for
           # the command, and only when it is one of this host's workdirs.
           # RELEASE_ROOT_SUDO_REQUIRED fails the step when passwordless sudo is missing.
@@ -1068,9 +1050,6 @@ jobs:
             export CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
             bash .circleci/scripts/clippy-snapshot.sh
       - run:
-          name: Drop release units restored from another workdir
-          command: bash .circleci/scripts/drop-foreign-units.sh
-      - run:
           name: cargo clippy
           no_output_timeout: 30m
           command: cargo clippy --all --exclude ad4m-launcher
@@ -1088,10 +1067,7 @@ jobs:
   # the restored units makes this job the short one.
   #
   # `draft_gate`, not `heavy_gate`: these tests ran for every non-draft PR,
-  # including one whose base is not dev. The resource class is
-  # coasys/marvin-host, the host that ran `build`: the job restores the stash
-  # `build` wrote to that host's CI_ARTIFACT_DIR, and `with-release-root.sh`
-  # needs root for its mounts. A miss still compiles.
+  # including one whose base is not dev.
   #
   # The units restored are the ones `build`'s `cargo build --release` produced
   # (default features on ad4m-executor: identity-core with `build` only), plus
@@ -1111,7 +1087,7 @@ jobs:
   # `--release`: that directory is its own workspace.
   rust-crate-tests:
     machine: true
-    resource_class: coasys/marvin-host
+    resource_class: coasys/marvin
     steps:
       - fix_workdir
       - checkout
@@ -1125,9 +1101,7 @@ jobs:
           # not write target/ and does not rewrite paths: that changes the
           # fingerprint hash. A missing archive fails this step. Compiling
           # here instead would build the release executor a second time and
-          # hide a build that never stashed. The mismatched-rlib delete stays
-          # in `build`, before it compiles. Running it again here deletes
-          # rlibs the restored fingerprints still name.
+          # hide a build that never stashed.
           name: Restore release units built by build
           command: |
             set -euo pipefail
@@ -1250,9 +1224,6 @@ jobs:
           command: bash tests/rust-languages/build.sh && test -f tests/rust-languages/test-wasm-language/build/bundle.js
       - install_nextest
       - run:
-          name: Drop release units restored from another workdir
-          command: bash .circleci/scripts/drop-foreign-units.sh
-      - run:
           # The report is removed first: the workdir keeps the last job's, and a run that
           # fails to compile writes none.
           name: rust-executor tests (nextest, profile ci)
@@ -1313,9 +1284,6 @@ jobs:
       - heavy_gate
       - setup_env
       - restore_binaries
-      - run:
-          name: Drop release units restored from another workdir
-          command: bash .circleci/scripts/drop-foreign-units.sh
       - run:
           name: ad4m-client tests (unit + real-executor integration)
           command: AD4M_REQUIRE_EXECUTOR=1 cargo test -p ad4m-client --features vendored

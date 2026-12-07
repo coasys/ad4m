@@ -64,9 +64,7 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   compile-only stubs and no stamp (`.circleci/scripts/clippy-snapshot.sh`).
   `dapp/dist` is created only when it is absent. The release tests that used
   to run in this job are `rust-crate-tests`.
-- `rust-crate-tests` (after `build`, beside `rust-tests`, on
-  `coasys/marvin-host`: it restores the stash `build` wrote on that host, and
-  its mounts need root) runs the release
+- `rust-crate-tests` (after `build`, beside `rust-tests`) runs the release
   tests of the cli, the identity crates and ad4m-literal, and the wasm32
   checks. ad4m-ldk is its own workspace and runs on the test profile
   (`cd ad4m-ldk/rust && cargo test`), not `--release`. The job restores the
@@ -93,18 +91,10 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   and Cargo did not report is not archived, so a test whose feature set the
   build did not compile builds that unit from this checkout. `restore`
   still gives the archived files one mtime, after the test checkout, so the
-  units this build did produce stay fresh. `drop-mismatched-rlibs.sh` runs in `build` before it
-  compiles, not after this restore. It is not part of `rust-tests`: nextest
+  units this build did produce stay fresh. It is not part of `rust-tests`: nextest
   compiles rust-executor only as a cfg(test) harness, which these tests do
   not link, and that job is already the long one. `draft_gate`, so a PR
   whose base is not dev still runs them.
-- `build_adam` (so `build` and `rust-tests-timing`), `clippy`, `rust-tests`
-  and `rust-client-tests` run `drop-foreign-units.sh` before they compile.
-  A unit whose dep-info names another heavy-pool workdir is removed together
-  with its fingerprint, so Cargo rebuilds it. An older restore wrote those
-  files into `target/`. Cargo kept them (the git sources were older than the
-  stamp) and rustc rejected the rmeta when a newer crate of the same name
-  was already in `deps/`.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.
