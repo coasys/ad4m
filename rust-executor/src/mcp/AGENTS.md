@@ -21,7 +21,9 @@ Model Context Protocol server exposing AD4M to LLM agents (`rmcp`). Transport in
   the handler map for the tools that dispatch through it, and in the perspective
   helpers (below) for what reaches a perspective past the map: both run
   `api::ws_handler::admit_guarded`. A tool call's `reason` argument is the call's
-  reason (`bots::MCP_REASON`), as `meta.reason` is on RPC.
+  reason (`bots::MCP_REASON`), as `meta.reason` is on RPC. `call_tool` reads it from
+  the raw arguments, for every tool; the `reason` field of a params struct only
+  declares it in the input schema, so each bot tool that writes or joins has one.
 - A bot writes past the map only through `get_logged_writable_perspective`, which
   returns the open activity log entry for the tool to settle (`execute_commands`).
   `get_writable_perspective` refuses a bot. A tool added to `BOT_MCP_TOOLS` that

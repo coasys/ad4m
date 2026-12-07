@@ -404,7 +404,7 @@ pub fn decide_reason(action: BotAction, reason: Option<&str>) -> Result<(), Refu
         return Err(Refusal::new(
             REASON_REQUIRED,
             400,
-            "a bot's write gives meta.reason",
+            "a bot's write or join gives a reason: meta.reason of the request, or the reason argument of an MCP tool",
         ));
     }
     Ok(())

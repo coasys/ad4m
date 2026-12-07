@@ -1376,6 +1376,43 @@ mod agent_context_tests {
         assert_eq!(request_context(session).reason, None);
     }
 
+    /// A schema-driven client learns of the `reason` a bot must give from the input schema: the
+    /// bot tools that write or join declare it, as an argument no caller is required to send.
+    #[test]
+    fn the_bot_tools_that_write_or_join_declare_reason() {
+        const WRITE_OR_JOIN: &[&str] = &[
+            "add_link",
+            "execute_commands",
+            "neighbourhood_join_from_url",
+        ];
+        let handler = Ad4mMcpHandler::new(McpContext::new(None, ListenerReach::Loopback, false));
+        let tools = handler.tool_router.list_all();
+        for name in crate::bots::BOT_MCP_TOOLS {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == *name)
+                .unwrap_or_else(|| panic!("{name} is no tool"));
+            let schema = serde_json::to_value(&tool.input_schema).unwrap();
+            let reason = &schema["properties"]["reason"];
+            assert_eq!(
+                !reason.is_null(),
+                WRITE_OR_JOIN.contains(name),
+                "{name}: {schema}"
+            );
+            if reason.is_null() {
+                continue;
+            }
+            assert!(
+                reason["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains(crate::bots::REASON_REQUIRED)),
+                "{name}: {reason}"
+            );
+            let required = schema["required"].as_array().expect("required arguments");
+            assert!(!required.contains(&json!("reason")), "{name}: {schema}");
+        }
+    }
+
     #[test]
     fn the_bearer_scheme_is_stripped_and_a_raw_credential_kept() {
         let parts = |value: &str| {

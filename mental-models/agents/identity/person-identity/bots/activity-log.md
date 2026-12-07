@@ -8,7 +8,7 @@ The **activity log** is the executor's record of what a [bot](README.md) did: ea
 
 <details><summary>How it works</summary>
 
-1. The reason is `meta.reason` of an RPC request, or the `reason` argument of an [MCP](../../../interfaces/mcp-server.md) tool call. The executor keeps its first 280 characters. A write or a join without a reason is refused.
+1. The reason is `meta.reason` of an RPC request, or the `reason` argument of an [MCP](../../../interfaces/mcp-server.md) tool call. The executor keeps its first 280 characters. A write or a join without a reason is refused. Of the space, the executor keeps the first 512 characters: a join names the URL the call gives.
 2. For a write or a join, the executor writes the entry with the outcome `started`. If it cannot write the entry, the call does not run (`503 log-unavailable`).
 3. When the call answers, the outcome becomes `allowed`, or `failed:<status>`. A call that gives no answer (cancelled or a panic) becomes `interrupted`. The outcome is that of the answer, and a write is not a transaction: a part of the work of a `failed` or `interrupted` write can be applied.
 4. For a refused call, the outcome is the code of the refusal. If the executor cannot write this entry, the call stays refused.

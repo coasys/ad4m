@@ -30,6 +30,10 @@ pub struct ExecuteCommandsParams {
     pub expression_address: String,
     /// Optional parameters as JSON string
     pub parameters: Option<String>,
+    /// Why you make this change. Required when you are a bot: the executor refuses a bot's
+    /// write without one (`reason-required`) and keeps it in the activity log your owner reads.
+    // Declares the argument in the schema; `call_tool` reads it from the raw arguments.
+    pub reason: Option<String>,
 }
 
 impl Ad4mMcpHandler {

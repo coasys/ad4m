@@ -189,6 +189,7 @@ fn tools() -> Vec<Tool> {
                         source: "matrix://s".into(),
                         predicate: "matrix://p".into(),
                         target: "matrix://t".into(),
+                        reason: None,
                     }))
                     .await
                 })
@@ -363,7 +364,10 @@ fn tools() -> Vec<Tool> {
             |h, _| {
                 Box::pin(async move {
                     h.neighbourhood_join_from_url(Parameters(
-                        neighbourhoods::NeighbourhoodJoinParams { url: "".into() },
+                        neighbourhoods::NeighbourhoodJoinParams {
+                            url: "".into(),
+                            reason: None,
+                        },
                     ))
                     .await
                 })
@@ -930,6 +934,7 @@ fn perspective_tools() -> Vec<PerspectiveTool> {
                     commands: COMMANDS.into(),
                     expression_address: "matrix://e".into(),
                     parameters: None,
+                    reason: None,
                 }))
                 .await
             })

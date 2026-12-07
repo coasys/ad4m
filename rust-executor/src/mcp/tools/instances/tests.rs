@@ -2258,6 +2258,7 @@ async fn removing_from_a_custom_resolve_language_collection_is_not_a_silent_no_o
                 source: album_uri.clone(),
                 predicate: "flux://album_photo".into(),
                 target: stored.into(),
+                reason: None,
             }))
             .await,
     );
@@ -3776,6 +3777,7 @@ async fn a_we_calls_blocks_are_its_children() {
                 source: call.clone(),
                 predicate: "we://child".into(),
                 target: by_we.clone(),
+                reason: None,
             }))
             .await,
     );
@@ -3795,6 +3797,7 @@ async fn a_we_calls_blocks_are_its_children() {
                 source: call.clone(),
                 predicate: "ad4m://has_child".into(),
                 target: by_has_child.clone(),
+                reason: None,
             }))
             .await,
     );
@@ -3898,6 +3901,7 @@ async fn a_we_calls_blocks_are_its_children() {
                 source: plain.into(),
                 predicate: "we://child".into(),
                 target: by_has_child.clone(),
+                reason: None,
             }))
             .await,
     );

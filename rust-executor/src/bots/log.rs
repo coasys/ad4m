@@ -110,6 +110,10 @@ impl Drop for Pending {
     }
 }
 
+/// The longest space kept in an entry, in characters. A join names the URL the call gives, so
+/// the entry keeps at most this much of it, as it keeps at most [`super::REASON_MAX`] of a reason.
+pub const SPACE_MAX: usize = 512;
+
 /// The entry of a call of `bot` to `method`.
 pub fn entry(
     bot: &BotRow,
@@ -122,7 +126,9 @@ pub fn entry(
     let (action, space) = match reach {
         Reach::Action { action, space } => (
             Some(action.as_str().to_string()),
-            space.as_ref().map(|s| s.text().to_string()),
+            space
+                .as_ref()
+                .map(|s| s.text().chars().take(SPACE_MAX).collect()),
         ),
         Reach::Own | Reach::Outside => (None, None),
     };
