@@ -1,0 +1,36 @@
+# Identity
+
+A person has one identity. It is a `did:scid:coasys:1` DID, and it outlives any one device or executor. Each device and each executor acts for the person with its own key. The person decides which keys speak for them, and can end any of them.
+
+This page describes the foundations. Other features, such as apps that act through these identities, build on them.
+
+![The pieces of an identity](/images/identity-pieces.svg)
+
+## The pieces
+
+**Key log.** The key log is an append-only list of signed events. It says which keys speak for the person. Its first event fixes the identifier, so the DID never changes. Any executor can check every event.
+
+**Master key and the 12 words.** The master key signs every change to the key log. The 12 words derive each master key in turn, so the person can replace a master key and keep the identity. The master key lives only in a vault on the devices the person chooses. It never reaches an executor.
+
+**Device keys.** Each device or executor has its own key. The master key adds it to the log. A device key speaks for the person until the log ends it. It can sign one change to the log: ending itself.
+
+**Identity store.** The identity store keeps the key logs and checks each new event. Executors read the log from it, so every executor judges a key against the same log.
+
+**Private record.** The private record is an encrypted description of the person's devices. It lists device names and which devices hold the master key. The identity store keeps it but cannot read it. The key log holds none of this.
+
+## What a person can do
+
+- **Create an identity.** The first event of the log names the master key and the first device keys.
+- **Link a device.** A new device or executor offers its key. A device that holds the master key confirms it, and the log adds the key.
+- **Revoke a device key.** The master key signs a revoke. The key stops speaking for the person from that event on. For a lost or stolen key, the person can also mark the time from which its signatures are not trusted.
+- **Rotate the master key.** The next key from the 12 words takes over. The same event can end device keys.
+- **Restore from the 12 words.** On a new computer, the words give back the master key. The restore rotates the master key, ends the device keys the person picks, and links that computer.
+- **Remove the master key from a device.** A device gives up its copy. This works only while another device still holds one.
+
+![Events on the key log](/images/identity-lifecycle.svg)
+
+## Learn more
+
+- [The `did:scid:coasys:1` specification](https://github.com/coasys/ad4m/blob/dev/docs-src/identity/did-scid-coasys-1.md)
+- [Identity mental models](https://github.com/coasys/ad4m/tree/dev/mental-models/agents/identity), with the parts in detail
+- [Agents](/agents) and [Authentication](/auth) cover how apps and agents work with an executor.
