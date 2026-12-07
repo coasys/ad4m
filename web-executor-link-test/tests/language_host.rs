@@ -33,7 +33,7 @@ const EMPTY: &str = "QmWebEmptyLanguage";
 const BY_EXPORTS: &str = "QmWebByExportsLanguage";
 /// The flat exports the TS host's dispatch table serves
 /// (web-executor/js/language-host.ts `EXPORTS`).
-const DISPATCHED: [&str; 15] = [
+const DISPATCHED: [&str; 17] = [
     "expressionGet",
     "expressionCreate",
     "languageGetSource",
@@ -49,6 +49,8 @@ const DISPATCHED: [&str; 15] = [
     "telepresenceGetOnlineAgents",
     "telepresenceSendSignal",
     "telepresenceSendBroadcast",
+    "identityLog",
+    "identityKeyOwner",
 ];
 const REJECT_URL: &str = "fixture://reject";
 /// A language whose first export never returns.
@@ -105,6 +107,10 @@ fn fixture_host() -> js_sys::Function {
                 wasm_bindgen_futures::spawn_local(async move {
                     match serve_fixture(&language, &export, &args_json).await {
                         Ok(text) => {
+                            // The host's reply envelope (`language-host.ts`:
+                            // `{ok, undefined}`); the fixture never answers
+                            // `undefined`.
+                            let text = format!("{{\"ok\":{text},\"undefined\":false}}");
                             let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(&text));
                         }
                         Err(message) => {

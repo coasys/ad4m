@@ -21,7 +21,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::rt::time::Instant;
 
 use ad4m_hash_chain::store::{ChainStore, SqliteChainStore, StoredEntry};
 use ad4m_hash_chain::ChainType;
@@ -50,6 +52,7 @@ pub(super) const MAX_PAGES: usize = 64;
 /// the store takes is at most 64 KiB), so 1 MiB holds hundreds of ordinary events. The page cap
 /// alone (`MAX_PAGES` × `MAX_LOG_PAGE_BYTES`, about 1 GiB) would let any `agent:READ` session
 /// make the executor hold a host's choice of bytes in memory for one answer.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const MAX_SRC_LOG_BYTES: usize = 1 << 20;
 /// The most bytes the cache's re-read of the configured store's log from seq 0 holds over all
 /// its pages ([`KelCache::store_events_to`]), copies included: one `httpFetch` reply's limit.
@@ -688,10 +691,7 @@ CREATE INDEX IF NOT EXISTS identity_key_marks_expires
     ON identity_key_marks (expires) WHERE expires IS NOT NULL;";
 
 fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    super::now()
 }
 
 /// The SCID of `did` (`did:scid:coasys:1:<scid>`), or `did` itself when it is a bare SCID.

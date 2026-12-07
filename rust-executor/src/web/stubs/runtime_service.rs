@@ -7,6 +7,10 @@
 
 #[path = "../../runtime_service/notification_access.rs"]
 pub(crate) mod notification_access;
+#[path = "../../runtime_service/seed.rs"]
+mod seed;
+
+pub use seed::IdentityStoreSeed;
 
 use crate::agent::did;
 

@@ -30,3 +30,12 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 # The storage tests build and read SQLite images (phase A2).
 rusqlite = { version = "0.40.0", features = ["serialize"] }
+# The verdict test builds real key logs (`ad4m-identity-core`'s `build` feature) and
+# signs links and the store's `coasys:head` statements with `ed25519-dalek`;
+# `ad4m-hash-chain` gives the multikey and proof-value encodings.
+ad4m-identity-core = { path = "../ad4m-identity-core", features = ["build"] }
+ad4m-hash-chain = { path = "../ad4m-hash-chain" }
+ed25519-dalek = "2.2.0"
+sha2 = "0.10.8"
+hex = "0.4.3"
+serde = "1"

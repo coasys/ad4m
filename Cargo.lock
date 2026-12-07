@@ -21238,11 +21238,17 @@ name = "web-executor-link-test"
 version = "0.0.0"
 dependencies = [
  "ad4m-executor",
+ "ad4m-hash-chain",
+ "ad4m-identity-core",
+ "ed25519-dalek 2.2.0",
  "futures",
+ "hex",
  "js-sys",
  "jsonwebtoken 10.4.0",
  "rusqlite",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
