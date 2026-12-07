@@ -1881,6 +1881,12 @@ jobs:
           when: always
           path: test-artifacts/sfu-t21-logs
           destination: sfu-t21-logs
+      - run:
+          # SFU_KEEP_LOGS leaves every scenario's run directory behind; clear them
+          # once the artifacts are stored.
+          name: Remove SFU run directories
+          when: always
+          command: rm -rf /tmp/ad4m-sfu-test-*
 
   # Agent harness scenarios (tests/agent-harness): A2 provision & connect, A4
   # waker and A5 mocked A/V loop, each route in its own Docker pod (executor +
