@@ -426,7 +426,9 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
 - **The person** is derived, never on the wire: the `did:scid` of the signer's log (a bot
   key: its owner), only for a `valid` link. The link store keeps it beside the verdict
   (`ad4m://ontology/person`, `ad4m://ontology/linkVerdict`) for SPARQL; `proofValid` is `true`
-  exactly for `valid`. A found person stays for good; "no log" holds for 15 minutes.
+  exactly for `valid` — on wasm32 for every shown verdict, `invalid` never
+  (`LinkVerdict::counts`, the interim of `web/stubs/AGENTS.md`). A found person stays for
+  good; "no log" holds for 15 minutes.
 - **The re-check** (`run_recheck`, started by `init`): on each `VerdictChange` the links of
   that key; every 60 s the links of bot keys
   whose scope `expires` fell since the last tick (`KeyMap::expiring` plus the journaled

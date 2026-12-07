@@ -6,6 +6,10 @@
 //! native start — merged over whatever `languageSettings` names.
 #![cfg(target_arch = "wasm32")]
 
+use std::collections::HashSet;
+
+use rust_executor::language_host as host;
+use rust_executor::languages::capability::Capability;
 use rust_executor::languages::error::LanguageError;
 use rust_executor::languages::LanguageController;
 use rust_executor::web::boot;
@@ -44,6 +48,13 @@ async fn the_agent_language_is_the_seed_pin() {
         .to_string(),
     )
     .expect("boot");
+
+    // `get_agent_language` waits on the pin's own install record; a finished
+    // install's end state is the registered language.
+    host::register_language(
+        AGENT_LANGUAGE,
+        HashSet::from([Capability::ExpressionGet, Capability::ExpressionCreate]),
+    );
 
     let language = controller
         .get_agent_language()

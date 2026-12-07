@@ -9,6 +9,11 @@
 //! | `Invalid(reason)` | exclude | hide |
 //! | `CantCheck` | exclude until a re-check | show, with the verdict |
 //! | `Flagged` | exclude | show, with the verdict |
+//!
+//! On wasm32 the web executor counts every shown verdict instead ([`LinkVerdict::counts`]):
+//! no key log can be fetched in a tab, so `cantCheck` is the best verdict an anchored link
+//! gets there — the interim of `web/stubs/AGENTS.md`, until native identity lands on wasm32
+//! and `cantCheck` is a transient verdict again.
 
 use ad4m_identity_core::KeyState;
 use serde::{Deserialize, Serialize};
@@ -84,8 +89,21 @@ impl InvalidReason {
 
 impl LinkVerdict {
     /// Logic reads count the link.
+    ///
+    /// The web executor's interim policy: on wasm32 every shown verdict counts (`cantCheck`
+    /// included, `invalid` never). A tab can never fetch a key log, so `cantCheck` is the
+    /// best verdict an anchored link gets there, and its links must still hydrate the models
+    /// a UI reads. Temporary until native identity lands on wasm32 — see
+    /// `web/stubs/AGENTS.md`.
     pub fn counts(&self) -> bool {
-        matches!(self, LinkVerdict::Valid)
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.shown()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self, LinkVerdict::Valid)
+        }
     }
 
     /// Display reads show the link (all but `Invalid`).

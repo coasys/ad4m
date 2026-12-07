@@ -425,8 +425,10 @@ const ONT_PROOF_SIG: &str = "ad4m://ontology/proofSignature";
 const ONT_PROOF_VALID: &str = "ad4m://ontology/proofValid";
 /// The seq of the signer's log a link is anchored at (`proof.anchor`).
 const ONT_PROOF_ANCHOR: &str = "ad4m://ontology/proofAnchor";
-/// The link's verdict (`LinkVerdict::stored`). `proofValid` is `true` exactly when it is
-/// `valid`.
+/// The link's verdict (`LinkVerdict::stored`). `proofValid` is `true` exactly when the
+/// verdict counts — `valid` on native; `valid`, `cantCheck` and `flagged` on wasm32
+/// (`LinkVerdict::counts`, the web executor's interim policy until native identity lands
+/// there), so `verdict` is the field that tells a counted link from a verified one.
 const ONT_LINK_VERDICT: &str = "ad4m://ontology/linkVerdict";
 /// The derived person of a valid link: the `did:scid` its signer's key speaks for. This
 /// executor's index only; the link never carries it.
@@ -699,7 +701,7 @@ fn decode_proof_valid(s: &str) -> bool {
 /// The verdict of a stored link: its `linkVerdict` annotation; for a link stored before
 /// verdicts (none), its `proofValid`: `valid`, or `invalid` with a bad signature, the only way
 /// such a link failed. [`SparqlStore::migrate_link_verdicts`] writes the same.
-fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
+pub(crate) fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
     LinkVerdict::from_stored(verdict).unwrap_or_else(|| {
         if decode_proof_valid(proof_valid) {
             LinkVerdict::Valid
@@ -1368,7 +1370,7 @@ fn write_link_quads_proof(
     // field. No test helper, migration, or external caller can slip a fabricated or
     // stale verdict onto disk; tests that want `valid` must carry a real signature.
     // `proofValid` stays for the readers that test it: `true` exactly when the
-    // verdict is `valid`.
+    // verdict counts — on wasm32 `cantCheck` counts too (`LinkVerdict::counts`).
     //
     // A link this store already counts was here before any revocation its key
     // map holds now (`entered_after_revoke`). Nothing stored: no order known.
