@@ -258,8 +258,8 @@ impl LanguageController {
 
     /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native
     /// `verify_expression_proof` does on every read. Whatever the URL carried in those fields is
-    /// overwritten. The check is `agent::signatures::verify`, as native: `identity::check_signed`,
-    /// no own-write exception (the envelope came from the caller, not from this call). Here no
+    /// overwritten. The check is the verdict of `identity::check_signed` and it must be `Valid`
+    /// (never `counts()`, which admits `cantCheck` on wasm32), no own-write exception (the envelope came from the caller, not from this call). Here no
     /// key log exists, so a good signature from any author, a local key included, is
     /// `cantCheck`, so not valid. A value that is not a signed
     /// envelope, or a malformed one, reads invalid.
@@ -273,7 +273,13 @@ impl LanguageController {
                     // The call native makes: the non-own judgement, the same for any author. A
                     // supplied envelope was not signed by this call, so a local key earns no
                     // own-write exception; with no key log here a good signature is `cantCheck`.
-                    crate::agent::signatures::verify(&expr).unwrap_or(false)
+                    // Valid only, never `counts()`: on wasm32 `counts` admits `cantCheck` so
+                    // links stay visible, but a literal's proof flag says the signature is
+                    // admitted, which `cantCheck` is not.
+                    matches!(
+                        crate::identity::check_signed(&expr).verdict,
+                        crate::identity::verdict::LinkVerdict::Valid
+                    )
                 }
                 Err(_) => false,
             };

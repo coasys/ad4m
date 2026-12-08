@@ -220,11 +220,10 @@ async fn a_supplied_literal_signed_by_a_local_key_gets_no_own_exception_and_a_ba
         rust_executor::agent::signatures::signature_holds(&envelope),
         "the signature itself is genuine"
     );
-    assert!(
-        !rust_executor::identity::check_signed(&envelope)
-            .verdict
-            .counts(),
-        "the non-own check does not count it"
+    assert_eq!(
+        rust_executor::identity::check_signed(&envelope).verdict,
+        rust_executor::identity::verdict::LinkVerdict::CantCheck,
+        "the non-own check is cantCheck: shown and counted for links on wasm32, not admitted here"
     );
 
     // Tampered data under the original signature.
@@ -255,6 +254,44 @@ async fn a_supplied_literal_signed_by_a_local_key_gets_no_own_exception_and_a_ba
     unsigned["proof"]["signature"] = json!("");
     unsigned["proof"]["valid"] = json!(true);
     let read = read_literal(&literal_part(&unsigned)).await;
+    assert_eq!(read["proof"]["valid"], json!(false), "{read}");
+    assert_eq!(read["proof"]["invalid"], json!(true), "{read}");
+}
+
+/// A genuine signature by a key this executor does not own, with no key log: `cantCheck`.
+/// The literal's proof flag admits `Valid` only, though `counts()` admits `cantCheck` on wasm32.
+#[wasm_bindgen_test]
+async fn a_supplied_literal_from_a_nonlocal_author_with_an_unknown_log_reads_not_valid() {
+    let ctx = test_agent();
+    let url = LanguageController::global_instance()
+        .expression_create("literal", json!("foreign"), &ctx)
+        .await
+        .expect("create");
+    let part = url.strip_prefix("literal:").unwrap().to_string();
+    let old_did = agent_did();
+    // New keys: the signer of the envelope is now a stranger to this executor.
+    let _ = test_agent();
+    AgentService::global_instance()
+        .lock()
+        .expect("agent lock")
+        .as_mut()
+        .expect("agent service")
+        .create_new_keys();
+    assert_ne!(
+        agent_did(),
+        old_did,
+        "the author is no longer a local agent"
+    );
+    let read = read_literal(&part).await;
+    let envelope: rust_executor::types::Expression<serde_json::Value> =
+        serde_json::from_value(read.clone()).expect("envelope");
+    assert!(rust_executor::agent::signatures::signature_holds(&envelope));
+    let checked = rust_executor::identity::check_signed(&envelope).verdict;
+    assert_eq!(
+        checked,
+        rust_executor::identity::verdict::LinkVerdict::CantCheck
+    );
+    assert!(checked.counts(), "links on wasm32 still count cantCheck");
     assert_eq!(read["proof"]["valid"], json!(false), "{read}");
     assert_eq!(read["proof"]["invalid"], json!(true), "{read}");
 }

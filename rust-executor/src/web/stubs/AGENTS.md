@@ -38,8 +38,8 @@ Rules:
     `literal::literal_create_signed_expression` and `literal_decode` with native
     rather than copying or refusing them. `get_expression` also re-verifies the
     decoded envelope on every read, as native `verify_expression_proof` does,
-    through `check_signed_own` — the stub's one check under which a signature
-    counts without a key map — and overwrites `proof.valid` / `proof.invalid`,
+    through the non-own `check_signed`, admitted only on a `Valid` verdict (never `counts()`),
+    and overwrites `proof.valid` / `proof.invalid`,
     so a marker the URL carried never survives. Every other language address is
     refused.
 
