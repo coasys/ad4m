@@ -129,7 +129,9 @@ the largest Bob holds whole within the deadline (`max_received_diff_links`). Wit
 `LINK_SCALE_LARGE` set (the nightly job sets 100000), a large room over loopback with a third
 executor: Bob and Carol join together, Bob restarts and catches up an N/10 diff, and each
 member's peak memory (VmHWM) and language directory size are recorded. The case fails when an
-executor exits or a language directory reaches 1 MB: the language keeps a cursor, not links.
+executor exits or a language directory reaches 1 MB: the language keeps a cursor, not links. The
+size leaves out SQLite's `-wal` and `-shm` files of the language's store, which SQLite bounds at
+its checkpoint.
 
 - The ramp expects the executor to commit a large diff in batches (coasys/ad4m#2043). Without
   that, a diff past the server's 10 MiB body limit can fail the job.

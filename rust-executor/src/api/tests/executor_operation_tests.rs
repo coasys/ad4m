@@ -464,11 +464,14 @@ impl TestLanguageLanguage {
         crate::test_utils::test_languages_directory();
 
         let controller = LanguageController::global_instance();
-        let (template_address, _) = controller
-            .save_language_bundle(TEMPLATE_SOURCE, None)
+        let template_address = crate::content_hash::content_hash(TEMPLATE_SOURCE);
+        controller
+            .save_language_bundle(&template_address, TEMPLATE_SOURCE, None)
             .unwrap();
-        let (address, bundle_path) = controller
-            .save_language_bundle(&in_memory_language_language(&template_address), None)
+        let ll_bundle = in_memory_language_language(&template_address);
+        let address = crate::content_hash::content_hash(&ll_bundle);
+        let bundle_path = controller
+            .save_language_bundle(&address, &ll_bundle, None)
             .unwrap();
         controller
             .load_language(bundle_path, false)

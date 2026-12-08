@@ -300,7 +300,7 @@ impl Store {
         let receiver = state
             .keys
             .get(key_id)
-            .filter(|r| r.scopes.is_empty() && state.key_valid_at(&r.id, chain.head().seq));
+            .filter(|r| !r.bot && state.key_valid_at(&r.id, chain.head().seq));
         if receiver.is_none() {
             return Err(ApiError::not_found(
                 "no device key of that id valid at the head without the bot mark",

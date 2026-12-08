@@ -13,11 +13,11 @@ async fn refuses_expression_write(throwing: bool, operation: &str) {
     crate::test_utils::setup_agent();
     let controller = crate::languages::LanguageController::global_instance();
     let language = if throwing {
-        let (_, path) = controller
-            .save_language_bundle(
-                include_str!("../../languages/fixtures/expression_failure_test_language.js"),
-                None,
-            )
+        let source =
+            include_str!("../../languages/fixtures/expression_failure_test_language.js");
+        let address = crate::content_hash::content_hash(source);
+        let path = controller
+            .save_language_bundle(&address, source, None)
             .unwrap();
         controller.load_language(path, false).await.unwrap()
     } else {

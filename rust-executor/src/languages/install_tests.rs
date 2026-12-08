@@ -4,7 +4,10 @@
 
 use super::language_runtime::{LanguageOperation, LanguageRuntimeRequest};
 use super::language_runtime_handle::LanguageRuntimeHandle;
+use super::mount_tests::MOUNT_TEST_SOURCE;
 use super::*;
+use crate::content_hash::{cidv1_content_hash, content_hash, legacy_content_hash};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,6 +96,172 @@ async fn install_fake_language_language(
         previous,
         serve_empty_language_language(requests, answer),
     )
+}
+
+/// Install a fake language language that serves `sources` for
+/// `languageGetSource` and `null` for `expressionGet`, so an install runs
+/// the fetch path. Returns its address and the previous language language.
+async fn install_serving_language_language(
+    controller: &LanguageController,
+    sources: HashMap<String, String>,
+) -> (String, Option<String>) {
+    let address = format!("QmFakeLanguageLanguage{}", Uuid::new_v4().simple());
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    controller
+        .set_runtime_for_test(
+            &address,
+            Some(LanguageRuntimeHandle::from_channel(address.clone(), tx)),
+        )
+        .await;
+    let previous = controller
+        .system_addresses
+        .lock()
+        .await
+        .language_language
+        .replace(address.clone());
+    tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            let reply = match &request.operation {
+                LanguageOperation::Execute(script, ..) if script.contains("languageGetSource(") => {
+                    script
+                        .split("languageGetSource(")
+                        .nth(1)
+                        .and_then(|rest| rest.split('"').nth(1))
+                        .and_then(|addr| sources.get(addr).cloned())
+                        .unwrap_or_else(|| "null".to_string())
+                }
+                _ => "null".to_string(),
+            };
+            let _ = request.response_tx.send(Ok(reply));
+        }
+    });
+    (address, previous)
+}
+
+/// A loadable bundle, unique per `tag` so tests do not share an address.
+fn install_test_bundle(tag: &str) -> String {
+    format!("{}\n// install test {}\n", MOUNT_TEST_SOURCE, tag)
+}
+
+/// A bundle published under the legacy `ad4m-legacy-hash-v0` format still
+/// installs: the `Qmz` address selects the legacy hash the fetched source is
+/// verified against.
+#[tokio::test]
+async fn a_legacy_addressed_language_installs() {
+    crate::test_utils::init_v8_platform();
+    crate::test_utils::test_languages_directory();
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let controller = LanguageController::global_instance();
+
+    let bundle = install_test_bundle("legacy-install");
+    let address = legacy_content_hash(&bundle);
+    assert!(address.starts_with("Qmz"), "{address}");
+
+    let (ll, previous) =
+        install_serving_language_language(&controller, HashMap::from([(address.clone(), bundle)]))
+            .await;
+    let installed = LanguageController::install_language(address.clone()).await;
+    controller.system_addresses.lock().await.language_language = previous;
+    controller.set_runtime_for_test(&ll, None).await;
+
+    installed.expect("the legacy-addressed bundle installs");
+    assert!(controller.is_language_loaded(&address).await);
+    assert!(crate::test_utils::test_languages_directory()
+        .join(&address)
+        .join("bundle.js")
+        .exists());
+    controller.unload_language(&address).await.unwrap();
+}
+
+/// A bundle published under the CIDv1 format installs under its `bafk`
+/// address.
+#[tokio::test]
+async fn a_cidv1_addressed_language_installs() {
+    crate::test_utils::init_v8_platform();
+    crate::test_utils::test_languages_directory();
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let controller = LanguageController::global_instance();
+
+    let bundle = install_test_bundle("cidv1-install");
+    let address = content_hash(&bundle);
+    assert!(address.starts_with("bafk"), "{address}");
+
+    let (ll, previous) =
+        install_serving_language_language(&controller, HashMap::from([(address.clone(), bundle)]))
+            .await;
+    let installed = LanguageController::install_language(address.clone()).await;
+    controller.system_addresses.lock().await.language_language = previous;
+    controller.set_runtime_for_test(&ll, None).await;
+
+    installed.expect("the CIDv1-addressed bundle installs");
+    assert!(controller.is_language_loaded(&address).await);
+    controller.unload_language(&address).await.unwrap();
+}
+
+/// Whatever the address format, a bundle on disk whose content does not hash
+/// to the directory name it sits under is neither installed nor loaded.
+#[tokio::test]
+async fn a_bundle_on_disk_that_does_not_hash_to_its_address_is_refused() {
+    crate::test_utils::init_v8_platform();
+    let languages = crate::test_utils::test_languages_directory();
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let controller = LanguageController::global_instance();
+
+    let bundle = install_test_bundle("on-disk");
+    let tampered = install_test_bundle("on-disk-tampered");
+    for address in [legacy_content_hash(&bundle), content_hash(&bundle)] {
+        let dir = languages.join(&address);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bundle.js"), &tampered).unwrap();
+
+        let error = controller
+            .load_language(dir.join("bundle.js"), false)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not hash to its address"),
+            "{error}"
+        );
+        let error = LanguageController::install_language(address.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("hash mismatch"), "{error}");
+        assert!(!controller.is_language_loaded(&address).await);
+    }
+}
+
+/// Whatever the address format, a source the language language serves under
+/// an address it does not hash to is refused and never saved.
+#[tokio::test]
+async fn a_source_served_under_a_mismatched_address_is_refused() {
+    crate::test_utils::init_v8_platform();
+    let languages = crate::test_utils::test_languages_directory();
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let controller = LanguageController::global_instance();
+
+    let tampered = install_test_bundle("served-tampered");
+    for address in [
+        legacy_content_hash(&install_test_bundle("served-legacy")),
+        content_hash(&install_test_bundle("served-cidv1")),
+    ] {
+        let (ll, previous) = install_serving_language_language(
+            &controller,
+            HashMap::from([(address.clone(), tampered.clone())]),
+        )
+        .await;
+        let error = LanguageController::install_language(address.clone()).await;
+        controller.system_addresses.lock().await.language_language = previous;
+        controller.set_runtime_for_test(&ll, None).await;
+
+        let error = error.unwrap_err();
+        assert!(error.to_string().contains("hash mismatch"), "{error}");
+        assert!(!controller.is_language_loaded(&address).await);
+        assert!(!languages.join(&address).join("bundle.js").exists());
+    }
 }
 
 /// A bundle already on disk needs no meta from the language language: the

@@ -37,10 +37,11 @@ fn template_data(entries: &[(&str, &str)]) -> Map<String, JsonValue> {
 
 /// Save `DATASET_SOURCE` and return its address (the `base` of a test).
 fn save_base(controller: &LanguageController) -> String {
+    let address = crate::content_hash::content_hash(DATASET_SOURCE);
     controller
-        .save_language_bundle(DATASET_SOURCE, None)
-        .unwrap()
-        .0
+        .save_language_bundle(&address, DATASET_SOURCE, None)
+        .unwrap();
+    address
 }
 
 /// Requests a fake language language has received, by kind — `any` counts every
@@ -142,8 +143,9 @@ async fn the_templated_language_is_loaded_and_sees_its_dataset() {
 async fn applying_the_same_data_again_keeps_the_loaded_runtime() {
     const COUNTING_SOURCE: &str = "//!@ad4m-template-variable\nconst dataset = \"<to-be-filled>\";\nlet count = 0;\nexport const name = \"counting\";\nexport async function init() {}\nexport function interactions(a) { return a === \"project\" ? [{ name: \"bump\", label: \"bump\", parameters: [], execute: async () => ++count }] : []; }\n";
     let controller = setup();
-    let (base, _) = controller
-        .save_language_bundle(COUNTING_SOURCE, None)
+    let base = crate::content_hash::content_hash(COUNTING_SOURCE);
+    controller
+        .save_language_bundle(&base, COUNTING_SOURCE, None)
         .unwrap();
     let dataset = Uuid::new_v4().to_string();
 
@@ -199,8 +201,10 @@ async fn the_language_language_is_never_asked() {
 #[tokio::test]
 async fn a_source_with_var_happ_is_refused() {
     let controller = setup();
-    let (base, _) = controller
-        .save_language_bundle(&format!("var happ = \"x\";\n{DATASET_SOURCE}"), None)
+    let base_source = format!("var happ = \"x\";\n{DATASET_SOURCE}");
+    let base = crate::content_hash::content_hash(&base_source);
+    controller
+        .save_language_bundle(&base, &base_source, None)
         .unwrap();
 
     let error = controller

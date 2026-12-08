@@ -146,6 +146,121 @@ fn the_record_is_wrapped_to_every_device_key_and_the_recovery_key_and_not_to_a_b
     );
 }
 
+/// A reader that holds its `enc` secret elsewhere (an executor's wallet) unwraps the record key
+/// there and decrypts with the key alone; the key of one version opens no other, and the
+/// envelope is still verified against the log first: a key does not make an unsigned or
+/// re-signed-by-no-one envelope count.
+#[test]
+fn the_record_key_unwrapped_alone_decrypts_its_version_only() {
+    let log = devices_log();
+    let v1 = sealed(&log, 1, false);
+    let key = unwrap_key(&v1.wrapped["d2"], &scid(&log), &enc_secret(2)).unwrap();
+    let decrypt = |s: &SealedRecord, r: &RecordReceipt, seen: &mut Seen| {
+        decrypt_record(s, r, &log.chain, &stores(), seen, &key)
+    };
+    let mut seen = Seen::default();
+    assert_eq!(
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut seen),
+        Ok(record_fixture())
+    );
+    // The marks of the record that opened.
+    let marks = Seen {
+        // The facts d1 and d2 signed in the fixture.
+        holder_facts: [("d1".to_string(), 1), ("d2".to_string(), 1)].into(),
+        ..Seen::of(&v1, &receipt(&v1, &log.chain))
+    };
+    assert_eq!(seen, marks);
+    // A caller that read a later version refuses this one, as `open_record` does.
+    let mut later = Seen {
+        version: 2,
+        ..Seen::default()
+    };
+    assert_eq!(
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut later),
+        Err(RecordError::Rollback { version: 1, min: 2 })
+    );
+    assert_eq!(
+        unwrap_key(&v1.wrapped["d2"], &scid(&log), &enc_secret(1)).map(|k| *k),
+        Err(RecordError::Open)
+    );
+    // A record that does not open raises no mark.
+    let v2 = sealed(&log, 2, false);
+    assert_eq!(
+        decrypt(&v2, &receipt(&v2, &log.chain), &mut seen),
+        Err(RecordError::Open)
+    );
+    assert_eq!(seen, marks);
+    let mut unsigned = v1.clone();
+    unsigned.sig = String::new();
+    // The store signed a receipt for each changed envelope, so the envelope check refuses it,
+    // not a receipt for another envelope.
+    assert_eq!(
+        decrypt(
+            &unsigned,
+            &receipt(&unsigned, &log.chain),
+            &mut Seen::default()
+        ),
+        Err(RecordError::Signature)
+    );
+    let mut renamed = v1.clone();
+    renamed.signer = "d2".into();
+    assert_eq!(
+        decrypt(
+            &renamed,
+            &receipt(&renamed, &log.chain),
+            &mut Seen::default()
+        ),
+        Err(RecordError::Signature)
+    );
+    // The unchanged envelope with its receipt still opens.
+    assert_eq!(
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut Seen::default()),
+        Ok(record_fixture())
+    );
+}
+
+/// A writer whose key signs elsewhere (an app whose device key is in its executor's wallet)
+/// seals without the signature, naming its key; the signature added later makes the same
+/// envelope a device's write. Only the named key may sign it, and only a writer of the log
+/// may be named.
+#[test]
+fn an_envelope_sealed_unsigned_counts_once_its_named_key_signs_it() {
+    let log = devices_log();
+    let mut s = seal_unsigned(
+        &log.chain,
+        1,
+        &record_fixture(),
+        None,
+        "d1".into(),
+        &mut TestRng::new("unsigned"),
+    )
+    .unwrap();
+    assert!(s.sig.is_empty());
+    assert!(check_sealed(&s, &log.chain).is_err());
+    assert!(matches!(
+        sign_envelope(&log.chain, &mut s.clone(), &dev(2)),
+        Err(RecordError::Signer(_))
+    ));
+    sign_envelope(&log.chain, &mut s, &dev(1)).unwrap();
+    assert_eq!(
+        check_sealed(&s, &log.chain),
+        Ok(Writer::Device("d1".into()))
+    );
+    assert_eq!(
+        open(&s, &log.chain, "d2", &enc_secret(2)),
+        Ok(record_fixture())
+    );
+    assert!(seal_unsigned(
+        &log.chain,
+        1,
+        &record_fixture(),
+        None,
+        "d9".into(),
+        &mut TestRng::new("unsigned"),
+    )
+    .is_err());
+}
+
 #[test]
 fn a_revoked_device_cannot_open_the_next_version() {
     let mut log = devices_log();
@@ -491,7 +606,7 @@ fn a_log_admits_each_enc_once_for_good() {
     let d1_enc = x25519_multikey_of(&enc_secret(1));
     // A standing key's enc: refused for a device key and for a bot key.
     refused(&log, 4, KeyLife::Standing, &d1_enc);
-    refused(&log, 4, bot(&["read"], 1_900_000_000), &d1_enc);
+    refused(&log, 4, KeyLife::Bot, &d1_enc);
     // A fresh enc key is admitted.
     let fresh = sealable_device(4, KeyLife::Standing);
     let fresh_enc = fresh.enc.clone();
@@ -864,7 +979,18 @@ fn every_field_of_the_envelope_is_signed() {
             "nonce",
             Box::new(|s| s.nonce = bs58::encode([7u8; 24]).into_string()),
         ),
-        ("ciphertext", Box::new(|s| s.ciphertext.push('A'))),
+        (
+            "ciphertext",
+            // Another first character: the same length, so still base64url.
+            Box::new(|s| {
+                let other = if s.ciphertext.starts_with('A') {
+                    "B"
+                } else {
+                    "A"
+                };
+                s.ciphertext.replace_range(..1, other);
+            }),
+        ),
         ("signer", Box::new(|s| s.signer = "d2".into())),
     ];
     for (field, change) in changes {
@@ -1205,11 +1331,20 @@ fn after_a_rotation_the_old_masters_attestation_no_longer_counts() {
     let mut log = devices_log();
     let v1 = sealed(&log, 1, true);
     let old = recovery_of(&v1, &log.chain).unwrap();
+    let before = log.chain.clone();
     log.rotate(&[], false);
-    // The record d1 wrote still opens, but its recovery key no longer counts, the store
-    // refuses it, and a writer cannot seal it again.
+    // The record d1 wrote still opens (with the receipt the store gave it then), but its
+    // recovery key no longer counts, the store refuses it, and a writer cannot seal it again.
     assert_eq!(
-        open(&v1, &log.chain, "d1", &enc_secret(1)),
+        open_record(
+            &v1,
+            &receipt(&v1, &before),
+            &log.chain,
+            &stores(),
+            &mut Seen::default(),
+            "d1",
+            &enc_secret(1)
+        ),
         Ok(record_fixture())
     );
     assert_eq!(recovery_of(&v1, &log.chain), None);
@@ -1288,6 +1423,244 @@ fn holds_master_is_false_offered_or_true() {
     }
     assert!(serde_json::from_value::<HoldsMaster>(json!("yes")).is_err());
     assert!(serde_json::from_value::<HoldsMaster>(json!(1)).is_err());
+}
+
+/// Only a device's own signature says that it keeps the master key: a fact another key signed,
+/// one made for another identity or device, one whose words were changed, or none, says nothing.
+#[test]
+fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
+    let mut log = devices_log();
+    let entry = |fact: Option<HolderFact>| {
+        let mut entry = record_fixture().devices.remove("d1").unwrap();
+        entry.holder_fact = fact;
+        entry
+    };
+    let own = holder_fact(&log, 1, Some(0), 1, &dev(1));
+    let held =
+        |log: &Log, id: &str, fact: HolderFact| held_master(&log.chain, id, &entry(Some(fact)));
+    assert_eq!(held(&log, "d1", own.clone()), Some(0));
+    assert_eq!(held_master(&log.chain, "d1", &entry(None)), None);
+
+    // Another device wrote it, or the master.
+    for signer in [dev(2), master(0)] {
+        assert_eq!(
+            held(&log, "d1", holder_fact(&log, 1, Some(0), 1, &signer)),
+            None
+        );
+    }
+    // A device's own fact put into another device's entry.
+    assert_eq!(held(&log, "d2", own.clone()), None);
+    // Signed by d1 about another identity.
+    let mut elsewhere = HolderFact::unsigned("another-scid", "d1", Some(0), 1);
+    elsewhere.sig = ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
+        &dev(1),
+        &elsewhere.signing_bytes().unwrap(),
+    ));
+    assert_eq!(held(&log, "d1", elsewhere), None);
+    // "Keeps none" cannot be turned into "keeps", nor the index changed, without the device.
+    let none = holder_fact(&log, 1, None, 1, &dev(1));
+    assert_eq!(held(&log, "d1", none.clone()), None);
+    let mut flipped = none;
+    flipped.holds_master = true;
+    flipped.master_index = Some(0);
+    assert_eq!(held(&log, "d1", flipped), None);
+    // A master the log does not list yet, and a bot.
+    let ahead = holder_fact(&log, 1, Some(1), 1, &dev(1));
+    assert_eq!(held(&log, "d1", ahead.clone()), None);
+    assert_eq!(
+        held(&log, "d3", holder_fact(&log, 3, Some(0), 1, &dev(3))),
+        None
+    );
+
+    // After a rotation the log lists master 1; a fact naming master 0 keeps saying so.
+    log.rotate(&[], false);
+    assert_eq!(held(&log, "d1", ahead), Some(1));
+    assert_eq!(held(&log, "d1", own), Some(0));
+    let mut changed = holder_fact(&log, 1, Some(0), 1, &dev(1));
+    changed.master_index = Some(1);
+    assert_eq!(held(&log, "d1", changed), None);
+    // The counter is signed too: a writer cannot make an old fact look newer.
+    let mut raised = holder_fact(&log, 1, Some(0), 1, &dev(1));
+    raised.n = 2;
+    assert_eq!(held(&log, "d1", raised), None);
+
+    // A revoked device says nothing any more.
+    let d2 = holder_fact(&log, 2, Some(1), 1, &dev(2));
+    assert_eq!(held(&log, "d2", d2.clone()), Some(1));
+    log.revoke(&["d2"]);
+    assert_eq!(held(&log, "d2", d2), None);
+}
+
+/// The device key signs on after the device removed the master, so its signature alone keeps no
+/// master: the named master signs the same fact, its counter included.
+#[test]
+fn a_holder_fact_counts_only_with_the_named_masters_proof() {
+    let log = devices_log();
+    let held = |fact: &HolderFact| {
+        let mut entry = record_fixture().devices.remove("d1").unwrap();
+        entry.holder_fact = Some(fact.clone());
+        (
+            own_fact(&log.chain, "d1", &entry).map(|fact| fact.n),
+            held_master(&log.chain, "d1", &entry),
+        )
+    };
+    let proven = holder_fact(&log, 1, Some(0), 1, &dev(1));
+    assert_eq!(held(&proven), (Some(1), Some(0)));
+    // The device's own word all the same, which orders its facts: it keeps no master.
+    let mut bare = proven.clone();
+    bare.master_sig = None;
+    assert_eq!(held(&bare), (Some(1), None));
+    for signer in [dev(1), master(1)] {
+        let mut other = bare.clone();
+        other.prove(&signer).unwrap();
+        assert_eq!(held(&other), (Some(1), None));
+    }
+    // The proof of an earlier fact does not carry to a later one.
+    let mut later = holder_fact(&log, 1, Some(0), 2, &dev(1));
+    later.master_sig = proven.master_sig;
+    assert_eq!(held(&later), (Some(2), None));
+}
+
+/// A reader refuses a record that carries a device's holder fact with a lower `n` than the one
+/// it has seen of that device, and raises no mark for a fact the device did not sign.
+#[test]
+fn an_older_holder_fact_is_refused_after_a_newer_one_was_seen() {
+    let log = devices_log();
+    // d1's fact numbered `n` and signed by `signer`, as version `version`.
+    let write_and_read = |version: u64, n: u64, signer: &SigningKey, seen: &mut Seen| {
+        let mut record = record_fixture();
+        record.devices.get_mut("d1").unwrap().holder_fact =
+            Some(holder_fact(&log, 1, Some(0), n, signer));
+        let s = seal_record(
+            &log.chain,
+            version,
+            &record,
+            None,
+            &dev(2),
+            &mut TestRng::new(&format!("fact {version}")),
+        )
+        .unwrap();
+        read_with(&s, &receipt(&s, &log.chain), &log.chain, seen).map(|_| ())
+    };
+    let mut seen = Seen::default();
+    assert_eq!(write_and_read(1, 2, &dev(1), &mut seen), Ok(()));
+    assert_eq!(seen.holder_facts.get("d1"), Some(&2));
+    assert_eq!(
+        write_and_read(2, 1, &dev(1), &mut seen),
+        Err(RecordError::StaleHolderFact {
+            key_id: "d1".into(),
+            n: 1,
+            min: 2,
+        })
+    );
+    // The refused record raised nothing.
+    assert_eq!((seen.version, seen.holder_facts.get("d1")), (1, Some(&2)));
+    // Another key's word about d1 is no fact of d1: it neither raises the mark nor is refused.
+    assert_eq!(write_and_read(2, 9, &dev(2), &mut seen), Ok(()));
+    assert_eq!(write_and_read(3, 1, &dev(2), &mut seen), Ok(()));
+    assert_eq!(seen.holder_facts.get("d1"), Some(&2));
+    assert_eq!(write_and_read(4, 2, &dev(1), &mut seen), Ok(()));
+}
+
+/// The next counter stops at the largest integer canonical JSON holds.
+#[test]
+fn the_next_holder_fact_counter_stops_at_the_highest_safe_integer() {
+    let max = ad4m_hash_chain::MAX_SAFE_INTEGER;
+    assert_eq!(next_fact_n("d1", 0), Ok(1));
+    assert_eq!(next_fact_n("d1", max - 1), Ok(max));
+    for highest in [max, max + 1, u64::MAX] {
+        assert_eq!(
+            next_fact_n("d1", highest),
+            Err(RecordError::HolderFactExhausted {
+                key_id: "d1".into()
+            })
+        );
+    }
+}
+
+/// A fact with an `n` above the highest safe integer is no word of its device, also when the
+/// device and its master signed the very text: it names no held master and raises no mark, and no record that
+/// carries it is sealed.
+#[test]
+fn a_holder_fact_above_the_highest_safe_integer_does_not_count() {
+    let max = ad4m_hash_chain::MAX_SAFE_INTEGER;
+    let log = devices_log();
+    let scid = log.chain.state().scid.clone();
+    // The signed text written out by hand: canonical JSON refuses to make it above `max`.
+    let signed = |n: u64| {
+        let text = format!(
+            r#"{{"domain":"coasys:holder-fact","holdsMaster":true,"keyId":"d1","masterIndex":0,"n":{n},"scid":"{scid}"}}"#
+        );
+        let mut fact = HolderFact::unsigned(&scid, "d1", Some(0), n);
+        let sign = |key: SigningKey| {
+            ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
+                &key,
+                text.as_bytes(),
+            ))
+        };
+        fact.sig = sign(dev(1));
+        fact.master_sig = Some(sign(master(0)));
+        fact
+    };
+    let record_with = |fact: HolderFact| {
+        let mut record = record_fixture();
+        record.devices.get_mut("d1").unwrap().holder_fact = Some(fact);
+        record
+    };
+
+    // At the bound the hand-written text is the one the device signs.
+    let at = record_with(signed(max));
+    assert_eq!(held_master(&log.chain, "d1", &at.devices["d1"]), Some(0));
+    assert_eq!(
+        Seen::of_facts(&at, &log.chain).holder_facts.get("d1"),
+        Some(&max)
+    );
+
+    let above = record_with(signed(max + 1));
+    assert_eq!(own_fact(&log.chain, "d1", &above.devices["d1"]), None);
+    assert_eq!(held_master(&log.chain, "d1", &above.devices["d1"]), None);
+    assert_eq!(
+        Seen::of_facts(&above, &log.chain).holder_facts.get("d1"),
+        None
+    );
+    let sealed = seal_record(
+        &log.chain,
+        1,
+        &above,
+        None,
+        &dev(2),
+        &mut TestRng::new("above"),
+    );
+    assert!(
+        matches!(sealed, Err(RecordError::Malformed(_))),
+        "{sealed:?}"
+    );
+}
+
+/// A holder's entry names the master index it holds (`masterIndex`); an entry without one (an
+/// older record) still reads, as an unknown index, and is written back without the field.
+#[test]
+fn a_device_entry_names_the_master_index_it_holds() {
+    let mut record = record_fixture();
+    let entry = record.devices.get_mut("d1").unwrap();
+    assert_eq!(entry.master_index, None);
+    let value = serde_json::to_value(&*entry).unwrap();
+    assert!(value.get("masterIndex").is_none(), "{value}");
+    entry.master_index = Some(3);
+    let value = serde_json::to_value(&record).unwrap();
+    assert_eq!(value["devices"]["d1"]["masterIndex"], json!(3));
+    assert_eq!(
+        serde_json::from_value::<PrivateRecord>(value.clone()).unwrap(),
+        record
+    );
+    let mut older = value;
+    older["devices"]["d1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("masterIndex");
+    let read: PrivateRecord = serde_json::from_value(older).unwrap();
+    assert_eq!(read.devices["d1"].master_index, None);
+    assert_eq!(read.devices["d1"].holds_master, HoldsMaster::Yes);
 }
 
 #[test]
@@ -1448,7 +1821,7 @@ fn a_writer_revoked_since_before_the_receipt_time_is_not_trusted() {
             &enc_secret(1),
         )
     };
-    let distrusted = Err(RecordError::Signer("d2".into()));
+    let distrusted = Err(RecordError::Distrusted("d2".into()));
     assert_eq!(read_after_revoke((ACCEPTED_AT - 100) * 1000), distrusted);
     // `since` counts in whole seconds, as the receipt's time does.
     assert_eq!(read_after_revoke(ACCEPTED_AT * 1000 + 999), distrusted);
@@ -1701,6 +2074,81 @@ fn the_receipt_round_trips_as_json_and_names_the_signed_envelope() {
     assert!(String::from_utf8(r.signing_bytes().unwrap())
         .unwrap()
         .contains("\"domain\":\"coasys:record-receipt\""));
+}
+
+/// Lal's P2-2 at 8f8a46e56: a stored record's attestation is checked against the master that
+/// was current when the store receipted it, as the envelope's writer is. A record receipted
+/// after a rotation whose recovery key is attested by the replaced master is refused, and so is
+/// one receipted before the rotation attested by the master that only came in with it. The
+/// honest store refuses both at the write; a reader that trusts the receipt alone must too.
+#[test]
+fn a_stored_attestation_is_by_the_master_valid_at_the_receipt() {
+    let mut log = devices_log();
+    let v1 = sealed(&log, 1, true);
+    let before = log.chain.clone();
+    let old = recovery_of(&v1, &log.chain).unwrap();
+    assert_eq!(old.attestation.key_id, "m0");
+    log.rotate(&[], false);
+
+    // Sealed as if before the rotation (m0's attestation), receipted after it: no honest store
+    // takes this write after the rotation, and before it the version was not free.
+    let stale = seal_record(
+        &before,
+        2,
+        &record_fixture(),
+        Some(old.clone()),
+        &dev(1),
+        &mut TestRng::new("stale"),
+    )
+    .unwrap();
+    let read = open_record(
+        &stale,
+        &receipt(&stale, &log.chain),
+        &log.chain,
+        &stores(),
+        &mut Seen::default(),
+        "d1",
+        &enc_secret(1),
+    );
+    assert!(
+        matches!(read, Err(RecordError::Attestation(_))),
+        "an attestation by the replaced master, receipted after the rotation, opened: {read:?}"
+    );
+
+    // Attested by m1 (sealed after the rotation), receipted before it, when m1 was not a
+    // master yet.
+    let early = sealed(&log, 2, true);
+    assert_eq!(
+        recovery_of(&early, &log.chain).unwrap().attestation.key_id,
+        "m1"
+    );
+    let read = open_record(
+        &early,
+        &receipt(&early, &before),
+        &log.chain,
+        &stores(),
+        &mut Seen::default(),
+        "d1",
+        &enc_secret(1),
+    );
+    assert!(
+        matches!(read, Err(RecordError::Attestation(_))),
+        "an attestation by a master not yet in force at the receipt opened: {read:?}"
+    );
+
+    // The record written before the rotation, receipted then, still opens after it.
+    assert_eq!(
+        open_record(
+            &v1,
+            &receipt(&v1, &before),
+            &log.chain,
+            &stores(),
+            &mut Seen::default(),
+            "d1",
+            &enc_secret(1)
+        ),
+        Ok(record_fixture())
+    );
 }
 
 // ----- what a reader keeps against the store -----

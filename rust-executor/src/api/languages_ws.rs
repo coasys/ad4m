@@ -133,8 +133,9 @@ async fn publish_language(params: Value, _ctx: Arc<RequestContext>) -> Result<Va
     let bundle = std::fs::read_to_string(&body.language_path)
         .map_err(|e| WsRpcError::internal(format!("Failed to read language bundle: {}", e)))?;
 
-    let (hash, _bundle_path) = controller
-        .save_language_bundle(&bundle, None)
+    let hash = crate::content_hash::content_hash(&bundle);
+    controller
+        .save_language_bundle(&hash, &bundle, None)
         .map_err(|e| WsRpcError::internal(format!("Failed to save language bundle: {}", e)))?;
 
     let meta = LanguageMeta {
@@ -215,8 +216,9 @@ async fn apply_template(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     let input_name = input.meta.name.clone();
 
     let saving = span("applyTemplate.saveBundle");
-    let (hash, _bundle_path) = controller
-        .save_language_bundle(&input.bundle, None)
+    let hash = input.meta.address.clone();
+    controller
+        .save_language_bundle(&hash, &input.bundle, None)
         .map_err(|e| {
             WsRpcError::internal(format!("Failed to save templated language bundle: {}", e))
         })?;

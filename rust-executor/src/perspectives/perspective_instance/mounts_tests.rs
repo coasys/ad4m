@@ -446,7 +446,10 @@ async fn a_language_without_both_mount_exports_binds_without_mirroring() {
     ] {
         let source = format!("export const name = \"plain\"; export async function init() {{}}\n{export}\n// instance {}\n", uuid::Uuid::new_v4());
         let controller = LanguageController::global_instance();
-        let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+        let address = crate::content_hash::content_hash(&source);
+        let path = controller
+            .save_language_bundle(&address, &source, None)
+            .unwrap();
         let lang = controller.load_language(path, false).await.unwrap();
         let (mut p, _, ctx) =
             crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
@@ -927,7 +930,10 @@ async fn deadline_mount_pair() -> (PerspectiveInstance, AgentContext, String, St
             .replace("mounttest://", "deadlineother://"),
         uuid::Uuid::new_v4(),
     );
-    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+    let address = crate::content_hash::content_hash(&source);
+    let path = controller
+        .save_language_bundle(&address, &source, None)
+        .unwrap();
     let second = controller.load_language(path, false).await.unwrap();
     let (mut p, ctx) = mounted(&first).await;
     p.mount(&second).await.unwrap();

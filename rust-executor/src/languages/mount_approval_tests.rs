@@ -47,7 +47,7 @@ impl ApprovalFixture {
         )
         };
         let publish = |source: String, author: &TestSigner| {
-            let address = controller.calculate_language_hash(&source);
+            let address = crate::content_hash::content_hash(&source);
             let meta = serde_json::to_value(author.sign(crate::js_core::utils::sort_json_value(&json!({
                 "address": address, "name": "approval-fixture", "description": "mount approval test"
             }))))
@@ -61,7 +61,7 @@ impl ApprovalFixture {
         };
         let bad = publish(source("untrusted"), &bad_author);
         let good = publish(source("trusted"), &good_author);
-        let target = controller.calculate_language_hash(&source("shared"));
+        let target = crate::content_hash::content_hash(&source("shared"));
         (
             Self {
                 controller,
