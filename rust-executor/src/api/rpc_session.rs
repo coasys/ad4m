@@ -69,11 +69,39 @@ const LATE_PONG: Duration = Duration::from_secs(1);
 /// An RPC that takes longer than this from its arrival to its reply is logged.
 pub(crate) const SLOW_RPC: Duration = Duration::from_secs(2);
 
+/// What [`ConnStats::wrote`] needs of a frame, taken before the writer hands the frame off.
+#[derive(Clone, Copy)]
+pub(crate) struct Written {
+    pub(crate) len: usize,
+    pong: bool,
+}
+
+impl Written {
+    pub(crate) fn of(frame: &str) -> Self {
+        Self {
+            len: frame.len(),
+            pong: frame == PONG,
+        }
+    }
+}
+
 impl ConnStats {
     pub(crate) fn sent(&self, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         self.bytes_sent.fetch_add(bytes as u64, Relaxed);
         self.frames_sent.fetch_add(1, Relaxed);
+    }
+
+    /// The writer wrote a frame it measured with [`Written::of`] before the send: count it as
+    /// sent and, when it is a pong, pop the ping the reader recorded for it (logged when
+    /// late), so the ping queue does not grow. `queued` is the number of frames still waiting
+    /// in the writer. Both writers (the axum socket and the web executor's connection) call
+    /// it after each frame they wrote.
+    pub(crate) fn wrote(&self, frame: Written, ctx: Option<&RequestContext>, queued: usize) {
+        if frame.pong {
+            self.pong_left(ctx, queued);
+        }
+        self.sent(frame.len);
     }
 
     pub(crate) fn bytes_sent(&self) -> u64 {

@@ -33,7 +33,9 @@ use crate::secret::Secret;
 use crate::types::RequestContext;
 
 use super::auth::AppState;
-use super::rpc_session::{caller_label, serve, ConnStats, Connection, PONG};
+use super::rpc_session::{caller_label, serve, ConnStats, Connection, Written};
+#[cfg(test)]
+use super::rpc_session::PONG;
 use super::ws_handler::HandlerMap;
 
 // ── Auth query param ────────────────────────────────────────────────────────
@@ -481,15 +483,11 @@ async fn write_to<S>(
                     let Some(msg) = msg else { break };
                     // Count a reply that leaves during shutdown the same way as
                     // one that left before it. A failed send is not counted.
-                    let len = msg.len();
-                    let pong = msg == PONG;
+                    let written = Written::of(&msg);
                     if sink.send(Message::Text(msg.into())).await.is_err() {
                         return;
                     }
-                    if pong {
-                        diag.stats.pong_left(diag.ctx.as_deref(), rx.len());
-                    }
-                    diag.stats.sent(len);
+                    diag.stats.wrote(written, diag.ctx.as_deref(), rx.len());
                 }
                 let _ = sink.send(Message::Close(Some(token_ended_frame()))).await;
                 return;
@@ -505,15 +503,11 @@ async fn write_to<S>(
             msg = rx.recv() => match msg {
                 Some(msg) => {
                     liveness.lock().unwrap().wrote(msg.len(), Instant::now());
-                    let len = msg.len();
-                    let pong = msg == PONG;
+                    let written = Written::of(&msg);
                     if sink.send(Message::Text(msg.into())).await.is_err() {
                         return;
                     }
-                    if pong {
-                        diag.stats.pong_left(diag.ctx.as_deref(), rx.len());
-                    }
-                    diag.stats.sent(len);
+                    diag.stats.wrote(written, diag.ctx.as_deref(), rx.len());
                 }
                 None => return,
             },

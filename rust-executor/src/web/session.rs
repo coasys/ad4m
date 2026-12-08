@@ -16,7 +16,7 @@ use std::sync::Arc;
 use futures::channel::mpsc as futures_mpsc;
 
 use crate::agent::capabilities::ListenerReach;
-use crate::api::rpc_session::{serve, Connection, PONG};
+use crate::api::rpc_session::{serve, Connection, Written};
 use crate::types::RequestContext;
 
 /// The page's end of one connection: frames in with [`send`](Self::send), and
@@ -69,20 +69,14 @@ pub fn connect(
     let (input, incoming) = futures_mpsc::unbounded::<String>();
     let (tx, mut out) = tokio::sync::mpsc::unbounded_channel::<String>();
     let conn = Connection::new(handlers, ctx.clone(), tx);
-    // The writer's half of the connection stats, as native `ws_rpc` keeps it: every frame
-    // counts as sent, and a pong pops the ping the loop recorded for it, so the ping queue
-    // does not grow for as long as the tab stays connected.
+    // The writer's half of the connection stats, the same helper native `ws_rpc` calls.
     let stats = conn.stats.clone();
     let writer_ctx = ctx.clone();
     crate::rt::spawn(async move {
         while let Some(frame) = out.recv().await {
-            let len = frame.len();
-            let pong = frame == PONG;
+            let written = Written::of(&frame);
             on_frame(frame);
-            if pong {
-                stats.pong_left(Some(&writer_ctx), out.len());
-            }
-            stats.sent(len);
+            stats.wrote(written, Some(&writer_ctx), out.len());
         }
         on_closed();
     });
