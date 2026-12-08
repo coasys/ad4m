@@ -89,7 +89,7 @@ const cases = [
     return json(tokens);
   }],
   ['a malformed token URL is refused 1008 and never connects (no operator)', async () => {
-    const urls = ['not a url', '/relative?token=x', 'ws://x/ws?token=%E0%A4%A', 'ws://x/ws?token=%zz', 'ws://x/ws?token=a&token=b'];
+    const urls = ['not a url', '/relative?token=x', 'ws://x/ws?token=%E0%A4%A', 'ws://x/ws?token=%zz', 'ws://x/ws?token=a&token=b', 'ws://x/ws#?token=restricted', 'ws://x/ws?token=a#frag', 'file:///tmp/x', 'file:///tmp/x?token=a', 'ftp://x/ws?token=a'];
     for (const url of urls) {
       const { socket, posted, events } = harness(url);
       await tick();

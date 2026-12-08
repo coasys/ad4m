@@ -37,7 +37,7 @@ if [ "$CLI" != "$LOCKED" ]; then
     exit 1
 fi
 
-cargo build --release -p web-executor --target wasm32-unknown-unknown "${FEATURES[@]}"
+cargo build --release -p web-executor --target wasm32-unknown-unknown ${FEATURES[@]+"${FEATURES[@]}"}
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 WASM="$TARGET_DIR/wasm32-unknown-unknown/release/web_executor.wasm"
 

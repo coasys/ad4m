@@ -116,6 +116,8 @@ export class WorkerHost {
 function tokenOf(url: string): string | null {
   try {
     const parsed = new URL(url)
+    // Only socket-like schemes carry a token; a fragment would hide `?token=` from the query.
+    if (!['ws:', 'wss:', 'http:', 'https:'].includes(parsed.protocol) || parsed.hash !== '' || url.includes('#')) return null
     const query = parsed.search.replace(/^\?/, '')
     // URLSearchParams turns a bad escape into U+FFFD or keeps it raw; refuse it instead.
     if (/%(?![0-9a-fA-F]{2})/.test(query)) return null
