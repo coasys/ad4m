@@ -442,8 +442,22 @@ async fn sign_facts<R: ExecutorRpc>(
     Ok(unbacked)
 }
 
+/// The master index and the vault that the device `key_id` itself signed it keeps: its own
+/// holder fact, valid for that key at the head, with the master's proof ([`held_master`]) and
+/// the vault that the same fact names. The entry's `holdsMaster`, `masterIndex` and `vault` are
+/// any record writer's word; only this is the device's.
+pub(crate) fn signed_copy(
+    chain: &KelChain,
+    key_id: &str,
+    entry: &DeviceEntry,
+) -> Option<(u32, VaultId)> {
+    let index = held_master(chain, key_id, entry)?;
+    Some((index, own_fact(chain, key_id, entry)?.vault?))
+}
+
 /// Whether `entry`, of device `key_id` of `chain`, lacks the holder fact that proves it keeps
-/// master `index` ([`held_master`]) while the caller could have one. A caller that is not the
+/// master `index` in `vault` ([`signed_copy`]: a fact for the same master in another vault
+/// proves nothing about this one) while the caller could have one. A caller that is not the
 /// custody service gets no fact at all ([`ViaExecutor::sign_holder_fact`] answers `None`), so
 /// nothing is lacking for it: the signature asked for here tells the two apart, and is dropped.
 pub(crate) async fn lacks_fact<R: ExecutorRpc>(
@@ -454,11 +468,11 @@ pub(crate) async fn lacks_fact<R: ExecutorRpc>(
     entry: &DeviceEntry,
     index: u32,
 ) -> Result<bool, ClientError> {
-    if held_master(chain, key_id, entry) == Some(index) {
+    let kept = (index, vault.vault_id(chain.id())?);
+    if signed_copy(chain, key_id, entry) == Some(kept) {
         return Ok(false);
     }
-    let kept = Some((index, vault.vault_id(chain.id())?));
-    Ok(executor.sign_holder_fact(kept, 1).await?.is_some())
+    Ok(executor.sign_holder_fact(Some(kept), 1).await?.is_some())
 }
 
 /// The record of `did`, the executor's identity, opened through the executor's entry; `None`

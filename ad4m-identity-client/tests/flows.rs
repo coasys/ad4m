@@ -7326,6 +7326,66 @@ async fn a_repair_whose_fact_another_app_replaces_keeps_its_receipt() {
     assert_eq!(note_of(vault.as_ref(), &scid, "d1"), None);
 }
 
+/// As above with one master in two vaults. B holds #0 in its first vault, with its own fact
+/// naming that vault, and takes #0 again into a second one, which another app uses too. Before
+/// the take's write, that app's fact takes the place of B's proof there. The entry then names
+/// the second vault and carries B's fact for the same master in the first one, which proves
+/// nothing about the second: B's receipt must stay until the record proves the second vault.
+#[tokio::test]
+async fn a_fact_for_the_same_master_in_another_vault_keeps_the_receipt() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let e = custody(&store, 3);
+    let vault = MemoryVault::new();
+    let first = MemoryVault::new();
+    let second = Arc::new(MemoryVault::new());
+    let did = create(&a, &vault, 224).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let desk = entry("Desk", DeviceKind::DesktopApp);
+    let d2 = holding_app(&a, &vault, &did, &b, &first, desk).await;
+    let other = entry("Other app", DeviceKind::DesktopApp);
+    holding_app(&a, &vault, &did, &e, &second, other).await;
+    let theirs = second.holder_fact(&scid).unwrap().unwrap();
+    let here = vault_of(&*second, &did);
+
+    send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let racing = FaultVault::new(second.clone());
+    *racing.fact_after_keep.lock().unwrap() = Some(theirs.clone());
+    let taken = take_master(&b, &racing, &OsRandom).await.unwrap().unwrap();
+    taken.record.unwrap();
+    assert_eq!(second.holder_fact(&scid).unwrap(), Some(theirs));
+    assert_eq!(
+        holding_of(&a, &vault, &did, &d2).await,
+        (HoldsMaster::Yes, Some(0), Some(here))
+    );
+    assert_eq!(
+        fact_of(&a, &did, &d2).await.vault,
+        Some(vault_of(&first, &did))
+    );
+    assert!(
+        matches!(
+            note_of(&*second, &scid, &d2),
+            Some(CustodyNote::MarkOwed { acquired: true, .. })
+        ),
+        "B's receipt stays: {:?}",
+        note_of(&*second, &scid, &d2)
+    );
+
+    let repaired = refresh_master(&b, &*second, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(repaired, Refreshed::Repaired { record: Ok(_), .. }),
+        "{repaired:?}"
+    );
+    assert_eq!(fact_of(&a, &did, &d2).await.vault, Some(here));
+    assert_eq!(proven_index(&a, &vault, &did, &d2).await, Some(0));
+    assert_eq!(note_of(&*second, &scid, &d2), None);
+}
+
 /// A refresh promotes the staged key, and its own mark fails at the unlock: the promote
 /// dropped the old key's proven fact and proved none for the new one. The documented repair,
 /// `complete_pending_mark`, holds the master again and proves the fact itself: the record
@@ -16886,6 +16946,77 @@ async fn a_removal_owes_only_a_sibling_whose_own_fact_names_this_vault() {
             proven,
             "{took:?}: {proof:?} {named:?}"
         );
+    }
+}
+
+/// The removing app's own mark comes back under the same rule as another app's: a removal that
+/// releases nothing owes it a receipt only when its own signed word says that it keeps a key in
+/// this vault. An app that never took the key, or took it into another vault, gets nothing from
+/// an edited entry. One that did take it into this vault gets its mark back.
+#[tokio::test]
+async fn a_failed_removal_owes_its_own_device_only_on_its_own_fact() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Took {
+        Nothing,
+        Elsewhere,
+        Here,
+    }
+    for (entropy, took) in [
+        (225u8, Took::Nothing),
+        (226, Took::Elsewhere),
+        (227, Took::Here),
+    ] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let b = custody(&store, 2);
+        let c = custody(&store, 3);
+        let shared = Arc::new(MemoryVault::new());
+        let b_vault = MemoryVault::new();
+        let c_vault = MemoryVault::new();
+        let did = create(&a, &shared, entropy).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        let other = entry("Other app", DeviceKind::DesktopApp);
+        let d2 = match took {
+            Took::Nothing => link_app(&a, &shared, &did, &b, other.clone(), true).await,
+            Took::Elsewhere => holding_app(&a, &shared, &did, &b, &b_vault, other.clone()).await,
+            Took::Here => holding_app(&a, &shared, &did, &b, &shared, other.clone()).await,
+        };
+        // The other copy that lets the removal pass its check.
+        let desk = entry("Desk", DeviceKind::DesktopApp);
+        holding_app(&a, &shared, &did, &c, &c_vault, desk).await;
+        let mut edited = other;
+        (edited.holds_master, edited.master_index, edited.vault) =
+            (HoldsMaster::Yes, Some(0), Some(vault_of(&*shared, &did)));
+        record::write(
+            &c,
+            &c_vault,
+            &did,
+            &[Change::Device {
+                key_id: d2.clone(),
+                entry: edited,
+            }],
+            &OsRandom,
+        )
+        .await
+        .unwrap();
+
+        let down = ViaExecutor::new(DownAfterClearing::new(b.rpc(), true));
+        remove_master(&down, &*shared, &did, &OsRandom)
+            .await
+            .unwrap_err();
+        assert_eq!(mark_of(&c, &c_vault, &did, &d2).await.0, HoldsMaster::No);
+        let owed = note_of(&*shared, &scid, &d2);
+        assert_eq!(owed.is_some(), took == Took::Here, "{took:?}: {owed:?}");
+        refresh_master(&b, &*shared, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        let holds = match took {
+            Took::Here => HoldsMaster::Yes,
+            _ => HoldsMaster::No,
+        };
+        assert_eq!(mark_of(&c, &c_vault, &did, &d2).await.0, holds, "{took:?}");
+        let proof = proven_index(&c, &c_vault, &did, &d2).await;
+        assert_eq!(proof.is_some(), took == Took::Here, "{took:?}: {proof:?}");
     }
 }
 

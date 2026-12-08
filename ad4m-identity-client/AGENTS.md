@@ -78,8 +78,10 @@ master key for the person.
     acknowledgement of a waiting master-key message, or a forget
     that errors, released nothing: the removal also pops its device
     release and marks this device and the entries it cleared again from the vault
-    (`mark_kept_again`). Its own entry it leaves to the next refresh, with a receipt, when the
-    vault's proof is older than the removal's "keeps none". A removal cut off before that leaves the releases: marks on the vault under-claim until the epoch moves, or the same
+    (`mark_kept_again`). Its own entry it marks again only when its write found it listed here
+    with its own holder fact saying so (`keeps_here`, as for the other apps below), and leaves
+    it to the next refresh, with a receipt, when the vault's proof is older than the removal's
+    "keeps none". A removal cut off before that leaves the releases: marks on the vault under-claim until the epoch moves, or the same
     device's next removal retires it with the device releases it retires. A refresh does not
     take it out: it cannot tell a cut-off removal from one still in flight in another flow of
     the same app.
@@ -119,9 +121,9 @@ master key for the person.
   and the receipt). With no note, a listed holder re-attests a stale pair or carries its mark to
   the kept index only when its own holder fact says that it keeps a key in this vault
   (`keeps_here`): the entry's `holdsMaster`, `vault` and `masterIndex` are any record writer's
-  word and prove no custody. `signed_copy` is the one reading of what a device signed; the
-  removal's receipts (`keeps_here`), `another_copy` and `marked_already` use it too, the last
-  two for an exact index.
+  word and prove no custody. `record::signed_copy` is the one reading of what a device signed;
+  the removal's receipts (`keeps_here`), `another_copy`, `marked_already` and
+  `record::lacks_fact` use it too, the last three for an exact index.
   A vault outside this crate (WE desktop, phone) must implement both methods with a
   compare-and-swap on the whole note (all nested layers) and persist it as opaque serde JSON.
 - **One unlock per flow** (`Vault::unlock`): linking signs the offer, the list requests, the
@@ -325,8 +327,9 @@ master key for the person.
   so it counts for a device only when it names that device key and is no older than a fact of
   that device already seen in the record (`master::has_proven_fact`); a repair that finds no
   such fact proves one anew. Another app on the vault can replace it before the write: a `true`
-  that leaves the entry without that proof meets no receipt (`record::lacks_fact`), so the next
-  refresh proves it. `keep_holder_fact`
+  that leaves the entry without that proof meets no receipt (`record::lacks_fact`: the fact must
+  name the index and this vault, so one for the same master in another vault is none), so the
+  next refresh proves it. `keep_holder_fact`
   answers `false` once custody moved; where the vault then still keeps that key with no proven
   fact, the app claims nothing for it: a take stops (`CustodyMoved`), and the record write of a
   create, rotation, restore or promote lists the device `holdsMaster: false` and signs no

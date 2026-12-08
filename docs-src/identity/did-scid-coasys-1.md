@@ -890,7 +890,9 @@ removals owed other devices; see the removal below). There are three kinds of la
   nothing: the store can fail, or another app on the same vault can install the key.
 - `MarkOwed {…, acquired: true}` is a receipt. The operation writes it only when its own store
   or promote answered that it installed the key. Then it acknowledges the inbox and writes
-  the mark. It clears the receipt, and the layers below it, once a mark has met it.
+  the mark. It clears the receipt, and the layers below it, once a mark has met it: the entry
+  says `true` and, where the executor signs holder facts for the app, the device's `holderFact`
+  names the same index and the same vault.
 - `Released {epoch, token}` is written before a removal forgets the key and publishes `false`.
   The removal reads the custody epoch again after the release. When the epoch moved, a store
   came between: it removes the release and starts again. It writes `false` only while its
@@ -1270,7 +1272,10 @@ current master key:
   after the forget, and on every failure; a layer of another operation's acquisition on top
   stops it with `CustodyNoteMoved`. When the forget keeps a key installed after the release,
   the entries of other device keys on the vault that the write marked `false` are marked from
-  the vault again, as after any failed step. When the vault keeps no key, the app writes `false`
+  the vault again, as after any failed step. After a failed step the removing device writes its
+  own receipt and mark again only when its write found its entry holding on this vault and its
+  own `holderFact` said that it keeps a key there (of the index the vault keeps or an earlier
+  one). When the vault keeps no key, the app writes `false`
   on the entries that still name this vault.
   Those other devices asked for no removal, so before its record write the removal puts a
   receipt on the custody note of each whose own `holderFact` says that it keeps a key in this
