@@ -258,9 +258,10 @@ impl LanguageController {
 
     /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native
     /// `verify_expression_proof` does on every read. Whatever the URL carried in those fields is
-    /// overwritten. The check is `identity::check_signed_own`, the stubs' one real-work path:
-    /// a good signature counts for an author that is one of this executor's agents; any other
-    /// signer is `cantCheck` (no key log here), so not valid. A value that is not a signed
+    /// overwritten. The check is `agent::signatures::verify`, as native: `identity::check_signed`,
+    /// no own-write exception (the envelope came from the caller, not from this call). Here no
+    /// key log exists, so a good signature from any author, a local key included, is
+    /// `cantCheck`, so not valid. A value that is not a signed
     /// envelope, or a malformed one, reads invalid.
     fn verify_literal_proof(expression: &mut JsonValue) {
         let valid =
@@ -269,10 +270,10 @@ impl LanguageController {
                 Ok(mut expr) => {
                     // Native signs over alphabetically sorted keys.
                     expr.data = sort_json_value(&expr.data);
-                    hex::decode(&expr.proof.signature).is_ok()
-                        && crate::identity::check_signed_own(&expr, None, None)
-                            .verdict
-                            .counts()
+                    // The call native makes: the non-own judgement, the same for any author. A
+                    // supplied envelope was not signed by this call, so a local key earns no
+                    // own-write exception; with no key log here a good signature is `cantCheck`.
+                    crate::agent::signatures::verify(&expr).unwrap_or(false)
                 }
                 Err(_) => false,
             };

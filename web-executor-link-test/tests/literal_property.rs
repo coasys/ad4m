@@ -198,7 +198,8 @@ async fn read_literal(part: &str) -> serde_json::Value {
 }
 
 #[wasm_bindgen_test]
-async fn a_signed_literal_reads_valid_and_a_tampered_or_forged_one_reads_invalid() {
+async fn a_supplied_literal_signed_by_a_local_key_gets_no_own_exception_and_a_bad_one_reads_invalid(
+) {
     let ctx = test_agent();
     let controller = LanguageController::global_instance();
     let url = controller
@@ -207,9 +208,24 @@ async fn a_signed_literal_reads_valid_and_a_tampered_or_forged_one_reads_invalid
         .expect("create");
     let part = url.strip_prefix("literal:").unwrap().to_string();
 
+    // The envelope arrives as a caller-supplied URL: this read did not sign it, so a local
+    // key earns no own-write exception. Judged as any foreign author is (native's
+    // `agent::signatures::verify`, the non-own check): no key log here, so `cantCheck`, not valid.
     let good = read_literal(&part).await;
-    assert_eq!(good["proof"]["valid"], json!(true), "{good}");
-    assert_eq!(good["proof"]["invalid"], json!(false), "{good}");
+    assert_eq!(good["proof"]["valid"], json!(false), "{good}");
+    assert_eq!(good["proof"]["invalid"], json!(true), "{good}");
+    let envelope: rust_executor::types::Expression<serde_json::Value> =
+        serde_json::from_value(good.clone()).expect("envelope");
+    assert!(
+        rust_executor::agent::signatures::signature_holds(&envelope),
+        "the signature itself is genuine"
+    );
+    assert!(
+        !rust_executor::identity::check_signed(&envelope)
+            .verdict
+            .counts(),
+        "the non-own check does not count it"
+    );
 
     // Tampered data under the original signature.
     let mut tampered = good.clone();
