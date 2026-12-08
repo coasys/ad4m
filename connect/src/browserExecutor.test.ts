@@ -665,6 +665,31 @@ describe('Run ADAM in this browser', () => {
       expect(opts.config.iceServers).toEqual(APP_SERVERS);
     });
 
+    it('a stored value with malformed entries boots with the valid ones, or the app\'s list', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      localStorage.setItem('ad4m-ice-servers', JSON.stringify([null, {}, { urls: 'stun:a.example:3478' }, { urls: [] }]));
+      let core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      expect((startTabExecutor.mock.calls[0] as any[])[0].config.iceServers).toEqual([{ urls: ['stun:a.example:3478'] }]);
+      expect(warn).toHaveBeenCalled();
+
+      startTabExecutor.mockClear();
+      localStorage.setItem('ad4m-ice-servers', '[null, {"username":"u"}]');
+      core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      expect((startTabExecutor.mock.calls[0] as any[])[0].config.iceServers).toEqual(APP_SERVERS);
+      warn.mockRestore();
+    });
+
+    it('writeIceServers refuses malformed entries and stores nothing', () => {
+      expect(() => writeIceServers([{}])).toThrow(/Entry 0/);
+      expect(() => writeIceServers([null] as any)).toThrow();
+      expect(localStorage.getItem('ad4m-ice-servers')).toBeNull();
+      writeIceServers([{ urls: 'turn:t.example:3478', username: 'u' }]);
+      expect(readIceServers()).toEqual([{ urls: ['turn:t.example:3478'], username: 'u' }]);
+    });
+
     it('clearIceServers reverts the next boot to the app\'s list', async () => {
       writeIceServers(SETTING_SERVERS);
       expect(readIceServers()).toEqual(SETTING_SERVERS);

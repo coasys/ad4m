@@ -198,7 +198,13 @@ export class BrowserAgent extends LitElement {
             <h1>Starting ADAM</h1>
             <h3>${this.progressLine ?? "Loading the executor in this browser…"}</h3>
           </div>
-          ${this.error ? html`<div class="state danger">${CrossIcon()}<p>${this.error}</p></div>` : this.bootBar}
+          ${this.error ? html`<div class="state danger">${CrossIcon()}<p>${this.error}</p></div>
+            <div class="row center">
+              <button class="secondary" data-testid="reset-ice-servers"
+                @click=${() => this.dispatchEvent(new CustomEvent("reset-ice-servers", { bubbles: true, composed: true }))}>
+                Reset Calls setting to default
+              </button>
+            </div>` : this.bootBar}
         </div>
       `;
     }

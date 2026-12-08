@@ -129,4 +129,21 @@ describe('<ad4m-connect> run in this browser', () => {
     expect(ui.currentView).toBe('browser-agent');
     expect(ui.browserError).toMatch(/could not load worker\.js/);
   });
+
+  it('a failed boot keeps a reset for the Calls setting, which clears it', async () => {
+    const { core } = lockedAfterReload();
+    localStorage.setItem('ad4m-ice-servers', '[{"bad":1}]');
+    element = Ad4mConnectUI(core);
+    const ui = element as any;
+    await vi.waitFor(() => expect(core.connectInBrowser).toHaveBeenCalled());
+    core.browserAgent = null as any;
+    core.dispatchEvent(new CustomEvent('browserfailed', { detail: 'deserialize' }));
+    await ui.updateComplete;
+    const agent = ui.shadowRoot.querySelector('browser-agent');
+    await agent.updateComplete;
+    const button = agent.shadowRoot.querySelector('[data-testid="reset-ice-servers"]') as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    button.click();
+    expect(localStorage.getItem('ad4m-ice-servers')).toBeNull();
+  });
 });

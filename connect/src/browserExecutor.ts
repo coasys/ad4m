@@ -33,6 +33,7 @@
 // build:web-executor` in connect/ writes the files and their digests.json to
 // `dist/ad4m-web-executor/` for an app that serves them itself.
 
+import { validateIceEntry, validateIceServers } from './iceServers';
 //@ts-ignore
 import { version } from '../../package.json';
 import type { WebExecutorOptions } from './types';
@@ -344,7 +345,16 @@ export function readIceServers(): unknown[] | null {
     if (raw === null) return null;
     try {
       const parsed: unknown = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : null;
+      if (!Array.isArray(parsed)) return null;
+      // Drop entries the executor could not deserialize (also ones saved by older builds):
+      // a bad stored value must never block boot.
+      const valid: unknown[] = [];
+      parsed.forEach((entry, i) => {
+        const r = validateIceEntry(entry);
+        if (r.error === null) valid.push(r.entry);
+        else console.warn(`[Ad4m Connect] Ignoring invalid stored ICE server ${i}: ${r.error}`);
+      });
+      return valid.length > 0 ? valid : (parsed.length === 0 ? parsed : null);
     } catch {
       return null;
     }
@@ -353,7 +363,9 @@ export function readIceServers(): unknown[] | null {
 
 /** Store `servers` as the "Calls" setting; it applies at the next executor start. */
 export function writeIceServers(servers: unknown[]): void {
-  if (!Array.isArray(servers)) throw new Error('ICE servers must be a JSON array');
+  const v = validateIceServers(servers);
+  if (v.error !== null) throw new Error(v.error);
+  servers = v.servers;
   withStorage(undefined, () => localStorage.setItem(ICE_SERVERS_KEY, JSON.stringify(servers)));
 }
 
