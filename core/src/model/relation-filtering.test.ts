@@ -99,10 +99,10 @@ describe("buildConformanceFilter()", () => {
     expect(result!.getter).toContain("test://type");
     expect(result!.getter).toContain("test://flagged_type");
     expect(result!.getter).toContain("test://name");
-    // Exact form: the executor's `verify_relation_getter` (rust-executor
-    // model_query/getters.rs) matches this prefix to add the #1113 proof
-    // filter, and `verify_relation_getter_rewrites_the_sdk_conformance_getter`
-    // holds the same string. Change both together.
+    // Exact form: the executor recognises it (`is_generated_relation_getter`,
+    // rust-executor model_query/getter_query.rs) and reads it as the relation's
+    // own links, and `the_sdk_conformance_getter_is_recognised` there holds the
+    // same string. Change both together.
     expect(result!.getter).toBe(
       "SELECT ?target WHERE { <Base> <test://has_flagged> ?target . ?target <test://type> <test://flagged_type> . ?target <test://name> ?_v0 . }"
     );
@@ -591,9 +591,8 @@ describe("sh:class target shape reference", () => {
 
 describe("where clause validation", () => {
   it("accepts where alongside a getter, as a post-getter filter", () => {
-    // The executor applies where filters specifically to getter-backed
-    // relations (`apply_where_filter_to_relation`), so the runtime was built
-    // for this pairing; only the decorator refused it.
+    // The executor tests the members that a relation getter gives against the
+    // relation's `where`, so this pairing works at run time.
     @Model({ name: "WhereWithGetter" })
     class WhereWithGetter extends Ad4mModel {
       @HasMany({

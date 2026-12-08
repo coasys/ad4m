@@ -123,6 +123,7 @@ impl Ad4mMcpHandler {
             "describe_perspective" => dispatch_static_tool!(describe_perspective),
             "instance_create" => dispatch_static_tool!(instance_create),
             "instance_query" => dispatch_static_tool!(instance_query),
+            "sparql_query" => dispatch_static_tool!(sparql_query),
             "instance_get" => dispatch_static_tool!(instance_get),
             "instance_update" => dispatch_static_tool!(instance_update),
             "instance_add_to_collection" => dispatch_static_tool!(instance_add_to_collection),

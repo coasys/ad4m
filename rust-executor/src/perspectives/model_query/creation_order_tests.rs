@@ -1,143 +1,20 @@
-//! The timestamp probe of the paged plan ([`build_timestamp_probe`]).
+//! A page ordered by creation time: an instance's `createdAt` is its earliest admitted link, and
+//! the page is cut in that order.
 //!
-//! The probe finds each instance's earliest admitted link on its flag (or
-//! required) property. Oxigraph looks up a reifier by its triple term only when
-//! every part of the term is bound, so a probe that starts at
-//! `?_r rdf:reifies <<( ?source … )>>` with `?source` free scans every reifier
-//! in the store. The probe therefore binds the plain triple
-//! `?source <pred> object .` first: the store holds that triple exactly when at
-//! least one reifier of it exists (`write_link_quads_proof` writes both,
-//! `remove_link_quads` keeps the triple while a reifier remains), so the extra
-//! pattern selects nothing the reifier pattern does not.
+//! The store holds a plain triple exactly when at least one reifier of it exists
+//! (`write_link_quads_proof` writes both, `remove_link_quads` keeps the triple while a reifier
+//! remains), so a query may bind the triple first and then read its reifiers.
 //!
-//! The probe also opens the id phase's `WHERE`: Oxigraph's join planner starts
-//! from the first of the cheapest patterns, and the plain triple must be that
-//! pattern rather than a conformance check on every verified reifier.
-//!
-//! These tests pin the probe text, its place, and the result of a paged query over a store
-//! with two links on one triple from different authors, a removed link, an
-//! unverified link and links of both statuses.
+//! The cases: two links on one triple from different authors, a removed link, an unverified link
+//! and links of both statuses.
 
-use super::sparql_builder::{build_count_sparql, build_instance_sparql, build_timestamp_probe};
-use super::test_helpers::{execute_model_query_from_json, flag, prop, shape};
-use super::types::{InstanceQueryPlan, ModelQueryInput, OrderDirection};
+use super::test_helpers::read_from_json;
+use super::types::{ModelQueryInput, OrderDirection};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::{Link, LinkExpression, LinkStatus};
 
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
-
-/// Where `needle` starts in `probe`, or a panic that shows the probe.
-fn position(probe: &str, needle: &str) -> usize {
-    probe
-        .find(needle)
-        .unwrap_or_else(|| panic!("`{needle}` is not in the probe: {probe}"))
-}
-
-#[test]
-fn the_flag_probe_binds_the_plain_triple_before_the_reifier() {
-    let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
-    {
-        let probe = build_timestamp_probe(&s);
-        let plain = position(&probe, "?source <pt://type> <pt://Task> .");
-        let reifier = position(&probe, RDF_REIFIES);
-        assert!(plain < reifier, "the plain triple must come first: {probe}");
-        assert!(
-            probe.contains("<<( ?source <pt://type> <pt://Task> )>>"),
-            "the reifier still decides the timestamp: {probe}"
-        );
-    }
-}
-
-#[test]
-fn the_required_probe_binds_the_plain_triple_before_the_reifier() {
-    let mut title = prop("title", "pt://title");
-    title.is_required = true;
-    let s = shape("Note", vec![title]);
-    {
-        let probe = build_timestamp_probe(&s);
-        let plain = position(&probe, "?source <pt://title> ?_cf_title .");
-        let reifier = position(&probe, RDF_REIFIES);
-        assert!(plain < reifier, "the plain triple must come first: {probe}");
-        assert!(
-            probe.contains("<<( ?source <pt://title> ?_cf_title )>>"),
-            "the reifier still decides the timestamp: {probe}"
-        );
-    }
-}
-
-/// The dataset decides which links the probe sees, so the probe's reifier carries no
-/// verdict or status condition.
-#[test]
-fn the_probe_reifier_carries_no_verdict_or_status_condition() {
-    let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
-    let probe = build_timestamp_probe(&s);
-    for name in ["proofValid", "linkVerdict", "status"] {
-        assert!(!probe.contains(name), "`{name}` in the probe: {probe}");
-    }
-}
-
-/// The id phase of a page sorted by creation time, limit 1.
-fn id_phase(s: &super::types::ModelShape, q: &ModelQueryInput) -> String {
-    let pg = super::types::SparqlPagination {
-        sort_key: super::types::SortKey::Timestamp,
-        direction: OrderDirection::ASC,
-        offset: None,
-        limit: Some(1),
-    };
-    match build_instance_sparql(s, q, Some(&pg), None) {
-        InstanceQueryPlan::TwoPhase {
-            pagination_subquery,
-            ..
-        } => pagination_subquery,
-        InstanceQueryPlan::Single(sparql) => panic!("expected a paged plan: {sparql}"),
-    }
-}
-
-/// Oxigraph's join planner starts from the first of the cheapest patterns. A
-/// conformance check before the probe (here the `name` property's verdict,
-/// `?_rcf_name proofValid true`) costs as much as the probe's plain triple
-/// and would make the plan scan every verified reifier. So the probe opens the
-/// `WHERE`, before conformance.
-#[test]
-fn the_paged_id_phase_starts_with_the_probe_plain_triple() {
-    let mut name = prop("name", "pt://name");
-    name.is_required = true;
-    let s = shape("Space", vec![name, flag("type", "pt://type", "pt://Space")]);
-    let sub = id_phase(&s, &ModelQueryInput::default());
-    let body = sub[position(&sub, " WHERE {") + " WHERE {".len()..].trim_start();
-    assert!(
-        body.starts_with("?source <pt://type> <pt://Space> ."),
-        "the probe's plain triple must open the WHERE: {sub}"
-    );
-    assert!(
-        position(&sub, "<<( ?source <pt://type> <pt://Space> )>>")
-            < position(&sub, "GRAPH <ad4m://derived/all>"),
-        "the probe must come before the membership triple: {sub}"
-    );
-}
-
-/// A page also counts its instances (`totalCount`). Membership is the one type-index
-/// triple, so the count joins no flag or required-property link.
-#[test]
-fn the_count_asks_membership_with_the_type_index_alone() {
-    let mut name = prop("name", "pt://name");
-    name.is_required = true;
-    let s = shape(
-        "pt://Space",
-        vec![name, flag("type", "pt://type", "pt://Space")],
-    );
-    let count = build_count_sparql(&s, &ModelQueryInput::default(), None).unwrap();
-    let body = count[position(&count, " WHERE {") + " WHERE {".len()..].trim_start();
-    assert!(
-        body.starts_with("GRAPH <ad4m://derived/all> { ?source a <pt://Space> }"),
-        "membership is the index triple: {count}"
-    );
-    assert!(
-        !count.contains("<pt://name>") && !count.contains("<pt://type>"),
-        "no structural join: {count}"
-    );
-}
 
 const TASK_SHAPE_JSON: &str = r#"{
     "className": "Task",
@@ -207,7 +84,7 @@ fn forged(
 }
 
 /// Instances `p/1` to `p/6` on `predicate` = `target`, each a case of the
-/// probe's contract (the earliest admitted link, by second):
+/// contract (the earliest admitted link, by second):
 ///
 /// - `p/1`: one link at 10.
 /// - `p/2`: the same triple from author A at 20 and author B at 5: 5.
@@ -260,8 +137,8 @@ fn seed(store: &SparqlStore, predicate: &str, target: &str) {
     store.add_link(&link(&b, "pt://p/6", 25, shared)).unwrap();
 }
 
-/// The store invariant the probe's plain triple relies on: no reifier of a
-/// link triple exists without the triple, after adds and removals.
+/// The store invariant: no reifier of a link triple exists without the triple, after adds and
+/// removals.
 fn assert_every_reifier_has_its_triple(store: &SparqlStore) {
     let orphans = store
         .query(
@@ -282,7 +159,7 @@ async fn ids(
     shape_json: &str,
     q: ModelQueryInput,
 ) -> Vec<String> {
-    execute_model_query_from_json(store, class, &q, shape_json)
+    read_from_json(store, class, &q, shape_json)
         .await
         .unwrap()
         .instances
@@ -311,7 +188,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
-/// Every case of [`seed`] through the paged plan, for one class.
+/// Every case of [`seed`] through a page, for one class.
 async fn assert_paged_contract(class: &str, shape_json: &str, predicate: &str, target: &str) {
     let store = SparqlStore::new(None).unwrap();
     seed(&store, predicate, target);
@@ -331,9 +208,9 @@ async fn assert_paged_contract(class: &str, shape_json: &str, predicate: &str, t
     assert_eq!(got, reversed, "{class}: default guard, descending");
     let got = ids(&store, class, shape_json, page(Some(2), Some(1), asc, None)).await;
     assert_eq!(got, vec![p(6), p(2)], "{class}: limit 2, offset 1");
-    // The paged plan selects the same instances as the single plan.
-    let single = ids(&store, class, shape_json, page(None, None, asc, None)).await;
-    assert_eq!(sorted(single), sorted(expected), "{class}: single plan");
+    // A page selects the same instances as a read without one.
+    let unpaged = ids(&store, class, shape_json, page(None, None, asc, None)).await;
+    assert_eq!(sorted(unpaged), sorted(expected), "{class}: no page");
 
     // An unverified earlier link moves p/5 only on the handle that reads it.
     let got = ids(
@@ -349,7 +226,7 @@ async fn assert_paged_contract(class: &str, shape_json: &str, predicate: &str, t
         "{class}: with the unadmitted links"
     );
 
-    // Status: the probe reads only links of the asked status.
+    // Status: the order reads only links of the asked status.
     let got = ids(
         &store,
         class,

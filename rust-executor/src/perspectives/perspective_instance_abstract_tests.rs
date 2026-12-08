@@ -7,6 +7,7 @@
 use super::*;
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::interpretation_test_support::{setup_perspective_no_llm, TASK_SDNA};
+use crate::perspectives::model_query::test_helpers::wire;
 use crate::perspectives::model_query::QueryClasses;
 use crate::pubsub::get_global_pubsub;
 use serde_json::{json, Value};
@@ -137,7 +138,10 @@ async fn update(
 /// `prop` of the `class` instance at `id`, read as that class.
 async fn read(p: &PerspectiveInstance, class: &str, id: &str, prop: &str) -> Value {
     let query = format!(r#"{{"where":{{"id":"{id}"}}}}"#);
-    let json = p.model_query_classes(&one(class), &query).await.unwrap();
+    let json = p
+        .model_query_classes(&one(class), &wire(query))
+        .await
+        .unwrap();
     serde_json::from_str::<Value>(&json).unwrap()["instances"][0][prop].clone()
 }
 
@@ -492,22 +496,26 @@ async fn an_abstract_class_is_read_on_its_own() {
     let (p, _shapes, _ctx) =
         setup_perspective_no_llm(&[("TextContent", TEXT_CONTENT_SDNA), ("Task", TASK_SDNA)]).await;
     let union = QueryClasses::union(vec!["TextContent".into(), "Task".into()]);
-    let err = p.model_query_classes(&union, ALL).await.unwrap_err();
+    let err = p.model_query_classes(&union, &wire(ALL)).await.unwrap_err();
     assert!(err.to_string().contains("abstract class"), "{err}");
 
     // The empty result counts only when asked, like any other query.
-    let empty = p.model_query_classes(&one("TextContent"), ALL).await;
+    let empty = p.model_query_classes(&one("TextContent"), &wire(ALL)).await;
     let empty: Value = serde_json::from_str(&empty.unwrap()).unwrap();
     assert_eq!(empty["instances"], serde_json::json!([]), "{empty}");
     assert!(empty.get("totalCount").is_none(), "{empty}");
     let counted = r#"{"count":true}"#;
-    let counted = p.model_query_classes(&one("TextContent"), counted).await;
+    let counted = p
+        .model_query_classes(&one("TextContent"), &wire(counted))
+        .await;
     let counted: Value = serde_json::from_str(&counted.unwrap()).unwrap();
     assert_eq!(counted["totalCount"], 0, "{counted}");
 
     let scoped =
         r#"{"parent":{"ids":["ad4m://p"],"predicate":"ad4m://has_child","limitPerAnchor":2}}"#;
-    let err = p.model_query_classes(&one("TextContent"), scoped).await;
+    let err = p
+        .model_query_classes(&one("TextContent"), &wire(scoped))
+        .await;
     assert!(err.unwrap_err().to_string().contains("limitPerAnchor"));
 }
 
@@ -559,7 +567,7 @@ impl Sub {
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 one("TextContent"),
-                ALL.into(),
+                wire(ALL),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
@@ -758,7 +766,7 @@ async fn the_builtin_text_content_is_read_by_its_uri() {
     .unwrap();
 
     let builtin = perspective
-        .model_query_classes(&one(TEXT_CONTENT_URI), ALL)
+        .model_query_classes(&one(TEXT_CONTENT_URI), &wire(ALL))
         .await
         .unwrap();
     assert_eq!(
@@ -780,7 +788,7 @@ async fn the_builtin_text_content_is_read_by_its_uri() {
     // The app's own `TextContent` asks for `title`: nothing has it.
     let app: Value = serde_json::from_str(
         &perspective
-            .model_query_classes(&one("TextContent"), ALL)
+            .model_query_classes(&one("TextContent"), &wire(ALL))
             .await
             .unwrap(),
     )
@@ -839,7 +847,7 @@ async fn the_builtin_text_content_is_read_by_its_uri() {
     let err = perspective
         .model_query_classes(
             &QueryClasses::union(vec![TEXT_CONTENT_URI.into(), "Chat".into()]),
-            ALL,
+            &wire(ALL),
         )
         .await
         .unwrap_err();
@@ -912,7 +920,10 @@ async fn same_name_setup() -> (PerspectiveInstance, AgentContext) {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_abstract_class_reads_two_classes_of_one_name_apart() {
     let (p, _ctx) = same_name_setup().await;
-    let json = p.model_query_classes(&one("Note"), ALL).await.unwrap();
+    let json = p
+        .model_query_classes(&one("Note"), &wire(ALL))
+        .await
+        .unwrap();
     let v: Value = serde_json::from_str(&json).unwrap();
     let mut read: Vec<(String, String, String)> = v["instances"]
         .as_array()
@@ -1011,7 +1022,7 @@ async fn text_content_reads_two_classes_of_one_name_apart() {
         .unwrap();
 
     let read = p
-        .model_query_classes(&one(TEXT_CONTENT_URI), ALL)
+        .model_query_classes(&one(TEXT_CONTENT_URI), &wire(ALL))
         .await
         .unwrap();
     assert_eq!(
@@ -1428,7 +1439,7 @@ async fn containment_and_classless_members_stay_outside_the_index() {
         assert!(index(&p, ALL_GRAPH, s).is_empty(), "{s}");
     }
     let rows = p
-        .model_query_classes(&one("ad4m://Container"), ALL)
+        .model_query_classes(&one("ad4m://Container"), &wire(ALL))
         .await
         .unwrap();
     let rows: Value = serde_json::from_str(&rows).unwrap();
@@ -1495,7 +1506,10 @@ async fn a_class_read_under_a_parent_is_plain_sparql_over_the_type_index() {
     assert_eq!(plain, ["ns://c1", "ns://c2", "ns://c3"]);
 
     let scoped = r#"{"parent":{"ids":["ns://root"],"predicate":"ns://reply","transitive":true}}"#;
-    let model = p.model_query_classes(&one("Chat"), scoped).await.unwrap();
+    let model = p
+        .model_query_classes(&one("Chat"), &wire(scoped))
+        .await
+        .unwrap();
     let model: Value = serde_json::from_str(&model).unwrap();
     let mut ids: Vec<&str> = model["instances"]
         .as_array()
@@ -1559,7 +1573,7 @@ async fn a_construct_over_a_page_of_roots_returns_what_hydration_returns() {
 
     let t = std::time::Instant::now();
     let hydrated = p
-        .model_query_classes(&one("Chat"), r#"{"limit":20}"#)
+        .model_query_classes(&one("Chat"), &wire(r#"{"limit":20}"#))
         .await
         .unwrap();
     let hydration = t.elapsed();

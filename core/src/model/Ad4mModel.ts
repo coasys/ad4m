@@ -3,11 +3,11 @@ import { CallOptions } from "../apiClient";
 import { makeRandomId } from "./util";
 import { getPropertiesMetadata, getRelationsMetadata, setPropertyRegistryEntry, setRelationRegistryEntry, Model } from "./decorators";
 import type { PropertyOptions, PropertyMetadataEntry, RelationMetadataEntry } from "./decorators";
-import { requireSingleParent, requireTotalCount, resolveParentPredicate, resolveParentRelation } from "./query-common";
+import { classKey, requireSingleParent, requireTotalCount, resolveParentRelation, toWireQuery } from "./query-common";
 import { isArrayType, determinePredicate, determineNamespace, buildModelFromJSONSchema } from "./json-schema";
 import type { SHACLShape } from "../shacl/SHACLShape";
 import type { RegisterResult } from "../generated/api/RegisterResult";
-import type { MutateOp, ParentRef } from "../generated/api";
+import type { ModelQueryInput, MutateOp, ParentRef } from "../generated/api";
 import type { JSONSchemaProperty, JSONSchema, JSONSchemaToModelOptions } from "./json-schema";
 
 import type { LiveOptions, LiveQuery } from "../perspectives/LiveQuery";
@@ -19,10 +19,9 @@ import type {
   Scope, IncludeMap, Query,
   GetOptions, Page, ResultsWithTotalCount,
   PaginationResult, PropertyMetadata, RelationMetadata, ModelMetadata,
-  IncludeProjection,
   TypedQuery, IncludeExtras, IncludeOf, LinksMap,
 } from "./types";
-import { isContainedScope, isContainmentTraversal, isTraverseScope } from "./types";
+import { isContainedScope } from "./types";
 
 
 
@@ -40,7 +39,7 @@ import { isContainedScope, isContainmentTraversal, isTraverseScope } from "./typ
  * concrete class.
  *
  * Half of a wire contract: the writer is `SUBJECT_CLASS_KEY` in
- * `rust-executor/src/perspectives/model_query/relations.rs`, and the two are
+ * `rust-executor/src/perspectives/model_query/rows.rs`, and the two are
  * separate literals in separate languages. Renaming one alone does not fail to
  * compile — it degrades to every instance staying plain JSON, which looks
  * identical to a relation that declared no classes to build.
@@ -56,19 +55,6 @@ import { isContainedScope, isContainmentTraversal, isTraverseScope } from "./typ
 const SUBJECT_CLASS_KEY = '__subjectClass';
 
 /**
- * The IRI the executor names `cls` by (`queriedAs`: its target class), or
- * `undefined` for something that is not a declared model class.
- */
-function classKey(cls: unknown): string | undefined {
-  try {
-    const key = (cls as any)?.queriedAs?.();
-    return typeof key === 'string' ? key : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * The namespace of a target class IRI: everything up to and including its
  * last `#`, `:` or `/`, the split the executor's `class_name_of` makes
  * (`urn:isbn:Book` → `urn:isbn:`, `a://b/c/Thing` → `a://b/c/`). `undefined`
@@ -79,190 +65,6 @@ function namespaceOf(targetClass: string | undefined): string | undefined {
   const split = Math.max(targetClass.lastIndexOf('#'), targetClass.lastIndexOf(':'), targetClass.lastIndexOf('/'));
   if (split < 0 || split === targetClass.length - 1) return undefined;
   return targetClass.slice(0, split + 1);
-}
-
-/**
- * Turn on `polymorphic` for every relation that declares it, at every depth of
- * an include map.
- *
- * A relation being heterogeneous is a fact about the data, not about one query,
- * so the declaration lives on the model and the call site writes
- * `include: { children: true }`. That has to hold just as much one level down:
- * in `include: { posts: { include: { children: true } } }`, `children` is a
- * relation on `Post`, so the walk carries the class it is reading against down
- * with it. Without that, a nested include of an untyped polymorphic relation
- * reaches the executor with no shape to resolve and fails the query outright.
- *
- * An explicit `polymorphic: false` at any level still wins — `undefined` is the
- * only state the default fills in.
- *
- * The walk stops descending *through* a polymorphic relation, because there is
- * nothing to descend into: its targets are of several classes by definition, so
- * no single class's metadata could say what a deeper include means. The
- * executor applies each concrete class's declared default from its shape
- * (`ad4m://polymorphic`) to those nested includes instead.
- */
-function applyPolymorphicIncludeDefaults(includes: IncludeMap, ctor: Function): void {
-  const relMeta = getRelationsMetadata(ctor);
-  for (const [relName, val] of Object.entries(includes)) {
-    // `$`-prefixed keys are projections, not relations.
-    if (relName.startsWith('$')) continue;
-    const meta = relMeta[relName];
-    if (!meta) continue;
-
-    let subQuery = val as any;
-    if (meta.polymorphic) {
-      if (val === true) {
-        subQuery = { polymorphic: true };
-        includes[relName] = subQuery;
-      } else if (typeof val === 'object' && val !== null && subQuery.polymorphic === undefined) {
-        subQuery.polymorphic = true;
-      }
-      // The classes this call site can build are also the classes it wants its
-      // targets read as, so the declaration answers both questions and the call
-      // site repeats neither. Sent as part of the query rather than applied to
-      // the results: a preference in the request is reproducible by anyone who
-      // sends it, where one applied afterwards would make the same data read
-      // differently depending on which classes the caller happened to import.
-      //
-      // It ranks and does not narrow — a target matching none of them still
-      // arrives — so declaring what you can construct never costs you a member
-      // of a relation that is heterogeneous by definition.
-      if (
-        typeof subQuery === 'object' &&
-        subQuery !== null &&
-        subQuery.polymorphic &&
-        subQuery.preferClasses === undefined &&
-        meta.instantiateAs
-      ) {
-        const classes = (meta.instantiateAs() ?? [])
-          .map(classKey)
-          .filter((key): key is string => typeof key === 'string');
-        if (classes.length) subQuery.preferClasses = classes;
-      }
-    }
-
-    if (typeof subQuery !== 'object' || subQuery === null) continue;
-    const nested = subQuery.include as IncludeMap | undefined;
-    if (!nested || subQuery.polymorphic) continue;
-
-    // The thunk is only evaluated here, at query time, so a self-referential or
-    // circularly-imported target that is not yet defined costs the nested
-    // default rather than the whole query.
-    let TargetClass: any;
-    try {
-      TargetClass = meta.target?.();
-    } catch (e) {
-      // A class not yet initialised throws `ReferenceError` from the temporal
-      // dead zone, which is the expected cost of an import cycle and not worth
-      // saying anything about. Anything else — a thunk closing over nothing,
-      // typically — is a broken declaration that would otherwise cost the nested
-      // default in silence, so it gets said out loud.
-      const circularImport = e instanceof ReferenceError;
-      const say = circularImport ? console.debug : console.warn;
-      say(`prepareModelQueryParams: target class unavailable for include '${relName}':`, e);
-      continue;
-    }
-    if (TargetClass) applyPolymorphicIncludeDefaults(nested, TargetClass);
-  }
-}
-
-/**
- * Split an include map into its relations and its `$`-prefixed projections.
- *
- * The two travel in different fields: a relation is hydrated, a projection is
- * computed over one. Both halves are new objects, so the caller's query is left
- * as it was written and can be sent again.
- */
-function splitIncludeProjections(include: IncludeMap): {
-  includes: IncludeMap;
-  projections: Record<string, IncludeProjection>;
-} {
-  const includes: IncludeMap = {};
-  const projections: Record<string, IncludeProjection> = {};
-  for (const [key, val] of Object.entries(include)) {
-    if (key.startsWith('$')) {
-      projections[key] = { ...(val as IncludeProjection) };
-    } else {
-      includes[key] = val;
-    }
-  }
-  return { includes, projections };
-}
-
-/**
- * Tag each projection with its target class IRI, so the executor can resolve
- * the target shape through its in-memory cache when applying a projection's
- * where-clause. `ctor` is the class the projections are read against; without
- * one (the members of a polymorphic relation) nothing is tagged, and the
- * executor resolves each projection against each member's own class.
- */
-function tagProjectionTargets(projections: Record<string, IncludeProjection>, ctor: Function | undefined): void {
-  if (!ctor) return;
-  const allRelMeta = getRelationsMetadata(ctor);
-  for (const proj of Object.values(projections)) {
-    const relMeta = allRelMeta[proj.from];
-    if (!proj.targetClassName && relMeta?.target) {
-      try {
-        const TargetClass = relMeta.target() as any;
-        if (typeof TargetClass?.queriedAs === 'function') {
-          proj.targetClassName = TargetClass.queriedAs();
-        }
-      } catch (e) { console.debug(`prepareModelQueryParams: target class unavailable for projection:`, e); }
-    }
-  }
-}
-
-/**
- * Move the `$`-prefixed keys of every nested include into that sub-query's own
- * `projections`, at every depth.
- *
- * The executor reads a sub-query exactly as it reads a top-level query, so a
- * projection on related records belongs in the sub-query's `projections` field,
- * as it does at the top. Left inside `include` it named a relation that does not
- * exist and was skipped: the query succeeded and the field was simply absent, so
- * `include: { posts: { include: { $likeCount: … } } }` came back without counts
- * and said nothing.
- *
- * Copies every sub-query it changes rather than editing it, so a query object
- * the caller keeps (a subscription re-preparing its query, say) still says what
- * it said.
- */
-function liftNestedProjections(includes: IncludeMap, ctor: Function | undefined): IncludeMap {
-  const relMeta = ctor ? getRelationsMetadata(ctor) : {};
-  const out: IncludeMap = {};
-  for (const [relName, val] of Object.entries(includes)) {
-    if (typeof val !== 'object' || val === null || relName.startsWith('$')) {
-      out[relName] = val;
-      continue;
-    }
-    const subQuery: any = { ...val };
-    // The class the nested keys are read against. A polymorphic relation's
-    // members are of several classes, so there is none to name: its nested
-    // projections go untagged and the executor resolves them per member class.
-    let TargetClass: Function | undefined;
-    if (!subQuery.polymorphic) {
-      try {
-        TargetClass = relMeta[relName]?.target?.();
-      } catch (e) {
-        console.debug(`prepareModelQueryParams: target class unavailable for include '${relName}':`, e);
-      }
-    }
-    if (subQuery.include && typeof subQuery.include === 'object') {
-      const { includes: nestedIncludes, projections } = splitIncludeProjections(subQuery.include);
-      if (Object.keys(nestedIncludes).length > 0) {
-        subQuery.include = liftNestedProjections(nestedIncludes, TargetClass);
-      } else {
-        delete subQuery.include;
-      }
-      if (Object.keys(projections).length > 0) {
-        tagProjectionTargets(projections, TargetClass);
-        subQuery.projections = { ...(subQuery.projections ?? {}), ...projections };
-      }
-    }
-    out[relName] = subQuery;
-  }
-  return out;
 }
 
 /** Snapshot a hydrated instance for dirty tracking, so `save()` on it (a query
@@ -1046,7 +848,6 @@ export class Ad4mModel {
     const query: Query = {
       where: { id: this._baseExpression },
       limit: 1,
-      deepQuery: true,  // Single-instance get() always evaluates property getters
     };
     if (opts?.properties) query.properties = opts.properties;
     if (opts?.include) query.include = opts.include;
@@ -1106,12 +907,6 @@ export class Ad4mModel {
   }
 
   /**
-   * Build the JSON parameters needed for a model query/subscription endpoint.
-   * Returns the className and queryJson that the Rust executor expects.
-   * Shape resolution happens server-side from the perspective's SHACL triples.
-   * @internal
-   */
-  /**
    * The IRI the executor addresses this class by: its target class, or a
    * built-in abstract class's URI (`ad4m://TextContent`, #1446). The URI is
    * the class's own static only: a subclass is a class of its own.
@@ -1122,97 +917,18 @@ export class Ad4mModel {
     return builtinUri || this.getTargetClass();
   }
 
+  /**
+   * The class and the query that the model query and live query methods send.
+   * @internal
+   */
   static prepareModelQueryParams(
     query: Query = {},
     classNameOverride?: string | null,
-  ): { className: string; queryJson: string } {
+  ): { className: string; query: ModelQueryInput } {
     // A query by class name runs on the undecorated base class: no metadata,
     // so queriedAs() (which may read it) only runs without an override.
     const className = classNameOverride || this.queriedAs();
-
-    query = Ad4mModel.withIncludeAll([this], query);
-
-    const queryInput: any = {};
-    if (query.parent && isContainedScope(query.parent)) {
-      // Containment: the executor resolves the predicates from the installed
-      // classes, so only the id travels.
-      queryInput.parent = { id: query.parent.id };
-    } else if (query.parent && isContainmentTraversal(query.parent)) {
-      // A traversal over containment: no predicate travels either.
-      const t = query.parent;
-      const traverse: Record<string, unknown> = { ids: t.ids };
-      if (t.transitive !== undefined) traverse.transitive = t.transitive;
-      if (t.direction !== undefined) traverse.direction = t.direction;
-      if (t.limitPerAnchor !== undefined) traverse.limitPerAnchor = t.limitPerAnchor;
-      if (t.levels !== undefined) traverse.levels = t.levels;
-      if (t.maxDepth !== undefined) traverse.maxDepth = t.maxDepth;
-      queryInput.parent = traverse;
-    } else if (query.parent) {
-      const parentPredicate = resolveParentPredicate(query.parent, this);
-      // A traversal keeps its own shape on the wire: the executor reads `ids`,
-      // and flattening it to one `id` here is how a request for a whole level
-      // would quietly become a request for one parent's children.
-      //
-      // Its fields are named rather than spread, because `model` — the class
-      // itself — is how the scope may name its predicate, and that is a
-      // constructor, not something to put in a query variable. The predicate is
-      // resolved above; what travels is the result.
-      if (isTraverseScope(query.parent)) {
-        const t = query.parent;
-        const traverse: Record<string, unknown> = {
-          ids: t.ids,
-          predicate: parentPredicate,
-        };
-        if (t.transitive !== undefined) traverse.transitive = t.transitive;
-        if (t.direction !== undefined) traverse.direction = t.direction;
-        if (t.limitPerAnchor !== undefined) traverse.limitPerAnchor = t.limitPerAnchor;
-        if (t.levels !== undefined) traverse.levels = t.levels;
-        if (t.maxDepth !== undefined) traverse.maxDepth = t.maxDepth;
-        queryInput.parent = traverse;
-      } else {
-        queryInput.parent = { id: query.parent.id, predicate: parentPredicate };
-      }
-    }
-    if (query.properties) queryInput.properties = query.properties;
-    if (query.include) {
-      // $-prefixed keys → queryInput.projections; all other keys (boolean |
-      // RelationSubQuery) → queryInput.include.
-      const { includes: normalIncludes, projections } = splitIncludeProjections(query.include);
-      // A relation declared `polymorphic` reads that way by default, so the
-      // caller writes `include: { children: true }` and still gets each child
-      // hydrated as the class it actually is. Declaring it on the model rather
-      // than repeating it at every call site is the point — the relation being
-      // heterogeneous is a fact about the data, not about one query — but an
-      // explicit `polymorphic: false` at the call site still wins. Applied at
-      // every depth, since a nested include is a fact about the data too.
-      if (Object.keys(normalIncludes).length > 0) {
-        applyPolymorphicIncludeDefaults(normalIncludes, this as any);
-        queryInput.include = liftNestedProjections(normalIncludes, this as any);
-      }
-      if (Object.keys(projections).length > 0) {
-        tagProjectionTargets(projections, this as any);
-        queryInput.projections = projections;
-      }
-    }
-    if (query.where) queryInput.where = query.where;
-    if (query.order) {
-      queryInput.order = Object.entries(query.order).map(([k, v]) => [k, v]);
-    }
-    if (query.offset !== undefined) queryInput.offset = query.offset;
-    if (query.limit !== undefined) queryInput.limit = query.limit;
-    if (query.count !== undefined) queryInput.count = query.count;
-    if (query.links) queryInput.links = query.links;
-    queryInput.deepQuery = query.deepQuery ?? true;
-    if (query.linkStatus != null) queryInput.linkStatus = query.linkStatus;
-
-    // Conformance getters, where filters, and target shapes for includes
-    // are all resolved by the executor from the perspective's SHACL triples
-    // — no client-side pre-computation is needed any more.
-
-    return {
-      className,
-      queryJson: JSON.stringify(queryInput),
-    };
+    return { className, query: toWireQuery(Ad4mModel.withIncludeAll([this], query), this) };
   }
 
   /**
@@ -1250,10 +966,10 @@ export class Ad4mModel {
   static prepareUnionQueryParams(
     classes: (typeof Ad4mModel)[],
     query: Query = {},
-  ): { classNames: string[]; queryJson: string } {
+  ): { classNames: string[]; query: ModelQueryInput } {
     if (!classes.length) throw new Error('A query over several classes needs at least one class');
     const { parent, preferClasses, ...rest } = query;
-    const inputs = classes.map((c) => JSON.parse(c.prepareModelQueryParams(rest).queryJson));
+    const inputs = classes.map((c) => c.prepareModelQueryParams(rest).query);
     // A projection is tagged with its relation's target class, at every depth,
     // and the executor hydrates a list projection (and resolves its `where`)
     // as that class. Two classes that tag the same key differently cannot share
@@ -1280,7 +996,7 @@ export class Ad4mModel {
       collectTags(input.include, 'include');
       collectTags(input.projections, 'projections');
     }
-    const merged: any = { ...inputs[0] };
+    const merged: ModelQueryInput = { ...inputs[0] };
     if (preferClasses) merged.preferClasses = preferClasses;
     for (const key of ['include', 'projections'] as const) {
       const combined = Object.assign({}, ...inputs.map((i) => i[key] ?? {}).reverse());
@@ -1295,7 +1011,7 @@ export class Ad4mModel {
       let firstError: unknown;
       for (const c of classes) {
         try {
-          scopes.push(JSON.stringify(JSON.parse(c.prepareModelQueryParams({ parent }).queryJson).parent));
+          scopes.push(JSON.stringify(c.prepareModelQueryParams({ parent }).query.parent));
         } catch (e) {
           firstError ??= e;
         }
@@ -1311,7 +1027,7 @@ export class Ad4mModel {
     }
     return {
       classNames: classes.map((c) => c.queriedAs()),
-      queryJson: JSON.stringify(merged),
+      query: merged,
     };
   }
 
@@ -1346,8 +1062,8 @@ export class Ad4mModel {
     options?: CallOptions,
   ): Promise<Page<Ad4mModel>> {
     query = Ad4mModel.withIncludeAll(classes, query);
-    const { classNames, queryJson } = Ad4mModel.prepareUnionQueryParams(classes, query);
-    const result = await perspective.modelQuery(classNames, queryJson, options);
+    const { classNames, query: wire } = Ad4mModel.prepareUnionQueryParams(classes, query);
+    const result = await perspective.modelQuery(classNames, wire, options);
     const results = Ad4mModel.parseUnionResult(classes, perspective, result, query.include, query.properties);
     return { results, totalCount: result.totalCount };
   }
@@ -1415,9 +1131,9 @@ export class Ad4mModel {
     options: LiveOptions & { className?: string } = {},
   ): LiveQuery<Page<T & IncludeExtras<T, IncludeOf<Q>>>> {
     const withAll = Ad4mModel.withIncludeAll([this], (query ?? {}) as Query);
-    const { className, queryJson } = this.prepareModelQueryParams(withAll, options.className);
+    const { className, query: wire } = this.prepareModelQueryParams(withAll, options.className);
     return perspective.client.liveQuery<Page<T & IncludeExtras<T, IncludeOf<Q>>>>(
-      perspective.uuid, { className, queryJson },
+      perspective.uuid, { className, query: wire },
       (raw) => ({
         // A copy: LiveQuery keeps the raw result to apply later diffs to.
         results: this.parseModelResult(perspective, structuredClone(raw), withAll.include, withAll.properties) as (T & IncludeExtras<T, IncludeOf<Q>>)[],
@@ -1437,9 +1153,9 @@ export class Ad4mModel {
     // Copy once, so a caller changing its array later does not change hydration.
     const classList = [...classes];
     const withAll = Ad4mModel.withIncludeAll(classList, query ?? {});
-    const { classNames, queryJson } = Ad4mModel.prepareUnionQueryParams(classList, withAll);
+    const { classNames, query: wire } = Ad4mModel.prepareUnionQueryParams(classList, withAll);
     return perspective.client.liveQuery<Page<InstanceType<C[number]>>>(
-      perspective.uuid, { className: classNames, queryJson },
+      perspective.uuid, { className: classNames, query: wire },
       (raw) => ({
         results: Ad4mModel.parseUnionResult(classList, perspective, structuredClone(raw), withAll.include, withAll.properties) as InstanceType<C[number]>[],
         ...(raw?.totalCount !== undefined ? { totalCount: raw.totalCount } : {}),
@@ -1448,14 +1164,9 @@ export class Ad4mModel {
     );
   }
 
-  // instancesFromQueryResult — removed (superseded by Rust executeModelQuery pipeline)
-
   /**
-   * Execute a model query via the executor-side endpoint.
-   * 
-   * This replaces the old SPARQL-build → hydrate → JS-filter → JS-sort → JS-paginate pipeline
-   * with a single RPC to the executor that handles everything in Rust.
-   * 
+   * Run a model query in the executor and build instances from its rows.
+   *
    * @internal
    */
   private static async executeModelQuery<T extends Ad4mModel>(
@@ -1465,14 +1176,9 @@ export class Ad4mModel {
     classNameOverride?: string | null,
     options?: CallOptions,
   ): Promise<Page<T>> {
-    // Delegate query input building to the shared prepareModelQueryParams
-    // helper.  The executor resolves the shape from SHACL server-side.
     query = Ad4mModel.withIncludeAll([this], query);
-    const { className, queryJson } = this.prepareModelQueryParams(
-      query, classNameOverride,
-    );
-
-    const result = await perspective.modelQuery(className, queryJson, options);
+    const { className, query: wire } = this.prepareModelQueryParams(query, classNameOverride);
+    const result = await perspective.modelQuery(className, wire, options);
 
     return {
       results: this.parseModelResult(perspective, result, query.include, query.properties),
@@ -1485,8 +1191,6 @@ export class Ad4mModel {
    * 
    * @param perspective - The perspective to search in
    * @param query - Optional query parameters to filter results
-   * @param _engine - **Deprecated.** Accepted for backward compatibility but ignored.
-   *   All queries now use the Rust SPARQL pipeline.
    * @returns Array of matching models
    *
    * @example
@@ -1525,7 +1229,6 @@ export class Ad4mModel {
    *
    * @param perspective - The perspective to search in
    * @param query - Optional query parameters to filter results
-   * @param _engine - **Deprecated.** Accepted for backward compatibility but ignored.
    * @returns The first matching instance, or `null`
    *
    * @example
@@ -1554,7 +1257,6 @@ export class Ad4mModel {
    * 
    * @param perspective - The perspective to search in
    * @param query - Optional query parameters to filter results
-   * @param _engine - **Deprecated.** Accepted for backward compatibility but ignored.
    * @returns Object containing results array and total count
    *
    * @example
@@ -1949,85 +1651,6 @@ export class Ad4mModel {
       }
     }
     return cleanCopy;
-  }
-
-  /**
-   * Evaluate SPARQL getters for a batch of instances on demand.
-   *
-   * Since deepQuery defaults to true, property getters are evaluated
-   * automatically during collection queries.  Use this method when
-   * deepQuery was explicitly set to false and you want to lazily
-   * resolve getter-backed properties for a subset of instances.
-   *
-   * @param instances - Array of model instances to evaluate getters on
-   * @param perspective - The perspective to query against
-   * @param propertyNames - Optional list of getter-backed property names to evaluate.
-   *                        If omitted, all getters are evaluated.
-   *
-   * @example
-   * ```typescript
-   * const messages = await Message.findAll(perspective, { deepQuery: false, limit: 30 });
-   * // messages[i].replyingTo is undefined (getter skipped)
-   *
-   * // Evaluate getters for the visible subset
-   * await Message.evaluateGetters(messages.slice(0, 10), perspective, ['replyingTo']);
-   * // messages[0..9].replyingTo is now populated
-   * ```
-   */
-  static async evaluateGetters<T extends Ad4mModel>(
-    instances: T[],
-    perspective: PerspectiveProxy,
-    propertyNames?: string[],
-  ): Promise<void> {
-    if (instances.length === 0) return;
-    const metadata = this.getModelMetadata();
-
-    const instanceIds = instances.map(inst => inst.id || (inst as any)._baseExpression);
-
-    // The executor reads getter SPARQL from the registered shape, so no
-    // shape JSON is shipped with the call.
-    const result = await perspective.evaluateGetters(
-      this.queriedAs(),
-      instanceIds,
-      propertyNames,
-    );
-
-    // Determine which property names were evaluated for snapshot sync
-    const evaluatedPropertyNames: string[] = [];
-    for (const [propName, propMeta] of Object.entries(metadata.properties)) {
-      if ((propMeta as any).getter) {
-        if (!propertyNames || propertyNames.length === 0 || propertyNames.includes(propName)) {
-          evaluatedPropertyNames.push(propName);
-        }
-      }
-    }
-    // Also include relation getters
-    for (const [relName, relMeta] of Object.entries(metadata.relations)) {
-      if ((relMeta as any).getter) {
-        if (!propertyNames || propertyNames.length === 0 || propertyNames.includes(relName)) {
-          evaluatedPropertyNames.push(relName);
-        }
-      }
-    }
-
-    // Apply results to instances and sync snapshots
-    for (const instance of instances) {
-      const id = (instance as any).id || (instance as any)._baseExpression;
-      const props = result[id];
-      if (props) {
-        for (const [key, value] of Object.entries(props)) {
-          (instance as any)[key] = value;
-        }
-      }
-      // Sync snapshot so isDirty() doesn't flag getter-only changes
-      const modelInstance = instance as Ad4mModel;
-      if (modelInstance._snapshot) {
-        for (const propName of evaluatedPropertyNames) {
-          const val = (instance as any)[propName];
-          modelInstance._snapshot[propName] = normalizeValue(Array.isArray(val) ? [...val] : val);
-        }
-      }
-    }
   }
 
   /**

@@ -30,7 +30,7 @@ Every stored link has a **link status**: `Shared` (the default) or `Local`. In a
 - [perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `add_link_expression` (the `Shared` check), `link_mutations` (a removal keeps the stored status), `commit_batch`.
 - [perspectives/perspective_instance/expected_links.rs](../../../rust-executor/src/perspectives/perspective_instance/expected_links.rs): `commit_batch_if` (splits a batch into shared and local).
 - [perspectives/sparql_store/private.rs](../../../rust-executor/src/perspectives/sparql_store/private.rs) and [overlay.rs](../../../rust-executor/src/perspectives/sparql_store/overlay.rs): the private stores and the read over shared plus private.
-- [model_query/sparql_builder.rs](../../../rust-executor/src/perspectives/model_query/sparql_builder.rs): `hydrated_links` (reads a `local` property from the local graph). [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `for_query`, `private_only`, `shared_only`.
+- [model_query/compile/links.rs](../../../rust-executor/src/perspectives/model_query/compile/links.rs): reads a `local` property from the local graph (`LOCAL_LINKS`). [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `for_query`, `private_only`, `shared_only`.
 - SDK: `local` option in [core/src/model/decorators.ts](../../../core/src/model/decorators.ts).
 
 </details>

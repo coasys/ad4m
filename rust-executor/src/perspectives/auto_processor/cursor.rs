@@ -9,6 +9,7 @@
 use super::config::processor_node;
 use crate::perspectives::interpretation::decode_literal_string;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
+use crate::perspectives::sparql_store::EvalStop;
 use std::collections::HashSet;
 
 /// True when `timestamp` (RFC3339 on the body-link reifier) is inside
@@ -70,7 +71,8 @@ pub async fn load_processed_sources(
     processor_id: &str,
 ) -> anyhow::Result<Vec<ProcessedSource>> {
     let rows_json = perspective
-        .sparql_query(processed_ids_query(processor_id))
+        .sparql_store
+        .query_arbitrary(&EvalStop::none(), &processed_ids_query(processor_id))
         .map_err(|e| anyhow::anyhow!("load_processed_source_ids: SPARQL failed: {e:#}"))?;
     let rows: Vec<serde_json::Value> = serde_json::from_str(&rows_json)
         .map_err(|e| anyhow::anyhow!("load_processed_source_ids: bad SPARQL JSON: {e:#}"))?;

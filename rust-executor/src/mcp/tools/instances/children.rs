@@ -18,6 +18,7 @@ use super::{
 };
 use crate::perspectives::instances::run_model_query_stopped;
 use crate::perspectives::model_query::builtin_classes::CONTAINER_URI;
+use crate::perspectives::model_query::ModelQueryInput;
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -104,11 +105,11 @@ impl Ad4mMcpHandler {
         let parent = link_target(parent);
         // One Container row: its `children` are everything it holds, oldest
         // first, and `__links.children` the links behind them.
-        let query = json!({
-            "where": { "id": parent },
-            "properties": ["children"],
-            "links": ["children"],
-        });
+        let query = ModelQueryInput {
+            properties: Some(vec!["children".to_string()]),
+            links: Some(vec!["children".to_string()]),
+            ..ModelQueryInput::having("id", &parent)
+        };
         let rows = match run_model_query_stopped(&gate.stop(), &perspective, CONTAINER_URI, &query)
             .await
         {

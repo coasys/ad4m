@@ -1523,11 +1523,11 @@ pub fn parse_flow_from_links(links: &[Link], flow_uri: &str) -> Result<SHACLFlow
     Ok(flow)
 }
 
-/// Synthetic keys `hydrate_one` (`model_query/hydration.rs`) always writes onto
-/// every hydrated instance, regardless of the class's own properties. A
+/// Synthetic keys `Rows::instance` (`model_query/rows.rs`) always writes onto
+/// every instance, regardless of the class's own properties. A
 /// property sharing one of these names collides with it in the flat instance
 /// JSON, and the direction of the collision is fixed per key, not uniform:
-/// `id`/`baseExpression` are written FIRST in `hydrate_one`, so a matching
+/// `id`/`baseExpression` are written FIRST there, so a matching
 /// class property (written later in the same pass) silently overwrites them;
 /// `createdAt`/`updatedAt`/`author`/`timestamp` are written LAST, so they
 /// silently overwrite a matching class property instead. The second group is

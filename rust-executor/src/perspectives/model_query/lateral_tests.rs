@@ -4,7 +4,7 @@
 //! `?_anchor` bound, and its `LIMIT` is the limit of that anchor. These tests read the result a
 //! caller gets, and compare it with the newest N of each parent computed by hand from the links.
 
-use super::test_helpers::{execute_model_query_from_json, signed_link};
+use super::test_helpers::{read_from_json, signed_link};
 use super::types::{ModelQueryInput, OrderDirection, Scope, ScopeDirection};
 use crate::perspectives::sparql_store::SparqlStore;
 
@@ -75,7 +75,7 @@ fn per_anchor(ids: &[&str], limit: usize) -> ModelQueryInput {
 }
 
 async fn ids_of(store: &SparqlStore, query: &ModelQueryInput) -> Vec<String> {
-    execute_model_query_from_json(store, "Comment", query, COMMENT_SHAPE_JSON)
+    read_from_json(store, "Comment", query, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute")
         .instances

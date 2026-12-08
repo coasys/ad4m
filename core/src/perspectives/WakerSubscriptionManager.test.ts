@@ -175,11 +175,11 @@ describe('WakerSubscriptionManager', () => {
     // What `get_mention_waker_config` returns: a model query over TextContent with its terms and
     // DID, and a model query over Mentioning.
     className: 'ad4m://TextContent',
-    query: JSON.stringify({ where: { OR: [{ text: { contains: 'Data', author: { not: ME } } }] }, links: ['text'] }),
+    query: { where: { OR: [{ text: { contains: 'Data', author: { not: ME } } }] }, links: ['text'] },
     terms: ['Data', ME],
     did: ME,
     mentionClass: 'ad4m://Mentioning',
-    mentionQuery: JSON.stringify({ where: { mentions: { eq: ME, author: { not: ME } } }, links: ['mentions'] }),
+    mentionQuery: { where: { mentions: { eq: ME, author: { not: ME } } }, links: ['mentions'] },
   };
 
   /**
@@ -832,8 +832,7 @@ describe('WakerSubscriptionManager', () => {
     const warnings: string[] = [];
     const client = {
       querySparql: () => Promise.reject(new Error('the waker resolves containment through Container')),
-      modelQuery: (_uuid: string, className: string, queryJson: string) => {
-        const query = JSON.parse(queryJson);
+      modelQuery: (_uuid: string, className: string, query: any) => {
         queries.push([className, query]);
         const rows = answer(query.parent);
         return Promise.resolve(
@@ -1064,7 +1063,7 @@ describe('WakerSubscriptionManager', () => {
       previousSeen?: Record<string, string[]>;
       /** Whether the restored subscription was saved after its text query read its history. */
       textHistoryRead?: boolean;
-      modelQuery?: (uuid: string, className: string, queryJson: string) => Promise<any>;
+      modelQuery?: (uuid: string, className: string, query: any) => Promise<any>;
     },
   ) {
     const delivers: Record<string, (result: any) => Promise<void>> = {};
@@ -1192,9 +1191,9 @@ describe('WakerSubscriptionManager', () => {
       () => (h.wakes.length === 1 ? new Promise((r) => { landA = r; }) : true),
       {
         // A's lookups answer at once; B's waits until the test lets it go.
-        modelQuery: (_uuid: string, _className: string, queryJson: string) => {
+        modelQuery: (_uuid: string, _className: string, query: any) => {
           const empty = { instances: [], totalCount: 0 };
-          if (!JSON.parse(queryJson).parent?.ids?.includes('test://b')) return Promise.resolve(empty);
+          if (!query.parent?.ids?.includes('test://b')) return Promise.resolve(empty);
           bLookupStarted = true;
           return new Promise((r) => { resolveB = () => r(empty); });
         },
@@ -1607,7 +1606,7 @@ describe('WakerSubscriptionManager', () => {
       type: 'channel-messages',
       perspective: 'fake-uuid',
       channel: 'test://call',
-      query: '{}',
+      query: {},
       className: 'ad4m://Container',
     });
     const rows = { instances: [{ id: 'test://call', children: ['test://block'] }], totalCount: 1 };

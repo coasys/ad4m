@@ -6,7 +6,7 @@
 //! sets must be equal.
 
 use super::index_membership_tests::Rng;
-use super::test_helpers::{flag, prop, shape, signed_link_by, StaticShapeResolver};
+use super::test_helpers::{flag, prop, read_fixture, shape, signed_link_by, StaticShapeResolver};
 use super::types::{ModelQueryInput, ModelShape, ShapeProperty};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::current;
@@ -158,9 +158,7 @@ async fn hydrated(
             link_status: status.clone(),
             ..Default::default()
         };
-        let result = super::query::execute_model_query(store, &shape, &query, resolver)
-            .await
-            .unwrap();
+        let result = read_fixture(store, &shape, &query, resolver).await.unwrap();
         for instance in result.instances {
             for (name, predicate) in &names {
                 if let Some(value) = instance[name].as_str() {

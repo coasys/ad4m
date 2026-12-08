@@ -18,7 +18,7 @@ AD4M stores each link as one triple plus an [RDF 1.2 reifier](https://www.w3.org
     <ad4m://ontology/status>     "Shared" .
 ```
 
-The author is the DID as an IRI, the timestamp is an `xsd:dateTime` and `proofValid` is a boolean, so `FILTER` and `ORDER BY` compare them without a cast. The status is the string `"Shared"` or `"Local"`. A query result gives each value as a string. A timestamp reads as UTC with milliseconds (`2026-06-15T10:30:00.000Z`). When a link was signed over a different time text, its reifier also holds that text in `ad4m://ontology/wireTimestamp`.
+The author is the DID as an IRI, the timestamp is an `xsd:dateTime` and `proofValid` is a boolean, so `FILTER` and `ORDER BY` compare them without a cast. The status is the string `"Shared"` or `"Local"`. A timestamp reads as UTC with milliseconds (`2026-06-15T10:30:00.000Z`). When a link was signed over a different time text, its reifier also holds that text in `ad4m://ontology/wireTimestamp`.
 
 Match the triple to read the data. Match the reifier to read who wrote it and when.
 
@@ -45,6 +45,26 @@ const results = await perspective.querySparql(`
 ```
 
 These prefixes are declared in each query: `rdf:`, `rdfs:`, `sh:`, `xsd:`, `prov:`, `ldp:` and `ad4m:` (`ad4m://ontology/`). You can use them without a `PREFIX` line. See [Short Forms for IRIs](../perspectives#short-forms-for-iris).
+
+### Result Rows
+
+A `SELECT` gives one object per row, keyed by variable name. Each binding is a term in the encoding of the [SPARQL 1.1 JSON results format](https://www.w3.org/TR/sparql11-results-json/), so it keeps its kind, datatype and language. An unbound variable has no key.
+
+```json
+[
+  {
+    "post":  { "type": "uri", "value": "post://1" },
+    "title": { "type": "literal", "value": "Hallo", "xml:lang": "de" },
+    "likes": { "type": "literal", "value": "5", "datatype": "http://www.w3.org/2001/XMLSchema#integer" }
+  }
+]
+```
+
+`type` is `uri`, `bnode`, `literal` or `triple`. A plain string and a literal with a language carry no `datatype`. The `value` of a `triple` is `{ subject, predicate, object }`, each a term. The SDK types a row as `SparqlRow`, and `parseLit`, `parseLitNumber`, `parseLitBoolean` and `parseSparqlCount` read a term.
+
+`ASK` gives `true` or `false`. `CONSTRUCT` and `DESCRIBE` give triples.
+
+Agents read the same rows through the MCP tool `sparql_query` (see [MCP](/developer-guides/mcp)).
 
 ## Basic Queries
 
@@ -313,7 +333,7 @@ const doneTodos = await Todo.findAll(perspective, {
     ```
 
   - `COUNT(*)` of those links, and `COUNT(DISTINCT ?member)` of a class from the type index (`GRAPH <ad4m://derived/all>`), alone or under one parent;
-  - the id and count queries of `perspective.modelQuery()`.
+  - the page and total sub-selects of `perspective.modelQuery()`.
 
   Other shapes run as written.
 - For paginated model data, prefer `perspective.modelQuery()` which combines SPARQL with server-side hydration

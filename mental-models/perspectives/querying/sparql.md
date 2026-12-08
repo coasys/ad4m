@@ -11,7 +11,9 @@ A **SPARQL query** (`perspective.querySparql`) runs a caller's read-only SPARQL 
 1. The method's guard checks the capability and owner access; the handler then reads `engine` (default `"sparql"`; any other value is refused).
 2. `validate_readonly_query` parses the text as a SPARQL query. `INSERT`, `DELETE` and other updates fail to parse and are refused. `SELECT`, `ASK`, `CONSTRUCT` and `DESCRIBE` pass.
 3. The query runs on a blocking thread, through `query_gate`, which bounds how many queries one RPC connection runs at once (`MAX_RUNNING_QUERIES_PER_CONNECTION`, 8, in [ws_rpc.rs](../../../rust-executor/src/api/ws_rpc.rs)). Once a slot is held, the gate gives the run a deadline (`query_deadline_secs`, 30 s by default; answer 504). The client can cancel with `request.cancel` (answer 499).
-4. `query_arbitrary` returns the executor's own JSON shape, not the W3C SPARQL JSON results format: `SELECT` rows as an array of JSON objects keyed by variable name, `ASK` as a boolean, and graph results as subject/predicate/object rows. Unlike the internal `query`, it does not re-encode `?target` / `?t` bindings as `literal:` strings.
+4. A caller gets `SELECT` rows as an array of JSON objects keyed by variable name, each binding a typed term as in the SPARQL 1.1 JSON results format: its kind (`uri`, `bnode`, `literal`, `triple`), its value, and a literal's datatype and language ([terms.rs](../../../rust-executor/src/perspectives/sparql_store/terms.rs)). `ASK` is a boolean, and graph results are subject/predicate/object rows of N-Triples text. The executor's own readers (`query`) get each value as a string.
+
+Agents reach the same path through the MCP tool `sparql_query` ([MCP server](../../agents/interfaces/mcp-server.md)).
 5. Two custom functions are registered: `<ad4m://fn/expression_data>(?x)` gives the `data` of a signed expression (an `rdf:JSON` literal) and the lexical form of any other literal, `<ad4m://fn/strip_html>(?x)` removes HTML tags. Both have no SPARQL standard form. A link target is stored as a typed RDF literal (`xsd:string`, `xsd:integer`, `xsd:decimal`, `xsd:double`, `xsd:boolean`, `rdf:JSON`), so a query compares and sorts it with standard SPARQL.
 6. A query that asks for a page of a class, of the links of one source and predicate, or for a count, in time order is answered from the [ordered index](ordered-index.md) when its shape and dataset allow it, with the rows plain evaluation gives.
 7. The prefixes of the [prefix table](../links/link-expressions.md) are declared in each query.
@@ -35,7 +37,7 @@ SELECT ?s ?p ?o ?author WHERE {
 - [api/perspectives_ws.rs](../../../rust-executor/src/api/perspectives_ws.rs): `query_sparql`, `query_eval_error_ws`; [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `query_gate`, `EvalGate`, `EvalStop`.
 - [perspectives/sparql_store/ordered.rs](../../../rust-executor/src/perspectives/sparql_store/ordered.rs): the shapes the [ordered index](ordered-index.md) answers.
 - [perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `sparql_query`, `sparql_query_cancellable`.
-- [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `validate_readonly_query`, `query`, `query_arbitrary`, `query_cancellable`, custom functions `expression_data` and `strip_html`.
+- [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `validate_readonly_query`, `query`, `query_terms`, `query_cancellable`, custom functions `expression_data` and `strip_html`.
 - SDK: `PerspectiveProxy.querySparql` in [core/src/perspectives/PerspectiveProxy.ts](../../../core/src/perspectives/PerspectiveProxy.ts); result typing in [core/src/perspectives/SparqlBindings.ts](../../../core/src/perspectives/SparqlBindings.ts).
 - Guide: [docs-src/pages/developer-guides/sparql-queries.mdx](../../../docs-src/pages/developer-guides/sparql-queries.mdx).
 

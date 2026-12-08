@@ -30,6 +30,8 @@ Binding (`resolve_host`, `resolve_plain_host`, `start_tls_listener`), with no `M
 
 An explicit `MCP_HOST` environment variable sets the plain listener's address in every row; without a credential and off loopback it only logs a warning. The HTTPS listener always binds `0.0.0.0` (`resolve_host`, `start_tls_listener` in [server.rs](../../../rust-executor/src/mcp/server.rs)).
 
+Reading data: `describe_perspective` returns the classes, the flows and the [prefix table](../../perspectives/links/link-expressions.md). `instance_query` builds the same typed [model query](../../perspectives/querying/model-queries.md) the SDK sends. `sparql_query` runs one read-only [SPARQL query](../../perspectives/querying/sparql.md) on the links the caller may read.
+
 The mention waker: `get_mention_waker_config` returns one subscription with two model queries over built-in abstract classes. `mentionQuery` reads `ad4m://Mentioning` (`{ mentions }`): records whose `mentions` relation links the agent's DID. `query` reads `ad4m://TextContent` (`{ text }`): records whose text contains one of the agent's profile names or its DID. Both match only `valid` links that another agent wrote. The SDK's `WakerSubscriptionManager` opens each as a `LiveQuery` over `perspective.subscribe`, both under one waker subscription, so a record both find wakes the agent once.
 
 The interpretation harness calls the same tools in the process (`mcp/tools/harness_bridge.rs`), with the dynamic tools included.
@@ -46,7 +48,7 @@ An **agent session** (`perspective.runAgent`, `PerspectiveProxy.runAgent`) runs 
 - [rust-executor/src/mcp/caller.rs](../../../rust-executor/src/mcp/caller.rs): `Caller` (`resolve`, `sign_in`).
 - [rust-executor/src/mcp/tools/mod.rs](../../../rust-executor/src/mcp/tools/mod.rs): `Ad4mMcpHandler`, `AUTH_TOOLS`, `admit_tool_call`, `listed_tools`, `session`, `get_agent_context`, `call_method`, `admit_method`.
 - [rust-executor/src/mcp/tools/auth.rs](../../../rust-executor/src/mcp/tools/auth.rs): login and capability tools, `auth_status`.
-- [rust-executor/src/mcp/tools/instances/](../../../rust-executor/src/mcp/tools/instances), [dynamic.rs](../../../rust-executor/src/mcp/tools/dynamic.rs): instance tools (see [Perspectives](../../perspectives/README.md)).
+- [rust-executor/src/mcp/tools/instances/](../../../rust-executor/src/mcp/tools/instances), [dynamic.rs](../../../rust-executor/src/mcp/tools/dynamic.rs): instance tools (see [Perspectives](../../perspectives/README.md)); `sparql_query` in [sparql.rs](../../../rust-executor/src/mcp/tools/instances/sparql.rs).
 - [rust-executor/src/mcp/tools/instances/template_tools.rs](../../../rust-executor/src/mcp/tools/instances/template_tools.rs): `template_read`, `template_update`, `from_bundle`; [rust-executor/src/tool_bundles/](../../../rust-executor/src/tool_bundles): `BundleSandbox`, `builtin` (WE's bundle).
 - [rust-executor/src/mcp/tools/subscriptions.rs](../../../rust-executor/src/mcp/tools/subscriptions.rs): `get_mention_waker_config`, `build_mention_query`, `build_mentioning_query`, `generate_waker_query`; SDK side: [core/src/perspectives/WakerSubscriptionManager.ts](../../../core/src/perspectives/WakerSubscriptionManager.ts).
 - [rust-executor/src/mcp/tools/harness_bridge.rs](../../../rust-executor/src/mcp/tools/harness_bridge.rs): in-process tool calls.

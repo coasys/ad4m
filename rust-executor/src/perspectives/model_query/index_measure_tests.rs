@@ -1,19 +1,20 @@
-//! Timing of the id query of a class read: membership from the type index, against the join of
-//! the shape's links that the index replaced.
+//! Timing of a class read: membership from the type index, against the join of the shape's links
+//! that the index replaced.
 //!
-//! The "join" form is the id query the builder emits, with its one index pattern replaced by one
-//! guarded pattern per flag and required property. Both forms run on the same store and must
-//! give the same rows.
+//! The "join" form is the query the compiler emits, with its index pattern replaced by one
+//! pattern per flag and required property. Both forms run on the same store and must give the
+//! same rows.
 //!
 //! Ignored: a timing is a measurement. Run with
 //! `cargo test --release --lib -- --ignored --nocapture index_read_times`.
 
-use super::test_helpers::{flag, prop, shape, StaticShapeResolver};
+use super::test_helpers::{
+    flag, prop, read_fixture, read_union_fixture, shape, StaticShapeResolver,
+};
 use super::types::{ModelQueryInput, ModelShape, ShapeResolver};
-use super::{execute_model_query, execute_union_query};
 use crate::agent::signatures::TestSigner;
 use crate::mcp::tools::subscriptions::MENTION_WINDOW;
-use crate::perspectives::sparql_store::type_index::{TypeRules, ALL_GRAPH};
+use crate::perspectives::sparql_store::type_index::TypeRules;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::perspectives::subject_classes_of::class_rules;
 use crate::types::{Link, LinkExpression, LinkStatus};
@@ -110,7 +111,7 @@ fn join_patterns(shape: &ModelShape) -> String {
             Some(value) if p.is_flag => format!("<{value}>"),
             _ => format!("?_cf_{}", p.name),
         };
-        out.push_str(&format!("    ?source <{}> {object} .\n", p.predicate));
+        out.push_str(&format!("    ?s <{}> {object} .\n", p.predicate));
     }
     out
 }
@@ -142,15 +143,12 @@ fn time_in_turns(store: &SparqlStore, runs: usize, queries: [&str; 2]) -> [Durat
     times.map(median)
 }
 
-/// Times each id query that `ran` holds in both forms, and checks that the rows agree.
+/// Times each query that `ran` holds in both forms, and checks that the rows agree.
 fn compare(store: &SparqlStore, name: &str, ran: &[String], shapes: &[&ModelShape]) {
     let mut compared = 0;
     for query in ran {
         for shape in shapes {
-            let index = format!(
-                "GRAPH <{ALL_GRAPH}> {{ ?source a <{}> }}",
-                shape.target_class
-            );
+            let index = format!("GRAPH derived:all {{ ?s a <{}> }}", shape.target_class);
             if !query.contains(&index) {
                 continue;
             }
@@ -159,14 +157,14 @@ fn compare(store: &SparqlStore, name: &str, ran: &[String], shapes: &[&ModelShap
             assert_eq!(rows(store, &joined), expected, "{name}: {joined}");
             let [after, before] = time_in_turns(store, 9, [query, &joined]);
             eprintln!(
-                "ID QUERY [{name}] {}: join {before:?}, index {after:?}, {} rows",
+                "QUERY [{name}] {}: join {before:?}, index {after:?}, {} rows",
                 shape.target_class,
                 expected.len()
             );
             compared += 1;
         }
     }
-    assert!(compared > 0, "{name}: no id query used the index: {ran:#?}");
+    assert!(compared > 0, "{name}: no query used the index: {ran:#?}");
 }
 
 #[tokio::test]
@@ -195,17 +193,17 @@ async fn index_read_times() {
         for (name, query) in [
             (
                 "where + order by property + limit",
-                json!({ "where": { "status": "open" }, "order": { "rank": "DESC" }, "limit": 20 }),
+                json!({ "where": { "status": "open" }, "order": [["rank", "DESC"]], "limit": 20 }),
             ),
             (
                 "where + order by createdAt + limit",
-                json!({ "where": { "status": "open" }, "order": { "createdAt": "DESC" }, "limit": 20 }),
+                json!({ "where": { "status": "open" }, "order": [["createdAt", "DESC"]], "limit": 20 }),
             ),
         ] {
             let query: ModelQueryInput = serde_json::from_value(query).unwrap();
             let name = format!("{instances} {name}");
             let logged = store.queries_run().len();
-            let result = execute_model_query(&store, &post, &query, &resolver)
+            let result = read_fixture(&store, &post, &query, &resolver)
                 .await
                 .unwrap();
             assert_eq!(result.instances.len(), 20, "{name}");
@@ -214,7 +212,7 @@ async fn index_read_times() {
             let mut runs = Vec::new();
             for _ in 0..5 {
                 let start = Instant::now();
-                execute_model_query(&store, &post, &query, &resolver)
+                read_fixture(&store, &post, &query, &resolver)
                     .await
                     .unwrap();
                 runs.push(start.elapsed());
@@ -225,7 +223,7 @@ async fn index_read_times() {
         // The waker's text query: newest first, text that names the agent, from another author.
         let waker: ModelQueryInput = serde_json::from_value(json!({
             "where": { "OR": [{ "text": { "contains": "data", "author": { "not": me } } }] },
-            "order": { "timestamp": "DESC" },
+            "order": [["timestamp", "DESC"]],
             "limit": MENTION_WINDOW,
             "properties": ["text"],
             "links": ["text"],
@@ -233,7 +231,7 @@ async fn index_read_times() {
         .unwrap();
         let name = format!("{instances} waker text, newest first");
         let logged = store.queries_run().len();
-        let result = execute_union_query(&store, &classes, &waker, &resolver)
+        let result = read_union_fixture(&store, &classes, &waker, &resolver, &Default::default())
             .await
             .unwrap();
         assert!(!result.instances.is_empty(), "{name}");
@@ -242,7 +240,7 @@ async fn index_read_times() {
         let mut runs = Vec::new();
         for _ in 0..5 {
             let start = Instant::now();
-            execute_union_query(&store, &classes, &waker, &resolver)
+            read_union_fixture(&store, &classes, &waker, &resolver, &Default::default())
                 .await
                 .unwrap();
             runs.push(start.elapsed());

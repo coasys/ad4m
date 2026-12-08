@@ -130,12 +130,9 @@ async function timed<T>(fn: () => Promise<T>): Promise<{ ms: number; value: T }>
   return { ms: now() - t0, value };
 }
 
-/** The count a COUNT query returns, whatever shape the row has. */
+/** The number in the one row of COUNT_QUERY. */
 function countOf(result: unknown): number {
-  const row = Array.isArray(result) ? result[0] : result;
-  const raw = row && typeof row === "object" ? Object.values(row as object)[0] : row;
-  const text = String(raw).replace(/^"?(-?\d+)"?.*$/s, "$1");
-  return Number(text);
+  return Number((result as { n: { value: string } }[])[0].n.value);
 }
 
 interface User {

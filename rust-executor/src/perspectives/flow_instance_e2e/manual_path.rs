@@ -378,8 +378,8 @@ async fn role_instance_with_grant_links(
         "where": { "id": instance },
         "links": RoleGrantLinks::query_keys(dating, &[]),
     });
-    let raw =
-        RequiresQueryable::model_query(&f.perspective, "ns://Task", &query.to_string()).await?;
+    let query = crate::perspectives::flow_evaluator::typed_query(&query)?;
+    let raw = RequiresQueryable::model_query(&f.perspective, "ns://Task", &query).await?;
     let result: serde_json::Value = serde_json::from_str(&raw)?;
     result["instances"]
         .as_array()

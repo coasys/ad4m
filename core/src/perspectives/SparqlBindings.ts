@@ -1,47 +1,59 @@
 /**
  * SPARQL binding helpers — typed shapes and parsers for `querySparql<T>()`.
  *
- * AD4M stores non-string property values as URL-encoded `Literal` payloads
- * (see {@link Literal}). When raw SPARQL queries pull these values out of the
- * RDF store the bindings are still in encoded form; consumers must decode
- * before use. The helpers here centralise that decode step so each call site
- * can pick the variant matching its declared binding type.
+ * Each binding of a `SELECT` row is a {@link SparqlTerm}: its kind (`uri`,
+ * `literal`, `bnode`, `triple`), its lexical `value`, and for a literal its
+ * `datatype` and `xml:lang`, as in the SPARQL 1.1 JSON results format. An
+ * unbound variable has no key in its row.
+ *
+ * AD4M stores some property values as URL-encoded `Literal` payloads
+ * (see {@link Literal}); the `value` of such a term is still in encoded form.
+ * The helpers here centralise that decode step so each call site can pick the
+ * variant matching the type it expects.
  *
  * @example
  * ```ts
- * interface MessageBinding {
- *   id: string;
- *   timestamp: string;  // raw literal — decode with parseLitNumber
- *   body?: string;      // raw literal — decode with parseLit
+ * interface MessageBinding extends SparqlRow {
+ *   id: SparqlTerm;
+ *   timestamp: SparqlTerm;  // decode with parseLitNumber
+ *   body: SparqlTerm;       // decode with parseLit
  * }
  * const rows = await perspective.querySparql<MessageBinding[]>(query);
  * const ts = parseLitNumber(rows[0].timestamp);   // number
- * const body = rows[0].body ? parseLit(rows[0].body) : '';
+ * const body = parseLit(rows[0].body);
  * ```
  */
 
+import type { SparqlTerm } from "../generated/api";
 import { Literal } from "../Literal";
+
+/** One `SELECT` result row: the bound variables by name. */
+export type SparqlRow = Record<string, SparqlTerm>;
 
 /** Common AD4M link binding — matches the `?source/?predicate/?target/?author/?timestamp` pattern. */
 export interface LinkBinding {
-  source: string;
-  predicate: string;
-  target: string;
-  author?: string;
-  timestamp?: string;
+  source: SparqlTerm;
+  predicate: SparqlTerm;
+  target: SparqlTerm;
+  author?: SparqlTerm;
+  timestamp?: SparqlTerm;
 }
 
-/** COUNT(?x) result binding — SPARQL returns counts as string literals. */
+/** COUNT(?x) result binding — SPARQL returns counts as integer literals. */
 export interface CountBinding {
-  count: string;
+  count: SparqlTerm;
 }
 
 /** Sum a SPARQL COUNT(?x) result down to a plain number (returns 0 on empty). */
 export function parseSparqlCount(result: CountBinding[] | undefined | null): number {
   if (!result || result.length === 0) return 0;
-  const raw = result[0].count;
-  const n = parseInt(raw, 10);
+  const n = parseInt(termText(result[0].count), 10);
   return Number.isNaN(n) ? 0 : n;
+}
+
+/** The text of a term: its lexical value, `''` for an unbound variable or a triple term. */
+function termText(term: SparqlTerm | undefined | null): string {
+  return term && term.type !== 'triple' ? term.value : '';
 }
 
 /**
@@ -72,8 +84,9 @@ export function parseSparqlCount(result: CountBinding[] | undefined | null): num
  * Non-envelope JSON objects (`literal:json:` payloads that are not signed
  * envelopes) are JSON-stringified for display.
  */
-export function parseLit(val: string | undefined | null): string {
-  if (val === undefined || val === null || val === '') return '';
+export function parseLit(term: SparqlTerm | undefined | null): string {
+  const val = termText(term);
+  if (val === '') return '';
 
   // Fast-path 1: `literal:*` URLs from properties written through the built-in
   // `literal` language.  On Channel V typed-XSD-literal properties, these
@@ -116,15 +129,14 @@ export function parseLit(val: string | undefined | null): string {
 }
 
 /** Decode a `Literal`-encoded binding to a number. Returns 0 on empty/invalid input. */
-export function parseLitNumber(val: string | undefined | null): number {
-  if (val === undefined || val === null || val === '') return 0;
-  const decoded = parseLit(val);
+export function parseLitNumber(term: SparqlTerm | undefined | null): number {
+  const decoded = parseLit(term);
+  if (decoded === '') return 0;
   const n = Number(decoded);
   return Number.isNaN(n) ? 0 : n;
 }
 
 /** Decode a `Literal`-encoded binding to a boolean. Returns false on empty input. */
-export function parseLitBoolean(val: string | undefined | null): boolean {
-  if (val === undefined || val === null || val === '') return false;
-  return parseLit(val) === 'true';
+export function parseLitBoolean(term: SparqlTerm | undefined | null): boolean {
+  return parseLit(term) === 'true';
 }

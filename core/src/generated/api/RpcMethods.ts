@@ -141,7 +141,6 @@ import type { PerspectiveAddLinkParams } from "./PerspectiveAddLinkParams";
 import type { PerspectiveAddLinksParams } from "./PerspectiveAddLinksParams";
 import type { PerspectiveCommitBatchParams } from "./PerspectiveCommitBatchParams";
 import type { PerspectiveDiscardBatchParams } from "./PerspectiveDiscardBatchParams";
-import type { PerspectiveEvaluateGettersParams } from "./PerspectiveEvaluateGettersParams";
 import type { PerspectiveExpression } from "./PerspectiveExpression";
 import type { PerspectiveFlowFiredParams } from "./PerspectiveFlowFiredParams";
 import type { PerspectiveFlowProposalParams } from "./PerspectiveFlowProposalParams";
@@ -410,7 +409,6 @@ export interface RpcMethods {
   "perspective.createBatch": { params: PerspectiveUuidParams; result: string };
   "perspective.discardBatch": { params: PerspectiveDiscardBatchParams; result: boolean };
   "perspective.disposeQuery": { params: PerspectiveSubscriptionParams; result: boolean };
-  "perspective.evaluateGetters": { params: PerspectiveEvaluateGettersParams; result: string };
   "perspective.flowFired": { params: PerspectiveFlowFiredParams; result: Array<FlowFiredEntry> };
   "perspective.flowStates": { params: PerspectiveFlowStatesParams; result: Array<FlowStateEntry> };
   "perspective.flowValidOutputs": { params: PerspectiveFlowValidOutputsParams; result: Array<ValidOutput> };
@@ -582,7 +580,6 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "neighbourhood.otherAgents",
   "neighbourhood.ownOnlineStatus",
   "perspective.all",
-  "perspective.evaluateGetters",
   "perspective.flowFired",
   "perspective.flowStates",
   "perspective.flowValidOutputs",

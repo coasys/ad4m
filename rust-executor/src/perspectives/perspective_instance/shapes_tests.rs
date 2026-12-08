@@ -1274,7 +1274,12 @@ async fn two_classes_of_one_name_coexist_by_iri() {
     }
     let read: serde_json::Value = serde_json::from_str(
         &perspective
-            .model_query("p://Project", r#"{"include": {"tasks": true}}"#)
+            .model_query(
+                "p://Project",
+                &crate::perspectives::model_query::test_helpers::wire(
+                    r#"{"include": {"tasks": true}}"#,
+                ),
+            )
             .await
             .unwrap(),
     )

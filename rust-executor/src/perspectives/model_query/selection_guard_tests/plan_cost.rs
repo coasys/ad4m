@@ -5,14 +5,14 @@
 //! `proofValid`, matches far more than the kind asked for. Oxigraph plans by how
 //! many terms a pattern binds, with no statistics, and in one query holding the
 //! membership check, the predicate list and the guard it started from those and
-//! joined the ids last. The plan now asks for the ids first and binds the rest
-//! as variables (see `annotation_is`, `predicate_in_filter`, `ids_query_of`).
+//! joined the ids last. The compiled query selects the ids in a sub-select of
+//! their own and reads their links from there.
 
 use super::{add, signed};
 use crate::agent::signatures::TestSigner;
-use crate::perspectives::model_query::test_helpers::execute_model_query_from_json;
+use crate::perspectives::model_query::test_helpers::read_from_json;
 use crate::perspectives::model_query::types::ModelQueryInput;
-use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use crate::perspectives::sparql_store::SparqlStore;
 use serde_json::{json, Value};
 
 const TASK_SHAPE_JSON: &str = r#"{
@@ -73,7 +73,7 @@ fn seeded(tasks: u32, notes: u32) -> SparqlStore {
 
 async fn tasks(store: &SparqlStore, query: Value) -> Vec<Value> {
     let query: ModelQueryInput = serde_json::from_value(query).unwrap();
-    execute_model_query_from_json(store, "Task", &query, TASK_SHAPE_JSON)
+    read_from_json(store, "Task", &query, TASK_SHAPE_JSON)
         .await
         .unwrap()
         .instances
@@ -84,8 +84,8 @@ async fn a_kind_read_returns_its_own_records_beside_kinds_sharing_its_predicates
     let store = seeded(40, 120);
     for query in [
         json!({}),
-        json!({ "order": { "createdAt": "ASC" } }),
-        json!({ "order": { "createdAt": "ASC" }, "limit": 10 }),
+        json!({ "order": [["createdAt", "ASC"]] }),
+        json!({ "order": [["createdAt", "ASC"]], "limit": 10 }),
         json!({ "where": { "status": "todo" } }),
     ] {
         let got = tasks(&store, query.clone()).await;
@@ -117,7 +117,7 @@ async fn plan_cost_by_read() {
         ("unpaged", json!({}), 1500),
         (
             "createdAt page",
-            json!({ "order": { "createdAt": "ASC" }, "limit": 50 }),
+            json!({ "order": [["createdAt", "ASC"]], "limit": 50 }),
             50,
         ),
         (
@@ -131,30 +131,6 @@ async fn plan_cost_by_read() {
         })
         .await;
     }
-
-    // The id phase a union reads per class: every id, ordered by `createdAt`.
-    let (resolver, shape) =
-        crate::perspectives::model_query::test_helpers::StaticShapeResolver::from_json(
-            "Task",
-            TASK_SHAPE_JSON,
-        )
-        .unwrap();
-    let all = ModelQueryInput::default();
-    measure(&store, "createdAt ids", 1500, || async {
-        crate::perspectives::model_query::query::select_ids(
-            &EvalStop::none(),
-            &store,
-            &shape,
-            &all,
-            &resolver,
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .len()
-    })
-    .await;
 }
 
 /// Runs `read` seven times, checks it returns `rows` rows, and prints the store queries of the
@@ -236,11 +212,11 @@ async fn a_literal_target_is_not_read_as_the_node_its_text_names() {
     let scope = json!({ "id": "pc://parent", "predicate": "pc://child" });
     for query in [
         json!({ "parent": scope }),
-        json!({ "parent": scope, "order": { "createdAt": "ASC" }, "limit": 10 }),
-        json!({ "parent": scope, "order": { "title": "ASC" }, "limit": 10 }),
+        json!({ "parent": scope, "order": [["createdAt", "ASC"]], "limit": 10 }),
+        json!({ "parent": scope, "order": [["title", "ASC"]], "limit": 10 }),
     ] {
         let input: ModelQueryInput = serde_json::from_value(query.clone()).unwrap();
-        let got = execute_model_query_from_json(&store, "Item", &input, ITEM_SHAPE_JSON)
+        let got = read_from_json(&store, "Item", &input, ITEM_SHAPE_JSON)
             .await
             .unwrap()
             .instances;
@@ -260,7 +236,7 @@ async fn the_count_does_not_include_a_literal_target() {
         json!({ "parent": scope, "count": true, "limit": 1 }),
     ] {
         let input: ModelQueryInput = serde_json::from_value(query.clone()).unwrap();
-        let got = execute_model_query_from_json(&store, "Item", &input, ITEM_SHAPE_JSON)
+        let got = read_from_json(&store, "Item", &input, ITEM_SHAPE_JSON)
             .await
             .unwrap();
         assert_eq!(got.total_count, Some(1), "{query}");
@@ -283,10 +259,10 @@ async fn a_record_whose_id_holds_a_space_is_read_with_its_fields() {
     let scope = json!({ "id": "pc://parent", "predicate": "pc://child" });
     for query in [
         json!({ "parent": scope }),
-        json!({ "parent": scope, "order": { "createdAt": "ASC" }, "limit": 10 }),
+        json!({ "parent": scope, "order": [["createdAt", "ASC"]], "limit": 10 }),
     ] {
         let input: ModelQueryInput = serde_json::from_value(query.clone()).unwrap();
-        let got = execute_model_query_from_json(&store, "Item", &input, ITEM_SHAPE_JSON)
+        let got = read_from_json(&store, "Item", &input, ITEM_SHAPE_JSON)
             .await
             .unwrap()
             .instances;
@@ -296,11 +272,11 @@ async fn a_record_whose_id_holds_a_space_is_read_with_its_fields() {
     }
 }
 
-/// The same read over two classes, in a union's id phase and with its creation-time order.
+/// The same read over two classes, with and without an order.
 #[tokio::test]
 async fn a_union_does_not_read_a_literal_target_as_the_node_its_text_names() {
+    use crate::perspectives::model_query::test_helpers::read_union_fixture;
     use crate::perspectives::model_query::test_helpers::StaticShapeResolver;
-    use crate::perspectives::model_query::union::execute_union_query;
     let store = parent_with_a_literal_target();
     let (resolver, _) = StaticShapeResolver::from_json("Item", ITEM_SHAPE_JSON).unwrap();
     let note =
@@ -310,15 +286,16 @@ async fn a_union_does_not_read_a_literal_target_as_the_node_its_text_names() {
     let scope = json!({ "id": "pc://parent", "predicate": "pc://child" });
     for query in [
         json!({ "parent": scope }),
-        json!({ "parent": scope, "order": { "createdAt": "ASC" }, "limit": 10 }),
-        json!({ "parent": scope, "order": { "title": "ASC" }, "limit": 10 }),
+        json!({ "parent": scope, "order": [["createdAt", "ASC"]], "limit": 10 }),
+        json!({ "parent": scope, "order": [["title", "ASC"]], "limit": 10 }),
     ] {
         let input: ModelQueryInput = serde_json::from_value(query.clone()).unwrap();
-        let got = execute_union_query(
+        let got = read_union_fixture(
             &store,
             &["Item".to_string(), "Note".to_string()],
             &input,
             &resolver,
+            &Default::default(),
         )
         .await
         .unwrap()
@@ -326,46 +303,6 @@ async fn a_union_does_not_read_a_literal_target_as_the_node_its_text_names() {
         let ids: Vec<&str> = got.iter().filter_map(|i| i["id"].as_str()).collect();
         assert_eq!(ids, ["pc://item"], "{query}: {got:?}");
     }
-}
-
-/// The form of the kind read, pinned: the ids are asked for apart from their links, and the
-/// links are then bound to the ids found, whether the read is unpaged or a union's creation-time
-/// order. The membership check is not repeated beside the links.
-#[test]
-fn a_kind_read_asks_for_its_ids_apart_from_their_links() {
-    use crate::perspectives::model_query::sparql_builder::{
-        build_instance_sparql, created_at_query, ids_query,
-    };
-    use crate::perspectives::model_query::types::InstanceQueryPlan;
-    let (_resolver, shape) =
-        crate::perspectives::model_query::test_helpers::StaticShapeResolver::from_json(
-            "Task",
-            TASK_SHAPE_JSON,
-        )
-        .unwrap();
-    let all = ModelQueryInput::default();
-    let ids = ids_query(&shape, &all, None).expect("a checked kind has an id query");
-    let membership = "GRAPH <ad4m://derived/all>";
-    assert!(ids.contains(membership), "{ids}");
-    assert!(!ids.contains("?predicate"), "no link in the ids: {ids}");
-    assert!(ids.contains("FILTER(isIRI(?source))"), "{ids}");
-
-    let InstanceQueryPlan::TwoPhase {
-        pagination_subquery,
-        ..
-    } = build_instance_sparql(&shape, &all, None, None)
-    else {
-        panic!("an unpaged read of a checked kind is its ids, then their links");
-    };
-    assert_eq!(pagination_subquery, ids);
-
-    let created_at = created_at_query(&shape, &all, None, Some(&["pc://task-00001".to_string()]));
-    assert!(
-        created_at.contains("VALUES ?source { <pc://task-00001> }")
-            && created_at.contains("?source ?predicate ?target")
-            && !created_at.contains(membership),
-        "the links are bound to the ids found, not the membership check: {created_at}"
-    );
 }
 
 /// An optional-only class under a reverse transitive containment walk that reaches a node whose
@@ -387,14 +324,13 @@ async fn a_walk_reaching_a_legacy_id_reads_it_for_a_class_with_no_required_prope
     let query =
         json!({ "parent": { "ids": ["pc://leaf"], "transitive": true, "direction": "in" } });
     let input: ModelQueryInput = serde_json::from_value(query.clone()).unwrap();
-    let mut got: Vec<String> =
-        execute_model_query_from_json(&store, "Item", &input, ITEM_SHAPE_JSON)
-            .await
-            .unwrap()
-            .instances
-            .iter()
-            .filter_map(|i| i["id"].as_str().map(str::to_string))
-            .collect();
+    let mut got: Vec<String> = read_from_json(&store, "Item", &input, ITEM_SHAPE_JSON)
+        .await
+        .unwrap()
+        .instances
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_string))
+        .collect();
     got.sort();
     assert_eq!(got, [legacy, "pc://top"], "{query}");
 }
@@ -423,7 +359,7 @@ async fn a_property_named_like_a_guard_variable_does_not_pin_the_guard() {
     );
     for query in [json!({}), json!({ "linkStatus": "shared" })] {
         let input: ModelQueryInput = serde_json::from_value(query.clone()).unwrap();
-        let got = execute_model_query_from_json(&store, "Odd", &input, SHAPE)
+        let got = read_from_json(&store, "Odd", &input, SHAPE)
             .await
             .unwrap()
             .instances;

@@ -30,13 +30,13 @@ pub enum Classes {
 
 impl Classes {
     /// The `model` member of `perspective.subscribe`.
-    fn live_params(&self, query_json: &str) -> Value {
+    fn live_params(&self, query: Value) -> Value {
         let mut model = Map::new();
         match self {
             Classes::One(name) => model.insert("className".into(), Value::from(name.clone())),
             Classes::Many(names) => model.insert("classNames".into(), Value::from(names.clone())),
         };
-        model.insert("queryJson".into(), Value::from(query_json));
+        model.insert("query".into(), query);
         Value::Object(model)
     }
 
@@ -54,11 +54,11 @@ impl Classes {
 
 /// The options of `perspective.modelQuery` and a model `perspective.subscribe` — the `Query`
 /// type of the TS SDK (`where`, `order`, `limit`, `offset`, `include`,
-/// `count`, plus `properties`, `links`, `parent`, `deepQuery`, `linkStatus`).
-/// `query_json` serialises like TS
-/// `prepareModelQueryParams`: `include` keys starting with `$` become
-/// `projections`, `order` becomes `[[key, direction]]`, and `deepQuery`
-/// defaults to `true`.
+/// `count`, plus `properties`, `links`, `parent`, `linkStatus`).
+/// [`ModelQuery::to_wire`] writes it as the executor's `ModelQueryInput`:
+/// `include` keys starting with `$` become `projections` and `order` becomes
+/// `[[key, direction]]`. The executor refuses a key it does not know, in this
+/// object and in everything nested in it.
 #[derive(Debug, Clone, Default)]
 pub struct ModelQuery {
     pub where_: Option<Value>,
@@ -73,13 +73,12 @@ pub struct ModelQuery {
     pub count: Option<bool>,
     /// Only these properties are hydrated.
     pub properties: Option<Vec<String>>,
-    /// Link-level detail on hydrated instances (`__links`).
-    pub links: Option<Value>,
+    /// Properties, relations or predicates whose links each instance carries
+    /// (`__links`).
+    pub links: Option<Vec<String>>,
     /// A parent scope: `{ id, predicate }`, `{ id }` (containment), or a
     /// traverse object — passed through as TS sends it.
     pub parent: Option<Value>,
-    /// Whether getter properties evaluate (TS default `true`).
-    pub deep_query: Option<bool>,
     /// `shared` or `local` — which links may satisfy the query.
     pub link_status: Option<String>,
 }
@@ -93,9 +92,8 @@ impl ModelQuery {
         }
     }
 
-    /// The `query_json` string sent to `modelQuery` and `subscribe` —
-    /// the `queryInput` of `prepareModelQueryParams`.
-    pub fn query_json(&self) -> String {
+    /// The `query` object sent to `modelQuery` and `subscribe`.
+    pub fn to_wire(&self) -> Value {
         let mut q = Map::new();
         if let Some(parent) = &self.parent {
             q.insert("parent".into(), parent.clone());
@@ -147,16 +145,12 @@ impl ModelQuery {
             q.insert("count".into(), Value::from(count));
         }
         if let Some(links) = &self.links {
-            q.insert("links".into(), links.clone());
+            q.insert("links".into(), Value::from(links.clone()));
         }
-        q.insert(
-            "deepQuery".into(),
-            Value::from(self.deep_query.unwrap_or(true)),
-        );
         if let Some(link_status) = &self.link_status {
             q.insert("linkStatus".into(), Value::from(link_status.clone()));
         }
-        Value::Object(q).to_string()
+        Value::Object(q)
     }
 }
 
@@ -255,7 +249,7 @@ impl Model {
         let mut params = Map::new();
         params.insert("uuid".into(), Value::from(self.uuid.clone()));
         self.classes.insert_into(&mut params);
-        params.insert("query_json".into(), Value::from(query.query_json()));
+        params.insert("query".into(), query.to_wire());
         let result: Value = self
             .ws
             .call("perspective.modelQuery", Value::Object(params))
@@ -300,7 +294,6 @@ impl Model {
         let q = ModelQuery {
             where_: Some(serde_json::json!({ "id": id })),
             limit: Some(1),
-            deep_query: Some(true),
             include,
             ..Default::default()
         };
@@ -322,23 +315,23 @@ impl Model {
         let ws = self.ws.clone();
         let uuid = self.uuid.clone();
         let classes = self.classes.clone();
-        let query_json = query.query_json();
+        let wire = query.to_wire();
 
         let open: crate::subscription::OpenFn = {
             let ws = ws.clone();
             let uuid = uuid.clone();
             let classes = classes.clone();
-            let query_json = query_json.clone();
+            let wire = wire.clone();
             Arc::new(move || {
                 let ws = ws.clone();
                 let uuid = uuid.clone();
                 let classes = classes.clone();
-                let query_json = query_json.clone();
+                let wire = wire.clone();
                 Box::pin(async move {
                     let subscription_id = mint_subscription_id();
                     let mut params = Map::new();
                     params.insert("uuid".into(), Value::from(uuid.clone()));
-                    params.insert("model".into(), classes.live_params(&query_json));
+                    params.insert("model".into(), classes.live_params(wire));
                     params.insert(
                         "subscriptionId".into(),
                         Value::from(subscription_id.clone()),
@@ -2014,10 +2007,13 @@ mod tests {
     }
 
     #[test]
-    fn query_json_serializes_like_prepare_model_query_params() {
+    fn to_wire_writes_the_executor_query_object() {
         let mut include = Map::new();
         include.insert("ingredients".into(), Value::Bool(true));
-        include.insert("$count".into(), json!({"resolveTo": "int"}));
+        include.insert(
+            "$count".into(),
+            json!({"from": "ingredients", "count": true}),
+        );
         let q = ModelQuery {
             where_: Some(json!({"name": "Pasta"})),
             order: Some(vec![("rating".into(), "DESC".into())]),
@@ -2026,40 +2022,27 @@ mod tests {
             include: Some(include),
             count: Some(true),
             properties: Some(vec!["name".into()]),
-            links: Some(json!({"status": "local"})),
+            links: Some(vec!["name".into()]),
             parent: Some(json!({"id": "p1", "predicate": "x://has"})),
             link_status: Some("shared".into()),
-            ..Default::default()
         };
-        let v: Value = serde_json::from_str(&q.query_json()).unwrap();
-        assert_eq!(v["where"], json!({"name": "Pasta"}));
-        assert_eq!(v["order"], json!([["rating", "DESC"]]));
-        assert_eq!(v["limit"], json!(10));
-        assert_eq!(v["offset"], json!(5));
-        assert_eq!(v["count"], json!(true));
-        assert_eq!(v["include"], json!({"ingredients": true}));
-        assert_eq!(v["projections"], json!({"$count": {"resolveTo": "int"}}));
-        assert_eq!(v["properties"], json!(["name"]));
-        assert_eq!(v["links"], json!({"status": "local"}));
-        assert_eq!(v["parent"], json!({"id": "p1", "predicate": "x://has"}));
-        assert_eq!(v["deepQuery"], json!(true));
-        assert_eq!(v["linkStatus"], json!("shared"));
-    }
-
-    #[test]
-    fn query_json_defaults() {
-        let v: Value = serde_json::from_str(&ModelQuery::default().query_json()).unwrap();
-        assert_eq!(v, json!({"deepQuery": true}));
-        // deepQuery: false is honoured, not replaced by the default.
-        let v2: Value = serde_json::from_str(
-            &ModelQuery {
-                deep_query: Some(false),
-                ..Default::default()
-            }
-            .query_json(),
-        )
-        .unwrap();
-        assert_eq!(v2["deepQuery"], json!(false));
+        assert_eq!(
+            q.to_wire(),
+            json!({
+                "where": {"name": "Pasta"},
+                "order": [["rating", "DESC"]],
+                "limit": 10,
+                "offset": 5,
+                "count": true,
+                "include": {"ingredients": true},
+                "projections": {"$count": {"from": "ingredients", "count": true}},
+                "properties": ["name"],
+                "links": ["name"],
+                "parent": {"id": "p1", "predicate": "x://has"},
+                "linkStatus": "shared",
+            })
+        );
+        assert_eq!(ModelQuery::default().to_wire(), json!({}));
     }
 
     #[test]

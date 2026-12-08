@@ -568,7 +568,7 @@ struct SubscribedQuery {
     /// If empty, the subscription is always re-checked (safe fallback for variable predicates).
     predicates: HashSet<String>,
     /// When set, this subscription was registered via `model_subscribe_and_query`.
-    /// On trigger, `execute_model_query` is called instead of re-running raw SPARQL.
+    /// On trigger, the model query runs again instead of raw SPARQL.
     model_query_params: Option<ModelSubscriptionParams>,
     /// Number of updates sent so far; 0 = the subscribe reply. Each update
     /// carries the change from the previous result (see
@@ -649,7 +649,7 @@ struct ModelSubscriptionParams {
     /// classes were resolved at, or `abstract_classes::UNRESOLVED`. See
     /// `refresh_abstract_subscriptions`.
     abstract_read: Option<u64>,
-    query_json: String,
+    query: Arc<super::model_query::ModelQueryInput>,
     /// Which writes re-run it; holds the nodes of `last_result`.
     trigger: subscription_triggers::ModelTrigger,
 }
@@ -1108,7 +1108,7 @@ impl PerspectiveInstance {
     }
 
     /// Borrow a cache-backed `ShapeResolver` for the lifetime of a single
-    /// query.  Used by `execute_model_query` for include recursion.
+    /// query.  A model query loads the classes that its includes reach through it.
     fn shape_resolver(&self) -> PerspectiveShapeResolver<'_> {
         PerspectiveShapeResolver {
             cache: &self.shape_cache,
@@ -3757,10 +3757,9 @@ impl PerspectiveInstance {
     }
 
     /// Execute a SPARQL query against this perspective's Oxigraph store.
-    /// This is the generic `perspective.querySparql` entrypoint — the query
-    /// text is caller-supplied, so it uses `query_arbitrary` rather than
-    /// `query` (no wire-format re-encoding of coincidentally-named
-    /// `?target`/`?t` bindings; see `SparqlStore::query_arbitrary`).
+    /// This is the generic `perspective.querySparql` entrypoint: the query
+    /// text is caller-supplied and each binding of a `SELECT` row is a typed
+    /// term (see `SparqlStore::query_terms`).
     pub fn sparql_query(&self, query: String) -> Result<String, anyhow::Error> {
         self.sparql_query_stopped(&EvalStop::none(), &query)
     }
@@ -3773,7 +3772,7 @@ impl PerspectiveInstance {
         stop: &EvalStop,
         query: &str,
     ) -> Result<String, anyhow::Error> {
-        self.sparql_store.query_arbitrary(stop, query)
+        self.sparql_store.query_terms(stop, query)
     }
 
     /// Resolve each URI to every subject class it is an instance of, most
@@ -3854,7 +3853,7 @@ impl PerspectiveInstance {
     ///
     /// Asking only the most specific class would make a declaration on a less
     /// specific one invisible to the writer while the reader still honoured it:
-    /// [`hydration`](super::model_query::hydration) resolves ordering from
+    /// the rows of a model query (`model_query/rows.rs`) take their ordering from
     /// whatever shape the query came through. The setter would then write no
     /// entries for a read that expects them, and the collection would fall back
     /// to link timestamps — which, now that the diff deliberately preserves
@@ -4146,19 +4145,19 @@ impl PerspectiveInstance {
     pub async fn model_query(
         &self,
         class_name: &str,
-        query_json: &str,
+        query: &super::model_query::ModelQueryInput,
     ) -> Result<String, anyhow::Error> {
         let classes = super::model_query::QueryClasses::One(class_name.to_string());
-        self.model_query_classes(&classes, query_json).await
+        self.model_query_classes(&classes, query).await
     }
 
     /// [`Self::model_query`] over one class or a union of classes (#1238).
     pub async fn model_query_classes(
         &self,
         classes: &super::model_query::QueryClasses,
-        query_json: &str,
+        query: &super::model_query::ModelQueryInput,
     ) -> Result<String, anyhow::Error> {
-        self.model_query_classes_stopped(&EvalStop::none(), classes, query_json)
+        self.model_query_classes_stopped(&EvalStop::none(), classes, query)
             .await
     }
 
@@ -4168,9 +4167,9 @@ impl PerspectiveInstance {
         &self,
         stop: &EvalStop,
         classes: &super::model_query::QueryClasses,
-        query_json: &str,
+        query: &super::model_query::ModelQueryInput,
     ) -> Result<String, anyhow::Error> {
-        self.run_model_query(stop, classes, query_json, MODEL_QUERY_SHAPE_WAIT)
+        self.run_model_query(stop, classes, query, MODEL_QUERY_SHAPE_WAIT)
             .await
     }
 
@@ -4180,26 +4179,25 @@ impl PerspectiveInstance {
     async fn model_query_within(
         &self,
         class_name: &str,
-        query_json: &str,
+        query: &super::model_query::ModelQueryInput,
         shape_wait: Duration,
     ) -> Result<String, anyhow::Error> {
         let classes = super::model_query::QueryClasses::One(class_name.to_string());
-        self.run_model_query(&EvalStop::none(), &classes, query_json, shape_wait)
+        self.run_model_query(&EvalStop::none(), &classes, query, shape_wait)
             .await
     }
 
     /// [`Self::model_query_within`] over one class or a union of classes
-    /// (#1238, [`super::model_query::execute_union_query`]). Every class the
+    /// (#1238, [`super::model_query::read_union`]). Every class the
     /// union names is waited for under the one budget, as an included class is.
     pub(super) async fn model_query_classes_within(
         &self,
         stop: &EvalStop,
         classes: &super::model_query::QueryClasses,
-        query_json: &str,
+        query: &super::model_query::ModelQueryInput,
         shape_wait: Duration,
     ) -> Result<String, anyhow::Error> {
-        let mut query_input: super::model_query::ModelQueryInput = serde_json::from_str(query_json)
-            .map_err(|e| anyhow::anyhow!("Failed to parse model query: {}", e))?;
+        let mut query_input = query.clone();
 
         // `where.producedByFlow` is resolved here, not in the pipeline: it
         // needs the perspective (receipts, flow catalogue) and signature
@@ -4215,7 +4213,7 @@ impl PerspectiveInstance {
         // a class whose SHACL hasn't synced yet. Poll briefly rather than
         // fail immediately. One budget covers the whole query: the classes
         // its includes reach get whatever this wait leaves (see the retry
-        // around `execute_model_query` below).
+        // around the model query below).
         let deadline = Instant::now() + shape_wait;
         // A hard-wired class not stored here has no instances here: the
         // executor registers it before writing the first (`ensure_before_write`
@@ -4260,9 +4258,6 @@ impl PerspectiveInstance {
         // An abstract class (#1435) reads the concrete classes that have its
         // names, each through its view; none of them is an empty result.
         let targets = self.read_targets(classes, &query_input)?;
-        if let Some(edges) = &targets.containment {
-            super::model_query::containment::set_containment(&mut query_input, edges);
-        }
         self.resolve_container_children(stop, classes, &mut query_input)
             .await?;
         let named = classes;
@@ -4337,46 +4332,49 @@ impl PerspectiveInstance {
             }
         }
 
-        // Include recursion resolves each target class through the plain,
-        // non-waiting resolver and fails on the first one not stored. A peer
-        // can hold the queried class's SHACL before an included one's (#909),
-        // so on a miss wait for that class with what is left of the budget
-        // and run the query again. Classes are only ever waited for when a
-        // hydration actually needs them. That holds only while the resolver
-        // call sites that drop a missing shape (`.ok()` / `None`) keep doing
-        // so: dotted `where`/`order` keys in `model_query/query.rs`,
-        // projections, `links.rs` and polymorphic includes. Switch one to `?`
-        // and its `MissingShape` reaches this loop, so that path waits too.
-        // Each class is waited for at most once: a class that
-        // goes missing again after its wait succeeded fails the query rather
-        // than looping. Local-only perspectives fail at once, as before —
-        // `get_shape_or_wait` does not wait there.
+        let abstracts = self.abstract_index()?;
+        let roots: Vec<Arc<super::model_query::ModelShape>> =
+            shapes.iter().map(|(_, shape)| shape.clone()).collect();
+        let edges = targets
+            .containment
+            .as_deref()
+            .map_or(&[][..], |e| e.as_slice());
+        // A class that an include reads may not have synced yet, though the queried one has
+        // (a peer can hold the one SHACL before the other). On a miss, wait for that class with
+        // what is left of the budget and read again. A class is waited for once: one that goes
+        // missing again after its wait fails the query. A local-only perspective fails at once,
+        // as `get_shape_or_wait` does not wait there.
         let mut waited_for: HashSet<String> = HashSet::new();
-        let result = loop {
-            let run = match classes {
+        let mut result = loop {
+            let (store, abstracts) = (&self.sparql_store, Some(abstracts.as_ref()));
+            // A union's rows also say which classes they are of.
+            let read = match classes {
                 super::model_query::QueryClasses::One(_) => {
-                    super::model_query::execute_model_query_stopped(
+                    super::model_query::read_model(
                         stop,
-                        &self.sparql_store,
-                        shapes[0].1.as_ref(),
+                        store,
+                        &roots,
                         &query_input,
                         &resolver,
+                        abstracts,
+                        edges,
                     )
                     .await
                 }
-                super::model_query::QueryClasses::Union(names) => {
-                    super::model_query::execute_union_query_with_views(
+                super::model_query::QueryClasses::Union(_) => {
+                    super::model_query::read_union(
                         stop,
-                        &self.sparql_store,
-                        names,
+                        store,
+                        &shapes,
                         &query_input,
                         &resolver,
-                        &targets.views,
+                        abstracts,
+                        edges,
                     )
                     .await
                 }
             };
-            let err = match run {
+            let err = match read {
                 Ok(result) => break result,
                 Err(err) => err,
             };
@@ -4390,45 +4388,11 @@ impl PerspectiveInstance {
             self.get_shape_or_wait(stop, &missing.class_name, remaining)
                 .await?;
         };
-        let mut result = result;
         self.finish_container_rows(stop, named, &query_input, &mut result)
             .await?;
 
         serde_json::to_string(&result)
             .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e))
-    }
-
-    /// Evaluate property getters for a batch of instances in-process.
-    ///
-    /// Returns a JSON string of `{ instanceId: { prop: value, ... } }`.
-    pub fn evaluate_getters(
-        &self,
-        class_name: &str,
-        instance_ids: &[String],
-        property_names: Option<&[String]>,
-    ) -> Result<String, anyhow::Error> {
-        self.evaluate_getters_stopped(&EvalStop::none(), class_name, instance_ids, property_names)
-    }
-
-    /// [`Self::evaluate_getters`] under `stop`.
-    pub fn evaluate_getters_stopped(
-        &self,
-        stop: &EvalStop,
-        class_name: &str,
-        instance_ids: &[String],
-        property_names: Option<&[String]>,
-    ) -> Result<String, anyhow::Error> {
-        let shape = self.get_shape(class_name)?;
-        let result = super::model_query::evaluate_getters_batch(
-            stop,
-            &self.sparql_store,
-            shape.as_ref(),
-            instance_ids,
-            property_names,
-        )?;
-
-        serde_json::to_string(&result)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize evaluate_getters result: {}", e))
     }
 
     /// Returns what `ad4m://retracted` tombstones did on the way in
@@ -6636,7 +6600,7 @@ impl PerspectiveInstance {
 
     /// Subscribe to model query changes. Builds trigger SPARQL from the model shape,
     /// registers a subscription, and runs the initial model query — all in one call.
-    /// When link changes match the trigger predicates, `execute_model_query` is
+    /// When link changes match the trigger predicates, the model query is
     /// re-run in Rust and the change is pushed to the client as a delta
     /// update. Each call makes a new subscription under `subscription_id`, the
     /// client's (see `open_subscription`).
@@ -6647,7 +6611,7 @@ impl PerspectiveInstance {
         &self,
         stop: &EvalStop,
         classes: super::model_query::QueryClasses,
-        query_json: String,
+        query: super::model_query::ModelQueryInput,
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
@@ -6657,23 +6621,24 @@ impl PerspectiveInstance {
         // installed shapes change. The generation is read first, so a change
         // that lands while resolving is seen.
         let generation = self.shapes_generation();
-        let targets = self.trigger_targets(&classes, &query_json);
+        let targets = self.trigger_targets(&classes, &query);
         // No result yet: `open_subscription` points the trigger at the
         // nodes of the first result when it stores it.
-        let trigger = self.build_model_trigger_for(&targets, &query_json, "");
+        let trigger = self.build_model_trigger_for(&targets, &query, "");
         let abstract_read = Self::abstract_read(&targets, generation);
+        let query = Arc::new(query);
 
         let subscribed_query = SubscribedQuery {
             // Model subscriptions re-run through `trigger`, never through
             // this text or a predicate set; the JSON is kept so the memory
             // estimate still sees the query.
-            query: query_json.clone(),
+            query: serde_json::to_string(query.as_ref())?,
             last_result: String::new(),
             predicates: HashSet::new(),
             model_query_params: Some(ModelSubscriptionParams {
                 classes: classes.clone(),
                 abstract_read,
-                query_json: query_json.clone(),
+                query: query.clone(),
                 trigger,
             }),
             revision: 0,
@@ -6681,8 +6646,7 @@ impl PerspectiveInstance {
             subscriber,
             viewer: self.viewer().map(str::to_string),
         };
-        let first_result =
-            self.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
+        let first_result = self.run_model_query(stop, &classes, &query, MODEL_QUERY_SHAPE_WAIT);
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
@@ -6854,7 +6818,7 @@ impl PerspectiveInstance {
                         .run_model_query(
                             &EvalStop::none(),
                             &params.classes,
-                            &params.query_json,
+                            &params.query,
                             Duration::ZERO,
                         )
                         .await
@@ -12384,7 +12348,11 @@ mod tests {
         }
     }
 
-    const NESTED_INCLUDE_QUERY: &str = r#"{"include":{"tasks":true}}"#;
+    static NESTED_INCLUDE_QUERY: std::sync::LazyLock<
+        crate::perspectives::model_query::ModelQueryInput,
+    > = std::sync::LazyLock::new(|| {
+        crate::perspectives::model_query::test_helpers::wire(r#"{"include":{"tasks":true}}"#)
+    });
 
     /// On a shared perspective, `Task`'s SHACL arriving while the query waits
     /// lets the include hydrate instead of failing the whole query.
@@ -12404,7 +12372,7 @@ mod tests {
                 .expect("add Task");
         };
         let (result, ()) = tokio::join!(
-            perspective.model_query_within("Board", NESTED_INCLUDE_QUERY, Duration::from_secs(10)),
+            perspective.model_query_within("Board", &NESTED_INCLUDE_QUERY, Duration::from_secs(10)),
             late_sync
         );
 
@@ -12429,7 +12397,7 @@ mod tests {
 
         let started = Instant::now();
         let err = perspective
-            .model_query_within("Board", NESTED_INCLUDE_QUERY, budget)
+            .model_query_within("Board", &NESTED_INCLUDE_QUERY, budget)
             .await
             .expect_err("Task's shape never arrives");
         let elapsed = started.elapsed();
@@ -12458,7 +12426,7 @@ mod tests {
 
         let started = Instant::now();
         let err = perspective
-            .model_query_within("Board", NESTED_INCLUDE_QUERY, budget)
+            .model_query_within("Board", &NESTED_INCLUDE_QUERY, budget)
             .await
             .expect_err("Task is not registered");
         let elapsed = started.elapsed();
@@ -12486,7 +12454,13 @@ mod tests {
         ]
     }"#;
 
-    const TWO_LEVEL_INCLUDE_QUERY: &str = r#"{"include":{"tasks":{"include":{"comments":true}}}}"#;
+    static TWO_LEVEL_INCLUDE_QUERY: std::sync::LazyLock<
+        crate::perspectives::model_query::ModelQueryInput,
+    > = std::sync::LazyLock::new(|| {
+        crate::perspectives::model_query::test_helpers::wire(
+            r#"{"include":{"tasks":{"include":{"comments":true}}}}"#,
+        )
+    });
 
     /// Budget for the shared-budget tests. A class that lands late does so
     /// at 0.6 × this, so one shared budget ends at 1.0 × and a fresh one
@@ -12541,7 +12515,7 @@ mod tests {
         };
         let started = Instant::now();
         let (result, ()) = tokio::join!(
-            perspective.model_query_within("Board", TWO_LEVEL_INCLUDE_QUERY, SHARED_BUDGET),
+            perspective.model_query_within("Board", &TWO_LEVEL_INCLUDE_QUERY, SHARED_BUDGET),
             late_task
         );
         let elapsed = started.elapsed();
@@ -12575,7 +12549,7 @@ mod tests {
         };
         let started = Instant::now();
         let (result, ()) = tokio::join!(
-            perspective.model_query_within("Board", NESTED_INCLUDE_QUERY, SHARED_BUDGET),
+            perspective.model_query_within("Board", &NESTED_INCLUDE_QUERY, SHARED_BUDGET),
             late_board
         );
         let elapsed = started.elapsed();
@@ -12604,7 +12578,7 @@ mod tests {
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 "Board".into(),
-                NESTED_INCLUDE_QUERY.into(),
+                NESTED_INCLUDE_QUERY.clone(),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
@@ -12890,12 +12864,12 @@ mod tests {
             perspective.sparql_store.add_link(&link).expect("add link");
         }
 
-        let query_json = format!(
-            r#"{{"where":{{"id":"{}"}},"limit":1,"deepQuery":true}}"#,
-            board
-        );
+        let query_json = format!(r#"{{"where":{{"id":"{}"}},"limit":1}}"#, board);
         let result_json = perspective
-            .model_query("TaskBoard", &query_json)
+            .model_query(
+                "TaskBoard",
+                &crate::perspectives::model_query::test_helpers::wire(&query_json),
+            )
             .await
             .expect("model_query");
         let result: serde_json::Value = serde_json::from_str(&result_json).expect("parse result");
@@ -12980,12 +12954,12 @@ mod tests {
             perspective.sparql_store.add_link(&link).expect("add_link");
         }
 
-        let query_json = format!(
-            r#"{{"where":{{"id":"{}"}},"limit":1,"deepQuery":true}}"#,
-            post_root
-        );
+        let query_json = format!(r#"{{"where":{{"id":"{}"}},"limit":1}}"#, post_root);
         let result_json = perspective
-            .model_query("BlogPost", &query_json)
+            .model_query(
+                "BlogPost",
+                &crate::perspectives::model_query::test_helpers::wire(&query_json),
+            )
             .await
             .expect("model_query");
         let result: serde_json::Value = serde_json::from_str(&result_json).expect("parse result");
@@ -13049,7 +13023,7 @@ mod tests {
 
         // First query warms the cache (load_shape fires once).
         let result_json = perspective
-            .model_query("Recipe", "{}")
+            .model_query("Recipe", &Default::default())
             .await
             .expect("first query");
         assert!(result_json.contains("\"instances\""));

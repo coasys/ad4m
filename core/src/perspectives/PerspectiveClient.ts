@@ -16,7 +16,7 @@ import type { Live } from "../mirror/Mirror";
 import { LinkStatus, PerspectiveProxy } from './PerspectiveProxy';
 import { AIClient } from "../ai/AIClient";
 import { LiveSubscription, type LiveOptions, type LiveQuery, type QueryLagged, type QueryUpdate, type Subscribed } from "./LiveQuery";
-import type { TranscriptTurn } from "../generated/api";
+import type { ModelQueryInput, TranscriptTurn } from "../generated/api";
 import type { AgentMessage } from "../generated/api/AgentMessage";
 import type { AgentReply } from "../generated/api/AgentReply";
 import type { PerspectiveQueryLinksParams } from "../generated/api/PerspectiveQueryLinksParams";
@@ -41,13 +41,14 @@ function classParams(className: string | string[]): { class_name: string } | { c
     return Array.isArray(className) ? { class_names: className } : { class_name: className }
 }
 
-type LiveQueryText = { sparql: string } | { className: string | string[], queryJson: string }
+/** What a live query asks: SPARQL text, or a model query over one class or several. */
+type LiveQuestion = { sparql: string } | { className: string | string[], query: ModelQueryInput }
 
 /** What a live query sends to open, besides the perspective and the subscription id: its key's params. */
-function subscribeWire(query: LiveQueryText) {
-    return 'sparql' in query
-        ? { sparql: query.sparql }
-        : { model: { ...(Array.isArray(query.className) ? { classNames: query.className } : { className: query.className }), queryJson: query.queryJson } }
+function subscribeWire(question: LiveQuestion) {
+    return 'sparql' in question
+        ? { sparql: question.sparql }
+        : { model: { ...(Array.isArray(question.className) ? { classNames: question.className } : { className: question.className }), query: question.query } }
 }
 
 /** A new live query's id (a UUID v4). The client mints it, so it can end the
@@ -183,7 +184,7 @@ export class PerspectiveClient {
      * with its own `project` (see `LiveView`); a `project` that throws fails the handle's
      * `first` before it had data, and keeps the handle's old data after.
      */
-    liveQuery<T>(uuid: string, query: LiveQueryText, project: (raw: any) => T, options: LiveOptions = {}): LiveQuery<T> {
+    liveQuery<T>(uuid: string, query: LiveQuestion, project: (raw: any) => T, options: LiveOptions = {}): LiveQuery<T> {
         return this.#apiClient.mirror.live<T>({
             perspective: uuid,
             method: 'perspective.subscribe',
@@ -198,12 +199,12 @@ export class PerspectiveClient {
     }
 
     /**
-     * The result of an open live query with this text, while it is ready and live: what a
+     * The result of an open live query that asks this, while it is ready and live: what a
      * one-shot read of the same question answers, so it needs no request (a call whose signal
      * is already aborted takes no answer: it goes to the RPC, which rejects it). The one-shot's
-     * params are the live query's: a one-shot with another `queryJson` is no match.
+     * params are the live query's: a one-shot with another model query is no match.
      */
-    #liveAnswer(uuid: string, query: LiveQueryText): { result: any } | undefined {
+    #liveAnswer(uuid: string, query: LiveQuestion): { result: any } | undefined {
         return this.#apiClient.mirror.liveResult({
             perspective: uuid, method: 'perspective.subscribe', params: subscribeWire(query),
         })
@@ -214,7 +215,7 @@ export class PerspectiveClient {
      *  `options.signal` cancels the call, and the executor stops computing the first result. */
     async subscribe(
         uuid: string,
-        query: LiveQueryText,
+        query: LiveQuestion,
         options?: CallOptions,
     ): Promise<Subscribed> {
         const subscriptionId = mintSubscriptionId()
@@ -259,10 +260,10 @@ export class PerspectiveClient {
     }
 
     /** `className` may name several classes: one query over their union (#1238). */
-    async modelQuery(uuid: string, className: string | string[], queryJson: string, options?: CallOptions): Promise<any> {
-        const live = options?.signal?.aborted ? undefined : this.#liveAnswer(uuid, { className, queryJson })
+    async modelQuery(uuid: string, className: string | string[], query: ModelQueryInput, options?: CallOptions): Promise<any> {
+        const live = options?.signal?.aborted ? undefined : this.#liveAnswer(uuid, { className, query })
         if (live) return live.result
-        const params = { uuid, ...classParams(className), query_json: queryJson }
+        const params = { uuid, ...classParams(className), query }
         if (options) return JSON.parse(await this.#apiClient.call('perspective.modelQuery', params, options))
         return JSON.parse(await this.#apiClient.mirror.oneShot({
             perspective: uuid,
@@ -276,23 +277,6 @@ export class PerspectiveClient {
         return await this.#apiClient.call(
             'perspective.subjectClassesOf', { uuid, uris }
         )
-    }
-
-    async evaluateGetters(
-        uuid: string,
-        className: string,
-        instanceIds: string[],
-        propertyNames?: string[],
-    ): Promise<Record<string, Record<string, any>>> {
-        const resultJson = await this.#apiClient.call(
-            'perspective.evaluateGetters', {
-                uuid,
-                class_name: className,
-                instance_ids: instanceIds,
-                ...(propertyNames && { property_names: propertyNames }),
-            }
-        )
-        return JSON.parse(resultJson)
     }
 
     async add(name: string): Promise<PerspectiveProxy> {

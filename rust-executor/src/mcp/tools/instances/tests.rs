@@ -229,6 +229,55 @@ async fn describe_perspective_reports_schema_as_data() {
 
     assert!(desc["flows"].as_array().unwrap().is_empty());
     assert!(desc["usage"].as_str().unwrap().contains("instance_create"));
+    assert_eq!(
+        desc["prefixes"]["rdf"],
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    );
+    assert_eq!(
+        desc["prefixes"].as_object().unwrap().len(),
+        crate::types::prefixes::PREFIXES.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sparql_query_reads_typed_terms_and_refuses_updates() {
+    let (handler, uuid, _guard) = setup(false).await;
+    let run = |query: &str| {
+        handler.sparql_query(Parameters(SparqlQueryParams {
+            perspective_id: uuid.clone(),
+            query: query.to_string(),
+        }))
+    };
+    // `rdf:` is declared for the caller.
+    let select = "SELECT ?class WHERE { ?class rdf:type <ad4m://SubjectClass> } ORDER BY ?class";
+    let before = parse(&run(select).await);
+    assert!(
+        before
+            .as_array()
+            .expect("rows")
+            .contains(&json!({"class": {"type": "uri", "value": "flux://Channel"}})),
+        "{before}"
+    );
+
+    for update in [
+        "INSERT DATA { <app://s> <app://p> <app://o> }",
+        "DELETE WHERE { ?s ?p ?o }",
+        "DROP ALL",
+    ] {
+        let refused = parse(&run(update).await);
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("read-only"),
+            "{update}: {refused}"
+        );
+    }
+    assert_eq!(parse(&run(select).await), before, "nothing changed");
+    assert_eq!(
+        parse(&run("ASK { <app://s> <app://p> <app://o> }").await),
+        json!(false)
+    );
 }
 
 /// A class whose state is per-replica: `local: true` declared on the property
@@ -3077,13 +3126,14 @@ async fn mention_rows_of(
 ) -> MentionRows {
     use crate::mcp::tools::subscriptions::{build_mention_query, build_mentioning_query};
     use crate::perspectives::model_query::builtin_classes::{MENTIONING_URI, TEXT_CONTENT_URI};
+    use crate::perspectives::model_query::ModelQueryInput;
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-    let rows = |class: &'static str, query: serde_json::Value| async move {
+    let rows = |class: &'static str, query: ModelQueryInput| async move {
         let found = parse(
             &perspective
-                .model_query(class, &query.to_string())
+                .model_query(class, &query)
                 .await
-                .unwrap_or_else(|e| panic!("{class} {query}: {e}")),
+                .unwrap_or_else(|e| panic!("{class} {query:?}: {e}")),
         );
         found["instances"]
             .as_array()
@@ -3316,7 +3366,10 @@ async fn a_class_without_a_mention_relation_is_no_mentioning() {
         async move {
             parse(
                 &perspective
-                    .model_query(MENTIONING_URI, &q.to_string())
+                    .model_query(
+                        MENTIONING_URI,
+                        &crate::perspectives::model_query::test_helpers::wire(q.to_string()),
+                    )
                     .await
                     .unwrap_or_else(|e| panic!("{q}: {e}")),
             )

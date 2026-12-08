@@ -55,7 +55,9 @@ pub use write::{
 use crate::agent::AgentContext;
 use crate::mcp::shacl;
 use crate::perspectives::model_query::is_safe_iri_target;
-use crate::perspectives::model_query::types::{ModelShape, ShapeProperty, ShapeRelation};
+use crate::perspectives::model_query::types::{
+    ModelQueryInput, ModelShape, ShapeProperty, ShapeRelation,
+};
 use crate::perspectives::model_query::utils::parse_literal_value;
 use crate::perspectives::perspective_instance::{
     PerspectiveInstance, ShapeSummary, Staged, SubjectClassOption,
@@ -63,7 +65,7 @@ use crate::perspectives::perspective_instance::{
 use crate::perspectives::sparql_store::EvalStop;
 use crate::types::{LinkExpression, LinkQuery};
 use crate::utils::{normalize_legacy_literal, other_literal_spelling};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -408,13 +410,13 @@ pub(crate) async fn run_model_query_stopped(
     stop: &EvalStop,
     perspective: &PerspectiveInstance,
     class_name: &str,
-    query: &Value,
+    query: &ModelQueryInput,
 ) -> Result<(Vec<Value>, usize), String> {
     let raw = perspective
         .model_query_classes_stopped(
             stop,
             &crate::perspectives::model_query::QueryClasses::One(class_name.to_string()),
-            &query.to_string(),
+            query,
         )
         .await
         .map_err(|e| format!("{e:#}"))?;
@@ -473,7 +475,10 @@ async fn find_instance(
     base_uri: &str,
 ) -> Result<Option<(String, Value)>, String> {
     let lookup = |uri: String| async move {
-        let query = json!({ "where": { "id": uri.clone() }, "limit": 1 });
+        let query = ModelQueryInput {
+            limit: Some(1),
+            ..ModelQueryInput::having("id", &uri)
+        };
         let (instances, _) = run_model_query_stopped(stop, perspective, class_name, &query).await?;
         Ok::<Option<(String, Value)>, String>(instances.into_iter().next().map(|i| (uri, i)))
     };

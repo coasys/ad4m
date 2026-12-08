@@ -30,6 +30,6 @@ A class with no flag value and no required property has no rule. A model query f
 - [perspectives/perspective_instance/abstract_classes.rs](../../../rust-executor/src/perspectives/perspective_instance/abstract_classes.rs): `refresh_type_index`, which gives the store the rules; `clear_shape_cache` calls it.
 - [perspectives/mod.rs](../../../rust-executor/src/perspectives/mod.rs): `initialize_from_db`, which calls it at start-up.
 - [perspectives/scope_index/](../../../rust-executor/src/perspectives/scope_index): the lists and records the same transaction keeps.
-- [model_query/sparql_builder.rs](../../../rust-executor/src/perspectives/model_query/sparql_builder.rs): `class_member`, `unindexed_member`.
+- [model_query/compile/links.rs](../../../rust-executor/src/perspectives/model_query/compile/links.rs): `member`, the membership pattern of each kind of class ([read_shape.rs](../../../rust-executor/src/perspectives/model_query/read_shape.rs): `Membership`).
 
 </details>

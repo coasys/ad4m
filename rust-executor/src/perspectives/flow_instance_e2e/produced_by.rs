@@ -1,4 +1,5 @@
 use super::*;
+use crate::perspectives::model_query::test_helpers::wire;
 
 // ---------------------------------------------------------------------------
 // producedByFlow: valid outputs of a completed run (produced.rs)
@@ -51,7 +52,7 @@ async fn ids_of_class(
     query["count"] = serde_json::json!(true);
     let json = f
         .perspective
-        .model_query(class, &query.to_string())
+        .model_query(class, &wire(query.to_string()))
         .await
         .expect("model_query");
     let result: serde_json::Value = serde_json::from_str(&json).expect("result parses");
@@ -528,7 +529,7 @@ async fn the_page_is_cut_after_the_filter_so_limit_counts_only_valid_outputs() {
     // pair — so a filter applied to that page would leave nothing.
     let (ids, _) = tasks_produced_by(
         &f,
-        serde_json::json!({ "order": { "title": "DESC" }, "limit": 2 }),
+        serde_json::json!({ "order": [["title", "DESC"]], "limit": 2 }),
     )
     .await;
     assert_eq!(
@@ -541,7 +542,7 @@ async fn the_page_is_cut_after_the_filter_so_limit_counts_only_valid_outputs() {
         &f,
         serde_json::json!({
             "where": { "producedByFlow": { "flow": f.flow_uri } },
-            "order": { "title": "DESC" },
+            "order": [["title", "DESC"]],
             "limit": 2,
         }),
     )
@@ -560,7 +561,7 @@ async fn the_page_is_cut_after_the_filter_so_limit_counts_only_valid_outputs() {
         &f,
         serde_json::json!({
             "where": { "producedByFlow": { "flow": f.flow_uri } },
-            "order": { "title": "DESC" },
+            "order": [["title", "DESC"]],
             "limit": 1,
         }),
     )
@@ -750,7 +751,7 @@ async fn an_unknown_flow_is_an_error_not_an_empty_answer() {
     let query = serde_json::json!({ "where": { "producedByFlow": { "flow": UNKNOWN } } });
     assert!(
         f.perspective
-            .model_query("ns://Task", &query.to_string())
+            .model_query("ns://Task", &wire(query.to_string()))
             .await
             .is_err(),
         "the model-query filter surfaces the same error"

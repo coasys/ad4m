@@ -260,9 +260,12 @@ impl PerspectiveInstance {
     /// classes are watched as named and marked `unresolved`, so the next pass
     /// resolves them again: a transient store error must not leave it
     /// watching predicates no class writes.
-    pub(super) fn trigger_targets(&self, classes: &QueryClasses, query_json: &str) -> ReadTargets {
-        let query: ModelQueryInput = serde_json::from_str(query_json).unwrap_or_default();
-        self.read_targets(classes, &query).unwrap_or_else(|e| {
+    pub(super) fn trigger_targets(
+        &self,
+        classes: &QueryClasses,
+        query: &ModelQueryInput,
+    ) -> ReadTargets {
+        self.read_targets(classes, query).unwrap_or_else(|e| {
             log::warn!(
                 "subscription over {:?}: its classes did not resolve, trying again on the \
                  next pass: {e}",
@@ -883,26 +886,24 @@ impl PerspectiveInstance {
     /// unresolved waits for the next pass.
     pub(super) async fn refresh_abstract_subscriptions(&self) -> HashSet<String> {
         let generation = self.shapes_generation();
-        let stale: Vec<(String, QueryClasses, String)> = {
+        let stale: Vec<(String, QueryClasses, Arc<ModelQueryInput>)> = {
             let queries = self.subscribed_queries.lock().await;
             queries
                 .iter()
                 .filter_map(|(id, q)| {
                     let params = q.model_query_params.as_ref()?;
                     match &params.abstract_read {
-                        Some(at) if *at != generation => Some((
-                            id.clone(),
-                            params.classes.clone(),
-                            params.query_json.clone(),
-                        )),
+                        Some(at) if *at != generation => {
+                            Some((id.clone(), params.classes.clone(), params.query.clone()))
+                        }
                         _ => None,
                     }
                 })
                 .collect()
         };
         let mut changed = HashSet::new();
-        for (id, classes, query_json) in stale {
-            let targets = self.trigger_targets(&classes, &query_json);
+        for (id, classes, model_query) in stale {
+            let targets = self.trigger_targets(&classes, &model_query);
             if targets.unresolved {
                 continue;
             }
@@ -912,7 +913,7 @@ impl PerspectiveInstance {
             let Some(query) = queries.get_mut(&id) else {
                 continue;
             };
-            let trigger = self.build_model_trigger_for(&targets, &query_json, &query.last_result);
+            let trigger = self.build_model_trigger_for(&targets, &model_query, &query.last_result);
             let Some(params) = query.model_query_params.as_mut() else {
                 continue;
             };
@@ -928,7 +929,7 @@ impl PerspectiveInstance {
     pub(super) fn build_model_trigger_for(
         &self,
         targets: &ReadTargets,
-        query_json: &str,
+        query: &ModelQueryInput,
         result: &str,
     ) -> super::subscription_triggers::ModelTrigger {
         let base = self.shape_resolver();
@@ -936,7 +937,7 @@ impl PerspectiveInstance {
         self.build_model_trigger_with(
             &resolver,
             targets.classes.names().iter().map(String::as_str),
-            query_json,
+            query,
             result,
             targets.containment.as_deref().map(Vec::as_slice),
         )

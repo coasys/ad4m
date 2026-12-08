@@ -2,8 +2,10 @@
 //!
 //! [`answer`] reads the algebra of a `SELECT` query ([`spargebra`]). Three shapes have an answer
 //! from the scope index ([`crate::perspectives::scope_index`]). The model queries of
-//! [`crate::perspectives::model_query`] have the first and the third; a caller of `querySparql`
-//! can write all of them:
+//! [`crate::perspectives::model_query`] have the first and the third, as sub-selects joined to
+//! the rows of their fields (`sites_of` finds them: in a join or a `UNION`, on the left of a
+//! `LATERAL` or `OPTIONAL`, not on the right, where the left binds them; one page for each
+//! query, any number of counts); a caller of `querySparql` can write all of them at the top:
 //!
 //! - **A page of members of a class**, in the order of their creation time, of the class or of
 //!   the class under one parent (or under several, as one `UNION` of `<parent> <relation> ?m`):
@@ -111,18 +113,146 @@ pub(super) fn answer(
         pattern,
         base_iri: base_iri.clone(),
     };
-    let read = if let Some(page) = Page::of(guard.rules(), &pattern) {
-        read_page(store, stop, &guard, &page, &pattern, &select, &mut run)?
-    } else if let Some(count) = Count::of(guard.rules(), &pattern) {
-        read_count(store, &guard, &count, &pattern, &select, &mut run)?
-    } else {
+    let mut sites = Vec::new();
+    sites_of(guard.rules(), &pattern, &mut sites);
+    let pages = sites
+        .iter()
+        .filter(|s| matches!(s.kind, Kind::Page(_)))
+        .count();
+    let read = if sites.is_empty() || pages > 1 {
         None
+    } else {
+        read_sites(store, stop, &guard, &sites, &pattern, &select, &mut run)?
     };
     #[cfg(test)]
     if read.is_some() {
         ANSWERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     Ok(read)
+}
+
+/// What the index answers in a query.
+enum Kind {
+    Page(Page),
+    Count(Count),
+}
+
+/// A sub-select (or the whole query) the index answers.
+struct Site<'a> {
+    node: &'a GraphPattern,
+    kind: Kind,
+}
+
+/// The sub-selects of `pattern` that are a page or a count. A model query compiled by
+/// [`crate::perspectives::model_query`] holds its page and its total as sub-selects joined to
+/// the rows of the fields. The search enters the patterns that run once whatever the rest binds:
+/// not the right side of a `LATERAL`, nor of an `OPTIONAL`, which run per row of the left.
+fn sites_of<'a>(rules: &TypeRules, pattern: &'a GraphPattern, out: &mut Vec<Site<'a>>) {
+    if let Some(page) = Page::of(rules, pattern) {
+        out.push(Site {
+            node: pattern,
+            kind: Kind::Page(page),
+        });
+        return;
+    }
+    if let Some(count) = Count::of(rules, pattern) {
+        out.push(Site {
+            node: pattern,
+            kind: Kind::Count(count),
+        });
+        return;
+    }
+    match pattern {
+        GraphPattern::Project { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Distinct { inner }
+        | GraphPattern::Reduced { inner }
+        | GraphPattern::Slice { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::Filter { inner, .. }
+        | GraphPattern::Graph { inner, .. } => sites_of(rules, inner, out),
+        GraphPattern::Join { left, right } | GraphPattern::Union { left, right } => {
+            sites_of(rules, left, out);
+            sites_of(rules, right, out);
+        }
+        GraphPattern::Lateral { left, .. } | GraphPattern::LeftJoin { left, .. } => {
+            sites_of(rules, left, out)
+        }
+        _ => {}
+    }
+}
+
+/// `pattern` with each node of `swaps` (by address) replaced. The nodes lie on the paths that
+/// [`sites_of`] enters.
+fn replace(pattern: &GraphPattern, swaps: &[(*const GraphPattern, GraphPattern)]) -> GraphPattern {
+    if let Some((_, with)) = swaps.iter().find(|(at, _)| std::ptr::eq(*at, pattern)) {
+        return with.clone();
+    }
+    let again = |inner: &GraphPattern| Box::new(replace(inner, swaps));
+    match pattern {
+        GraphPattern::Project { inner, variables } => GraphPattern::Project {
+            inner: again(inner),
+            variables: variables.clone(),
+        },
+        GraphPattern::OrderBy { inner, expression } => GraphPattern::OrderBy {
+            inner: again(inner),
+            expression: expression.clone(),
+        },
+        GraphPattern::Distinct { inner } => GraphPattern::Distinct {
+            inner: again(inner),
+        },
+        GraphPattern::Reduced { inner } => GraphPattern::Reduced {
+            inner: again(inner),
+        },
+        GraphPattern::Slice {
+            inner,
+            start,
+            length,
+        } => GraphPattern::Slice {
+            inner: again(inner),
+            start: *start,
+            length: *length,
+        },
+        GraphPattern::Extend {
+            inner,
+            variable,
+            expression,
+        } => GraphPattern::Extend {
+            inner: again(inner),
+            variable: variable.clone(),
+            expression: expression.clone(),
+        },
+        GraphPattern::Filter { expr, inner } => GraphPattern::Filter {
+            expr: expr.clone(),
+            inner: again(inner),
+        },
+        GraphPattern::Graph { name, inner } => GraphPattern::Graph {
+            name: name.clone(),
+            inner: again(inner),
+        },
+        GraphPattern::Join { left, right } => GraphPattern::Join {
+            left: again(left),
+            right: again(right),
+        },
+        GraphPattern::Union { left, right } => GraphPattern::Union {
+            left: again(left),
+            right: again(right),
+        },
+        GraphPattern::Lateral { left, right } => GraphPattern::Lateral {
+            left: again(left),
+            right: right.clone(),
+        },
+        GraphPattern::LeftJoin {
+            left,
+            right,
+            expression,
+        } => GraphPattern::LeftJoin {
+            left: again(left),
+            right: right.clone(),
+            expression: expression.clone(),
+        },
+        other => other.clone(),
+    }
 }
 
 /// A cheap test on the text, so that other queries are not parsed twice: a page has a `LIMIT`,
@@ -758,20 +888,16 @@ fn with_count(pattern: &GraphPattern, aggregate: &Variable, count: usize) -> Gra
     }
 }
 
+/// The candidates of `page` as a `VALUES` joined into its sub-select `node`, and the rows of that
+/// sub-select alone. The window grows until it has a full page or holds every member.
 fn read_page(
-    store: &SparqlStore,
+    reader: &Reader,
     stop: &EvalStop,
-    guard: &Guard,
     page: &Page,
-    pattern: &GraphPattern,
+    node: &GraphPattern,
     select: &dyn Fn(GraphPattern) -> Query,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
-) -> Result<Option<String>, Error> {
-    let Some(reader) = Reader::open(store) else {
-        return Ok(None);
-    };
-    #[cfg(test)]
-    fire(&BEFORE_READS, store);
+) -> Result<Option<(GraphPattern, Rendered)>, Error> {
     let first = page.offset.saturating_add(page.limit);
     let ceiling = first.saturating_add(MAX_SCAN);
     let mut need = first;
@@ -782,18 +908,11 @@ fn read_page(
         let Some(window) = reader.window(&page.targets, page.newest_first, need)? else {
             return Ok(None);
         };
-        let restricted = select(inject(pattern, &values(&page.candidate, &window.names)));
-        let rendered = run(restricted)?;
-        #[cfg(test)]
-        fire(&AFTER_READS, store);
-        // A write during the reads or the query, or rules installed (even ones replaced and
-        // installed again), means the candidates may not be the query's: the plain path runs.
-        if !guard.holds(store)? {
-            return Ok(None);
-        }
+        let restricted = inject(node, &values(&page.candidate, &window.names));
+        let rendered = run(select(restricted.clone()))?;
         // Every other row sorts after the candidates, so a full page is the page of the query.
         if window.complete || rendered.rows >= page.limit {
-            return Ok(Some(rendered.json));
+            return Ok(Some((restricted, rendered)));
         }
         if need >= ceiling {
             return Ok(None);
@@ -802,10 +921,12 @@ fn read_page(
     }
 }
 
-fn read_count(
+/// The sub-selects of `pattern` the index answers, and the pattern with their answers in place.
+fn read_sites(
     store: &SparqlStore,
+    stop: &EvalStop,
     guard: &Guard,
-    count: &Count,
+    sites: &[Site],
     pattern: &GraphPattern,
     select: &dyn Fn(GraphPattern) -> Query,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
@@ -815,14 +936,40 @@ fn read_count(
     };
     #[cfg(test)]
     fire(&BEFORE_READS, store);
-    let Some(total) = reader.count(&count.targets)? else {
-        return Ok(None);
+    let mut swaps: Vec<(*const GraphPattern, GraphPattern)> = Vec::new();
+    // The rows of the one page, when the query is that page alone.
+    let mut alone: Option<Rendered> = None;
+    for site in sites {
+        match &site.kind {
+            Kind::Count(count) => {
+                let Some(total) = reader.count(&count.targets)? else {
+                    return Ok(None);
+                };
+                swaps.push((site.node, with_count(site.node, &count.aggregate, total)));
+            }
+            Kind::Page(page) => {
+                let Some((restricted, rendered)) =
+                    read_page(&reader, stop, page, site.node, select, run)?
+                else {
+                    return Ok(None);
+                };
+                if std::ptr::eq(site.node, pattern) {
+                    alone = Some(rendered);
+                }
+                swaps.push((site.node, restricted));
+            }
+        }
+    }
+    let rendered = match alone {
+        Some(rendered) => rendered,
+        None => run(select(replace(pattern, &swaps)))?,
     };
     #[cfg(test)]
     fire(&AFTER_READS, store);
+    // A write during the reads or the query, or rules installed (even ones replaced and
+    // installed again), means the answers may not be the query's: the plain path runs.
     if !guard.holds(store)? {
         return Ok(None);
     }
-    let query = select(with_count(pattern, &count.aggregate, total));
-    Ok(Some(run(query)?.json))
+    Ok(Some(rendered.json))
 }

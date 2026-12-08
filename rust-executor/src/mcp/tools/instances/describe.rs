@@ -180,6 +180,10 @@ pub(crate) async fn describe_perspective_value(
         "is_neighbourhood": handle.neighbourhood.is_some(),
         "classes": classes,
         "flows": flows,
+        "prefixes": crate::types::prefixes::PREFIXES
+            .iter()
+            .map(|(prefix, iri)| (prefix.to_string(), json!(iri)))
+            .collect::<serde_json::Map<_, _>>(),
         "usage": "Pass a class `name` from `classes` as `class_name` to instance_create / \
                   instance_query / instance_get / instance_update / instance_add_to_collection / \
                   instance_remove_from_collection / instance_remove. instance_transcript \
@@ -188,14 +192,15 @@ pub(crate) async fn describe_perspective_value(
                   are written with instance_add_to_collection / instance_remove_from_collection \
                   using item URIs. Properties are validated against this schema on every \
                   write. For the containment tree of any node (e.g. children of ad4m://self) use \
-                  add_child / get_children.",
+                  add_child / get_children. For a read no instance tool expresses, use \
+                  sparql_query; it knows the short forms listed in `prefixes`.",
     })
 }
 
 impl Ad4mMcpHandler {
     /// Describe the data model of a perspective — the discovery step before any instance_* call.
     #[tool(
-        description = "Describe the data model of a perspective: every registered subject class (model) with its properties (name, type, required, cardinality, hints), its collections, and any flows (state machines). Call this right after list_perspectives / neighbourhood_join_from_url — it returns the schema as data so you can then use the generic instance_create / instance_query / instance_get / instance_update / instance_add_to_collection / instance_remove_from_collection / instance_remove tools with class_name set to one of the returned class names. Property values passed to those tools are validated against this schema. A property may list allowed_values: only those values are accepted on write."
+        description = "Describe the data model of a perspective: every registered subject class (model) with its properties (name, type, required, cardinality, hints), its collections, any flows (state machines), and the prefix table (`prefixes`: the short forms expanded in links, queries and sparql_query). Call this right after list_perspectives / neighbourhood_join_from_url — it returns the schema as data so you can then use the generic instance_create / instance_query / instance_get / instance_update / instance_add_to_collection / instance_remove_from_collection / instance_remove tools with class_name set to one of the returned class names. Property values passed to those tools are validated against this schema. A property may list allowed_values: only those values are accepted on write."
     )]
     pub async fn describe_perspective(
         &self,

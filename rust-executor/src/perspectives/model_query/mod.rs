@@ -3,85 +3,46 @@
 //! This module implements the Rust-side query engine for AD4M's `@Subject`-class
 //! model system.  TypeScript client code declares model classes with decorators
 //! (`@Property`, `@HasMany`, `@Flag`, etc.) that map to RDF triples stored in an
-//! Oxigraph SPARQL 1.2 store.  When a client calls `Model.query(&crate::perspectives::sparql_store::EvalStop::none(),...)`, the
+//! Oxigraph SPARQL 1.2 store.  When a client calls `Model.query(...)`, the
 //! request is serialised as a [`ModelQueryInput`] and executed here.
 //!
 //! # Query pipeline
 //!
-//! [`query::execute_model_query`] orchestrates the full pipeline:
+//! [`read::read_model`] reads one class, [`union::read_union`] several:
 //!
 //! ```text
-//! ┌─────────────┐     ┌──────────────────┐     ┌────────────┐
-//! │  1. Shape    │────▶│  2. SPARQL build  │────▶│  3. Store  │
-//! │  resolution  │     │  (conformance +   │     │  execution │
-//! │  (shape.rs)  │     │   where clauses)  │     │            │
-//! └─────────────┘     │  (sparql_builder)  │     └─────┬──────┘
-//!                      └──────────────────┘           │
-//!                              ┌──────────────────────┘
-//!                              ▼
-//! ┌─────────────┐     ┌──────────────────┐     ┌────────────────┐
-//! │ 4. Hydration │────▶│  5. Filtering &  │────▶│  6. Getters &  │
-//! │  (raw rows → │     │     sorting      │     │    relations   │
-//! │   instances) │     │  (filtering.rs)  │     │  (getters.rs,  │
-//! │ (hydration)  │     └──────────────────┘     │  relations.rs) │
-//! └─────────────┘                               └───────┬────────┘
-//!                                                       │
-//!                              ┌────────────────────────┘
-//!                              ▼
-//!                      ┌──────────────────┐
-//!                      │  7. Projections   │
-//!                      │  (projection.rs)  │
-//!                      └──────────────────┘
+//! ModelQueryInput + ModelShape
+//!   -> lower    the read (ir.rs), over the fields of each shape (read_shape.rs)
+//!   -> compile  one SPARQL query: the page as a sub-select, a LATERAL branch per field, and
+//!               inside the branch of a relation its includes, to any depth
+//!   -> rows     instances, their includes and counts
 //! ```
 //!
-//! 1. **Shape resolution** ([`shape`]) — Load the model's SHACL shape from
-//!    the store, or parse the JSON metadata sent by the TS client.  The shape
-//!    describes properties, predicates, relations, flags, and getters.
+//! [`read`] runs more queries only for what one query cannot give: the total of a full page, a
+//! walk that is bounded at each depth, an include with its own link options, and `links`.
 //!
-//! 2. **SPARQL construction** ([`sparql_builder`]) — Build conformance patterns
-//!    (which triples make an instance "conform" to the model class) and
-//!    where-clause filters.  Supports a two-phase pagination plan for large
-//!    result sets.
-//!
-//! 3. **Store execution** — The generated SPARQL is run against the Oxigraph
-//!    [`SparqlStore`](crate::perspectives::sparql_store::SparqlStore), returning
-//!    `?source ?predicate ?target ?author ?timestamp` rows.
-//!
-//! 4. **Hydration** ([`hydration`]) — Raw SPARQL rows are grouped by `?source`
-//!    (instance ID) and assembled into JSON objects with typed property values
-//!    (using `literal:` URI parsing), collection arrays, timestamps, and author.
-//!
-//! 5. **Filtering & sorting** ([`filtering`]) — Where-clause conditions that
-//!    could not be pushed into SPARQL (e.g. complex `Ops` on getter-computed
-//!    properties) are evaluated in Rust.  Instances are then sorted according
-//!    to the query's `order` specification.
-//!
-//! 6. **Getters & relations** ([`getters`], [`relations`]) — SPARQL getter
-//!    expressions (`ASK` / `SELECT`) defined on properties or relations are
-//!    evaluated in batched `VALUES` queries.  Reverse relations
-//!    (`@BelongsTo`) and recursive eager-loading (`include`) are resolved.
-//!
-//! 7. **Projections** ([`projection`]) — Lightweight aggregations (count or
-//!    list) over relation edges, computed with a single grouped SPARQL per
-//!    projection key.
+//! The store filters, orders and pages. [`late`] does it in Rust only for values that the store
+//! does not hold: those a Language resolves.
 //!
 //! # Sub-modules
 //!
 //! | Module | Responsibility |
 //! |--------|---------------|
-//! | [`types`] | All data structures: query DSL input types, shape metadata, internal query plans |
+//! | [`types`] | The query input types and the shape metadata |
 //! | [`utils`] | SPARQL injection prevention, `literal:` URI parsing, IRI validation |
 //! | [`shape`] | Loading model shapes from the SHACL store or from client-provided JSON |
-//! | [`sparql_builder`] | Generating SPARQL query strings (conformance, where-clauses, pagination) |
-//! | [`hydration`] | Converting raw SPARQL result rows into hydrated JSON instances |
-//! | [`filtering`] | Post-hydration where-clause matching and multi-key sorting |
-//! | [`link_author`] | `where` `author`: nested per link (`{ p: { eq, author } }`), bare per instance, side by side both |
-//! | [`getters`] | Evaluating `ASK`/`SELECT` getter expressions in batched queries |
-//! | [`relations`] | Resolving reverse relations and recursive `include` eager-loading |
-//! | [`projection`] | Computing projection aggregations (counts and filtered lists) |
+//! | [`ir`] | The read: filter, sort, page, includes, counts |
+//! | [`read_shape`] | The fields of a class as the compiler reads them |
+//! | [`lower`] | From the query input to the read; what is refused is refused here |
+//! | [`compile`] | From the read to SPARQL |
+//! | [`rows`] | From the rows of the query to instances |
+//! | [`read`] | The entry point: runs the queries and puts the answers together |
+//! | [`union`] | One query over several classes |
+//! | `own_options` | An include with its own `linkStatus`, read on its own |
+//! | [`late`] | `where`, `order` and the page for values that a Language resolves |
+//! | [`getter_query`] | The SPARQL of a getter, and the predicates a getter reads |
+//! | [`construct`] | A `CONSTRUCT` over the answer of a model query |
 //! | [`links`] | Per-link rows on request (`links` → `__links`), including undeclared predicates |
-//! | [`query`] | Top-level orchestrator that wires the whole pipeline together |
-//! | [`union`] | One query over several classes: per-class rows, one classification, one sort and page over the union |
 //! | [`abstract_classes`] | Abstract classes: the concrete classes one reads, and the views it reads them through |
 //! | [`builtin_classes`] | Built-in abstract classes (`ad4m://TextContent`, `ad4m://Container`), addressed by URI and never stored |
 //! | [`containment`] | Containment through `Container`: the edge set, and the patterns and rows that read it |
@@ -90,14 +51,17 @@ pub(crate) mod abstract_classes;
 pub(crate) mod builtin_classes;
 #[cfg(test)]
 mod collection_provenance_tests;
+pub(crate) mod compile;
 pub(crate) mod construct;
 pub(crate) mod containment;
 #[cfg(test)]
+mod creation_order_tests;
+#[cfg(test)]
 mod current_value_tests;
 mod eval_transform;
-mod filtering;
-mod getters;
-mod hydration;
+mod getter_query;
+#[cfg(test)]
+mod getter_query_tests;
 #[cfg(test)]
 mod id_list_plan_tests;
 #[cfg(test)]
@@ -108,9 +72,10 @@ mod index_measure_tests;
 mod index_membership_tests;
 #[cfg(test)]
 mod integration_tests;
+pub(crate) mod ir;
+mod late;
 #[cfg(test)]
 mod lateral_tests;
-mod link_author;
 #[cfg(test)]
 mod link_author_tests;
 #[cfg(test)]
@@ -118,52 +83,56 @@ mod link_status_relation_tests;
 #[cfg(test)]
 mod link_status_tests;
 mod links;
+pub(crate) mod lower;
+#[cfg(test)]
+mod ordered_compiled_tests;
 #[cfg(test)]
 mod ordered_index_tests;
+mod own_options;
+#[cfg(test)]
+mod own_options_tests;
 #[cfg(test)]
 mod page_before_resolve_tests;
 #[cfg(test)]
 mod polymorphic_default_tests;
-mod projection;
 #[cfg(test)]
 mod proof_valid_tests;
-mod query;
-mod relations;
+pub(crate) mod read;
+pub(crate) mod read_shape;
 #[cfg(test)]
 mod resolve_selection_tests;
 #[cfg(test)]
 mod round_trip_tests;
+pub(crate) mod rows;
+#[cfg(test)]
+mod rows_tests;
 #[cfg(test)]
 mod selection_guard_tests;
 pub(crate) mod shape;
-pub(crate) mod sparql_builder;
 #[cfg(test)]
 pub(crate) mod test_helpers;
-#[cfg(test)]
-mod timestamp_probe_tests;
 pub(crate) mod types;
 mod union;
 pub(crate) mod utils;
+#[cfg(test)]
+pub(super) mod vectors_tests;
 
 pub use construct::{construct_roots, read_roots};
+pub(crate) use getter_query::conformance_predicates;
 /// The per-value condition evaluator, shared with the flow engine so a
 /// `fromRole` rule's `author` condition means the same thing whether it is
 /// applied to a grant row here or to a revocation tombstone there.
-pub(crate) use filtering::matches_condition;
-pub(crate) use getters::conformance_predicates;
-pub use getters::evaluate_getters_batch;
+pub(crate) use late::matches_condition;
 pub(crate) use links::{links_rows, links_trigger_predicates};
-pub use query::{execute_model_query, execute_model_query_stopped};
-pub use relations::resolve_reverse_relations;
-pub(crate) use shape::{load_shape_from_store, MissingShape};
-pub(crate) use sparql_builder::existence_predicates;
+pub use read::read_model;
+pub(crate) use shape::{existence_predicates, load_shape_from_store, MissingShape};
 pub use types::{
-    constrain_ids, take_produced_by_flow, IncludeValue, ModelQueryInput, ModelQueryResult,
-    ModelShape, OrderDirection, ProducedByFlowFilter, ProjectionInput, Scope, ShapeResolver,
-    WhereCondition, WhereOps,
+    constrain_ids, take_produced_by_flow, ContainedScope, IncludeValue, ModelQueryInput,
+    ModelQueryResult, ModelShape, OrderDirection, ProducedByFlowFilter, ProjectionInput, Scope,
+    ShapeResolver, WhereCondition, WhereOps,
 };
 pub(crate) use union::refuse_union_reads;
-pub use union::{execute_union_query, execute_union_query_with_views, QueryClasses};
+pub use union::{read_union, QueryClasses};
 /// Re-export the shared IRI-safety predicate so write-side callers
 /// (e.g. `perspective_instance::resolve_property_value`,
 /// `mcp::tools::create_property_expression`) can gate raw-`NamedNode`

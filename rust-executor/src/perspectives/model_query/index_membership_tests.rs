@@ -1,16 +1,17 @@
 //! Class membership of a read is the type index, and the index is the structural rule.
 //!
 //! A random store (valid, forged, Shared and Local links; concrete and abstract classes) is
-//! read two ways: by the id query the builder emits (a triple on the index) and by an oracle
+//! read two ways: by a model query (membership is a triple on the index) and by an oracle
 //! that applies the structural rule to the links in memory. The two must give the same ids for
 //! every class and both guards. Half way, the classes are registered again with other rules,
 //! and the two must agree again.
 
-use super::sparql_builder::ids_query;
-use super::test_helpers::{flag, prop, shape, signed_link, signed_link_by, StaticShapeResolver};
+use super::test_helpers::{
+    flag, prop, read_fixture, shape, signed_link, signed_link_by, StaticShapeResolver,
+};
 use super::types::{ModelQueryInput, ModelShape};
 use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
-use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use crate::perspectives::sparql_store::SparqlStore;
 use crate::perspectives::subject_classes_of::{class_rules, required_triples};
 use crate::types::{LinkExpression, LinkStatus};
 use std::collections::BTreeSet;
@@ -141,10 +142,13 @@ fn oracle(
     members(shapes.iter().find(|s| s.target_class == class_iri).unwrap())
 }
 
-/// The ids the builder's id query returns for `shape` under `status`: read as the author of the
+/// The ids a model query of `shape` returns under `status`: read as the author of the
 /// links, or, for `Shared`, from the shared store alone.
-fn read(store: &SparqlStore, shape: &ModelShape, status: Option<LinkStatus>) -> BTreeSet<String> {
-    let query: ModelQueryInput = serde_json::from_value(serde_json::json!({})).unwrap();
+async fn read(
+    store: &SparqlStore,
+    shape: &ModelShape,
+    status: Option<LinkStatus>,
+) -> BTreeSet<String> {
     let view = if status == Some(LinkStatus::Shared) {
         store.shared_only()
     } else {
@@ -152,17 +156,18 @@ fn read(store: &SparqlStore, shape: &ModelShape, status: Option<LinkStatus>) -> 
     };
     let query = ModelQueryInput {
         link_status: status,
-        ..query
+        ..Default::default()
     };
-    let sparql = ids_query(shape, &query, None).expect("a class selects by membership");
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_str(&view.query(&EvalStop::none(), &sparql).unwrap()).unwrap();
-    rows.iter()
-        .filter_map(|r| r["source"].as_str().map(str::to_string))
+    read_fixture(&view, shape, &query, &StaticShapeResolver::new())
+        .await
+        .unwrap()
+        .instances
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_string))
         .collect()
 }
 
-fn check(store: &SparqlStore, facts: &[Fact], registered: &[ModelShape], round: &str) {
+async fn check(store: &SparqlStore, facts: &[Fact], registered: &[ModelShape], round: &str) {
     let mut every: Vec<ModelShape> = registered
         .iter()
         .map(|s| shape(&s.target_class, s.properties.clone()))
@@ -171,7 +176,7 @@ fn check(store: &SparqlStore, facts: &[Fact], registered: &[ModelShape], round: 
     for shape in &every {
         for (status, shared_only) in [(None, false), (Some(LinkStatus::Shared), true)] {
             let want = oracle(facts, registered, &shape.target_class, shared_only);
-            let got = read(store, shape, status.clone());
+            let got = read(store, shape, status.clone()).await;
             assert_eq!(
                 got, want,
                 "{round}: class {} under {status:?}",
@@ -233,8 +238,8 @@ fn write(store: &SparqlStore, facts: &mut Vec<Fact>, rng: &mut Rng, tick: &mut u
     }
 }
 
-#[test]
-fn a_read_by_class_equals_the_structural_rule_on_a_random_store() {
+#[tokio::test]
+async fn a_read_by_class_equals_the_structural_rule_on_a_random_store() {
     let store = SparqlStore::new(None).unwrap();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut facts: Vec<Fact> = Vec::new();
@@ -244,7 +249,7 @@ fn a_read_by_class_equals_the_structural_rule_on_a_random_store() {
     let first = shapes(false);
     store.set_type_rules(rules_of(&first)).unwrap();
     write(&store, &mut facts, &mut rng, &mut tick, 300);
-    check(&store, &facts, &first, "after the first registration");
+    check(&store, &facts, &first, "after the first registration").await;
 
     // The classes are registered again with another rule (Post needs text). The index
     // reclassifies every subject; more links follow.
@@ -255,15 +260,16 @@ fn a_read_by_class_equals_the_structural_rule_on_a_random_store() {
         &facts,
         &second,
         "after the classes were registered again",
-    );
+    )
+    .await;
     write(&store, &mut facts, &mut rng, &mut tick, 300);
-    check(&store, &facts, &second, "after more links");
+    check(&store, &facts, &second, "after more links").await;
 }
 
 /// A flag value that is not an absolute IRI (`true` has no scheme) cannot be written as
 /// `<…>` in a query. The index compares stored terms, so such a class has a rule like any other.
-#[test]
-fn a_flag_value_that_is_not_an_iri_selects_through_the_index() {
+#[tokio::test]
+async fn a_flag_value_that_is_not_an_iri_selects_through_the_index() {
     let todo = shape(&class("Todo"), vec![flag("done", "ns://done", "true")]);
     let resolver = StaticShapeResolver::new();
     resolver.register(
@@ -286,7 +292,7 @@ fn a_flag_value_that_is_not_an_iri_selects_through_the_index() {
             .unwrap();
     }
     assert_eq!(
-        read(&store, &todo, None),
+        read(&store, &todo, None).await,
         BTreeSet::from(["ns://s/yes".to_string()])
     );
 }
