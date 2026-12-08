@@ -31,6 +31,7 @@ mod identity;
 mod model_migration;
 mod rekey;
 mod tasks;
+mod unyt_settlements;
 pub use commit_batches::{commit_batches, split_off_commit_batch};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
@@ -38,6 +39,7 @@ pub(crate) use identity::set_operator_record_if_empty_in;
 #[cfg(test)]
 pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
 pub use identity::{JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy};
+pub use unyt_settlements::UnytSettlement;
 
 #[derive(Serialize, Deserialize)]
 struct LinkSchema {
@@ -578,6 +580,11 @@ impl Ad4mDb {
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_sends_proposal_hash ON pending_sends(proposal_action_hash)",
         )?;
+
+        // Unyt settlements (db/unyt_settlements.rs): every mHOT payment this executor
+        // settles, pending until credited — the durable queue and dedup guard for the
+        // one-shot Accept/Receipt signals.
+        unyt_settlements::create_table(&conn)?;
 
         // Compute activity log — one row per billing event
         conn.execute_batch(
@@ -2685,6 +2692,12 @@ impl Ad4mDb {
             serde_json::to_value(pending_sends)?,
         );
 
+        // Export unyt_settlements
+        export_data.insert(
+            "unyt_settlements".to_string(),
+            serde_json::to_value(self.export_unyt_settlements()?)?,
+        );
+
         Ok(serde_json::Value::Object(export_data))
     }
 
@@ -3387,6 +3400,21 @@ impl Ad4mDb {
             }
         }
 
+        // Import unyt_settlements: the dedup guard moves with the data, so a payment
+        // settled on the old executor cannot be settled twice on the new one.
+        if let Some(unyt_settlements) = data.get("unyt_settlements") {
+            if let Ok(rows) =
+                serde_json::from_value::<Vec<serde_json::Value>>(unyt_settlements.clone())
+            {
+                log::debug!("Importing {} unyt_settlements", rows.len());
+                for row in rows {
+                    if let Err(e) = self.import_unyt_settlement(&row) {
+                        log::warn!("Failed to import unyt_settlement: {}", e);
+                    }
+                }
+            }
+        }
+
         Ok(result)
     }
 
@@ -3634,28 +3662,14 @@ impl Ad4mDb {
         Self::require_user_row(rows, email)
     }
 
-    pub fn add_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()> {
-        Self::validate_credit_amount(amount)?;
-        let rows = self.conn.execute(
+    /// Adds credits to the user `email` on `conn`, for
+    /// [`Ad4mDb::settle_incoming_payment`]'s transaction (which validates the amount).
+    fn add_user_credits_on(conn: &Connection, email: &str, amount: f64) -> Ad4mDbResult<()> {
+        let rows = conn.execute(
             "UPDATE users SET remaining_credits = COALESCE(remaining_credits, 0) + ?1 WHERE username = ?2",
             params![amount, email],
         )?;
         Self::require_user_row(rows, email)
-    }
-
-    /// Adds credits to the account that owns the agent `agent_did`; returns the account's email.
-    pub fn add_agent_credits(&self, agent_did: &str, amount: f64) -> Ad4mDbResult<String> {
-        Self::validate_credit_amount(amount)?;
-        let rows = self.conn.execute(
-            "UPDATE users SET remaining_credits = COALESCE(remaining_credits, 0) + ?1 WHERE did = ?2 AND did != ''",
-            params![amount, agent_did],
-        )?;
-        Self::require_user_row(rows, agent_did)?;
-        Ok(self.conn.query_row(
-            "SELECT username FROM users WHERE did = ?1",
-            [agent_did],
-            |row| row.get(0),
-        )?)
     }
 
     pub fn deduct_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()> {
@@ -3959,7 +3973,13 @@ impl Ad4mDb {
     }
 
     pub fn complete_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()> {
-        self.conn.execute(
+        Self::complete_payment_request_on(&self.conn, action_hash)
+    }
+
+    /// Completes a payment request on `conn` — the same write for
+    /// [`Ad4mDb::settle_incoming_payment`]'s transaction.
+    fn complete_payment_request_on(conn: &Connection, action_hash: &str) -> Ad4mDbResult<()> {
+        conn.execute(
             "UPDATE payment_requests SET status = 'completed', completed_at = datetime('now') WHERE proposal_action_hash = ?1 AND status = 'pending'",
             params![action_hash],
         )?;
