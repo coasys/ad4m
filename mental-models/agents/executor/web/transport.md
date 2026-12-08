@@ -28,6 +28,7 @@ There is no other way in: the smoke test and the wasm tests use `connect` too. T
 - [web-executor/js/worker.ts](../../../../web-executor/js/worker.ts): `serveCore`, one core connection per `cid`.
 - [web-executor/js/node.ts](../../../../web-executor/js/node.ts), [node-worker.ts](../../../../web-executor/js/node-worker.ts): the Node host and its Worker.
 - [web-executor/js/browser.ts](../../../../web-executor/js/browser.ts), [browser-worker.ts](../../../../web-executor/js/browser-worker.ts): the browser host and its module Worker.
+- [tests/web-executor/worker-socket.test.mjs](../../../../tests/web-executor/worker-socket.test.mjs): the WebSocket surface `ApiClient` uses (`readyState`, `send` before open and after close, `onerror` before an unclean close, the token), on a recording host.
 - [tests/web-executor/client.test.mjs](../../../../tests/web-executor/client.test.mjs): `Ad4mClient` through a Worker, two sockets with their own `events.watch` filters, an app token refused a call the operator makes, and a bad token closed with 1008.
 
 </details>

@@ -1,0 +1,118 @@
+// The WebSocket surface `ApiClient` uses on a `WorkerSocket` (core/src/apiClient.ts `_ensureWs`:
+// the constructor, `onopen`, `onmessage`, `onclose`, `onerror`, `readyState`, `send`, `close`),
+// checked against a `WorkerHost` whose Worker is a recorder: no Wasm, no build needed.
+// One line per case; exit 0 when all pass.
+//
+//   node tests/web-executor/worker-socket.test.mjs
+
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '../..');
+const { WorkerHost } = await import(path.join(root, 'web-executor/js/WorkerSocket.ts'));
+const fail = (msg) => { throw new Error(msg); };
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const json = (value) => JSON.stringify(value);
+
+/** A host whose Worker records what it is sent; `events` logs what the socket emits. */
+function harness(url = 'ws://web-executor.invalid/api/v1/ws') {
+  const posted = [];
+  const host = new WorkerHost((message) => posted.push(message));
+  const socket = new host.WorkerSocket(url);
+  const events = [];
+  socket.onopen = () => events.push(['open', socket.readyState]);
+  socket.onmessage = (e) => events.push(['message', e.data]);
+  socket.onerror = () => events.push(['error', socket.readyState]);
+  socket.onclose = (e) => events.push(['close', e.code, e.wasClean, socket.readyState]);
+  return { host, socket, posted, events };
+}
+
+const cases = [
+  ['readyState goes 0, 1, 2, 3 as a WebSocket', async () => {
+    const { socket, posted, events } = harness();
+    if (socket.readyState !== 0) fail(`new: ${socket.readyState}`);
+    if (posted.length) fail(`posted before the open task: ${json(posted)}`);
+    await tick();
+    if (socket.readyState !== 1 || json(events) !== json([['open', 1]])) fail(`open: ${json(events)}`);
+    if (posted[0]?.op !== 'connect') fail(json(posted));
+    socket.close();
+    if (socket.readyState !== 2) fail(`closing: ${socket.readyState}`);
+    if (posted.at(-1)?.op !== 'close') fail(`no close posted: ${json(posted)}`);
+    await tick();
+    if (json(events.at(-1)) !== json(['close', 1000, true, 3])) fail(`close: ${json(events)}`);
+    return '0 → 1 → 2 → 3';
+  }],
+  ['send before open throws; send after close is dropped', async () => {
+    const { socket, posted } = harness();
+    let threw = false;
+    try { socket.send('{}'); } catch (e) { threw = /CONNECTING/.test(e.message); }
+    if (!threw) fail('send while CONNECTING did not throw');
+    await tick();
+    socket.send('{"id":"1"}');
+    if (json(posted.at(-1)) !== json({ op: 'send', cid: posted[0].cid, text: '{"id":"1"}' })) fail(json(posted));
+    socket.close();
+    const count = posted.length;
+    socket.send('{"id":"2"}');
+    await tick();
+    socket.send('{"id":"3"}');
+    if (posted.length !== count) fail(`sent after close: ${json(posted.slice(count))}`);
+    return 'InvalidStateError, then nothing posted';
+  }],
+  ['close while CONNECTING never connects', async () => {
+    const { socket, posted, events } = harness();
+    socket.close();
+    await tick();
+    await tick();
+    if (posted.length) fail(`posted: ${json(posted)}`);
+    if (json(events) !== json([['close', 1000, true, 3]])) fail(json(events));
+    return 'no connect, one clean close';
+  }],
+  ['frames arrive as message events, only while open', async () => {
+    const { host, socket, posted, events } = harness();
+    await tick();
+    const cid = posted[0].cid;
+    host.receive({ op: 'frame', cid, text: '{"type":"pong"}' });
+    socket.close();
+    host.receive({ op: 'frame', cid, text: '{"late":true}' });
+    await tick();
+    const messages = events.filter(([type]) => type === 'message');
+    if (json(messages) !== json([['message', '{"type":"pong"}']])) fail(json(events));
+    return '1 message, none after close';
+  }],
+  ['the token is the URL\'s ?token=', async () => {
+    const withToken = harness('ws://web-executor.invalid/api/v1/ws?token=a%20b.c');
+    const without = harness();
+    const bad = harness('not a url');
+    await tick();
+    const tokens = [withToken, without, bad].map((h) => h.posted[0]?.token);
+    if (json(tokens) !== json(['a b.c', '', ''])) fail(json(tokens));
+    return json(tokens);
+  }],
+  ['a refused token: open, then a clean close and no error', async () => {
+    const { host, posted, events } = harness('ws://x/api/v1/ws?token=bad');
+    await tick();
+    host.receive({ op: 'closed', cid: posted[0].cid, code: 1008, reason: 'InvalidToken' });
+    if (json(events) !== json([['open', 1], ['close', 1008, true, 3]])) fail(json(events));
+    return 'open, close 1008';
+  }],
+  ['a dead Worker: error, then an unclean close 1011', async () => {
+    const { host, events } = harness();
+    await tick();
+    host.died('web executor panicked: boom');
+    if (json(events) !== json([['open', 1], ['error', 3], ['close', 1011, false, 3]])) fail(json(events));
+    return 'error before close';
+  }],
+];
+
+let passed = 0;
+for (const [name, run] of cases) {
+  try {
+    console.log(`${name}: ${await run()} ok`);
+    passed++;
+  } catch (e) {
+    console.log(`${name}: FAIL ${e.message}`);
+  }
+}
+console.log(`${passed} passed${passed === cases.length ? '' : `, ${cases.length - passed} failed`}`);
+process.exit(passed === cases.length ? 0 : 1);
