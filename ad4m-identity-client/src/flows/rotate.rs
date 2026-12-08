@@ -658,29 +658,19 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
     .await?;
     let index = published.signer.index();
     // The rotation is public from here: what fails after it is reported, not returned.
-    // A failed epoch read is that record's outcome: the caller still gets the committed
-    // rotation, and no push.
-    let epoch = match vault.custody_epoch(&scid) {
-        Ok(epoch) => epoch,
-        Err(e) => {
-            return Ok(Rotated {
-                head: published.head,
-                index,
-                unlinked: published.unlinked,
-                tries: published.tries,
-                pushes: Vec::new(),
-                record: Err(ClientError::from(e.clone())),
-                kept: Err(ClientError::from(e)),
-            });
-        }
-    };
     // The vault keeps the new master ([`keep`]); `kept` names the index it keeps. The
     // intent before the promote or store, with the epoch read before it: a crash right
     // after them leaves the note that says this device owes its mark, and a release of this
-    // device's copy written after it wins over it ([`master::note_owed`]). A vault that
-    // refuses the note acquires nothing.
-    let owed_note = CustodyNote::owed(index, epoch, random);
-    let owed = master::note_owed(vault, &scid, &own, &owed_note).map(|_| owed_note);
+    // device's copy written after it wins over it ([`master::note_owed`]). A vault whose
+    // epoch does not read, or that refuses the note, acquires nothing; the new master is
+    // handed over all the same.
+    let owed = vault
+        .custody_epoch(&scid)
+        .map_err(ClientError::from)
+        .and_then(|epoch| {
+            let note = CustodyNote::owed(index, epoch, random);
+            master::note_owed(vault, &scid, &own, &note).map(|_| note)
+        });
     // Settled right after: a receipt only for this rotation's own promote or store. A promote
     // that another app made first, a newer key kept, or a failed acquisition take the intent
     // out, so nothing here says this device holds a key it did not install.

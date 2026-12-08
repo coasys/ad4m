@@ -243,6 +243,8 @@ struct TestExecutor {
     /// The next so many `identity.recordPut` calls fail before they reach the store (an
     /// outage over more than one write).
     refuse_record_puts: Cell<usize>,
+    /// The next `identity.recordPut` is stored, and its answer is lost.
+    lose_record_put_answer: Cell<bool>,
     /// `identity.record` answers this stored record instead of the store's (a store that
     /// serves back an older version).
     serve_record: RefCell<Option<Value>>,
@@ -288,6 +290,7 @@ impl TestExecutor {
             refuse_inbox_ack: Cell::new(false),
             lose_inbox_ack_answer: Cell::new(false),
             refuse_record_puts: Cell::new(0),
+            lose_record_put_answer: Cell::new(false),
             serve_record: RefCell::new(None),
             serve_log_prefix: Cell::new(None),
             stale_record_put: Cell::new(false),
@@ -998,6 +1001,12 @@ impl TestExecutor {
                         .await?
                         .1
                 };
+                if self.lose_record_put_answer.replace(false) {
+                    return Err(RpcError {
+                        code: 503,
+                        message: "unavailable: the answer was lost".into(),
+                    });
+                }
                 // As the executor: the store's answer with the envelope's signature.
                 body["sig"] = json!(sealed.sig);
                 Ok(body)
@@ -1221,6 +1230,37 @@ async fn create_without_record(executor: &Custody, vault: &MemoryVault, entropy:
     let did = create(executor, vault, entropy).await;
     assert_eq!(record::read(executor, vault, &did).await.unwrap(), None);
     did
+}
+
+/// A create whose first record write failed left its receipt: the next refresh writes the first
+/// record, with this device listed as the holder.
+#[tokio::test]
+async fn a_refresh_writes_the_first_record_a_create_could_not() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create_without_record(&a, &vault, 207).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    assert!(matches!(
+        note_of(&vault, &scid, "d1"),
+        Some(CustodyNote::MarkOwed { acquired: true, .. })
+    ));
+
+    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    assert_eq!(proven_index(&a, &vault, &did, "d1").await, Some(0));
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    let mine = &opened.record.devices["d1"];
+    assert_eq!(
+        (mine.holds_master, mine.master_index),
+        (HoldsMaster::Yes, Some(0))
+    );
+    assert_eq!(note_of(&vault, &scid, "d1"), None);
 }
 
 #[tokio::test]
@@ -7035,6 +7075,74 @@ async fn a_promote_whose_holder_fact_the_vault_refuses_claims_no_master() {
     assert_eq!((d1.holds_master, d1.master_index), (HoldsMaster::No, None));
 }
 
+/// The master index that the entry of `key_id` proves it holds, by its own holder fact.
+async fn proven_index(x: &Custody, vault: &dyn Vault, did: &str, key_id: &str) -> Option<u32> {
+    let chain = chain_of(x, did).await;
+    let opened = record::read(x, vault, did).await.unwrap().unwrap();
+    record_core::held_master(&chain, key_id, &opened.record.devices[key_id])
+}
+
+/// Two apps on one vault, which keeps one proven holder fact. A's promote kept #1 and its mark
+/// failed before it proved one: A owes the mark. B then proves its own fact. B's fact proves
+/// nothing for A, so A's refresh must prove A's own: else the entry says `true` with the fact
+/// that names #0, and the receipt is cleared.
+#[tokio::test]
+async fn a_repair_proves_its_own_fact_beside_another_apps_on_the_same_vault() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 201).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let d2 = holding_app(
+        &a,
+        &vault,
+        &did,
+        &b,
+        &vault,
+        entry("Other app", DeviceKind::DesktopApp),
+    )
+    .await;
+    let words = words::from_entropy(&[201; 16]);
+    let cut = ViaExecutor::new(CutOffAfterPublish {
+        inner: a.rpc(),
+        published: Cell::new(false),
+    });
+    tokio::select! {
+        rotated = rotate(&cut, &vault, &did, &words, &[], &SystemClock, &OsRandom) => {
+            panic!("the rotation was not cut off: {rotated:?}")
+        }
+        _ = async {
+            while !cut.rpc().published.get() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    let refusing = RefusingVault(vault, &["unlock"]);
+    let Refreshed::Promoted { index: 1, record } =
+        refresh_master(&a, &refusing, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap()
+    else {
+        panic!("expected the staged master #1 promoted");
+    };
+    assert!(matches!(record, Err(ClientError::Vault(_))), "{record:?}");
+    let vault = refusing.0;
+    complete_pending_mark(&b, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(vault.holder_fact(&scid).unwrap().unwrap().key_id, d2);
+
+    let repaired = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let Refreshed::Repaired { index: 1, record } = repaired else {
+        panic!("expected the repair, got {repaired:?}");
+    };
+    record.unwrap();
+    assert_eq!(proven_index(&a, &vault, &did, "d1").await, Some(1));
+}
+
 /// A refresh promotes the staged key, and its own mark fails at the unlock: the promote
 /// dropped the old key's proven fact and proved none for the new one. The documented repair,
 /// `complete_pending_mark`, holds the master again and proves the fact itself: the record
@@ -11994,6 +12102,99 @@ async fn a_take_outranks_an_older_release_and_never_a_newer_one() {
     assert_eq!(opened.record.devices["d1"].holds_master, HoldsMaster::No);
 }
 
+/// An executor that, at its first record read, writes a release of device `d1` over its custody
+/// note: another app's removal on the shared vault that has released the device and not yet
+/// forgotten the key.
+struct ReleaseAtRead<'a> {
+    inner: &'a Adapted,
+    vault: SharedVault,
+    scid: String,
+    done: Cell<bool>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for ReleaseAtRead<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "identity.record" && !self.done.replace(true) {
+            let note = note_of(&*self.vault.0, &self.scid, "d1");
+            let epoch = self.vault.custody_epoch(&self.scid).unwrap();
+            let CustodyNote::Released { token, .. } = CustodyNote::released(epoch, &OsRandom)
+            else {
+                unreachable!("`released` makes a release")
+            };
+            let release = CustodyNote::Released {
+                epoch,
+                token,
+                restores: note.clone().map(Box::new),
+            };
+            assert!(self
+                .vault
+                .swap_custody_note(&self.scid, "d1", note.as_ref(), Some(&release))
+                .unwrap());
+        }
+        self.inner.call(method, params).await
+    }
+}
+
+/// A release that lands between a take's store and its mark, while the vault still keeps the
+/// key: the mark says `false`, so the take answers `CustodyMoved` and its message stays.
+#[tokio::test]
+async fn a_take_whose_mark_mirrors_a_release_acknowledges_nothing() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let c = custody(&store, 2);
+    let shared = Arc::new(MemoryVault::new());
+    let c_vault = MemoryVault::new();
+    let did = create(&a, &shared, 206).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    holding_app(
+        &a,
+        &shared,
+        &did,
+        &c,
+        &c_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    send_master(&c, &c_vault, &did, "d1", &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+
+    let racing = ViaExecutor::new(ReleaseAtRead {
+        inner: a.rpc(),
+        vault: SharedVault(shared.clone()),
+        scid: scid.clone(),
+        done: Cell::new(false),
+    });
+    let taken = take_master(&racing, &SharedVault(shared.clone()), &OsRandom)
+        .await
+        .unwrap()
+        .expect("#0 waits in the inbox");
+    assert!(
+        racing.rpc().done.get(),
+        "the release landed before the mark"
+    );
+    assert_eq!(shared.master_index(&scid).unwrap(), Some(0));
+    assert!(
+        matches!(taken.record, Err(ClientError::CustodyMoved)),
+        "{taken:?}"
+    );
+    assert!(taken.ack.is_none(), "{taken:?}");
+    let opened = record::read(&a, &*shared, &did).await.unwrap().unwrap();
+    assert_eq!(opened.record.devices["d1"].holds_master, HoldsMaster::No);
+    assert!(
+        take_master(&a, &SharedVault(shared.clone()), &OsRandom)
+            .await
+            .unwrap()
+            .is_some(),
+        "the message still waits"
+    );
+}
+
 /// An executor that, at its first call of `method`, runs another app's `remove_master` to the
 /// end on the same device and a vault sharing the caller's, then makes the call.
 struct RemovalAt<'a> {
@@ -12882,6 +13083,9 @@ struct FaultVault {
     crash_after_promote: std::sync::atomic::AtomicBool,
     crash_after_intent: std::sync::atomic::AtomicBool,
     fail_forget: std::sync::atomic::AtomicBool,
+    /// The first custody-epoch read after a publish is done fails, once.
+    fail_epoch_after_publish: std::sync::atomic::AtomicBool,
+    published: std::sync::atomic::AtomicBool,
     again_after_store: std::sync::atomic::AtomicBool,
     /// Master `.1` of `.0`, stored again right before the next release is written: another
     /// app on the same device completes a take of the same key (stored, its note cleared, its
@@ -12898,6 +13102,8 @@ impl FaultVault {
             crash_after_promote: false.into(),
             crash_after_intent: false.into(),
             fail_forget: false.into(),
+            fail_epoch_after_publish: false.into(),
+            published: false.into(),
             again_after_store: false.into(),
             store_before_release: std::sync::Mutex::new(None),
             intents: std::sync::Mutex::new(Vec::new()),
@@ -12939,6 +13145,8 @@ impl Vault for FaultVault {
         scid: &str,
         done: &Head,
     ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.published
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.inner.publish_done(scid, done)
     }
     fn mark_publish_refused(
@@ -12956,6 +13164,13 @@ impl Vault for FaultVault {
         self.inner.publish_refused(scid, place)
     }
     fn custody_epoch(&self, scid: &str) -> Result<u64, ad4m_identity_client::VaultError> {
+        if self.published.load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .fail_epoch_after_publish
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Self::crashed());
+        }
         self.inner.custody_epoch(scid)
     }
     fn forget_master_at(
@@ -13275,14 +13490,6 @@ struct Phased<'a> {
     fired: Cell<bool>,
 }
 
-impl Phased<'_> {
-    async fn until(&self, phase: u8) {
-        while self.phase.get() < phase {
-            tokio::task::yield_now().await;
-        }
-    }
-}
-
 #[async_trait(?Send)]
 impl ExecutorRpc for Phased<'_> {
     fn keys(&self) -> &dyn KeyCalls {
@@ -13293,14 +13500,14 @@ impl ExecutorRpc for Phased<'_> {
         match self.role {
             Removal::First if method == "identity.log" && !self.fired.replace(true) => {
                 self.phase.set(1);
-                self.until(2).await;
+                until(self.phase, 2).await;
                 Err(RpcError {
                     code: 503,
                     message: "the store went away".into(),
                 })
             }
             Removal::Second if method == "identity.status" && !self.fired.get() => {
-                self.until(1).await;
+                until(self.phase, 1).await;
                 self.inner.call(method, params).await
             }
             Removal::Second if method == "identity.recordPut" && !self.fired.get() => {
@@ -13308,7 +13515,7 @@ impl ExecutorRpc for Phased<'_> {
                 if answer.is_ok() {
                     self.fired.set(true);
                     self.phase.set(2);
-                    self.until(4).await;
+                    until(self.phase, 4).await;
                 }
                 answer
             }
@@ -14064,12 +14271,6 @@ struct Nested<'a> {
 }
 
 impl Nested<'_> {
-    async fn until(&self, phase: u8) {
-        while self.phase.get() < phase {
-            tokio::task::yield_now().await;
-        }
-    }
-
     fn gone() -> RpcError {
         RpcError {
             code: 503,
@@ -14088,16 +14289,16 @@ impl ExecutorRpc for Nested<'_> {
         match method {
             "identity.log" if self.outer && !self.fired.replace(true) => {
                 self.phase.set(1);
-                self.until(2).await;
+                until(self.phase, 2).await;
                 Err(Self::gone())
             }
             "identity.status" if !self.outer && !self.fired.get() => {
-                self.until(1).await;
+                until(self.phase, 1).await;
                 self.inner.call(method, params).await
             }
             "identity.log" if !self.outer && !self.fired.replace(true) => {
                 self.phase.set(2);
-                self.until(3).await;
+                until(self.phase, 3).await;
                 Err(Self::gone())
             }
             _ => self.inner.call(method, params).await,
@@ -15903,9 +16104,10 @@ async fn cut_before_forget(inner: &Adapted, vault: &dyn Vault, did: &str) {
 }
 
 /// A removal whose forget fails releases nothing: its error is the answer, its releases are
-/// taken out, and the entries its write marked `false` (this device's and the other app's on
-/// the same vault) are marked from the vault again, so another holder's only-copy check counts
-/// the copy the vault still keeps.
+/// taken out, and the entries its write marked `false` are marked from the vault again: the
+/// other app's on the same vault at once, this device's by the next refresh, which proves a
+/// fact newer than the removal's "keeps none". So another holder's only-copy check counts the
+/// copy the vault still keeps.
 #[tokio::test]
 async fn a_removal_whose_forget_fails_releases_nothing() {
     let store = TestStore::new();
@@ -15942,11 +16144,26 @@ async fn a_removal_whose_forget_fails_releases_nothing() {
     let failed = remove_master(&a, &stopped, &did, &OsRandom).await;
     assert!(matches!(failed, Err(ClientError::Vault(_))), "{failed:?}");
     assert_eq!(shared.master_index(&scid).unwrap(), Some(0));
-    assert_eq!(note_of(&*shared, &scid, "d1"), None, "the release stayed");
+    assert!(
+        matches!(
+            note_of(&*shared, &scid, "d1"),
+            Some(CustodyNote::MarkOwed { acquired: true, .. })
+        ),
+        "the release stayed, or no mark is owed"
+    );
     assert_eq!(
         note_of(&*shared, &scid, ad4m_identity_client::VAULT_NOTE),
         None
     );
+    let refreshed = refresh_master(&a, &*shared, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    assert_eq!(proven_index(&a, &*shared, &did, "d1").await, Some(0));
+    assert_eq!(note_of(&*shared, &scid, "d1"), None);
     let id = Some(vault_of(&*shared, &did));
     for key_id in ["d1", &d2] {
         assert_eq!(
@@ -15959,10 +16176,247 @@ async fn a_removal_whose_forget_fails_releases_nothing() {
     remove_master(&c, &c_vault, &did, &OsRandom).await.unwrap();
 }
 
+/// A removal's write says "keeps none" with a counter above the proven fact the vault keeps.
+/// When its forget then fails, that fact can no longer be written: the mark stays owed, and the
+/// next refresh proves a newer one, so another holder's only-copy check counts this copy.
+#[tokio::test]
+async fn a_refresh_proves_custody_again_after_a_removal_that_failed() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let c = custody(&store, 3);
+    let vault = Arc::new(MemoryVault::new());
+    let c_vault = MemoryVault::new();
+    let did = create(&a, &vault, 202).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    holding_app(
+        &a,
+        &vault,
+        &did,
+        &c,
+        &c_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+
+    let stopped = FaultVault::new(vault.clone());
+    stopped
+        .fail_forget
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = remove_master(&a, &stopped, &did, &OsRandom).await;
+    assert!(matches!(failed, Err(ClientError::Vault(_))), "{failed:?}");
+
+    let repaired = refresh_master(&a, &*vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let Refreshed::Repaired { index: 0, record } = repaired else {
+        panic!("expected the repair, got {repaired:?}");
+    };
+    record.unwrap();
+    assert_eq!(proven_index(&a, &*vault, &did, "d1").await, Some(0));
+    assert_eq!(note_of(&*vault, &scid, "d1"), None);
+    remove_master(&c, &c_vault, &did, &OsRandom).await.unwrap();
+}
+
+/// A removal's record write can land and still answer an error (the answer lost). Nothing was
+/// released, so the entries it marked `false` are marked from the vault again, as after a
+/// failed forget.
+#[tokio::test]
+async fn a_removal_whose_write_answer_is_lost_marks_the_entries_again() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let c = custody(&store, 3);
+    let shared = Arc::new(MemoryVault::new());
+    let c_vault = MemoryVault::new();
+    let did = create(&a, &shared, 204).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let d2 = holding_app(
+        &a,
+        &shared,
+        &did,
+        &b,
+        &shared,
+        entry("Other app", DeviceKind::DesktopApp),
+    )
+    .await;
+    holding_app(
+        &a,
+        &shared,
+        &did,
+        &c,
+        &c_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+
+    a.fake().lose_record_put_answer.set(true);
+    let failed = remove_master(&a, &*shared, &did, &OsRandom).await;
+    assert!(
+        matches!(&failed, Err(ClientError::Rpc(e)) if e.code == 503),
+        "{failed:?}"
+    );
+    assert_eq!(shared.master_index(&scid).unwrap(), Some(0));
+    assert_eq!(
+        holding_of(&c, &c_vault, &did, &d2).await,
+        (HoldsMaster::Yes, Some(0), Some(vault_of(&*shared, &did)))
+    );
+    let refreshed = refresh_master(&a, &*shared, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    assert_eq!(proven_index(&a, &*shared, &did, "d1").await, Some(0));
+}
+
+/// Right before a removal's first record write, another holder removes its own copy: the write
+/// is stale, and on the newer version the removal is of the only copy.
+struct LastOtherGoes<'a> {
+    inner: &'a Adapted,
+    other: &'a Custody,
+    other_vault: &'a MemoryVault,
+    did: String,
+    fired: Cell<bool>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for LastOtherGoes<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "identity.recordPut" && !self.fired.replace(true) {
+            remove_master(self.other, self.other_vault, &self.did, &OsRandom)
+                .await
+                .unwrap();
+        }
+        self.inner.call(method, params).await
+    }
+}
+
+/// A removal refused on a newer version wrote nothing: nothing is marked again and no mark is
+/// owed, whatever the stale version it first built on listed.
+#[tokio::test]
+async fn a_removal_refused_after_a_stale_write_owes_no_mark() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let c = custody(&store, 3);
+    let shared = Arc::new(MemoryVault::new());
+    let c_vault = MemoryVault::new();
+    let did = create(&a, &shared, 205).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    for (app, vault, name) in [(&b, &*shared, "Other app"), (&c, &c_vault, "Desk")] {
+        holding_app(
+            &a,
+            &shared,
+            &did,
+            app,
+            vault,
+            entry(name, DeviceKind::DesktopApp),
+        )
+        .await;
+    }
+    let racing = ViaExecutor::new(LastOtherGoes {
+        inner: a.rpc(),
+        other: &c,
+        other_vault: &c_vault,
+        did: did.clone(),
+        fired: Cell::new(false),
+    });
+    let refused = remove_master(&racing, &*shared, &did, &OsRandom).await;
+    assert!(matches!(refused, Err(ClientError::OnlyCopy)), "{refused:?}");
+    assert_eq!(note_of(&*shared, &scid, "d1"), None);
+}
+
+/// Right after a removal's record write: the same master is stored in the vault again (another
+/// app's take), so the forget keeps it, and the store refuses the next record write.
+struct StoredUnderRemoval<'a> {
+    inner: &'a Adapted,
+    vault: Arc<MemoryVault>,
+    scid: String,
+    secret: [u8; 32],
+    fired: Cell<bool>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for StoredUnderRemoval<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let answer = self.inner.call(method, params).await;
+        if method == "identity.recordPut" && answer.is_ok() && !self.fired.replace(true) {
+            self.vault
+                .store_master(
+                    &self.scid,
+                    0,
+                    ad4m_identity_client::Secret::new(self.secret),
+                )
+                .unwrap();
+            self.inner.rpc().refuse_record_put.set(true);
+        }
+        answer
+    }
+}
+
+/// A removal whose forget kept a key marks this device and then the other entries on the vault
+/// again. A failure of the first does not leave the others `false`.
+#[tokio::test]
+async fn a_kept_removal_marks_the_other_apps_again_when_its_own_mark_fails() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let c = custody(&store, 3);
+    let shared = Arc::new(MemoryVault::new());
+    let c_vault = MemoryVault::new();
+    let did = create(&a, &shared, 203).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let d2 = holding_app(
+        &a,
+        &shared,
+        &did,
+        &b,
+        &shared,
+        entry("Other app", DeviceKind::DesktopApp),
+    )
+    .await;
+    holding_app(
+        &a,
+        &shared,
+        &did,
+        &c,
+        &c_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    let seed = words::seed(&words::from_entropy(&[203; 16]));
+    let racing = ViaExecutor::new(StoredUnderRemoval {
+        inner: a.rpc(),
+        vault: shared.clone(),
+        scid,
+        secret: words::master_key(&seed, 0).unwrap().to_bytes(),
+        fired: Cell::new(false),
+    });
+    let failed = remove_master(&racing, &*shared, &did, &OsRandom).await;
+    assert!(
+        matches!(&failed, Err(ClientError::Rpc(e)) if e.code == 503),
+        "{failed:?}"
+    );
+    assert_eq!(
+        holding_of(&c, &c_vault, &did, &d2).await,
+        (HoldsMaster::Yes, Some(0), Some(vault_of(&*shared, &did)))
+    );
+}
+
 /// A removal whose acknowledgement of a waiting master-key message fails releases nothing, as
 /// a failed forget: the key stays, its releases are taken out, and the entries its write
-/// marked `false` (this device's and the other app's on the same vault) are marked from the
-/// vault again. The retry removes the key, and no message is left to bring it back.
+/// marked `false` are marked from the vault again: the other app's on the same vault at once,
+/// this device's by the next refresh, which takes the waiting message and proves a newer fact.
+/// The retry removes the key, and no message is left to bring it back.
 #[tokio::test]
 async fn a_removal_whose_acknowledgement_fails_releases_nothing() {
     let store = TestStore::new();
@@ -16003,11 +16457,26 @@ async fn a_removal_whose_acknowledgement_fails_releases_nothing() {
         "{failed:?}"
     );
     assert_eq!(shared.master_index(&scid).unwrap(), Some(0));
-    assert_eq!(note_of(&*shared, &scid, "d1"), None, "the release stayed");
+    assert!(
+        matches!(
+            note_of(&*shared, &scid, "d1"),
+            Some(CustodyNote::MarkOwed { acquired: true, .. })
+        ),
+        "the release stayed, or no mark is owed"
+    );
     assert_eq!(
         note_of(&*shared, &scid, ad4m_identity_client::VAULT_NOTE),
         None
     );
+    a.fake().refuse_inbox_ack.set(false);
+    let Refreshed::Taken(taken) = refresh_master(&a, &*shared, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap()
+    else {
+        panic!("expected the waiting master key taken again");
+    };
+    taken.record.unwrap();
+    assert_eq!(proven_index(&a, &*shared, &did, "d1").await, Some(0));
     let id = Some(vault_of(&*shared, &did));
     for key_id in ["d1", &d2] {
         assert_eq!(
@@ -16017,7 +16486,10 @@ async fn a_removal_whose_acknowledgement_fails_releases_nothing() {
         );
     }
 
-    a.fake().refuse_inbox_ack.set(false);
+    // A message waits again, for the retry to acknowledge.
+    send_master(&c, &c_vault, &did, "d1", &SystemClock, &OsRandom)
+        .await
+        .unwrap();
     remove_master(&a, &*shared, &did, &OsRandom).await.unwrap();
     assert_eq!(shared.master_index(&scid).unwrap(), None);
     assert!(a.waiting_masters().await.unwrap().is_empty());
@@ -22216,6 +22688,56 @@ async fn a_rotation_whose_epoch_read_fails_after_the_promote_still_stands() {
     );
     let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
     assert_eq!(chain.state().masters.len(), 2);
+}
+
+/// The custody-epoch read right after the publish fails, once: the vault acquires nothing, and
+/// the other holder is still sent the new master and the record is still rewritten.
+#[tokio::test]
+async fn a_rotation_whose_epoch_read_fails_after_the_publish_still_hands_over() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = Arc::new(MemoryVault::new());
+    let b_vault = MemoryVault::new();
+    let did = create(&a, &vault, 208).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let d2 = holding_app(
+        &a,
+        &vault,
+        &did,
+        &b,
+        &b_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    let failing = FaultVault::new(vault.clone());
+    failing
+        .fail_epoch_after_publish
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let words = words::from_entropy(&[208; 16]);
+    let rotated = rotate(&a, &failing, &did, &words, &[], &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        !failing
+            .fail_epoch_after_publish
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the fault fired"
+    );
+    assert!(
+        matches!(rotated.kept, Err(ClientError::Vault(_))),
+        "{:?}",
+        rotated.kept
+    );
+    assert_eq!(vault.master_index(&scid).unwrap(), Some(0));
+    assert_eq!(vault.staged_index(&scid).unwrap(), Some(1));
+    assert!(
+        matches!(&rotated.pushes[..], [(key_id, Ok(_))] if *key_id == d2),
+        "{:?}",
+        rotated.pushes
+    );
+    assert!(rotated.record.is_ok(), "{:?}", rotated.record);
 }
 
 /// The index a rotation records for this device is read after the epoch that fences it, so a

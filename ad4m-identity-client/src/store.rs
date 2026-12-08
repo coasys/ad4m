@@ -196,8 +196,9 @@ fn bad_reply(what: impl Into<String>) -> RpcError {
     error(502, what)
 }
 
-/// An error of a read that checks an append the store may have taken. It says nothing about
-/// the publish, so it is never a refusal: a flow would discard what the publish staged.
+/// An error of an append, or of a read that checks it, when the store may have taken the
+/// append. It says nothing about the publish, so it is never a refusal: a flow would discard
+/// what the publish staged.
 fn unconfirmed(e: RpcError) -> RpcError {
     if e.code >= 500 || e.code == 429 {
         return e;
@@ -205,7 +206,7 @@ fn unconfirmed(e: RpcError) -> RpcError {
     error(
         502,
         format!(
-            "unconfirmed: the log could not be checked after the append: {}",
+            "unconfirmed: the append could not be confirmed: {}",
             e.message
         ),
     )
@@ -533,8 +534,9 @@ impl LogCheckpoints for MemoryCheckpoints {
 struct Prepared {
     r: String,
     address: String,
-    /// The `store` of a `PreInboxAuth`: the did:key of the first trusted store key.
-    store: String,
+    /// The did:keys of the trusted store keys. A `PreInboxAuth` names the first as its
+    /// `store`; a read that the store refuses under it moves to the next.
+    stores: Vec<String>,
     expires: u64,
 }
 
@@ -670,6 +672,7 @@ impl ViaStore {
     /// Sends one request to the store and answers `(status, body)`. A transport failure is
     /// `unavailable` (503); a body over [`MAX_REPLY_BYTES`] is `invalid: too-large`, except
     /// on a 5xx or 429: that body is dropped and the status stands, since a flow retries on it.
+    /// A caller whose request may have changed the store makes that `400` [`unconfirmed`].
     async fn send(
         &self,
         method: &str,
@@ -1168,7 +1171,9 @@ impl ViaStore {
                 Some(body_bytes(&append)?),
                 Auth::None,
             )
-            .await?;
+            .await
+            // A reply too large to read says nothing about the append: no refusal.
+            .map_err(unconfirmed)?;
         let head: SignedHead = match status {
             200..=299 => serde_json::from_value(
                 serde_json::from_slice::<Value>(&body)
@@ -1527,7 +1532,12 @@ impl ViaStore {
         *self.prepared.borrow_mut() = Some(Prepared {
             r,
             address,
-            store: format!("did:key:{}", self.endpoint.keys[0]),
+            stores: self
+                .endpoint
+                .keys
+                .iter()
+                .map(|key| format!("did:key:{key}"))
+                .collect(),
             expires,
         });
         Ok(json!({
@@ -1545,21 +1555,36 @@ impl ViaStore {
     async fn inbox(&self, params: &Value) -> Result<Value, RpcError> {
         let mut entries = Vec::new();
         let prepared = self.prepared.borrow().clone();
-        if let Some(pre) = prepared {
+        if let Some(mut pre) = prepared {
             if self.clock.now() >= pre.expires {
                 self.prepared.take();
             } else {
                 let wait = params["wait"].as_u64().unwrap_or(0).min(8);
                 let path = format!("/v1/inbox/pre/{}", pre.address);
-                let auth = self.pre_auth(&pre, "GET", &path)?;
-                let listed = self
-                    .fetch(
-                        "GET",
-                        &format!("{path}?wait={wait}"),
-                        None,
-                        Auth::Pre(&auth),
-                    )
-                    .await?;
+                let read = format!("{path}?wait={wait}");
+                let mut others = pre.stores.len().saturating_sub(1);
+                let listed = loop {
+                    let auth = self.pre_auth(&pre, "GET", &path)?;
+                    match self.fetch("GET", &read, None, Auth::Pre(&auth)).await {
+                        // The store holds another of the trusted keys (it rotates its key).
+                        Err(e)
+                            if others > 0
+                                && e.code == 403
+                                && e.message == "forbidden: \"store\"" =>
+                        {
+                            others -= 1;
+                            pre.stores.rotate_left(1);
+                        }
+                        listed => break listed?,
+                    }
+                };
+                // The key that worked, for the next read: unless another device string
+                // replaced this one meanwhile.
+                if let Some(kept) = self.prepared.borrow_mut().as_mut() {
+                    if kept.r == pre.r {
+                        kept.stores.clone_from(&pre.stores);
+                    }
+                }
                 for message in listed.as_array().cloned().unwrap_or_default() {
                     // At the cap the other messages wait in the store, as on the executor.
                     if self.joins().values().filter(|join| !join.accepted).count()
@@ -1647,7 +1672,7 @@ impl ViaStore {
         self.random.fill(&mut nonce);
         sign_pre_auth(
             &pre.r,
-            &pre.store,
+            &pre.stores[0],
             method,
             path,
             &bs58::encode(nonce).into_string(),

@@ -952,7 +952,10 @@ restore or promote lists the device `holdsMaster: false` and signs no fact for i
 write that leaves the claim as it is carries that fact unchanged, with the same `n`, `sig` and
 `masterSig`: no such write signs about custody or unlocks the master key. A
 write whose proven fact is older than a fact of the device in the record that says it keeps
-none, or another master, writes nothing. A fact that says a device keeps none is signed with
+none, or another master, writes nothing. The vault keeps one proven fact, so a repair of a
+device's mark uses it only when it names that device and is no older than a fact of the device
+that the app has seen in the record; else the repair proves a new one with the master key. A
+fact that says a device keeps none is signed with
 `sig` alone, when the app removes the key. A refresh that only forgets a replaced key signs
 nothing. Other writers copy facts unchanged. So a device can lie only about itself.
 `masterSig` shows that the device had the key when it made the fact, not that it still has it: a
@@ -1226,8 +1229,10 @@ current master key:
   re-read after a stale version. After the write, the app acknowledges each master-key message
   that waits in this device's inbox, so that a message whose take did not finish cannot bring
   the removed key back. The vault forgets the key only after the write and these
-  acknowledgements; when one fails, the app keeps the key and reports the error, and the
-  person removes it again. When the vault cannot tell which key it keeps, if any, the app
+  acknowledgements; when the write or one of them fails, the app keeps the key and reports the
+  error, and the person removes it again. The write may have landed with its answer lost, so the
+  app marks the entries it set to `false` from the vault again; its own entry, when its proof is
+  older than the removal's fact, at its next refresh, with a new proof. When the vault cannot tell which key it keeps, if any, the app
   forgets none and reports an error, but still discards a staged key that is not ahead of the
   log and empties the retry list of the identity; so a second removal on an emptied vault is
   an error too, and it finishes a removal whose forget landed and whose later step failed. A master key sent after the removal is a new delivery. Of two
@@ -1257,7 +1262,9 @@ current master key:
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
   `vault` id of the vault that keeps master #0 and its `holderFact`, so it
-  counts as a copy and a rotation on another device sends it the new master key.
+  counts as a copy and a rotation on another device sends it the new master key. When that
+  write fails, the app's next refresh writes the first version from its custody note, without
+  the recovery key, which waits for a rotation.
 - *Chooses who gets a rotated master by its own word, on a log read last.* After a rotation the
   app writes the record, then reads the log and the record again and sends master *n*+1 only
   to the devices

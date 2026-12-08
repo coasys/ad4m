@@ -77,7 +77,9 @@ pub struct Created {
     /// The record write that sets the words' recovery key and lists this device as holding
     /// master #0, or as holding none where the vault refused the holder fact and keeps the
     /// key with none (`None` from [`resume`], which has no words; a later rotation sets it).
-    /// The identity stands either way.
+    /// The identity stands either way. After a failed write, the next
+    /// [`refresh_master`](crate::flows::master::refresh_master) writes the first record without
+    /// the recovery key.
     pub record: Option<Result<u64, ClientError>>,
 }
 

@@ -169,8 +169,9 @@
 //! on this vault `false` in one
 //! write; then every master-key message waiting in this device's inbox is acknowledged, so a
 //! later take cannot bring the removed key back; then the vault forgets the key and its retry
-//! list for the identity. A failed acknowledgement or forget releases nothing: the key stays
-//! and the entries are marked from the vault again ([`mark_kept_again`]). When the custody
+//! list for the identity. A failed record write, acknowledgement or forget releases nothing:
+//! the key stays and the entries are marked from the vault again ([`mark_kept_again`]), this
+//! device's by its next refresh, which proves custody anew. When the custody
 //! epoch moved between the release and that write (a store came between), the write marks only
 //! this device: the other entries can name the new key. Before that write the release goes on
 //! the vault's own note too, so no mark through another device key on this vault writes `true`
@@ -264,12 +265,12 @@ pub struct Taken {
 /// What a take's mark confirms ([`Marked::kept`], the index the vault kept when the mark was
 /// decided). The take counts only where the vault says it keeps `index`, the key the take kept,
 /// or a later one (another app sharing the vault replaced it): `index` then names what the
-/// vault keeps. A vault that keeps an older key or none, or cannot say, confirms nothing: the
-/// mark written from it stands, and the take answers [`ClientError::CustodyMoved`], so its
-/// message is not acknowledged.
+/// vault keeps. A vault that keeps an older key or none, or cannot say, confirms nothing, and
+/// neither does a mark that denied this device's custody ([`Marked::denied`]): the mark stands,
+/// and the take answers [`ClientError::CustodyMoved`], so its message is not acknowledged.
 fn confirm_take(index: &mut u32, marked: &Marked) -> Result<u64, ClientError> {
     match marked.kept {
-        Some(kept) if kept >= *index => {
+        Some(kept) if kept >= *index && !marked.denied => {
             *index = kept;
             Ok(marked.version)
         }
@@ -688,7 +689,7 @@ pub async fn retry_pushes<R: ExecutorRpc>(
 /// A removal of this device's copy ([`remove_master`]) whose release went over this take's
 /// receipt with a later epoch wins: its [`CustodyNote::Released`] stays on top, and the mark
 /// mirrors it (`holdsMaster: false`); the take then answers [`ClientError::CustodyMoved`] and
-/// the message stays.
+/// the message stays. So does a take whose mark finds a removal still emptying the vault.
 pub async fn take_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -746,7 +747,7 @@ pub async fn take_master<R: ExecutorRpc>(
                     // Custody moved on and left this key kept with no proven fact: the message
                     // stays, and the next take proves it. Where the key is gone, replaced or
                     // proven by another flow, the mark below follows the vault.
-                    if !proven && kept_unproven(vault, &scid, taken.index)? {
+                    if !proven && kept_unproven(vault, &scid, &key_id, taken.index)? {
                         return Err(ClientError::CustodyMoved);
                     }
                 }
@@ -828,6 +829,7 @@ async fn marked_already<R: ExecutorRpc>(
         .and_then(CustodyNote::receipt)
         .map(|receipt| receipt.token());
     Ok(Some(Marked {
+        denied: false,
         version: opened.version,
         kept: Some(index),
         met,
@@ -1056,17 +1058,34 @@ pub(crate) async fn prove_custody<R: ExecutorRpc>(
     Ok(vault.keep_holder_fact(&fact, epoch)?)
 }
 
-/// Whether the vault keeps master `index` of `scid` with no proven holder fact beside it.
-fn kept_unproven(vault: &dyn Vault, scid: &str, index: u32) -> Result<bool, VaultError> {
-    Ok(vault.master_index(scid)? == Some(index) && vault.holder_fact(scid)?.is_none())
+/// Whether `vault` keeps a proven holder fact ([`Vault::holder_fact`]) that device `key_id` can
+/// write: its own (the vault keeps one, and the apps sharing it have a device key each), and not
+/// older than a fact of this device already seen in the record (a removal's "keeps none" is
+/// newer than the proof it ends).
+fn has_proven_fact(vault: &dyn Vault, scid: &str, key_id: &str) -> Result<bool, VaultError> {
+    let seen = vault.record_seen(scid)?.holder_facts.get(key_id).copied();
+    Ok(vault
+        .holder_fact(scid)?
+        .is_some_and(|fact| fact.key_id == key_id && Some(fact.n) >= seen))
+}
+
+/// Whether the vault keeps master `index` of `scid` with no proven holder fact of device
+/// `key_id` beside it ([`has_proven_fact`]).
+fn kept_unproven(
+    vault: &dyn Vault,
+    scid: &str,
+    key_id: &str,
+    index: u32,
+) -> Result<bool, VaultError> {
+    Ok(vault.master_index(scid)? == Some(index) && !has_proven_fact(vault, scid, key_id)?)
 }
 
 /// The custody epoch to prove custody at ([`prove_custody`]) when the vault keeps no proven
-/// holder fact for its key ([`Vault::holder_fact`]), else `None`. Read before the unlock, so a
-/// custody change after it refuses the keep.
-fn unproven_epoch(vault: &dyn Vault, scid: &str) -> Result<Option<u64>, ClientError> {
+/// holder fact of device `key_id` ([`has_proven_fact`]), else `None`. Read before the unlock,
+/// so a custody change after it refuses the keep.
+fn unproven_epoch(vault: &dyn Vault, scid: &str, key_id: &str) -> Result<Option<u64>, ClientError> {
     let epoch = vault.custody_epoch(scid)?;
-    Ok(vault.holder_fact(scid)?.is_none().then_some(epoch))
+    Ok((!has_proven_fact(vault, scid, key_id)?).then_some(epoch))
 }
 
 /// With a `proof_epoch`, the unlocked master proves the holder fact ([`prove_custody`]).
@@ -1215,6 +1234,9 @@ pub(crate) struct Marked {
     /// The index the vault kept when the mark was decided: what a take confirms
     /// ([`confirm_take`]).
     pub kept: Option<u32>,
+    /// The mark said `holdsMaster: false`, or left the holding because a removal is emptying
+    /// the vault: whatever the vault still keeps, a take is not confirmed.
+    pub denied: bool,
     /// The receipt whose `holdsMaster: true` this mark wrote (its token): only that
     /// operation has met its obligation ([`clear_own`]).
     pub met: Option<NoteToken>,
@@ -1284,7 +1306,7 @@ async fn hold_mark_gated<R: ExecutorRpc>(
         // The key the flow installed is kept with no proven fact: the vault cannot back a claim
         // to keep it, so the entry says `false` with no fact of this write.
         let withheld = match unproven {
-            Some(index) => kept_unproven(vault, scid, index)?,
+            Some(index) => kept_unproven(vault, scid, key_id, index)?,
             None => false,
         };
         let held = if withheld { Some(None) } else { held };
@@ -1380,7 +1402,13 @@ async fn hold_mark_gated<R: ExecutorRpc>(
             Err(ClientError::CustodyNoteMoved) if matches!(&gate, Gate::Custody) => continue,
             Err(e) => return Err(e),
             Ok(version) if vault.custody_epoch(scid)? == fenced => {
-                return Ok(Marked { version, kept, met })
+                let denied = emptying || matches!(held, Some(None));
+                return Ok(Marked {
+                    version,
+                    kept,
+                    denied,
+                    met,
+                });
             }
             // Custody moved under the write: mirror what it moved to.
             Ok(_) => {}
@@ -1429,8 +1457,9 @@ pub async fn reattest_recovery<R: ExecutorRpc>(
 /// then this device's `holdsMaster` as the vault's custody, signed by the master the vault
 /// keeps ([`record::Reader::Master`]) — the same write re-attests the record's recovery
 /// pair when it is stale. The holder fact written is the one proven when the key was
-/// installed ([`Vault::holder_fact`]); where the vault keeps none (a promote whose own mark
-/// failed at the unlock or the signing), the unlocked master proves it first. The mark is
+/// installed ([`Vault::holder_fact`]); where the vault keeps no usable one of this device (a
+/// promote whose own mark failed at the unlock or the signing, another app's proof on a shared
+/// vault, a removal's newer "keeps none"), the unlocked master proves it first. The mark is
 /// fenced by the custody epoch and this device's custody note ([`hold_mark`]): it names the
 /// index the vault keeps when it lands, and a `remove_master` that won meanwhile leaves the
 /// entry `holdsMaster: false` (a removal still running answers
@@ -1454,11 +1483,11 @@ pub async fn complete_pending_mark<R: ExecutorRpc>(
 
 /// [`complete_pending_mark`]. With `installed`, the custody epoch a promote just moved to,
 /// the unlocked master also proves the holder fact first ([`prove_custody`]). Without it, the
-/// same proof runs when the vault keeps no proven fact for its key ([`Vault::holder_fact`]):
+/// same proof runs when the vault keeps no proven fact of this device ([`has_proven_fact`]):
 /// a promote whose own mark failed at the unlock or the signing dropped the old key's fact and
 /// proved none, and the repair is the one place that holds the master again. The epoch of that
-/// proof is read before the unlock, so a custody change after it refuses the keep. A fact the
-/// vault already keeps is carried forward unchanged. A receipt that the mark met is cleared.
+/// proof is read before the unlock, so a custody change after it refuses the keep. A usable
+/// fact is carried forward unchanged. A receipt that the mark met is cleared.
 async fn mark_by_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -1475,7 +1504,7 @@ async fn mark_by_master<R: ExecutorRpc>(
     master_log_of(executor, vault, did).await?;
     let proof_epoch = match installed {
         Some(epoch) => Some(epoch),
-        None => unproven_epoch(vault, &scid)?,
+        None => unproven_epoch(vault, &scid, &key_id)?,
     };
     let unlocked = vault.unlock(&scid, MasterUse::Record, clock.now())?;
     let unproven = prove_unlocked(
@@ -1845,7 +1874,9 @@ async fn retake_owed<R: ExecutorRpc>(
 ///   a key in the shared vault since is another acquisition's to mark;
 /// - [`CustodyNote::MarkOwed`]: cleared when the record marks this device `holdsMaster:
 ///   true` with `current` and its recovery pair is current; else marked from the vault's
-///   custody while the note is still that one ([`Gate::Repair`]), then cleared;
+///   custody while the note is still that one ([`Gate::Repair`]), then cleared. With no
+///   record at all, that mark is its first version (a create whose write failed; it names no
+///   recovery key);
 /// - no note: only a device the record lists `holdsMaster: true` already, whose recovery
 ///   pair is stale or whose entry names another index, is written again (re-attesting, or
 ///   carrying the index forward) — and only while the entry still says `true`, so a removal's
@@ -1901,27 +1932,34 @@ async fn repair_mark<R: ExecutorRpc>(
             Err(ClientError::Record(RecordError::NoEntry(_))) => return Ok(None),
             read => read?,
         };
-        let Some(opened) = opened else {
-            return Ok(None);
-        };
-        let Some(entry) = opened.record.devices.get(&key_id) else {
-            return Ok(None);
-        };
-        let stale = opened.recovery.is_none() && opened.recovery_key.is_some();
-        // A listed `true` counts here only when it names this vault: one that names another
-        // vault says nothing about the key this vault keeps.
-        let holding =
-            entry.holds_master == HoldsMaster::Yes && entry.vault == Some(vault.vault_id(&scid)?);
-        let marked = holding && entry.master_index == Some(current);
         // Here a note is a landed receipt.
-        let gate = match note {
-            Some(owed) if marked && !stale => {
-                vault.swap_custody_note(&scid, &key_id, Some(&owed), None)?;
-                return Ok(None);
+        let (gate, stale) = match opened {
+            // No record yet (a create whose first write failed): the receipt owes it, and the
+            // mark's write makes it.
+            None => match note {
+                Some(owed) => (Gate::Repair(Some(owed)), false),
+                None => return Ok(None),
+            },
+            Some(opened) => {
+                let Some(entry) = opened.record.devices.get(&key_id) else {
+                    return Ok(None);
+                };
+                let stale = opened.recovery.is_none() && opened.recovery_key.is_some();
+                // A listed `true` counts here only when it names this vault: one that names
+                // another vault says nothing about the key this vault keeps.
+                let holding = entry.holds_master == HoldsMaster::Yes
+                    && entry.vault == Some(vault.vault_id(&scid)?);
+                let marked = holding && entry.master_index == Some(current);
+                match note {
+                    Some(owed) if marked && !stale => {
+                        vault.swap_custody_note(&scid, &key_id, Some(&owed), None)?;
+                        return Ok(None);
+                    }
+                    Some(owed) => (Gate::Repair(Some(owed)), stale),
+                    None if holding && (stale || !marked) => (Gate::Repair(None), stale),
+                    None => return Ok(None),
+                }
             }
-            Some(owed) => Gate::Repair(Some(owed)),
-            None if holding && (stale || !marked) => Gate::Repair(None),
-            None => return Ok(None),
         };
         let marked = mark_gated(
             executor, vault, did, &scid, &key_id, gate, stale, clock, random,
@@ -1950,9 +1988,9 @@ async fn repair_mark<R: ExecutorRpc>(
 /// the device, and as the master when the device's write is refused
 /// [`ClientError::RecoveryNeedsReattest`] (the pair went stale since the read). A repair
 /// ([`Gate::Repair`]) also proves the holder fact first, as the master it unlocks, when the
-/// vault keeps none for its key ([`unproven_epoch`], [`prove_unlocked`]): so it always
-/// unlocks then, and a promote whose own mark failed before its proof is never left naming
-/// the old key.
+/// vault keeps no usable one of this device ([`unproven_epoch`], [`prove_unlocked`]): so it
+/// always unlocks then, and a promote whose own mark failed before its proof is never left
+/// naming the old key.
 #[allow(clippy::too_many_arguments)]
 async fn mark_gated<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -1965,11 +2003,11 @@ async fn mark_gated<R: ExecutorRpc>(
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<Marked, ClientError> {
-    // A repair holds the master again: where the vault keeps no proven fact for its key (a
-    // promote whose own mark failed before it proved one), it proves one first, or the write
-    // would keep naming the old key and the cleared receipt would owe nothing more.
+    // A repair holds the master again: where the vault keeps no usable fact of this device, it
+    // proves one first, or the write would carry the entry's old fact and the cleared receipt
+    // would owe nothing more.
     let proof_epoch = match gate {
-        Gate::Repair(_) => unproven_epoch(vault, scid)?,
+        Gate::Repair(_) => unproven_epoch(vault, scid, key_id)?,
         Gate::Custody => None,
     };
     if !stale && proof_epoch.is_none() {
@@ -2101,10 +2139,12 @@ async fn mark_gated<R: ExecutorRpc>(
 /// the vault and the note in place ([`hold_mark`]), and the other entries on this vault that
 /// the write marked `false` are marked again from the vault ([`mark_cleared_again`]). The
 /// vault's release is taken out right after the forget, and before this device's release on
-/// every failure. A failed inbox read, acknowledgement or forget released nothing either, the
-/// key still in the vault: this device's release is removed too, the error is the answer, and
-/// the entries the write marked `false` are marked from the vault again ([`mark_kept_again`]),
-/// so the caller calls again. When the removal finished with its release
+/// every failure. A failed record write, inbox read, acknowledgement or forget released
+/// nothing either, the key still in the vault: this device's release is removed too, the error
+/// is the answer, and the entries the write marked `false` (a failed write may have landed) are
+/// marked from the vault again ([`mark_kept_again`]; this device's by the next
+/// [`refresh_master`] when the proof it kept is older than the removal's "keeps none"), so the
+/// caller calls again. When the removal finished with its release
 /// in place, it retires the releases below that release ([`retire_below`]), so a repeat removal
 /// (a retry after an uncertain answer, on a vault that is empty already) keeps one release in
 /// the note, not one per removal. Answers the record version written.
@@ -2163,6 +2203,9 @@ pub async fn remove_master<R: ExecutorRpc>(
         // key, so the other entries on this vault are left as they are.
         let moved = Cell::new(false);
         let check = |record: Option<&PrivateRecord>, chain: &KelChain| {
+            // Only an attempt that passes leaves something to mark again.
+            held_own.set(false);
+            cleared.borrow_mut().clear();
             // An acquisition of this device put its note over the release: it wins, and its
             // mark follows this write. Nothing is released.
             if vault.custody_note(&scid, &own)?.map(|note| note.token()) != Some(token) {
@@ -2229,6 +2272,20 @@ pub async fn remove_master<R: ExecutorRpc>(
             // now. The vault's first, so a release there never outlives the device's.
             pop_own(vault, &scid, VAULT_NOTE, token)?;
             pop_own(vault, &scid, &own, token)?;
+            // The write may have landed with its answer lost. Entries it did not mark `false`
+            // are left as they are. The write's error is the answer.
+            let _ = mark_kept_again(
+                executor,
+                vault,
+                did,
+                &scid,
+                &own,
+                held_own.get(),
+                here,
+                &cleared.take(),
+                random,
+            )
+            .await;
             return Err(e);
         }
     };
@@ -2303,11 +2360,13 @@ pub async fn remove_master<R: ExecutorRpc>(
         // `false` with nothing owing its mark. The person removes again.
         Forgot::Kept(_) => {
             pop_own(vault, &scid, &own, token)?;
-            hold_mark_as(executor, vault, did, &scid, &own, &Reader::Executor, random).await?;
+            let own_mark =
+                hold_mark_as(executor, vault, did, &scid, &own, &Reader::Executor, random).await;
             // The write above marked the other entries on this vault `false`, and the vault
-            // still keeps a key: they are marked again from it.
+            // still keeps a key: they are marked again from it, whatever this device's mark met.
             let cleared = cleared.take();
             mark_cleared_again(executor, vault, did, &scid, here, &cleared, random).await?;
+            own_mark?;
             return Err(ClientError::CustodyMoved);
         }
     };
@@ -2346,11 +2405,15 @@ fn clear_after_removal(vault: &dyn Vault, scid: &str, chain: &KelChain) -> Resul
     Ok(())
 }
 
-/// After a removal's acknowledgement or forget failed: the vault still keeps its key, so the
-/// entries the removal's
-/// write marked `false` are marked from it again. This device's own (when it was listed holding,
-/// `held_own`) as an owed mark with its receipt, so a refresh makes the mark when this write
-/// fails; the others (`cleared`) by [`mark_cleared_again`].
+/// After a removal released nothing: the vault still keeps its key, so the entries the
+/// removal's write marked `false` are marked from it again. This device's own (when it was
+/// listed holding, `held_own`) as an owed mark with its receipt, so a refresh makes the mark
+/// when this write fails; the others (`cleared`) by [`mark_cleared_again`], whatever this
+/// device's mark met.
+///
+/// This device's mark is not written here when the record has a holder fact of it and the vault
+/// keeps no usable proof ([`has_proven_fact`]: the removal's "keeps none" is newer): proving
+/// again needs the master, so the receipt stays and the next refresh proves and marks.
 #[allow(clippy::too_many_arguments)]
 async fn mark_kept_again<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -2366,16 +2429,27 @@ async fn mark_kept_again<R: ExecutorRpc>(
     let Some(kept) = vault.master_index(scid)? else {
         return Ok(());
     };
-    if held_own {
+    let own_mark = async {
+        if !held_own {
+            return Ok(());
+        }
         let owed = CustodyNote::owed(kept, vault.custody_epoch(scid)?, random);
         note_owed(vault, scid, own, &owed)?;
         commit_own(vault, scid, own, &owed)?;
+        // Raises the vault's marks to the record's facts.
+        record::read(executor, vault, did).await?;
+        if vault.record_seen(scid)?.holder_facts.contains_key(own)
+            && !has_proven_fact(vault, scid, own)?
+        {
+            return Ok(());
+        }
         let marked =
             hold_mark_as(executor, vault, did, scid, own, &Reader::Executor, random).await?;
-        clear_own(vault, scid, own, owed.token(), &marked)?;
+        clear_own(vault, scid, own, owed.token(), &marked)
     }
+    .await;
     mark_cleared_again(executor, vault, did, scid, here, cleared, random).await?;
-    Ok(())
+    own_mark
 }
 
 /// After a removal forgot the key of vault `here`: marks `false` every entry that still names

@@ -23,7 +23,7 @@ flow ── identity.* ──► ViaStore ── HTTPS, signed with the device k
 | device key (`Signer`) | signs store requests, pre-join inbox reads, claims, the co-signature of an `incept` and record envelopes |
 | X25519 key (`EncKey`) | opens inbox messages and unwraps the record key |
 | `Clock`, `Random` | the expiry and nonce of a request, and the random value of a device string |
-| `StoreEndpoint` | the store URL and the trusted store keys, which the app ships pinned and never takes from the store |
+| `StoreEndpoint` | the store URL and the trusted store keys, which the app ships pinned and never takes from the store. A pre-join inbox read tries each until the store accepts the name |
 | `LogCheckpoints` | the accepted head of each identity's log |
 
 2. The app passes the SCID that the device key speaks for, which it keeps in its own storage (`ViaStore::identity`). Without it, the device speaks for an identity only after it publishes an `incept` that lists its key, or after the person accepts a claim ([Joining](../joining.md)). A log that lists the key binds nothing by itself.

@@ -12,6 +12,7 @@ use ad4m_identity_client::flows::link::LinkFlow;
 use ad4m_identity_client::flows::master::{refresh_master, remove_master, take_master, Refreshed};
 use ad4m_identity_client::flows::requests::{answer, ask_for_master, check_poster, Answered};
 use ad4m_identity_client::flows::revoke::revoke;
+use ad4m_identity_client::flows::rotate::rotate;
 use ad4m_identity_client::flows::unlink::unlink_key;
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::store::{
@@ -1044,6 +1045,74 @@ async fn a_phone_claims_a_ticket_from_its_pre_join_inbox() {
     let entries = inbox(&phone_rpc).await;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["kind"].as_str().unwrap(), "master");
+}
+
+// An app that ships two store keys while the store rotates its key, the store's own second: the
+// pre-join read the store refuses under the first is signed again under the next.
+#[tokio::test]
+async fn a_pre_join_read_moves_to_the_store_key_the_store_holds() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 44).await;
+
+    let other = StoreKey::from_secret([99; 32]).did();
+    let mut keys = vec![other.strip_prefix("did:key:").unwrap().to_string()];
+    keys.extend(store_keys());
+    let key = SigningKey::from_bytes(&[3; 32]);
+    let enc = SoftEncKey::from_ed25519(&key);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let phone_rpc = ViaExecutor::new(ViaStore::new(
+        Box::new(TapHttp {
+            inner: RouterHttp {
+                router: router.clone(),
+            },
+            sent: sent.clone(),
+            reseal: Arc::new(Mutex::new(None)),
+        }),
+        Box::new(key),
+        Box::new(enc),
+        Box::new(SystemClock),
+        Box::new(OsRandom),
+        StoreEndpoint {
+            url: STORE_URL.to_string(),
+            keys,
+        },
+        None,
+    ));
+    let prepared = phone_rpc
+        .rpc()
+        .call("identity.prepareDevice", json!({}))
+        .await
+        .unwrap();
+    let device = DeviceString::parse(prepared["device"].as_str().unwrap()).unwrap();
+    LinkFlow::scan(
+        &holder,
+        &holder_vault,
+        &did,
+        OfferKind::Device,
+        &device,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+
+    let entries = inbox(&phone_rpc).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["did"].as_str().unwrap(), did);
+
+    // The key that worked is kept: one read per call now, and the claimed ticket is gone.
+    sent.lock().unwrap().clear();
+    assert_eq!(inbox(&phone_rpc).await, Vec::<Value>::new());
+    let pre_reads = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "GET" && r.url.contains("/v1/inbox/pre/"))
+        .count();
+    assert_eq!(pre_reads, 1);
 }
 
 /// The seed of the phone whose pre-join traffic the `r` tests watch.
@@ -3040,6 +3109,8 @@ enum Fault {
     ClaimDropped,
     /// The store takes an append, then refuses every log read after it.
     NoLogAfterAppend,
+    /// The store takes an append and answers it with more than a reply may hold.
+    OversizedAppendReply,
     /// A joined inbox page holds one message.
     OneMessagePages,
     /// As `OneMessagePages`, and the first page's message does not open.
@@ -3081,6 +3152,10 @@ impl HttpClient for FaultHttp {
             self.appended.set(true);
         }
         match fault {
+            Fault::OversizedAppendReply if append => {
+                // Past `ViaStore`'s `MAX_REPLY_BYTES`.
+                response.body.resize(32 * 1024 * 1024, b' ');
+            }
             Fault::OneMessagePages | Fault::FirstPageDoesNotOpen if joined => {
                 let mut listed: Vec<Value> = serde_json::from_slice(&response.body).unwrap();
                 listed.truncate(1);
@@ -3148,6 +3223,33 @@ async fn a_publish_whose_confirmation_cannot_be_read_is_no_refusal() {
     }
     fault.set(Fault::None);
     publish(&phone_rpc, &events).await.unwrap();
+}
+
+// The store took a rotation and its reply is too large to read: that refuses nothing, so the
+// flow finds the event in the log and the rotation stands, with its new key kept.
+#[tokio::test]
+async fn a_rotation_answered_with_an_oversized_reply_stands() {
+    let (router, _dir) = store();
+    let (phone_rpc, fault, _gate) = faulty_phone(&router, 1);
+    let vault = MemoryVault::new();
+    let did = create(&phone_rpc, &vault, 77).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+
+    fault.set(Fault::OversizedAppendReply);
+    let words = words::from_entropy(&[77; 16]);
+    let rotated = rotate(
+        &phone_rpc,
+        &vault,
+        &did,
+        &words,
+        &[],
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rotated.index, 1);
+    assert_eq!(vault.master_index(&scid).unwrap(), Some(1));
 }
 
 // A claim that has bound nothing is cancelled even while the store cannot be reached, and a
