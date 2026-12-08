@@ -1234,9 +1234,9 @@ current master key:
   master or a later one.
 - *Removes the master key from a device* only while the record lists another copy of the
   current master key in another vault, signed earlier by that device and the master key. This
-  does not prove that the copy still exists: a lost or wiped device counts until it writes again
-  or is revoked, and a rolled-back store can show a removed copy; the recovery words remain the
-  way back. A listed copy is another device valid at the head that the log lets keep it, listed
+  does not prove that the copy still exists. A device whose vault lost the key lists itself
+  `false` at its next refresh (below); a device that can no longer sign counts until it is
+  revoked. A rolled-back store can show a removed copy. The recovery words remain the way back. A listed copy is another device valid at the head that the log lets keep it, listed
   `holdsMaster: true` with `masterIndex` equal to the index of the log's current master and a
   `vault` that is not this device's vault, and its own `holderFact` saying the same, that `vault`
   included. An entry
@@ -1302,6 +1302,14 @@ current master key:
   own and those of earlier attempts. The receipt is for one index: after a rotation it writes
   nothing and the entry stays `false`. After a removal that was cut off, no mark says `true`
   until the custody epoch moves.
+- *Says that its vault lost the key.* A vault can lose the key with no removal: it is wiped,
+  or the app is installed again and the device key survives. When a refresh of a live identity
+  finds that the vault keeps no key, none waits in the inbox, and the record still lists this
+  device `holdsMaster: true`, the app writes `false` on that entry, with its `holderFact` saying
+  it keeps none, and on the entries that name this vault. The entry of this device goes `false`
+  whichever `vault` it names, because a wiped vault has a new id. The app writes nothing while
+  the vault cannot say whether it keeps a key, while the device's custody note holds an intent
+  or a receipt, or while a removal of the vault is pending.
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
   `vault` id of the vault that keeps master #0 and its `holderFact`, so it

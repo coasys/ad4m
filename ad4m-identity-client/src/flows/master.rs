@@ -150,6 +150,12 @@
 //! the device's holding unchanged: a key in a shared vault without a receipt of this device can
 //! be another device's, and a key in a vault that a removal is emptying can be gone soon.
 //!
+//! **A lost key.** A vault can lose its key with no removal: it is wiped, or the app is
+//! installed again and the device key survives. The record then still lists the device holding,
+//! and another holder's removal counts that entry. So a [`refresh_master`] that finds no key
+//! lists its own device `false`, with its "keeps none" fact ([`sweep_emptied`]). A device
+//! that can no longer sign writes nothing: it counts until the log revokes it.
+//!
 //! Why a mark never outlives a release (a happens-before argument, not one atomic step): every
 //! holder mark reads the note again inside its record write, after the record version it
 //! builds on was read ([`record::write_if`]). A removal writes its release before its
@@ -1671,7 +1677,8 @@ pub enum Refreshed {
     /// it keeps ([`Vault::master_index`] is `None`), or keeps a still-replaced key at another
     /// index than the one read (installed by another app in between: [`Forgot::Kept`]).
     /// Nothing was forgotten and nothing asked. A device that never held it asks with
-    /// [`super::requests::ask_for_master`].
+    /// [`super::requests::ask_for_master`]. With no key kept, the record can have been
+    /// written: this device then keeps no copy ([`refresh_master`], step 6).
     Unknown,
 }
 
@@ -1720,6 +1727,12 @@ pub enum Refreshed {
 ///    names an index behind the log's current master): a `send-master` request asks a holder
 ///    for the current one, and then the vault forgets the old key ([`Refreshed::Asked`]), so
 ///    a post that fails leaves it for the next refresh.
+/// 6. The identity is live, the vault keeps no key ([`Vault::keeps_master`]), none waited, and
+///    the record lists this device `holdsMaster: true`: this device is listed `false`, with its
+///    "keeps none" fact, and so are the other entries that name this vault
+///    ([`Refreshed::Unknown`]). Not while the device's custody note holds an acquisition
+///    ([`CustodyNote::MarkOwed`]) or a removal of the vault is pending ([`vault_emptying`]).
+///    A read or write that fails here is the answer's error, and the next refresh tries again.
 ///
 /// Before a staged key is discarded or a kept one forgotten, the log is checked against the
 /// vault's used-head mark and its kept event (`request::check_used`): a sibling branch, an ended
@@ -1870,6 +1883,17 @@ pub async fn refresh_master<R: ExecutorRpc>(
                 }
                 Forgot::Kept(_) => Ok(Refreshed::Unknown),
             }
+        }
+        // No key, or one whose index the vault cannot tell. With none, a record that still
+        // lists this device holding is corrected: another holder's removal counts that entry.
+        None => {
+            let head = chain.head().seq;
+            let own = executor.status().await?.key_id;
+            if let Some(own) = own.filter(|own| state.key_valid_at(own, head)) {
+                let here = vault.vault_id(&scid)?;
+                sweep_emptied(executor, vault, did, &scid, here, Some(&own), random).await?;
+            }
+            Ok(Refreshed::Unknown)
         }
         _ => Ok(Refreshed::Unknown),
     }
@@ -2189,9 +2213,10 @@ async fn mark_gated<R: ExecutorRpc>(
 
 /// Removes the master key of `did`, its executor's identity, from this device. Refused with
 /// [`ClientError::OnlyCopy`] unless the record lists another device valid at the head as holding
-/// the current master key ([`another_copy`]). A listing proves no live copy: a lost or wiped
-/// device counts until it writes again or is revoked. The record lists it as `holdsMaster: true` with the log's current
-/// master index, its own holder fact says the same, and the log lets it keep the master key
+/// the current master key ([`another_copy`]). A listing proves no live copy. A device whose
+/// vault lost the key lists itself `false` at its next [`refresh_master`]; a device that can
+/// no longer sign counts until it is revoked. The record lists it as `holdsMaster: true` with
+/// the log's current master index, its own holder fact says the same, and the log lets it keep the master key
 /// ([`may_keep_master`]; the record's device kind grants nothing, any linked device can write
 /// the record). The check runs on the
 /// record version the write builds on, again after each stale version ([`record::write_if`]),
@@ -2511,7 +2536,7 @@ pub async fn remove_master<R: ExecutorRpc>(
                 .version;
             // The same for the other entries on this vault: a mark of theirs whose store
             // came before the epoch read may have landed after the write above.
-            sweep_emptied(executor, vault, did, &scid, here, random)
+            sweep_emptied(executor, vault, did, &scid, here, None, random)
                 .await?
                 .unwrap_or(marked)
         }
@@ -2618,29 +2643,60 @@ async fn mark_kept_again<R: ExecutorRpc>(
     own_mark
 }
 
-/// After a removal forgot the key of vault `here`: marks `false` every entry that still names
-/// `here` ([`Change::VaultEmptied`]), while the vault keeps no key of `scid`. Checked on the
-/// version the write builds on: a key stored since is followed by its own mark, which this
-/// write never overwrites. `None` when no entry names `here` or the vault keeps a key again:
-/// nothing written.
+/// Marks `false` every entry that still names vault `here` ([`Change::VaultEmptied`]) while the
+/// vault keeps no key of `scid`. Checked on the version the write builds on: a key stored since
+/// is followed by its own mark, which this write never overwrites. `None`: nothing written.
+///
+/// - `own: None`, after a removal forgot the key: written when an entry names `here`.
+/// - `own: Some`, a [`refresh_master`] that found no key: written only while the record lists
+///   that device, the executor's own, `holdsMaster: true`. Its entry goes `false` whichever
+///   vault it names (a wiped vault draws a new id), with its "keeps none" fact. Not while the
+///   vault cannot say that it keeps none ([`Vault::keeps_master`]), while an acquisition is on
+///   the device's custody note, or while a removal of the vault is pending
+///   ([`vault_emptying`]).
 async fn sweep_emptied<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
     scid: &str,
     here: VaultId,
+    own: Option<&KeyId>,
     random: &dyn Random,
 ) -> Result<Option<u64>, ClientError> {
     let idle = Cell::new(false);
     let check = |record: Option<&PrivateRecord>, _: &KelChain| {
-        let named = record.is_some_and(|r| r.devices.values().any(|e| e.vault == Some(here)));
-        if !named || vault.master_index(scid)?.is_some() {
+        let holds = match own {
+            None => {
+                record.is_some_and(|r| r.devices.values().any(|e| e.vault == Some(here)))
+                    && vault.master_index(scid)?.is_none()
+            }
+            Some(own) => {
+                record
+                    .and_then(|r| r.devices.get(own))
+                    .is_some_and(|entry| entry.holds_master == HoldsMaster::Yes)
+                    && !vault.keeps_master(scid)?
+                    && !vault.custody_note(scid, own)?.is_some_and(|note| {
+                        note.layers()
+                            .iter()
+                            .any(|layer| matches!(layer, CustodyNote::MarkOwed { .. }))
+                    })
+                    && !vault_emptying(vault, scid, vault.custody_epoch(scid)?)?
+            }
+        };
+        if !holds {
             idle.set(true);
             return Err(ClientError::CustodyNoteMoved);
         }
         Ok(())
     };
-    let changes = [Change::VaultEmptied { vault: here }];
+    let mut changes = vec![Change::VaultEmptied { vault: here }];
+    if let Some(own) = own {
+        changes.push(Change::HoldsMaster {
+            key_id: own.clone(),
+            holds: HoldsMaster::No,
+        });
+        changes.push(Change::HolderFact { kept: None });
+    }
     match record::write_if(executor, vault, did, &changes, &check, random).await {
         Ok(version) => Ok(Some(version)),
         Err(ClientError::CustodyNoteMoved) if idle.get() => Ok(None),
@@ -2859,9 +2915,11 @@ async fn mark_cleared_again<R: ExecutorRpc>(
     for _ in 0..record::MAX_WRITES {
         let fenced = vault.custody_epoch(scid)?;
         let Some(kept) = vault.master_index(scid)? else {
-            return Ok(sweep_emptied(executor, vault, did, scid, here, random)
-                .await?
-                .or(written));
+            return Ok(
+                sweep_emptied(executor, vault, did, scid, here, None, random)
+                    .await?
+                    .or(written),
+            );
         };
         if vault_emptying(vault, scid, fenced)? {
             return Ok(written);

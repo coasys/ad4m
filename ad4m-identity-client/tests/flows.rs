@@ -2174,11 +2174,16 @@ impl Vault for RefusingVault {
     }
 
     fn master_index(&self, scid: &str) -> Result<Option<u32>, ad4m_identity_client::VaultError> {
+        self.allows("master_index")?;
         // Not a refusal: the vault cannot vouch for the index of the key it keeps.
         if self.1.contains(&"unknown_index") {
             return Ok(None);
         }
         self.0.master_index(scid)
+    }
+    fn keeps_master(&self, scid: &str) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.allows("keeps_master")?;
+        self.0.keeps_master(scid)
     }
 
     fn stage_master(
@@ -7804,6 +7809,241 @@ async fn a_promote_whose_holder_fact_the_vault_refuses_claims_no_master() {
     assert_eq!((d1.holds_master, d1.master_index), (HoldsMaster::No, None));
 }
 
+/// What the record says about the master key and device `key_id`: the entry's `holdsMaster` and
+/// `vault`, and the `holdsMaster` of the holder fact the device itself signed.
+async fn custody_claim(
+    x: &Custody,
+    vault: &dyn Vault,
+    did: &str,
+    key_id: &str,
+) -> (HoldsMaster, Option<record_core::VaultId>, Option<bool>) {
+    let chain = chain_of(x, did).await;
+    let opened = record::read(x, vault, did).await.unwrap().unwrap();
+    let entry = &opened.record.devices[key_id];
+    (
+        entry.holds_master,
+        entry.vault,
+        record_core::own_fact(&chain, key_id, entry).map(|fact| fact.holds_master),
+    )
+}
+
+/// `a` (d1) and `desk` (d2) both keep the master key, each in its own vault.
+async fn two_vaults(seed: u8) -> (Custody, Custody, MemoryVault, MemoryVault, String) {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    let did = create(&a, &vault, seed).await;
+    holding_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        &desk_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    (a, desk, vault, desk_vault, did)
+}
+
+/// The vault loses its key and keeps its id, as when the item alone is deleted.
+fn lose_the_key(vault: &MemoryVault, scid: &str) {
+    let epoch = vault.custody_epoch(scid).unwrap();
+    vault.forget_master_at(scid, epoch).unwrap();
+    assert!(!vault.keeps_master(scid).unwrap());
+}
+
+/// A device that the record lists holding and whose vault lost the key (the item alone, or the
+/// whole vault with its id, as after a reinstall) says at its next refresh that it keeps none,
+/// in its own signed word. Another holder's removal then finds no other copy and is refused. A
+/// write that fails is the answer, and the next refresh makes it.
+#[tokio::test]
+async fn a_refresh_unlists_a_device_whose_vault_lost_the_key() {
+    for wiped in [false, true] {
+        let (a, desk, vault, desk_vault, did) = two_vaults(210).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        let desk_vault = if wiped {
+            MemoryVault::new()
+        } else {
+            lose_the_key(&desk_vault, &scid);
+            desk_vault
+        };
+
+        desk.fake().refuse_record_put.set(true);
+        let failed = refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom).await;
+        assert!(failed.is_err(), "wiped: {wiped}: {failed:?}");
+        desk.fake().refuse_record_put.set(false);
+
+        let refreshed = refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+
+        assert!(matches!(refreshed, Refreshed::Unknown), "{refreshed:?}");
+        assert_eq!(
+            custody_claim(&a, &vault, &did, "d2").await,
+            (HoldsMaster::No, None, Some(false)),
+            "wiped: {wiped}"
+        );
+        let puts = desk.fake().record_puts.get();
+        refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert_eq!(desk.fake().record_puts.get(), puts, "written once");
+
+        let removed = remove_master(&a, &vault, &did, &OsRandom).await;
+        assert!(
+            matches!(removed, Err(ClientError::OnlyCopy)),
+            "wiped: {wiped}: {removed:?}"
+        );
+        assert_eq!(vault.master_index(&scid).unwrap(), Some(0));
+    }
+}
+
+/// A vault that cannot tell leaves the record as it is: one that keeps a key whose index it
+/// cannot vouch for, and one that cannot be read. Once it can say that it keeps none, the
+/// device is unlisted.
+#[tokio::test]
+async fn a_refresh_unlists_nothing_while_the_vault_cannot_tell() {
+    let (a, desk, vault, desk_vault, did) = two_vaults(211).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let listed = custody_claim(&a, &vault, &did, "d2").await;
+    assert_eq!(listed.0, HoldsMaster::Yes);
+    let puts = desk.fake().record_puts.get();
+
+    let unsure = RefusingVault(desk_vault, &["unknown_index"]);
+    let refreshed = refresh_master(&desk, &unsure, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(matches!(refreshed, Refreshed::Unknown), "{refreshed:?}");
+
+    let mut desk_vault = unsure.0;
+    lose_the_key(&desk_vault, &scid);
+    let refusals: [&[&str]; 2] = [&["master_index"], &["keeps_master"]];
+    for refused in refusals {
+        let broken = RefusingVault(desk_vault, refused);
+        let refreshed = refresh_master(&desk, &broken, &did, &SystemClock, &OsRandom).await;
+        assert!(
+            matches!(refreshed, Err(ClientError::Vault(VaultError::Cancelled))),
+            "{refused:?}: {refreshed:?}"
+        );
+        desk_vault = broken.0;
+    }
+    assert_eq!(desk.fake().record_puts.get(), puts);
+    assert_eq!(custody_claim(&a, &vault, &did, "d2").await, listed);
+
+    refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(
+        custody_claim(&a, &vault, &did, "d2").await.0,
+        HoldsMaster::No
+    );
+}
+
+/// Nothing is unlisted while an acquisition of this device is open (an intent or a receipt on
+/// its custody note) or while a removal of the vault is pending.
+#[tokio::test]
+async fn a_refresh_unlists_nothing_during_a_take_or_a_removal() {
+    let (a, desk, vault, desk_vault, did) = two_vaults(212).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    lose_the_key(&desk_vault, &scid);
+    let listed = custody_claim(&a, &vault, &did, "d2").await;
+    assert_eq!(listed.0, HoldsMaster::Yes);
+    let puts = desk.fake().record_puts.get();
+    let epoch = desk_vault.custody_epoch(&scid).unwrap();
+
+    let intent = CustodyNote::owed(0, epoch, &OsRandom);
+    let mut receipt = CustodyNote::owed(0, epoch, &OsRandom);
+    if let CustodyNote::MarkOwed { acquired, .. } = &mut receipt {
+        *acquired = true;
+    }
+    let release = CustodyNote::released(epoch, &OsRandom);
+    let pending = [
+        ("d2", intent),
+        ("d2", receipt),
+        (ad4m_identity_client::VAULT_NOTE, release),
+    ];
+    for (slot, note) in pending {
+        assert!(desk_vault
+            .swap_custody_note(&scid, slot, None, Some(&note))
+            .unwrap());
+        let refreshed = refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert!(matches!(refreshed, Refreshed::Unknown), "{refreshed:?}");
+        assert_eq!(desk.fake().record_puts.get(), puts, "{note:?}");
+        assert!(desk_vault
+            .swap_custody_note(&scid, slot, Some(&note), None)
+            .unwrap());
+    }
+    assert_eq!(custody_claim(&a, &vault, &did, "d2").await, listed);
+
+    refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(
+        custody_claim(&a, &vault, &did, "d2").await.0,
+        HoldsMaster::No
+    );
+}
+
+/// The refresh of a lost vault writes this device's entry and the entries on this vault, never
+/// another vault's. A second app on the vault (d3) goes with it while the vault keeps its id.
+/// A wiped vault has a new id, so d3's entry names another vault: d3's own refresh unlists it.
+#[tokio::test]
+async fn a_refresh_of_a_lost_vault_touches_no_other_vaults_entry() {
+    for wiped in [false, true] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let desk = custody(&store, 2);
+        let sibling = custody(&store, 3);
+        let vault = MemoryVault::new();
+        let desk_vault = MemoryVault::new();
+        let did = create(&a, &vault, 213).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        for app in [&desk, &sibling] {
+            holding_app(
+                &a,
+                &vault,
+                &did,
+                app,
+                &desk_vault,
+                entry("Desk", DeviceKind::DesktopApp),
+            )
+            .await;
+        }
+        let before = record::read(&a, &vault, &did).await.unwrap().unwrap();
+        let desk_vault = if wiped {
+            MemoryVault::new()
+        } else {
+            lose_the_key(&desk_vault, &scid);
+            desk_vault
+        };
+
+        refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+
+        let after = record::read(&a, &vault, &did).await.unwrap().unwrap();
+        assert_eq!(after.record.devices["d1"], before.record.devices["d1"]);
+        assert_eq!(after.record.devices["d2"].holds_master, HoldsMaster::No);
+        if wiped {
+            assert_eq!(after.record.devices["d3"], before.record.devices["d3"]);
+            refresh_master(&sibling, &desk_vault, &did, &SystemClock, &OsRandom)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            custody_claim(&a, &vault, &did, "d3").await.0,
+            HoldsMaster::No,
+            "wiped: {wiped}"
+        );
+        let after = record::read(&a, &vault, &did).await.unwrap().unwrap();
+        assert_eq!(after.record.devices["d1"], before.record.devices["d1"]);
+    }
+}
+
 /// The master index that the entry of `key_id` proves it holds, by its own holder fact.
 async fn proven_index(x: &Custody, vault: &dyn Vault, did: &str, key_id: &str) -> Option<u32> {
     let chain = chain_of(x, did).await;
@@ -8383,6 +8623,9 @@ impl Vault for PromotedFirst {
     }
     fn master_index(&self, scid: &str) -> Result<Option<u32>, ad4m_identity_client::VaultError> {
         self.0.master_index(scid)
+    }
+    fn keeps_master(&self, scid: &str) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.0.keeps_master(scid)
     }
     fn stage_master(
         &self,
@@ -9001,6 +9244,9 @@ impl Vault for LaggingIndex {
         }
         self.inner.master_index(scid)
     }
+    fn keeps_master(&self, scid: &str) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.inner.keeps_master(scid)
+    }
     fn stage_master(
         &self,
         scid: &str,
@@ -9328,6 +9574,9 @@ impl Vault for SharedVault {
     }
     fn master_index(&self, scid: &str) -> Result<Option<u32>, ad4m_identity_client::VaultError> {
         self.0.master_index(scid)
+    }
+    fn keeps_master(&self, scid: &str) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.0.keeps_master(scid)
     }
     fn stage_master(
         &self,
@@ -10393,6 +10642,9 @@ impl Vault for InstallBeforeForget {
     }
     fn master_index(&self, scid: &str) -> Result<Option<u32>, ad4m_identity_client::VaultError> {
         self.inner.master_index(scid)
+    }
+    fn keeps_master(&self, scid: &str) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.inner.keeps_master(scid)
     }
     fn stage_master(
         &self,
@@ -11912,6 +12164,9 @@ impl Vault for CancelRecordUnlock<'_> {
     }
     fn master_index(&self, scid: &str) -> Result<Option<u32>, ad4m_identity_client::VaultError> {
         self.inner.master_index(scid)
+    }
+    fn keeps_master(&self, scid: &str) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.inner.keeps_master(scid)
     }
     fn stage_master(
         &self,
@@ -14102,6 +14357,9 @@ impl Vault for FaultVault {
             return Err(Self::crashed());
         }
         self.inner.master_index(scid)
+    }
+    fn keeps_master(&self, scid: &str) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.inner.keeps_master(scid)
     }
     fn keep_holder_fact(
         &self,
