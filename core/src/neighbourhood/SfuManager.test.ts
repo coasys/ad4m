@@ -1012,6 +1012,36 @@ test("a failed post-join reconcile is retried with backoff and then removes the 
     }
 })
 
+test("a retry timer firing while a resume is already in flight queues no third RPC", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+    try {
+        const api = fakeApi()
+        const { manager, held, left, finish } = await reconcileSetup(api)
+        const held2 = deferred<any>()
+        api.sfuCallResume
+            .mockRejectedValueOnce(new RpcError(408, "timeout"))
+            .mockImplementationOnce(() => held2.promise)
+        await finish()
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(1)
+        // Socket comes back: a deferred resume goes out and is held.
+        api.emitReconnect()
+        await flush()
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(2)
+        // The retry timer fires while it is in flight.
+        await jest.advanceTimersByTimeAsync(500)
+        await flush()
+        held2.resolve({ listed: true, roster: { revision: nextRevision++, participants: held.participants } })
+        await flush()
+        await flush()
+        await jest.advanceTimersByTimeAsync(10000)
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(2)
+        expect(left).toEqual([BOB])
+        await manager.leave()
+    } finally {
+        jest.useRealTimers()
+    }
+})
+
 test("the post-join reconcile retry is bounded and warns after the last failure", async () => {
     jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
     const warn = jest.spyOn(console, "warn").mockImplementation(() => {})

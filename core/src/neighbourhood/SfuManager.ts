@@ -1561,6 +1561,10 @@ export class SfuManager {
         setTimeout(() => {
             if (!this.reconcileAfterJoin) return
             if (this.state.peerConnection !== pc || this.state.participantId !== participantId) return
+            // An equivalent ask is already out: it settles the reconcile, or
+            // on failure schedules the next retry itself. Never queue a
+            // follow-up (`resumeAgain`) for the timer.
+            if (this.resumeInFlight === pc) return
             this.resume(pc)
         }, delay)
     }
