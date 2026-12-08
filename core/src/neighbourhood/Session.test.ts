@@ -463,6 +463,29 @@ describe("mesh path", () => {
             consoleWarn.mockRestore()
         })
 
+        it("closes the mesh before a stalled retry read resolves, and never writes after", async () => {
+            const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
+            const { session, setOnlineStatus, ownOnlineStatus } = retrySession()
+            let finishRead: (v: unknown) => void = () => {}
+            ownOnlineStatus
+                .mockResolvedValueOnce({ data: { links: [] } })
+                .mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve }))
+            await session.join(fakeMediaStream())
+            await new Promise((r) => setTimeout(r, 0))
+            expect(setOnlineStatus).toHaveBeenCalledTimes(1)
+            mockMeshManagerInstance.leave.mockClear()
+
+            // The read is still unresolved: leave must complete and close media.
+            await session.leave()
+            expect(mockMeshManagerInstance.leave).toHaveBeenCalledTimes(1)
+            expect(session.getState()).toBe("idle")
+
+            finishRead({ data: { links: [] } })
+            await new Promise((r) => setTimeout(r, 20))
+            expect(setOnlineStatus).toHaveBeenCalledTimes(1)
+            consoleWarn.mockRestore()
+        })
+
         it("withdraws a retry write that was already issued when leave began", async () => {
             const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
             const { session, setOnlineStatus } = retrySession()

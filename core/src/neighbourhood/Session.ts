@@ -317,6 +317,8 @@ export function createSession(config: SessionImplConfig): Session {
     let presenceEpoch = 0
     /** An announce in flight: a withdraw waits for it, so a write it already issued cannot land after the withdraw. */
     let announcing: Promise<void> | null = null
+    /** The status write an announce already issued (never the read before it). */
+    let announceWrite: Promise<void> | null = null
 
     /**
      * Whether `peer`, carrying the marker, has not beaten for {@link PRESENCE_STALE_MS}.
@@ -378,7 +380,9 @@ export function createSession(config: SessionImplConfig): Session {
                 // Left or replaced while reading: never write for a call this session no longer owns.
                 if (!owns()) return
                 statusBeforeCall = before
-                await setOnlineStatus({ links: [...before, ...callLinks()] })
+                const write = setOnlineStatus({ links: [...before, ...callLinks()] })
+                announceWrite = write.then(() => undefined, () => undefined)
+                await write
                 // A write issued before a leave still landed: mark it so the
                 // withdraw (which awaits this) takes it out. Not after a replace:
                 // the link is the replacement's now.
@@ -415,11 +419,23 @@ export function createSession(config: SessionImplConfig): Session {
         repairing = write
     }
 
-    /** Take this call's presence link and marker out of the agent's status again. */
-    async function withdrawCallPresence(): Promise<void> {
-        if (!setOnlineStatus) return
+    /**
+     * Fence presence at hang-up: bump the epoch so a pending read never writes,
+     * and return the write an announce already issued (if any). Never the read:
+     * a stalled read must not keep media open.
+     */
+    function fencePresence(): Promise<void> | null {
         presenceEpoch++
-        if (announcing) await announcing
+        const issued = announceWrite
+        announceWrite = null
+        announcing = null
+        return issued
+    }
+
+    /** Take this call's presence link and marker out of the agent's status again. */
+    async function withdrawCallPresence(issued: Promise<void> | null = fencePresence()): Promise<void> {
+        if (!setOnlineStatus) return
+        if (issued) await issued
         if (!announced) return
         announced = false
         if (repairing) await repairing
@@ -722,10 +738,13 @@ export function createSession(config: SessionImplConfig): Session {
             setState("leaving")
             stopRosterPolling()
             releaseDevice()
-            await withdrawCallPresence()
+            // Hang up first: bump the epoch (fences any pending read) and close
+            // media at once; only then settle the presence write.
+            const fenced = fencePresence()
             if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
             if (meshManager) { await meshManager.leave(); meshManager = null }
             if (sfuManager) { await sfuManager.leave(); sfuManager = null }
+            await withdrawCallPresence(fenced)
             setState("idle")
         },
 
