@@ -11,7 +11,8 @@ import type { FaultWindow, Rules } from "../invariants.js";
 import type { Fault, InjectedFault } from "../faults/inject.js";
 import { injectFault } from "../faults/inject.js";
 import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
-import { Call } from "./call.js";
+import { Call, type Check } from "./call.js";
+import { sleep } from "./time.js";
 import { CAMERA } from "./media.js";
 import type { Size } from "./protocol.js";
 import { Participant } from "./participant.js";
@@ -54,6 +55,8 @@ export interface FaultStep {
   users: string[];
   uninterrupted?: boolean;
   expectedDepartures?: FaultWindow["expectedDepartures"];
+  /** Timed kernel cuts: observe within the cut, not before a second full hold. */
+  cut?: { deadline(): number; check: Check; observeMs: number; label: string };
   during?(): Promise<void>;
   recovered?(fault: InjectedFault): Promise<void>;
 }
@@ -70,9 +73,21 @@ export async function faultSteps(ctx: E2eContext, call: Call, steps: FaultStep[]
     const fault = injectFault(call.monitor, row.fault, row.users, row);
     try {
       await fault.apply();
-      await row.during?.();
-      if (row.hold) await call.holds(() => [], row.hold, row.at);
-    } finally { await fault.clear(); }
+      if (row.cut) {
+        const deadline = row.cut.deadline();
+        await call.eventually(row.cut.check, row.cut.observeMs, row.cut.label, deadline);
+        while (performance.now() < deadline) await sleep(deadline - performance.now());
+      } else {
+        await row.during?.();
+        if (row.hold) await call.holds(() => [], row.hold, row.at);
+      }
+    } catch (error) {
+      try { await fault.clear(); } catch (cleanup) {
+        throw new AggregateError([error, cleanup], `${row.at}: ${error}; cleanup also failed: ${cleanup}`);
+      }
+      throw error;
+    }
+    await fault.clear();
     await row.recovered?.(fault);
     await call.monitor.untilRecovered(fault.window!);
   });

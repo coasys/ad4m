@@ -164,9 +164,9 @@ export class Call {
     this.who(name).kill();
   }
 
-  async snapshots(): Promise<Map<string, Snapshot>> {
+  async snapshots(signal?: AbortSignal): Promise<Map<string, Snapshot>> {
     const entries = await Promise.all(
-      [...this.present].map(async (name) => [name, await this.who(name).snapshot()] as const),
+      [...this.present].map(async (name) => [name, await this.who(name).snapshot(signal)] as const),
     );
     return new Map(entries);
   }
@@ -186,30 +186,33 @@ export class Call {
    * a snapshot started inside the bound and answered after it shows the call
    * after the bound, so it fails. Each snapshot waits at most the budget left.
    */
-  async eventually(check: Check, timeoutMs: number, label: string): Promise<number> {
-    const started = Date.now();
-    const deadline = started + timeoutMs;
+  async eventually(check: Check, timeoutMs: number, label: string, cutDeadline = Infinity): Promise<number> {
+    const now = Number.isFinite(cutDeadline) ? () => performance.now() : Date.now;
+    const started = now();
+    const deadline = Math.min(started + timeoutMs, cutDeadline);
     let problems: string[] = [];
     for (;;) {
+      if (Number.isFinite(cutDeadline) && now() >= deadline) break;
+      const sampling = Number.isFinite(cutDeadline) ? new AbortController() : undefined;
       try {
-        problems = check(await within(deadline - Date.now(), this.snapshots(), `${label}: snapshots`), false);
+        problems = check(await within(deadline - now(), this.snapshots(sampling?.signal), `${label}: snapshots`), false);
       } catch (error) {
         // Keep what the last snapshots showed: that, not the late snapshot, is why the check failed.
         problems = [...problems, error instanceof Error ? error.message : String(error)];
         break;
-      }
-      const took = Date.now() - started;
+      } finally { sampling?.abort(); }
+      const took = now() - started;
       if (problems.length === 0) {
-        if (took <= timeoutMs) return took;
+        if (started + took <= deadline) return took;
         problems = [`true only after ${took} ms`];
         break;
       }
-      if (Date.now() >= deadline) break;
-      await sleep(Math.min(POLL_MS, deadline - Date.now()));
-      if (Date.now() >= deadline) break;
+      if (now() >= deadline) break;
+      await sleep(Math.min(POLL_MS, deadline - now()));
+      if (now() >= deadline) break;
     }
     const shown = problems.slice(0, 12).join("; ") + (problems.length > 12 ? `; … ${problems.length - 12} more` : "");
-    throw new Error(`${label}: not true within ${timeoutMs} ms — ${shown}`);
+    throw new Error(`${label}: not true within ${Math.round(deadline - started)} ms — ${shown}`);
   }
 
   /** `check` is true now, on one set of snapshots: there is no bound to wait out. */

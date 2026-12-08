@@ -14,13 +14,14 @@ export const e15Row = {
   },
   // The port retains the original row's gate; no new kernel fault implementation.
   unavailable: () => netAvailable() ? null : "needs passwordless `sudo -n tc`",
-  steps(ctx: E2eContext, call: Call, net: NetLease) {
+  steps(ctx: E2eContext, call: Call, net: NetLease, portsOf = socketPorts) {
     return [4_000, 30_000].map((hold) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let extensionError: unknown;
       let rebuilds = 0;
+      let deadline = 0;
       const cut = new Set<string>();
-      const fresh = () => socketPorts(call.who("u2").pid).filter((s) => !cut.has(`${s.protocol}/${s.port}`));
+      const fresh = () => portsOf(call.who("u2").pid).filter((s) => !cut.has(`${s.protocol}/${s.port}`));
       const remember = (ports: ReturnType<typeof socketPorts>) => ports.forEach((s) => cut.add(`${s.protocol}/${s.port}`));
       return {
         at: `u2 drops out for ${hold / 1000} s`, users: ["u2"], hold, recoverMs: hold < 10_000 ? 20_000 : 60_000,
@@ -32,7 +33,9 @@ export const e15Row = {
             rebuilds = (await call.who("u2").snapshot()).monitor.rebuilds;
             const first = fresh();
             if (!first.length) throw new Error("u2 has no sockets to impair");
-            net.impair(first, { lossPct: 100 }); remember(first);
+            net.impair(first, { lossPct: 100 });
+            deadline = performance.now() + hold;
+            remember(first);
             const extend = () => {
               try { const ports = fresh(); if (ports.length) { net.extend(ports); remember(ports); } }
               catch (error) { extensionError = error; return; }
@@ -42,7 +45,7 @@ export const e15Row = {
           },
           async clear() { clearTimeout(timer); net.clear(); if (extensionError) throw extensionError; },
         },
-        async during() { await call.eventually(call.noVideoFrom("u2"), 5_000, "the cut takes effect"); },
+        cut: { deadline: () => deadline, check: call.noVideoFrom("u2"), observeMs: 5_000, label: "the cut takes effect" },
         async recovered() {
           const elapsed = await call.eventually(all(call.rosterIsEveryone(), call.hearsEveryone(), call.seesEveryone()), hold < 10_000 ? 20_000 : 60_000, "everyone receives after the dropout");
           const after = (await call.who("u2").snapshot()).monitor.rebuilds;

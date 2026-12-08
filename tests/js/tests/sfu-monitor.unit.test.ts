@@ -4,7 +4,7 @@ import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
-import { leaseNet } from "../helpers/sfu/net.js";
+import { leaseNet, type NetLease } from "../helpers/sfu/net.js";
 import { installCallHarness } from "../helpers/sfu/browser/page.js";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ import { Call, all } from "../helpers/sfu/e2e/call.js";
 import { toneFor } from "../helpers/sfu/e2e/media.js";
 import type { Snapshot } from "../helpers/sfu/e2e/protocol.js";
 import type { World } from "../helpers/sfu/e2e/world.js";
+import { e15Row } from "../helpers/sfu/e2e/scenarios/e15-one-dropout.js";
 import { e16Row } from "../helpers/sfu/e2e/scenarios/e16-switch-topology.js";
 import { e7Definition } from "../helpers/sfu/e2e/scenarios/e7-executor-restart.js";
 import { faultSteps, type E2eContext } from "../helpers/sfu/e2e/scenario.js";
@@ -555,6 +556,54 @@ describe("SFU Monitor sampling and fault continuity", () => {
     expect(checked).to.equal(true);
     expect(recovered.calledOnceWithExactly(registered.firstCall.args[0])).to.equal(true);
   });
+  for (const mode of ["confirmed", "late", "error", "error and cleanup error"] as const) {
+    it(`clears an anchored 4 s cut once: ${mode}`, async () => {
+      const clock = sinon.useFakeTimers();
+      try {
+        const { monitor } = setup();
+        sinon.stub(monitor, "untilRecovered").resolves();
+        const ctx = { step: async (_name: string, fn: () => Promise<void>) => fn() } as E2eContext;
+        let pending = 0;
+        const call = Object.assign(Object.create(Call.prototype) as Call, { monitor,
+          who: () => ({ pid: 123, snapshot: async () => {
+            await new Promise((ok) => setTimeout(ok, 800)); // preparation, not impairment
+            return { monitor: { rebuilds: 0 } };
+          } }),
+          noVideoFrom: () => () => [],
+          snapshots: (signal: AbortSignal) => new Promise<Map<string, Snapshot>>((resolve, reject) => {
+            pending++;
+            const timer = setTimeout(() => {
+              signal.removeEventListener("abort", cancel);
+              pending--;
+              if (mode.startsWith("error")) reject(new Error("sample failed"));
+              else resolve(new Map());
+            }, mode === "late" ? 9_000 : 3_000);
+            const cancel = () => { clearTimeout(timer); pending--; reject(new Error("cancelled")); };
+            signal.addEventListener("abort", cancel, { once: true });
+          }),
+        });
+        const clears: number[] = [];
+        const net = {
+          impair: () => { expect(performance.now()).to.equal(800); },
+          clear: () => {
+            clears.push(performance.now());
+            if (mode === "error and cleanup error") throw new Error("clear failed");
+          },
+        } as unknown as NetLease;
+        const [short] = e15Row.steps(ctx, call, net, () => [{ protocol: "udp", port: 5000 }]);
+        const result = faultSteps(ctx, call, [{ ...short, recovered: undefined }])
+          .then(() => "", (e: Error) => e.message);
+        await clock.tickAsync(4_800);
+        const message = await result;
+        expect(clears).to.deep.equal([mode.startsWith("error") ? 3_800 : 4_800]);
+        expect(pending).to.equal(0);
+        if (mode === "confirmed") expect(message).to.equal("");
+        else if (mode === "late") expect(message).to.include("not true within 4000 ms");
+        else expect(message).to.include("sample failed");
+        if (mode === "error and cleanup error") expect(message).to.include("clear failed");
+      } finally { clock.restore(); }
+    });
+  }
   it("E16 transition metrics include switch application and stagger time", async () => {
     const clock = sinon.useFakeTimers();
     try {

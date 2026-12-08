@@ -59,17 +59,26 @@ export class Participant {
     return !this.killed && this.exit?.signal != null;
   }
 
-  private send<T = void>(command: Command): Promise<T> {
+  private send<T = void>(command: Command, signal?: AbortSignal): Promise<T> {
     if (this.exit) return Promise.reject(new Error(`${this.name}'s process has ended`));
+    if (signal?.aborted) return Promise.reject(new Error("snapshot cancelled"));
     const id = this.next++;
     return new Promise<T>((resolve, reject) => {
+      const cancel = () => {
+        this.pending.delete(id);
+        cleanup();
+        reject(new Error("snapshot cancelled"));
+      };
+      const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", cancel); };
       const timer = setTimeout(() => {
+        cleanup();
         this.pending.delete(id);
         reject(new Error(`${this.name}: "${command.kind}" did not answer within ${COMMAND_TIMEOUT_MS} ms`));
       }, COMMAND_TIMEOUT_MS);
+      signal?.addEventListener("abort", cancel, { once: true });
       this.pending.set(id, {
-        resolve: (value) => { clearTimeout(timer); resolve(value as T); },
-        reject: (error) => { clearTimeout(timer); reject(error); },
+        resolve: (value) => { cleanup(); resolve(value as T); },
+        reject: (error) => { cleanup(); reject(error); },
       });
       this.proc.send({ id, command });
     });
@@ -86,7 +95,7 @@ export class Participant {
   stopScreen(): Promise<void> { return this.send({ kind: "stopScreen" }); }
   quality(preference: SfuQualityPreference): Promise<void> { return this.send({ kind: "quality", preference }); }
   sendData(label: string, data: string, binary = false): Promise<void> { return this.send({ kind: "send", label, data, binary }); }
-  snapshot(): Promise<Snapshot> { return this.send<Snapshot>({ kind: "snapshot" }); }
+  snapshot(signal?: AbortSignal): Promise<Snapshot> { return this.send<Snapshot>({ kind: "snapshot" }, signal); }
   /** Tell the process its network changed, as a browser's `online` event does. */
   networkChanged(): Promise<void> { return this.send({ kind: "networkChanged" }); }
   /** One RPC over the participant's app socket; resolves once it is answered. */
