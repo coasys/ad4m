@@ -289,7 +289,7 @@ pub struct WatcherState {
 /// the tick reads only the rows those links can add
 /// ([`delta_query`](super::delta_read::delta_query)) and merges them in
 /// ([`Self::merge_transcript`]), so a busy conversation costs a read of its
-/// new turns, not of all of them. A removal (an edit or a delete), a reload,
+/// new turns, not of all of them. A removal (an edit or a delete),
 /// a log that no longer reaches back to the kept read, or a scope query a
 /// delta cannot follow, reads the whole transcript again.
 #[derive(Debug, Default, Clone)]

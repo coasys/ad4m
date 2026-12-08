@@ -44,11 +44,6 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   (`SparqlStore::apply_diff`); a write the store refuses fails the call with nothing written,
   and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`
   instead, which writes link by link and publishes only the links it wrote.
-- `SparqlStore::reload` (the boot rebuild, `sync_existing_links_to_sparql`) clears and rewrites
-  the links in one transaction under the writer lock (the receipts stay): a read in one SPARQL
-  query or one store call never sees the store empty or half written, and a failed reload leaves
-  the old contents. A read of several store calls (`for_each_matched_link`: a triple scan, then a
-  reifier scan per triple) takes a snapshot per call and can see both sides, as with any write.
 - SHACL triples are the source of truth for shapes. A class is its target class IRI; the name
   index is two links on it: `rdf://type ad4m://SubjectClass` and `ad4m://shape <shape URI>`.
   Links from older versions (`ad4m://has_subject_class`, `ad4m://sdna`, `ad4m://has_shacl`,
@@ -58,8 +53,8 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   The clear sits in the write itself (`write_link_diff`, and `persist_remote_diff` for synced
   diffs), right after the store write and before it returns, with no await in between: a caller
   cancelled after the write cannot leave the link stored and the cache stale. No caller clears
-  after its write (`register_shapes`, `import_perspective`, the publish path); a reload that
-  rebuilds the store clears too. So an IRI key and a name key never hold a stale or crossed shape.
+  after its write (`register_shapes`, `import_perspective`, the publish path). So an IRI key and
+  a name key never hold a stale or crossed shape.
   `get_shape(class)` → `Arc<ModelShape>`, `class` a target class IRI or a name.
 - An action link (`ad4m://constructor` and `ad4m://destructor` on the shape, `ad4m://setter`,
   `ad4m://adder` and `ad4m://remover` on a property shape) targets a literal that holds a JSON
@@ -245,7 +240,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `auto_processor/delta_read.rs`: the scope query with one triple pattern at a time restricted
   by `VALUES` to the added terms) and merges it where a fresh read puts each turn (`ORDER BY
   ?timestamp` transcripts are kept sorted by timestamp, then turn id; any other `ORDER BY` is read
-  whole: `delta_read::transcript_order`); a removal, a reload, a log that no longer reaches
+  whole: `delta_read::transcript_order`); a removal, a log that no longer reaches
   back (1024 links or 1024 writes; an `Other` write drops everything before it), or a scope query that is not monotone (`OPTIONAL`, `MINUS`, `EXISTS`,
   `LIMIT`, aggregates, paths) reads it whole. A new store write path must call
   `note_write(WriteDelta)`, `Added` only when it removed nothing and every reifier is new, or the

@@ -402,7 +402,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   and the paths through them — `check_signed_own`, the store's `own` write), so local links
   count offline, and a link already counted. Every write of a link that arrives already
   signed is judged as a peer's is — `addLinkExpression`, `import_perspective`, the
-  rusqlite migration and the boot rebuild, a link language's diff, a re-check — whichever
+  rusqlite migration, a link language's diff, a re-check — whichever
   key signed it: the same key, copied and revoked, may have signed it elsewhere. The bulk
   import (`runtime.importData`) reads its file's signers before the load, under no lock
   (`import_file_signers`: each `(did:key, anchor)` whose signature holds;
