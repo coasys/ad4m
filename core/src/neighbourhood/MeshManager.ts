@@ -69,6 +69,8 @@
 
 import type { PerspectiveExpression, PerspectiveUnsignedInput } from "../perspectives/Perspective"
 import type { SfuDataMessage } from "./SfuTypes"
+import { safeIceEndpoint } from "./iceEndpoint"
+import { withoutVp9ReceiveLimits } from "./meshSdp"
 
 // ── Protocol ────────────────────────────────────────────────────────
 
@@ -676,6 +678,16 @@ export class MeshManager {
         this.emit("error", new Error(`${context}: ${error}`))
     }
 
+    /** Debug logging — `console.debug` carries "mesh:", the call id and the detail. */
+    private log(...args: unknown[]): void {
+        console.debug(`mesh ${this.callId}:`, ...args)
+    }
+
+    /** What one message is, for the log: `description(offer)`, `ice`, `reset`, `data`, `beat`. */
+    private describe(message: CallBody): string {
+        return message.kind === "description" ? `description(${message.description.type})` : message.kind
+    }
+
     private participant(peerId: string, slot: PeerSlot): MeshParticipant {
         return {
             did: peerId,
@@ -689,6 +701,11 @@ export class MeshManager {
     // ── Lifecycle ───────────────────────────────────────────────────
 
     async join(localStream: MediaStream): Promise<void> {
+        this.log("joining; ICE servers:", JSON.stringify((this.configuration.iceServers ?? []).map((s) => ({
+            urls: (Array.isArray(s.urls) ? s.urls : [s.urls]).map(safeIceEndpoint),
+            username: s.username ? "***" : undefined,
+            credential: s.credential ? "***" : undefined,
+        }))))
         this.outboundStream = new MediaStream()
 
         for (const track of localStream.getAudioTracks()) {
@@ -719,7 +736,12 @@ export class MeshManager {
             // The recipient is carried in the payload too, so a fanout-only
             // transport cannot make a bystander negotiate. Data goes to all.
             const to = (payload as { to?: unknown }).to
-            if (typeof to === "string" && to !== TARGET_ALL && to !== this.selfId) return
+            if (typeof to === "string" && to !== TARGET_ALL && to !== this.selfId) {
+                this.log("←", this.describe(message), "←", from, `— for ${to}, dropped`)
+                return
+            }
+
+            this.log("←", this.describe(message), "←", from)
 
             // Liveness, not signalling: reported for any sender, never held.
             if (message.kind === "beat") {
@@ -737,6 +759,7 @@ export class MeshManager {
             }
 
             if (!slot) {
+                this.log("holding", this.describe(message), "from", from, "— not in the roster yet")
                 this.hold(from, message)
                 return
             }
@@ -975,6 +998,7 @@ export class MeshManager {
      * fanout-only transport filter on receipt.
      */
     private send(to: string, message: CallBody & CallGenerations): void {
+        this.log("→", this.describe(message), "→", to)
         this.publish({ v: CALL_PROTOCOL_VERSION, call: this.callId, to, ...message }, { agentId: to })
     }
 
@@ -1140,6 +1164,16 @@ export class MeshManager {
         pc.onicecandidate = ({ candidate }) => {
             if (slot.pc !== pc) return
             if (candidate) this.sendFrom(peerId, slot, { kind: "ice", candidate: candidate.toJSON() })
+        }
+
+        // The server's own answer: 401 is a credential it rejected, and silence
+        // (no event at all) is a port that does not answer. Both read alike in
+        // a failed pair without this.
+        pc.onicecandidateerror = (event) => {
+            if (slot.pc !== pc) return
+            const { url, errorCode, errorText, hostCandidate } =
+                event as RTCPeerConnectionIceErrorEvent & { hostCandidate?: string }
+            this.log(`ICE error ${errorCode}${errorText ? ` ${String(errorText).replace(/\S*[:@/?=]\S*/g, "…").slice(0, 80)}` : ""}${url ? ` via ${safeIceEndpoint(url)}` : ""}${hostCandidate ? ` (${hostCandidate})` : ""}`)
         }
 
         pc.ontrack = ({ track }) => {
@@ -1614,6 +1648,7 @@ export class MeshManager {
         this.releaseClones(slot)
         slot.pc.onnegotiationneeded = null
         slot.pc.onicecandidate = null
+        slot.pc.onicecandidateerror = null
         slot.pc.ontrack = null
         slot.pc.onconnectionstatechange = null
         try { slot.pc.close() } catch (error) {
@@ -1710,7 +1745,10 @@ export class MeshManager {
     private async handle(peerId: string, slot: PeerSlot, message: CallMessage): Promise<void> {
         try {
             const place = this.placeOf(peerId, slot, message)
-            if (place === "stale") return
+            if (place === "stale") {
+                this.log("dropped", this.describe(message), "from", peerId, "— a generation that was replaced")
+                return
+            }
             if (place === "current" && message.gen && !slot.remoteGeneration) slot.remoteGeneration = message.gen
 
             if (message.kind === "reset") {
@@ -1726,6 +1764,7 @@ export class MeshManager {
                 if (message.kind === "ice") {
                     if (slot.earlyCandidates.length < MAX_EARLY_CANDIDATES) {
                         slot.earlyCandidates.push({ gen: message.gen, candidate: message.candidate })
+                        this.log("held ice from", peerId, "— peer's connection is new, awaiting its offer")
                     }
                     return
                 }
@@ -1758,7 +1797,10 @@ export class MeshManager {
                     message.offer !== undefined &&
                     ((slot.remoteOffer !== undefined && message.offer < slot.remoteOffer) ||
                         message.offer <= slot.supersededOffer)
-                ) return
+                ) {
+                    this.log("dropped offer", message.offer, "from", peerId, "— superseded by", slot.remoteOffer ?? slot.supersededOffer)
+                    return
+                }
                 const collision =
                     description.type === "offer" &&
                     (slot.makingOffer || slot.pc.signalingState !== "stable")
@@ -1767,21 +1809,34 @@ export class MeshManager {
                 // offer; the polite peer yields, and `setRemoteDescription`
                 // performs the implicit rollback that lets it accept.
                 slot.ignoreOffer = !slot.polite && collision
-                if (slot.ignoreOffer) return
+                if (slot.ignoreOffer) {
+                    this.log("dropped offer from", peerId, "— glare, the impolite side wins")
+                    return
+                }
                 // An answer with no offer out is a late duplicate — the
                 // resend rung got one answer for each copy. Expected on this
                 // transport, so not an error.
-                if (description.type === "answer" && slot.pc.signalingState === "stable") return
+                if (description.type === "answer" && slot.pc.signalingState === "stable") {
+                    this.log("dropped answer from", peerId, "— no offer out, a late duplicate")
+                    return
+                }
                 // An answer to an earlier offer of this connection — a late copy
                 // from the resend rung — would be refused against the current one.
-                if (description.type === "answer" && message.offer !== undefined && message.offer !== slot.offers) return
+                if (description.type === "answer" && message.offer !== undefined && message.offer !== slot.offers) {
+                    this.log("dropped answer from", peerId, `— answers offer ${message.offer}, ${slot.offers} is out`)
+                    return
+                }
 
                 /*
                  * Before the description is applied. Afterwards the offer's
                  * sections are already on this connection, beside any it created.
                  */
                 if (description.type === "offer" && this.shouldReseatForOffer(slot)) this.reseat(peerId, slot)
-                await slot.pc.setRemoteDescription(description)
+                await slot.pc.setRemoteDescription(
+                    description.sdp === undefined
+                        ? description
+                        : { type: description.type, sdp: withoutVp9ReceiveLimits(description.sdp) },
+                )
                 this.releaseRejectedSenders(slot)
                 if (description.type === "offer") slot.remoteOffer = message.offer
                 if (description.type === "answer" && message.superseded !== undefined) {
@@ -1820,6 +1875,7 @@ export class MeshManager {
             if (!slot.remoteReady) {
                 if (slot.earlyCandidates.length < MAX_EARLY_CANDIDATES) {
                     slot.earlyCandidates.push({ gen: message.gen, candidate: message.candidate })
+                    this.log("held ice from", peerId, "— no remote description yet")
                 }
                 return
             }
@@ -1842,6 +1898,7 @@ export class MeshManager {
         const mine = (held: { gen?: string }) => !held.gen || held.gen === slot.remoteGeneration
         const ready = slot.earlyCandidates.filter(mine).map((held) => held.candidate)
         slot.earlyCandidates = slot.earlyCandidates.filter((held) => !mine(held))
+        this.log("applying", ready.length, "held candidates from", peerId)
         for (const candidate of ready) {
             try {
                 await slot.pc.addIceCandidate(candidate)

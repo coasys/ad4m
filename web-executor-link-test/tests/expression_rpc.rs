@@ -150,7 +150,7 @@ async fn expression_calls_reach_the_registered_language() {
         "identity.resolve",
         "language.publish",
         "runtime.info",
-        "ai.prompt",
+        "ai.localStatus",
         "sfu.status",
         "user.login",
     ] {

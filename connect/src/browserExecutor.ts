@@ -33,6 +33,7 @@
 // build:web-executor` in connect/ writes the files and their digests.json to
 // `dist/ad4m-web-executor/` for an app that serves them itself.
 
+import { validateIceEntry, validateIceServers } from './iceServers';
 //@ts-ignore
 import { version } from '../../package.json';
 import type { WebExecutorOptions } from './types';
@@ -325,6 +326,52 @@ export function clearMode(): void {
     localStorage.removeItem(MODE_KEY);
     versionedModeKeys().forEach((key) => localStorage.removeItem(key));
   });
+}
+
+/**
+ * localStorage key of the "Calls" setting: the ICE servers `sfu.getConfig`
+ * hands out (the boot config's `iceServers`: `stun:`/`turn:`/`turns:` urls
+ * with a `username`/`credential`, or a relay's shared `secret`), as a JSON
+ * array. Read at every executor start in place of the app's
+ * `config.iceServers` — the setting overrides the app's (e.g. a
+ * `VITE_ICE_SERVERS` build default).
+ */
+export const ICE_SERVERS_KEY = 'ad4m-ice-servers';
+
+/** The stored "Calls" ICE servers, or null when none is set (or the value does not parse). */
+export function readIceServers(): unknown[] | null {
+  return withStorage(null, () => {
+    const raw = localStorage.getItem(ICE_SERVERS_KEY);
+    if (raw === null) return null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return null;
+      // Drop entries the executor could not deserialize (also ones saved by older builds):
+      // a bad stored value must never block boot.
+      const valid: unknown[] = [];
+      parsed.forEach((entry, i) => {
+        const r = validateIceEntry(entry);
+        if (r.error === null) valid.push(r.entry);
+        else console.warn(`[Ad4m Connect] Ignoring invalid stored ICE server ${i}: ${r.error}`);
+      });
+      return valid.length > 0 ? valid : (parsed.length === 0 ? parsed : null);
+    } catch {
+      return null;
+    }
+  });
+}
+
+/** Store `servers` as the "Calls" setting; it applies at the next executor start. */
+export function writeIceServers(servers: unknown[]): void {
+  const v = validateIceServers(servers);
+  if (v.error !== null) throw new Error(v.error);
+  servers = v.servers;
+  withStorage(undefined, () => localStorage.setItem(ICE_SERVERS_KEY, JSON.stringify(servers)));
+}
+
+/** Forget the "Calls" setting: the app's `config.iceServers` (or none) applies again. */
+export function clearIceServers(): void {
+  withStorage(undefined, () => localStorage.removeItem(ICE_SERVERS_KEY));
 }
 
 /**
@@ -864,6 +911,11 @@ export async function startBrowserTab(
     if (seed !== undefined) config = { ...config, seed };
   }
 
+  // The "Calls" setting's ICE servers override the app's `config.iceServers`
+  // (e.g. a `VITE_ICE_SERVERS` build default) for `sfu.getConfig` to hand out.
+  const iceServers = readIceServers();
+  if (iceServers !== null) config = { ...config, iceServers };
+
   progress({ phase: 'worker' });
   const tab = mod.startTabExecutor({
     name: options.name,
@@ -887,4 +939,13 @@ export async function readBrowserStorage(tab: BrowserTab, options: WebExecutorOp
   const status = await tab.call('storage.status') as { backend: BrowserStorage['backend'] };
   const persistent = await navigator.storage?.persisted?.().catch(() => false) ?? false;
   return { backend: status.backend, persistent, role: tab.role, filesSaved: options.files !== null };
+}
+
+/**
+ * `navigator.storage.persist()`: ask the browser to keep this origin's data when it is short
+ * of storage. It may refuse (a site the person does not use often, or never installed), and a
+ * browser without the API refuses too — `false` in both cases.
+ */
+export async function requestPersistentStorage(): Promise<boolean> {
+  return await navigator.storage?.persist?.().catch(() => false) ?? false;
 }

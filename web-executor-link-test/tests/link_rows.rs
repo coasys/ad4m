@@ -5,6 +5,7 @@
 //! Its own test binary: the database is chosen once per Worker.
 #![cfg(target_arch = "wasm32")]
 
+use rust_executor::db::LinkRow;
 use rust_executor::perspectives::link_rows;
 use rust_executor::perspectives::sparql_store::SparqlStore;
 use rust_executor::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
@@ -49,7 +50,7 @@ async fn booted() {
     }
 }
 
-fn rows(uuid: &str) -> Vec<rust_executor::db::LinkRow> {
+fn rows(uuid: &str) -> Vec<LinkRow> {
     rust_executor::db_backend::db_backend()
         .get_link_rows(uuid)
         .expect("read rows")

@@ -25,8 +25,9 @@ pub mod metrics;
 pub mod neighbourhoods;
 pub mod perspectives;
 pub mod presence;
+// Public on wasm32 so web-executor-link-test can call the stub. Native keeps this private.
 #[path = "web/prolog_service/mod.rs"]
-mod prolog_service;
+pub mod prolog_service;
 mod pubsub;
 pub mod rt;
 pub mod secret;
@@ -40,7 +41,9 @@ pub use secret::Secret;
 pub mod web;
 
 // ---- outside ring 2: hand-written stubs (src/web/stubs/), only the items ring 2 names ----
-#[path = "web/stubs/ai_service.rs"]
+// The real `ai_service` compiles: its `local` (child processes) and `harness` (tool-calling
+// loop) modules are stubbed inside `ai_service/mod.rs` (`web/stubs/ai_local.rs`,
+// `web/stubs/ai_harness.rs`); the providers talk to model servers over `fetch`.
 pub mod ai_service;
 #[path = "web/stubs/ai_sessions.rs"]
 pub mod ai_sessions;

@@ -41,7 +41,7 @@ vi.mock('./utils', async (importOriginal) => ({
 
 import Ad4mConnect from './core';
 import { Ad4mClient } from '@coasys/ad4m';
-import { assetSource, resolveSeedUrl, hasStoredBrowserSession, untarGz, paxRecords, MAX_PACKAGE_COMPRESSED_BYTES, MAX_DIR_FILE_BYTES } from './browserExecutor';
+import { assetSource, resolveSeedUrl, hasStoredBrowserSession, untarGz, paxRecords, MAX_PACKAGE_COMPRESSED_BYTES, MAX_DIR_FILE_BYTES, readIceServers, writeIceServers, clearIceServers, requestPersistentStorage } from './browserExecutor';
 import { getLocal } from './utils';
 
 const options = (webExecutor: object = {}) => ({
@@ -214,7 +214,10 @@ describe('Run ADAM in this browser', () => {
     const [opts] = startTabExecutor.mock.calls[0] as any[];
     expect(opts.name).toBe('my-app');
     expect(String(opts.workerUrl)).toBe(new URL('/static/adam/worker.js', document.baseURI).href);
-    expect(vi.mocked(Ad4mClient)).toHaveBeenCalledWith(window.location.origin, '', { webSocketImpl: tab.WorkerSocket });
+    expect(vi.mocked(Ad4mClient)).toHaveBeenCalledWith(window.location.origin, '', {
+      webSocketImpl: tab.WorkerSocket,
+      fetchImpl: expect.any(Function),
+    });
     expect(core.browserAgent).toEqual({ initialized: false, did: undefined });
     expect(auth).toEqual(['locked']);
     expect(core.mode).toBe('browser');
@@ -618,6 +621,129 @@ describe('Run ADAM in this browser', () => {
     });
   });
 
+  // ── The "Calls" ICE servers ─────────────────────────────────────────────────
+  //
+  // `sfu.getConfig` hands callers the executor's ICE servers. The app can set
+  // them as `webExecutor.config.iceServers`; the stored "Calls" setting
+  // (`ad4m-ice-servers`) overrides that at every executor start.
+
+  describe('the "Calls" ICE servers', () => {
+    const APP_SERVERS = [{ urls: ['stun:stun.l.google.com:19302'] }];
+    const SETTING_SERVERS = [
+      { urls: ['stun:stun.l.google.com:19302'] },
+      { urls: ['turns:turn.example.org:443?transport=tcp'], username: 'u', credential: 'c' },
+    ];
+
+    it('the stored setting overrides the app\'s config.iceServers', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      localStorage.setItem('ad4m-ice-servers', JSON.stringify(SETTING_SERVERS));
+      const core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config.iceServers).toEqual(SETTING_SERVERS);
+    });
+
+    it('the app\'s config.iceServers boots unchanged without a stored setting', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config.iceServers).toEqual(APP_SERVERS);
+    });
+
+    it('no setting and no config leaves iceServers unset', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config).not.toHaveProperty('iceServers');
+    });
+
+    it('a stored value that does not parse to an array is ignored', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      localStorage.setItem('ad4m-ice-servers', '{not an array');
+      const core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config.iceServers).toEqual(APP_SERVERS);
+    });
+
+    it('a stored value with malformed entries boots with the valid ones, or the app\'s list', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      localStorage.setItem('ad4m-ice-servers', JSON.stringify([null, {}, { urls: 'stun:a.example:3478' }, { urls: [] }]));
+      let core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      expect((startTabExecutor.mock.calls[0] as any[])[0].config.iceServers).toEqual([{ urls: ['stun:a.example:3478'] }]);
+      expect(warn).toHaveBeenCalled();
+
+      startTabExecutor.mockClear();
+      localStorage.setItem('ad4m-ice-servers', '[null, {"username":"u"}]');
+      core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      expect((startTabExecutor.mock.calls[0] as any[])[0].config.iceServers).toEqual(APP_SERVERS);
+      warn.mockRestore();
+    });
+
+    it('writeIceServers refuses malformed entries and stores nothing', () => {
+      expect(() => writeIceServers([{}])).toThrow(/Entry 0/);
+      expect(() => writeIceServers([null] as any)).toThrow();
+      expect(localStorage.getItem('ad4m-ice-servers')).toBeNull();
+      writeIceServers([{ urls: 'turn:t.example:3478', username: 'u' }]);
+      expect(readIceServers()).toEqual([{ urls: ['turn:t.example:3478'], username: 'u' }]);
+    });
+
+    it('refuses a non-string secret on save, drops it on read, and logs no raw values', () => {
+      expect(() => writeIceServers([{ urls: 'turn:r.example:3478', secret: 123 }])).toThrow(/Entry 0/);
+      expect(localStorage.getItem('ad4m-ice-servers')).toBeNull();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      localStorage.setItem('ad4m-ice-servers', JSON.stringify([
+        { urls: 'turn:r.example:3478', secret: 123 },
+        { urls: 'turn:hunter2@r.example:99999', username: 'bob' },
+        { urls: 'stun:ok.example:3478' },
+      ]));
+      expect(readIceServers()).toEqual([{ urls: ['stun:ok.example:3478'] }]);
+      const logged = JSON.stringify(warn.mock.calls);
+      expect(logged).toMatch(/server 0/);
+      expect(logged).not.toMatch(/hunter2|bob|r\.example/);
+      warn.mockRestore();
+    });
+
+    it('clearIceServers reverts the next boot to the app\'s list', async () => {
+      writeIceServers(SETTING_SERVERS);
+      expect(readIceServers()).toEqual(SETTING_SERVERS);
+      clearIceServers();
+      expect(readIceServers()).toBeNull();
+      expect(localStorage.getItem('ad4m-ice-servers')).toBeNull();
+    });
+  });
+
+  describe('keeping the browser\'s data', () => {
+    /** Give the tab's navigator a StorageManager, which happy-dom has none of. */
+    const withStorageManager = (manager: unknown) => {
+      Object.defineProperty(navigator, 'storage', { value: manager, configurable: true });
+      return () => { delete (navigator as unknown as Record<string, unknown>).storage; };
+    };
+
+    it('asks the browser to keep the data and answers what it said', async () => {
+      const restore = withStorageManager({ persist: vi.fn().mockResolvedValue(true) });
+      expect(await requestPersistentStorage()).toBe(true);
+
+      const refusing = withStorageManager({ persist: vi.fn().mockResolvedValue(false) });
+      expect(await requestPersistentStorage()).toBe(false);
+      refusing();
+
+      // A browser without the API, or one whose answer throws, counts as a refusal.
+      withStorageManager({ persist: vi.fn().mockRejectedValue(new Error('nope')) });
+      expect(await requestPersistentStorage()).toBe(false);
+      restore();
+    });
+
+    it('a browser without storage.persist refuses', async () => {
+      expect(await requestPersistentStorage()).toBe(false);
+    });
+  });
+
   // ── The @coasys/ad4m-executor package ────────────────────────────────────────
   //
   // With no `assetBaseUrl` the files come from the package matching this build: the npm
@@ -1006,6 +1132,23 @@ describe('Run ADAM in this browser', () => {
       await core.connectInBrowser();
       expect(core.browserAgent).toEqual({ initialized: true, did: 'did:key:z9' });
       expect(core.authState).toBe('locked');
+    });
+
+    it('a peek rejected by a leader change retries once and still answers the prompt', async () => {
+      // The first peek went to the relay and failed when this tab took the lock; the boot still
+      // queues `agent.status`, so only the retry can settle the start.
+      agent.status.mockReturnValue(new Promise(() => {}));
+      let peeks = 0;
+      tab.call.mockImplementation(async (name: string) => {
+        if (name !== 'agent.peek') return undefined;
+        if (++peeks === 1) throw new Error('this tab now leads the web executor');
+        return { initialized: true, did: 'did:key:z2' };
+      });
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      expect(peeks).toBe(2);
+      expect(core.authState).toBe('locked');
+      expect(core.browserAgent).toEqual({ initialized: true, did: 'did:key:z2' });
     });
 
     it('the real status still wins when the executor is already booted', async () => {

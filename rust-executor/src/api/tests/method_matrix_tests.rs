@@ -709,6 +709,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "offer": "coasys:offer:1:x" }),
     ),
     ("identity.joinStatus", || json!({ "offerId": "o" })),
+    ("identity.keyOwner", || json!({ "key": "z6Mk" })),
     ("identity.acceptJoin", || json!({ "offerId": "o" })),
     ("identity.cancelJoin", || json!({ "offerId": "o" })),
     ("identity.endPrepared", || json!({ "device": "d" })),
@@ -726,6 +727,11 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "body": { "kind": "send-master" } }),
     ),
     ("identity.deleteRequest", || json!({ "id": "r" })),
+    ("identity.unwrapRecordKey", || json!({ "wrapped": "w" })),
+    (
+        "identity.signHolderFact",
+        || json!({ "masterIndex": 0, "n": 1 }),
+    ),
     // Key sessions.
     (
         "user.loginWithKey",
@@ -1232,6 +1238,8 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "identity.inboxSealed",
             "identity.prepareDevice",
             "identity.rekey",
+            "identity.signHolderFact",
+            "identity.unwrapRecordKey",
             "runtime.quit",
             "runtime.restart",
         ]
@@ -1388,9 +1396,9 @@ async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
 }
 
 /// An app token on the main agent holds `agent:SIGN` and `agent:UPDATE` (the default set every
-/// app gets) and still may not co-sign an incept, publish or unlink its key for the main
-/// agent: that binds the main agent to an identity for good or ends its key, so only the admin
-/// credential does. A user does each for their own agent (a login, for `identity.unlinkSelf`).
+/// app gets) and still may not co-sign an incept, publish, unlink its key or claim an offer for
+/// the main agent: that binds the main agent to an identity for good or ends its key, so only
+/// the admin credential does. A user does each for their own agent (a login, for `identity.unlinkSelf`).
 #[tokio::test]
 async fn only_the_operator_binds_the_main_agent_to_an_identity() {
     let map = build_handler_map();
@@ -1412,6 +1420,7 @@ async fn only_the_operator_binds_the_main_agent_to_an_identity() {
         "identity.cosignIncept",
         "identity.publish",
         "identity.unlinkSelf",
+        "identity.claimOffer",
     ] {
         let params = params(method, None, false);
         for app in [&app, &all] {
@@ -1494,7 +1503,6 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "ai.localStop",
             "identity.acceptJoin",
             "identity.cancelJoin",
-            "identity.claimOffer",
             "identity.custodyStatus",
             "identity.endPrepared",
             "identity.inbox",
@@ -1503,6 +1511,8 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "identity.prepareDevice",
             "identity.rekey",
             "identity.resetLog",
+            "identity.signHolderFact",
+            "identity.unwrapRecordKey",
             "runtime.config",
             "runtime.grantNotification",
             "runtime.importData",

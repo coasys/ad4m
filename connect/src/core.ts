@@ -2,11 +2,12 @@ import { isEmbedded, setLocal, getLocal, removeLocal, checkConnection, wsUrlToHt
 import { PostMessageWebSocket } from './PostMessageWebSocket';
 import { makePostMessageFetch } from './PostMessageFetch';
 import { Ad4mClient, VerificationRequestResult } from "@coasys/ad4m";
+import { makeBrowserFetch } from "./browserFetch";
 import autoBind from "auto-bind";
 
 import { Ad4mConnectOptions, ConnectionStates, AuthStates, ConfigStates, RemoteHost, UserInfo } from './types';
 import { toUserInfo, requestPayment } from './services/hostIndex';
-import { BROWSER_MODE, clearMode, leaderBuildMismatch, peekToStatus, readBrowserStorage, readExecutorStatus, readLogTail, readMode, writeMode, startBrowserTab, type AgentPeek, type BrowserExecutorStatus, type BrowserPerspectiveStatus, type BrowserProgress, type BrowserStatus, type BrowserStorage, type BrowserTab } from './browserExecutor';
+import { BROWSER_MODE, clearMode, leaderBuildMismatch, peekToStatus, readBrowserStorage, readExecutorStatus, readLogTail, readMode, requestPersistentStorage, writeMode, startBrowserTab, type AgentPeek, type BrowserExecutorStatus, type BrowserPerspectiveStatus, type BrowserProgress, type BrowserStatus, type BrowserStorage, type BrowserTab } from './browserExecutor';
 
 const DEFAULT_PORT = 12000;
 /** What the executor says, in words, when a call needs keys a locked wallet cannot open. */
@@ -482,7 +483,12 @@ export default class Ad4mConnect extends EventTarget {
       this.browserSaveError = null;
       this.token = '';
       removeLocal('ad4m-token');
-      this.adoptClient(new Ad4mClient(window.location.origin, '', { webSocketImpl: tab.WorkerSocket }));
+      this.adoptClient(new Ad4mClient(window.location.origin, '', {
+        webSocketImpl: tab.WorkerSocket,
+        // The one HTTP call the client makes — the binary transcription feed — routes
+        // to a worker op through `tab.call`; there is no HTTP listener to fetch.
+        fetchImpl: makeBrowserFetch((name, args) => tab.call(name, args)),
+      }));
       this.browserBootFailed = this.watchBrowserBoot(tab);
       // Boot progress: the Worker's own messages on this tab, or the leader's relayed ones.
       // A Worker that has not posted yet keeps the page's last phase ('worker').
@@ -511,8 +517,12 @@ export default class Ad4mConnect extends EventTarget {
     // state still lands. A Worker that fails to boot never answers: fail on its error.
     const peeked = (this.browserTab!.call('agent.peek') as Promise<AgentPeek>).then(
       peekToStatus,
-      // An executor without the op: `agent.status` (or the boot failure) decides, as before.
-      () => new Promise<never>(() => {}),
+      // A failed peek (a leader change, an executor without the op) still settles: it retries
+      // once on the tab as it is now, then waits on `agent.status` (or the boot failure).
+      () => (this.browserTab!.call('agent.peek') as Promise<AgentPeek>).then(
+        peekToStatus,
+        () => this.ad4mClient!.agent.status(),
+      ),
     );
     const status = await Promise.race([this.ad4mClient!.agent.status(), peeked, this.browserBootFailed!]);
     this.applyBrowserStatus(status);
@@ -591,6 +601,15 @@ export default class Ad4mConnect extends EventTarget {
   /** Storage backend and persistence of the in-tab executor; null when not running. */
   async browserStorage(): Promise<BrowserStorage | null> {
     return this.browserTab ? readBrowserStorage(this.browserTab, this.options.webExecutor || {}) : null;
+  }
+
+  /**
+   * Ask this browser to keep the origin's data under storage pressure ("Keep this data" in the
+   * dialog's Advanced tab). The browser may refuse; `browserStorage()` then still reports
+   * `persistent: false`.
+   */
+  async persistBrowserStorage(): Promise<boolean> {
+    return requestPersistentStorage();
   }
 
   /**

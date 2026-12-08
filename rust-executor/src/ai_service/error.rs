@@ -22,7 +22,9 @@ pub enum AIServiceError {
 }
 
 impl AIServiceError {
-    /// Whether `err` is the typed queue-full refusal.
+    /// Whether `err` is the typed queue-full refusal. The realtime `/v1` route is the
+    /// caller, and that is native-only.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn is_utterance_queue_full(err: &anyhow::Error) -> bool {
         matches!(
             err.downcast_ref::<AIServiceError>(),

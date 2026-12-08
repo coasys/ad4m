@@ -73,7 +73,7 @@ importers:
   ad4m-hooks/react:
     dependencies:
       '@coasys/ad4m':
-        specifier: workspace:0.13.1-staging.25
+        specifier: workspace:0.13.1-staging.26
         version: link:../../core
       '@coasys/hooks-helpers':
         specifier: workspace:*
@@ -104,7 +104,7 @@ importers:
   ad4m-hooks/vue:
     dependencies:
       '@coasys/ad4m':
-        specifier: workspace:0.13.1-staging.25
+        specifier: workspace:0.13.1-staging.26
         version: link:../../core
       '@coasys/hooks-helpers':
         specifier: workspace:*
@@ -613,7 +613,7 @@ importers:
         version: 2.8.0
     devDependencies:
       '@coasys/ad4m':
-        specifier: workspace:0.13.1-staging.25
+        specifier: workspace:0.13.1-staging.26
         version: link:../core
       '@types/node':
         specifier: 18.11.10
@@ -953,8 +953,8 @@ importers:
         specifier: ^1.0.1
         version: 1.0.1
       playwright-core:
-        specifier: ^1.63.0
-        version: 1.63.0
+        specifier: ^1.65.2
+        version: 1.65.2
       react:
         specifier: ^17.0.1
         version: 17.0.2
@@ -11073,8 +11073,8 @@ packages:
     resolution: {integrity: sha512-nDywThFk1i4BQK4twPQ6TA4RT8bDY96yeuCVBWL3ePARCiEKDRSrNGbFIgUJpLp+XeIR65v8ra7WuJOFUBtkMA==}
     engines: {node: '>=8'}
 
-  playwright-core@1.63.0:
-    resolution: {integrity: sha512-rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg==}
+  playwright-core@1.65.2:
+    resolution: {integrity: sha512-aHu9F46Mx5ha9iiB+VLZMUUtex3PBw4am9MHptc0IXaJhz++6YXsH96eEyThwCwMkIUiB8TdZcwXqnb3xKDzmA==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -27286,7 +27286,7 @@ snapshots:
     dependencies:
       find-up: 3.0.0
 
-  playwright-core@1.63.0: {}
+  playwright-core@1.65.2: {}
 
   pngjs@5.0.0: {}
 

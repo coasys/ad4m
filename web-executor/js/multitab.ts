@@ -56,7 +56,8 @@
 //                       {t:'pong', from, to, progress,       I hold the lock — leader or still
 //                          version, commit}                    booting (the leader's proof of life)
 //                       {t:'bye', from}                      I stop leading (tab close, stepdown)
-//                       {t:'progress', from, progress}       one boot-progress update (all tabs)
+//                       {t:'progress', from, progress}       one boot-progress update (all tabs; also
+//                                                            from the booting tab before it leads)
 //                       {t:'frame', from, to, cid, text}
 //                       {t:'closed', from, to, cid, code, reason}
 //                       {t:'reply', from, to, id, ok, result|error}
@@ -93,10 +94,12 @@ export interface LocksLike {
 
 export interface TabOptions {
   /**
-   * Boots this tab's Worker once the tab leads. `attach` gets the WorkerHost as soon as it exists, before its
-   * boot finishes, so boot progress reaches this tab's `onProgress` through the wasm, files,
-   * storage and boot phases rather than only after `host.ready`. `abort` ends that Worker at
-   * once: the tab calls it when it loses the lock mid-boot (no writes were served yet).
+   * Boots this tab's Worker once the tab leads (`startWebExecutor`'s host). `attach` gets the
+   * WorkerHost as soon as it exists, before its boot finishes, so boot progress reaches this
+   * tab's `onProgress` through the wasm, files, storage and boot phases rather than only
+   * after `host.ready` — assigning `host.onProgress` once the start resolves would miss
+   * everything up to 'ready'. `abort` ends that Worker at once: the tab calls it when it
+   * loses the lock mid-boot (no writes were served yet).
    */
   startLeader: (attach: (host: WorkerHost, abort?: () => void) => void) => Promise<Leader>
   /** The Web Lock name (default `ad4m-web`, `identity.ts`): one leader per name. */
@@ -160,7 +163,7 @@ export interface Tab {
   close(): void
 }
 
-/** Worker ops answered before boot ends (`worker.ts`'s `early`): routed to a booting host. */
+/** Worker ops answered before boot ends (`worker.ts`'s `early`); the others wait for `ready`. */
 const EARLY_OPS = new Set(['agent.peek', 'executor.status', 'log.tail'])
 
 const newId = (): string =>
@@ -211,6 +214,8 @@ class RemoteBackend implements SocketBackend {
   }
 
   #heard(): void { this.#lastHeard = Date.now() }
+  /** A leader announced and has not left: ops sent now go out to it. */
+  get hasLeader(): boolean { return this.#leader !== null }
 
   _open(end: SocketEnd): number | null {
     if (this.#endedReason !== null) return null
@@ -227,6 +232,20 @@ class RemoteBackend implements SocketBackend {
     else socket.queue.push(text)
   }
 
+  /**
+   * Hands over the sockets that never reached a leader (this tab's own, opened before its
+   * lock grant): they leave this backend unclosed, with the frames they queued.
+   */
+  takeWaiting(): Array<{ cid: number; end: SocketEnd; queue: string[] }> {
+    const waiting = []
+    for (const [cid, socket] of [...this.#sockets]) {
+      if (socket.connected) continue
+      this.#sockets.delete(cid)
+      waiting.push({ cid, end: socket.end, queue: socket.queue })
+    }
+    return waiting
+  }
+
   _close(cid: number, tellWorker: boolean): void {
     const socket = this.#sockets.get(cid)
     if (!socket) return
@@ -235,12 +254,30 @@ class RemoteBackend implements SocketBackend {
   }
 
   call(name: string, args: unknown): Promise<unknown> {
-    if (this.#endedReason !== null) return Promise.reject(new Error(this.#endedReason))
+    return this.queue(name, args).promise
+  }
+
+  /** `call`, with the relay entry's id: `take` can remove it while it is still unsent. */
+  queue(name: string, args: unknown): { id: number | null; promise: Promise<unknown> } {
+    if (this.#endedReason !== null) return { id: null, promise: Promise.reject(new Error(this.#endedReason)) }
     const id = ++this.#nextCall
-    return new Promise((resolve, reject) => {
+    const promise = new Promise((resolve, reject) => {
       this.#calls.set(id, { call: name, args, sent: false, resolve, reject })
       if (this.#leader !== null) this.#sendCall(id)
     })
+    return { id, promise }
+  }
+
+  /**
+   * Removes a queued call that never went out, so it is executed by whoever takes it, and
+   * never again by this relay (no later send, no reroute at `end`). False if it went out
+   * (a leader may run it) or is already settled; its promise then stays as it is.
+   */
+  take(id: number): boolean {
+    const pending = this.#calls.get(id)
+    if (!pending || pending.sent) return false
+    this.#calls.delete(id)
+    return true
   }
 
   /** One channel message, as a follower. */
@@ -266,7 +303,10 @@ class RemoteBackend implements SocketBackend {
         }
         return
       case 'progress':
+        // Before any leader announced, the only tab that posts progress is the one booting
+        // under the lock (one lock holder): a tab that opened mid-boot follows it live.
         if (m.from === this.#leader) { this.#heard(); this.#progress(m.progress as BootProgress) }
+        else if (this.#leader === null) this.#progress(m.progress as BootProgress)
         return
     }
     if (m.from !== this.#leader || m.to !== this.#tab) return
@@ -466,6 +506,9 @@ export function startTab(options: TabOptions): Tab {
   let leader: Leader | null = null
   /** The host `startLeader` is booting, from its creation until this tab leads. */
   let booting: WorkerHost | null = null
+  /** Ops sent on the relay before this tab booted: `attach` moves them to its Worker. */
+  type Early = { name: string; args: unknown; relayId: number | null; moved: boolean; held: boolean; resolve: (v: unknown) => void; reject: (e: Error) => void }
+  const startup = new Set<Early>()
   let server: FollowerServer | null = null
   let releaseLock: (() => void) | null = null
   /** True while our lock request's callback runs: we hold it (or, if stolen, think we do). */
@@ -480,6 +523,9 @@ export function startTab(options: TabOptions): Tab {
   let generation = 0
   /** Ends the Worker `startLeader` is booting (`attach`'s `abort`), until this tab leads. */
   let abortBoot: (() => void) | null = null
+  /** The planned stop of a Worker that is ready but not yet announced (the build probe), until
+   *  this tab leads. One shared stop: close and the boot both await the same flush. */
+  let stopReady: (() => Promise<void>) | null = null
   let stealing = false
   /** A steal grant that landed after a live leader announced: to hand back, not to boot on. */
   let stealCancelled = false
@@ -557,10 +603,29 @@ export function startTab(options: TabOptions): Tab {
     call(name, args = {}) {
       if (role === 'closed') return Promise.reject(new Error('this tab closed its web executor'))
       if (leader) return leader.host.call(name, args)
-      // The ops a booting Worker answers before it is ready go to this tab's own Worker while
-      // it boots: no leader has announced yet, so the relay would hold them until boot ends.
-      if (booting && EARLY_OPS.has(name)) return booting.call(name, args)
-      return remote.call(name, args)
+      // While this tab boots, every op goes to its own Worker: the early ones answer at once,
+      // the rest wait there for `ready` (`worker.ts`). The relay would hold them until a leader
+      // announces, and this tab's own announce comes only after boot.
+      if (booting) return booting.call(name, args)
+      // Before this tab's lock grant (Connect calls `agent.peek` right after `startTab`): the
+      // op waits on the relay for a leader, but if this tab gets the lock first, `attach`
+      // moves it to the booting Worker. One a leader may already run stays (unless it is an
+      // early read); a failed early read retries once on this tab's Worker.
+      return new Promise((resolve, reject) => {
+        const relayed = remote.queue(name, args)
+        const early: Early = { name, args, relayId: relayed.id, moved: false, held: remote.hasLeader && !EARLY_OPS.has(name), resolve, reject }
+        startup.add(early)
+        relayed.promise.then(
+          (result) => { if (!early.moved) { startup.delete(early); resolve(result) } },
+          (error) => {
+            if (early.moved) return
+            startup.delete(early)
+            const host = leader?.host ?? booting
+            if (host && role !== 'closed' && EARLY_OPS.has(name)) host.call(name, args).then(resolve, reject)
+            else reject(error)
+          },
+        )
+      })
     },
     get served() { return server?.served ?? 0 },
     onRoleChange: null,
@@ -571,6 +636,29 @@ export function startTab(options: TabOptions): Tab {
       remote.end(CLOSE_GOING_AWAY, 'this tab closed its web executor')
       const stopping = leader
       role = 'closed'
+      // Fence a boot in progress at once: a new generation (the boot goes no further after its
+      // next await, and stops its Worker), the startup ops rejected, and the attached Worker
+      // aborted — its queued ops and socket frames die with it instead of running once storage
+      // is ready. The lock stays held by the boot's callback until `startLeader` settled and
+      // that Worker stopped (one store owner).
+      generation++
+      const abort = abortBoot
+      const bootHost = booting
+      const readyStop = stopReady
+      abortBoot = null
+      stopReady = null
+      booting = null
+      for (const early of [...startup]) {
+        startup.delete(early)
+        early.moved = true
+        early.reject(new Error('this tab closed its web executor'))
+      }
+      // A ready Worker (the build probe still out) may hold completed writes: it stops through
+      // the planned stop — flush, worker.close, then the host ends — never a bare shutDown that
+      // marks the live host dead first. The boot awaits that same stop before the lock goes.
+      if (abort) abort()
+      else if (readyStop) void readyStop().catch(() => {})
+      else bootHost?.shutDown('this tab closed its web executor')
       channel.close()
       clearInterval(liveness)
       lockAbort.abort()
@@ -633,6 +721,8 @@ export function startTab(options: TabOptions): Tab {
     const abort = abortBoot
     abortBoot = null
     booting = null
+    // Sockets moved to the aborted Worker end with it and redial on the relay.
+    backend = remote
     abort?.()
     lockAbort = new AbortController()
     requestLock(false)
@@ -766,6 +856,32 @@ export function startTab(options: TabOptions): Tab {
         progress(update)
       }
       if (host.progress) progress(host.progress)
+      // This tab holds the lock, so no leader will answer the relay: its sockets that wait for
+      // one move to this Worker, which queues their frames until boot ends, and new sockets
+      // open there. A mutation sent from an early prompt then runs on this tab's own core.
+      if (backend === remote) {
+        backend = host
+        for (const waiting of remote.takeWaiting()) {
+          const outer = [...owned].find(([, o]) => o.backend === remote && o.inner === waiting.cid)
+          if (!outer) continue
+          const inner = host._open(waiting.end)
+          if (inner === null) { waiting.end.ended(host.deadCode, host.deadReason ?? 'the web executor is dead', false); owned.delete(outer[0]); continue }
+          owned.set(outer[0], { backend: host, inner })
+          for (const text of waiting.queue) host._send(inner, text)
+        }
+      }
+      for (const early of [...startup]) {
+        if (early.held) continue
+        // The relay entry moves with it: taken out of the relay's queue, so neither a later
+        // leader announce nor the reroute at promotion (`remote.end`) runs it a second time.
+        // One that already went out (an early read a leader may answer) runs here too: reads
+        // only, and the relay's answer is ignored (`moved`).
+        const taken = early.relayId !== null && remote.take(early.relayId)
+        if (!taken && !EARLY_OPS.has(early.name)) continue
+        startup.delete(early)
+        early.moved = true
+        host.call(early.name, early.args).then(early.resolve, early.reject)
+      }
     }
     try {
       started = await options.startLeader(attach)
@@ -773,27 +889,34 @@ export function startTab(options: TabOptions): Tab {
       if (gen !== generation) return   // lost mid-boot: lockLost already handled it
       booting = null
       abortBoot = null
+      // No Worker here: new sockets wait on the relay again (the dead host ends its own).
+      if (role === 'follower') backend = remote
       // No Worker here: give the lock up, so another tab may try; this tab keeps following.
       holdingLock = false
       leadingHooks.reject(error instanceof Error ? error : new Error(String(error)))
       return
     }
     abortBoot = null
+    let stopping: Promise<void> | null = null
+    const stopStarted = () => (stopping ??= Promise.resolve().then(() => started.stop()))
+    stopReady = stopStarted
     if (gen !== generation) {
       // The lock was taken while this Worker booted: it never serves; stop it (lockLost has
       // already asked for the lock again).
-      await Promise.resolve().then(() => started.stop()).catch(() => {})
+      await stopStarted().catch(() => {})
       return
     }
     if (role !== 'follower') {
       // Closed while booting: the lock goes only once this Worker stopped (one store owner).
       holdingLock = false
-      await Promise.resolve().then(() => started.stop()).catch(() => {})
+      await stopStarted().catch(() => {})
       return
     }
     // The build a follower compares its own against; missing on an executor that predates the
     // op, so the announce goes out without it then. Read before this tab takes the role: a
-    // lock lost meanwhile leaves nothing to undo.
+    // lock lost meanwhile leaves nothing to undo. Bounded: leading must not wait on a Worker
+    // that never answers the op (a test double, or a Worker still busy) — the announce then
+    // goes out without a build.
     let build: { version: string | null; commit: string | null } | null = null
     // Bounded: leading must not wait on a Worker that never answers the op (a test double, or a
     // Worker still busy) — the announce then goes out without a build.
@@ -807,12 +930,13 @@ export function startTab(options: TabOptions): Tab {
     if (gen !== generation || role !== 'follower') {
       // Lost during the probe (never announce on a lock another tab holds now), or closed.
       if (gen === generation) holdingLock = false
-      await Promise.resolve().then(() => started.stop()).catch(() => {})
+      await stopStarted().catch(() => {})
       return
     }
     // The release promise exists before anything outside runs: a `close()` from a listener
     // then finds `releaseLock` set and lets the lock go after the stop.
     const held = new Promise<void>((resolve) => { releaseLock = resolve })
+    stopReady = null
     leader = started
     backend = started.host
     // Our follower sockets talked to the old leader (or waited for one): close them so the
@@ -848,6 +972,10 @@ export function startTab(options: TabOptions): Tab {
         })
       }
       return
+    }
+    // A tab that opens while this one boots: give it the latest update now, the rest follows live.
+    if (m?.t === 'hello' && !server && booting?.progress) {
+      post({ t: 'progress', from: id, progress: booting.progress })
     }
     if (m?.t === 'stepdown' && role === 'leader') {
       demote('this tab was told to step down')

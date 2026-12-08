@@ -185,6 +185,15 @@ pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
     }
 }
 
+/// `timeout` at an absolute deadline on the `TimerInstant` clock, as
+/// `tokio::time::timeout_at`.
+pub fn timeout_at<F: Future>(deadline: TimerInstant, future: F) -> Timeout<F> {
+    timeout(
+        deadline.saturating_duration_since(TimerInstant::now()),
+        future,
+    )
+}
+
 impl<F: Future> Future for Timeout<F> {
     type Output = Result<F::Output, error::Elapsed>;
 

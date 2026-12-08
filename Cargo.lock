@@ -16,7 +16,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.26"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-client"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.26"
 dependencies = [
  "ad4m-literal",
  "anyhow",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-executor"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.26"
 dependencies = [
  "ad4m-client",
  "ad4m-hash-chain",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-launcher"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.26"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-literal"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.26"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -21249,6 +21249,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",

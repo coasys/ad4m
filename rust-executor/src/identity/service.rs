@@ -15,7 +15,7 @@ use super::cache::{CacheError, KelCache};
 use super::device::{device_key, enc_key_of, WalletSigner};
 use super::operator::{main_incept_check, FirstLinkRefusal};
 use super::types::{
-    convert, BotView, DeviceView, ForkRecord, IdentityLog, IdentityStatus, OfferListing,
+    convert, DeviceView, ForkRecord, IdentityLog, IdentityStatus, KeyOwner, OfferListing,
     OfferOpened, PublishParams, SignedHead, SignedOffer, SignedRequest, StoreInfo,
 };
 use crate::agent::AgentContext;
@@ -178,7 +178,7 @@ impl IdentityService {
         let scid = bound_identity(agent_did)?;
         let key = agent_did.strip_prefix("did:key:")?;
         let did = did_of(&scid);
-        super::resolver::key_speaks_for(&self.cache, &did, key, now())
+        super::resolver::key_speaks_for(&self.cache, &did, key)
             .await
             .then_some(did)
     }
@@ -359,6 +359,27 @@ impl IdentityService {
         })
     }
 
+    /// `identity.keyOwner`: the identity the store's key index lists `key` under (a master key
+    /// too: a restore finds its identity by master #0, which the words derive); `None` when no
+    /// log lists it.
+    pub async fn key_owner(&self, key: &str) -> Result<Option<KeyOwner>, WsRpcError> {
+        if !ad4m_identity_core::is_ed25519_multikey(key) {
+            return Err(WsRpcError::bad_request(format!(
+                "{key} is not an Ed25519 multikey"
+            )));
+        }
+        match self.backend.key_owner(key, 0).await {
+            Ok(Some(entry)) => Ok(Some(KeyOwner {
+                did: entry.did,
+                key_id: entry.key_id,
+                added: entry.added,
+                revoked: entry.revoked,
+            })),
+            Ok(None) | Err(IdentityError::NotFound) => Ok(None),
+            Err(e) => Err(backend_error(e)),
+        }
+    }
+
     /// `identity.resetLog` (the operator): drops this executor's copy of `did`'s log (its
     /// events, accepted head and recorded forks, and what the resolver remembers of it), so the
     /// next read refreshes from the configured store and takes the store's branch. The way out
@@ -437,10 +458,10 @@ impl IdentityService {
         Ok(serde_json::to_value(&event)?)
     }
 
-    /// Records that `agent` speaks for the log `scid` when its device key is valid, without the
-    /// bot mark, at the log's trusted seq (the accepted, store-signed head); the key's id when
-    /// listed up to there. On the first binding, publishes the person's profile (a failure is
-    /// logged; the next profile publish tries again).
+    /// Binds `agent` to the log `scid` when its device key is valid at the log's trusted seq
+    /// (the accepted, store-signed head); the key's id when listed up to there. On the first
+    /// binding, publishes the person's profile (a failure is logged; the next profile publish
+    /// tries again). A bot's key binds too, but speaks for no one, so it publishes none.
     pub(super) async fn record_agent_if_listed(
         &self,
         agent: &AgentContext,
@@ -477,11 +498,8 @@ impl IdentityService {
         else {
             return Ok(None);
         };
-        // A bot key acts for the person within its scope only; it never speaks for them, so it
-        // binds no agent (as `key_speaks_for` and the person's profile read it).
-        if state.bot_scope_at(&id, trusted).is_none()
-            && state.key_valid_at_time(&id, trusted, now())
-        {
+        // A bot key binds like any other, so its agent's links carry the log's anchor.
+        if state.key_valid_at(&id, trusted) {
             let bound_before = db(|db| db.agent_identity(&agent_did))?.is_some();
             // The main agent's first binding with no claim named (`identity.publish` of the
             // holder's add, or its 409 replay) obeys the claim that listed the key, as
@@ -817,21 +835,14 @@ pub fn device_views(state: &ad4m_identity_core::KeyState, this: &str) -> Vec<Dev
     let mut views: Vec<DeviceView> = state
         .keys
         .values()
-        .map(|record| {
-            let scope = record.scopes.last().map(|(_, scope)| scope);
-            DeviceView {
-                key_id: record.id.clone(),
-                sign: record.sign.clone(),
-                bot: scope.map(|s| BotView {
-                    can: s.can.clone(),
-                    expires: s.expires,
-                }),
-                expires: scope.map(|s| s.expires),
-                added_seq: record.added,
-                revoked_seq: record.revoked,
-                unlinked_seq: record.unlinked,
-                this_device: record.sign == this,
-            }
+        .map(|record| DeviceView {
+            key_id: record.id.clone(),
+            sign: record.sign.clone(),
+            bot: record.bot,
+            added_seq: record.added,
+            revoked_seq: record.revoked,
+            unlinked_seq: record.unlinked,
+            this_device: record.sign == this,
         })
         .collect();
     views.sort_by_key(|v| {
@@ -863,6 +874,33 @@ mod tests {
     use super::*;
     use crate::db::Ad4mDb;
     use crate::identity::cache::tests::TestLog;
+
+    /// `identity.keyOwner` answers the key index's entry, `None` for a key no log lists, and
+    /// refuses what is not an Ed25519 multikey before asking the store.
+    #[tokio::test]
+    async fn key_owner_answers_the_key_index() {
+        let world = crate::identity::record::tests::Bound::new(74).await;
+        let owner = world.service.key_owner(&world.key).await.unwrap().unwrap();
+        assert_eq!(owner.did, did_of(world.log.chain().id()));
+        assert_eq!((owner.key_id.as_str(), owner.revoked), ("d2", None));
+        let stranger = ad4m_identity_core::build::Signer::key(
+            &ed25519_dalek::SigningKey::from_bytes(&[75; 32]),
+        );
+        assert!(world.service.key_owner(&stranger).await.unwrap().is_none());
+        let calls = world
+            .store
+            .key_owner_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let refused = world.service.key_owner("not-a-key").await.unwrap_err();
+        assert_eq!(refused.code, 400);
+        assert_eq!(
+            world
+                .store
+                .key_owner_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            calls
+        );
+    }
 
     #[test]
     fn device_views_follow_the_log() {
@@ -1254,7 +1292,7 @@ mod tests {
         );
     }
 
-    /// The first-link rule runs inside `claim_for_main`: while the main key is in no log, an
+    /// The first-link rule runs inside `claim`: while the main key is in no log, an
     /// offer of an identity other than the recorded operator's is refused `first-link`, and
     /// with no record `no-operator`, before the claim reaches the store.
     #[tokio::test]
@@ -1470,17 +1508,17 @@ mod tests {
         assert_eq!(db(|db| db.agent_identity(&agent_did)).unwrap(), Some(scid));
     }
 
-    /// A bot key acts for its person within its scope, never as them: a log that lists the
-    /// agent's key as a bot, even unexpired and store-signed, binds no agent.
+    /// A managed agent claims an offer by the same two calls the main agent makes, with no
+    /// operator record: once the holder's add lists its key (here with the bot mark) the agent
+    /// is bound, so its links anchor, and it still does not speak as the person. The claim is
+    /// that agent's alone.
     #[tokio::test]
-    async fn a_bot_key_binds_no_agent() {
+    async fn a_managed_agent_claims_a_bot_offer_and_binds_without_speaking_as_the_person() {
         let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
-        use crate::identity::cache::tests::accept_signed;
         use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, KeyLife};
+        use ad4m_identity_core::KeyLife;
         crate::test_utils::setup_wallet();
         crate::test_utils::setup_agent();
-        let service = test_service();
         let user = crate::test_utils::create_test_user(&format!(
             "bot-{}@example.org",
             uuid::Uuid::new_v4().simple()
@@ -1489,28 +1527,50 @@ mod tests {
         let (agent_did, key) = device_key(&agent).unwrap();
 
         let mut log = TestLog::new(63);
+        let scid = log.scid();
+        let backend = Arc::new(RecordingStore::new(log.events.clone(), false));
+        let service = service_on(backend.clone());
+        let offer = ad4m_identity_core::link::OfferString {
+            store: "https://store.example".into(),
+            scid: scid.clone(),
+            offer_id: bs58::encode([63u8; 16]).into_string(),
+            s: bs58::encode([1u8; 32]).into_string(),
+        };
+        let claimed = service
+            .claims()
+            .claim(&agent, &offer, None, None)
+            .await
+            .expect("a managed agent claims");
+        assert!(!claimed.needs_accept);
+        let refused = service
+            .claims()
+            .join_status(&AgentContext::main_agent(), &offer.offer_id)
+            .await
+            .expect_err("another agent's claim");
+        assert_eq!(refused.code, 404);
+
+        // The holder confirms.
         let chain = log.chain();
         let device = ad4m_identity_core::DeviceKey {
             id: chain.state().next_device_id(),
             enc: enc_key_of(&key).unwrap(),
             sign: key,
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 4_000_000_000,
-            }),
+            life: KeyLife::Bot,
         };
-        let mut add = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
+        let mut add = add_unsigned(&chain, device, &offer.offer_id, "co-sig").unwrap();
         cosign(&mut add, "m0", &log.master).unwrap();
         log.events.push(add);
-        let scid = log.scid();
-        accept_signed(&service.cache, &log.events).await;
+        *backend.inner.events.lock().unwrap() = log.events.clone();
+        *backend.offer.lock().unwrap() = "spent".into();
 
-        assert_eq!(
-            service.record_agent_if_listed(&agent, &scid).await.unwrap(),
-            Some("d2".to_string()),
-            "the key is listed"
-        );
-        assert_eq!(db(|db| db.agent_identity(&agent_did)).unwrap(), None);
+        let status = service
+            .claims()
+            .join_status(&agent, &offer.offer_id)
+            .await
+            .unwrap();
+        assert_eq!(status.key_id.as_deref(), Some("d2"));
+        assert_eq!(db(|db| db.agent_identity(&agent_did)).unwrap(), Some(scid));
+        assert!(service.device_position(&agent).await.unwrap().is_none());
     }
 
     /// After a fork the cache keeps its branch; `resetLog` drops this executor's copy, and the
@@ -1563,14 +1623,14 @@ mod tests {
         let d1 = ours.device.key();
         service.log(&did, 0, true).await.unwrap();
         // Both branches hold seq 1; theirs revokes d1 there.
-        assert!(key_valid_at_anchor(&service.cache, &did, &d1, 1, now()).await);
+        assert!(key_valid_at_anchor(&service.cache, &did, &d1, 1).await);
 
         // The store now serves the other branch: the cache records the fork, keeps its own.
         *store.events.lock().unwrap() = theirs.events.clone();
         service.log(&did, 0, true).await.unwrap();
         assert_eq!(service.cache.forks(&scid).await.unwrap().len(), 1);
         assert!(
-            key_valid_at_anchor(&service.cache, &did, &d1, 1, now()).await,
+            key_valid_at_anchor(&service.cache, &did, &d1, 1).await,
             "the cache keeps its branch"
         );
 
@@ -2343,6 +2403,9 @@ mod tests {
         let (main_did, _) = device_key(&main).unwrap();
         Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
         Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        // Claims left by other tests: this store answers one state for every offer, so an
+        // accepted one would read as live.
+        Ad4mDb::with_global_instance(|db| db.clear_joins()).unwrap();
         let incept = test_service()
             .cosign_incept(&main, &incept_listing(&main, seed), false)
             .await
@@ -2351,7 +2414,7 @@ mod tests {
         let backend = Arc::new(RecordingStore::new(vec![incept.clone()], false));
         let service = service_on(backend.clone());
         let channel = crate::config::CustodyChannelForTest::on();
-        for id in offers {
+        for (i, id) in offers.iter().enumerate() {
             let offer = OfferString {
                 store: "https://store.example".into(),
                 scid: incept.scid.clone(),
@@ -2363,12 +2426,17 @@ mod tests {
                 .claim_for_main(&offer, Some(CUSTODY_ENC), None)
                 .await
                 .expect("a desktop's claim before the join goes ahead");
-            if accept {
+            if accept && i == 0 {
                 service
                     .claims()
                     .accept_join(&main, &offer.offer_id)
                     .await
                     .expect("the person here accepts");
+            } else if accept {
+                // `acceptJoin` takes one claim at a time; the further rows are written as
+                // they are, so a test can race two first-run bindings.
+                db(|db| db.set_join_accept(&offer.offer_id, crate::db::JoinAccept::Accepted))
+                    .unwrap();
             }
         }
         *backend.offer.lock().unwrap() = "claimed".into();
@@ -2828,6 +2896,8 @@ mod tests {
         let (main_did, _) = device_key(&main).unwrap();
         Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
         Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        // Only this test's claims: its store would call another test's accepted one live.
+        Ad4mDb::with_global_instance(|db| db.clear_joins()).unwrap();
         let channel = crate::config::CustodyChannelForTest::on();
         let log = TestLog::new(69);
         let backend = Arc::new(RecordingStore::new(log.events.clone(), false));
@@ -2881,6 +2951,8 @@ mod tests {
         let (main_did, _) = device_key(&main).unwrap();
         Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
         Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        // Only this test's claims: its store would call another test's accepted one live.
+        Ad4mDb::with_global_instance(|db| db.clear_joins()).unwrap();
         let channel = crate::config::CustodyChannelForTest::on();
         let log = TestLog::new(70);
         let service = service_on(Arc::new(RecordingStore::new(log.events.clone(), false)));
@@ -3730,12 +3802,12 @@ mod tests {
             scid: "another".into(),
             ..change.clone()
         };
-        let expired = VerdictChange {
-            verdict: KeyVerdict::Expired,
+        let not_ended = VerdictChange {
+            verdict: KeyVerdict::Valid,
             ..change.clone()
         };
         crate::identity::unlink::end_dead_key(&wrong_scid).await;
-        crate::identity::unlink::end_dead_key(&expired).await;
+        crate::identity::unlink::end_dead_key(&not_ended).await;
         assert!(!grant.is_ended());
 
         crate::identity::unlink::end_dead_key(&change).await;

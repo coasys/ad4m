@@ -54,8 +54,13 @@ JS calls and sends the core's `log` records to the console.
   channel-backed languages; `interact`/`interactions` answer that interactions are not
   available in the web executor), `language.get` and `language.applyTemplate` (the only
   `language.*`: install-by-address — `languages_ws` points at `languages_ws_wasm.rs`
-  there), `runtime.linkLanguageTemplates` and the native `neighbourhood.*` set (`join`,
-  `publish` and the telepresence family). The other methods the SDK knows answer 501
+  there), `runtime.linkLanguageTemplates`, the native `neighbourhood.*` set (`join`,
+  `publish` and the telepresence family), and `ai.*` (the real `ai_service` compiles:
+  endpoint and model registration, `ai.prompt`, `ai.embed`, transcription streams — the
+  OpenAI-compatible providers reach their model servers with `fetch` from the Worker;
+  `ai.local*` and `ai.session*` stay stubbed — a tab runs no model server and has no
+  harness). A transcription utterance feed is the `ai.transcriptionFeed` worker op
+  (`web/ai.rs`), not an HTTP route. The other methods the SDK knows answer 501
   "not supported in the web executor" (`unsupported_wasm.rs`); the modules
   `no_handlers!` lists register nothing of their own, and a method name outside the SDK
   answers method-not-found. Calls into a language itself (`expressionGet`, commits) are

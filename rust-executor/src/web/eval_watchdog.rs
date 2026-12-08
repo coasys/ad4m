@@ -28,6 +28,9 @@ impl Watchdog {
     ) -> Watchdog {
         let done = CancellationToken::new();
         let gate_dropped = done.clone();
+        // Taken here, not inside the task: the deadline counts from the gate's creation, and the
+        // task's first poll comes later (after the eval has started).
+        let deadline_at = crate::rt::time::TimerInstant::now() + deadline;
         crate::rt::spawn(async move {
             let request_cancelled = async {
                 match &cancel {
@@ -39,7 +42,7 @@ impl Watchdog {
                 biased;
                 _ = gate_dropped.cancelled() => return,
                 _ = request_cancelled => STOP_CANCELLED,
-                _ = crate::rt::time::sleep(deadline) => STOP_DEADLINE,
+                _ = crate::rt::time::sleep_until(deadline_at) => STOP_DEADLINE,
             };
             stop.stop.mark(kind);
             stop.token.cancel();
