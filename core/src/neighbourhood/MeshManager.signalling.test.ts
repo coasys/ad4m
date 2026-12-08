@@ -505,7 +505,7 @@ describe("a candidate that arrives before the description it belongs to", () => 
         await leave()
     })
 
-    it("stays held while another description lands first", async () => {
+    it("stays held while the old transport connects and another description lands first", async () => {
         const bob = `${did("bob")}#d`
         const alice = `${did("alice")}#d`
         let hear!: (from: string, payload: unknown) => void
@@ -537,6 +537,11 @@ describe("a candidate that arrives before the description it belongs to", () => 
 
         await offer(1, "first")
         await say({ kind: "ice", candidate: late })
+        // The transport of the applied description connects before the restart offer arrives.
+        for (const state of ["connecting", "connected"] as const) {
+            connection.connectionState = state
+            connection.onconnectionstatechange!()
+        }
         // A renegotiation on the transport this side already has.
         await offer(2, "first")
         expect(connection.added).toEqual([])

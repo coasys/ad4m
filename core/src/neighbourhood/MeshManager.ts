@@ -1290,8 +1290,6 @@ export class MeshManager {
                 // drops and recovers twice must not run out of repairs.
                 slot.attempts = 0
                 slot.disconnectedAt = 0
-                // Keep only candidates from a peer connection this one has not met.
-                slot.earlyCandidates = slot.earlyCandidates.filter((held) => held.gen && held.gen !== slot.remoteGeneration)
                 if (slot.offerDeferred && pc.signalingState === "stable") void negotiate()
             }
             if (state === "disconnected" && !slot.disconnectedAt) {
