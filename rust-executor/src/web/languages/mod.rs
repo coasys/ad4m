@@ -586,6 +586,14 @@ fn spawn_concurrent_serve(
                 return;
             }
         }
+        // Checked again at the actual start, as the ordered path and native
+        // `LanguageRuntime::begin` do: a caller that gave up while the call
+        // waited for a slot is never served; the slot goes to the next one.
+        if request.reply.is_canceled() {
+            concurrent.in_flight.fetch_sub(1, Ordering::AcqRel);
+            concurrent.free.notify_one();
+            return;
+        }
         let answer = serve(&call, &language, &request).await;
         concurrent.in_flight.fetch_sub(1, Ordering::AcqRel);
         concurrent.free.notify_one();
