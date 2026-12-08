@@ -131,6 +131,11 @@ export const t6PipeHandshake: Scenario = {
         await sleep(250);
       }
       const pipeWaitMs = Date.now() - pipeWaitStart;
+      samples.push({
+        name: "pipe_handshake_wait_ms",
+        durationMs: pipeWaitMs,
+        timestamp: Date.now(),
+      });
 
       // Collect the final detailed status from each node so we can
       // assert who-points-at-whom.
@@ -181,8 +186,10 @@ export const t6PipeHandshake: Scenario = {
         timestamp: Date.now(),
       });
       metrics["mediaWaitMs"] = mediaWaitMs;
-      // Short window so the byte counts reflect steady flow.
-      await sleep(3000);
+      // The byte counts below are totals since each peer connected, and the
+      // performance history compares them run to run. Keep the 12 s window
+      // they have always had, so a change in the counts means a change in flow.
+      await sleep(12_000);
       peers.forEach((p) => p.stopStats());
       const uploads = peers.map((p) => p.getLastStats()?.bytesSent ?? 0);
       const downloads = peers.map((p) => p.getLastStats()?.bytesReceived ?? 0);

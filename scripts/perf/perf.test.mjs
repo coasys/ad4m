@@ -161,6 +161,22 @@ describe("thresholds.json", () => {
     // Another job's metrics are not touched.
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
   });
+
+  test("the SFU's CPU per thousand datagrams needs 1.2 times its median and 50 ms more", () => {
+    const rules = loadThresholds();
+    const limits = (metric) => limitsFor({ job: "integration-tests-sfu-capacity", metric }, rules);
+    assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram"), { factor: 1.2, min_delta: 50 });
+    assert.deepEqual(limits("sfu_capacity.cpu_percent"), { factor: 1.2, min_delta: 3 });
+  });
+
+  test("a large-room time needs 2 times its median and 10 s more; the large room's memory keeps 1.3", () => {
+    const rules = loadThresholds();
+    const limits = (metric) => limitsFor({ job: "link-scale", metric }, rules);
+    assert.deepEqual(limits("link_scale.large.join.all_links_ms"), { factor: 2, min_delta: 10000 });
+    assert.deepEqual(limits("link_scale.large.publish.accepted_ms"), { factor: 2, min_delta: 10000 });
+    assert.deepEqual(limits("link_scale.large.peak_rss_mib"), { factor: 1.3, min_delta: 200 });
+    assert.deepEqual(limits("link_scale.join.all_links_ms"), { factor: 1.5, min_delta: 2000 });
+  });
 });
 
 describe("results JSON", () => {
