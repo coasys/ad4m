@@ -254,12 +254,30 @@ class RemoteBackend implements SocketBackend {
   }
 
   call(name: string, args: unknown): Promise<unknown> {
-    if (this.#endedReason !== null) return Promise.reject(new Error(this.#endedReason))
+    return this.queue(name, args).promise
+  }
+
+  /** `call`, with the relay entry's id: `take` can remove it while it is still unsent. */
+  queue(name: string, args: unknown): { id: number | null; promise: Promise<unknown> } {
+    if (this.#endedReason !== null) return { id: null, promise: Promise.reject(new Error(this.#endedReason)) }
     const id = ++this.#nextCall
-    return new Promise((resolve, reject) => {
+    const promise = new Promise((resolve, reject) => {
       this.#calls.set(id, { call: name, args, sent: false, resolve, reject })
       if (this.#leader !== null) this.#sendCall(id)
     })
+    return { id, promise }
+  }
+
+  /**
+   * Removes a queued call that never went out, so it is executed by whoever takes it, and
+   * never again by this relay (no later send, no reroute at `end`). False if it went out
+   * (a leader may run it) or is already settled; its promise then stays as it is.
+   */
+  take(id: number): boolean {
+    const pending = this.#calls.get(id)
+    if (!pending || pending.sent) return false
+    this.#calls.delete(id)
+    return true
   }
 
   /** One channel message, as a follower. */
@@ -489,7 +507,7 @@ export function startTab(options: TabOptions): Tab {
   /** The host `startLeader` is booting, from its creation until this tab leads. */
   let booting: WorkerHost | null = null
   /** Ops sent on the relay before this tab booted: `attach` moves them to its Worker. */
-  type Early = { name: string; args: unknown; moved: boolean; held: boolean; resolve: (v: unknown) => void; reject: (e: Error) => void }
+  type Early = { name: string; args: unknown; relayId: number | null; moved: boolean; held: boolean; resolve: (v: unknown) => void; reject: (e: Error) => void }
   const startup = new Set<Early>()
   let server: FollowerServer | null = null
   let releaseLock: (() => void) | null = null
@@ -591,9 +609,10 @@ export function startTab(options: TabOptions): Tab {
       // moves it to the booting Worker. One a leader may already run stays (unless it is an
       // early read); a failed early read retries once on this tab's Worker.
       return new Promise((resolve, reject) => {
-        const early: Early = { name, args, moved: false, held: remote.hasLeader && !EARLY_OPS.has(name), resolve, reject }
+        const relayed = remote.queue(name, args)
+        const early: Early = { name, args, relayId: relayed.id, moved: false, held: remote.hasLeader && !EARLY_OPS.has(name), resolve, reject }
         startup.add(early)
-        remote.call(name, args).then(
+        relayed.promise.then(
           (result) => { if (!early.moved) { startup.delete(early); resolve(result) } },
           (error) => {
             if (early.moved) return
@@ -614,6 +633,23 @@ export function startTab(options: TabOptions): Tab {
       remote.end(CLOSE_GOING_AWAY, 'this tab closed its web executor')
       const stopping = leader
       role = 'closed'
+      // Fence a boot in progress at once: a new generation (the boot goes no further after its
+      // next await, and stops its Worker), the startup ops rejected, and the attached Worker
+      // aborted — its queued ops and socket frames die with it instead of running once storage
+      // is ready. The lock stays held by the boot's callback until `startLeader` settled and
+      // that Worker stopped (one store owner).
+      generation++
+      const abort = abortBoot
+      const bootHost = booting
+      abortBoot = null
+      booting = null
+      for (const early of [...startup]) {
+        startup.delete(early)
+        early.moved = true
+        early.reject(new Error('this tab closed its web executor'))
+      }
+      if (abort) abort()
+      else bootHost?.shutDown('this tab closed its web executor')
       channel.close()
       clearInterval(liveness)
       lockAbort.abort()
@@ -827,6 +863,12 @@ export function startTab(options: TabOptions): Tab {
       }
       for (const early of [...startup]) {
         if (early.held) continue
+        // The relay entry moves with it: taken out of the relay's queue, so neither a later
+        // leader announce nor the reroute at promotion (`remote.end`) runs it a second time.
+        // One that already went out (an early read a leader may answer) runs here too: reads
+        // only, and the relay's answer is ignored (`moved`).
+        const taken = early.relayId !== null && remote.take(early.relayId)
+        if (!taken && !EARLY_OPS.has(early.name)) continue
         startup.delete(early)
         early.moved = true
         host.call(early.name, early.args).then(early.resolve, early.reject)
