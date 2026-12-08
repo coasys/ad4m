@@ -27,7 +27,6 @@
 //! costs nothing and errors nowhere.
 
 use anyhow::{anyhow, Result};
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -85,6 +84,8 @@ impl AnthropicChat {
 /// and the pinned wire version rather than a bearer token.
 pub struct AnthropicDiscover {
     http: reqwest::Client,
+    /// The client's bound, kept for `fetch_json`'s send wrap on wasm32.
+    timeout: Duration,
     api_key: String,
     base_url: Url,
 }
@@ -95,13 +96,15 @@ impl AnthropicDiscover {
             http: super::http::credentialed_http(timeout)
                 .build()
                 .expect("the HTTP client builds"),
+            timeout,
             api_key: api_key.to_string(),
             base_url,
         }
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl Discover for AnthropicDiscover {
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>> {
         let endpoint = super::http::versioned_endpoint(self.base_url.clone(), "models");
@@ -110,7 +113,7 @@ impl Discover for AnthropicDiscover {
             .get(&endpoint)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", ANTHROPIC_VERSION);
-        let json = super::http::fetch_json(request, &endpoint, &self.api_key).await?;
+        let json = super::http::fetch_json(request, &endpoint, &self.api_key, self.timeout).await?;
         // A 200 without the list is no listing: the endpoint would count as reachable.
         if !json.get("data").is_some_and(|data| data.is_array()) {
             return Err(anyhow!("{endpoint} answered without a model list"));
@@ -354,17 +357,15 @@ impl AnthropicChat {
 
     /// POST the body, returning the response only if the status was a success.
     async fn send(&self, body: &MessagesRequest) -> Result<reqwest::Response> {
-        let response = self
+        let request = self
             .http
             .post(&self.endpoint)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| {
-                super::http::UpstreamUnreachable::new(&self.endpoint, &e, &self.api_key)
-            })?;
+            .json(body);
+        let response =
+            super::http::send_within(request, &self.endpoint, &self.api_key, REQUEST_TIMEOUT)
+                .await?;
 
         if !response.status().is_success() {
             // Anthropic puts the useful part in the body (`error.message`);
@@ -447,7 +448,8 @@ fn usage_log_level(usage: &ChatUsage) -> log::Level {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl RemoteChat for AnthropicChat {
     fn supports_native_tools(&self) -> bool {
         true

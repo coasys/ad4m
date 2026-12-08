@@ -27,9 +27,14 @@
 /**
  * Where boot stands: `phase` walks wasm -> files -> storage -> boot -> ready, then
  * `perspective <name>` — one update per stored perspective while its links restore —
- * then `languages` — one update per language install, `status` 'installing' | 'loaded' |
- * 'failed', the address in `language`, and for a language the seed's plan names the
- * `index`/`total` ("n of m") — until `done`. `pending` lists the addresses still
+ * then `languages` — one update per language install — until `done`. A neighbourhood's
+ * link language also posts `sync <name>` when the first sync starts and `status`
+ * 'synced' when it lands.
+ *
+ * `index`/`total` carry a step's count ("n of m"): a language's place in the seed's
+ * plan, the perspective's place in the boot's (`status` unset), and, while one
+ * perspective's links restore, the rows written (`status` 'restoring') and the proofs
+ * the rebuild verified (`status` 'verifying'). `pending` lists the addresses still
  * installing; `error` carries a failed step's reason; `detail` a free-form line the
  * worker logs (`[ad4m boot] …`) — the split a restore measured. The same payload is the
  * `boot-progress` RPC event (core's generated `BootProgressEvent`).
@@ -44,8 +49,9 @@ export interface BootProgress {
     | 'languages'
     | 'done'
     | `perspective ${string}`
+    | `sync ${string}`
   language?: string
-  status?: 'installing' | 'loaded' | 'failed'
+  status?: 'installing' | 'loaded' | 'failed' | 'restoring' | 'verifying' | 'synced'
   index?: number
   total?: number
   pending?: string[]
