@@ -523,6 +523,9 @@ export function startTab(options: TabOptions): Tab {
   let generation = 0
   /** Ends the Worker `startLeader` is booting (`attach`'s `abort`), until this tab leads. */
   let abortBoot: (() => void) | null = null
+  /** The planned stop of a Worker that is ready but not yet announced (the build probe), until
+   *  this tab leads. One shared stop: close and the boot both await the same flush. */
+  let stopReady: (() => Promise<void>) | null = null
   let stealing = false
   /** A steal grant that landed after a live leader announced: to hand back, not to boot on. */
   let stealCancelled = false
@@ -641,14 +644,20 @@ export function startTab(options: TabOptions): Tab {
       generation++
       const abort = abortBoot
       const bootHost = booting
+      const readyStop = stopReady
       abortBoot = null
+      stopReady = null
       booting = null
       for (const early of [...startup]) {
         startup.delete(early)
         early.moved = true
         early.reject(new Error('this tab closed its web executor'))
       }
+      // A ready Worker (the build probe still out) may hold completed writes: it stops through
+      // the planned stop — flush, worker.close, then the host ends — never a bare shutDown that
+      // marks the live host dead first. The boot awaits that same stop before the lock goes.
       if (abort) abort()
+      else if (readyStop) void readyStop().catch(() => {})
       else bootHost?.shutDown('this tab closed its web executor')
       channel.close()
       clearInterval(liveness)
@@ -888,16 +897,19 @@ export function startTab(options: TabOptions): Tab {
       return
     }
     abortBoot = null
+    let stopping: Promise<void> | null = null
+    const stopStarted = () => (stopping ??= Promise.resolve().then(() => started.stop()))
+    stopReady = stopStarted
     if (gen !== generation) {
       // The lock was taken while this Worker booted: it never serves; stop it (lockLost has
       // already asked for the lock again).
-      await Promise.resolve().then(() => started.stop()).catch(() => {})
+      await stopStarted().catch(() => {})
       return
     }
     if (role !== 'follower') {
       // Closed while booting: the lock goes only once this Worker stopped (one store owner).
       holdingLock = false
-      await Promise.resolve().then(() => started.stop()).catch(() => {})
+      await stopStarted().catch(() => {})
       return
     }
     // The build a follower compares its own against; missing on an executor that predates the
@@ -918,12 +930,13 @@ export function startTab(options: TabOptions): Tab {
     if (gen !== generation || role !== 'follower') {
       // Lost during the probe (never announce on a lock another tab holds now), or closed.
       if (gen === generation) holdingLock = false
-      await Promise.resolve().then(() => started.stop()).catch(() => {})
+      await stopStarted().catch(() => {})
       return
     }
     // The release promise exists before anything outside runs: a `close()` from a listener
     // then finds `releaseLock` set and lets the lock go after the stop.
     const held = new Promise<void>((resolve) => { releaseLock = resolve })
+    stopReady = null
     leader = started
     backend = started.host
     // Our follower sockets talked to the old leader (or waited for one): close them so the
