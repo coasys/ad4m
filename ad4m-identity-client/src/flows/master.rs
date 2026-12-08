@@ -964,6 +964,7 @@ pub(crate) fn commit_own(
         index,
         epoch: read,
         token,
+        recovery,
         ..
     } = owed
     else {
@@ -976,6 +977,7 @@ pub(crate) fn commit_own(
         epoch: *read,
         token: *token,
         acquired: true,
+        recovery: recovery.clone(),
         restores: None,
     };
     swap_layers(vault, scid, key_id, |layers| {
@@ -1166,7 +1168,9 @@ pub async fn hold_mark<R: ExecutorRpc>(
 /// custody. The note's standing ([`CustodyNote::standing`]) decides the write:
 ///
 /// - a receipt for the index that [`Vault::master_index`] authenticates: `holdsMaster: true`
-///   with that index. The mark meets that receipt ([`Marked::met`]). Not while a removal of
+///   with that index. The mark meets that receipt ([`Marked::met`]), unless the version
+///   written lacks the holder fact that proves it ([`record::lacks_fact`]: another app on the
+///   vault replaced the proven one): then the receipt stays owed. Not while a removal of
 ///   the vault is pending ([`vault_emptying`]): then the holding is left as the record says,
 ///   and the receipt stays owed;
 /// - a release ([`CustodyNote::Released`]), or a vault that keeps no key: `false`. A copy this
@@ -1255,8 +1259,8 @@ pub(crate) struct Marked {
     /// The mark said `holdsMaster: false`, or left the holding because a removal is emptying
     /// the vault: whatever the vault still keeps, a take is not confirmed.
     pub denied: bool,
-    /// The receipt whose `holdsMaster: true` this mark wrote (its token): only that
-    /// operation has met its obligation ([`clear_own`]).
+    /// The receipt whose `holdsMaster: true` this mark wrote with its proof (its token): only
+    /// that operation has met its obligation ([`clear_own`]).
     pub met: Option<NoteToken>,
 }
 
@@ -1419,13 +1423,15 @@ async fn hold_mark_gated<R: ExecutorRpc>(
             // The note changed under the write: decide the mark again from the new one.
             Err(ClientError::CustodyNoteMoved) if matches!(&gate, Gate::Custody) => continue,
             Err(e) => return Err(e),
-            Ok(version) if vault.custody_epoch(scid)? == fenced => {
+            Ok((version, unbacked)) if vault.custody_epoch(scid)? == fenced => {
                 let denied = emptying || matches!(held, Some(None));
                 return Ok(Marked {
                     version,
                     kept,
                     denied,
-                    met,
+                    // A `true` with no fact behind it meets no receipt: the next refresh
+                    // proves one.
+                    met: met.filter(|_| !unbacked),
                 });
             }
             // Custody moved under the write: mirror what it moved to.
@@ -1519,7 +1525,10 @@ async fn mark_by_master<R: ExecutorRpc>(
         executor.status().await?.key_id.ok_or_else(|| {
             ClientError::Protocol("the executor's device key is in no log".into())
         })?;
-    master_log_of(executor, vault, did).await?;
+    let (_, chain) = master_log_of(executor, vault, did).await?;
+    let recovery_key = vault
+        .custody_note(&scid, &key_id)?
+        .and_then(|note| note.recovery_key(&chain));
     let proof_epoch = match installed {
         Some(epoch) => Some(epoch),
         None => unproven_epoch(vault, &scid, &key_id)?,
@@ -1547,7 +1556,7 @@ async fn mark_by_master<R: ExecutorRpc>(
             clock,
         },
         None,
-        None,
+        recovery_key.as_ref(),
         unproven,
         random,
     )
@@ -1570,8 +1579,9 @@ pub enum Refreshed {
     /// - this device's custody note has landed ([`CustodyNote::landed`]: a receipt for the
     ///   index the vault keeps): a take (or a promote) kept the key and its mark has not
     ///   landed — its completion cancelled, its put failed, the app restarted. The mark is
-    ///   written as the device, or as the master when the record's recovery pair is stale
-    ///   ([`MasterUse::Record`], one unlock), while the note is still that one, then the
+    ///   written as the device, or as the master when the record's recovery pair is stale or
+    ///   the note carries a recovery key the record lacks ([`CustodyNote::recovery_key`];
+    ///   [`MasterUse::Record`], one unlock), while the note is still that one, then the
     ///   receipt is cleared. A note with open intents only proves nothing: it is cleared and
     ///   marks nothing;
     /// - no note, and the record lists this device `holdsMaster: true` already: its recovery
@@ -1891,18 +1901,20 @@ async fn retake_owed<R: ExecutorRpc>(
 /// - [`CustodyNote::Released`]: nothing, not even a record read — the copy was given up, and
 ///   a key in the shared vault since is another acquisition's to mark;
 /// - [`CustodyNote::MarkOwed`]: cleared when the record marks this device `holdsMaster:
-///   true` with `current` and its recovery pair is current; else marked from the vault's
+///   true` with `current`, with the holder fact that proves it ([`record::lacks_fact`]), and
+///   its recovery pair is current; else marked from the vault's
 ///   custody while the note is still that one ([`Gate::Repair`]), then cleared. With no
-///   record at all, that mark is its first version (a create whose write failed; it names no
-///   recovery key);
+///   record at all, that mark is its first version (a create whose write failed). A note
+///   that carries a recovery key ([`CustodyNote::recovery_key`]) the record lacks is
+///   written as the master, which installs it;
 /// - no note: only a device the record lists `holdsMaster: true` already, whose recovery
 ///   pair is stale or whose entry names another index, is written again (re-attesting, or
 ///   carrying the index forward) — and only while the entry still says `true`, so a removal's
 ///   `false` that landed first is never overridden.
 ///
 /// A device the record does not list, or lists `offered` or `false`, with no note, owes
-/// nothing: no unlock and no prompt, whatever the recovery pair. Without a stale pair the
-/// writes go as the device, and as the master (one [`MasterUse::Record`] unlock) only when the
+/// nothing: no unlock and no prompt, whatever the recovery pair. Without a stale pair, and
+/// with no recovery key to install, the writes go as the device, and as the master (one [`MasterUse::Record`] unlock) only when the
 /// device's is refused [`ClientError::RecoveryNeedsReattest`]. A note that changed under the
 /// write ([`ClientError::CustodyNoteMoved`]) left nothing to repair here: answered
 /// [`Refreshed::Current`].
@@ -1956,6 +1968,14 @@ async fn repair_mark<R: ExecutorRpc>(
             Err(ClientError::Record(RecordError::NoEntry(_))) => return Ok(None),
             read => read?,
         };
+        // A `create` kept the recovery key for the first record it could not write: only the
+        // master installs it, on a record that has none.
+        let install = note
+            .as_ref()
+            .is_some_and(|note| note.recovery_key(chain).is_some())
+            && opened
+                .as_ref()
+                .is_none_or(|o| o.recovery.is_none() && o.recovery_key.is_none());
         // Here a note is a landed receipt.
         let (gate, stale) = match opened {
             // No record yet (a create whose first write failed): the receipt owes it, and the
@@ -1974,8 +1994,14 @@ async fn repair_mark<R: ExecutorRpc>(
                 let holding = entry.holds_master == HoldsMaster::Yes
                     && entry.vault == Some(vault.vault_id(&scid)?);
                 let marked = holding && entry.master_index == Some(current);
+                // Nothing is owed any more: the entry says so, and proves it.
+                let met = note.is_some()
+                    && marked
+                    && !stale
+                    && !install
+                    && !record::lacks_fact(executor, vault, chain, &key_id, entry, current).await?;
                 match note {
-                    Some(owed) if marked && !stale => {
+                    Some(owed) if met => {
                         vault.swap_custody_note(&scid, &key_id, Some(&owed), None)?;
                         return Ok(None);
                     }
@@ -1986,7 +2012,15 @@ async fn repair_mark<R: ExecutorRpc>(
             }
         };
         let marked = mark_gated(
-            executor, vault, did, &scid, &key_id, gate, stale, clock, random,
+            executor,
+            vault,
+            did,
+            &scid,
+            &key_id,
+            gate,
+            stale || install,
+            clock,
+            random,
         )
         .await?;
         if let Some(token) = marked.met {
@@ -2007,9 +2041,10 @@ async fn repair_mark<R: ExecutorRpc>(
     }
 }
 
-/// [`hold_mark_gated`] under `gate`: as the master the vault keeps when the record's recovery
-/// pair is known `stale` (one [`MasterUse::Record`] unlock; the write re-attests it), else as
-/// the device, and as the master when the device's write is refused
+/// [`hold_mark_gated`] under `gate`: as the master the vault keeps when only it can write the
+/// recovery pair (`by_master`: the pair is stale and the write re-attests it, or the record
+/// has none and the write installs the one the note kept; one [`MasterUse::Record`] unlock),
+/// else as the device, and as the master when the device's write is refused
 /// [`ClientError::RecoveryNeedsReattest`] (the pair went stale since the read). A repair
 /// ([`Gate::Repair`]) also proves the holder fact first, as the master it unlocks, when the
 /// vault keeps no usable one of this device ([`unproven_epoch`], [`prove_unlocked`]): so it
@@ -2023,7 +2058,7 @@ async fn mark_gated<R: ExecutorRpc>(
     scid: &str,
     key_id: &KeyId,
     gate: Gate,
-    stale: bool,
+    by_master: bool,
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<Marked, ClientError> {
@@ -2034,7 +2069,7 @@ async fn mark_gated<R: ExecutorRpc>(
         Gate::Repair(_) => unproven_epoch(vault, scid, key_id)?,
         Gate::Custody => None,
     };
-    if !stale && proof_epoch.is_none() {
+    if !by_master && proof_epoch.is_none() {
         match hold_mark_gated(
             executor,
             vault,
@@ -2054,7 +2089,11 @@ async fn mark_gated<R: ExecutorRpc>(
             other => return other,
         }
     }
-    master_log_of(executor, vault, did).await?;
+    let (_, chain) = master_log_of(executor, vault, did).await?;
+    let recovery_key = match &gate {
+        Gate::Repair(Some(note)) => note.recovery_key(&chain),
+        _ => None,
+    };
     let unlocked = vault.unlock(scid, MasterUse::Record, clock.now())?;
     let unproven = prove_unlocked(
         executor,
@@ -2079,7 +2118,7 @@ async fn mark_gated<R: ExecutorRpc>(
         },
         gate,
         None,
-        None,
+        recovery_key.as_ref(),
         unproven,
         random,
     )
@@ -2150,8 +2189,9 @@ async fn mark_gated<R: ExecutorRpc>(
 /// - **A flow with the master that stored the key before the reservation and proves after it:**
 ///   [`Vault::keep_holder_fact`] refuses the proof, so no kept fact is newer than the
 ///   removal's.
-/// - **A key stored after the reservation:** new custody, the case above: the record is
-///   marked from that key and the removal answers [`ClientError::CustodyMoved`].
+/// - **A key stored after the release read the epoch:** new custody: the record is marked from
+///   that key and the removal answers [`ClientError::CustodyMoved`]. A key stored between the
+///   reservation and that read belongs to the epoch the forget takes, so it is removed.
 ///
 /// # Notes and failures
 ///
@@ -2622,6 +2662,7 @@ fn owe_restore(
         epoch,
         token,
         acquired: true,
+        recovery: None,
         restores: None,
     };
     swap_layers(vault, scid, key_id, |layers| {

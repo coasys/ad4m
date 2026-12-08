@@ -13,8 +13,8 @@ use ad4m_hash_chain::Head;
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{seal, sign_payload, InboxAddress, InboxBody, InboxError};
 use ad4m_identity_core::link::SignedBy;
-use ad4m_identity_core::record::{HolderFact, Seen, VaultId};
-use ad4m_identity_core::{Event, KeyId, Multikey};
+use ad4m_identity_core::record::{verify_attestation, HolderFact, Recovery, Seen, VaultId};
+use ad4m_identity_core::{Event, KelChain, KeyId, Multikey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -512,6 +512,11 @@ pub enum CustodyNote {
         /// The receipt: this operation's own store or promote of `index` landed.
         #[serde(default)]
         acquired: bool,
+        /// A `create` only: the words' recovery key, attested by master #0 while the words
+        /// were in hand. The words are gone by the time a repair writes the record, so this is
+        /// what lets it install the key ([`CustodyNote::recovery_key`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery: Option<Recovery>,
         /// The note this one was written over.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restores: Option<Box<CustodyNote>>,
@@ -551,6 +556,7 @@ impl CustodyNote {
             epoch,
             token: NoteToken::new(random),
             acquired: false,
+            recovery: None,
             restores: None,
         }
     }
@@ -578,6 +584,20 @@ impl CustodyNote {
                 restores.as_deref()
             }
         }
+    }
+
+    /// The recovery key a layer of this note carries, when its attestation is by the current
+    /// master of `chain`: the note is not secret, so only what that master signed counts.
+    pub fn recovery_key(&self, chain: &KelChain) -> Option<Multikey> {
+        self.layers().into_iter().find_map(|layer| match layer {
+            CustodyNote::MarkOwed {
+                recovery: Some(recovery),
+                ..
+            } => verify_attestation(&recovery.key, &recovery.attestation, chain)
+                .is_ok()
+                .then_some(recovery.key),
+            _ => None,
+        })
     }
 
     /// The layers from the top, each without the notes below it.
@@ -608,12 +628,14 @@ impl CustodyNote {
                 epoch,
                 token,
                 acquired,
+                recovery,
                 ..
             } => CustodyNote::MarkOwed {
                 index,
                 epoch,
                 token,
                 acquired,
+                recovery,
                 restores: below,
             },
             CustodyNote::Released { epoch, token, .. } => CustodyNote::Released {
@@ -633,12 +655,14 @@ impl CustodyNote {
                 epoch,
                 token,
                 acquired,
+                recovery,
                 ..
             } => CustodyNote::MarkOwed {
                 index: *index,
                 epoch: *epoch,
                 token: *token,
                 acquired: *acquired,
+                recovery: recovery.clone(),
                 restores: None,
             },
             CustodyNote::Released { epoch, token, .. } => CustodyNote::Released {
@@ -1507,6 +1531,7 @@ mod memory {
                 epoch: 4,
                 token: NoteToken([1; 16]),
                 acquired: false,
+                recovery: None,
                 restores: None,
             };
             let released = CustodyNote::Released {
@@ -1566,6 +1591,7 @@ mod memory {
                 epoch,
                 token: NoteToken([1; 16]),
                 acquired: false,
+                recovery: None,
                 restores: None,
             };
             let receipt = CustodyNote::MarkOwed {
@@ -1573,6 +1599,7 @@ mod memory {
                 epoch,
                 token: NoteToken([1; 16]),
                 acquired: true,
+                recovery: None,
                 restores: None,
             };
             assert!(!receipt.landed(&vault, "Qm").unwrap(), "nothing stored");
@@ -1600,6 +1627,7 @@ mod memory {
                 epoch: 1,
                 token: NoteToken([9; 16]),
                 acquired: true,
+                recovery: None,
                 restores: None,
             };
             let release = CustodyNote::released(2, &random);

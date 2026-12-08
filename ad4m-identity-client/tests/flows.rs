@@ -1263,6 +1263,107 @@ async fn a_refresh_writes_the_first_record_a_create_could_not() {
     assert_eq!(note_of(&vault, &scid, "d1"), None);
 }
 
+/// The words of `entropy` alone, on a computer the log does not list, open the record.
+async fn words_open_the_record(store: &Arc<TestStore>, entropy: u8) {
+    let new = custody(store, 9);
+    let vault = MemoryVault::new();
+    let words = words::from_entropy(&[entropy; 16]);
+    let flow = RestoreFlow::start(&new, &vault, words.phrase(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(flow.record_error().is_none(), "{:?}", flow.record_error());
+}
+
+/// The first record a repair writes carries the words' recovery key, as the create's own write
+/// would have: the words alone open it.
+#[tokio::test]
+async fn the_first_record_a_repair_writes_opens_with_the_words() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create_without_record(&a, &vault, 208).await;
+
+    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    words_open_the_record(&store, 208).await;
+}
+
+/// [`complete_pending_mark`] writes the same first record.
+#[tokio::test]
+async fn the_first_record_a_pending_mark_writes_opens_with_the_words() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create_without_record(&a, &vault, 209).await;
+
+    complete_pending_mark(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    words_open_the_record(&store, 209).await;
+}
+
+/// Another write can make the first record before the repair runs, with no recovery key: the
+/// repair still installs the one the create kept.
+#[tokio::test]
+async fn a_repair_adds_the_recovery_key_to_a_record_made_without_it() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create_without_record(&a, &vault, 210).await;
+    record::write(&a, &vault, &did, &[], &OsRandom)
+        .await
+        .unwrap();
+
+    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    words_open_the_record(&store, 210).await;
+}
+
+/// The custody note is not secret: a recovery key it carries that master #0 did not attest is
+/// never installed.
+#[tokio::test]
+async fn a_repair_installs_no_recovery_key_the_master_did_not_attest() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create_without_record(&a, &vault, 212).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let note = note_of(&vault, &scid, "d1").unwrap();
+    let mut forged = note.clone();
+    let CustodyNote::MarkOwed {
+        recovery: Some(recovery),
+        ..
+    } = &mut forged
+    else {
+        panic!("the create keeps the recovery key: {forged:?}");
+    };
+    let other = words::seed(&words::from_entropy(&[213; 16]));
+    recovery.key = ad4m_identity_core::x25519_multikey_of(&words::recovery_secret(&other));
+    assert!(vault
+        .swap_custody_note(&scid, "d1", Some(&note), Some(&forged))
+        .unwrap());
+
+    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(opened.recovery_key, None);
+}
+
 #[tokio::test]
 async fn create_makes_an_identity_that_lists_the_executor_as_d1() {
     let store = TestStore::new();
@@ -7141,6 +7242,88 @@ async fn a_repair_proves_its_own_fact_beside_another_apps_on_the_same_vault() {
     };
     record.unwrap();
     assert_eq!(proven_index(&a, &vault, &did, "d1").await, Some(1));
+}
+
+/// As above, with B's fact arriving late: A's repair proves its fact, and before its write
+/// reads it, B keeps its own in its place. The epoch does not move, and the write carries no
+/// fact of A for #1. A's receipt must stay, so a later refresh proves and writes it.
+#[tokio::test]
+async fn a_repair_whose_fact_another_app_replaces_keeps_its_receipt() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = Arc::new(MemoryVault::new());
+    let did = create(&a, vault.as_ref(), 202).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    holding_app(
+        &a,
+        vault.as_ref(),
+        &did,
+        &b,
+        vault.as_ref(),
+        entry("Other app", DeviceKind::DesktopApp),
+    )
+    .await;
+    let words = words::from_entropy(&[202; 16]);
+    let cut = ViaExecutor::new(CutOffAfterPublish {
+        inner: a.rpc(),
+        published: Cell::new(false),
+    });
+    tokio::select! {
+        rotated = rotate(&cut, vault.as_ref(), &did, &words, &[], &SystemClock, &OsRandom) => {
+            panic!("the rotation was not cut off: {rotated:?}")
+        }
+        _ = async {
+            while !cut.rpc().published.get() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    // A's promote lands and its mark does not: A owes it. B then proves its own fact.
+    a.fake().refuse_record_puts.set(1);
+    let Refreshed::Promoted { index: 1, record } =
+        refresh_master(&a, vault.as_ref(), &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap()
+    else {
+        panic!("expected the staged master #1 promoted");
+    };
+    assert!(record.is_err(), "{record:?}");
+    complete_pending_mark(&b, vault.as_ref(), &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let theirs = vault.holder_fact(&scid).unwrap().unwrap();
+    assert_ne!(theirs.key_id, "d1");
+
+    let racing = FaultVault::new(vault.clone());
+    *racing.fact_after_keep.lock().unwrap() = Some(theirs.clone());
+    refresh_master(&a, &racing, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(
+        vault.holder_fact(&scid).unwrap(),
+        Some(theirs),
+        "B's fact took the place of A's before the write"
+    );
+    assert_ne!(proven_index(&a, vault.as_ref(), &did, "d1").await, Some(1));
+    assert!(
+        matches!(
+            note_of(vault.as_ref(), &scid, "d1"),
+            Some(CustodyNote::MarkOwed { acquired: true, .. })
+        ),
+        "A's receipt stays: {:?}",
+        note_of(vault.as_ref(), &scid, "d1")
+    );
+
+    let repaired = refresh_master(&a, vault.as_ref(), &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(repaired, Refreshed::Repaired { record: Ok(_), .. }),
+        "{repaired:?}"
+    );
+    assert_eq!(proven_index(&a, vault.as_ref(), &did, "d1").await, Some(1));
+    assert_eq!(note_of(vault.as_ref(), &scid, "d1"), None);
 }
 
 /// A refresh promotes the staged key, and its own mark fails at the unlock: the promote
@@ -13091,6 +13274,9 @@ struct FaultVault {
     /// app on the same device completes a take of the same key (stored, its note cleared, its
     /// mark `true` already in the record) between the removal's epoch read and its release.
     store_before_release: std::sync::Mutex<Option<(String, u32, [u8; 32])>>,
+    /// Kept right after the next holder fact: the vault keeps one fact, so another app on it
+    /// replaces this app's with its own, and the custody epoch stays.
+    fact_after_keep: std::sync::Mutex<Option<record_core::HolderFact>>,
     intents: std::sync::Mutex<Vec<CustodyNote>>,
 }
 
@@ -13106,6 +13292,7 @@ impl FaultVault {
             published: false.into(),
             again_after_store: false.into(),
             store_before_release: std::sync::Mutex::new(None),
+            fact_after_keep: std::sync::Mutex::new(None),
             intents: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -13214,7 +13401,11 @@ impl Vault for FaultVault {
         fact: &record_core::HolderFact,
         epoch: u64,
     ) -> Result<bool, ad4m_identity_client::VaultError> {
-        self.inner.keep_holder_fact(fact, epoch)
+        let kept = self.inner.keep_holder_fact(fact, epoch)?;
+        if let Some(other) = self.fact_after_keep.lock().unwrap().take() {
+            assert!(self.inner.keep_holder_fact(&other, epoch)?);
+        }
+        Ok(kept)
     }
     fn holder_fact(
         &self,
@@ -14703,54 +14894,42 @@ async fn a_copy_on_another_vault_lets_a_shared_vault_go_with_all_its_entries() {
 }
 
 /// An entry that says `holdsMaster: true` with the current `masterIndex` but no vault id
-/// proves no copy, as one without `masterIndex`: the creator's removal is refused.
+/// proves no copy, as one without `masterIndex`: the creator's removal is refused, though the
+/// desk's own fact still proves its key. With the vault id back, the same entry allows it.
 #[tokio::test]
 async fn a_holder_entry_without_a_vault_id_proves_no_copy() {
     let store = TestStore::new();
     let a = custody(&store, 1);
     let b = custody(&store, 2);
     let vault = MemoryVault::new();
+    let b_vault = MemoryVault::new();
     let did = create(&a, &vault, 143).await;
     let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
-    let d2 = link_app(
+    let d2 = holding_app(
         &a,
         &vault,
         &did,
         &b,
+        &b_vault,
         entry("Desk", DeviceKind::DesktopApp),
-        true,
     )
     .await;
-    record::write(
-        &a,
-        &vault,
-        &did,
-        &[Change::Device {
-            key_id: d2.clone(),
-            entry: DeviceEntry {
-                holds_master: HoldsMaster::Yes,
-                master_index: Some(0),
-                vault: None,
-                ..entry("Desk", DeviceKind::DesktopApp)
-            },
-        }],
-        &OsRandom,
-    )
-    .await
-    .unwrap();
-    // The desk's own signed word, so the missing vault id is all that is wrong with the entry.
-    record::write(
-        &b,
-        &MemoryVault::new(),
-        &did,
-        &[Change::HolderFact { kept: Some(0) }],
-        &OsRandom,
-    )
-    .await
-    .unwrap();
+    // Only the entry's field: the desk's signed fact stays as the desk wrote it.
+    put_edited(&a, &did, |record| {
+        record.devices.get_mut(&d2).unwrap().vault = None;
+    })
+    .await;
+    assert_eq!(proven_index(&a, &vault, &did, &d2).await, Some(0));
     let removed = remove_master(&a, &vault, &did, &OsRandom).await;
     assert!(matches!(removed, Err(ClientError::OnlyCopy)), "{removed:?}");
     assert_eq!(vault.master_index(&scid).unwrap(), Some(0));
+
+    put_edited(&a, &did, |record| {
+        record.devices.get_mut(&d2).unwrap().vault = Some(vault_of(&b_vault, &did));
+    })
+    .await;
+    remove_master(&a, &vault, &did, &OsRandom).await.unwrap();
+    assert_eq!(vault.master_index(&scid).unwrap(), None);
 }
 
 /// The repair window of a listed `true` (`Gate::Repair(None)`). B is listed holding master #0

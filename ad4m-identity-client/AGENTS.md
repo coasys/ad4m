@@ -57,6 +57,9 @@ master key for the person.
     another app made first (`rotate::promote` answers `(kept, false)`), remove the intent. Then
     the mark; `clear_own` takes the receipt and the layers below it once the mark
     met it (`Marked::met`), and a take acknowledges its message only after that.
+    A `create`'s receipt also carries the words' recovery key, attested by master #0
+    (`recovery`): when the first record write fails, the repair or `complete_pending_mark`
+    installs it with a master-signed write, so the words open the record it makes.
   - release, `Released {epoch, token}`: `remove_master` pushes it, re-reads the epoch (when it
     moved, a store came between: pop and retry), writes `false` only while the release is
     the top layer, then forgets at the epoch. A failure pops only its own release. A removal
@@ -310,7 +313,9 @@ master key for the person.
   write carries the vault's proven fact unchanged and unlocks nothing. A vault keeps one fact,
   so it counts for a device only when it names that device key and is no older than a fact of
   that device already seen in the record (`master::has_proven_fact`); a repair that finds no
-  such fact proves one anew. `keep_holder_fact`
+  such fact proves one anew. Another app on the vault can replace it before the write: a `true`
+  that leaves the entry without that proof meets no receipt (`record::lacks_fact`), so the next
+  refresh proves it. `keep_holder_fact`
   answers `false` once custody moved; where the vault then still keeps that key with no proven
   fact, the app claims nothing for it: a take stops (`CustodyMoved`), and the record write of a
   create, rotation, restore or promote lists the device `holdsMaster: false` and signs no
@@ -322,7 +327,7 @@ master key for the person.
   (`Vault::reserve_removal`), so a holder mark or a proof in flight on the computer stops;
   `remove_master`'s doc lists the interleavings. A stop or a failure between these steps leaves
   the key in the vault, and the caller calls `remove_master` again, as after the
-  `CustodyMoved` it answers for a key stored since its reservation. Only an app whose adapter holds the enc key
+  `CustodyMoved` it answers for a key stored after its release read the custody epoch. Only an app whose adapter holds the enc key
   (`WithEncKey`, a phone's `ViaStore`) can tell a message's kind, so on a computer the custody
   service does the removal of a key that it keeps. A key that a holder sends after the removal
   is a new delivery. `refresh_master`'s forget of a replaced key is not a removal and

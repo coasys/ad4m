@@ -955,7 +955,11 @@ write that leaves the claim as it is carries that fact unchanged, with the same 
 write whose proven fact is older than a fact of the device in the record that says it keeps
 none, or another master, writes nothing. The vault keeps one proven fact, so a repair of a
 device's mark uses it only when it names that device and is no older than a fact of the device
-that the app has seen in the record; else the repair proves a new one with the master key. A
+that the app has seen in the record; else the repair proves a new one with the master key. An
+app that shares the vault can replace that one fact before the write. A write of `true` that
+leaves the entry without the fact that proves it does not settle what the app owes the record:
+the app keeps its custody note, and its next check proves the fact again. (An app that gets 403
+can have no fact, and its note is settled without one.) A
 fact that says a device keeps none is signed with
 `sig` alone, when the app removes the key. A refresh that only forgets a replaced key signs
 nothing. Other writers copy facts unchanged. So a device can lie only about itself.
@@ -1239,7 +1243,8 @@ current master key:
   an error too, and it finishes a removal whose forget landed and whose later step failed. A master key sent after the removal is a new delivery. Of two
   devices removing it at once, the second write builds on the first's version and is refused.
   Against a holder mark of an app that shares its vault, the removal first reserves: it moves
-  the custody epoch before it reads the record, and forgets the key only at that epoch. A mark
+  the custody epoch before it reads the record, and forgets the key only at the epoch that its
+  release (below) reads after that. A mark
   that read the epoch before and reads it again after writes nothing. A mark that passed that
   second read before the reservation read the record before the removal's write, so the host
   takes only one of the two on that version: a mark that lands first is written over, and a
@@ -1248,9 +1253,10 @@ current master key:
   write and the forget its proven fact is older than the removal's, so it writes nothing (an
   app without the custody channel signs no fact in its removal, and there such a mark can say
   "held" until the forget, after which the removal marks again). A proof for a key stored
-  before the reservation is not kept after it. A key stored after the reservation is not
-  forgotten: the app marks the device from it, reports that custody moved, and the person
-  removes it again.
+  before the reservation is not kept after it. A key stored after the release read the epoch is
+  not forgotten: the app marks the device from it, reports that custody moved, and the person
+  removes it again. A key stored between the reservation and that read belongs to the epoch the
+  forget takes.
   The removal also pushes a release on this device's custody note (the vault's own note, under
   the reserved key `vault`, takes the same release) before its record write. While a release
   holds the current custody epoch, a mark through any device key on the vault writes no `true`.
@@ -1272,8 +1278,14 @@ current master key:
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
   `vault` id of the vault that keeps master #0 and its `holderFact`, so it
   counts as a copy and a rotation on another device sends it the new master key. When that
-  write fails, the app's next refresh writes the first version from its custody note, without
-  the recovery key, which waits for a rotation.
+  write fails, the app's next refresh writes the first version from its custody note. Before the
+  write, the app keeps on that note the words' recovery key with master #0's attestation, so
+  this first version names it too, signed by master #0, and the words open it. A refresh adds the
+  key the same way to a record that another write made meanwhile without it. The repair runs
+  only while that note is saved and the record is missing, or lacks the key or the mark. A
+  creation write that landed with its answer lost leaves the full record: the next refresh finds
+  it and clears the note. An app stopped between the publish and the note has neither, and the
+  record waits for a rotation.
 - *Chooses who gets a rotated master by its own word, on a log read last.* After a rotation the
   app writes the record, then reads the log and the record again and sends master *n*+1 only
   to the devices

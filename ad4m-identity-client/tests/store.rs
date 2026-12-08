@@ -2895,10 +2895,11 @@ impl HttpClient for OversizedHttp {
     }
 }
 
-/// A server error or a rate limit stays one whatever its body's size: a flow keeps a push for
-/// retry on 5xx and 429 only, so an oversized error page must not read as a refusal.
+/// An error status stays what it is whatever its body's size: a flow keeps a push for retry on
+/// 5xx and 429 only, so an oversized error page must not read as a refusal, nor a refusal as
+/// anything else.
 #[tokio::test]
-async fn an_oversized_server_error_keeps_its_status() {
+async fn an_oversized_error_reply_keeps_its_status() {
     let (router, _dir) = store();
     let did = create(&phone(&router, 1, None), &MemoryVault::new(), 95).await;
     // The code a call answers over a store whose every reply is oversized.
@@ -2916,7 +2917,9 @@ async fn an_oversized_server_error_keeps_its_status() {
     assert_eq!(code(500).await, 503);
     assert_eq!(code(503).await, 503);
     assert_eq!(code(429).await, 429);
-    // Any other status: the size is the refusal.
+    assert_eq!(code(400).await, 400);
+    assert_eq!(code(404).await, 404);
+    // A success too large to read: the size is the refusal.
     assert_eq!(code(200).await, 400);
 }
 
@@ -3111,6 +3114,8 @@ enum Fault {
     NoLogAfterAppend,
     /// The store takes an append and answers it with more than a reply may hold.
     OversizedAppendReply,
+    /// An append is answered `400` with more than a reply may hold; the store takes nothing.
+    OversizedAppendRefusal,
     /// A joined inbox page holds one message.
     OneMessagePages,
     /// As `OneMessagePages`, and the first page's message does not open.
@@ -3145,6 +3150,13 @@ impl HttpClient for FaultHttp {
                 status: 400,
                 headers: Vec::new(),
                 body: br#"{"error":"too-large"}"#.to_vec(),
+            });
+        }
+        if fault == Fault::OversizedAppendRefusal && append {
+            return Ok(HttpResponse {
+                status: 400,
+                headers: Vec::new(),
+                body: vec![b' '; ad4m_ldk::identity::MAX_LOG_PAGE_BYTES + 1],
             });
         }
         let mut response = self.inner.send(request).await?;
@@ -3250,6 +3262,56 @@ async fn a_rotation_answered_with_an_oversized_reply_stands() {
     .unwrap();
     assert_eq!(rotated.index, 1);
     assert_eq!(vault.master_index(&scid).unwrap(), Some(1));
+}
+
+// A `400` is the store's refusal whatever its body's size: the rotation fails, discards the key
+// it staged, and no later flow sends the refused event again.
+#[tokio::test]
+async fn a_rotation_refused_with_an_oversized_reply_is_not_sent_again() {
+    let (router, _dir) = store();
+    let (phone_rpc, fault, _gate) = faulty_phone(&router, 1);
+    let vault = MemoryVault::new();
+    let did = create(&phone_rpc, &vault, 78).await;
+
+    fault.set(Fault::OversizedAppendRefusal);
+    let words = words::from_entropy(&[78; 16]);
+    let refused = rotate(
+        &phone_rpc,
+        &vault,
+        &did,
+        &words,
+        &[],
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .map(|rotated| rotated.index)
+    .expect_err("the store refused the rotation");
+    assert!(
+        matches!(&refused, ClientError::Rpc(e) if e.code == 400),
+        "{refused}"
+    );
+    assert_eq!(vault.staged_index(scid(&did)).unwrap(), None);
+
+    // A link's `add` would first send what the master still keeps to send. It sends nothing:
+    // the kept rotation is marked refused, and its seq stays used, as after any `400`.
+    fault.set(Fault::None);
+    let opened = LinkFlow::open(
+        &phone_rpc,
+        &vault,
+        &did,
+        OfferKind::Device,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await;
+    assert!(
+        matches!(opened, Err(ClientError::ServedLog { served: 0, used: 1 })),
+        "the link opens on no log the rotation reached"
+    );
+    assert_eq!(phone_rpc.events(&did).await.unwrap().len(), 1);
 }
 
 // A claim that has bound nothing is cancelled even while the store cannot be reached, and a

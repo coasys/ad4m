@@ -123,8 +123,8 @@ use crate::{Clock, Random};
 const REQUEST_HEADER: &str = "x-coasys-request";
 /// `X-Coasys-Inbox`: base64url(JCS(PreInboxAuth)), on a pre-join inbox read or delete.
 const PRE_INBOX_HEADER: &str = "x-coasys-inbox";
-/// A reply body over one log page is refused (`invalid: too-large`), as the agent language
-/// bounds `httpFetch`.
+/// The most bytes of a reply body that are read, one log page, as the agent language bounds
+/// `httpFetch`. What a larger reply answers is [`ViaStore::send`]'s.
 const MAX_REPLY_BYTES: usize = ad4m_ldk::identity::MAX_LOG_PAGE_BYTES;
 /// The most pages one log read takes: 64 × [`LOG_PAGE_EVENTS`] events, far past any
 /// person's log — the executor's `MAX_PAGES`.
@@ -436,8 +436,8 @@ pub struct HttpError(pub String);
 ///   else. A redirect is refused, or followed only when it keeps the origin.
 /// - **A streaming reply-size limit.** The reply body is read with a cap and the read
 ///   fails past it; the adapter never allocates past the limit to find out. The cap counts
-///   the bytes after any decompression, which are what `body` holds. (This client refuses
-///   a body over [`MAX_REPLY_BYTES`]; the limit the surface picks must be at least that.)
+///   the bytes after any decompression, which are what `body` holds. (This client reads no
+///   body over [`MAX_REPLY_BYTES`]; the limit the surface picks must be at least that.)
 /// - **Timeouts**: a connect timeout, a read timeout and a deadline on the whole call —
 ///   a stalled store must not hang a flow. [`ViaStore`] sets none of its own: it runs on
 ///   any executor, wasm included, and has no timer. A long poll (`?wait=`) holds its reply
@@ -670,9 +670,10 @@ impl ViaStore {
     }
 
     /// Sends one request to the store and answers `(status, body)`. A transport failure is
-    /// `unavailable` (503); a body over [`MAX_REPLY_BYTES`] is `invalid: too-large`, except
-    /// on a 5xx or 429: that body is dropped and the status stands, since a flow retries on it.
-    /// A caller whose request may have changed the store makes that `400` [`unconfirmed`].
+    /// `unavailable` (503). A body over [`MAX_REPLY_BYTES`] is dropped. On a 2xx that is
+    /// `invalid: too-large`, and a caller whose request may have changed the store makes it
+    /// [`unconfirmed`]. Any other status stands with an empty body: a flow retries on a 5xx
+    /// or 429, and takes a `400` as the refusal it is.
     async fn send(
         &self,
         method: &str,
@@ -705,10 +706,10 @@ impl ViaStore {
             .await
             .map_err(|e| unavailable(e.0))?;
         if reply.body.len() > MAX_REPLY_BYTES {
-            if reply.status >= 500 || reply.status == 429 {
-                return Ok((reply.status, Vec::new()));
+            if (200..300).contains(&reply.status) {
+                return Err(bad_request("too-large"));
             }
-            return Err(bad_request("too-large"));
+            return Ok((reply.status, Vec::new()));
         }
         Ok((reply.status, reply.body))
     }
@@ -1172,7 +1173,7 @@ impl ViaStore {
                 Auth::None,
             )
             .await
-            // A reply too large to read says nothing about the append: no refusal.
+            // A success too large to read says nothing about the append: no refusal.
             .map_err(unconfirmed)?;
         let head: SignedHead = match status {
             200..=299 => serde_json::from_value(

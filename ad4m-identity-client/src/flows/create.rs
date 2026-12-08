@@ -27,9 +27,9 @@
 //!    record lists this device as holding none.
 
 use ad4m_identity_core::build::{incept_human, Signer};
-use ad4m_identity_core::record::DeviceEntry;
+use ad4m_identity_core::record::{attest_recovery_key, DeviceEntry, Seen};
 use ad4m_identity_core::words::{self, Seed, Words};
-use ad4m_identity_core::{DeviceKey, Event, KeyLife, Op};
+use ad4m_identity_core::{DeviceKey, Event, KelChain, KeyLife, Op};
 use ad4m_ldk::identity::SignedHead;
 use ed25519_dalek::SigningKey;
 
@@ -78,8 +78,9 @@ pub struct Created {
     /// master #0, or as holding none where the vault refused the holder fact and keeps the
     /// key with none (`None` from [`resume`], which has no words; a later rotation sets it).
     /// The identity stands either way. After a failed write, the next
-    /// [`refresh_master`](crate::flows::master::refresh_master) writes the first record without
-    /// the recovery key.
+    /// [`refresh_master`](crate::flows::master::refresh_master) writes the first record from the
+    /// receipt this call kept, with the words' recovery key it carries (one more unlock: only
+    /// the master installs that key).
     pub record: Option<Result<u64, ClientError>>,
 }
 
@@ -283,7 +284,10 @@ async fn publish_from_seed<R: ExecutorRpc>(
         // The words are in hand again: master #0 is stored again, so this call proves custody
         // it installed. Only over a kept #0: a removed key stays removed.
         let installed = match vault.master_index(&pending.scid)? {
-            Some(0) => install(vault, &pending.scid, &master, random)?,
+            Some(0) => {
+                let chain = fold(std::slice::from_ref(&pending))?;
+                install(vault, &chain, &master, seed, random)?
+            }
             _ => None,
         };
         let created = publish_kept(executor, vault, &status, pending).await?;
@@ -305,22 +309,27 @@ async fn publish_from_seed<R: ExecutorRpc>(
         ));
     }
     // Custody first: nothing is public until the vault holds the master key and the incept.
-    let installed = install(vault, &cosigned.scid, &master, random)?;
+    let installed = install(vault, &chain, &master, seed, random)?;
     vault.store_pending_incept(&cosigned)?;
     let created = publish_kept(executor, vault, &status, cosigned).await?;
     Ok((created, installed))
 }
 
-/// Stores `master` as master #0 of `scid`. The custody epoch the store moved to and the
-/// owed mark for it (read before the store; kept in memory only: no note is written here, and
-/// the receipt is the first one persisted, once the device has a key id,
-/// [`master::commit_own`]); `None` where the vault keeps a newer key.
+/// Stores `master` as master #0 of `chain`'s identity. The custody epoch the store moved to and
+/// the owed mark for it (read before the store; kept in memory only: no note is written here,
+/// and the receipt is the first one persisted, once the device has a key id,
+/// [`master::commit_own`]); `None` where the vault keeps a newer key. The owed mark carries the
+/// recovery key of `seed`, attested by `master`, for a repair to install if the first record
+/// write fails.
 fn install(
     vault: &dyn Vault,
-    scid: &str,
+    chain: &KelChain,
     master: &SigningKey,
+    seed: &Seed,
     random: &dyn Random,
 ) -> Result<Option<(u64, CustodyNote)>, ClientError> {
+    let scid = chain.id();
+    let attested = attest_recovery_key(chain, recovery_key_of(seed), &Seen::default(), master)?;
     // An unreadable epoch fails nothing here: the identity is public once published, and the
     // record reports the vault. The store moved the epoch on, so the epoch before it is
     // one below what the store answers.
@@ -329,7 +338,11 @@ fn install(
         match vault.store_master(scid, 0, Secret::new(master.to_bytes()))? {
             Stored::Stored { epoch } => {
                 let read = before.unwrap_or(epoch.saturating_sub(1));
-                Some((epoch, CustodyNote::owed(0, read, random)))
+                let mut owed = CustodyNote::owed(0, read, random);
+                if let CustodyNote::MarkOwed { recovery, .. } = &mut owed {
+                    *recovery = Some(attested);
+                }
+                Some((epoch, owed))
             }
             Stored::AlreadyNewer { .. } => None,
         },

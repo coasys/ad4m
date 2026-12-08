@@ -68,10 +68,10 @@
 //! re-attests the recovery key with the new master.
 
 use ad4m_identity_core::record::{
-    attest_recovery_key, decrypt_record, next_fact_n, open_record, own_fact, recovery_of,
-    seal_record, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind, HolderFact, HoldsMaster,
-    PendingRevocation, PrivateRecord, RecordError, RecordReceipt, Recovery, SealedRecord, Seen,
-    VaultId, RECOVERY_ENTRY,
+    attest_recovery_key, decrypt_record, held_master, next_fact_n, open_record, own_fact,
+    recovery_of, seal_record, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind, HolderFact,
+    HoldsMaster, PendingRevocation, PrivateRecord, RecordError, RecordReceipt, Recovery,
+    SealedRecord, Seen, VaultId, RECOVERY_ENTRY,
 };
 use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
@@ -379,7 +379,8 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
 /// executor is asked to sign, when no higher `n` exists.
 ///
 /// "Keeps master *n*" is never signed here: the vault's proven fact goes in as it is, never
-/// over a newer fact that says otherwise.
+/// over a newer fact that says otherwise. Answers `true` when the entry then lacks the fact
+/// that proves it ([`lacks_fact`]).
 ///
 /// [`ClientError::NotListed`] when `record` does not list the device.
 async fn sign_facts<R: ExecutorRpc>(
@@ -388,7 +389,8 @@ async fn sign_facts<R: ExecutorRpc>(
     chain: &KelChain,
     record: &mut PrivateRecord,
     changes: &[Change],
-) -> Result<(), ClientError> {
+) -> Result<bool, ClientError> {
+    let mut unbacked = false;
     for change in changes {
         let Change::HolderFact { kept } = change else {
             continue;
@@ -421,21 +423,42 @@ async fn sign_facts<R: ExecutorRpc>(
                 }
             }
             Some(index) => {
-                let Some(proven) = proven.filter(|fact| fact.master_index == Some(index)) else {
-                    continue;
-                };
-                match own {
-                    Some((n, says)) if n >= proven.n => {
-                        if says != Some(index) {
-                            return Err(ClientError::HolderFactSuperseded);
+                if let Some(proven) = proven.filter(|fact| fact.master_index == Some(index)) {
+                    match own {
+                        Some((n, says)) if n >= proven.n => {
+                            if says != Some(index) {
+                                return Err(ClientError::HolderFactSuperseded);
+                            }
                         }
+                        _ => entry.holder_fact = Some(proven),
                     }
-                    _ => entry.holder_fact = Some(proven),
                 }
+                // The vault keeps one fact: another app on it can have replaced this one's
+                // since the flow proved it.
+                unbacked |= lacks_fact(executor, vault, chain, &key_id, entry, index).await?;
             }
         }
     }
-    Ok(())
+    Ok(unbacked)
+}
+
+/// Whether `entry`, of device `key_id` of `chain`, lacks the holder fact that proves it keeps
+/// master `index` ([`held_master`]) while the caller could have one. A caller that is not the
+/// custody service gets no fact at all ([`ViaExecutor::sign_holder_fact`] answers `None`), so
+/// nothing is lacking for it: the signature asked for here tells the two apart, and is dropped.
+pub(crate) async fn lacks_fact<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    chain: &KelChain,
+    key_id: &str,
+    entry: &DeviceEntry,
+    index: u32,
+) -> Result<bool, ClientError> {
+    if held_master(chain, key_id, entry) == Some(index) {
+        return Ok(false);
+    }
+    let kept = Some((index, vault.vault_id(chain.id())?));
+    Ok(executor.sign_holder_fact(kept, 1).await?.is_some())
 }
 
 /// The record of `did`, the executor's identity, opened through the executor's entry; `None`
@@ -789,6 +812,7 @@ pub async fn write_as<R: ExecutorRpc>(
         random,
     )
     .await
+    .map(|(version, _)| version)
 }
 
 /// A condition a write holds to: it sees the record the write builds on (`None` before the
@@ -822,6 +846,7 @@ pub async fn write_if<R: ExecutorRpc>(
         random,
     )
     .await
+    .map(|(version, _)| version)
 }
 
 /// [`write_if`] as `reader`: a device write, or a master-signed one ([`Reader::Master`],
@@ -829,7 +854,9 @@ pub async fn write_if<R: ExecutorRpc>(
 /// `recovery_key`, as [`write_as`]). `check` runs on every version the write builds on, so a
 /// condition it reads from outside the record (this device's custody note in the vault) is
 /// checked after that version was read: a change made outside before the record moved on is
-/// seen, and one made after it can only be followed by a newer version.
+/// seen, and one made after it can only be followed by a newer version. Answers the version
+/// written, and whether it claims a master kept ([`Change::HolderFact`]) with no fact that
+/// proves it ([`lacks_fact`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_checked<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -840,7 +867,7 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
     recovery_key: Option<&Multikey>,
     check: Precondition<'_>,
     random: &dyn Random,
-) -> Result<u64, ClientError> {
+) -> Result<(u64, bool), ClientError> {
     for _ in 0..MAX_WRITES {
         let mut chain = write_log(executor, vault, did, reader).await?;
         let found = newest(executor, vault, did, &mut chain, reader, random).await?;
@@ -882,7 +909,7 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
             }
         };
         merge(&mut record, &chain, changes);
-        sign_facts(executor, vault, &chain, &mut record, changes).await?;
+        let unbacked = sign_facts(executor, vault, &chain, &mut record, changes).await?;
         // The marks may have risen since the read (another flow on this vault), and the stored
         // record may omit a fact: a write never seals a holder fact older than one seen.
         vault
@@ -1005,7 +1032,7 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
                 let mut written = proven(sealed, stored, &chain, &stores)?;
                 written.raise(&facts);
                 vault.mark_record_seen(chain.id(), &written)?;
-                return Ok(version);
+                return Ok((version, unbacked));
             }
             Err(e) if moved(&e) => continue,
             Err(e) => return Err(e.into()),

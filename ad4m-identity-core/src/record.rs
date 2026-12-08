@@ -329,7 +329,8 @@ impl RecordReceipt {
 }
 
 /// A recovery key with its attestation, as a writer passes it to [`seal_record`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Recovery {
     pub key: Multikey,
     pub attestation: RecoveryAttestation,

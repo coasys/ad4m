@@ -20,11 +20,11 @@ remove:     release ──► record: false ──► ack waiting keys ──►
 | Layer | A flow writes it | Meaning |
 |---|---|---|
 | intent (`MarkOwed`, not acquired) | before a store or a promote (`create` keeps its intent in memory only) | proves nothing |
-| receipt (`MarkOwed`, acquired) | after its own store or promote kept the key | the record is owed `true` for that index |
+| receipt (`MarkOwed`, acquired) | after its own store or promote kept the key | the record is owed `true` for that index; a `create`'s also carries the attested recovery key |
 | release (`Released`) | before a removal | the device gave up its copy |
 
 4. The first release or receipt from the top decides (`standing`). A receipt removes a release above it that read no later epoch than its intent.
-5. The **holder mark** (`hold_mark`) writes the device's entry from the vault. A receipt for the kept index gives `true` with the vault id, and the same write carries the other `true` entries of that vault to a newer index. A release, or a vault with no key, gives `false`. Else the entry stays. The write carries the device's holder fact that says the same ([Private record](../store-data/private-record.md)). While a removal of the vault is pending, no mark writes `true`.
+5. The **holder mark** (`hold_mark`) writes the device's entry from the vault. A receipt for the kept index gives `true` with the vault id, and the same write carries the other `true` entries of that vault to a newer index. A release, or a vault with no key, gives `false`. Else the entry stays. The write carries the device's holder fact that says the same ([Private record](../store-data/private-record.md)). While a removal of the vault is pending, no mark writes `true`. A receipt is cleared only when the entry also has the holder fact that proves it, except for a caller that the executor signs no fact for.
 6. A mark reads the note and the custody epoch again on the record version that it builds on, and writes again while the epoch moves.
 7. A take (`take_master`) writes the intent, stores the key, marks and then acknowledges the message. A repeat take after a failed acknowledgement stores the same key again, skips the record write and acknowledges. A mark that fails stays owed and the message stays: `refresh_master` takes the key again while its message still waits, or else makes the mark. While the record's recovery key waits for a new attestation, `complete_pending_mark` makes it with the master key.
 8. For a kept current key without a note, `refresh_master` writes again only an entry that already says `true` for this vault and has a stale recovery pair or another index.
