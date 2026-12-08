@@ -39,7 +39,7 @@ async fn finished_tasks_come_back_and_waiting_ones_do_not() {
 
 #[wasm_bindgen_test]
 async fn dropping_the_set_aborts_its_tasks() {
-    let (_never, wait) = oneshot::channel::<()>();
+    let (release, wait) = oneshot::channel::<()>();
     let reached_end = Rc::new(Cell::new(false));
     let flag = reached_end.clone();
     let mut set = JoinSet::new();
@@ -49,6 +49,8 @@ async fn dropping_the_set_aborts_its_tasks() {
     });
     yield_to_tasks().await;
     drop(set);
+    yield_to_tasks().await;
+    let _ = release.send(());
     yield_to_tasks().await;
     assert!(!reached_end.get());
 }

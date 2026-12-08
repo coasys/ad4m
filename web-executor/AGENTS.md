@@ -7,7 +7,8 @@ JS calls and sends the core's `log` records to the console.
 
 - `src/lib.rs`: `boot(config_json, log_level?)`; `connect(on_frame, on_closed) -> Connection`
   (`send(frame)`, `close()`): one RPC connection on the core's own loop (`api/rpc_session.rs`),
-  so `ping`, `request.cancel`, `events.watch` and live queries behave as on the native socket;
+  so `ping`, `request.cancel`, `events.watch` and live queries use the native socket protocol. Unlike native, the Worker
+  runs SPARQL evaluation inline and cannot process cancellation until it returns.
   `dispatch(frame_json) -> Promise<string>` (one frame outside any connection, for the smoke
   test); `on_panic(callback)` (the panic message, before the module aborts); `panic_for_test`.
 - `js/` (erasable TypeScript: Node runs it as it is; a bundler builds the browser side):

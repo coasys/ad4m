@@ -3,6 +3,7 @@
 // `bash scripts/web-executor/build.sh`). `workerData.quiet` drops the core's console output.
 
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 import { parentPort, workerData } from 'node:worker_threads'
 import { serveCore, type WebExecutorCore } from './worker.ts'
 
@@ -11,7 +12,7 @@ if (options.quiet) {
   console.error = () => {}
   console.warn = () => {}
 }
-const glue = options.glue ?? new URL('../pkg/node/web_executor.js', import.meta.url).pathname
+const glue = options.glue ?? fileURLToPath(new URL('../pkg/node/web_executor.js', import.meta.url))
 const core = createRequire(import.meta.url)(glue) as WebExecutorCore
 const port = parentPort!
 const served = serveCore(core, {

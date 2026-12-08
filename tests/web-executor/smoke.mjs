@@ -92,13 +92,18 @@ console.log(`boot ${ms(performance.now() - t0)}`);
 // The events: one connection of the core's own loop (`connect`), watching the three kinds the
 // calls cause. The calls themselves go through `dispatch`, one frame each.
 const watch = { 'agent-status-changed': null, 'perspective-added': null, 'link-added': null };
+const eventsSeen = Promise.withResolvers();
+let watchConn; // Keep the wasm Connection alive until its final watched event.
 await new Promise((resolve) => {
-  const conn = core.connect((frame) => {
+  watchConn = core.connect((frame) => {
     const msg = JSON.parse(frame);
     if (msg.id === 'watch') resolve();
-    else if (msg.type) events.push(msg);
+    else if (msg.type) {
+      events.push(msg);
+      if (msg.type === 'link-added' && msg.link?.data?.target === TGT) eventsSeen.resolve();
+    }
   }, () => {});
-  conn.send(JSON.stringify({ id: 'watch', type: 'events.watch', params: watch }));
+  watchConn.send(JSON.stringify({ id: 'watch', type: 'events.watch', params: watch }));
 });
 for (const [type, params, check] of steps) {
   const start = performance.now();
@@ -110,6 +115,45 @@ for (const [type, params, check] of steps) {
   } catch (e) {
     console.log(`${type} (${ms(performance.now() - start)}): FAIL ${e.message}`);
   }
+}
+
+// Two real wasm RPC loops. Reusing an id would conflict if close leaked it;
+// observing the survivor's next delta catches accidentally sweeping both loops.
+const within = (p, what) => Promise.race([p, new Promise((_, reject) =>
+  realSetTimeout(() => reject(new Error('missing ' + what)), 5000))]);
+function queryConnection() {
+  const closed = Promise.withResolvers(), changed = Promise.withResolvers();
+  const replies = new Map();
+  const conn = core.connect((text) => {
+    const frame = JSON.parse(text);
+    replies.get(frame.id)?.resolve(frame);
+    if (frame.type === 'query-subscription-update' && frame.subscriptionId === 'survivor' &&
+        JSON.stringify(frame.added ?? []).includes('test://smoke/live-target')) changed.resolve();
+  }, closed.resolve);
+  return {
+    async subscribe(subscriptionId) {
+      const id = 'subscribe-' + subscriptionId, reply = Promise.withResolvers();
+      replies.set(id, reply);
+      conn.send(JSON.stringify({ id, type: 'perspective.subscribe', params: {
+        uuid, subscriptionId, sparql: `SELECT ?o WHERE { <${SRC}> <${PRED}> ?o }`,
+      } }));
+      const frame = await within(reply.promise, id);
+      if (frame.result?.subscriptionId !== subscriptionId) fail(JSON.stringify(frame));
+    },
+    close: () => { conn.close(); return within(closed.promise, 'core on_closed'); },
+    changed: changed.promise,
+  };
+}
+if (passed === steps.length) {
+  const a = queryConnection(), b = queryConnection();
+  await a.subscribe('reusable');
+  await b.subscribe('survivor');
+  await a.close();
+  await b.subscribe('reusable');
+  await call('perspective.addLink', { uuid, link: { source: SRC, predicate: PRED, target: 'test://smoke/live-target' } });
+  await within(b.changed, 'surviving live query update');
+  await b.close();
+  console.log('live-query connection cleanup ok');
 }
 
 const idle = +(process.env.SMOKE_IDLE_MS || 0);
@@ -124,7 +168,9 @@ if (idle > 0) {
   const delays = [...timers.byDelay].sort((a, b) => a[0] - b[0]).map(([d, n]) => `${n}×${d}ms`).join(', ');
   console.log(`idle ${idle} ms with ${perspectives} perspective(s): ${timers.count} timer wake-ups (${delays || 'none'})`);
 }
-await new Promise((r) => realSetTimeout(r, 50));
+await Promise.race([eventsSeen.promise, new Promise((_, reject) =>
+  realSetTimeout(() => reject(new Error('missing smoke event: ' + events.map((e) => e.type))), 5000))]);
+watchConn.close();
 console.log(`events: ${events.length} (${[...new Set(events.map((e) => e.type))].join(', ')})`);
 console.log(`${passed}/6 ok`);
 process.exit(passed === 6 ? 0 : 1);

@@ -84,11 +84,10 @@ export class WorkerHost {
     this.#resolveDead(reason)
   }
 
-  /** @internal */ _open(socket: SocketEnd): number | null {
+  /** @internal */ _register(socket: SocketEnd): number | null {
     if (this.#deadReason !== null) return null
     const cid = ++this.#nextCid
     this.#sockets.set(cid, socket)
-    this.#post({ op: 'connect', cid })
     return cid
   }
 
@@ -144,19 +143,19 @@ function makeWorkerSocket(host: WorkerHost) {
 
     constructor(url: string) {
       this.url = url
+      this.#cid = host._register({
+        deliver: (text) => {
+          if (this.readyState === 1) this.#emit('message', { type: 'message', data: text })
+        },
+        ended: (code, reason, wasClean) => this.#ended(code, reason, wasClean),
+      })
       setTimeout(() => {
         if (this.readyState !== 0) return
-        const cid = host._open({
-          deliver: (text) => {
-            if (this.readyState === 1) this.#emit('message', { type: 'message', data: text })
-          },
-          ended: (code, reason, wasClean) => this.#ended(code, reason, wasClean),
-        })
-        if (cid === null) {
-          this.#ended(host.deadCode, host.deadReason ?? 'the web executor is dead', false)
+        if (this.#cid === null) {
+          this.#ended(host.deadCode, host.deadReason ?? 'the web executor is dead', host.deadCode === CLOSE_GOING_AWAY)
           return
         }
-        this.#cid = cid
+        host._post({ op: 'connect', cid: this.#cid })
         this.readyState = 1
         this.#emit('open', { type: 'open' })
       }, 0)
@@ -170,8 +169,9 @@ function makeWorkerSocket(host: WorkerHost) {
 
     close(code = 1000, reason = ''): void {
       if (this.readyState >= 2) return
+      const connected = this.readyState === 1
       this.readyState = 2
-      if (this.#cid !== null) host._close(this.#cid, true)
+      if (this.#cid !== null) host._close(this.#cid, connected)
       setTimeout(() => this.#ended(code, reason, true), 0)
     }
 

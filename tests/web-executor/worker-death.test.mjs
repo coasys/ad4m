@@ -42,13 +42,11 @@ try {
   if (!/s10 test panic/.test(close.reason)) fail(`close reason ${close.reason}`);
   // A dead Worker answers no call (the client rejects it or keeps it waiting), and a socket
   // opened after the death closes at once with the same reason.
-  const call = await Promise.race([
-    ad4m.agent.status().then(() => 'answered', (e) => `failed: ${e.message}`),
-    new Promise((resolve) => setTimeout(() => resolve('no answer'), 2000)),
-  ]);
-  if (call === 'answered') fail('a dead Worker answered a call');
+  let answered = false;
+  void ad4m.agent.status().then(() => { answered = true; }, () => {});
   const late = new host.WorkerSocket('ws://web-executor.invalid/api/v1/ws');
   const lateClose = await within(5000, closeOf(late), 'close of a socket opened after the death');
+  if (answered) fail('a dead Worker answered a call');
   if (lateClose.code !== 1011 || lateClose.reason !== close.reason) {
     fail(`late socket closed ${lateClose.code} ${lateClose.reason}`);
   }

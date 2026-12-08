@@ -62,9 +62,8 @@ pub fn boot(config_json: &str, log_level: Option<String>) -> Result<(), JsValue>
             .parse()
             .map_err(|_| JsValue::from_str(&format!("unknown log level {name:?}")))?,
     };
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(level);
-    }
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(level);
     boot::boot(config_json).map_err(|e| JsValue::from_str(&e))
 }
 

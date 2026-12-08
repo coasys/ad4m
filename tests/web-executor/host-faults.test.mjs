@@ -19,9 +19,21 @@ const within = (ms, promise, what) => Promise.race([
 const { WorkerHost } = await import(path.join(root, 'web-executor/js/WorkerSocket.ts'));
 
 const cases = [
+  ['shutdown closes connecting sockets cleanly before dead resolves', async () => {
+    const host = new WorkerHost(() => { throw new Error('unexpected connect'); });
+    const socket = new host.WorkerSocket('ws://pending');
+    let close, errors = 0;
+    socket.onclose = (event) => { close = event; };
+    socket.onerror = () => { errors++; };
+    host.shutDown();
+    await host.dead;
+    if (socket.readyState !== 3 || close?.code !== 1001 || !close.wasClean || errors) throw new Error('unclean or late close');
+    return 'clean close before dead';
+  }],
   ['a throwing listener does not stop the others at a death', async () => {
     const reported = [];
-    const onUncaught = (error) => reported.push(error);
+    const fault = Promise.withResolvers();
+    const onUncaught = (error) => { reported.push(error); fault.resolve(); };
     process.on('uncaughtException', onUncaught);
     try {
       const host = new WorkerHost(() => {});
@@ -33,7 +45,7 @@ const cases = [
       host.died('test death');
       const reason = await within(2000, host.dead, 'host.dead');
       const close = await within(2000, bClosed, 'close of the other socket');
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await within(2000, fault.promise, 'listener fault');
       if (reason !== 'test death') throw new Error(`host.dead: ${reason}`);
       if (close.code !== 1011) throw new Error(`other socket closed ${close.code}`);
       if (a.readyState !== 3 || b.readyState !== 3) throw new Error(`readyState ${a.readyState} ${b.readyState}`);
@@ -44,6 +56,24 @@ const cases = [
     } finally {
       process.off('uncaughtException', onUncaught);
     }
+  }],
+  ['a synchronous config error releases the browser Worker', async () => {
+    const saved = globalThis.Worker;
+    let terminated = 0;
+    globalThis.Worker = class {
+      addEventListener() {}
+      terminate() { terminated++; }
+    };
+    try {
+      const { startWebExecutor } = await import(path.join(root, 'web-executor/js/browser.ts'));
+      const config = {}; config.cycle = config;
+      const error = await startWebExecutor({ config }).then(() => null, (e) => e);
+      if (!(error instanceof TypeError) || terminated !== 1) throw new Error('startup leaked Worker');
+    } finally {
+      if (saved === undefined) delete globalThis.Worker;
+      else globalThis.Worker = saved;
+    }
+    return 'serialization failed, Worker terminated';
   }],
   ['a Worker whose boot fails is stopped', async () => {
     // In a child process: with the Worker stopped, it ends on its own once the start rejects.

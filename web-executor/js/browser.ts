@@ -24,13 +24,14 @@ export interface WebExecutor {
 }
 
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
-  const url = options.workerUrl ?? new URL('./browser-worker.ts', import.meta.url)
-  const worker = new Worker(url, { type: 'module' })
+  const worker = options.workerUrl != null
+    ? new Worker(options.workerUrl, { type: 'module' })
+    : new Worker(new URL('./browser-worker.ts', import.meta.url), { type: 'module' })
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.addEventListener('message', (event) => host.receive(event.data))
   worker.addEventListener('error', (event) => host.died(`web executor Worker failed: ${event.message}`))
-  host.boot(options.config ?? {}, options.logLevel)
   try {
+    host.boot(options.config ?? {}, options.logLevel)
     await host.ready
   } catch (error) {
     // The caller gets no handle to a Worker that did not boot: stop it here.

@@ -16,7 +16,9 @@ import path from 'node:path';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
 const fail = (msg) => { throw new Error(msg); };
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const within = (promise, what) => Promise.race([
+  promise, new Promise((_, reject) => setTimeout(() => reject(new Error('missing ' + what)), 5000)),
+]);
 
 // Both imports are inside the run, so a missing piece fails every case instead of the file.
 let host, Ad4mClient;
@@ -41,6 +43,7 @@ function recording(WorkerSocket) {
 const URL_ = 'http://web-executor.invalid';
 const LINK = { source: 'test://s10/source', predicate: 'test://s10/predicate', target: 'test://s10/target' };
 let ad4m, perspective, linkAdded = [];
+const firstLink = Promise.withResolvers(), linkSentinel = Promise.withResolvers();
 
 const cases = [
   ['agent.status()', async () => {
@@ -62,7 +65,11 @@ const cases = [
   }],
   ['addLink()', async () => {
     // The listener first: the client sends its `events.watch` ahead of the next call.
-    perspective.on('link-added', (event) => linkAdded.push(event));
+    perspective.on('link-added', (event) => {
+      linkAdded.push(event);
+      if (event.link?.data?.target === LINK.target) firstLink.resolve();
+      if (event.link?.data?.target === 'test://s10/sentinel') linkSentinel.resolve();
+    });
     const added = await perspective.add(LINK);
     if (added.data.target !== LINK.target) fail(JSON.stringify(added));
     if (!added.author?.startsWith('did:key:')) fail(`author ${added.author}`);
@@ -71,8 +78,10 @@ const cases = [
     return `signed by ${added.author.slice(0, 20)}…`;
   }],
   ['link-added fires once', async () => {
-    await sleep(300);
-    if (linkAdded.length !== 1) fail(`${linkAdded.length} events`);
+    await within(firstLink.promise, 'first link-added');
+    await perspective.add({ ...LINK, target: 'test://s10/sentinel' });
+    await within(linkSentinel.promise, 'link-added sentinel');
+    if (linkAdded.filter((e) => e.link?.data?.target === LINK.target).length !== 1) fail('duplicate link-added');
     const link = linkAdded[0].link;
     if (link?.data?.target !== LINK.target) fail(JSON.stringify(linkAdded[0]));
     return '1 event';
@@ -86,17 +95,26 @@ const cases = [
     const clientA = new Ad4mClient(URL_, '', { webSocketImpl: a.Recording });
     const clientB = new Ad4mClient(URL_, '', { webSocketImpl: b.Recording });
     const seenA = [], seenB = [];
-    clientA.on('link-added', (e) => seenA.push(e), { perspective: perspective.uuid });
-    clientB.on('perspective-added', (e) => seenB.push(e));
+    const sentinelA = Promise.withResolvers(), sentinelB = Promise.withResolvers();
+    clientA.on('link-added', (e) => {
+      seenA.push(e);
+      if (e.link?.data?.target === 'test://s10/filter-sentinel') sentinelA.resolve();
+    }, { perspective: perspective.uuid });
+    clientB.on('perspective-added', (e) => {
+      seenB.push(e);
+      if (e.perspective?.name === 's10-filter-sentinel') sentinelB.resolve();
+    });
     // A call sends the client's `events.watch` ahead of itself.
     await clientA.agent.status();
     await clientB.agent.status();
     await clientB.perspective.addLink(perspective.uuid, { ...LINK, target: 'test://s10/second' });
     await clientB.perspective.add('s10-second');
-    await sleep(300);
+    await clientB.perspective.addLink(perspective.uuid, { ...LINK, target: 'test://s10/filter-sentinel' });
+    await clientB.perspective.add('s10-filter-sentinel');
+    await within(Promise.all([sentinelA.promise, sentinelB.promise]), 'filter sentinels');
     const types = (frames) => frames.filter((f) => f.type && f.type !== 'pong').map((f) => f.type);
-    if (seenA.length !== 1) fail(`A saw ${seenA.length} link-added`);
-    if (seenB.length !== 1) fail(`B saw ${seenB.length} perspective-added`);
+    if (seenA.length !== 2 || seenA[0].link?.data?.target !== 'test://s10/second') fail(`A saw ${seenA.length} link-added`);
+    if (seenB.length !== 2 || seenB[0].perspective?.name !== 's10-second') fail(`B saw ${seenB.length} perspective-added`);
     if (types(b.frames).includes('link-added')) fail(`B got link-added: ${types(b.frames)}`);
     if (types(a.frames).includes('perspective-added')) fail(`A got perspective-added: ${types(a.frames)}`);
     return `A: ${types(a.frames).join(',')}; B: ${types(b.frames).join(',')}`;
