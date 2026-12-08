@@ -4828,7 +4828,8 @@ mod tests {
             verdict: Some("valid@2".into()),
             received_at,
         };
-        db.apply_link_rows("p1", &[], &[write(Some(1_234))]).unwrap();
+        db.apply_link_rows("p1", &[], &[write(Some(1_234))])
+            .unwrap();
         assert_eq!(db.get_link_rows("p1").unwrap()[0].received_at, Some(1_234));
         db.apply_link_rows("p1", &[], &[write(None)]).unwrap();
         assert_eq!(db.get_link_rows("p1").unwrap()[0].received_at, None);
