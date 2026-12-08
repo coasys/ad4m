@@ -26,8 +26,9 @@ import {
   disconnectClusterPeers,
   ClusterPeerSession,
   registerClusterSfuMembers,
+  clusterJoinNode,
 } from "../users.js";
-import { wireRenegotiation, RenegotiationWire } from "../renegotiation.js";
+import { joinWithRenegotiation, RenegotiationWire } from "../renegotiation.js";
 
 const ROOM_NAME = "t7-cascade-media";
 const NEIGHBOURHOOD = `windtunnel://t7`;
@@ -101,11 +102,6 @@ export const t7SfuCascadeMedia: Scenario = {
       for (let i = 0; i < 2; i++) {
         const node = cluster.nodes[i];
         const session = sessions[i];
-        const entry = session.byNode.get(node.id);
-        if (!entry) {
-          throw new Error(`T7: missing cluster auth for node ${node.id}`);
-        }
-
         const peer = new WebRtcPeer(session.label, {
           audioToneHz: TONES[i],
         });
@@ -113,35 +109,14 @@ export const t7SfuCascadeMedia: Scenario = {
         await peer.attachSyntheticStream();
         peers.push(peer);
 
-        const wire = await wireRenegotiation({
-          client: entry.client,
+        // No redirect targets: a redirect fails the forced assignment.
+        const { wire } = await joinWithRenegotiation({
           peer,
-          token: entry.token,
-          port: node.port,
+          node: clusterJoinNode(session, node, node.id),
           neighbourhoodUrl: NEIGHBOURHOOD,
           roomName: ROOM_NAME,
         });
         wires.push(wire);
-
-        const offer = await peer.createOffer();
-        const joinResp = await entry.client.call<{
-          sdpAnswer: string;
-          participantId: string;
-          redirectTo?: string;
-          streamMapping: string[];
-        }>("sfu.callJoin", {
-          neighbourhoodUrl: NEIGHBOURHOOD,
-          roomName: ROOM_NAME,
-          sdpOffer: JSON.stringify(offer),
-        });
-
-        if (joinResp.redirectTo) {
-          throw new Error(
-            `T7: peer ${i} got unexpected redirect to ${joinResp.redirectTo} — ` +
-              `force-assignment requires direct join on the target node`,
-          );
-        }
-        await peer.acceptAnswer(JSON.parse(joinResp.sdpAnswer));
 
         samples.push({
           name: `t7_peer_${i}_joined_node_${node.id}`,

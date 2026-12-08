@@ -16,14 +16,14 @@
 //! only, connecting only to public addresses ([`is_public`]) and following no redirect, unless
 //! `identity.allowPrivateSrc` is set (see `src_fetch.rs` and `AGENTS.md`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use ad4m_identity_core::{
-    did_document, did_of, scid_of, BotScope, Event, ForkEvidence, ImportOutcome, KelChain,
+    did_document, did_of, scid_of, Event, ForkEvidence, ImportOutcome, KelChain,
 };
 use serde_json::Value;
 
@@ -73,12 +73,12 @@ const ADMISSION_FAILED_BOUND: usize = 1024;
 
 /// Whether the signing multikey `key` speaks for `did` by the cached log alone, read up to its
 /// trusted seq ([`KelCache::trusted`]: the accepted, store-signed head): the log lists it as a
-/// device key (a master signs the log, never for the person), valid at that seq by `now` (unix
-/// seconds) and without the bot mark. A key added past the trusted seq does not count yet, nor
+/// device key (a master signs the log, never for the person), valid at that seq and without the
+/// bot mark. A key added past the trusted seq does not count yet, nor
 /// does a revocation past it. `false` when the cache holds no log of `did`, no store-signed head
 /// of it, or cannot read it: a log only a foreign `src` served shows its keys but proves nothing
 /// about whose they are (spec section 11). `IdentityService::identity_of` reads it.
-pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str, now: u64) -> bool {
+pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str) -> bool {
     let Some((chain, trusted)) = trusted_log(cache, did).await else {
         return false;
     };
@@ -86,7 +86,7 @@ pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str, now: u64) ->
     let Some(id) = device_key_id(state, key) else {
         return false;
     };
-    state.bot_scope_at(&id, trusted).is_none() && state.key_valid_at_time(&id, trusted, now)
+    !state.is_bot(&id) && state.key_valid_at(&id, trusted)
 }
 
 /// The id (`d<n>`) of the device key whose signing multikey is `key`; `None` for a master key
@@ -135,8 +135,8 @@ pub async fn verify_expression<T: serde::Serialize>(
     verify_expression_at(cache, backend, expr, record, now).await
 }
 
-/// [`verify_expression`] by the clock `now` (unix seconds): the freshness window and key
-/// expiry are judged at `now`.
+/// [`verify_expression`] by the clock `now` (unix seconds): the freshness window is judged at
+/// `now`.
 pub(crate) async fn verify_expression_at<T: serde::Serialize>(
     cache: &KelCache,
     backend: Option<&dyn IdentityBackend>,
@@ -159,7 +159,7 @@ pub(crate) async fn verify_expression_at<T: serde::Serialize>(
     if !record_signature_holds(expr, key, &record)? {
         return Ok(false);
     }
-    let admits = || key_valid_at_anchor(cache, &expr.author, key, record.anchor, now);
+    let admits = || key_valid_at_anchor(cache, &expr.author, key, record.anchor);
     let mut admitted = admits().await;
     if let Some(backend) = backend {
         // Admitted or not, a log is read from the store at most once per window: a key that
@@ -229,16 +229,9 @@ fn record_signature_holds<T: serde::Serialize>(
 
 /// Whether the signing multikey `key` spoke for `did` at seq `anchor` of the cached log: the
 /// anchor is at or below the log's trusted seq ([`KelCache::trusted`]: the accepted,
-/// store-signed head), and the log lists `key` as a device key, valid at the anchor by `now` and
-/// without the bot mark there (the rule the store and the agent language apply to an agent
-/// record). A key revoked at seq N signs nothing valid anchored at or after N.
-pub async fn key_valid_at_anchor(
-    cache: &KelCache,
-    did: &str,
-    key: &str,
-    anchor: u64,
-    now: u64,
-) -> bool {
+/// store-signed head), and the log lists `key` as a device key, valid at the anchor and without
+/// the bot mark (the rule the store and the agent language apply to an agent record). A key revoked at seq N signs nothing valid anchored at or after N.
+pub async fn key_valid_at_anchor(cache: &KelCache, did: &str, key: &str, anchor: u64) -> bool {
     let Some((chain, trusted)) = trusted_log(cache, did).await else {
         return false;
     };
@@ -249,7 +242,7 @@ pub async fn key_valid_at_anchor(
     let Some(id) = device_key_id(state, key) else {
         return false;
     };
-    state.bot_scope_at(&id, anchor).is_none() && state.key_valid_at_time(&id, anchor, now)
+    !state.is_bot(&id) && state.key_valid_at(&id, anchor)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -266,12 +259,8 @@ pub enum Author {
         key_id: String,
         revoked: Option<u64>,
     },
-    /// A bot key: it sits in its owner's log with the bot mark (the scope at the trusted seq).
-    Bot {
-        owner: String,
-        key_id: String,
-        scope: BotScope,
-    },
+    /// A bot key: it sits in its owner's log with the bot mark.
+    Bot { owner: String, key_id: String },
     /// No log lists the key (a device-only identity), or the key does not parse.
     NoLog,
     /// The lookup failed. Callers that count or filter treat it as no person.
@@ -295,17 +284,17 @@ fn author_in(scid: &str, log: &TrustedLog, key: &str) -> Author {
         .get(&id)
         .and_then(|r| r.revoked)
         .filter(|r| *r <= log.trusted);
-    match state.bot_scope_at(&id, log.trusted) {
-        Some(scope) => Author::Bot {
+    if state.is_bot(&id) {
+        Author::Bot {
             owner: did_of(scid),
             key_id: id,
-            scope: scope.clone(),
-        },
-        None => Author::Person {
+        }
+    } else {
+        Author::Person {
             did: did_of(scid),
             key_id: id,
             revoked,
-        },
+        }
     }
 }
 
@@ -316,6 +305,9 @@ pub struct CheckedLink {
     /// The `did:scid` of the signer's person (a bot's owner), only for a `Valid` link whose
     /// signer a log lists.
     pub person: Option<String>,
+    /// The signer's key is a bot key of `person`'s log (the bot mark): the link counts for
+    /// the person, authored by their bot. Only with `person`.
+    pub by_bot: bool,
 }
 
 /// Checks `expr` by what `map` holds, with no I/O: the signature (the bytes its proof names),
@@ -342,34 +334,43 @@ pub fn check_signed_with_provenance<T: serde::Serialize>(
     now: u64,
     own: impl Fn(&str) -> bool,
 ) -> CheckedLink {
-    check_signed_inner(
-        expr,
-        map,
-        entered_after_revoke,
-        received_at,
-        now,
-        own,
-        false,
-    )
+    check_signed_inner(expr, map, entered_after_revoke, received_at, now, own, None)
 }
 
-/// [`check_signed_with_provenance`] for the bulk import, which runs offline and never prepares
-/// the file's signers (no log is fetched, no signer held pending). A signer whose log the map
-/// does not hold is not a key no log lists: the live path would have fetched it, so an
-/// unanchored link from it would have waited or been judged by its log. The import cannot tell,
-/// so such a link is `CantCheck` (the periodic re-check fetches the log and judges it). Never
-/// `own`: an import hands in links already signed.
+/// What the bulk import read about its file's signers before it judges their links
+/// ([`Resolver::read_import_signers`]). A load outlasts [`ADMIT_FRESHNESS`], and a large one
+/// the map's "no log" answers, so the answers read for it hold until its last link. The logs
+/// themselves are read from the live key map, which keeps them while this lives: a revocation
+/// that reaches it during the load counts. `default` is nothing read (no identity module).
+#[derive(Debug, Default)]
+pub struct ImportSigners {
+    /// When the reading began (unix seconds).
+    read_since: Option<u64>,
+    /// Multikeys the store said no log lists.
+    no_log: HashSet<String>,
+    /// Every signer of the file, held in the key map ([`KeyMap::hold`]): a file with more
+    /// signers than the map's bound must not drop the logs of its earlier batches.
+    _hold: PendingHold,
+}
+
+/// [`check_signed_with_provenance`] for the bulk import. A listed signer is admitted on a head
+/// confirmed for this import (within [`ADMIT_FRESHNESS`] of the start of `signers`' reading),
+/// and a signer `signers` found no log for is one no log lists. A signer neither `map` nor
+/// `signers` has an answer for was never read: its unanchored link is `CantCheck` (the periodic
+/// re-check reads the log and judges it). Never `own`: an import hands in links already signed.
 pub fn check_signed_import_with<T: serde::Serialize>(
     expr: &crate::types::Expression<T>,
     map: &KeyMap,
+    signers: &ImportSigners,
     received_at: Option<u64>,
     now: u64,
 ) -> CheckedLink {
-    check_signed_inner(expr, map, None, received_at, now, |_| false, true)
+    check_signed_inner(expr, map, None, received_at, now, |_| false, Some(signers))
 }
 
-/// The one judgement behind both. `unknown_waits`: a signer the map has never been asked about
-/// waits (`CantCheck`) for its unanchored link, as a signer held pending does.
+/// The one judgement behind both. `import`: the link is a bulk import's, whose answers about
+/// its signers `import` holds; a signer with no answer waits (`CantCheck`) for its unanchored
+/// link, as a signer held pending does.
 fn check_signed_inner<T: serde::Serialize>(
     expr: &crate::types::Expression<T>,
     map: &KeyMap,
@@ -377,11 +378,17 @@ fn check_signed_inner<T: serde::Serialize>(
     received_at: Option<u64>,
     now: u64,
     own: impl Fn(&str) -> bool,
-    unknown_waits: bool,
+    import: Option<&ImportSigners>,
 ) -> CheckedLink {
     let signature_holds = crate::agent::signatures::signature_holds(expr);
     let signer = multikey_of(&expr.author);
-    let lookup = signer.map_or(KeyLookup::NoLog, |key| map.lookup(key));
+    let mut lookup = signer.map_or(KeyLookup::NoLog, |key| map.lookup(key));
+    if matches!(lookup, KeyLookup::Unknown)
+        && signer.is_some_and(|key| import.is_some_and(|i| i.no_log.contains(key)))
+    {
+        lookup = KeyLookup::NoLog;
+    }
+    let admit_at = import.and_then(|i| i.read_since).unwrap_or(now);
     let log = match &lookup {
         KeyLookup::Listed { log, .. } => SignerLog::Listed {
             state: &log.state,
@@ -397,7 +404,6 @@ fn check_signed_inner<T: serde::Serialize>(
         log,
         entered_after_revoke,
         received_at,
-        now,
     });
     // A link not counted yet is admitted only on a head the store confirmed within
     // `ADMIT_FRESHNESS`, whatever its anchor: an older head may miss a revocation of its key.
@@ -406,7 +412,7 @@ fn check_signed_inner<T: serde::Serialize>(
     let verdict = match (&verdict, &lookup) {
         (LinkVerdict::Valid, KeyLookup::Listed { scid, .. })
             if entered_after_revoke != Some(false)
-                && !map.admits(scid, now, ADMIT_FRESHNESS)
+                && !map.admits(scid, admit_at, ADMIT_FRESHNESS)
                 && !own(&expr.author) =>
         {
             LinkVerdict::CantCheck
@@ -416,23 +422,28 @@ fn check_signed_inner<T: serde::Serialize>(
         // a local identity's log is pinned in the map, so an own key the map does not know has
         // none.
         (LinkVerdict::Valid, KeyLookup::Unknown)
-            if signer.is_some_and(|k| unknown_waits || map.is_pending(k)) && !own(&expr.author) =>
+            if signer.is_some_and(|k| import.is_some() || map.is_pending(k))
+                && !own(&expr.author) =>
         {
             LinkVerdict::CantCheck
         }
         _ => verdict,
     };
-    let person = match (&verdict, &lookup, signer) {
+    let (person, by_bot) = match (&verdict, &lookup, signer) {
         (LinkVerdict::Valid, KeyLookup::Listed { scid, log }, Some(key)) => {
             match author_in(scid, log, key) {
-                Author::Person { did, .. } => Some(did),
-                Author::Bot { owner, .. } => Some(owner),
-                Author::NoLog | Author::Unavailable => None,
+                Author::Person { did, .. } => (Some(did), false),
+                Author::Bot { owner, .. } => (Some(owner), true),
+                Author::NoLog | Author::Unavailable => (None, false),
             }
         }
-        _ => None,
+        _ => (None, false),
     };
-    CheckedLink { verdict, person }
+    CheckedLink {
+        verdict,
+        person,
+        by_bot,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -866,14 +877,12 @@ pub enum SessionKeyError {
     StoreUnavailable,
 }
 
-/// [`SessionKey`] of `key` in the log `state` of `scid` at the trusted seq `trusted`, by the
-/// clock `now`. A master key is not a device key and is never listed here.
+/// [`SessionKey`] of `key` in the log `state` of `scid` at the trusted seq `trusted`. A master key is not a device key and is never listed here.
 pub fn session_key_in(
     scid: &str,
     state: &ad4m_identity_core::KeyState,
     trusted: u64,
     key: &str,
-    now: u64,
     checked_at: u64,
 ) -> Result<SessionKey, SessionKeyError> {
     let id = device_key_id(state, key).ok_or(SessionKeyError::NotListed)?;
@@ -882,8 +891,8 @@ pub fn session_key_in(
     }
     Ok(SessionKey {
         scid: scid.to_string(),
-        verdict: super::verdict::key_verdict(state, trusted, key, now),
-        bot: state.bot_scope_at(&id, trusted).is_some(),
+        verdict: super::verdict::key_verdict(state, trusted, key),
+        bot: state.is_bot(&id),
         key_id: id,
         head_seq: trusted,
         checked_at,
@@ -1249,6 +1258,35 @@ impl Resolver {
         hold
     }
 
+    /// Reads the signers of a bulk import's file ([`Resolver::prepare`], in batches of
+    /// [`DISCOVERY_PER_BATCH`], so every one is asked about) and keeps the answers for the
+    /// import to judge by: keep the result until the last link is judged. One key index call
+    /// per signer the key map does not know, plus a log read per listed signer. Until the
+    /// result drops, the key map keeps the log of every listed signer, past its bound for a
+    /// file with more of them.
+    pub async fn read_import_signers(&self, signers: &[(String, Option<u64>)]) -> ImportSigners {
+        let map = self.cache.key_map();
+        let mut read = ImportSigners {
+            read_since: Some(super::service::now()),
+            no_log: HashSet::new(),
+            _hold: map.hold(
+                signers
+                    .iter()
+                    .filter_map(|(did, _)| multikey_of(did))
+                    .map(str::to_string),
+            ),
+        };
+        for batch in signers.chunks(DISCOVERY_PER_BATCH) {
+            let _hold = self.prepare(batch).await;
+            for key in batch.iter().filter_map(|(did, _)| multikey_of(did)) {
+                if matches!(map.lookup(key), KeyLookup::NoLog) {
+                    read.no_log.insert(key.to_string());
+                }
+            }
+        }
+        read
+    }
+
     /// What the log of `scid` says about the device key `key` (a multikey) that asks for a
     /// session: read from the configured store first when the log's last refresh is older than
     /// `max_age` seconds. A refresh that fails answers [`SessionKeyError::StoreUnavailable`]
@@ -1403,7 +1441,6 @@ impl Resolver {
             chain.state(),
             trusted,
             key,
-            super::service::now(),
             self.cache.read_ok_at(scid).unwrap_or(0),
         )
     }
@@ -1644,12 +1681,7 @@ impl Resolver {
             }
             keys.insert(key.to_string(), scid.clone());
         }
-        // A bot key past its scope's `expires` is no longer valid, as `key_speaks_for` reads it.
-        meta.key_valid = Some(chain.state().key_valid_at_time(
-            &key_id,
-            trusted,
-            super::service::now(),
-        ));
+        meta.key_valid = Some(chain.state().key_valid_at(&key_id, trusted));
         meta.key_id = Some(key_id);
         self.answer(&chain, None, None, meta).await
     }
@@ -2989,26 +3021,6 @@ pub(crate) mod tests {
         assert!(methods(&result).is_empty());
     }
 
-    /// A bot key past its scope's `expires` resolves to its person with `coasys:keyValid:
-    /// false`, as `key_speaks_for` reads it; one still in its scope is valid.
-    #[tokio::test]
-    async fn an_expired_bot_key_resolves_as_not_valid() {
-        let mut log = TestLog::new(86);
-        let expired = add_bot_until(&mut log, 87, 1_000);
-        let live = add_bot(&mut log, 88);
-        let store = Arc::new(FakeStore::new(log.events.clone()));
-        let (resolver, _) = resolver(in_memory(vec![store.key.multikey()]), store, None);
-        for (bot, id, valid) in [(&expired, "d2", false), (&live, "d3", true)] {
-            let result = resolver
-                .resolve(&format!("did:key:{}", bot.key()), false)
-                .await;
-            let meta = &result.did_resolution_metadata;
-            assert_eq!(meta.error, None, "{result:?}");
-            assert_eq!(meta.key_id.as_deref(), Some(id));
-            assert_eq!(meta.key_valid, Some(valid), "{id}");
-        }
-    }
-
     #[tokio::test]
     async fn an_unknown_device_key_is_not_found() {
         let log = TestLog::new(1);
@@ -3163,26 +3175,17 @@ pub(crate) mod tests {
         assert!(!verifies(&cache, &with_record(&profile, &log.device, 1, 0)).await);
     }
 
-    /// Adds a bot key (`read`, never expiring) to `log` at the next seq; its secret.
-    fn add_bot(log: &mut TestLog, seed: u8) -> ed25519_dalek::SigningKey {
-        add_bot_until(log, seed, 4_000_000_000)
-    }
-
-    /// Adds a bot key (`read`, expiring at `expires`, unix seconds) to `log` at the next seq;
-    /// its secret.
-    fn add_bot_until(log: &mut TestLog, seed: u8, expires: u64) -> ed25519_dalek::SigningKey {
+    /// Adds a bot key to `log` at the next seq; its secret.
+    pub(super) fn add_bot(log: &mut TestLog, seed: u8) -> ed25519_dalek::SigningKey {
         use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
+        use ad4m_identity_core::{DeviceKey, KeyLife};
         let bot = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let chain = log.chain();
         let device = DeviceKey {
             id: chain.state().next_device_id(),
             sign: bot.key(),
             enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires,
-            }),
+            life: KeyLife::Bot,
         };
         let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
         cosign(&mut event, "m0", &log.master).unwrap();
@@ -3191,16 +3194,16 @@ pub(crate) mod tests {
     }
 
     /// At start the re-check reads every log the cache holds ([`KelCache::load_held`]), so a
-    /// bot scope that ended while the executor was down is reported, and the links stored
-    /// `valid` by it are judged again, though no link or lookup asks for its log again.
+    /// key that no longer counts is reported, and the links stored `valid` by it are judged
+    /// again, though no link or lookup asks for its log again.
     #[tokio::test]
-    async fn the_start_load_reports_bot_keys_that_expired_while_down() {
+    async fn the_start_load_reports_keys_that_no_longer_count() {
         use super::super::cache::KeyMap;
         use super::super::verdict::KeyVerdict;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ad4m_db.sqlite");
         let mut log = TestLog::new(86);
-        let bot = add_bot_until(&mut log, 87, super::super::service::now() - 10);
+        log.revoke_d1();
         let keys = vec![store_key().multikey()];
         {
             let cache =
@@ -3211,11 +3214,9 @@ pub(crate) mod tests {
         let cache = KelCache::open_with_map(&path, keys, Arc::new(KeyMap::new())).unwrap();
         let mut changes = cache.subscribe();
         assert_eq!(cache.load_held().await.unwrap(), 1);
-        let change = changes
-            .try_recv()
-            .expect("a change for the expired bot key");
-        assert_eq!(change.key, bot.key());
-        assert_eq!(change.verdict, KeyVerdict::Expired);
+        let change = changes.try_recv().expect("a change for the revoked key");
+        assert_eq!(change.key, log.device.key());
+        assert_eq!(change.verdict, KeyVerdict::Revoked);
         assert!(cache.key_map().log(&log.scid()).is_some());
     }
 
@@ -3320,11 +3321,10 @@ pub(crate) mod tests {
             .ingest(&attacker.scid(), &attacker.events)
             .await
             .unwrap();
-        let now = super::super::service::now();
         assert!(cache.chain(&attacker.scid()).await.unwrap().is_some());
         // The victim's key is d2 at seq 1 of X's log, the attacker's own d1 at seq 0.
-        assert!(!key_valid_at_anchor(&cache, &x, &victim.device.key(), 1, now).await);
-        assert!(!key_valid_at_anchor(&cache, &x, &attacker.device.key(), 0, now).await);
+        assert!(!key_valid_at_anchor(&cache, &x, &victim.device.key(), 1).await);
+        assert!(!key_valid_at_anchor(&cache, &x, &attacker.device.key(), 0).await);
 
         let rewritten = signed_profile(&x, &victim.device);
         assert!(!verifies(&cache, &with_record(&rewritten, &victim.device, 1, 1)).await);
@@ -3342,16 +3342,15 @@ pub(crate) mod tests {
         let second = ed25519_dalek::SigningKey::from_bytes(&[54; 32]);
         add_key(&mut log, &second, 54);
         cache.ingest(&log.scid(), &log.events[1..]).await.unwrap();
-        let now = super::super::service::now();
         // The second key is d2, added at seq 1; the trusted seq is 0.
         let profile = with_record(&signed_profile(&did, &second), &second, 1, 1);
-        assert!(!key_valid_at_anchor(&cache, &did, &second.key(), 1, now).await);
+        assert!(!key_valid_at_anchor(&cache, &did, &second.key(), 1).await);
         assert!(!verifies(&cache, &profile).await);
         // The key listed at the trusted seq still speaks.
-        assert!(key_valid_at_anchor(&cache, &did, &log.device.key(), 0, now).await);
+        assert!(key_valid_at_anchor(&cache, &did, &log.device.key(), 0).await);
 
         accept_signed(&cache, &log.events).await;
-        assert!(key_valid_at_anchor(&cache, &did, &second.key(), 1, now).await);
+        assert!(key_valid_at_anchor(&cache, &did, &second.key(), 1).await);
         assert!(verifies(&cache, &profile).await);
     }
 
@@ -3490,7 +3489,7 @@ pub(crate) mod tests {
             "d1 is revoked at the store's head: {result:?}"
         );
         assert_eq!(trusted_seq(&resolver.cache, &log.scid()).await, Some(1));
-        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 1, 1).await);
+        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 1).await);
     }
 
     /// The trusted seq of the cached log of `scid` ([`KelCache::trusted`]).
@@ -3527,7 +3526,7 @@ pub(crate) mod tests {
             let held = resolver.cache.chain(&log.scid()).await.unwrap();
             assert!(held.is_none(), "the src's prefix is not cached");
             assert!(
-                !key_valid_at_anchor(&resolver.cache, &did, &d1, 0, 1).await,
+                !key_valid_at_anchor(&resolver.cache, &did, &d1, 0).await,
                 "the src's prefix speaks for the person before the store answered"
             );
             release.notify_one();
@@ -3538,7 +3537,7 @@ pub(crate) mod tests {
             "d1 is revoked at the store's head"
         );
         assert_eq!(trusted_seq(&resolver.cache, &log.scid()).await, Some(1));
-        assert!(!key_valid_at_anchor(&resolver.cache, &did, &d1, 1, 1).await);
+        assert!(!key_valid_at_anchor(&resolver.cache, &did, &d1, 1).await);
     }
 
     #[tokio::test]
@@ -3569,7 +3568,7 @@ pub(crate) mod tests {
             .unwrap()
             .is_empty());
         assert!(resolver.cache.accepted_head(&log.scid()).unwrap().is_none());
-        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 0, 1).await);
+        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 0).await);
     }
 
     /// A foreign log that differs from the cache's at a seq both hold: the answer is the
@@ -3763,8 +3762,7 @@ pub(crate) mod tests {
         let log = TestLog::new(83);
         let did = did_of(&log.scid());
         let cache = cache_holding(&log).await;
-        let now = super::super::service::now();
-        assert!(!key_valid_at_anchor(&cache, &did, &log.master.key(), 0, now).await);
+        assert!(!key_valid_at_anchor(&cache, &did, &log.master.key(), 0).await);
         let by_master = signed_profile(&did, &log.master);
         assert!(!verifies(&cache, &with_record(&by_master, &log.master, 1, 0)).await);
         let by_device = signed_profile(&did, &log.device);
@@ -4075,6 +4073,16 @@ mod link_check_tests {
         CheckedLink {
             verdict: LinkVerdict::Valid,
             person: did,
+            by_bot: false,
+        }
+    }
+
+    /// Valid, counted for `did`, authored by one of its bots.
+    fn valid_for_bot(did: String) -> CheckedLink {
+        CheckedLink {
+            verdict: LinkVerdict::Valid,
+            person: Some(did),
+            by_bot: true,
         }
     }
 
@@ -4313,6 +4321,25 @@ mod link_check_tests {
         );
     }
 
+    /// A bot key is a device key with the mark: its agent's links anchor like any device's
+    /// and count for the person, marked `by_bot`.
+    #[tokio::test]
+    async fn a_bot_keys_link_counts_for_its_person_with_the_bot_mark() {
+        let mut log = TestLog::new(67);
+        let bot = super::tests::add_bot(&mut log, 68);
+        let cache = cache_with(&log).await;
+        let agent = format!("did:key:{}", bot.key());
+        let anchor = crate::identity::anchor_in(cache.key_map(), &agent, &log.scid());
+        assert_eq!(anchor, Some(1), "the trusted seq");
+        for anchor in [anchor, None] {
+            assert_eq!(
+                check(&cache, &signed_with(&bot, anchor)),
+                valid_for_bot(did_of(&log.scid())),
+                "anchor {anchor:?}"
+            );
+        }
+    }
+
     /// One batch asks the key index about at most `DISCOVERY_PER_BATCH` signers the key map
     /// does not know; the rest stay unknown (their links `CantCheck`) for the next batch or the
     /// re-check. Signers the map already knows do not count.
@@ -4427,6 +4454,7 @@ mod link_check_tests {
                 CheckedLink {
                     verdict: LinkVerdict::Flagged,
                     person: None,
+                    by_bot: false,
                 },
                 "signed after the revocation, anchor {anchor:?}"
             );
@@ -4474,6 +4502,7 @@ mod link_check_tests {
                 CheckedLink {
                     verdict: LinkVerdict::Flagged,
                     person: None,
+                    by_bot: false,
                 },
                 "stale head, anchor {anchor:?}"
             );
@@ -4611,6 +4640,44 @@ mod link_check_tests {
         );
     }
 
+    /// A file with more signers than the key map's bound: the logs the later batches load must
+    /// not drop those of the earlier ones before the import has judged by them. Once the import
+    /// is done, the bound drops them as any other.
+    #[tokio::test]
+    async fn an_import_keeps_its_signers_logs_past_the_key_map_bound() {
+        use super::super::cache::KEY_MAP_BOUND;
+        let log = TestLog::new(177);
+        let resolver = resolver_on(Arc::new(FakeStore::new(log.events.clone())));
+        let expr = signed_with(&log.device, Some(0));
+        let signers = resolver
+            .read_import_signers(&[(expr.author.clone(), Some(0))])
+            .await;
+        let map = resolver.cache.key_map();
+        // Logs that list no key of this import, a bound's worth and one more.
+        let fill = |name: &str| {
+            let mut state = log.chain().state().clone();
+            state.masters.clear();
+            state.keys.clear();
+            for i in 0..=KEY_MAP_BOUND {
+                let other = TrustedLog {
+                    state: state.clone(),
+                    trusted: 0,
+                };
+                map.publish(&format!("{name}{i}"), other);
+            }
+        };
+        fill("during");
+        let now = super::super::service::now();
+        assert_eq!(
+            check_signed_import_with(&expr, map, &signers, None, now).verdict,
+            LinkVerdict::Valid,
+            "the log and its confirmation are still there"
+        );
+        drop(signers);
+        fill("after");
+        assert!(map.log(&log.scid()).is_none(), "nothing holds the log now");
+    }
+
     /// The bound of the key map's pending marks never drops a mark a batch just made. One
     /// prepare with more unknown signers than the bound, the key index down: every signer is
     /// noted pending, the first one before the set fills. Its unanchored link is `cantCheck`,
@@ -4678,9 +4745,9 @@ mod link_check_tests {
         assert!(!map.is_pending(&key), "the batch is done: its hold went");
     }
 
-    /// The import prepares no signer: an unanchored link from a key the map was never asked
-    /// about is `cantCheck` there, `valid` on the live path (which prepares first); a key
-    /// answered "no log" is `valid` on both, and a bad signature is `invalid` on both.
+    /// An unanchored link from a key nobody asked about is `cantCheck` on import, `valid` on
+    /// the live path (which prepares first); a key answered "no log" is `valid` on both, and a
+    /// bad signature is `invalid` on both.
     #[test]
     fn an_import_waits_on_an_unasked_signer_the_live_path_would_count() {
         let signer = TestSigner::generate();
@@ -4691,20 +4758,31 @@ mod link_check_tests {
             LinkVerdict::Valid,
             "as before"
         );
+        let unread = ImportSigners::default();
         assert_eq!(
-            check_signed_import_with(&expr, &map, None, NOW).verdict,
+            check_signed_import_with(&expr, &map, &unread, None, NOW).verdict,
             LinkVerdict::CantCheck
+        );
+        let read = ImportSigners {
+            read_since: Some(NOW),
+            no_log: HashSet::from([signer.multikey()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_signed_import_with(&expr, &map, &read, None, NOW).verdict,
+            LinkVerdict::Valid,
+            "read for this import, though the map holds no answer any more"
         );
         map.note_no_log(&signer.multikey());
         assert_eq!(
-            check_signed_import_with(&expr, &map, None, NOW).verdict,
+            check_signed_import_with(&expr, &map, &unread, None, NOW).verdict,
             LinkVerdict::Valid,
             "asked, and no log lists it"
         );
         let mut forged = expr.clone();
         forged.data.target = "ad4m://other".into();
         assert_eq!(
-            check_signed_import_with(&forged, &KeyMap::new(), None, NOW).verdict,
+            check_signed_import_with(&forged, &KeyMap::new(), &read, None, NOW).verdict,
             LinkVerdict::Invalid(InvalidReason::BadSignature)
         );
     }

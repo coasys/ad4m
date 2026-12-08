@@ -1,6 +1,6 @@
 # Link languages
 
-A **link language** holds and syncs the shared links of one **neighbourhood**, and carries its telepresence. The perspective commits its shared diffs to it; the language pushes other agents' diffs back. Each neighbourhood normally has its own templated copy. The executor routes the diffs of one link-language address to one perspective. Two agents who join one neighbourhood on one executor share that perspective as co-owners; their local links are a layer on top of it.
+A **link language** syncs the shared links of one **neighbourhood** with other agents (the local link language keeps them on this executor only), and carries its telepresence. The perspective commits its shared diffs to it; the language pushes other agents' diffs back. Each neighbourhood normally has its own templated copy. The executor routes the diffs of one link-language address to one perspective. Two agents who join one neighbourhood on one executor share that perspective as co-owners; their local links are a layer on top of it.
 
 **Why:** The sync protocol is the part that changes most: a Holochain distributed hash table (DHT), a self-hosted server, or local only. In a language, it can differ per neighbourhood without a change to the executor.
 
@@ -25,7 +25,7 @@ A link language exports `perspectiveCommit`, and usually `perspectiveSyncSync`, 
 
 1. Remote diffs reach the executor through `emitPerspectiveDiff(diff)` or the `linkSyncAddCallback` setter; both end in op `perspective_diff_received`.
 2. `handle_perspective_diff_from_link_language` finds the perspective for the address and calls `diff_from_link_language`, which stores the links as `Shared` ([Link write path](../../perspectives/links/write-path.md)). The routing cache `LINK_LANG_TO_PERSPECTIVE_HANDLE` holds one perspective per address; on a miss it takes the first perspective whose `neighbourhood.data.link_language` equals the address. Join reuses a perspective by neighbourhood URL, which makes a second local agent a co-owner.
-3. The perspective state has two writers. The executor sets `Synced` after every `sync()` call that resolves (`nh_sync_loop`). The language reports its **link language sync status** through `emitSyncStateChange`; p-diff-sync reports `LinkLanguageInstalledButNotSynced` when peer revisions differ, the server link language when its pull fails during `sync()` (its `sync()` still resolves, with an empty diff) and while its WebSocket is closed. The last write sets the perspective's state.
+3. The perspective state has two writers. The executor sets `Synced` after every `sync()` call that resolves (`nh_sync_loop`). The language reports its **link language sync status** through `emitSyncStateChange`; p-diff-sync reports `LinkLanguageInstalledButNotSynced` when peer revisions differ, the server link language when its pull fails during `sync()` (its `sync()` still resolves, with an empty diff) and while its WebSocket is closed. The last write sets the perspective's state, except while a publish still holds it ([Neighbourhood sync](../../perspectives/neighbourhoods/sync.md)).
 4. Telepresence signals go back through `emitTelepresenceSignal`.
 
 </details>
