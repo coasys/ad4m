@@ -10,7 +10,7 @@ export const e15Row = {
   topology: "sfu", clients: ["wrtc", "wrtc", "wrtc"], rules: { recoverMs: 60_000 },
   world: {
     users: EVERYONE.map((name) => ({ name })),
-    neighbourhoods: [{ name: "space", owner: "u1", members: EVERYONE, call: { mode: "designated" } }],
+    neighbourhoods: [{ name: "space", owner: "u1", members: EVERYONE, call: { mode: "designated" as const } }],
   },
   // The port retains the original row's gate; no new kernel fault implementation.
   unavailable: () => netAvailable() ? null : "needs passwordless `sudo -n tc`",

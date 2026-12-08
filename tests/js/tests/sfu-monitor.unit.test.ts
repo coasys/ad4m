@@ -678,6 +678,29 @@ describe("SFU Monitor decoded-frame adapter", () => {
       expect(mediaGrowth({ ...before, [field]: value }, after).length).to.be.greaterThan(0);
     }
   });
+  it("keeps wrtc frame freshness through absent samples without granting new growth", () => {
+    const monitor = new Monitor([], { ...rules, recoverMs: 10_000, deadPairMs: 3_000 }, () => new Set(names), { evidence: false });
+    const feed = (at: number, absent: boolean) => {
+      const batch = ticks(at);
+      for (const tick of batch) for (const pair of tick.pairs) {
+        pair.audioFrames = pair.audioPkts;
+        pair.audioPkts = pair.videoPkts = 0;
+      }
+      if (absent) batch[0].pairs = [];
+      monitor.observe(batch, at);
+    };
+    feed(0, true); // No schema known yet: seed only the initial-media deadline.
+    feed(2_500, false); // The first wrtc sink frames establish real progress.
+    feed(3_000, true);
+    feed(5_499, true);
+    expect(monitor.result().violations.filter((v) => v.rule === "media")).to.deep.equal([]);
+    feed(5_500, true); // Absence did not refresh the clock: exactly 3 s since frames.
+    const media = monitor.result().violations.filter((v) => v.rule === "media");
+    expect(media).to.have.length(2);
+    expect(media.every((v) => v.at === 5_500 && v.user === "a")).to.equal(true);
+    expect(media.every((v) => v.detail.includes("3000ms"))).to.equal(true);
+  });
+
   it("uses wrtc sink frames without pretending that they are packet counts", () => {
     const { feed, monitor } = setup();
     const decoded = (t: Tick[]) => { for (const tick of t) for (const p of tick.pairs) { p.audioFrames = p.audioPkts; p.audioPkts = p.videoPkts = 0; } };

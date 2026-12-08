@@ -229,9 +229,11 @@ export class Monitor {
             state.history = []; state.grewAt = state.growthFrom = -Infinity;
           }
           const track = state[kind];
+          // Missing observations retain the established schema, but supply no growth.
+          const schema = current ?? state.previous;
           const counters: (keyof PairView)[] = kind === "audio"
-            ? [current?.audioFrames !== undefined ? "audioFrames" : "audioPkts"]
-            : current?.audioFrames !== undefined ? ["videoFrames"] : ["videoPkts", "videoFrames"];
+            ? [schema?.audioFrames !== undefined ? "audioFrames" : "audioPkts"]
+            : schema?.audioFrames !== undefined ? ["videoFrames"] : ["videoPkts", "videoFrames"];
           track.progress ??= Object.fromEntries(counters.map((field) => [field, track.at]));
           for (const field of counters) {
             const value = current?.[field], was = state.previous ? state.previous[field] : 0;
