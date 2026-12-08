@@ -83,11 +83,22 @@ const cases = [
   ['the token is the URL\'s ?token=', async () => {
     const withToken = harness('ws://web-executor.invalid/api/v1/ws?token=a%20b.c');
     const without = harness();
-    const bad = harness('not a url');
     await tick();
-    const tokens = [withToken, without, bad].map((h) => h.posted[0]?.token);
-    if (json(tokens) !== json(['a b.c', '', ''])) fail(json(tokens));
+    const tokens = [withToken, without].map((h) => h.posted[0]?.token);
+    if (json(tokens) !== json(['a b.c', ''])) fail(json(tokens));
     return json(tokens);
+  }],
+  ['a malformed token URL is refused 1008 and never connects (no operator)', async () => {
+    const urls = ['not a url', '/relative?token=x', 'ws://x/ws?token=%E0%A4%A', 'ws://x/ws?token=%zz', 'ws://x/ws?token=a&token=b'];
+    for (const url of urls) {
+      const { socket, posted, events } = harness(url);
+      await tick();
+      await tick();
+      if (posted.length) fail(`${url} posted ${json(posted)}`);
+      if (json(events.at(-1)) !== json(['close', 1008, true, 3])) fail(`${url}: ${json(events)}`);
+      if (socket.readyState !== 3) fail(`${url} state ${socket.readyState}`);
+    }
+    return `${urls.length} urls refused`;
   }],
   ['a refused token: open, then a clean close and no error', async () => {
     const { host, posted, events } = harness('ws://x/api/v1/ws?token=bad');

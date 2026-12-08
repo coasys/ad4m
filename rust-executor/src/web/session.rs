@@ -67,12 +67,14 @@ const CLOSE_NOT_BOOTED: u16 = 1011;
 
 /// Opens a connection for `token` (the socket URL's `?token=`; empty for the operator).
 /// Every frame the loop sends (replies, `pong`, events) goes to `on_frame` as its text.
-/// `on_closed` runs once, after the loop has ended and the last reply has gone out. Refused
+/// `on_closed(session_ended)` runs once, after the loop has ended and the last reply has gone
+/// out; `session_ended` is true when the token expired or was revoked (native closes that
+/// socket with 1008 `token_ended_frame`), false for any other end. Refused
 /// before `boot`, and for a token that opens no session.
 pub fn connect(
     token: &str,
     on_frame: impl Fn(String) + 'static,
-    on_closed: impl FnOnce() + 'static,
+    on_closed: impl FnOnce(bool) + 'static,
 ) -> Result<Socket, Refused> {
     let handlers = super::boot::handlers().ok_or(Refused {
         code: CLOSE_NOT_BOOTED,
@@ -93,6 +95,7 @@ pub fn connect(
     let conn = Connection::new(handlers, ctx.clone(), tx);
     // The writer's half of the connection stats, the same helper native `ws_rpc` calls.
     let stats = conn.stats.clone();
+    let session_over = conn.session_over.clone();
     let writer_ctx = ctx.clone();
     crate::rt::spawn(async move {
         while let Some(frame) = out.recv().await {
@@ -100,7 +103,7 @@ pub fn connect(
             on_frame(frame);
             stats.wrote(written, Some(&writer_ctx), out.len());
         }
-        on_closed();
+        on_closed(session_over.is_cancelled());
     });
     crate::rt::spawn(serve(conn, incoming));
     Ok(Socket {

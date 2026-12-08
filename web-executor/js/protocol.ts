@@ -33,6 +33,10 @@ export type FromWorker =
 export const CLOSE_DEAD = 1011
 
 /** `reason` cut to the 123 bytes of a WebSocket close reason, on a character boundary. */
+/** Close code and reason of a session whose token expired or was revoked (native `token_ended_frame`). */
+export const CLOSE_TOKEN_ENDED = 1008
+export const TOKEN_ENDED_REASON = 'Unauthorized access: the token expired or was revoked'
+
 export function closeReason(reason: string): string {
   const bytes = new TextEncoder().encode(reason)
   if (bytes.length <= 123) return reason

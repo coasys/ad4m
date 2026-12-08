@@ -8,12 +8,12 @@
 // trapped), the Worker posts `dead` with the panic's message, so the host closes every socket
 // with that reason, and it answers any later `connect` the same way.
 
-import { closeReason, CLOSE_DEAD, type FromWorker, type ToWorker } from './protocol.ts'
+import { closeReason, CLOSE_DEAD, CLOSE_TOKEN_ENDED, TOKEN_ENDED_REASON, type FromWorker, type ToWorker } from './protocol.ts'
 
 /** The wasm-bindgen exports of the `web-executor` crate this file uses. */
 export interface WebExecutorCore {
   boot(config: string, logLevel?: string): void
-  connect(token: string, onFrame: (text: string) => void, onClosed: () => void): CoreConnection
+  connect(token: string, onFrame: (text: string) => void, onClosed: (sessionEnded: boolean) => void): CoreConnection
   on_panic(callback: (message: string) => void): void
   /** Only in a `test-hooks` build (`build.sh node test`); a release core has no such export. */
   panic_for_test?(message: string): void
@@ -83,9 +83,12 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
           connection = core.connect(
             message.token ?? '',
             (text) => port.post({ op: 'frame', cid, text }),
-            () => {
+            (sessionEnded) => {
               if (connections.delete(cid)) {
-                port.post({ op: 'closed', cid, code: 1000, reason: 'the core ended the connection' })
+                // A token that expired or was revoked closes 1008, as native does; any other end 1000.
+                port.post(sessionEnded
+                  ? { op: 'closed', cid, code: CLOSE_TOKEN_ENDED, reason: TOKEN_ENDED_REASON }
+                  : { op: 'closed', cid, code: 1000, reason: 'the core ended the connection' })
               }
             },
           )

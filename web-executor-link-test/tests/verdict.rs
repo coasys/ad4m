@@ -22,7 +22,7 @@ async fn call(method: &str, params: Value) -> Value {
                 let _ = tx.send(frame);
             }
         },
-        || {},
+        |_session_ended| {},
     )
     .expect("connect");
     assert!(socket.send(frame), "the connection is open");

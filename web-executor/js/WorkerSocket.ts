@@ -107,12 +107,23 @@ export class WorkerHost {
   }
 }
 
-/** The `?token=` of a socket URL, as the native socket reads it; empty when there is none. */
-function tokenOf(url: string): string {
+/**
+ * The `?token=` of a socket URL, as the native socket reads it: empty only when the URL is
+ * valid and has none (the operator). Returns null for input that cannot be trusted to mean
+ * that: an unparsable URL, a malformed `%` escape in the query, or a repeated `token` key.
+ * The caller refuses those; they never become an operator session.
+ */
+function tokenOf(url: string): string | null {
   try {
-    return new URL(url).searchParams.get('token') ?? ''
+    const parsed = new URL(url)
+    const query = parsed.search.replace(/^\?/, '')
+    // URLSearchParams turns a bad escape into U+FFFD or keeps it raw; refuse it instead.
+    if (/%(?![0-9a-fA-F]{2})/.test(query)) return null
+    const values = parsed.searchParams.getAll('token')
+    if (values.length > 1) return null
+    return values[0] ?? ''
   } catch {
-    return ''
+    return null
   }
 }
 
@@ -166,7 +177,13 @@ function makeWorkerSocket(host: WorkerHost) {
           this.#ended(host.deadCode, host.deadReason ?? 'the web executor is dead', host.deadCode === CLOSE_GOING_AWAY)
           return
         }
-        host._post({ op: 'connect', cid: this.#cid, token: tokenOf(url) })
+        const token = tokenOf(url)
+        if (token === null) {
+          // Fail closed: malformed input is refused (policy violation), never an operator.
+          this.#ended(1008, 'the socket URL has a malformed token', true)
+          return
+        }
+        host._post({ op: 'connect', cid: this.#cid, token })
         this.readyState = 1
         this.#emit('open', { type: 'open' })
       }, 0)

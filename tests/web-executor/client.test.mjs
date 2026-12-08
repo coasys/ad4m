@@ -139,6 +139,20 @@ const cases = [
     if (asOperator.error) fail(`the operator was refused: ${JSON.stringify(asOperator.error)}`);
     return `app read status, refused addTrustedAgents (403); operator not`;
   }],
+  ['a session revoked while its socket is open closes 1008', async () => {
+    const caps = [{ with: { domain: 'agent', pointers: ['*'] }, can: ['READ'] }];
+    const authInfo = { appName: 's10-revoked', appDesc: 's10', appDomain: 'revoked.ad4m.org', appUrl: 'https://s10.invalid', capabilities: caps };
+    const requestId = await ad4m.agent.requestCapability(authInfo);
+    const rand = await ad4m.agent.permitCapability(JSON.stringify({ requestId, auth: authInfo }));
+    const jwt = await ad4m.agent.generateJwt(requestId, rand);
+    const socket = new host.WorkerSocket(`ws://web-executor.invalid/api/v1/ws?token=${encodeURIComponent(jwt)}`);
+    await within(new Promise((resolve) => socket.addEventListener('open', resolve)), 'open');
+    const closed = new Promise((resolve) => socket.addEventListener('close', resolve));
+    await ad4m.agent.revokeToken(jwt);
+    const close = await within(closed, 'close after revoke');
+    if (close.code !== 1008) fail(`closed ${close.code} ${close.reason}`);
+    return `closed 1008 "${close.reason}"`;
+  }],
   ['a token that opens no session is refused', async () => {
     const socket = new host.WorkerSocket('ws://web-executor.invalid/api/v1/ws?token=not-a-jwt');
     const close = await within(new Promise((resolve) => socket.addEventListener('close', resolve)), 'close');

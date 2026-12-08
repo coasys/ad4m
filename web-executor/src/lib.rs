@@ -95,7 +95,8 @@ impl Connection {
 
 /// Opens a connection for `token` (the socket URL's `?token=`; empty for the operator). Every
 /// frame the core sends on it (replies, `pong`, the events its `events.watch` asks for) goes
-/// to `on_frame(text)`; `on_closed()` runs once when the connection has ended. Throws
+/// to `on_frame(text)`; `on_closed(sessionEnded)` runs once when the connection has ended; `sessionEnded` is true
+/// when its token expired or was revoked (the socket then closes 1008, as native does). Throws
 /// `{code, reason}`, the close the socket gets, before `boot` and for a token that opens no
 /// session.
 #[wasm_bindgen]
@@ -111,8 +112,8 @@ pub fn connect(
                 log::warn!("on_frame threw: {e:?}");
             }
         },
-        move || {
-            let _ = on_closed.call0(&JsValue::NULL);
+        move |session_ended| {
+            let _ = on_closed.call1(&JsValue::NULL, &JsValue::from_bool(session_ended));
         },
     )
     .map_err(|refused| {
