@@ -802,7 +802,10 @@ export function startTab(options: TabOptions): Tab {
       if (gen !== generation) { abort?.(); return }
       booting = host
       abortBoot = abort ?? null
+      // Chained: whatever the host already runs on a post (the worker-start timing) keeps running.
+      const before = host.onProgress
       host.onProgress = (update) => {
+        try { before?.(update) } catch {}
         if (role === 'closed') return
         post({ t: 'progress', from: id, progress: update })
         progress(update)
@@ -861,6 +864,8 @@ export function startTab(options: TabOptions): Tab {
     // that never answers the op (a test double, or a Worker still busy) — the announce then
     // goes out without a build.
     let build: { version: string | null; commit: string | null } | null = null
+    // Bounded: leading must not wait on a Worker that never answers the op (a test double, or a
+    // Worker still busy) — the announce then goes out without a build.
     try {
       const status = await Promise.race([
         started.host.call('executor.status') as Promise<{ version?: string; commit?: string } | undefined>,

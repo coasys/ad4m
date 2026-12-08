@@ -897,8 +897,8 @@ if (built) {
 test("the Worker's progress posts reach tab.onProgress from the first one", async () => {
   const n = names();
   // As the real Worker posts them: 'wasm' before {op:'ready'}, 'ready' right after — while
-  // `startLeader` has not resolved yet. Without the progress sink they would be dropped.
-  const startLeader = async (onProgress) => {
+  // `startLeader` has not resolved yet. Without the attach hook they would be dropped.
+  const startLeader = async (attach) => {
     let host;
     host = new WorkerHost((message) => queueMicrotask(() => {
       if (message.op === 'boot') {
@@ -907,7 +907,7 @@ test("the Worker's progress posts reach tab.onProgress from the first one", asyn
         host.receive({ op: 'progress', progress: { phase: 'ready' } });
       }
     }));
-    host.onProgress = onProgress;
+    attach(host);
     host.boot();
     await host.ready;
     return { host, stop: () => host.shutDown() };
