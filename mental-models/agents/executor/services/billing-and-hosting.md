@@ -24,7 +24,7 @@ Only local link writes (`add_link`, `add_links`, `link_mutations`, `update_link`
 Top-up:
 
 1. Unyt signals from the alliance cell go to `unyt_service::handle_signal`.
-2. That handler and the 30 s poll `check_pending_payments` read transactions where this executor is the payee, and `payment_requests` rows. They credit users.
+2. That handler credits tracked payments and keeps a process-local queue of ad-hoc payments until processing reaches a definite outcome. The 30 s poll `check_pending_payments` retries that queue and the tracked `payment_requests` rows; queued transactions are deduplicated by proposal or transaction id.
 3. The transaction's counterparty is the payer's wallet address (its agent key). `get_user_by_hot_wallet_address` finds the `users` row with that address; a payment from an unknown address credits nobody.
 
 Network and settlement:

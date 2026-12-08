@@ -3,7 +3,7 @@
 //! Manages the alliance DNA on the Holochain conductor, providing payment
 //! request/acceptance flows and balance queries for the hosting credit system.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1102,6 +1102,23 @@ pub async fn get_ledger() -> Result<JsonValue, AnyError> {
 /// The symbol of HoloFuel in the network's global units.
 pub const HF_UNIT_SYMBOL: &str = "HF";
 
+/// A successful units response that has no HoloFuel unit is a permanent validation failure,
+/// unlike a transport failure that a pending payment can retry.
+#[derive(Debug)]
+struct HfUnitNotFound(JsonValue);
+
+impl std::fmt::Display for HfUnitNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the network's global units name no {HF_UNIT_SYMBOL} unit: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for HfUnitNotFound {}
+
 /// The index of HoloFuel in a `get_global_units_details` answer (a list of
 /// `UnitDefinitionExt { index, unit_symbol, .. }`), as the `UnitMap` key a transaction uses.
 /// `None` when no unit has the symbol [`HF_UNIT_SYMBOL`].
@@ -1129,9 +1146,7 @@ async fn resolve_hf_unit_index() -> Result<String, AnyError> {
         return Ok(index);
     }
     let units = call_zome("get_global_units_details", None).await?;
-    let index = hf_unit_index(&units).ok_or_else(|| {
-        anyhow::anyhow!("the network's global units name no {HF_UNIT_SYMBOL} unit: {units}")
-    })?;
+    let index = hf_unit_index(&units).ok_or_else(|| HfUnitNotFound(units.clone()))?;
     if let Err(e) = crate::db_backend::db_backend().set_setting(&key, &index) {
         warn!("Failed to store the HF unit index: {}", e);
     }
@@ -1450,16 +1465,9 @@ pub async fn handle_signal(payload_json: &JsonValue) {
 
     info!("Unyt signal: received {} transaction", tx_type_str);
 
-    // Extract the proposal hash so we can check idempotency against payment_requests
-    let proposal_hash = tx
-        .get("proposal")
-        .and_then(|v| v.as_str())
-        .or_else(|| tx.get("related_proposal").and_then(|v| v.as_str()))
-        .or_else(|| tx_id.as_deref());
-
-    // Idempotency: if we have a proposal hash, check whether this payment was already completed
-    if let Some(hash) = proposal_hash {
-        match crate::db_backend::db_backend().get_payment_request_by_hash(hash) {
+    let proposal_hash = incoming_proposal_hash(tx);
+    let is_tracked = match proposal_hash {
+        Some(hash) => match crate::db_backend::db_backend().get_payment_request_by_hash(hash) {
             Ok(Some(ref req)) if req.status == "completed" => {
                 info!(
                     "Unyt signal: payment for proposal {} already completed, ignoring duplicate",
@@ -1467,17 +1475,106 @@ pub async fn handle_signal(payload_json: &JsonValue) {
                 );
                 return;
             }
-            _ => {}
-        }
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e) => {
+                // Treat this as unknown for now and retain the transaction below. The next
+                // processing attempt repeats the lookup instead of losing a one-shot signal.
+                error!("DB error checking payment request {}: {}", hash, e);
+                false
+            }
+        },
+        None => false,
+    };
+
+    if is_tracked {
+        // The regular payment-request poller retries a tracked payment when this fails.
+        process_incoming_payment(tx).await;
+        return;
     }
 
-    // Extract amount from the transaction
-    // Only the HoloFuel unit pays: the amount under its index, never another unit's.
+    // An ad-hoc payment has no payment-request row for the poller to find. Keep its one-shot
+    // signal until processing reaches a definite outcome, so a temporary HF lookup failure
+    // cannot lose the payment. The key also suppresses a duplicate signal while it is pending.
+    let key = incoming_payment_key(tx);
+    {
+        let mut state = ADHOC_PAYMENT_STATE.lock().await;
+        if state.credited.contains(&key) || state.pending.contains_key(&key) {
+            return;
+        }
+        state.pending.insert(key.clone(), tx.clone());
+    }
+    process_adhoc_payment(&key).await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncomingPaymentOutcome {
+    /// The payment was credited, or a tracked request was already completed.
+    Completed,
+    /// A temporary lookup or database failure; keep an ad-hoc payment queued.
+    Retry,
+    /// The transaction cannot pay a local user; do not retry it indefinitely.
+    Ignored,
+}
+
+/// Process-local retry and dedup state for one-shot ad-hoc signals.
+#[derive(Default)]
+struct AdhocPaymentState {
+    pending: BTreeMap<String, JsonValue>,
+    /// Ad-hoc payments have no payment-request row to provide the usual persistent dedup.
+    credited: HashSet<String>,
+}
+
+lazy_static! {
+    static ref ADHOC_PAYMENT_STATE: tokio::sync::Mutex<AdhocPaymentState> =
+        tokio::sync::Mutex::new(AdhocPaymentState::default());
+}
+
+fn incoming_proposal_hash(tx: &JsonValue) -> Option<&str> {
+    tx.get("proposal")
+        .and_then(|v| v.as_str())
+        .or_else(|| tx.get("related_proposal").and_then(|v| v.as_str()))
+        .or_else(|| tx.get("id").and_then(|v| v.as_str()))
+}
+
+fn incoming_payment_key(tx: &JsonValue) -> String {
+    incoming_proposal_hash(tx)
+        .map(str::to_owned)
+        .unwrap_or_else(|| tx.to_string())
+}
+
+/// Credit an Accept/Receipt transaction. Only the amount under the network's HF unit index
+/// counts; no other unit and no positional fallback is accepted.
+async fn process_incoming_payment(tx: &JsonValue) -> IncomingPaymentOutcome {
+    let proposal_hash = incoming_proposal_hash(tx);
+    let tracked_request = match proposal_hash {
+        Some(hash) => match crate::db_backend::db_backend().get_payment_request_by_hash(hash) {
+            Ok(Some(req)) if req.status == "completed" => {
+                info!(
+                    "Unyt signal: payment for proposal {} already completed, ignoring duplicate",
+                    hash
+                );
+                return IncomingPaymentOutcome::Completed;
+            }
+            Ok(Some(req)) => Some(req),
+            Ok(None) => None,
+            Err(e) => {
+                error!("DB error checking payment request {}: {}", hash, e);
+                return IncomingPaymentOutcome::Retry;
+            }
+        },
+        None => None,
+    };
+
     let hf_index = match resolve_hf_unit_index().await {
         Ok(index) => index,
         Err(e) => {
             warn!("Unyt signal: could not resolve the HF unit index: {}", e);
-            return;
+            return if e.is::<HfUnitNotFound>() {
+                IncomingPaymentOutcome::Ignored
+            } else {
+                IncomingPaymentOutcome::Retry
+            };
         }
     };
     let hot_amount = match tx
@@ -1491,84 +1588,125 @@ pub async fn handle_signal(payload_json: &JsonValue) {
                 "Unyt signal: the transaction carries no amount under the HF unit index {}",
                 hf_index
             );
-            return;
+            return IncomingPaymentOutcome::Ignored;
         }
     };
 
-    // Extract counterparty (the payer)
-    let counterparty = tx
+    let counterparty = match tx
         .get("counterparty")
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
-        .and_then(|v| v.as_str());
-
-    let counterparty = match counterparty {
+        .and_then(|v| v.as_str())
+    {
         Some(c) => c,
         None => {
             warn!("Unyt signal: could not extract counterparty from transaction");
-            return;
+            return IncomingPaymentOutcome::Ignored;
         }
     };
 
-    // Look up user by their mHOT wallet address (= agent pubkey)
-    let user = crate::db_backend::db_backend().get_user_by_hot_wallet_address(counterparty);
-
-    match user {
-        Ok(Some((email, agent_did))) => match hot_amount.parse::<f64>() {
-            Ok(amount_f64) => {
-                // Verify pending request matches if we have a proposal hash
-                if let Some(hash) = proposal_hash {
-                    match crate::db_backend::db_backend().get_payment_request_by_hash(hash) {
-                        Ok(Some(ref req)) => {
-                            if req.agent_did != agent_did {
-                                warn!(
-                                    "Unyt signal: payment request payer mismatch for {}: expected {}, got {}",
-                                    hash, req.agent_did, agent_did
-                                );
-                                return;
-                            }
-                        }
-                        Ok(None) => {
-                            // No tracked request — could be an ad-hoc payment, proceed
-                        }
-                        Err(e) => {
-                            error!("DB error checking payment request {}: {}", hash, e);
-                            return;
-                        }
-                    }
-                }
-
-                // Credit user first, then mark completed only on success
-                if let Err(e) = crate::db_backend::db_backend().add_user_credits(&email, amount_f64)
-                {
-                    error!(
-                        "Failed to credit user {} with {} HOT: {}",
-                        email, amount_f64, e
-                    );
-                } else {
-                    mark_credits_dirty(&email);
-                    info!(
-                        "Credited user {} with {} HOT from mHOT payment",
-                        email, amount_f64
-                    );
-                    if let Some(hash) = proposal_hash {
-                        let _ = crate::db_backend::db_backend().complete_payment_request(hash);
-                    }
-                }
+    // Look up user by their mHOT wallet address (= agent pubkey).
+    let (email, agent_did) =
+        match crate::db_backend::db_backend().get_user_by_hot_wallet_address(counterparty) {
+            Ok(Some(user)) => user,
+            Ok(None) => {
+                info!(
+                    "Unyt signal: received payment from unknown wallet {}",
+                    counterparty
+                );
+                return IncomingPaymentOutcome::Ignored;
             }
             Err(e) => {
-                error!("Failed to parse HOT amount '{}': {}", hot_amount, e);
+                error!("Failed to look up user by wallet address: {}", e);
+                return IncomingPaymentOutcome::Retry;
             }
-        },
-        Ok(None) => {
-            info!(
-                "Unyt signal: received payment from unknown wallet {}",
-                counterparty
+        };
+
+    let amount_f64 = match hot_amount.parse::<f64>() {
+        Ok(amount) => amount,
+        Err(e) => {
+            error!("Failed to parse HOT amount '{}': {}", hot_amount, e);
+            return IncomingPaymentOutcome::Ignored;
+        }
+    };
+    if !amount_f64.is_finite() || amount_f64 < 0.0 {
+        error!(
+            "Invalid HOT amount '{}': must be finite and non-negative",
+            hot_amount
+        );
+        return IncomingPaymentOutcome::Ignored;
+    }
+
+    if let Some(ref req) = tracked_request {
+        if req.agent_did != agent_did {
+            warn!(
+                "Unyt signal: payment request payer mismatch for {}: expected {}, got {}",
+                proposal_hash.unwrap_or(""),
+                req.agent_did,
+                agent_did
             );
+            return IncomingPaymentOutcome::Ignored;
+        }
+    }
+
+    // Credit user first, then mark completed only on success.
+    match crate::db_backend::db_backend().add_user_credits(&email, amount_f64) {
+        Ok(()) => {
+            mark_credits_dirty(&email);
+            info!(
+                "Credited user {} with {} HOT from mHOT payment",
+                email, amount_f64
+            );
+            if let Some(hash) = proposal_hash {
+                let _ = crate::db_backend::db_backend().complete_payment_request(hash);
+            }
+            IncomingPaymentOutcome::Completed
         }
         Err(e) => {
-            error!("Failed to look up user by wallet address: {}", e);
+            error!(
+                "Failed to credit user {} with {} HOT: {}",
+                email, amount_f64, e
+            );
+            IncomingPaymentOutcome::Retry
         }
+    }
+}
+
+/// Process one queued ad-hoc payment while holding its state lock. That makes a duplicate
+/// signal and a poller retry unable to credit the same transaction concurrently.
+async fn process_adhoc_payment(key: &str) {
+    let mut state = ADHOC_PAYMENT_STATE.lock().await;
+    if state.credited.contains(key) {
+        state.pending.remove(key);
+        return;
+    }
+    let tx = match state.pending.get(key) {
+        Some(tx) => tx.clone(),
+        None => return,
+    };
+
+    match process_incoming_payment(&tx).await {
+        IncomingPaymentOutcome::Completed => {
+            state.pending.remove(key);
+            state.credited.insert(key.to_owned());
+        }
+        IncomingPaymentOutcome::Retry => {}
+        IncomingPaymentOutcome::Ignored => {
+            state.pending.remove(key);
+        }
+    }
+}
+
+async fn retry_pending_adhoc_payments() {
+    let keys = ADHOC_PAYMENT_STATE
+        .lock()
+        .await
+        .pending
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in keys {
+        process_adhoc_payment(&key).await;
     }
 }
 
@@ -1579,6 +1717,10 @@ pub async fn handle_signal(payload_json: &JsonValue) {
 /// Check pending payment requests and credit users for completed ones.
 /// Called periodically as a fallback for missed signals.
 pub async fn check_pending_payments() {
+    // Ad-hoc payments have no row in `payment_requests`; retry them even when that list is
+    // empty (or cannot be read), since their signal is not sent a second time.
+    retry_pending_adhoc_payments().await;
+
     let pending = match crate::db_backend::db_backend().get_pending_payment_requests() {
         Ok(requests) => requests,
         Err(e) => {
@@ -1930,9 +2072,23 @@ mod tests {
     use crate::holochain_service::interface::{
         Envelope, HolochainServiceRequest, HolochainServiceResponse,
     };
+    use serde_json::json;
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
     use tokio::sync::{mpsc, Mutex};
+
+    /// Restores the global DB after a test that needs a clean, isolated fixture.
+    struct DbRestore(Option<Ad4mDb>);
+
+    impl Drop for DbRestore {
+        fn drop(&mut self) {
+            let instance = Ad4mDb::global_instance();
+            let mut db = instance
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *db = self.0.take();
+        }
+    }
 
     /// A wallet read must answer at once when the Holochain conductor does not run
     /// (Holochain disabled, agent still locked, conductor down), even with a membrane
@@ -2100,6 +2256,135 @@ mod tests {
                 "done:create_accept",
             ],
             "the second Unyt call must start only after the first one finished"
+        );
+    }
+
+    /// A one-shot ad-hoc signal survives a failed HF lookup. The poller retries the stored
+    /// transaction, and both a repeated signal and another poll remain idempotent.
+    #[tokio::test]
+    async fn adhoc_payment_is_retried_after_hf_lookup_failure_and_credited_once() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let email = format!("unyt-retry-{tag}@example.org");
+        let did = format!("did:key:unyt-retry-{tag}");
+        let wallet = format!("uhCAkUnytRetry{tag}");
+        crate::db_backend::db_backend()
+            .add_user_prehashed(&email, &did, "test-hash")
+            .unwrap();
+        crate::db_backend::db_backend()
+            .set_user_hot_wallet(&email, &wallet)
+            .unwrap();
+
+        // A distinct network seed makes the empty HF cache explicit in the fresh fixture.
+        let mut joining = JoiningConfig::mainnet();
+        joining.network_seed = format!("unyt-retry-{tag}");
+        crate::db_backend::db_backend()
+            .set_setting(
+                "unyt_joining_config",
+                &serde_json::to_string(&joining).unwrap(),
+            )
+            .unwrap();
+
+        {
+            let mut state = ADHOC_PAYMENT_STATE.lock().await;
+            state.pending.clear();
+            state.credited.clear();
+        }
+
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Envelope>();
+        let (_signals, signal_rx) = mpsc::unbounded_channel();
+        let service = HolochainServiceInterface {
+            sender,
+            stream_receiver: Arc::new(Mutex::new(signal_rx)),
+        };
+        let running = crate::holochain_service::interface::take_holochain_service().await;
+        let was_installed = std::mem::replace(&mut *INSTALL_ONCE.lock().await, true);
+        crate::holochain_service::interface::set_holochain_service(service).await;
+
+        let units = json!([
+            { "index": 0, "unit_symbol": "Z" },
+            { "index": 2, "unit_symbol": "HF" }
+        ]);
+        let lookup_calls = Arc::new(StdMutex::new(0usize));
+        let calls_for_dispatcher = lookup_calls.clone();
+        let units_for_dispatcher = units.clone();
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                let HolochainServiceRequest::CallZomeFunction {
+                    fn_name, response, ..
+                } = envelope.request
+                else {
+                    panic!("unexpected request {}", envelope.request.name());
+                };
+                assert_eq!(fn_name, "get_global_units_details");
+                let attempt = {
+                    let mut calls = calls_for_dispatcher.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                let result = if attempt == 1 {
+                    Err(deno_core::anyhow::anyhow!("simulated HF lookup timeout"))
+                } else {
+                    Ok(ZomeCallResponse::Ok(
+                        ExternIO::encode(&units_for_dispatcher).unwrap(),
+                    ))
+                };
+                let _ = response.send(HolochainServiceResponse::CallZomeFunction(result));
+            }
+        });
+
+        let transaction = json!({
+            "id": format!("adhoc-tx-{tag}"),
+            "proposal": format!("adhoc-proposal-{tag}"),
+            "tx_type": "Accept",
+            // The non-HF unit must not be used as a fallback.
+            "amount": { "0": "999", "2": "12.5" },
+            "counterparty": [wallet]
+        });
+
+        handle_signal(&transaction).await;
+        let credits_after_failure = crate::db_backend::db_backend()
+            .get_user_credits(&email)
+            .unwrap();
+
+        // No tracked payment request exists, so this poll can only succeed by retrying the
+        // ad-hoc transaction retained by handle_signal.
+        check_pending_payments().await;
+        let credits_after_retry = crate::db_backend::db_backend()
+            .get_user_credits(&email)
+            .unwrap();
+
+        handle_signal(&transaction).await;
+        check_pending_payments().await;
+        let credits_after_duplicate = crate::db_backend::db_backend()
+            .get_user_credits(&email)
+            .unwrap();
+        let lookup_calls = *lookup_calls.lock().unwrap();
+
+        let _ = crate::holochain_service::interface::take_holochain_service().await;
+        *INSTALL_ONCE.lock().await = was_installed;
+        if let Some(service) = running {
+            crate::holochain_service::interface::set_holochain_service(service).await;
+        }
+        {
+            let mut state = ADHOC_PAYMENT_STATE.lock().await;
+            state.pending.clear();
+            state.credited.clear();
+        }
+
+        assert_eq!(credits_after_failure, 0.0);
+        assert_eq!(credits_after_retry, 12.5);
+        assert_eq!(credits_after_duplicate, 12.5);
+        assert_eq!(
+            lookup_calls, 2,
+            "only the initial attempt and retry look up HF"
         );
     }
 }
