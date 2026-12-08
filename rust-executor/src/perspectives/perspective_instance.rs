@@ -10732,7 +10732,7 @@ mod tests {
         // Offline: the signer may be revoked. The restart forgets the in-memory answers; the
         // KEL cache is a new, empty one; the key index answers.
         if revoked {
-            log.revoke_d1();
+            log.revoke_d1_since(Some(1));
         }
         map.note_no_log_at(
             &key,
@@ -10759,11 +10759,40 @@ mod tests {
             .sparql_store
             .get_all_links(&EvalStop::none())
             .unwrap();
-        // Rule 5 of `verdict::judge`: a link the store counted before the revocation reached
-        // it stays counted, with or without a revoke while offline. What the sweep adds is
-        // the person: discovered through the key index although the cache was empty.
-        assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
-        assert_eq!(stored[0].person.as_deref(), Some(person.as_str()));
+        // The sweep gives the row its person. A signer revoked while offline with a `since`
+        // flags the restored row (received after `since`), though the store counted it before.
+        if revoked {
+            assert_eq!(stored[0].verdict, Some(LinkVerdict::Flagged));
+            assert_eq!(stored[0].person, None);
+        } else {
+            assert_eq!(stored[0].person.as_deref(), Some(person.as_str()));
+            assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
+        }
+        // The subscription sees the sweep's rewrite.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if perspective
+                .trigger_subscription_check
+                .swap(false, Ordering::SeqCst)
+            {
+                let changed = std::mem::replace(
+                    &mut *perspective.changed_predicates.lock().await,
+                    ChangedPredicates::NoneRecorded,
+                );
+                perspective.check_subscribed_queries(changed).await;
+            }
+            let counted = perspective.subscribed_queries.lock().await[&id]
+                .last_result
+                .contains(target.as_str());
+            if counted != revoked {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the subscription never saw the revoked signer's link stop counting"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         // The rewrite is durable (a second sweep finds nothing to change) and the
         // subscription still counts the link.
         let again = crate::identity::with_test_resolver(
@@ -10781,9 +10810,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(again, 0, "the person is stored: nothing left to change");
-        assert!(perspective.subscribed_queries.lock().await[&id]
+        let counted = perspective.subscribed_queries.lock().await[&id]
             .last_result
-            .contains(target.as_str()));
+            .contains(target.as_str());
+        assert_eq!(counted, !revoked);
         map.forget(&scid);
     }
 
@@ -10793,7 +10823,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restart_with_an_empty_kel_cache_keeps_a_counted_row_through_a_revocation_made_while_offline() {
+    async fn a_restart_with_an_empty_kel_cache_flags_a_restored_row_whose_signer_was_revoked_while_offline() {
         restart_with_empty_kel_cache(172, true).await;
     }
 
