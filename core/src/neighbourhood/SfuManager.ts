@@ -399,6 +399,8 @@ export class SfuManager {
      *  and a third wait would only lengthen a dead call. */
     private resumeTimeouts = 0
     private static readonly MAX_RESUME_RETRIES = 1
+    /** Backoff before each retry of a post-join reconcile whose resume failed. */
+    private static readonly RECONCILE_RETRY_DELAYS_MS = [500, 1500, 4000]
     /** The last answer this connection produced for a server offer. The
      *  executor's pending offer is the one source of what is still owed:
      *  a socket fault on the send keeps nothing more, since the executor
@@ -436,6 +438,8 @@ export class SfuManager {
      *  reply's roster applies as complete even at the same revision, so a departure
      *  during the join takes effect without waiting for another roster event. */
     private reconcileAfterJoin = false
+    /** Retries of the post-join reconcile spent so far. */
+    private reconcileRetries = 0
     /** The receive-stall watchdog's poll, while a connection is the call's: see `watchReceiving`.
      *  The one timer of the call layer's media judgement: RTP statistics raise no event, so they
      *  are read at an interval. */
@@ -1161,6 +1165,7 @@ export class SfuManager {
         this.rosterRevision = 0
         this.joinLanded = false
         this.reconcileAfterJoin = false
+        this.reconcileRetries = 0
         // Per-session offer state: offer ids name one session's offers,
         // so this session decides on its own ids afresh, and the old
         // session's last answer is not this one's to send.
@@ -1208,6 +1213,7 @@ export class SfuManager {
                 // current roster once, and apply that as complete (Lal on #2156).
                 if (beforeJoin && this.rosterRevision === roster.revision) {
                     this.reconcileAfterJoin = true
+                    this.reconcileRetries = 0
                     // A roster without this session has already asked.
                     if (this.resumeInFlight !== pc) this.resume(pc)
                 }
@@ -1463,6 +1469,7 @@ export class SfuManager {
             }
             if (isSocketFault(err)) {
                 console.warn("SFU: resuming the session failed with the socket; the next reconnect asks again:", err)
+                this.retryReconcile(pc, participantId)
                 return
             }
             if (err instanceof RpcError && err.status === 403) {
@@ -1479,6 +1486,7 @@ export class SfuManager {
                 return
             }
             console.warn("SFU: resuming the session failed; keeping the call:", err)
+            this.retryReconcile(pc, participantId)
             return
         }
         const result = reply.result
@@ -1534,6 +1542,27 @@ export class SfuManager {
             if (offer) this.resume(pc)
             else this.sendRestart(pc, participantId)
         }
+    }
+
+    /**
+     * The post-join reconcile's resume failed and the flag is still set: ask
+     * again a bounded number of times with backoff. Stops on success, a newer
+     * roster (clears the flag), leave/destroy or a replaced connection or
+     * session (owner fence). After the last failure the state stays as it is.
+     */
+    private retryReconcile(pc: RTCPeerConnection, participantId: string): void {
+        if (!this.reconcileAfterJoin) return
+        const delay = SfuManager.RECONCILE_RETRY_DELAYS_MS[this.reconcileRetries]
+        if (delay === undefined) {
+            console.warn("SFU: the post-join reconcile kept failing; giving up, the roster stays as applied")
+            return
+        }
+        this.reconcileRetries++
+        setTimeout(() => {
+            if (!this.reconcileAfterJoin) return
+            if (this.state.peerConnection !== pc || this.state.participantId !== participantId) return
+            this.resume(pc)
+        }, delay)
     }
 
     /**

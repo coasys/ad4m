@@ -973,6 +973,82 @@ test("someone who leaves during the join is removed by the post-join reconcile, 
     await manager.leave()
 })
 
+async function reconcileSetup(api: ReturnType<typeof fakeApi>) {
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementation(() => join.promise)
+    const rec = recordedManager(api)
+    const joining = rec.manager.join(fakeStream())
+    await flush()
+    const held = roster([["pa", ALICE]])
+    api.emitRoster(held)
+    return { ...rec, held, finish: async () => {
+        join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
+        await joining
+        await flush()
+        await flush()
+    } }
+}
+
+test("a failed post-join reconcile is retried with backoff and then removes the ghost once", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+    try {
+        const api = fakeApi()
+        const { manager, held, left, finish } = await reconcileSetup(api)
+        api.sfuCallResume
+            .mockRejectedValueOnce(new RpcError(408, "timeout"))
+            .mockResolvedValue({ listed: true, roster: { revision: nextRevision++, participants: held.participants } })
+        await finish()
+        expect(left).toEqual([])
+        await jest.advanceTimersByTimeAsync(500)
+        await flush()
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(2)
+        expect(left).toEqual([BOB])
+        await jest.advanceTimersByTimeAsync(10000)
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(2)
+        expect(left).toEqual([BOB])
+        await manager.leave()
+    } finally {
+        jest.useRealTimers()
+    }
+})
+
+test("the post-join reconcile retry is bounded and warns after the last failure", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+        const api = fakeApi()
+        const { manager, finish } = await reconcileSetup(api)
+        api.sfuCallResume.mockRejectedValue(new RpcError(408, "timeout"))
+        await finish()
+        await jest.advanceTimersByTimeAsync(30000)
+        await flush()
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(4)
+        expect(warn.mock.calls.some((c) => String(c[0]).includes("post-join reconcile kept failing"))).toBe(true)
+        await manager.leave()
+    } finally {
+        warn.mockRestore()
+        jest.useRealTimers()
+    }
+})
+
+test("leaving during a pending reconcile retry makes no further calls", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+        const api = fakeApi()
+        const { manager, finish } = await reconcileSetup(api)
+        api.sfuCallResume.mockRejectedValue(new RpcError(408, "timeout"))
+        await finish()
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(1)
+        await manager.leave()
+        await jest.advanceTimersByTimeAsync(30000)
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(1)
+    } finally {
+        warn.mockRestore()
+        jest.useRealTimers()
+    }
+})
+
 test("the post-join reconcile applies a roster of the same revision as the held one", async () => {
     const api = fakeApi()
     const join = deferred<CallSessionInfo>()
