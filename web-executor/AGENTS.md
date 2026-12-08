@@ -22,9 +22,9 @@ JS calls and sends the core's `log` records to the console.
   lockfile's version, `wasm-opt -Oz` when installed). Glue in `pkg/` (not committed).
 - Tests (after `build.sh` and `cd core && pnpm run build`): `node tests/web-executor/smoke.mjs`
   (six calls, `6/6 ok`; `SMOKE_IDLE_MS=10000` counts timer wake-ups),
-  `client.test.mjs` (`Ad4mClient` through the Worker, `5 passed`), `worker-death.test.mjs`.
-- In memory only: a reload starts with no agent and no perspectives. The page is the
-  operator (no token, decision 6): every socket is the operator; any script on the page can
-  call anything.
+  `client.test.mjs` (`Ad4mClient` through the Worker, `7 passed`), `worker-death.test.mjs`.
+- In memory only: a reload starts with no agent and no perspectives. A socket's
+  token (`?token=` in its URL) selects its session, as on native; an empty token is the
+  operator, so a script on the page without a token can call anything.
 - Native: `#![cfg(target_arch = "wasm32")]` and wasm32-only dependencies, so an empty lib.
 - Do not put JS types into `rust-executor`: they stay here and in `src/web/`.

@@ -13,7 +13,7 @@ import { closeReason, CLOSE_DEAD, type FromWorker, type ToWorker } from './proto
 /** The wasm-bindgen exports of the `web-executor` crate this file uses. */
 export interface WebExecutorCore {
   boot(config: string, logLevel?: string): void
-  connect(onFrame: (text: string) => void, onClosed: () => void): CoreConnection
+  connect(token: string, onFrame: (text: string) => void, onClosed: () => void): CoreConnection
   on_panic(callback: (message: string) => void): void
   panic_for_test(message: string): void
 }
@@ -77,14 +77,26 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
     switch (message.op) {
       case 'connect': guarded(() => {
         const cid = message.cid
-        connections.set(cid, core.connect(
-          (text) => port.post({ op: 'frame', cid, text }),
-          () => {
-            if (connections.delete(cid)) {
-              port.post({ op: 'closed', cid, code: 1000, reason: 'the core ended the connection' })
-            }
-          },
-        ))
+        let connection: CoreConnection
+        try {
+          connection = core.connect(
+            message.token ?? '',
+            (text) => port.post({ op: 'frame', cid, text }),
+            () => {
+              if (connections.delete(cid)) {
+                port.post({ op: 'closed', cid, code: 1000, reason: 'the core ended the connection' })
+              }
+            },
+          )
+        } catch (error) {
+          // A refused token (or a connect before boot): the core throws `{code, reason}`, the
+          // close native sends a refused socket. Anything else is a trap for `guarded`.
+          const refused = error as { code?: unknown; reason?: unknown }
+          if (typeof refused?.code !== 'number') throw error
+          port.post({ op: 'closed', cid, code: refused.code, reason: closeReason(String(refused.reason ?? '')) })
+          return
+        }
+        connections.set(cid, connection)
       }); break
       case 'send': guarded(() => { connections.get(message.cid)?.send(message.text) }); break
       case 'close': guarded(() => {

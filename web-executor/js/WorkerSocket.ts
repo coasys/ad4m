@@ -5,8 +5,10 @@
 //
 //   new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })
 //
-// The URL and token are ignored: every socket is one operator connection in the core
-// (decision 6). As a real socket, it opens on a later task (the client sets its handlers
+// The token is the URL's `?token=` (where `ApiClient` puts it): it selects the session and
+// its capabilities, as on the native socket; an empty one is the operator. A token that opens
+// no session gets the open and then the close native sends (1008, or 1013 for a locked
+// wallet). As a real socket, it opens on a later task (the client sets its handlers
 // first), and closes on a later task too.
 
 import { CLOSE_DEAD, type FromWorker, type ToWorker } from './protocol.ts'
@@ -105,6 +107,15 @@ export class WorkerHost {
   }
 }
 
+/** The `?token=` of a socket URL, as the native socket reads it; empty when there is none. */
+function tokenOf(url: string): string {
+  try {
+    return new URL(url).searchParams.get('token') ?? ''
+  } catch {
+    return ''
+  }
+}
+
 /** Calls `listener`; an error it throws goes to the global error handler, not to the caller. */
 function callListener(listener: Listener, self: unknown, event: object): void {
   try {
@@ -155,7 +166,7 @@ function makeWorkerSocket(host: WorkerHost) {
           this.#ended(host.deadCode, host.deadReason ?? 'the web executor is dead', host.deadCode === CLOSE_GOING_AWAY)
           return
         }
-        host._post({ op: 'connect', cid: this.#cid })
+        host._post({ op: 'connect', cid: this.#cid, token: tokenOf(url) })
         this.readyState = 1
         this.#emit('open', { type: 'open' })
       }, 0)

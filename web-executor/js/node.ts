@@ -3,7 +3,8 @@
 //   const host = await startWebExecutor()
 //   const ad4m = new Ad4mClient('http://web-executor', '', { webSocketImpl: host.WorkerSocket })
 //
-// Every WorkerSocket is one operator connection in the core (no token, decision 6).
+// Each WorkerSocket is one connection in the core, for the token in its URL (`?token=`); an
+// empty token is the operator.
 
 import { Worker } from 'node:worker_threads'
 import { WorkerHost } from './WorkerSocket.ts'

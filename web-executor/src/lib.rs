@@ -101,15 +101,19 @@ impl Connection {
     }
 }
 
-/// Opens a connection as the operator (no token). Every frame the core sends on it (replies,
-/// `pong`, the events its `events.watch` asks for) goes to `on_frame(text)`; `on_closed()` runs
-/// once when the connection has ended. Throws a string before `boot`.
+/// Opens a connection for `token` (the socket URL's `?token=`; empty for the operator). Every
+/// frame the core sends on it (replies, `pong`, the events its `events.watch` asks for) goes
+/// to `on_frame(text)`; `on_closed()` runs once when the connection has ended. Throws
+/// `{code, reason}`, the close the socket gets, before `boot` and for a token that opens no
+/// session.
 #[wasm_bindgen]
 pub fn connect(
+    token: String,
     on_frame: js_sys::Function,
     on_closed: js_sys::Function,
 ) -> Result<Connection, JsValue> {
     let socket = rust_executor::web::session::connect(
+        &token,
         move |frame| {
             if let Err(e) = on_frame.call1(&JsValue::NULL, &JsValue::from_str(&frame)) {
                 log::warn!("on_frame threw: {e:?}");
@@ -119,7 +123,12 @@ pub fn connect(
             let _ = on_closed.call0(&JsValue::NULL);
         },
     )
-    .map_err(|e| JsValue::from_str(&e))?;
+    .map_err(|refused| {
+        let error = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&error, &"code".into(), &refused.code.into());
+        let _ = js_sys::Reflect::set(&error, &"reason".into(), &refused.reason.into());
+        JsValue::from(error)
+    })?;
     Ok(Connection { socket })
 }
 

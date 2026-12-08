@@ -3,7 +3,8 @@
 //
 // host -> Worker:
 //   {op: 'boot', config, logLevel}   first message: start the core
-//   {op: 'connect', cid}             open connection `cid` (operator, no token)
+//   {op: 'connect', cid, token}      open connection `cid` for `token` (the socket URL's
+//                                    `?token=`; empty for the operator)
 //   {op: 'send', cid, text}          one client frame on it
 //   {op: 'close', cid}               the socket closed: end the connection
 //   {op: 'panic-for-test', message}  only for tests/web-executor/worker-death.test.mjs
@@ -16,7 +17,7 @@
 
 export type ToWorker =
   | { op: 'boot'; config: string; logLevel?: string }
-  | { op: 'connect'; cid: number }
+  | { op: 'connect'; cid: number; token: string }
   | { op: 'send'; cid: number; text: string }
   | { op: 'close'; cid: number }
   | { op: 'panic-for-test'; message: string }

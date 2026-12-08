@@ -6,8 +6,11 @@
 //! its query slots behave as on the axum socket. `serve` builds the connection's events from
 //! its context, as for the axum socket: this side supplies only frames in and frames out.
 //!
-//! Each connection is the operator, with no token (decision 6): `RequestContext::open("",
-//! &None, Loopback)`, as `boot` opens it, with a fresh `connection_id`.
+//! The connection's token selects its session and capabilities, as on the axum socket: the
+//! same `RequestContext::open(token, &None, Loopback)` call `api/auth.rs` makes, with a fresh
+//! `connection_id`. An empty token is the operator (a loopback caller on an executor with no
+//! admin credential). A token that opens no session is refused with the close code native
+//! closes the socket with (1008, or 1013 for a locked wallet).
 //!
 //! No JS type is named here: the `web-executor` crate wraps it.
 
@@ -51,16 +54,35 @@ impl Drop for Socket {
     }
 }
 
-/// Opens a connection. Every frame the loop sends (replies, `pong`, events) goes to
-/// `on_frame` as its text. `on_closed` runs once, after the loop has ended and the last reply
-/// has gone out. Fails before `boot`.
+/// Why [`connect`] opened no connection: the close code and reason the socket gets, as
+/// native `ws_rpc` closes a refused socket.
+#[derive(Debug)]
+pub struct Refused {
+    pub code: u16,
+    pub reason: String,
+}
+
+/// Close code for a connection opened before `boot` (RFC 6455 "internal error").
+const CLOSE_NOT_BOOTED: u16 = 1011;
+
+/// Opens a connection for `token` (the socket URL's `?token=`; empty for the operator).
+/// Every frame the loop sends (replies, `pong`, events) goes to `on_frame` as its text.
+/// `on_closed` runs once, after the loop has ended and the last reply has gone out. Refused
+/// before `boot`, and for a token that opens no session.
 pub fn connect(
+    token: &str,
     on_frame: impl Fn(String) + 'static,
     on_closed: impl FnOnce() + 'static,
-) -> Result<Socket, String> {
-    let handlers = super::boot::handlers().ok_or("the web executor is not booted")?;
-    let mut ctx = RequestContext::open("", &None, ListenerReach::Loopback)
-        .map_err(|e| format!("operator session: {e}"))?;
+) -> Result<Socket, Refused> {
+    let handlers = super::boot::handlers().ok_or(Refused {
+        code: CLOSE_NOT_BOOTED,
+        reason: "the web executor is not booted".into(),
+    })?;
+    let mut ctx =
+        RequestContext::open(token, &None, ListenerReach::Loopback).map_err(|e| Refused {
+            code: e.close_code(),
+            reason: e.to_string(),
+        })?;
     let connection_id = uuid::Uuid::new_v4().to_string();
     // Live queries opened on this connection belong to it and end when it closes.
     ctx.connection_id = Some(connection_id.clone());

@@ -119,7 +119,45 @@ const cases = [
     if (types(a.frames).includes('perspective-added')) fail(`A got perspective-added: ${types(a.frames)}`);
     return `A: ${types(a.frames).join(',')}; B: ${types(b.frames).join(',')}`;
   }],
+  ['a token selects its session', async () => {
+    // The socket URL's `?token=` (where ApiClient puts it) selects the session, as on the native
+    // socket. An app granted only `agent` READ reads the agent's status, and is refused a call
+    // the operator makes: `agent.addTrustedAgents`. (The web executor registers no method under
+    // a bare operator guard; this one needs a capability the token lacks.)
+    const caps = [{ with: { domain: 'agent', pointers: ['*'] }, can: ['READ'] }];
+    const authInfo = { appName: 's10-app', appDesc: 's10', appDomain: 'test.ad4m.org', appUrl: 'https://s10.invalid', capabilities: caps };
+    const requestId = await ad4m.agent.requestCapability(authInfo);
+    const rand = await ad4m.agent.permitCapability(JSON.stringify({ requestId, auth: authInfo }));
+    const jwt = await ad4m.agent.generateJwt(requestId, rand);
+    const app = new Ad4mClient(URL_, jwt, { webSocketImpl: host.WorkerSocket });
+    const status = await app.agent.status();
+    if (!status.did?.startsWith('did:key:')) fail(`app status: ${JSON.stringify(status)}`);
+    const params = { agents: ['did:key:z6MkS10TrustedAgentForTheTokenTest'] };
+    const asApp = await rawCall(`ws://web-executor.invalid/api/v1/ws?token=${encodeURIComponent(jwt)}`, 'agent.addTrustedAgents', params);
+    if (asApp.error?.code !== 403) fail(`the app's addTrustedAgents: ${JSON.stringify(asApp).slice(0, 200)}`);
+    const asOperator = await rawCall('ws://web-executor.invalid/api/v1/ws', 'agent.addTrustedAgents', params);
+    if (asOperator.error) fail(`the operator was refused: ${JSON.stringify(asOperator.error)}`);
+    return `app read status, refused addTrustedAgents (403); operator not`;
+  }],
+  ['a token that opens no session is refused', async () => {
+    const socket = new host.WorkerSocket('ws://web-executor.invalid/api/v1/ws?token=not-a-jwt');
+    const close = await within(new Promise((resolve) => socket.addEventListener('close', resolve)), 'close');
+    if (close.code !== 1008) fail(`closed ${close.code} ${close.reason}`);
+    return `closed 1008 "${close.reason}"`;
+  }],
 ];
+
+/** One frame on a fresh WorkerSocket for `url`; resolves with its reply, then closes it. */
+async function rawCall(url, type, params = {}) {
+  const socket = new host.WorkerSocket(url);
+  await within(new Promise((resolve) => socket.addEventListener('open', resolve)), 'open');
+  const reply = new Promise((resolve) => socket.addEventListener('message', (ev) => {
+    const frame = JSON.parse(ev.data);
+    if (frame.id === 'raw') resolve(frame);
+  }));
+  socket.send(JSON.stringify({ id: 'raw', type, params }));
+  try { return await within(reply, `${type} reply`); } finally { socket.close(); }
+}
 
 let passed = 0;
 let setUpError = null;

@@ -1,15 +1,15 @@
 # Web executor transport
 
-A page talks to the [web executor](README.md) with `Ad4mClient` and a `WorkerSocket`. Each socket is one operator connection on `rpc_session::serve`, the same message loop as the native WebSocket. There is no HTTP upgrade.
+A page talks to the [web executor](README.md) with `Ad4mClient` and a `WorkerSocket`. Each socket is one connection on `rpc_session::serve`, for the token in its URL, the same message loop as the native WebSocket. There is no HTTP upgrade.
 
-**Why:** The TypeScript client already speaks the [RPC API](../../interfaces/rpc-api.md). `WorkerSocket` has the WebSocket methods that the client calls. The URL and the token are not used. The connection is the operator, as [boot](boot.md) opens it.
+**Why:** The TypeScript client already speaks the [RPC API](../../interfaces/rpc-api.md). `WorkerSocket` has the WebSocket methods that the client calls. The token in the URL selects the session, by the same call as on the native socket, so one auth rule holds on both transports. An empty token is the operator.
 
 **Parent:** [Web executor](README.md)
 
 <details><summary>How it works</summary>
 
 1. `startWebExecutor` starts a Worker and posts `{op: 'boot'}`. The Worker boots the core and posts `{op: 'ready'}`. A Worker that does not boot is stopped, and the start fails. Node uses `worker_threads` (`node.ts`, `node-worker.ts`). A browser page uses a module Worker (`browser.ts`, `browser-worker.ts`).
-2. The client is `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`. The socket stores the URL the client builds and does not send it to the core. `connect` opens `RequestContext::open` with an empty token and `ListenerReach::Loopback`, and a new `connection_id` (a UUID). The direct core `connect` export before `boot` fails with `the web executor is not booted`. The Worker queues incoming `connect` messages until successful boot.
+2. The client is `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`. The socket reads the `?token=` of the URL the client builds and sends it in `{op: 'connect', cid, token}`. `connect` opens `RequestContext::open(token, &None, ListenerReach::Loopback)`, as `api/auth.rs` does, and a new `connection_id` (a UUID). A token that opens no session gets the socket's open and then the close native sends: 1008, or 1013 for a locked wallet. The direct core `connect` export before `boot` throws `{code: 1011, reason: 'the web executor is not booted'}`. The Worker queues incoming `connect` messages until successful boot.
 3. The host's `cid` is one socket. Frames go in as `{op: 'send', cid, text}` and come back as `{op: 'frame', cid, text}` (a reply, a `pong` or an event). `{op: 'close', cid}` ends that connection. Closing a connection ends its live queries and cancels calls that are still opening one, and it cancels `user.loginWithKey`. The core drains the other calls. A closed `WorkerSocket` drops their replies. The socket opens and closes on a later task, so the client sets its handlers first.
 4. The message loop is the [RPC API](../../interfaces/rpc-api.md). This transport sends no WebSocket protocol ping. It does not close an idle connection.
 5. A panic aborts the Wasm module. The Worker posts `{op: 'dead', reason}`. Every open socket closes with code 1011 and that reason. A later socket closes the same way. When the host stops the Worker, sockets close with code 1001.
@@ -28,6 +28,6 @@ A page talks to the [web executor](README.md) with `Ad4mClient` and a `WorkerSoc
 - [web-executor/js/worker.ts](../../../../web-executor/js/worker.ts): `serveCore`, one core connection per `cid`.
 - [web-executor/js/node.ts](../../../../web-executor/js/node.ts), [node-worker.ts](../../../../web-executor/js/node-worker.ts): the Node host and its Worker.
 - [web-executor/js/browser.ts](../../../../web-executor/js/browser.ts), [browser-worker.ts](../../../../web-executor/js/browser-worker.ts): the browser host and its module Worker.
-- [tests/web-executor/client.test.mjs](../../../../tests/web-executor/client.test.mjs): `Ad4mClient` through a Worker, and two sockets with their own `events.watch` filters.
+- [tests/web-executor/client.test.mjs](../../../../tests/web-executor/client.test.mjs): `Ad4mClient` through a Worker, two sockets with their own `events.watch` filters, an app token refused a call the operator makes, and a bad token closed with 1008.
 
 </details>
