@@ -116,23 +116,25 @@ impl Store {
             ));
         }
         // A device writer copies the recovery key the stored record holds with the current
-        // master's attestation, attestation and all, or none when it holds none (or one a
-        // rotation made stale); only a master-signed write installs, replaces or drops it. So a
-        // device cannot put back a recovery key the master replaced, even with the old
-        // attestation.
+        // master's attestation, attestation and all, or none when the stored record names none;
+        // only a master-signed write installs, replaces or drops it. So a device cannot put
+        // back a recovery key the master replaced, even with the old attestation, nor drop one
+        // that waits for a new master's attestation after a rotation: until then no device
+        // write passes.
         if let Writer::Device(_) = writer {
-            let kept = match stored {
-                Some((_, text, _)) => {
-                    let before: SealedRecord = serde_json::from_str(&text)
-                        .map_err(|e| ApiError::internal(format!("stored record: {e}")))?;
-                    recovery_of(&before, chain)
-                }
+            let before = match stored {
+                Some((_, text, _)) => Some(
+                    serde_json::from_str::<SealedRecord>(&text)
+                        .map_err(|e| ApiError::internal(format!("stored record: {e}")))?,
+                ),
                 None => None,
             };
             let carried = (&record.recovery_key, &record.recovery_attestation);
-            let same = match &kept {
-                Some(k) => carried == (&Some(k.key.clone()), &Some(k.attestation.clone())),
-                None => record.recovery_key.is_none(),
+            let same = match before.as_ref().and_then(|b| recovery_of(b, chain)) {
+                Some(k) => carried == (&Some(k.key), &Some(k.attestation)),
+                None => {
+                    before.is_none_or(|b| b.recovery_key.is_none()) && record.recovery_key.is_none()
+                }
             };
             if !same {
                 return Err(ApiError::invalid(

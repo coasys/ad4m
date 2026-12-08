@@ -10,8 +10,10 @@
 //   language-language-store/  — address.txt and the language-language's
 //                               meta-<hash>.json / bundle-<hash>.js files
 //
-// The hash algorithm matches the executor's calculate_language_hash():
-//   SHA-256 → CIDv1 (raw codec 0x00) → multibase base58btc → "Qm" prefix
+// The hash algorithm matches the executor's legacy_content_hash()
+// (ad4m-legacy-hash-v0): SHA-256 → CIDv1 (codec 0x00) → multibase
+// base58btc → "Qm" prefix. Bootstrap languages keep their legacy
+// addresses; only newly published languages get CIDv1 (bafk…) addresses.
 
 import { createHash } from "node:crypto";
 import { readFileSync, mkdirSync, writeFileSync, existsSync } from "node:fs";

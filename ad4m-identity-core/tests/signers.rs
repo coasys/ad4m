@@ -1,11 +1,11 @@
-//! Who signs (format spec rules K10–K14): `add`, `revoke` and `scope` by the current master only;
+//! Who signs (format spec rules K10–K14): `add` and `revoke` by the current master only;
 //! `rotate` by the revealed key with the committed salt; master *n* fails after the rotation.
 #![cfg(feature = "build")]
 
 mod common;
 
 use ad4m_identity_core::build::{self, BuildError};
-use ad4m_identity_core::{BotScope, ChainError, Event, FoldError, KeyLife};
+use ad4m_identity_core::{ChainError, Event, FoldError, KeyLife};
 use common::*;
 
 #[cfg(target_arch = "wasm32")]
@@ -14,27 +14,18 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 /// A log at master m1 (one rotation) with a standing device d1 and a bot d2.
 fn rotated() -> Log {
     let mut log = Log::new();
-    log.add(bot(&["read"], 2_000_000_000));
+    log.add(KeyLife::Bot);
     log.rotate(&[], false);
     log
 }
 
-/// The three master-signed events after the head of `log`, unsigned.
+/// The two master-signed events after the head of `log`, unsigned.
 fn master_events(log: &Log) -> Vec<Event> {
     let id = log.chain.state().next_device_id();
     let n: u32 = id[1..].parse().unwrap();
     vec![
         build::add_unsigned(&log.chain, device(n, KeyLife::Standing), "o", "c").unwrap(),
         build::revoke_unsigned(&log.chain, &["d1".to_string()], None).unwrap(),
-        build::scope_unsigned(
-            &log.chain,
-            &"d2".to_string(),
-            &BotScope {
-                can: vec!["write".into()],
-                expires: 2_100_000_000,
-            },
-        )
-        .unwrap(),
     ]
 }
 
@@ -151,7 +142,7 @@ fn master_n_fails_from_the_rotation_on() {
 }
 
 #[test]
-fn rotate_with_revoke_ends_those_keys() {
+fn rotate_with_unlink_ends_those_keys() {
     let mut log = Log::incept(vec![
         device(1, KeyLife::Standing),
         device(2, KeyLife::Standing),
@@ -161,7 +152,10 @@ fn rotate_with_revoke_ends_those_keys() {
     assert!(!state.key_valid_at("d1", 1));
     assert!(state.key_valid_at("d1", 0));
     assert!(state.key_valid_at("d2", 1));
-    // A master id is not a device key a rotate may revoke.
+    // The key is unlinked at the rotate, not revoked.
+    assert_eq!(state.keys["d1"].unlinked, Some(1));
+    assert_eq!(state.keys["d1"].revoked, None);
+    // A master id is not a device key a rotate may unlink.
     let mut bad = build::rotate_unsigned(
         &log.chain,
         &mk(&master(2)),
