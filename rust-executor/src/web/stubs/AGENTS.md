@@ -7,7 +7,7 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 
 | File | Real (native file by `#[path]`) | Stubbed |
 |---|---|---|
-| `languages/` | `capability`, `error`, `literal`, `byte_array` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
+| `languages/` | `capability`, `error`, `literal`, `byte_array` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; `expression_create` / `get_expression` answer for `literal`, see the rule exception; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
 | `ai_service.rs` | — | `AIService` (never there), config AI keys as opaque JSON, `CreditGate`, `ProgressEvent`, `Backend`, three pure helpers |
 | `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
 | `identity.rs` | `types`, `verdict`; `check_signed*` verify for real (see below) | `service()` always 503, no `did:scid`, no anchor, no key map |
@@ -26,8 +26,22 @@ Rules:
   `LanguageError::RuntimeError`. Identity returns a `WsRpcError` with that text. A caller
   cannot downcast those to `NotAvailable`. `not_available()` is the `anyhow::Error` that
   holds one.
-  Exception: `identity::check_signed*` do real work (they verify the signature) and so
-  return verdicts, not an "absent" answer.
+  Exceptions — work the native path does in pure Rust, without the runtime being
+  stubbed, so an "absent" answer would invent behaviour native never had:
+  - `identity::check_signed*` do real work (they verify the signature) and so
+    return verdicts, not an "absent" answer.
+  - `LanguageController::expression_create` and `get_expression` for the literal
+    language: `literal` is a URL codec, not a language runtime, and the signature
+    is `crate::agent`'s (ring 2). The signed envelope is the stored value itself —
+    a model property with `resolveLanguage:"literal"` has no other form to store,
+    so a refusal breaks `resolve_property_value` outright. The stub shares
+    `literal::literal_create_signed_expression` and `literal_decode` with native
+    rather than copying or refusing them. `get_expression` also re-verifies the
+    decoded envelope on every read, as native `verify_expression_proof` does,
+    through `check_signed_own` — the stub's one check under which a signature
+    counts without a key map — and overwrites `proof.valid` / `proof.invalid`,
+    so a marker the URL carried never survives. Every other language address is
+    refused.
 
 ## Link verdicts on wasm32 (`identity.rs`)
 

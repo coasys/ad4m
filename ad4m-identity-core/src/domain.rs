@@ -84,12 +84,6 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
-        name: "coasys:pause",
-        signs: "bot pause records",
-        owner: "device linking",
-        scheme: Scheme::DomainField,
-    },
-    Domain {
         name: "coasys:inbox",
         signs: "device inbox messages",
         owner: "device linking",
@@ -120,6 +114,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
+        name: "coasys:holder-fact",
+        signs: "a device's own word on whether it keeps the master key, in the private record",
+        owner: "device linking",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
         name: "coasys:session",
         signs: "key statements for a login on an executor, and the executor's sign-in to the hosting index",
         owner: "executor hosting",
@@ -135,12 +135,6 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         name: "coasys:room-key",
         signs: "the server link language's signature over its X25519 public key",
         owner: "server link language",
-        scheme: Scheme::DomainField,
-    },
-    Domain {
-        name: "coasys:bot-grant",
-        signs: "a bot grant, signed by the owner's current master key",
-        owner: "executor hosting",
         scheme: Scheme::DomainField,
     },
 ];
