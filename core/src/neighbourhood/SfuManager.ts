@@ -399,6 +399,8 @@ export class SfuManager {
      *  and a third wait would only lengthen a dead call. */
     private resumeTimeouts = 0
     private static readonly MAX_RESUME_RETRIES = 1
+    /** Backoff before each retry of a post-join reconcile whose resume failed. */
+    private static readonly RECONCILE_RETRY_DELAYS_MS = [500, 1500, 4000]
     /** The last answer this connection produced for a server offer. The
      *  executor's pending offer is the one source of what is still owed:
      *  a socket fault on the send keeps nothing more, since the executor
@@ -430,6 +432,14 @@ export class SfuManager {
      *  revisions across all its rooms, and a restarted executor counts
      *  from 1 again. */
     private rosterRevision = 0
+    /** Whether the join reply of the current connection has been applied. */
+    private joinLanded = false
+    /** A roster held for the join applied only additively: the next `sfu.callResume`
+     *  reply's roster applies as complete even at the same revision, so a departure
+     *  during the join takes effect without waiting for another roster event. */
+    private reconcileAfterJoin = false
+    /** Retries of the post-join reconcile spent so far. */
+    private reconcileRetries = 0
     /** The receive-stall watchdog's poll, while a connection is the call's: see `watchReceiving`.
      *  The one timer of the call layer's media judgement: RTP statistics raise no event, so they
      *  are read at an interval. */
@@ -861,6 +871,10 @@ export class SfuManager {
             }),
             false,
         )
+        this.joinLanded = true
+        console.debug(
+            `SFU roster: join mapping applied, held revision ${this.rosterRevision}, ids [${session.streamMapping.join(",")}]`,
+        )
 
         // Flush buffered trickle ICE candidates
         joinComplete = true
@@ -1149,6 +1163,9 @@ export class SfuManager {
         this.offerQueue = Promise.resolve()
         this.listedAtRevision = 0
         this.rosterRevision = 0
+        this.joinLanded = false
+        this.reconcileAfterJoin = false
+        this.reconcileRetries = 0
         // Per-session offer state: offer ids name one session's offers,
         // so this session decides on its own ids afresh, and the old
         // session's last answer is not this one's to send.
@@ -1175,12 +1192,31 @@ export class SfuManager {
         )
         this.rosterUnsubscribe = this.neighbourhood.subscribeSfuRoomRoster((roster) => {
             if (!ours(roster) || this.state.peerConnection !== pc) return
-            if (roster.revision <= this.rosterRevision) return
+            if (roster.revision <= this.rosterRevision) {
+                this.traceRoster("stale", roster)
+                return
+            }
             this.rosterRevision = roster.revision
+            // The join reply's mapping carries no revision, so a roster received
+            // before it settles cannot be ordered against it: it may predate a
+            // session the mapping names (#2109 job 114487). Only the newest such
+            // roster applies, and it only adds; the next roster removes for real.
+            const beforeJoin = !this.joinLanded
+            this.traceRoster(beforeJoin ? "held" : "apply", roster)
             void joined.then(() => {
                 if (this.state.peerConnection !== pc) return
-                this.applyRoster(roster.participants, true)
+                if (beforeJoin && roster.revision !== this.rosterRevision) return
+                this.applyRoster(roster.participants, !beforeJoin)
+                if (!beforeJoin) this.reconcileAfterJoin = false
                 this.noticeRoster(pc, roster.participants, roster.revision)
+                // The held roster could not remove anyone: ask the executor for the
+                // current roster once, and apply that as complete (Lal on #2156).
+                if (beforeJoin && this.rosterRevision === roster.revision) {
+                    this.reconcileAfterJoin = true
+                    this.reconcileRetries = 0
+                    // A roster without this session has already asked.
+                    if (this.resumeInFlight !== pc) this.resume(pc)
+                }
             })
         })
         // A notice can name the id the join in flight is about to return.
@@ -1433,6 +1469,7 @@ export class SfuManager {
             }
             if (isSocketFault(err)) {
                 console.warn("SFU: resuming the session failed with the socket; the next reconnect asks again:", err)
+                this.retryReconcile(pc, participantId)
                 return
             }
             if (err instanceof RpcError && err.status === 403) {
@@ -1449,6 +1486,7 @@ export class SfuManager {
                 return
             }
             console.warn("SFU: resuming the session failed; keeping the call:", err)
+            this.retryReconcile(pc, participantId)
             return
         }
         const result = reply.result
@@ -1464,7 +1502,12 @@ export class SfuManager {
             void this.reconnect()
             return
         }
-        if (result.roster && result.roster.revision > this.rosterRevision) {
+        const reconcile = this.reconcileAfterJoin
+        this.reconcileAfterJoin = false
+        if (
+            result.roster &&
+            (result.roster.revision > this.rosterRevision || (reconcile && result.roster.revision === this.rosterRevision))
+        ) {
             this.rosterRevision = result.roster.revision
             this.applyRoster(result.roster.participants, true)
             // The reply says the session is listed, whatever the roster it carries shows.
@@ -1502,6 +1545,31 @@ export class SfuManager {
     }
 
     /**
+     * The post-join reconcile's resume failed and the flag is still set: ask
+     * again a bounded number of times with backoff. Stops on success, a newer
+     * roster (clears the flag), leave/destroy or a replaced connection or
+     * session (owner fence). After the last failure the state stays as it is.
+     */
+    private retryReconcile(pc: RTCPeerConnection, participantId: string): void {
+        if (!this.reconcileAfterJoin) return
+        const delay = SfuManager.RECONCILE_RETRY_DELAYS_MS[this.reconcileRetries]
+        if (delay === undefined) {
+            console.warn("SFU: the post-join reconcile kept failing; giving up, the roster stays as applied")
+            return
+        }
+        this.reconcileRetries++
+        setTimeout(() => {
+            if (!this.reconcileAfterJoin) return
+            if (this.state.peerConnection !== pc || this.state.participantId !== participantId) return
+            // An equivalent ask is already out: it settles the reconcile, or
+            // on failure schedules the next retry itself. Never queue a
+            // follow-up (`resumeAgain`) for the timer.
+            if (this.resumeInFlight === pc) return
+            this.resume(pc)
+        }, delay)
+    }
+
+    /**
      * Make the participants match `sessions`, the room's roster: everyone new
      * joins, and — when `complete`, as the roster event is — everyone
      * missing leaves. The join's own roster can lag the room, so it only adds.
@@ -1524,6 +1592,15 @@ export class SfuManager {
             }
             this.emit("participant-left", participant)
         }
+    }
+
+    /** Debug trace of every roster received, so CI artifacts show revisions and sessions. */
+    private traceRoster(verdict: "stale" | "held" | "apply", roster: SfuRoomRoster): void {
+        console.debug(
+            `SFU roster ${verdict}: revision ${roster.revision} (applied ${this.rosterRevision}), ids [${roster.participants
+                .map((p) => p.participantId)
+                .join(",")}]`,
+        )
     }
 
     /** The participant for session `participantId` of `did`, joining them to the call if they are new. */
