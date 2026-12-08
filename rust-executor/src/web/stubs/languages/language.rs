@@ -77,9 +77,12 @@ impl Language {
     /// `None`: without `Capability::PerspectiveMissing` no remote is known.
     pub async fn missing(
         &mut self,
-        _links: &[LinkExpression],
+        links: &[LinkExpression],
     ) -> Result<Option<Vec<LinkExpression>>, AnyError> {
-        Ok(None)
+        if !self.has(Capability::PerspectiveMissing) {
+            return Ok(None);
+        }
+        crate::language_host::language::missing(&self.address, links).await
     }
 
     pub async fn others(&mut self) -> Result<Vec<String>, AnyError> {

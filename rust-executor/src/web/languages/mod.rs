@@ -258,11 +258,11 @@ pub fn register_language_with_deadline(
 }
 
 /// The capabilities the JS host's dispatch table serves
-/// (web-executor/js/language-host.ts `EXPORTS`): the 14 flat exports it can
+/// (web-executor/js/language-host.ts `EXPORTS`): the 15 flat exports it can
 /// actually call. `handleHolochainSignal` and the identity/token exports are
 /// real capabilities but the web host has no dispatch case for them;
 /// registering them would claim a capability that can never be invoked.
-const DISPATCHED: [Capability; 14] = [
+const DISPATCHED: [Capability; 15] = [
     Capability::ExpressionGet,
     Capability::ExpressionCreate,
     Capability::LanguageGetSource,
@@ -270,6 +270,7 @@ const DISPATCHED: [Capability; 14] = [
     Capability::PerspectiveSync,
     Capability::PerspectiveRender,
     Capability::PerspectiveCurrentRevision,
+    Capability::PerspectiveMissing,
     Capability::PerspectiveQuery,
     Capability::PeersLocal,
     Capability::PeersRemote,
@@ -613,6 +614,16 @@ pub fn host_agent_signing_key_id() -> Result<String, String> {
 /// commits carry the link expressions the executor already signed.
 pub fn host_agent_sign_string_hex(payload: String) -> Result<String, String> {
     crate::agent::sign_string_hex(payload).map_err(|e| e.to_string())
+}
+
+/// `agentSign`: a raw ed25519 signature over `payload` exactly as the
+/// `agent_sign` op answers it (js_core/agent_extension.rs) — no message
+/// hashing, that is the caller's. The agent languages sign their
+/// expression proofs through it; as the other `host_agent_*` fns it acts
+/// as the main agent, the only agent the web executor holds.
+pub fn host_agent_sign(payload: &[u8]) -> Result<Vec<u8>, String> {
+    crate::agent::sign_for_context(payload, &crate::agent::AgentContext::main_agent())
+        .map_err(|e| e.to_string())
 }
 
 /// `agentOpenSealed`: opens a `SealedBox` (agent/sealed_box.rs: x25519 +

@@ -117,7 +117,7 @@ const cases = [
     });
     try {
       const nhAddr = mainnetSeed.neighbourhoodLanguage;
-      if (!nhAddr || !nhAddr.startsWith('Qm')) fail(`mainnet_seed.json has no neighbourhoodLanguage: ${nhAddr}`);
+      if (!nhAddr || !(nhAddr.startsWith('Qm') || nhAddr.startsWith('bafk'))) fail(`mainnet_seed.json has no neighbourhoodLanguage: ${nhAddr}`);
       return `NH address from seed: ${nhAddr.slice(0, 20)}…`;
     } finally {
       await h.terminate();
@@ -136,7 +136,8 @@ if (withNetwork) {
     try {
       const { Ad4mClient: Cl } = await import(path.join(root, 'core/lib/index.js'));
       const ad4m = new Cl('http://web-executor.invalid', '', { webSocketImpl: h.WorkerSocket });
-      // agent.generate blocks until ALL system languages are installed.
+      // agent.generate answers once the agent is ready; the system languages
+      // install in the background on their own per-language futures.
       const generated = await ad4m.agent.generate('seed-boot-net-pass');
       if (!generated?.did?.startsWith('did:key:')) fail(`did: ${JSON.stringify(generated)}`);
       // runtime.linkLanguageTemplates requires agent auth and reads the LL for each address.
@@ -171,4 +172,4 @@ for (const [label, fn] of cases) {
   }
 }
 console.log(`\n${pass} passed, ${failed} failed`);
-if (failed) process.exit(1);
+process.exit(failed ? 1 : 0);

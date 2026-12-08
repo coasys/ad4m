@@ -107,8 +107,8 @@ export interface JsonObject {
 // Shared by the store, the executor and the agent language. Events travel
 // as opaque JSON objects: the store and the executor read them with the
 // identity core, the agent language never does. Hashes, key ids and
-// multikeys are strings; a bot scope is plain JSON. Optional fields are
-// `null` when absent, as the Rust types serialise them.
+// multikeys are strings. Optional fields are `null` when absent, as the
+// Rust types serialise them.
 
 /** The store's signature over a log's head (`coasys:head`). */
 export interface SignedHead {
@@ -121,21 +121,6 @@ export interface SignedHead {
     sig: string;
 }
 
-/** A bot key's pause record: the bot's owner stops the bot without revoking its key. */
-export interface PauseRecord {
-    scid: string;
-    /** A bot key. */
-    keyId: string;
-    paused: boolean;
-    version: number;
-    /** A non-bot device key of the owner, at the head. */
-    by: SignedBy;
-    /** `coasys:pause`. */
-    sig: string;
-    /** Set by the store, outside the signature. */
-    storedAt: number;
-}
-
 /** `GET /v1/logs/{scid}?from=`. */
 export interface LogPage {
     events: JsonObject[];
@@ -144,7 +129,6 @@ export interface LogPage {
     head: SignedHead;
     note: VouchNote | null;
     vouched: boolean;
-    pauses: PauseRecord[];
 }
 
 /** A proof of work on a new log with no note (section 14, host admission policy, of `docs-src/identity/did-scid-coasys-1.md`). */
@@ -175,16 +159,15 @@ export interface KeyIndexEntry {
     /** "d3". */
     keyId: string;
     added: number;
-    /** Seq of the revoke or rotate that ended it. */
+    /**
+     * Seq of the revoke that ended it, the rotate that replaced it (a master key), or the event
+     * that ended the log. `null` for a key that was only unlinked.
+     */
     revoked: number | null;
     /** Seq of the unlink that stopped it signing anything new. */
     unlinked?: number | null;
-    /** The bot scope in force at the head. */
-    bot: JsonObject | null;
-    /** The bot scope's expiry; null for a standing key or a master (only a bot key expires). */
-    expires: number | null;
-    /** A bot key under a pause record in force; false for every other key. */
-    paused: boolean;
+    /** The key carries the bot mark. */
+    bot: boolean;
     /** The position the answer describes. */
     head: SignedHead;
 }
@@ -255,7 +238,7 @@ export interface VouchNote {
     sig: string;
 }
 
-/** The position of the master key that signed an offer or a pause record. */
+/** The position of the master key that signed an offer. */
 export interface SignedBy {
     keyId: string;
     kelSeq: number;
@@ -276,8 +259,6 @@ export interface Offer {
     expires: number;
     /** A bound offer: only this signing key may claim. Absent on an unbound offer. */
     deviceKey?: string;
-    /** A bot offer's scope. Absent on any other offer. */
-    bot?: JsonObject;
 }
 
 /** `coasys:offer` over {offer, by}, by the current master key. */

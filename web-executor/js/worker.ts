@@ -8,7 +8,7 @@
 // trapped), the Worker posts `dead` with the panic's message, so the host closes every socket
 // with that reason, and it answers any later `connect` the same way.
 
-import { closeReason, CLOSE_DEAD, type FromWorker, type ToWorker } from './protocol.ts'
+import { closeReason, CLOSE_DEAD, type BootProgress, type FromWorker, type ToWorker } from './protocol.ts'
 import { createLanguageHost, testLanguageFixture, TEST_FIXTURE_LANGUAGE } from './language-host.ts'
 import { localLanguageCalls, loadFetchedLanguage } from './local-language.ts'
 import type { FileStore } from './file-store.ts'
@@ -31,12 +31,14 @@ export interface WebExecutorCore {
   register_language_loader(
     call: (address: string, source: string, settingsJson: string) => Promise<unknown>,
   ): void
+  register_boot_progress(call: (progressJson: string) => void): void
   registerLanguage(address: string, exports: string[], name?: string): void
   isLanguageRegistered(address: string): boolean
   unregisterLanguage(address: string): void
   host_agent_did(): string
   host_agent_signing_key_id(): string
   host_agent_sign_string_hex(payload: string): string
+  host_agent_sign(payload: Uint8Array): Uint8Array
   host_agent_create_signed_expression(dataJson: string): string
   host_agent_open_sealed(sealedJson: string): string
   host_hash(data: string): string
@@ -166,6 +168,10 @@ export function serveCore(
     }
   }
 
+  // Declared before port.listen: the browser entry's listen replays the queued
+  // 'boot' message synchronously, so bootWith can run inside the listen call.
+  const progress = (update: BootProgress) => port.post({ op: 'progress', progress: update })
+
   port.listen((message) => {
     if (message.op === 'boot') {
       if (booted || booting) return
@@ -179,18 +185,21 @@ export function serveCore(
 
   async function bootWith(message: Extract<ToWorker, { op: 'boot' }>) {
     try {
+      progress({ phase: 'files' })
       const store = files ? await files() : null
       if (store) await core.restore_files(store)
       // Phase A2: where the database lives (OPFS, IndexedDB, a snapshot in the file store,
       // else memory), chosen after the files are back (the snapshot is one) and before boot.
       // No file store means the page asked for memory: the database stays there too (the
       // core's default, so the boot stays synchronous).
+      progress({ phase: 'storage' })
       if (store) await core.open_storage(true)
     } catch (error) {
       die(`web executor files did not load: ${String((error as Error)?.message ?? error)}`)
       return
     }
     try {
+      progress({ phase: 'boot' })
       core.boot(message.config, message.logLevel)
       // The language host channel: typed language/export/args calls served
       // one at a time. The fixture language exists only when the boot asks
@@ -205,6 +214,11 @@ export function serveCore(
       // author). local-language.ts imports it beside the host.
       core.register_language_loader((address, source, settingsJson) =>
         loadFetchedLanguage(core, languageHost, address, source, settingsJson),
+      )
+      // The install path's progress updates, relayed as {op:'progress'} — the
+      // same payload the `boot-progress` RPC event carries.
+      core.register_boot_progress((progressJson) =>
+        progress(JSON.parse(progressJson) as BootProgress),
       )
       // The worker ops the page calls (`localLanguage.load`, `linkLanguage.attach`):
       // local-language.ts answers them through the language host and the core.
@@ -239,6 +253,7 @@ export function serveCore(
     }
     booted = true
     port.post({ op: 'ready' })
+    progress({ phase: 'ready' })
     for (const queued of waiting.splice(0)) handle(queued)
   }
 

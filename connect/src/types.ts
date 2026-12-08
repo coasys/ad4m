@@ -37,19 +37,29 @@ export type Ad4mConnectOptions = {
 export type WebExecutorOptions = {
   /**
    * Where worker.js, web_executor_bg.wasm, brotli_wasm_bg.wasm and ad4m-host-shim.mjs are
-   * served. Relative URLs resolve against `document.baseURI`. Default `ad4m-web-executor/`.
-   * Must be on the page's origin: the Worker is a module Worker, which is always same-origin.
+   * served, as a directory of them. Unset, Connect resolves them itself from the
+   * `@coasys/ad4m-executor` package matching its build. Relative URLs resolve against
+   * `document.baseURI`. Same-origin files load as they are: the app's own deploy decides
+   * what runs. Cross-origin works too: the page fetches every file (the origin must send
+   * `Access-Control-Allow-Origin` for this page), checks each against `integrity` or this
+   * build's baked digests, and runs them from blob: URLs.
    */
   assetBaseUrl?: string | URL;
   /**
-   * One name identifies the executor on this origin and derives all four resources:
-   * the Web Lock, the BroadcastChannel, the IndexedDB file store and the OPFS database
-   * (default `ad4m-web`). Every tab of an app must pass the same name.
+   * The `sha512-<base64>` digest of each file of a cross-origin `assetBaseUrl` (worker.js,
+   * web_executor_bg.wasm, brotli_wasm_bg.wasm, ad4m-host-shim.mjs, mainnet_seed.json), as
+   * `digests.json` beside them lists. Unset, the digests baked into this Connect build are
+   * used; a build without them refuses a cross-origin or package source.
+   */
+  integrity?: Record<string, string>;
+  /**
+   * The executor's one name on this origin (default `ad4m-web`): its Web Lock, BroadcastChannel,
+   * IndexedDB file store and OPFS database all derive from it. Two names, two executors.
    */
   name?: string;
   /**
-   * Back-compat alias for `name`. A string value must equal `name`; pass only `name` in new
-   * code. `null` selects memory-only mode (no OPFS, no IndexedDB).
+   * Back-compat alias for `name`; must equal `name` when both are given. `null` selects
+   * memory-only mode (no OPFS, no IndexedDB).
    */
   files?: string | null;
   /** The core's log level in the Worker. */

@@ -1,4 +1,4 @@
-const { webExecutorPlugin } = require("./webExecutorPlugin");
+const { webExecutorPlugin, executorDefines } = require("./webExecutorPlugin");
 const { default: litPlugin } = require("esbuild-plugin-lit");
 const esbuild = require("esbuild");
 
@@ -14,5 +14,6 @@ esbuild
     outfile: "dist/web.js",
     watch: process.env.NODE_ENV === "dev" ? true : false,
     plugins: [litPlugin(), webExecutorPlugin()],
+    define: executorDefines(),
   })
   .catch(() => process.exit(1));

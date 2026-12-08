@@ -1,4 +1,4 @@
-import { isEmbedded, setLocal, getLocal, removeLocal, checkConnection, wsUrlToHttpBase, adoptStoredSession } from './utils';
+import { isEmbedded, setLocal, getLocal, removeLocal, checkConnection, wsUrlToHttpBase, adoptStoredSession, capabilitiesFromToken, holdsOperatorCredential, ALL_CAPABILITIES, type GrantedCapability } from './utils';
 import { PostMessageWebSocket } from './PostMessageWebSocket';
 import { makePostMessageFetch } from './PostMessageFetch';
 import { Ad4mClient, VerificationRequestResult } from "@coasys/ad4m";
@@ -100,6 +100,8 @@ export default class Ad4mConnect extends EventTarget {
 
   /** The in-tab executor, once "Run ADAM in this browser" started it. */
   browserTab?: BrowserTab;
+  /** Its latest boot-progress update, for the "Starting ADAM" view and apps that ask. */
+  browserProgress: import('./browserExecutor').BrowserProgress | null = null;
   /** Its agent: `initialized` false means the user must create one first. */
   browserAgent: { initialized: boolean; did?: string } | null = null;
   /** Set when the new in-tab agent could not be written to the browser's storage. */
@@ -110,6 +112,26 @@ export default class Ad4mConnect extends EventTarget {
   /** The user's stored choice: `browser` reconnects to the in-tab executor on load. */
   get mode(): 'browser' | 'node' {
     return readMode() === BROWSER_MODE ? 'browser' : 'node';
+  }
+
+  /**
+   * What the executor granted this session, for what to offer — the executor decides what is
+   * allowed on every call, from the same grant. The in-tab executor's Worker socket is the
+   * operator — it holds everything and no token says so — so `ALL_CAPABILITIES` answers there.
+   * For a node it is the grant inside the stored token, and `null` when that is not readable:
+   * unknown, to be read as "could be anything", never as "nothing".
+   */
+  get capabilities(): GrantedCapability[] | null {
+    return this.browserTab || this.mode === 'browser' ? ALL_CAPABILITIES : capabilitiesFromToken(this.token);
+  }
+
+  /**
+   * Whether this session is the executor's operator — it holds the calls a grant never gets
+   * (minting capability tokens, installing AI), whatever its capabilities say. Always true for
+   * the in-tab executor; for a node, when no grant JWT names the session.
+   */
+  get operator(): boolean {
+    return this.browserTab || this.mode === 'browser' ? true : holdsOperatorCredential(this.token);
   }
 
   private embeddedResolve?: (client: Ad4mClient) => void;
@@ -458,6 +480,13 @@ export default class Ad4mConnect extends EventTarget {
       removeLocal('ad4m-token');
       this.adoptClient(new Ad4mClient(window.location.origin, '', { webSocketImpl: tab.WorkerSocket }));
       this.browserBootFailed = this.watchBrowserBoot(tab);
+      // Boot progress: the Worker's own messages on this tab, or the leader's relayed ones.
+      this.browserProgress = tab.progress ?? null;
+      tab.onProgress = (update) => {
+        if (this.browserTab !== tab) return;
+        this.browserProgress = update;
+        this.dispatchEvent(new CustomEvent('browserprogress', { detail: update }));
+      };
       tab.onRoleChange = (role) => {
         if (this.browserTab !== tab) return;
         this.dispatchEvent(new CustomEvent('browserrolechange', { detail: role }));
@@ -557,10 +586,12 @@ export default class Ad4mConnect extends EventTarget {
   /** Stop this tab's part of the in-tab executor; the stored choice stays. */
   private leaveBrowserTab(): void {
     this.browserAgent = null;
+    this.browserProgress = null;
     this.releaseBrowserStatus?.();
     this.releaseBrowserStatus = undefined;
     if (!this.browserTab) return;
     this.browserTab.onRoleChange = null;
+    this.browserTab.onProgress = null;
     if (this.ad4mClient) {
       this.ad4mClient.close?.();
       this.ad4mClient = undefined;

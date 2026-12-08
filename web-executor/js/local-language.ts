@@ -12,6 +12,10 @@
 
 import type { WebExecutorCore } from './worker.ts'
 import type { LanguageHost, HostedLanguage } from './language-host.ts'
+import { currentWorkerAssets } from './worker-assets.ts'
+// Before any bundle evaluates: the globals its module-level code expects
+// (Buffer, the DOM stubs) — language-globals.ts.
+import './language-globals.ts'
 
 /** What the page is given to load one local language. */
 export interface LocalLanguageSpec {
@@ -130,6 +134,7 @@ function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
         agentDid: () => core.host_agent_did(),
         agentSigningKeyId: () => core.host_agent_signing_key_id(),
         agentSignStringHex: (payload: string) => core.host_agent_sign_string_hex(payload),
+        agentSign: (payload: Uint8Array) => core.host_agent_sign(payload),
         agentCreateSignedExpression: (data: unknown) =>
             JSON.parse(core.host_agent_create_signed_expression(JSON.stringify(data))),
         agentOpenSealed: (sealed: unknown) =>
@@ -262,7 +267,8 @@ async function importSource(source: string): Promise<unknown> {
  * here is already trusted to be the language `address` names. The bundle
  * imports `ad4m:host` as a bare specifier; the rewrite points it at
  * `ad4m-host-shim.mjs?key=<address>` — the query keys the host lookup and
- * makes each address's shim its own cached module. `settingsJson` is the
+ * makes each address's shim its own cached module — or, in a blob Worker,
+ * at a blob of the shim made for the address (`worker-assets.ts`). `settingsJson` is the
  * install meta's settings, `"{}"` when it names none.
  */
 export async function loadFetchedLanguage(
@@ -272,6 +278,13 @@ export async function loadFetchedLanguage(
     source: string,
     settingsJson: string,
 ): Promise<void> {
+    // Before the checks below, so nothing awaits between them and `hosts().set`.
+    // Beside the script, `?key=` keys it; in a blob Worker (no base) it is a blob of its own
+    // per address with the key in its source (worker-assets.ts).
+    const shimUrl = await currentWorkerAssets().hostShimUrl(
+        address,
+        () => new URL('./ad4m-host-shim.mjs', import.meta.url),
+    )
     if (hosts().has(address)) {
         throw new Error(`a language is already loaded under "${address}"`)
     }
@@ -281,22 +294,24 @@ export async function loadFetchedLanguage(
                 `a reload would reuse its cached module — reload the Worker instead`,
         )
     }
-    const shimUrl = new URL('./ad4m-host-shim.mjs', import.meta.url)
-    shimUrl.searchParams.set('key', address)
     const attempt = (fetchedAttempts.get(address) ?? 0) + 1
     fetchedAttempts.set(address, attempt)
     // The attempt marker makes every install's specifier distinct: the
     // ESM cache keys on it, so the retry a failed install gets from the
     // Rust side runs a fresh module instead of the cached failed one.
     const rewritten =
-        source.replace(HOST_SPECIFIER, JSON.stringify(shimUrl.href)) +
+        source.replace(HOST_SPECIFIER, JSON.stringify(shimUrl)) +
         `\n// ad4m install attempt ${attempt}`
     hosts().set(address, makeHost(core, address, settingsJson))
     try {
         const module = (await importSource(rewritten)) as LanguageModule & HostedLanguage
         // Registering before `init` runs is what makes a diff emitted
-        // during `init` routable.
+        // during `init` routable. A loop step between the import and `init`
+        // keeps an install's synchronous stretches off the worker's message
+        // loop for longer than one task — queued RPC frames and the other
+        // installs' steps run in between.
         languageHost.register(address, module)
+        await new Promise((resolve) => setTimeout(resolve, 0))
         try {
             await module.init?.()
         } catch (error) {

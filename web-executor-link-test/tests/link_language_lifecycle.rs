@@ -29,11 +29,17 @@ use wasm_bindgen_test::wasm_bindgen_test;
 /// Two rooms, one language address each.
 const ROOM_A: &str = "QmWebLifecycleRoomA";
 const ROOM_B: &str = "QmWebLifecycleRoomB";
+/// A room that also says which links it lacks (`perspectiveSyncMissing`).
+const ROOM_MISSING: &str = "QmWebLifecycleRoomMissing";
 
 thread_local! {
     /// The `perspectiveCommit` diffs each registered language got, by its
     /// address: what a room received, in these tests.
     static COMMITS: RefCell<HashMap<String, Vec<PerspectiveDiff>>> =
+        RefCell::new(HashMap::new());
+    /// The first link of each `perspectiveSyncMissing` ask, by language: what
+    /// the missing test host names as the one it lacks.
+    static MISSING_FIRST: RefCell<HashMap<String, Vec<String>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -70,6 +76,26 @@ async fn serve(language: &str, export: &str, args_json: &str) -> Result<String, 
         // The remote holds nothing: the publish push commits straight to the
         // language.
         "perspectiveSyncRender" => Ok(json!({ "links": [] }).to_string()),
+        // Only the first link of the asked set is missing remotely, so the
+        // fallback pass commits that one and no more.
+        "perspectiveSyncMissing" => {
+            let args: Vec<JsonValue> =
+                serde_json::from_str(args_json).map_err(|e| format!("missing args: {e}"))?;
+            let links: Vec<JsonValue> =
+                serde_json::from_value(args.into_iter().next().unwrap_or_default())
+                    .map_err(|e| format!("missing links: {e}"))?;
+            if let Some(first) = links.first() {
+                MISSING_FIRST.with(|asked| {
+                    asked
+                        .borrow_mut()
+                        .entry(language.to_string())
+                        .or_default()
+                        .push(first["data"]["target"].as_str().unwrap_or("").to_string());
+                });
+            }
+            let lacking: Vec<JsonValue> = links.into_iter().take(1).collect();
+            Ok(json!(lacking).to_string())
+        }
         other => Err(format!("the test host has no export {other}")),
     }
 }
@@ -125,6 +151,13 @@ fn init_state() {
             HashSet::from([Capability::PerspectiveCommit, Capability::PerspectiveRender]),
         );
     }
+    host::register_language(
+        ROOM_MISSING,
+        HashSet::from([
+            Capability::PerspectiveCommit,
+            Capability::PerspectiveMissing,
+        ]),
+    );
 }
 
 /// Poll `check` until it returns `Some`, up to `timeout`. The loops this
@@ -326,5 +359,59 @@ async fn a_uuid_that_had_a_language_keeps_it_after_teardown() {
         perspective.persisted.load().state,
         PerspectiveState::Private,
         "the no-op attach gave the re-created perspective a neighbourhood",
+    );
+}
+
+/// The fallback pass asks a language with `perspectiveSyncMissing` which of
+/// the shared links it lacks, and commits only those — the link the test host
+/// names (the first it is asked about), never the whole set a `render()`-less
+/// language would look missing.
+#[wasm_bindgen_test]
+async fn the_fallback_pass_commits_only_the_links_the_language_lacks() {
+    init_state();
+    let mut perspective = new_perspective("lifecycle-missing").await;
+
+    boot::attach_link_language(&perspective.uuid, ROOM_MISSING, false)
+        .await
+        .expect("attach the missing room");
+    attached(&perspective).await;
+    for target in [
+        "test://lifecycle/missing-a",
+        "test://lifecycle/missing-b",
+        "test://lifecycle/missing-c",
+    ] {
+        link_reaches(&mut perspective, ROOM_MISSING, target).await;
+    }
+    let commits_before = commits_for(ROOM_MISSING).len();
+
+    assert!(
+        perspective.ensure_public_links_are_shared().await,
+        "the fallback pass failed"
+    );
+
+    let new_commits = &commits_for(ROOM_MISSING)[commits_before..];
+    assert_eq!(new_commits.len(), 1, "the pass committed {new_commits:?}");
+    assert_eq!(
+        new_commits[0].additions.len(),
+        1,
+        "the pass committed more than the one missing link: {:?}",
+        new_commits[0]
+    );
+    let asked = MISSING_FIRST.with(|asked| {
+        asked
+            .borrow()
+            .get(ROOM_MISSING)
+            .cloned()
+            .unwrap_or_default()
+    });
+    assert!(
+        !asked.is_empty(),
+        "missing() never reached the language host"
+    );
+    assert_eq!(
+        new_commits[0].additions[0].data.target,
+        *asked.first().unwrap(),
+        "the committed link is not the one missing() named: {:?} (asked {asked:?})",
+        new_commits[0]
     );
 }
