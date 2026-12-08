@@ -516,9 +516,13 @@ its candidates (sent when gathering completes, or after
 `GATHERING_BOUND_MS`), and the telepresence channel sends a refused signal for
 one peer again. It schedules no resend at or past `HANDSHAKE_GRACE_MS`, but a
 resend still pending then reports later. Never send application data or a beat
-again: the agents on the sender's executor already have it. A new offer
-replaces an offer still gathering, but an answer still gathering is sent first:
-an impolite peer that waits for it ignores the offer.
+again: the agents on the sender's executor already have it. A resend ends with
+its connection (`publish`'s `signal` aborts on a leave, a roster removal or a
+rebuild), and a `reset` is sent once: the receiver cannot drop a late copy by
+generation when it never heard from that connection, and would replace the pair
+that works. A result reaches only the listeners subscribed at the publish. A
+new offer replaces an offer still gathering, but an answer still gathering is
+sent first: an impolite peer that waits for it ignores the offer.
 `core/src/neighbourhood/MeshManager.signalling.test.ts` pins these. T21's
 `mixed_audio_ms` is not a pair's handshake time: its clock starts after the
 roster and `sfuServesAllMembers` checks, so it is the audio wait left then, and

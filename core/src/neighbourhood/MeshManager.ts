@@ -192,10 +192,15 @@ const TARGET_ALL = "*"
 /** Structurally an ephemeral channel, restated so this module carries
  *  no import-time dependency on any particular transport. */
 export interface SignallingChannel {
-    publish(payload: unknown, to?: { agentId?: string }): void
+    /**
+     * `signal` aborts when the connection the message is from is discarded. A
+     * transport that sends a message again must not do so after that.
+     */
+    publish(payload: unknown, to?: { agentId?: string }, options?: { signal?: AbortSignal }): void
     onMessage(cb: (from: string, payload: unknown) => void): () => void
     /**
-     * One result per publish, uncorrelated with the message. Optional: a
+     * One result per publish, uncorrelated with the message, for the listeners
+     * subscribed when it was published: a later one never counted it. Optional: a
      * transport that cannot tell what became of a send must not pretend.
      * Where present, the mesh uses it to tell "the message was lost" from
      * "the message has not gone yet" — see {@link MeshManager.outstanding}.
@@ -263,6 +268,13 @@ export function agentOfMeshPeer(peerId: string): string {
  * already has, which the agents on this executor do: they got it before the
  * refusal. A message for all (application data, a beat) is not sent again,
  * because they would get it twice.
+ *
+ * No copy is sent once `signal` has aborted, because a peer cannot always tell
+ * a late one is old: the offer of a connection it never heard from names no
+ * connection of the peer's and none the peer has retired, so it reads as a
+ * newer one and replaces the pair that works. The result goes to the listeners
+ * that were there for the publish, so a mesh that joins on this channel does
+ * not count the sends of the one that left.
  */
 export function createTelepresenceChannel(
     proxy: TelepresenceProxy,
@@ -272,17 +284,20 @@ export function createTelepresenceChannel(
     const self = meshPeerId(selfDid, selfDevice)
     const resultListeners = new Set<(result: { ok: boolean; ms: number }) => void>()
     let warnedNoDevice = false
-    const report = (result: { ok: boolean; ms: number }) => {
-        for (const cb of resultListeners) {
-            try { cb(result) } catch (e) {
-                console.error("mesh: publish result listener error:", e)
-            }
-        }
-    }
 
     return {
-        publish(payload, to) {
+        publish(payload, to, { signal } = {}) {
             const started = Date.now()
+            const listeners = [...resultListeners]
+            const report = (ok: boolean) => {
+                const result = { ok, ms: Date.now() - started }
+                for (const cb of listeners) {
+                    if (!resultListeners.has(cb)) continue
+                    try { cb(result) } catch (e) {
+                        console.error("mesh: publish result listener error:", e)
+                    }
+                }
+            }
             const status: PerspectiveUnsignedInput = {
                 links: [{
                     source: JSON.stringify({ device: selfDevice, message: payload }),
@@ -300,14 +315,14 @@ export function createTelepresenceChannel(
                     sent = Promise.reject(err)
                 }
                 sent.then(
-                    (ok) => report({ ok: ok !== false, ms: Date.now() - started }),
+                    (ok) => report(ok !== false),
                     (err) => {
-                        if (to?.agentId && Date.now() - started + wait < HANDSHAKE_GRACE_MS) {
-                            setTimeout(() => attempt(wait * 2), wait)
+                        if (to?.agentId && !signal?.aborted && Date.now() - started + wait < HANDSHAKE_GRACE_MS) {
+                            setTimeout(() => (signal?.aborted ? report(false) : attempt(wait * 2)), wait)
                             return
                         }
                         console.error("mesh: telepresence publish failed:", err)
-                        report({ ok: false, ms: Date.now() - started })
+                        report(false)
                     },
                 )
             }
@@ -497,6 +512,8 @@ interface RtcStatReport {
 
 interface PeerSlot {
     pc: RTCPeerConnection
+    /** Aborted when this slot is discarded: nothing it sent is sent again after that. */
+    abort: AbortController
     /** This connection's name, sent on everything it says. */
     generation: string
     /** The peer's connection this one is talking to, once the peer has named it. */
@@ -1001,18 +1018,9 @@ export class MeshManager {
     // ── Sending ─────────────────────────────────────────────────────
 
     /** Every publish goes through here, so {@link outstanding} counts exactly the reported ones. */
-    private publish(payload: object, to?: { agentId?: string }): void {
+    private publish(payload: object, to?: { agentId?: string }, options?: { signal?: AbortSignal }): void {
         if (this.unwatchPublish) this.outstanding += 1
-        this.channel.publish(payload, to)
-    }
-
-    /**
-     * Addressed twice, on purpose: `to` on the publish lets a transport with
-     * native unicast send to one peer, and `to` in the payload makes a
-     * fanout-only transport filter on receipt.
-     */
-    private send(to: string, message: CallBody & CallGenerations): void {
-        this.publish({ v: CALL_PROTOCOL_VERSION, call: this.callId, to, ...message }, { agentId: to })
+        this.channel.publish(payload, to, options)
     }
 
     /** Which connections a message from this slot is between. */
@@ -1020,8 +1028,19 @@ export class MeshManager {
         return slot.remoteGeneration ? { gen: slot.generation, peerGen: slot.remoteGeneration } : { gen: slot.generation }
     }
 
+    /**
+     * Send to one peer, from one connection to it.
+     *
+     * Addressed twice, on purpose: `to` on the publish lets a transport with
+     * native unicast send to one peer, and `to` in the payload makes a
+     * fanout-only transport filter on receipt.
+     */
     private sendFrom(peerId: string, slot: PeerSlot, message: CallBody): void {
-        this.send(peerId, { ...message, ...this.stamp(slot) })
+        this.publish(
+            { v: CALL_PROTOCOL_VERSION, call: this.callId, to: peerId, ...message, ...this.stamp(slot) },
+            { agentId: peerId },
+            { signal: slot.abort.signal },
+        )
     }
 
     /**
@@ -1088,6 +1107,7 @@ export class MeshManager {
         const pc = this.createPeerConnection(this.configuration)
         const slot: PeerSlot = {
             pc,
+            abort: new AbortController(),
             generation: newGeneration(),
             remoteGeneration: null,
             // Comparing DIDs gives each pair exactly one polite side
@@ -1688,6 +1708,7 @@ export class MeshManager {
         // keep theirs, and the camera the caller holds is not one of them.
         this.releaseClones(slot)
         this.dropUnsent(slot)
+        slot.abort.abort()
         slot.pc.onnegotiationneeded = null
         slot.pc.onicecandidate = null
         slot.pc.ontrack = null
@@ -1946,10 +1967,11 @@ export class MeshManager {
     private rebuild(peerId: string, opts: { announce: boolean; rung: RecoveryRung }): PeerSlot {
         const previous = this.slots.get(peerId)
         const attempts = (previous?.attempts ?? 0) + 1
-        // Sent from the connection being thrown away, so the peer can tell a late reset from a new one.
-        const farewell = previous ? this.stamp(previous) : {}
+        // Sent from the connection being thrown away, so the peer can tell a late reset
+        // from a new one. Once: a copy sent after the replacement's offer would end the
+        // replacement, and that offer tells a peer that missed the reset to start over.
+        if (previous && opts.announce) this.sendFrom(peerId, previous, { kind: "reset" })
         this.disconnect(peerId)
-        if (opts.announce) this.send(peerId, { kind: "reset", ...farewell })
         const slot = this.connect(peerId)
         slot.attempts = attempts
         slot.lastAttempt = this.now()

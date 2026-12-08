@@ -278,9 +278,16 @@ async function call(network: Network, placement: Record<string, string>, gatheri
     const meshes = new Map<string, MeshManager>()
     const latest = new Map<string, GatheringConnection>()
     const networkChanged = new Map<string, () => void>()
-    for (const [name, node] of Object.entries(placement)) {
+    // One per participant for as long as the call lasts, as a session holds its channel.
+    const channels = new Map(
+        Object.entries(placement).map(([name, node]) =>
+            [name, createTelepresenceChannel(network.proxy(did(name), node), did(name), "d")] as const),
+    )
+    const others = (name: string) =>
+        Object.keys(placement).filter((other) => other !== name).map((other) => `${did(other)}#d`)
+    const enter = async (name: string) => {
         const mesh = new MeshManager({
-            channel: createTelepresenceChannel(network.proxy(did(name), node), did(name), "d"),
+            channel: channels.get(name)!,
             callId: "room",
             selfId: `${did(name)}#d`,
             createPeerConnection: () => {
@@ -296,8 +303,13 @@ async function call(network: Network, placement: Record<string, string>, gatheri
         await mesh.join(new MediaStream())
         meshes.set(name, mesh)
     }
-    for (const [name, mesh] of meshes) {
-        mesh.setRoster([...meshes.keys()].filter((other) => other !== name).map((other) => `${did(other)}#d`))
+    for (const name of Object.keys(placement)) await enter(name)
+    for (const [name, mesh] of meshes) mesh.setRoster(others(name))
+    /** Leave, and join again over the same channel. */
+    const rejoin = async (name: string) => {
+        await meshes.get(name)!.leave()
+        await enter(name)
+        meshes.get(name)!.setRoster(others(name))
     }
     /** Pairs, counted from both ends, that are connected. */
     const connected = () =>
@@ -308,7 +320,8 @@ async function call(network: Network, placement: Record<string, string>, gatheri
     const leave = async () => { for (const mesh of meshes.values()) await mesh.leave() }
     const connection = (name: string) => latest.get(name)!
     const changeNetwork = (name: string) => networkChanged.get(name)!()
-    return { meshes, connected, connection, changeNetwork, leave }
+    const channel = (name: string) => channels.get(name)!
+    return { meshes, channel, connected, connection, changeNetwork, rejoin, leave }
 }
 
 const pass = (ms: number) => jest.advanceTimersByTimeAsync(ms)
@@ -479,5 +492,62 @@ describe("a refused send on the telepresence channel", () => {
 
         expect(results).toEqual([false])
         expect(network.sent).toHaveLength(1)
+    })
+})
+
+describe("a resend left over from a discarded connection", () => {
+    const pair = { alice: "one", bob: "two" }
+
+    /**
+     * Both first offers are refused, and `replace` discards Alice's connection
+     * between two resends of hers. Bob never saw it, so a later copy of its offer
+     * would read to him as a connection newer than the one that works.
+     */
+    async function discarded(replace: (setup: Awaited<ReturnType<typeof call>>) => Promise<void>) {
+        const network = new Network()
+        network.refusing = true
+        const setup = await call(network, pair)
+        await pass(1_000)
+        const first = setup.connection("alice").id
+        expect(network.ofKind("description").length).toBeGreaterThan(2)
+
+        const recoveries: unknown[] = []
+        setup.meshes.get("bob")!.on("peer-recovery", (...args: unknown[]) => recoveries.push(args))
+        await replace(setup)
+        network.refusing = false
+        await pass(500)
+        expect(setup.connected()).toBe(2)
+
+        const working = setup.connection("bob")
+        const before = network.sent.length
+        await pass(HANDSHAKE_GRACE_MS)
+
+        expect(recoveries).toEqual([])
+        expect(setup.connection("bob")).toBe(working)
+        expect(setup.connected()).toBe(2)
+        const stale = network.sent.slice(before).filter((sent) => sent.message.description?.sdp?.includes(` ${first} `))
+        expect(stale).toEqual([])
+        await setup.leave()
+    }
+
+    it("is not sent after a leave, and reports nothing to the mesh that joins on the same channel", async () => {
+        let published = 0
+        let reported = 0
+        await discarded(async ({ channel, rejoin }) => {
+            const alice = channel("alice")
+            const publish = alice.publish
+            alice.publish = (...args) => {
+                published += 1
+                publish(...args)
+            }
+            alice.onPublishResult!(() => { reported += 1 })
+            await rejoin("alice")
+        })
+        expect(published).toBeGreaterThan(0)
+        expect(reported).toBe(published)
+    })
+
+    it("is not sent after the pair was rebuilt in the same mesh, the reset included", async () => {
+        await discarded(async ({ meshes }) => meshes.get("alice")!.reconnect(`${did("bob")}#d`))
     })
 })
