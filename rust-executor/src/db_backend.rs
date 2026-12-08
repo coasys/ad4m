@@ -33,9 +33,8 @@ use tokio::sync::OnceCell;
 
 use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
-    Ad4mDb, Ad4mDbResult, BotActivityRow, BotGrantRow, BotRow, ComputeLogEntry,
-    FlowReplicaStateRow, GrantRow, JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow,
-    OperatorSetBy, PaymentRequest,
+    Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, JoinAccept, JoinAdded,
+    JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, PaymentRequest,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -70,7 +69,6 @@ macro_rules! ad4m_db_methods {
                 did: &str,
                 password_hash: &str
             ) -> Ad4mDbResult<()>;
-            fn delete_user(&self, username: &str) -> Ad4mDbResult<()>;
             fn get_user(&self, username: &str) -> Ad4mDbResult<UserInfo>;
             fn get_username_by_did(&self, did: &str) -> Ad4mDbResult<Option<String>>;
             fn update_user_last_seen(&self, email: &str) -> Ad4mDbResult<()>;
@@ -419,17 +417,6 @@ macro_rules! ad4m_db_methods {
             fn unlink_intent(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;
             fn unlink_intents(&self) -> Ad4mDbResult<Vec<(String, String)>>;
             fn clear_unlink_intent(&self, agent_did: &str) -> Ad4mDbResult<()>;
-
-            // Bots: the bot agents, their grants and their activity log (`db/bots.rs`)
-            fn add_bot(&self, bot: &BotRow) -> Ad4mDbResult<()>;
-            fn delete_bot(&self, did: &str) -> Ad4mDbResult<()>;
-            fn bot(&self, did: &str) -> Ad4mDbResult<Option<BotRow>>;
-            fn bots(&self) -> Ad4mDbResult<Vec<BotRow>>;
-            fn set_bot_grant(&self, did: &str, grant: &BotGrantRow, read_version: u64) -> Ad4mDbResult<bool>;
-            fn add_bot_activity(&self, entry: &BotActivityRow, keep: usize) -> Ad4mDbResult<i64>;
-            fn set_bot_activity_outcome(&self, id: i64, outcome: &str) -> Ad4mDbResult<bool>;
-            fn bot_activity(&self, did: &str, before: Option<i64>, limit: usize) -> Ad4mDbResult<Vec<BotActivityRow>>;
-            fn sweep_bot_activity(&self, cutoff: u64) -> Ad4mDbResult<usize>;
 
             // Re-key of the main agent: the rows that move to its new DID (`db/rekey.rs`)
             fn move_notification_owner(&self, old: &str, new: &str) -> Ad4mDbResult<usize>;

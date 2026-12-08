@@ -48,8 +48,7 @@ use crate::agent::capabilities::{
 use crate::agent::session::{AuthError, Session};
 use crate::agent::AgentContext;
 use crate::api::guards::Guard;
-use crate::api::ws_handler::{admit_guarded, shared_handler_map, WsRpcError};
-use crate::bots::log::Pending;
+use crate::api::ws_handler::{shared_handler_map, WsRpcError};
 use crate::perspectives::get_perspective;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use rmcp::{
@@ -213,26 +212,12 @@ impl ServerHandler for Ad4mMcpHandler {
             .admit_tool_call(&tool_name, RequestAuth::of(&context))
             .await
         {
-            // A bot's write gives its reason as the tool's `reason` argument: the RPC calls the
-            // tool makes carry it (`request_context`). The link writes the tool makes count for
-            // its caller's agent (`GET /metrics`), as they do for an RPC call
+            // The link writes the tool makes count for its caller's agent
+            // (`GET /metrics`), as they do for an RPC call
             // (`metrics::as_caller` in `HandlerMap::dispatch`).
             Ok(this) => {
-                let reason = request
-                    .arguments
-                    .as_ref()
-                    .and_then(|arguments| arguments.get("reason"))
-                    .and_then(Value::as_str)
-                    .map(crate::bots::cut_reason);
                 let did = this.session().await.ok().and_then(|s| s.acts_as_did());
-                crate::bots::MCP_REASON
-                    .scope(
-                        reason,
-                        crate::metrics::as_caller(
-                            did.as_deref(),
-                            this.dispatch_tool(request, context),
-                        ),
-                    )
+                crate::metrics::as_caller(did.as_deref(), this.dispatch_tool(request, context))
                     .await
             }
             Err(refusal) => Ok(refusal),
@@ -274,23 +259,7 @@ impl Ad4mMcpHandler {
         let this = self.for_request(&auth);
         let caller = this.caller(auth).await;
         if !AUTH_TOOLS.contains(&tool_name) {
-            let refusal = match authenticated(caller) {
-                Err(refusal) => Some(refusal),
-                // A bot calls only the tools that make the bot check (`BOT_MCP_TOOLS`).
-                // A managed agent the registry cannot classify (not loaded) calls nothing:
-                // `classify`.
-                Ok(session) => match session.managed_did().map(crate::bots::classify) {
-                    Some(Err(e)) => Some(e.message),
-                    Some(Ok(Some(_))) if !crate::bots::BOT_MCP_TOOLS.contains(&tool_name) => {
-                        Some(format!(
-                            "{}: a bot may not call the tool {tool_name}",
-                            crate::bots::BOT_GRANT
-                        ))
-                    }
-                    _ => None,
-                },
-            };
-            if let Some(refusal) = refusal {
+            if let Err(refusal) = authenticated(caller) {
                 return Err(CallToolResult::error(vec![Content::text(
                     json!({ "error": refusal }).to_string(),
                 )]));
@@ -316,11 +285,6 @@ pub(crate) fn request_context(session: Arc<Session>) -> crate::types::RequestCon
         cancel_token: None,
         session,
         connection_id: None,
-        // The `reason` argument of the tool call this runs in, if any.
-        reason: crate::bots::MCP_REASON
-            .try_with(Clone::clone)
-            .ok()
-            .flatten(),
         peer: None,
         query_slots: None,
     }
@@ -678,53 +642,46 @@ impl Ad4mMcpHandler {
         resp.to_string()
     }
 
-    /// Whether the caller may read perspective `uuid`: the check of the RPC methods that
-    /// read one. The dynamic tool list offers the classes of these perspectives only; asking
-    /// is no call, so nothing goes to a bot's activity log.
+    /// Whether the caller may read perspective `uuid`: the guard of the RPC methods that
+    /// read one. The dynamic tool list offers the classes of these perspectives only.
     pub(crate) async fn may_read_perspective(&self, uuid: &str) -> bool {
-        self.admitted_perspective(uuid, perspective_query_capability, "mcp", false)
+        self.admitted_perspective(uuid, perspective_query_capability)
             .await
             .is_ok()
     }
 
-    /// Perspective `uuid` and the caller's session, if the caller passes what the handler map
-    /// checks for `Guard::perspective(capability)` ([`admit_guarded`]): a bot's grant, then the
-    /// guard of the RPC methods that read (`perspective_query_capability`) or change
-    /// (`perspective_update_capability`) a perspective. The operator reaches every perspective,
-    /// a user only its own, an app the unowned ones and the main agent's; every caller but the
-    /// operator needs the capability. A refusal answers as [`method_error`] (404 for a
-    /// perspective that is missing or not the caller's); a caller without a working,
-    /// authenticated session gets 401 (the in-process harness does not go through `call_tool`).
-    /// `tool` and `record` are [`admit_guarded`]'s: what a bot's activity log names the call,
-    /// and whether it is one.
+    /// Perspective `uuid` and the caller's session, if the caller passes
+    /// `Guard::perspective(capability)`, the guard of the RPC methods that read
+    /// (`perspective_query_capability`) or change (`perspective_update_capability`) a
+    /// perspective. The operator reaches every perspective, a user only its own, an app the
+    /// unowned ones and the main agent's; every caller but the operator needs the capability.
+    /// A refusal answers as [`method_error`] (404 for a perspective that is missing or not
+    /// the caller's); a caller without a working, authenticated session gets 401 (the
+    /// in-process harness does not go through `call_tool`).
     async fn admitted_perspective(
         &self,
         uuid: &str,
         capability: fn(Vec<String>) -> Capability,
-        tool: &str,
-        record: bool,
-    ) -> Result<(PerspectiveInstance, Arc<Session>, Option<Pending>), String> {
+    ) -> Result<(PerspectiveInstance, Arc<Session>), String> {
         let session = self
             .session()
             .await
             .map_err(|e| method_error(WsRpcError::unauthorized(e)))?;
-        let pending = admit_guarded(
-            &Guard::perspective(capability),
-            false,
-            tool,
-            &json!({ "uuid": uuid }),
-            &request_context(session.clone()),
-            record,
-        )
-        .await
-        .map_err(method_error)?;
+        Guard::perspective(capability)
+            .admit(
+                "this tool",
+                &json!({ "uuid": uuid }),
+                &request_context(session.clone()),
+            )
+            .await
+            .map_err(method_error)?;
         // Removed between the guard and here: missing, as the guard would answer.
         let perspective = get_perspective(uuid).ok_or_else(|| {
             method_error(WsRpcError::not_found(format!(
                 "Perspective {uuid} not found"
             )))
         })?;
-        Ok((perspective, session, pending))
+        Ok((perspective, session))
     }
 
     /// Perspective `perspective_id`, if the caller may read it: the guard of the perspective
@@ -733,8 +690,8 @@ impl Ad4mMcpHandler {
         &self,
         perspective_id: &str,
     ) -> Result<PerspectiveInstance, String> {
-        let (perspective, _, _) = self
-            .admitted_perspective(perspective_id, perspective_query_capability, "mcp", true)
+        let (perspective, _) = self
+            .admitted_perspective(perspective_id, perspective_query_capability)
             .await?;
         Ok(perspective)
     }
@@ -753,8 +710,8 @@ impl Ad4mMcpHandler {
         ),
         String,
     > {
-        let (perspective, session, _) = self
-            .admitted_perspective(perspective_id, perspective_query_capability, "mcp", true)
+        let (perspective, session) = self
+            .admitted_perspective(perspective_id, perspective_query_capability)
             .await?;
         let gate =
             crate::perspectives::sparql_store::query_gate(&request_context(session), &perspective)
@@ -763,41 +720,16 @@ impl Ad4mMcpHandler {
     }
 
     /// Perspective `perspective_id` and the agent the caller writes as, if the caller may
-    /// change it: the check of the perspective RPC methods that write,
-    /// `Guard::perspective(perspective_update_capability)`. For a tool that settles no activity
-    /// entry, so a bot is refused: no bot write goes unlogged. A tool a bot may write with uses
-    /// [`Self::get_logged_writable_perspective`].
+    /// change it: the guard of the perspective RPC methods that write,
+    /// `Guard::perspective(perspective_update_capability)`.
     pub(crate) async fn get_writable_perspective(
         &self,
         perspective_id: &str,
     ) -> Result<(PerspectiveInstance, AgentContext), String> {
-        let (perspective, agent_context, bot_write) = self
-            .get_logged_writable_perspective(perspective_id, "mcp")
+        let (perspective, session) = self
+            .admitted_perspective(perspective_id, perspective_update_capability)
             .await?;
-        if let Some(entry) = bot_write {
-            let refusal = WsRpcError::forbidden(format!(
-                "{}: a bot does not write with this tool",
-                crate::bots::BOT_GRANT
-            ));
-            entry.finish(Err(&refusal));
-            return Err(method_error(refusal));
-        }
-        Ok((perspective, agent_context))
-    }
-
-    /// [`Self::get_writable_perspective`] for a tool that writes for a bot too. A bot's call
-    /// is checked against its grant, its key and the tool call's `reason`, and its activity
-    /// entry, named `tool`, is already written: the tool settles it with what the write
-    /// answered (`None` for any other caller).
-    pub(crate) async fn get_logged_writable_perspective(
-        &self,
-        perspective_id: &str,
-        tool: &str,
-    ) -> Result<(PerspectiveInstance, AgentContext, Option<Pending>), String> {
-        let (perspective, session, pending) = self
-            .admitted_perspective(perspective_id, perspective_update_capability, tool, true)
-            .await?;
-        Ok((perspective, session.acts_as(), pending))
+        Ok((perspective, session.acts_as()))
     }
 
     /// Extract a required string argument from the args map (used by dynamic tools)
@@ -1306,111 +1238,6 @@ mod agent_context_tests {
             panic!("a proxied caller without a token reached get_my_did");
         };
         assert_eq!(refusal.is_error, Some(true));
-    }
-
-    /// A bot's session calls only the tools that run an RPC method its grant checks, and a
-    /// tool call's `reason` argument becomes the reason of the methods it runs.
-    #[tokio::test]
-    async fn a_bot_calls_only_the_tools_its_grant_checks_and_gives_its_reason() {
-        let _state = crate::bots::exclusive().await;
-        setup_wallet();
-        setup_agent();
-        let email = "mcp.bot@bots.ad4m";
-        let did = crate::test_utils::create_test_user(email);
-        let token = crate::user_management::generate_user_jwt(email, "test").unwrap();
-        let handler = handler(&token);
-        // A person's session calls any tool.
-        assert!(handler
-            .admit_tool_call("list_perspectives", RequestAuth::default())
-            .await
-            .is_ok());
-
-        crate::bots::remember(crate::db::BotRow {
-            did: did.clone(),
-            username: email.to_string(),
-            name: "helper".to_string(),
-            owner: "scid1".to_string(),
-            offer_id: "offer1".to_string(),
-            created_at: 1,
-            grant: crate::db::BotGrantRow {
-                spaces: vec![],
-                can: vec!["read".to_string()],
-                expires: None,
-                state: "active".to_string(),
-                version: 1,
-                updated_at: 1,
-            },
-        });
-        let Err(refusal) = handler
-            .admit_tool_call("list_perspectives", RequestAuth::default())
-            .await
-        else {
-            panic!("a bot reached list_perspectives");
-        };
-        let text = serde_json::to_string(&refusal.content).unwrap();
-        assert!(
-            text.contains("bot-grant: a bot may not call the tool list_perspectives"),
-            "{text}"
-        );
-        for tool in crate::bots::BOT_MCP_TOOLS {
-            assert!(
-                handler
-                    .admit_tool_call(tool, RequestAuth::default())
-                    .await
-                    .is_ok(),
-                "{tool}"
-            );
-        }
-        // Every tool a bot may call is a tool.
-        for tool in crate::bots::BOT_MCP_TOOLS {
-            assert!(handler.tool_router.has_route(tool), "{tool} is no tool");
-        }
-
-        let session = handler.session().await.unwrap();
-        let reason = crate::bots::MCP_REASON
-            .scope(Some("sort the inbox".to_string()), async {
-                request_context(session.clone()).reason
-            })
-            .await;
-        assert_eq!(reason.as_deref(), Some("sort the inbox"));
-        assert_eq!(request_context(session).reason, None);
-    }
-
-    /// A schema-driven client learns of the `reason` a bot must give from the input schema: the
-    /// bot tools that write or join declare it, as an argument no caller is required to send.
-    #[test]
-    fn the_bot_tools_that_write_or_join_declare_reason() {
-        const WRITE_OR_JOIN: &[&str] = &[
-            "add_link",
-            "execute_commands",
-            "neighbourhood_join_from_url",
-        ];
-        let handler = Ad4mMcpHandler::new(McpContext::new(None, ListenerReach::Loopback, false));
-        let tools = handler.tool_router.list_all();
-        for name in crate::bots::BOT_MCP_TOOLS {
-            let tool = tools
-                .iter()
-                .find(|t| t.name == *name)
-                .unwrap_or_else(|| panic!("{name} is no tool"));
-            let schema = serde_json::to_value(&tool.input_schema).unwrap();
-            let reason = &schema["properties"]["reason"];
-            assert_eq!(
-                !reason.is_null(),
-                WRITE_OR_JOIN.contains(name),
-                "{name}: {schema}"
-            );
-            if reason.is_null() {
-                continue;
-            }
-            assert!(
-                reason["description"]
-                    .as_str()
-                    .is_some_and(|d| d.contains(crate::bots::REASON_REQUIRED)),
-                "{name}: {reason}"
-            );
-            let required = schema["required"].as_array().expect("required arguments");
-            assert!(!required.contains(&json!("reason")), "{name}: {schema}");
-        }
     }
 
     #[test]

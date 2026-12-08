@@ -359,7 +359,7 @@ fn keeper<'c>(
     state
         .keys
         .get(key_id)
-        .filter(|k| k.scopes.is_empty() && state.key_valid_at(key_id, chain.head().seq))
+        .filter(|k| !k.bot && state.key_valid_at(key_id, chain.head().seq))
         .filter(|_| may_keep_master(events, key_id))
         .and_then(|k| Some((k.sign.as_str(), k.enc.as_deref()?)))
         .ok_or_else(|| ClientError::NotAKeeper(key_id.to_string()))

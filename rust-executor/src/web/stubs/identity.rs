@@ -157,11 +157,6 @@ fn check<T: serde::Serialize>(
         log: verdict::SignerLog::Unknown,
         entered_after_revoke,
         received_at,
-        // Unread while the log is `Unknown`; real so a later `Listed` log checks expiry.
-        now: crate::rt::time::SystemTime::now()
-            .duration_since(crate::rt::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
     });
     let verdict = match verdict {
         verdict::LinkVerdict::Valid if !own => verdict::LinkVerdict::CantCheck,

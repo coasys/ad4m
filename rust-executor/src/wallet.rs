@@ -456,16 +456,6 @@ impl Wallet {
         key.secret = Vec::new();
         Ok(())
     }
-
-    /// Deletes the key `name`, secret and public key: for a key made for an agent that was
-    /// never made, which signed nothing anybody keeps.
-    pub fn remove_key(&mut self, name: &str) -> Result<(), AnyError> {
-        self.destroy_secret(name)?;
-        if let Some(keys) = self.keys.as_mut() {
-            keys.by_name.remove(name);
-        }
-        Ok(())
-    }
 }
 
 // ── Key name constants ─────────────────────────────────────────────────────
@@ -627,12 +617,6 @@ pub trait WalletBackend: Send + Sync {
     /// cannot.
     fn destroy_secret(&self, _name: &str) -> Result<(), AnyError> {
         Err(anyhow!("this wallet backend cannot delete a key's secret"))
-    }
-
-    /// Deletes the key `name` altogether (a bot that was not made: `bot.createAgent`). Shared
-    /// mode keeps keys server-side and cannot.
-    fn remove_key(&self, _name: &str) -> Result<(), AnyError> {
-        Err(anyhow!("this wallet backend cannot delete a key"))
     }
 }
 
@@ -834,11 +818,6 @@ impl WalletBackend for LocalWallet {
     fn destroy_secret(&self, name: &str) -> Result<(), AnyError> {
         let mut wallet = self.inner.lock().expect("wallet lock");
         wallet.destroy_secret(name)
-    }
-
-    fn remove_key(&self, name: &str) -> Result<(), AnyError> {
-        let mut wallet = self.inner.lock().expect("wallet lock");
-        wallet.remove_key(name)
     }
 }
 

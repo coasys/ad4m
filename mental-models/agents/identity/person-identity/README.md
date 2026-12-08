@@ -1,6 +1,6 @@
 # Person identity
 
-A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person's master keys. A device key signs only one event: the `unlink` of itself. An agent's `did:key` can be a **device key** in that log, and then it speaks for the person, except a key with the bot mark, which belongs to a [bot](bots/README.md). The executor holds device keys only; the master keys and the 12 words stay in the person's apps. The identity store also holds what a person's devices leave for each other: device inboxes, the private record and the request box.
+A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person's master keys. A device key signs only one event: the `unlink` of itself. An agent's `did:key` can be a **device key** in that log, and then it speaks for the person, unless the key has the bot mark ([Bots](bots.md)). The executor holds device keys only; the master keys and the 12 words stay in the person's apps. The identity store also holds what a person's devices leave for each other: device inboxes, the private record and the request box.
 
 **Why:** A master key that never reaches an executor cannot leak from it. The person adds and removes devices in the log, and every executor checks a key against the same log. Logs arrive through the agent language (the identity store), so a deployment can change the store without a change to the executor.
 
@@ -9,14 +9,14 @@ A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person
 ## Parts
 - [Store data](store-data/README.md): what the identity store holds for the devices besides key logs.
 - [Joining](joining.md): how a device claims an offer, by link or device string, and binds.
+- [Bots](bots.md): device keys with the bot mark.
 - [Client flows](client-flows/README.md): the steps that an app runs, through its executor or through the identity store.
 - [Master key](master-key/README.md): who keeps it, and how it is rotated, restored or removed.
-- [Bots](bots/README.md): agents that act for the person under a bot grant.
 
 <details><summary>How it works</summary>
 
 1. `KelCache` keeps each log the executor checked (`SqliteChainStore` `coasys:kel`, and the accepted head in `identity_heads`). The **trusted seq** is the seq of the store-signed head it accepted under a key of `identity.storeKeys` (`KelCache::trusted`). `IdentitySettings::from_config` takes `identity.storeUrl` and `identity.storeKeys` from the config, else the bootstrap seed's `identityStore`. A configured store URL never takes the seed's keys: it needs its own `identity.storeKeys`, else `identity.publish` and `identity.claimOffer` refuse with `no-store-keys`.
-2. `record_agent_if_listed` binds a local agent's `did:key` to the SCID in `identity_agents` when the key is valid at the trusted seq and carries no bot mark. On the first binding it publishes the **person profile** ([Agent profiles](../profiles.md)). For the main agent, the claim that listed the key can hold or stop this binding ([Joining](joining.md)). `identity_of_agent` reads the binding; `agent.get` and `agent.status` carry it as `identity`.
+2. `record_agent_if_listed` binds a local agent's `did:key` to the SCID in `identity_agents` when the key is valid at the trusted seq. On the first binding it publishes the **person profile** ([Agent profiles](../profiles.md)). For the main agent, the claim that listed the key can hold or stop this binding ([Joining](joining.md)). `identity_of_agent` reads the binding; `agent.get` and `agent.status` carry it as `identity`. A [bot](bots.md) has the binding but no `identity` and no person profile.
 3. `LanguageController::verify_expression_proof` checks a profile by a `did:scid` author with `identity::verify_expression`: the signing key must be valid at the record's anchor ([Signing and verification](../signing-and-verification.md)). Links are judged at their own anchor ([Link verdicts](../../../perspectives/links/verdicts.md)).
 4. A device joins when a holder confirms the claim of its key. For the main agent, the operator record limits the first link ([Joining](joining.md)).
 5. A different valid event at a held seq is a fork: the executor sends `identity-fork` to the local agents that speak for the identity. `identity.resetLog` drops the cached log.

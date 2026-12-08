@@ -955,13 +955,9 @@ impl ViaStore {
         };
         let (chain, head) = self.chain(&scid).await?;
         let state = chain.state();
-        let now = self.clock.now();
         let Some(key_id) = state
             .device_key_id_of(&self.device.key())
-            .filter(|id| {
-                state.bot_scope_at(id, chain.head().seq).is_none()
-                    && state.key_valid_at_time(id, chain.head().seq, now)
-            })
+            .filter(|id| !state.is_bot(id) && state.key_valid_at(id, chain.head().seq))
             .cloned()
         else {
             return Err(no_identity());
@@ -1479,12 +1475,10 @@ impl ViaStore {
             .keys
             .values()
             .map(|record| {
-                let scope = record.scopes.last().map(|(_, scope)| scope);
                 json!({
                     "keyId": record.id,
                     "sign": record.sign,
-                    "bot": scope.map(|s| json!({ "can": s.can, "expires": s.expires })),
-                    "expires": scope.map(|s| s.expires),
+                    "bot": record.bot,
                     "addedSeq": record.added,
                     "revokedSeq": record.revoked,
                     "thisDevice": record.sign == key,

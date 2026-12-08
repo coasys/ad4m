@@ -7,8 +7,6 @@ pub mod ai_task_access_tests;
 #[cfg(test)]
 pub mod anonymous_access_tests;
 #[cfg(test)]
-pub mod bot_expression_tests;
-#[cfg(test)]
 pub mod connection_tests;
 #[cfg(test)]
 pub mod error_tests;

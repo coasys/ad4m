@@ -435,20 +435,6 @@ const ONT_PERSON: &str = "ad4m://ontology/person";
 /// `"true"` when a valid link's signer is a bot key of [`ONT_PERSON`]'s log (the person is
 /// the bot's owner); absent otherwise. This executor's index only, like the person.
 const ONT_BY_BOT: &str = "ad4m://ontology/byBot";
-/// The version of the rules a row's judgement (verdict, person, byBot) was computed with:
-/// [`JUDGEMENT_VERSION`]. A row without one, or with a lower one, was judged by earlier
-/// rules — links a bot key signed before the bot mark and the scope check — and the
-/// periodic re-check judges it again.
-const ONT_JUDGEMENT_VERSION: &str = "ad4m://ontology/judgementVersion";
-/// The judgement rules now in force: `1` is the first versioned judgement. A store written
-/// before it has rows with no version at all.
-pub(crate) const JUDGEMENT_VERSION: u64 = 1;
-/// Whether a stored judgement is older than the rules now in force (the version annotation
-/// missing or lower): it is judged again, and until then a read presents its signer
-/// unclassified.
-pub(crate) fn judgement_stale(version: &str, signature: &str) -> bool {
-    !signature.is_empty() && version.parse::<u64>().unwrap_or(0) < JUDGEMENT_VERSION
-}
 /// When this executor first received a signed statement (unix ms), on its receipt node in
 /// [`RECEIPTS_GRAPH`]. Set once, never changed, never removed. The judge reads it against a
 /// revoke's `since`. This executor's index only; the link never carries it.
@@ -729,10 +715,6 @@ fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
 
 /// A stored link's decorated parts: the proof (with `valid` from the verdict), the verdict, the
 /// person (kept only for a valid link) and the bot mark (kept only with the person).
-/// A signed link judged before the current rules ([`judgement_stale`]) may carry a person
-/// without the bot mark the rules now give its signer: a read presents it unclassified — no
-/// person, no byBot — until the re-check rejudges it. An unsigned or legacy row keeps what
-/// it stored.
 fn decode_proof(
     key: String,
     signature: String,
@@ -741,7 +723,6 @@ fn decode_proof(
     proof_valid: &str,
     person: &str,
     by_bot: &str,
-    judgement_version: &str,
 ) -> (
     DecoratedExpressionProof,
     LinkVerdict,
@@ -750,8 +731,7 @@ fn decode_proof(
 ) {
     let verdict = decode_verdict(verdict, proof_valid);
     let valid = verdict.counts();
-    let stale = judgement_stale(judgement_version, &signature);
-    let person = (valid && !stale && !person.is_empty()).then(|| person.to_string());
+    let person = (valid && !person.is_empty()).then(|| person.to_string());
     let by_bot = (person.is_some() && by_bot == "true").then_some(true);
     let proof = DecoratedExpressionProof {
         key,
@@ -1247,11 +1227,8 @@ struct LinkWrite {
 /// and the signer's key log, never from the caller. `valid` is what
 /// `proofValid` records, `verdict` the stored verdict, `person` the person
 /// the signer stands for, `by_bot` whether that signer is a bot key of the
-/// person's log. A judgement is written with the version of the rules now in force
-/// ([`JUDGEMENT_VERSION`]). `keep`: the reifier's stored judgement stays
-/// (a `valid` is not replaced by `cantCheck`), so none is written; the bot mark and the
-/// judgement version stay as stored too, and a stale stored `valid` stays stale, so the
-/// re-check judges it again once the log is known.
+/// person. `keep`: the reifier's stored judgement stays (a `valid` is not
+/// replaced by `cantCheck`), so none is written.
 struct Judgement {
     valid: bool,
     verdict: String,
@@ -1308,7 +1285,6 @@ fn link_quads(
         (ONT_TIMESTAMP, Some(&link.timestamp)),
         (ONT_STATUS, Some(status_str(status))),
     ];
-    let version_str = JUDGEMENT_VERSION.to_string();
     let judged = if judgement.keep {
         vec![]
     } else {
@@ -1317,7 +1293,6 @@ fn link_quads(
             (ONT_LINK_VERDICT, Some(judgement.verdict.as_str())),
             (ONT_PERSON, judgement.person.as_deref()),
             (ONT_BY_BOT, judgement.by_bot.then_some("true")),
-            (ONT_JUDGEMENT_VERSION, Some(version_str.as_str())),
         ]
     };
     match write {
@@ -1563,7 +1538,7 @@ fn signed_link_of(
     // A signature verifies against the author's DID whatever key it names,
     // so the key the link was stored with is the one naming the author. The
     // candidate is chosen by its signature alone: the verdict (revocation
-    // order, freshness, expiry) is judged afterwards from the restored proof,
+    // order, freshness) is judged afterwards from the restored proof,
     // and a genuine proof whose verdict does not count is still the one.
     keys.sort_by_key(|key| !key.starts_with(author.as_str()));
     let verified = targets.iter().find_map(|target| {
@@ -1682,7 +1657,7 @@ pub struct SparqlStore {
 pub(crate) fn decorated_links_query(source_constraint: &str, filter: &str) -> String {
     format!(
         r#"PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?byBot ?judgementVersion ?status WHERE {{
+SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?byBot ?status WHERE {{
     {source_constraint}
     ?source ?predicate ?target .
     ?reifier rdf:reifies <<( ?source ?predicate ?target )>> .
@@ -1696,7 +1671,6 @@ SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proo
     OPTIONAL {{ ?reifier <ad4m://ontology/linkVerdict> ?linkVerdict . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/person> ?person . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/byBot> ?byBot . }}
-    OPTIONAL {{ ?reifier <ad4m://ontology/judgementVersion> ?judgementVersion . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/status> ?status . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
 }}"#
@@ -2721,17 +2695,6 @@ impl SparqlStore {
         self.remove_reifier_annotation(link, ONT_WIRE_TARGET)
     }
 
-    /// Drop the `byBot` and `judgementVersion` quads from a link's reifier, so
-    /// the store looks like one an earlier revision wrote: a bot's valid link
-    /// without the bot mark or a judgement version.
-    #[cfg(test)]
-    pub(crate) fn remove_bot_mark_and_version(&self, link: &LinkExpression) -> Result<(), Error> {
-        // A link whose judgement wrote no mark (a `cantCheck`, a `notInScope`) loses only
-        // what it has.
-        let _ = self.remove_reifier_annotation(link, ONT_BY_BOT);
-        self.remove_reifier_annotation(link, ONT_JUDGEMENT_VERSION)
-    }
-
     #[cfg(test)]
     fn remove_reifier_annotation(
         &self,
@@ -2933,60 +2896,6 @@ impl SparqlStore {
             ),
         );
         self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
-    }
-
-    /// The links a re-check judges again: stored `cantCheck`, or judged before the rules
-    /// now in force (a `judgementVersion` older than [`JUDGEMENT_VERSION`], or none), a
-    /// page of at most `limit` in reifier order after the reifier `after` ([`reifier_of`]
-    /// of the last link of the previous page). Only a signed row can be stale
-    /// ([`judgement_stale`]): an unsigned row without a version would never be rewritten,
-    /// and would hold a place in every batch. Each link carries whether it is stale: a
-    /// stale row is rewritten even when its verdict and person come out the same, so its
-    /// judgement gains the version.
-    pub fn links_to_rejudge(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<(DecoratedLinkExpression, bool)>, Error> {
-        let query = decorated_links_query(
-            "",
-            &after_reifier(
-                &format!(
-                    "?linkVerdict = {} || (BOUND(?proofSig) && STRLEN(?proofSig) > 0 && \
-                     (!BOUND(?judgementVersion) || \
-                     <http://www.w3.org/2001/XMLSchema#integer>(?judgementVersion) < {}))",
-                    sparql_string(&LinkVerdict::CantCheck.stored()),
-                    JUDGEMENT_VERSION,
-                ),
-                after,
-            ),
-        );
-        let results = self
-            .sparql_evaluator(&EvalStop::none())
-            .parse_query(&format!("{query} {}", page_order(limit)))
-            .map_err(|e| anyhow!("Failed to parse link query: {}", e))?
-            .on_store(&self.store)
-            .execute()
-            .map_err(|e| anyhow!("link query failed: {}", e))?;
-        let mut links = Vec::new();
-        let QueryResults::Solutions(solutions) = results else {
-            return Ok(links);
-        };
-        for solution in solutions {
-            let solution = solution?;
-            let version = match solution.get("judgementVersion") {
-                Some(Term::Literal(l)) => l.value().to_string(),
-                _ => String::new(),
-            };
-            let signature = match solution.get("proofSig") {
-                Some(Term::Literal(l)) => l.value().to_string(),
-                _ => String::new(),
-            };
-            if let Some(link) = self.link_from_solution(&solution) {
-                links.push((link, judgement_stale(&version, &signature)));
-            }
-        }
-        Ok(links)
     }
 
     /// The links stored with a person (a valid link whose signer a key log lists): a page of at
@@ -3351,7 +3260,6 @@ impl SparqlStore {
                 let mut verdict_str = String::new();
                 let mut person = String::new();
                 let mut by_bot = String::new();
-                let mut judgement_version = String::new();
                 let mut status_val = String::new();
                 let mut wire_target = None;
                 for ann_quad in self.store.quads_for_pattern(
@@ -3376,7 +3284,6 @@ impl SparqlStore {
                         ONT_LINK_VERDICT => verdict_str = value,
                         ONT_PERSON => person = value,
                         ONT_BY_BOT => by_bot = value,
-                        ONT_JUDGEMENT_VERSION => judgement_version = value,
                         ONT_STATUS => status_val = value,
                         ONT_WIRE_TARGET => wire_target = Some(value),
                         _ => {}
@@ -3435,7 +3342,6 @@ impl SparqlStore {
                     &proof_valid_str,
                     &person,
                     &by_bot,
-                    &judgement_version,
                 );
                 let status = status_from_str(&status_val);
 
@@ -3670,7 +3576,6 @@ impl SparqlStore {
             &get_str("proofValid"),
             &get_str("person"),
             &get_str("byBot"),
-            &get_str("judgementVersion"),
         );
         let status = status_from_str(&get_str("status"));
 
@@ -4822,10 +4727,9 @@ mod tests {
             GraphName::NamedNode(NamedNode::new_unchecked(RECEIPTS_GRAPH))
         );
 
-        // Should have: 1 direct triple + 1 reifier + 8 metadata (no anchor, no person for
-        // a link without an anchor whose key no log lists; the judgement version always
-        // writes) = 10 quads
-        assert_eq!(linked.len(), 10, "Expected 10 quads in the default graph");
+        // Should have: 1 direct triple + 1 reifier + 7 metadata (no anchor, no person for a
+        // link without an anchor whose key no log lists) = 9 quads
+        assert_eq!(linked.len(), 9, "Expected 9 quads in the default graph");
     }
 
     /// The canonical storage model needs no migration: a `literal:*` wire target
@@ -5463,8 +5367,8 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(
             svc.quad_count(),
-            10,
-            "direct triple, rdf:reifies, 8 annotations (the judgement version among them)"
+            9,
+            "direct triple, rdf:reifies, 7 annotations"
         );
 
         svc.remove_link(&link).unwrap();
@@ -5511,30 +5415,6 @@ mod tests {
             "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
         );
         assert_eq!(results[0].author, signer.did);
-    }
-
-    /// Only a signed row can carry a stale judgement: an unsigned row stored before the
-    /// judgement version is never rejudged into anything else, so it must not take a place in
-    /// the re-check's batch (it would come back on every tick and keep the stale signed rows
-    /// behind it out).
-    #[test]
-    fn an_unsigned_row_without_a_judgement_version_is_not_rejudged() {
-        let signer = TestSigner::generate();
-        let svc = new_service();
-        let signed = make_link(&signer, "s://a", "p://x", "t://signed");
-        let mut unsigned = make_link(&signer, "s://a", "p://x", "t://unsigned");
-        unsigned.proof.signature = String::new();
-        for link in [&signed, &unsigned] {
-            svc.add_link(link).unwrap();
-            svc.remove_bot_mark_and_version(link).unwrap();
-        }
-        let targets: Vec<String> = svc
-            .links_to_rejudge(None, 10)
-            .unwrap()
-            .into_iter()
-            .map(|(link, _)| link.data.target)
-            .collect();
-        assert_eq!(targets, vec!["t://signed".to_string()]);
     }
 
     // ── Validate readonly ──

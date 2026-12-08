@@ -217,11 +217,6 @@ export const STATIC_TOOL_DEFS: McpTool[] =
         "url": {
           "description": "Neighbourhood URL to join (e.g. neighbourhood://Qm...)",
           "type": "string"
-        },
-        "reason": {
-          "description": "Why you join. Required when you are a bot: the executor refuses a bot's join without\none (`reason-required`) and keeps it in the activity log your owner reads.",
-          "type": "string",
-          "nullable": true
         }
       },
       "required": [
@@ -290,11 +285,6 @@ export const STATIC_TOOL_DEFS: McpTool[] =
         "target": {
           "description": "Link target URI",
           "type": "string"
-        },
-        "reason": {
-          "description": "Why you make this change. Required when you are a bot: the executor refuses a bot's\nwrite without one (`reason-required`) and keeps it in the activity log your owner reads.",
-          "type": "string",
-          "nullable": true
         }
       },
       "required": [

@@ -525,17 +525,11 @@ impl HandlerMap {
         ctx: Arc<RequestContext>,
     ) -> Result<Value, WsRpcError> {
         let entry = self.entry(msg_type)?;
-        let answer = match Self::admit_entry(entry, msg_type, &params, &ctx, true).await {
+        let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
             // The link writes the handler makes count for the caller's agent (`GET /metrics`).
-            Ok(pending) => {
+            Ok(()) => {
                 let did = ctx.session.acts_as_did();
-                let answer =
-                    crate::metrics::as_caller(did.as_deref(), (entry.handler)(params, ctx)).await;
-                // A bot's write or join goes to its activity log with what it answered.
-                if let Some(pending) = pending {
-                    pending.finish(answer.as_ref().map(|_| ()));
-                }
-                answer
+                crate::metrics::as_caller(did.as_deref(), (entry.handler)(params, ctx)).await
             }
             Err(e) => Err(e),
         };
@@ -559,9 +553,7 @@ impl HandlerMap {
         params: &Value,
         ctx: &RequestContext,
     ) -> Result<(), WsRpcError> {
-        Self::admit_entry(self.entry(msg_type)?, msg_type, params, ctx, false)
-            .await
-            .map(|_| ())
+        Self::admit_entry(self.entry(msg_type)?, msg_type, params, ctx).await
     }
 
     fn entry(&self, msg_type: &str) -> Result<&Entry, WsRpcError> {
@@ -570,17 +562,12 @@ impl HandlerMap {
             .ok_or_else(|| WsRpcError::not_found(format!("Unknown type: {}", msg_type)))
     }
 
-    /// `record`: the call runs if admitted, so a bot's call goes to its activity log
-    /// (`crate::bots::admit`): a refusal now, an admitted write or join as the returned
-    /// [`crate::bots::log::Pending`] once it answered (a refusal by the method's own guard
-    /// here). A check alone (`admit`) records nothing.
     async fn admit_entry(
         entry: &Entry,
         msg_type: &str,
         params: &Value,
         ctx: &RequestContext,
-        record: bool,
-    ) -> Result<Option<crate::bots::log::Pending>, WsRpcError> {
+    ) -> Result<(), WsRpcError> {
         (entry.params)(params).map_err(|e| {
             WsRpcError::bad_request(format!("Invalid params for {}: {}", msg_type, e))
         })?;
@@ -590,11 +577,14 @@ impl HandlerMap {
             // refuses the custody credential off loopback). The handlers of the channel's own
             // calls check `identity::custody::admit` as well.
             Some(_) if ctx.session.principal == crate::agent::session::Principal::Custody => {
-                crate::identity::custody::admit_call(msg_type, &ctx.session)?;
-                Ok(None)
+                crate::identity::custody::admit_call(msg_type, &ctx.session)
             }
             Some(guard) => {
-                admit_guarded(guard, entry.local_only, msg_type, params, ctx, record).await
+                guard.admit(msg_type, params, ctx).await?;
+                if entry.local_only && !ctx.session.is_operator_on_this_machine() {
+                    return Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY));
+                }
+                Ok(())
             }
             // `require_guards` stops a map with such a method at start-up; a map built
             // without it still refuses the call.
@@ -631,45 +621,6 @@ impl HandlerMap {
 
 // ── Build the handler map ───────────────────────────────────────────────────
 
-/// Whether `ctx` may make the call `msg_type` guarded by `guard`: a bot's grant, then the
-/// guard. The handler map runs this for every method, and the MCP perspective helpers for what
-/// a tool does past the map. `record`: the call runs if admitted, so a bot's refusal goes to its
-/// activity log, and an admitted write or join comes back as the [`crate::bots::log::Pending`]
-/// the caller settles with its answer.
-pub(crate) async fn admit_guarded(
-    guard: &Guard,
-    local_only: bool,
-    msg_type: &str,
-    params: &Value,
-    ctx: &RequestContext,
-    record: bool,
-) -> Result<Option<crate::bots::log::Pending>, WsRpcError> {
-    // A bot's session acts within its owner's grant first, whatever its capabilities: a bot's
-    // token holds a user's default ones. A managed agent is refused while the registry has not
-    // loaded (`classify`): one that cannot be told a bot must not pass as a user.
-    let mut pending = None;
-    if let Some(did) = ctx.session.managed_did() {
-        if let Some(bot) = crate::bots::classify(did)? {
-            pending = crate::bots::admit(&bot, msg_type, guard, params, ctx, record).await?;
-        }
-    }
-    let checked = match guard.admit(msg_type, params, ctx).await {
-        Ok(()) if local_only && !ctx.session.is_operator_on_this_machine() => {
-            Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY))
-        }
-        checked => checked,
-    };
-    match checked {
-        Ok(()) => Ok(pending),
-        Err(e) => {
-            if let Some(pending) = pending {
-                pending.finish(Err(&e));
-            }
-            Err(e)
-        }
-    }
-}
-
 /// Build the complete handler map by calling each module's registration function.
 ///
 /// This is the ONLY place that lists modules — each module owns its own handlers.
@@ -691,7 +642,6 @@ pub fn build_handler_map() -> HandlerMap {
     super::sfu_ws::register_ws_handlers(&mut map);
     super::identity_ws::register_ws_handlers(&mut map);
     super::key_login_ws::register_ws_handlers(&mut map);
-    super::bots_ws::register_ws_handlers(&mut map);
     // Event type → the perspectives wanted (`null`: all); replaces the socket's interest.
     map.inline::<super::event_interest::WatchParams, bool>(super::event_interest::WATCH);
     map.inline::<NoParams, bool>(super::event_interest::UNWATCH);

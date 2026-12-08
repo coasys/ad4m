@@ -1771,6 +1771,69 @@ async fn a_phone_links_another_device_and_revokes_it() {
     assert_eq!(refusal.code, 409);
 }
 
+// A bot offer passes through `ViaStore` like any offer: the phone-held identity opens and
+// confirms it, the claiming key binds with the bot mark, `identity.devices` says so, and the
+// bot's key signs no call for the person.
+#[tokio::test]
+async fn a_bot_offer_links_through_via_store_and_the_bot_signs_nothing_for_the_person() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 47).await;
+
+    let flow = LinkFlow::open(
+        &holder,
+        &holder_vault,
+        &did,
+        OfferKind::Bot,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let bot = phone(&router, 8, None);
+    let claimed = claim(&bot, &flow.offer_string(), Some("helper")).await;
+    assert_eq!(claimed["kind"], "bot");
+    accept(&bot, &claimed["offerId"]).await;
+    let seen = flow.wait_for_claim().await.unwrap();
+    assert!(!flow.may_keep(&seen));
+    let linked = flow
+        .confirm(&seen, entry("helper", DeviceKind::Server), false)
+        .await
+        .unwrap();
+    assert_eq!(linked.key_id, "d2");
+    let join = join_status(&bot, &claimed["offerId"]).await;
+    assert_eq!(join["state"], "spent");
+    assert_eq!(join["keyId"], "d2");
+
+    let devices = holder
+        .rpc()
+        .call("identity.devices", json!({}))
+        .await
+        .unwrap();
+    let marks: Vec<(&str, bool)> = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["keyId"].as_str().unwrap(), d["bot"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(marks, [("d1", false), ("d2", true)]);
+
+    let refusal = bot
+        .rpc()
+        .call("identity.requests", json!({ "since": 0 }))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, 409);
+    assert!(
+        refusal.message.starts_with("no-identity"),
+        "{}",
+        refusal.message
+    );
+}
+
 // The restore's record reads and writes: a record sealed with `recoveryKey` is read through
 // the words' recovery secret, and a master-signed request passes the phone through to the
 // store — as `record::read_as`/`write_as` with `Reader::Recovery` do it. Then the full

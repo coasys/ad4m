@@ -1866,43 +1866,22 @@ async fn link_adds_a_second_executor_with_one_unlock_and_one_match_code() {
     assert_eq!(vault.unlocks(), vec![MasterUse::Link]);
 }
 
-/// A bot offer carries its scope: the executor's claim answers kind `bot`, and the add the
-/// holder confirms lists the claimed key with the bot mark and that scope. `open` refuses the
-/// bot kind, which needs a scope.
+/// A bot is linked by the same flow as a device: its key joins the log with the bot mark, and
+/// it gets no master key and no copy of the private record.
 #[tokio::test]
-async fn a_bot_offer_adds_the_claimed_key_with_the_bot_mark_and_its_scope() {
+async fn a_bot_offer_adds_a_device_key_with_the_bot_mark_by_the_same_flow() {
     let store = TestStore::new();
     let a = custody(&store, 1);
     let b = custody(&store, 2);
     let vault = MemoryVault::new();
     let did = create(&a, &vault, 5).await;
 
-    let without_scope = LinkFlow::open(
+    let flow = LinkFlow::open(
         &a,
         &vault,
         &did,
         OfferKind::Bot,
         None,
-        STORE_URL,
-        &SystemClock,
-        &OsRandom,
-    )
-    .await;
-    assert!(
-        matches!(&without_scope, Err(ClientError::Protocol(_))),
-        "{:?}",
-        without_scope.err()
-    );
-
-    let scope = ad4m_identity_core::BotScope {
-        can: vec!["read".into(), "write".into()],
-        expires: SystemClock.now() + 3600,
-    };
-    let flow = LinkFlow::open_bot(
-        &a,
-        &vault,
-        &did,
-        scope.clone(),
         STORE_URL,
         &SystemClock,
         &OsRandom,
@@ -1913,17 +1892,22 @@ async fn a_bot_offer_adds_the_claimed_key_with_the_bot_mark_and_its_scope() {
     assert_eq!(claimed_b["kind"], "bot");
     let claimed = flow.wait_for_claim().await.unwrap();
     assert_eq!(claimed.match_code, claimed_b["matchCode"]);
+    assert!(!flow.may_keep(&claimed));
     let linked = flow
-        .confirm(&claimed, entry("helper", DeviceKind::Bot), false)
+        .confirm(&claimed, entry("helper", DeviceKind::Server), false)
         .await
         .unwrap();
-    assert_eq!(linked.key_id.as_str(), "d2");
+    assert_eq!((linked.head.seq, linked.key_id.as_str()), (1, "d2"));
+    assert!(linked.master.is_none());
+    assert_eq!(join(&b, &claimed_b["offerId"]).await["state"], "spent");
 
-    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
-    let state = chain.state();
-    assert_eq!(state.bot_scope_at("d2", linked.head.seq), Some(&scope));
-    // The executor's own key stays a standing key.
-    assert_eq!(state.bot_scope_at("d1", linked.head.seq), None);
+    let log = a.log(&did, 0, true).await.unwrap();
+    let events: Vec<ad4m_identity_core::Event> = serde_json::from_value(json!(log.events)).unwrap();
+    let chain = ad4m_identity_core::fold(&events).unwrap();
+    assert!(chain.state().is_bot(&"d2".to_string()));
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert!(!opened.record.devices.is_empty());
+    assert!(record::read(&b, &vault, &did).await.is_err());
 }
 
 /// An offer bound to a scanned device string: its ticket carries the offer string's fields and
