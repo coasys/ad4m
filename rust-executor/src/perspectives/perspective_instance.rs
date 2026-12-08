@@ -4578,9 +4578,14 @@ impl PerspectiveInstance {
                     .unwrap_or_else(PoisonError::into_inner)
                     .due();
                 if !due.is_empty() {
-                    let scope = super::Recheck::Signers(due.into_iter().collect());
+                    // Read before the scan: a write landing during it shows as a newer one.
+                    let generation = self.sparql_store.write_generation();
+                    let scope = super::Recheck::Signers(due.iter().cloned().collect());
                     match Box::pin(self.recheck_links_paged(&scope, page)).await {
-                        Ok(more) => changed += more,
+                        Ok(more) => {
+                            changed += more;
+                            self.retire_empty_signers(&due, generation);
+                        }
                         Err(e) => {
                             unreadable.get_or_insert(e.to_string());
                         }
@@ -4603,6 +4608,36 @@ impl PerspectiveInstance {
                 "re-check incomplete after {changed} rewrites: {e}"
             )),
             None => Ok(changed),
+        }
+    }
+
+    /// After a complete, successful scan of `signers`: forgets each that has no stored link
+    /// left (its links were deleted, so no re-check can settle it and it would be picked
+    /// every tick, starving later signers). Skipped when any write landed since `generation`
+    /// was read: the signer is then kept and judged on a later tick.
+    fn retire_empty_signers(&self, signers: &[String], generation: u64) {
+        if self.sparql_store.write_generation() != generation {
+            return;
+        }
+        let mut empty = Vec::new();
+        for signer in signers {
+            match self
+                .sparql_store
+                .links_by_authors(std::slice::from_ref(signer), None, 1)
+            {
+                Ok(rows) if rows.is_empty() => empty.push(signer),
+                _ => {}
+            }
+        }
+        if empty.is_empty() || self.sparql_store.write_generation() != generation {
+            return;
+        }
+        let mut undiscovered = self
+            .undiscovered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for signer in empty {
+            undiscovered.settle(signer);
         }
     }
 
@@ -11038,6 +11073,92 @@ mod tests {
         for log in &logs {
             global_key_map().forget(&log.scid());
         }
+    }
+
+    /// Signers whose links were all deleted stay in the undiscovered set with nothing to
+    /// re-check: a full batch of them must not starve a retained signer queued behind them.
+    ///
+    /// Turns red on: empty authors never leaving the set (every tick picks the same batch).
+    #[tokio::test]
+    async fn empty_authors_leave_the_undiscovered_set_and_do_not_starve_a_valid_signer() {
+        use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache};
+        use crate::identity::resolver::Resolver;
+        use std::sync::Arc;
+
+        let perspective = setup().await;
+        let log = TestLog::new(190);
+        let person = ad4m_identity_core::did_of(&log.scid());
+        let empties: Vec<String> = (0..crate::perspectives::undiscovered::TAKE_PER_TICK)
+            .map(|i| format!("did:key:zGone{i:03}"))
+            .collect();
+        {
+            let mut set = perspective.undiscovered.lock().unwrap();
+            for e in &empties {
+                set.defer(e);
+            }
+        }
+        let link = restored_valid_row(&log.device, "ad4m://retained");
+        let retained = link.author.clone();
+        perspective
+            .sparql_store
+            .reload_rows(vec![(
+                link,
+                false,
+                Some(LinkVerdict::Valid),
+                crate::perspectives::sparql_store::RowReceipt::Fresh,
+            )])
+            .unwrap();
+        perspective.undiscovered.lock().unwrap().defer(&retained);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            KelCache::open(
+                &dir.path().join("ad4m_db.sqlite"),
+                vec![store_key().multikey()],
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
+        let resolver = Arc::new(Resolver::new(cache, backend, None, false));
+        for _ in 0..4 {
+            crate::identity::with_test_resolver(
+                resolver.clone(),
+                perspective.recheck_links(&crate::perspectives::Recheck::CantCheck),
+            )
+            .await
+            .unwrap();
+        }
+        let stored = perspective
+            .sparql_store
+            .get_all_links(&EvalStop::none())
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].person.as_deref(), Some(person.as_str()));
+        assert_eq!(perspective.undiscovered.lock().unwrap().len(), 0);
+        global_key_map().forget(&log.scid());
+    }
+
+    /// A write landing during the scan keeps the author: it may have just written a link.
+    #[tokio::test]
+    async fn a_write_during_the_scan_keeps_an_empty_author_in_the_set() {
+        let perspective = setup().await;
+        let gone = vec!["did:key:zGone".to_string()];
+        perspective.undiscovered.lock().unwrap().defer(&gone[0]);
+        let generation = perspective.sparql_store.write_generation();
+        perspective
+            .sparql_store
+            .add_link(&restored_valid_row(
+                &crate::identity::cache::tests::TestLog::new(191).device,
+                "ad4m://concurrent",
+            ))
+            .unwrap();
+        assert_ne!(perspective.sparql_store.write_generation(), generation);
+        perspective.retire_empty_signers(&gone, generation);
+        assert_eq!(perspective.undiscovered.lock().unwrap().len(), 1);
+        perspective.retire_empty_signers(&gone, perspective.sparql_store.write_generation());
+        assert_eq!(perspective.undiscovered.lock().unwrap().len(), 0);
     }
 
     /// A restart whose boot sweep meets the key index down for a signer: the counted row keeps
