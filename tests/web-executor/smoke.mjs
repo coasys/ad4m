@@ -128,7 +128,7 @@ function queryConnection() {
     const frame = JSON.parse(text);
     replies.get(frame.id)?.resolve(frame);
     if (frame.type === 'query-subscription-update' && frame.subscriptionId === 'survivor' &&
-        JSON.stringify(frame.added ?? []).includes('test://smoke/live-target')) changed.resolve();
+        JSON.stringify(frame.result ?? []).includes('test://smoke/live-target')) changed.resolve();
   }, closed.resolve);
   return {
     async subscribe(subscriptionId) {
