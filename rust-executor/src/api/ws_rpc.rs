@@ -33,9 +33,9 @@ use crate::secret::Secret;
 use crate::types::RequestContext;
 
 use super::auth::AppState;
-use super::rpc_session::{caller_label, serve, ConnStats, Connection, Written};
 #[cfg(test)]
 use super::rpc_session::PONG;
+use super::rpc_session::{caller_label, serve, ConnStats, Connection, Written};
 use super::ws_handler::HandlerMap;
 
 // ── Auth query param ────────────────────────────────────────────────────────

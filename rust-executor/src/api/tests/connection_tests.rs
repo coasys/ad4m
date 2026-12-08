@@ -68,7 +68,11 @@ impl Socket {
         let conn = Connection::new(Arc::new(handlers), ctx, tx);
         let connection = Some(connection_id.clone());
         let events = build_event_stream(listener(did), conn.interest(), connection).await;
-        let served = tokio::spawn(serve_with_events(conn, UnboundedReceiverStream::new(incoming), events));
+        let served = tokio::spawn(serve_with_events(
+            conn,
+            UnboundedReceiverStream::new(incoming),
+            events,
+        ));
         Self {
             connection_id,
             input: Some(input),

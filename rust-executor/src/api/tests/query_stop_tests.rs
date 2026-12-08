@@ -67,7 +67,11 @@ impl Socket {
         let (input, incoming) = mpsc::unbounded_channel();
         let conn = Connection::new(Arc::new(build_handler_map()), ctx, tx);
         let events = build_event_stream(listener(DID), conn.interest(), Some(connection_id)).await;
-        let served = tokio::spawn(serve_with_events(conn, UnboundedReceiverStream::new(incoming), events));
+        let served = tokio::spawn(serve_with_events(
+            conn,
+            UnboundedReceiverStream::new(incoming),
+            events,
+        ));
         Self {
             input: Some(input),
             out,
