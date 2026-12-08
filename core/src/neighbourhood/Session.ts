@@ -625,6 +625,14 @@ export function createSession(config: SessionImplConfig): Session {
                     )
                 }
 
+                // Which ICE list a pair runs on decides whether it can connect
+                // at all — log the source before any RTCPeerConnection exists.
+                console.debug(
+                    `session: mesh join ${roomId};`,
+                    sfuConfig?.iceServers?.length
+                        ? `ICE servers from sfu.getConfig (${sfuConfig.iceServers.length} entr${sfuConfig.iceServers.length === 1 ? "y" : "ies"})`
+                        : "no sfuConfig.iceServers — public STUN fallback",
+                )
                 const mesh = new MeshManager({
                     channel,
                     callId: roomId,
