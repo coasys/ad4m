@@ -40,6 +40,15 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   typed event (`Topic::LinkAdded/LinkRemoved/LinkUpdated`, one event to all owners via
   `publish_to_owners`, the main agent if unowned) → commit to
   link language if `LinkStatus::Shared`. Use the same sequence; a helper `apply_diff` is planned.
+  The persist step (`persist_link_diff`) writes the whole diff in one store transaction
+  (`SparqlStore::apply_diff`); a write the store refuses fails the call with nothing written,
+  and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`
+  instead, which writes link by link and publishes only the links it wrote.
+- `SparqlStore::reload` (the boot rebuild, `sync_existing_links_to_sparql`) clears and rewrites
+  the links in one transaction under the writer lock (the receipts stay): a read in one SPARQL
+  query or one store call never sees the store empty or half written, and a failed reload leaves
+  the old contents. A read of several store calls (`for_each_matched_link`: a triple scan, then a
+  reifier scan per triple) takes a snapshot per call and can see both sides, as with any write.
 - SHACL triples are the source of truth for shapes. A class is its target class IRI; the name
   index is two links on it: `rdf://type ad4m://SubjectClass` and `ad4m://shape <shape URI>`.
   Links from older versions (`ad4m://has_subject_class`, `ad4m://sdna`, `ad4m://has_shacl`,
