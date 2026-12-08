@@ -68,7 +68,7 @@ members, and no others:
 | `scid` | string | the SCID of the log |
 | `seq` | integer | 0 for the first event, then +1 |
 | `prev` | string or null | the hash of the event before; `null` at seq 0 |
-| `op` | string | one of `incept`, `add`, `revoke`, `unlink`, `rotate`, `scope` |
+| `op` | string | one of `incept`, `add`, `revoke`, `unlink`, `rotate` |
 | *op members* | | below |
 | `proof` | array | Data Integrity proofs; left out only on an unsigned event, never empty |
 
@@ -79,19 +79,17 @@ members, and no others:
 | `revoke` | `revoke` (one or more device key ids), `since` (integer ms since the epoch; left out when absent) | the current master key |
 | `unlink` | `unlink` (one device key id) | the current master key, or the named key itself |
 | `rotate` | `master` (the revealed key), `salt`, `next` (commitment or `null`), `unlink` (device key ids; left out when empty) | the revealed key |
-| `scope` | `key` (a bot key id), `can`, `expires` | the current master key |
 
 A device key has one of two flat forms, and no other member:
 
 ```json
 { "id": "d1", "sign": "z6Mk…", "enc": "z6LS…" }
-{ "id": "d2", "sign": "z6Mk…", "enc": "z6LS…", "kind": "bot", "can": ["read"], "expires": 1750000000 }
+{ "id": "d2", "sign": "z6Mk…", "enc": "z6LS…", "kind": "bot" }
 ```
 
-The first is a standing key, valid until an event ends it. The second is a bot key with its
-actions (`read`, `write`, `join`) and its expiry (unix seconds). Only a bot key expires: a
-bot grant is meant to lapse, while a device key's validity over time comes from the log's
-ordered events, never from a reader's clock. A log holds nothing else: no names, device
+The first is a standing key, the second a bot key: a device key with the bot mark. Both are
+valid until an event ends them: a key's validity over time comes from the log's ordered
+events, never from a reader's clock. A log holds nothing else: no names, device
 models, addresses, endpoints, emails or free text. The private record, kept outside the log,
 holds names. `fold` does not read `offer` or
 `coSig`; the store checks them against the claim (the claim check, listed in
@@ -125,10 +123,8 @@ rule. Each rule names the error that the reference implementation returns
 - **P3** `op` is one of the five (`Format(UnknownOp)`); the event holds only the members of section 3
   for its op (`Format(UnknownField)`); each member has its type (`Format(Missing)`,
   `Format(Type)`).
-- **P4** A device key holds only `id`, `sign`, `enc`, `kind`, `can`, `expires`
-  (`Format(UnknownField)`); `can` without `kind: "bot"` fails (`CanWithoutBotMark`), and so
-  does `expires` without it (`ExpiresWithoutBotMark`); `kind` is
-  `bot` or absent (`Format(UnsupportedKind)`); a bot key carries `can` and `expires`.
+- **P4** A device key holds only `id`, `sign`, `enc`, `kind` (`Format(UnknownField)`);
+  `kind` is `bot` or absent (`Format(UnsupportedKind)`).
 - **P5** `kind` of an `incept` is `human`; `group` is reserved (`Format(UnsupportedKind)`).
 - **P6** The event serialises back to exactly the JSON it came from: an empty `proof` or an
   empty `unlink` on `rotate` is left out, never written as `[]` (`Format(NotCanonical)`).
@@ -137,7 +133,7 @@ rule. Each rule names the error that the reference implementation returns
   text before it is parsed into a value, since a parser keeping the first of two members and one
   keeping the last would read two different events from the same bytes.
 - **P7** The canonical JSON text of the event (section 4), proofs included, is at most
-  65 536 bytes (`Format(TooLarge)`). `offer`, `coSig` and `can` have no length limit of their
+  65 536 bytes (`Format(TooLarge)`). `offer` and `coSig` have no length limit of their
   own (`salt` has: K13), so this limit stops one signed event from growing without bound.
 
 **Order and links** (the hash-chain module, before any rule below):
@@ -192,45 +188,35 @@ rule. Each rule names the error that the reference implementation returns
 - **K13** `rotate`: `salt` is base58btc of 16 bytes (`Format(BadSalt)`); `master` and `salt`
   hash to the stored `next` (`NextMismatch`); the revealed key signs as `m<n+1>`; its `unlink`
   follows K16 (an unknown, revoked or already unlinked key is refused); `next` is a multihash or `null`.
-- **K14** `scope` names a device key (`UnknownKey`) that no event ended (`RevokedKey`) and that
-  carries the bot mark (`NotABot`); signed by the current master.
 - **K16** `unlink` names one device key of this log (`UnknownKey`: a master key is not one)
   that no event ended: not revoked (`RevokedKey`), not unlinked (`UnlinkedKey`). It is signed
   by the current master or by the named key itself, with exactly one proof (K10): a proof by
-  any other key fails. A key that is unlinked signs nothing new; a `scope` of it is refused
-  (`UnlinkedKey`).
+  any other key fails. A key that is unlinked signs nothing new.
 - **K17** The time of a `revoke`'s `since` is the store's, not the event's: the store that
   appends a `revoke` refuses a `since` later than its own append time of the event, or before
   its append time of the `add` of any key the event names (there is no other lower bound). Omitted, `since` means the append time of the revoke. `since` is
   the time from which the person no longer trusts the key; a reader uses it for links it
   received at or after that time (the executor's link rules), and for a private record the store
   accepted at or after it (section 17).
-- **K15** A bot scope (in `add` or `scope`) names at least one action (`EmptyScope`), each one of
-  `read`, `write`, `join` (`Format(UnknownAction)`). `expires` is checked only as an integer
-  below 2^53; the core reads no clock.
 
 **Effects**:
 
 - `incept`: master #0 and the listed keys take effect at seq 0; `next` is stored.
-- `add`: the key takes effect at its seq; a bot key's scope is recorded at that seq.
+- `add`: the key takes effect at its seq.
 - `revoke`: each key stops at its seq, unless an `unlink` stopped it earlier.
 - `unlink`: the key stops at its seq: valid below it, as for a revoke.
 - `rotate`: master *n* stops and master *n*+1 starts at its seq; the keys it unlinks stop as for
   an `unlink` (never revoked: links anchored before it stay valid); `next` is
   replaced. With `next: null` the log ends: every key stops at that seq.
-- `scope`: the bot key's scope is replaced from its seq.
 
 ## 6. Key validity
 
 `fold` gives the state after the head: every master and device key with the seq that added it
-and the seq that ended it, the bot scopes per seq, `next`, and `ended`.
+and the seq that ended it, whether a key carries the bot mark, `next`, and `ended`.
 
 - `key_valid_at(k, s)`: `k` (a key id or a signing multikey) was added at or before `s` and not
   revoked, replaced, unlinked or ended at or before `s`. A key revoked or unlinked at *N* stays
   valid below *N*.
-- `key_valid_at_time(k, s, t)`: `key_valid_at(k, s)`, and for a bot key `t < expires` of the
-  scope in force at `s`. `t` is the caller's trusted time. For every other key it equals
-  `key_valid_at(k, s)`.
 - The current master is the last master, until the log ends.
 
 ## 7. The `coasys:kel` domain
@@ -310,14 +296,13 @@ before `?` and `#`; it is what the document's `id` holds, whatever `src` the URL
 ## 9. DID document
 
 The DID document of a log at seq *s* is a pure function of the state after *s* and of the
-`src` list the resolver's caller gives, which fills only `alsoKnownAs`. It reads no clock: a bot scope's expiry is a property of its verification method, never a filter, and a
-verifier compares it with its own trusted time (`key_valid_at_time`, section 6). The
+`src` list the resolver's caller gives, which fills only `alsoKnownAs`. It reads no clock. The
 reference is `ad4m_identity_core::did_document`.
 
 | Log item at *s* | DID document | Why |
 |---|---|---|
 | Standing device key `dN` valid at *s* (`key_valid_at`) | `verificationMethod` `#dN`: `Multikey`, `publicKeyMultibase` = its `sign`. Listed in `authentication` and `assertionMethod` | devices sign as the person: links, records, logins |
-| Bot key valid at *s* | `verificationMethod` `#dN` with `"coasys:bot": {"can": […], "expires": …}`, the scope in force at *s*. Listed only in `capabilityInvocation`, never in `authentication` or `assertionMethod` | a bot acts within a scope, not as the person: a generic verifier must not take a bot's statement as the person's |
+| Bot key valid at *s* | `verificationMethod` `#dN` with `"coasys:bot": true`. Listed only in `capabilityInvocation`, never in `authentication` or `assertionMethod` | a bot is not the person: a generic verifier must not take a bot's statement as the person's |
 | The `enc` key of each standing key | `verificationMethod` `#dN-enc`: `Multikey`, `publicKeyMultibase` = its `enc`. Listed in `keyAgreement` | where messages to the person are sealed. A bot's `enc` key is absent: a bot has no inbox, and a message to the person must not reach one |
 | A key revoked, replaced, unlinked or ended at or before *s* | absent | a document describes one state; a document of an earlier version lists it |
 | Masters `mN` | absent | masters control the log, not the subject's statements; the log never lets them sign for the person |
@@ -366,7 +351,7 @@ Example: the log of `vectors/log.json` at `versionId=3` (`vectors/document.json`
       "type": "Multikey",
       "controller": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
       "publicKeyMultibase": "z6Mkmu4QQQajcBEcm7r2iumaUyNZ45t5tUuojTUUSzdX3kYr",
-      "coasys:bot": { "can": ["read"], "expires": 1900000000 }
+      "coasys:bot": true
     }
   ],
   "authentication": ["#d1"],
@@ -394,21 +379,13 @@ repository, unchanged, at that URL (media type `application/ld+json`):
     "coasys": "https://coasys.id/ns/did-scid-coasys/v1#",
     "coasys:bot": {
       "@id": "coasys:bot",
-      "@context": {
-        "@protected": true,
-        "can": { "@id": "coasys:can", "@container": "@set" },
-        "expires": {
-          "@id": "coasys:expires",
-          "@type": "http://www.w3.org/2001/XMLSchema#integer"
-        }
-      }
+      "@type": "http://www.w3.org/2001/XMLSchema#boolean"
     }
   }
 }
 ```
 
-`coasys:bot` is a bot key's scope: `can` (actions from `read`, `write`, `join`) and `expires`
-(unix seconds, the IRI `coasys:expires`). No other method carries an expiry.
+`coasys:bot` marks a bot key. No other method carries it.
 
 ## 10. Where `src` goes
 
@@ -479,11 +456,9 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   single claim an offer takes, and, for a scanned device string, the offer bound to that
   device's key; the match code catches a claim by another device than the one in front of
   the person.
-- The core reads no clock. Expiries are compared with the caller's trusted time. The window a
-  host accepts for a new `expires` is host policy (section 14).
+- The core reads no clock. Expiries are compared with the caller's trusted time.
 - A generic DID Core verifier ignores `coasys:bot`. Bot keys sit outside `authentication` and
-  `assertionMethod`, so such a verifier never takes a bot's signature as the person's, and
-  every key it does use is valid without a clock.
+  `assertionMethod`, so such a verifier never takes a bot's signature as the person's.
 - A `src` fetched from untrusted data is a request to an address someone else chose. A
   resolver on a server limits it (HTTPS only, public addresses only, no redirect to another
   host).
@@ -507,7 +482,7 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
 
 | File | Holds |
 |---|---|
-| `log.json` | a valid log with every op and every key life: events, SCID, DID, hashes, the folded state, `key_valid_at` and `key_valid_at_time` for every key, seq and two times |
+| `log.json` | a valid log with every op and every key life: events, SCID, DID, hashes, the folded state, `key_valid_at` for every key and seq |
 | `fold.json` | one invalid log per rule with the pinned error `{code, reason, format}`; in `textCases` the events are JSON text (a duplicate member name, P6) |
 | `proofs.json` | every proof of `log.json` with its proof config, config hash, signing input and event hash; a tampered body, a wrong key, another domain |
 | `commitment.json` | entropy, words, seed, masters 0–3 with path, key, salt and commitment, and the recovery public key |
@@ -590,8 +565,6 @@ Coasys identity store adds these checks:
   the key keeps it, so a revoked key can never enter another log on that host.
 - **Signers valid at the head.** The store takes an agent record only when its signing key is
   valid at the head of the log it holds when the record arrives (section 10, anchors).
-- **Expiry window.** The store refuses a bot scope's `expires` in the past or more than 400
-  days ahead.
 - **Forks by the current master freeze.** An append whose event sits at a seq the store holds,
   differs from the stored event and replays on the events before it is a fork (section 11).
   The store keeps a fork as evidence with the competing event, one per signing master (a
@@ -613,8 +586,8 @@ Coasys identity store adds these checks:
   the executor's resolver reads (64 pages of 256 events, section 13), and refuses an append
   whose last event would lie past it (`400 log-full`). A log that reaches the cap can take no
   further event, a `rotate` included.
-- **Per-log budget.** Events differ a hundredfold in the state they add (a `scope` may name its
-  actions any number of times within the event size limit), so the length cap does not bound
+- **Per-log budget.** Events differ a hundredfold in the state they add (an `incept` may list
+  any number of keys within the event size limit), so the length cap does not bound
   what a log costs a host to hold or replay. The budget (default 16 MiB, configurable; a log
   of 16 384 rotations takes under 7 MB) has two bounds on the replayed state of the log in
   memory: its live part, the state without the records of keys revoked at the head (device
@@ -679,8 +652,9 @@ Every domain other than `coasys:kel` (section 7) signs `JCS(value + {"domain": d
 Ed25519 (the value is an object without a `domain` member). The registry is
 `ad4m_identity_core::domain::SIGNING_DOMAINS`:
 `coasys:kel`, `coasys:link`, `coasys:agent-record`, `coasys:store-request`, `coasys:head`,
-`coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:pause`, `coasys:inbox`, `coasys:inbox-read`,
-`coasys:private-record`, `coasys:holder-fact`, `coasys:recovery-key`, `coasys:record-receipt`, `coasys:session`, `coasys:account`, `coasys:room-key`, `coasys:bot-grant`. These labels enter a hash or a key
+`coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:inbox`, `coasys:inbox-read`,
+`coasys:private-record`, `coasys:holder-fact`, `coasys:recovery-key`, `coasys:record-receipt`,
+`coasys:session`, `coasys:account`, `coasys:room-key`. These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
 `coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:wrap:1`, `coasys:auth:1`,
 `coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`

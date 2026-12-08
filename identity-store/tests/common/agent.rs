@@ -22,8 +22,8 @@ use ad4m_identity_core::record::{
 };
 use ad4m_identity_core::REQUEST_DOMAIN;
 use ad4m_identity_core::{
-    commitment, did_of, encode_x25519_multikey, fold, signing_bytes, BotScope, DeviceKey, Event,
-    KelChain, KelPolicy, KeyLife, Op,
+    commitment, did_of, encode_x25519_multikey, fold, signing_bytes, DeviceKey, Event, KelChain,
+    KelPolicy, KeyLife, Op,
 };
 use ad4m_identity_core::{x25519_secret_of_ed25519, X25519Secret};
 use ad4m_ldk::identity::{AgentRecord, RequestBody, SignedRequest};
@@ -288,7 +288,6 @@ impl Person {
         &mut self,
         kind: OfferKind,
         bound: Option<String>,
-        bot: Option<BotScope>,
         expires: u64,
     ) -> (SignedOffer, [u8; 32]) {
         self.offers += 1;
@@ -302,7 +301,6 @@ impl Person {
             commit: offer_commit(&s),
             expires,
             device_key: bound,
-            bot,
         };
         let signed = sign_offer(offer, self.signed_by(), &self.current_master()).unwrap();
         (signed, s)

@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-251 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 40, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 15.
+251 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -291,7 +291,7 @@ the guard checked:
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
 | `identity.acceptJoin` | `Operator`, local only |
 | `identity.cancelJoin` | `Operator`, local only |
-| `identity.claimOffer` | `Operator` |
+| `identity.claimOffer` | `UserOrOperator(agent:UPDATE)` |
 | `identity.cosignIncept` | `UserOrOperator(agent:SIGN)` |
 | `identity.custodyStatus` | `Operator`, local only |
 | `identity.deleteRequest` | `UserOrOperator(agent:UPDATE)` |

@@ -281,7 +281,7 @@ impl Store {
         // revoked key, a bot key, or on a master route any key but the current master, makes
         // the store read nothing.
         match db::standing(conn, sign)? {
-            Some(standing) if standing.bot_expires.is_some() => {
+            Some(standing) if standing.bot => {
                 return Err(refuse("a bot key signs no request for its owner"))
             }
             Some(standing) if standing.revoked => {
@@ -320,10 +320,10 @@ impl Store {
             .record(&req.key_id)
             .filter(|r| r.id == req.key_id && r.sign.as_str() == sign.as_str())
             .ok_or_else(|| refuse("the key is not in the log"))?;
-        if !record.scopes.is_empty() {
+        if record.bot {
             return Err(refuse("a bot key signs no request for its owner"));
         }
-        if !state.key_valid_at_time(&req.key_id, head.seq, now) {
+        if !state.key_valid_at(&req.key_id, head.seq) {
             return Err(refuse("the key is not valid at the head"));
         }
         if signer == Signer::Master && state.current_master().map(|m| &m.id) != Some(&req.key_id) {
