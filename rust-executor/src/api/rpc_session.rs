@@ -263,6 +263,17 @@ impl Connection {
             &params,
             &self.interest,
         ) {
+            // A watch that names `boot-progress` gets the last progress on
+            // this connection alone — a client that connects mid-boot (or
+            // after it) sees where boot stands without waiting for the next
+            // language. Web executor only; native boots before it serves.
+            #[cfg(target_arch = "wasm32")]
+            if msg_type == event_interest::WATCH {
+                crate::language_host::install::replay_boot_progress(
+                    &self.interest,
+                    self.ctx.connection_id.as_deref(),
+                );
+            }
             let _ = tx.send(reply);
             return;
         }

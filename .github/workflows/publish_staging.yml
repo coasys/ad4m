@@ -50,7 +50,7 @@ jobs:
             fi
           fi
 
-          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue; do
+          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue web-executor/npm; do
             NAME="$(node -p "require('./$dir/package.json').name")"
             if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
               PUBLISHED_FROM="$(npm view "$NAME@$VERSION" gitHead 2>/dev/null)"
@@ -691,6 +691,26 @@ jobs:
       - name: Install deps
         run: pnpm install --no-frozen-lockfile
 
+      # @coasys/ad4m-executor is the web executor's Wasm — a Rust build, so `build-npm-packages`
+      # does not make it. It is what a released connect fetches for "Run ADAM in this browser".
+      # rust-toolchain.toml brings the wasm32 target; the wasm-bindgen CLI must be the
+      # Cargo.lock version.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: web-executor-wasm32
+      - name: Build the web executor package
+        run: |
+          WASM_BINDGEN=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+          if ! wasm-bindgen --version 2>/dev/null | grep -q " $WASM_BINDGEN\$"; then
+            cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+          fi
+          bash web-executor/npm/build.sh
+
+      # Connect bakes the sha512 of each executor file (webExecutorPlugin.js) and refuses a
+      # fetched file that does not match, so the executor is built first, in this job.
+      - name: Export the web executor digests
+        run: echo "AD4M_EXECUTOR_DIGESTS=$(jq -c . web-executor/npm/dist/digests.json)" >> "$GITHUB_ENV"
+
       - name: Build modules
         run: pnpm run build-npm-packages
 
@@ -710,7 +730,7 @@ jobs:
           REPO_URL: https://github.com/${{ github.repository }}
         run: |
           GIT_HEAD="$(git rev-parse HEAD)"
-          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue; do
+          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue web-executor/npm; do
             GIT_HEAD="$GIT_HEAD" node -e "
               const fs = require('fs');
               const file = '$dir/package.json';
@@ -742,7 +762,7 @@ jobs:
           VERSION: ${{ steps.extract_version.outputs.version }}
         run: |
           COMMIT="$(git rev-parse HEAD)"
-          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue; do
+          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue web-executor/npm; do
             NAME="$(node -p "require('./$dir/package.json').name")"
             if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
               PUBLISHED_FROM="$(npm view "$NAME@$VERSION" gitHead 2>/dev/null)"

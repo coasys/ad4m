@@ -233,6 +233,16 @@ pub fn register_language_loader(call: js_sys::Function) -> Result<(), JsValue> {
     rust_executor::language_host::register_language_loader(call).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Registers the page's boot-progress sink: `call(progressJson)` runs once
+/// per emitted update — the worker posts it to the host (Connect's boot
+/// view, follower tabs) while the same update goes to `boot-progress`
+/// watchers on the RPC sockets.
+#[wasm_bindgen]
+pub fn register_boot_progress(call: js_sys::Function) -> Result<(), JsValue> {
+    rust_executor::language_host::install::register_progress_sink(call)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
 /// Registers one language: `exports` are its flat export names
 /// (`expressionGet`, `perspectiveCommit`, ...); an unknown name throws. The
 /// synchronous host function a language callback may call mid-call; the JS
@@ -321,6 +331,13 @@ pub fn host_agent_signing_key_id() -> Result<String, JsValue> {
 pub fn host_agent_sign_string_hex(payload: String) -> Result<String, JsValue> {
     rust_executor::language_host::host_agent_sign_string_hex(payload)
         .map_err(|e| JsValue::from_str(&e))
+}
+
+/// `ad4m:host`'s `agentSign`: a raw ed25519 signature over the payload
+/// bytes, as the `agent_sign` op answers it on native.
+#[wasm_bindgen]
+pub fn host_agent_sign(payload: Vec<u8>) -> Result<Vec<u8>, JsValue> {
+    rust_executor::language_host::host_agent_sign(&payload).map_err(|e| JsValue::from_str(&e))
 }
 
 /// `ad4m:host`'s `agentOpenSealed`: `sealed_json` is the serialized

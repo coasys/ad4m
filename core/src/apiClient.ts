@@ -208,12 +208,24 @@ export class ApiClient {
     private token?: string
     private readonly _webSocketImpl?: new (url: string) => WebSocket
     private readonly _fetchImpl?: typeof fetch
+    /**
+     * The socket class cannot silently drop (it declares `noSilentDrop`, as
+     * the web executor's `WorkerSocket` does): frames cross in process and
+     * every end arrives as a close event, so silence on it means a busy peer,
+     * never a dead network path. The machinery that finds a dead path — the
+     * ping interval, the probe a pending call starts, `checkConnection`, the
+     * redial an `online` triggers — would only find a busy executor, and the
+     * redial would kill the calls it was still answering. None of it runs on
+     * such a socket; only its own close ends it.
+     */
+    private readonly _noSilentDrop: boolean
 
     constructor(baseUrl: string, token?: string, webSocketImpl?: new (url: string) => WebSocket, fetchImpl?: typeof fetch) {
         this.baseUrl = baseUrl
         this.token = token
         this._webSocketImpl = webSocketImpl
         this._fetchImpl = fetchImpl
+        this._noSilentDrop = (webSocketImpl as unknown as { noSilentDrop?: boolean } | undefined)?.noSilentDrop === true
     }
 
     /**
@@ -541,6 +553,12 @@ export class ApiClient {
         const ws = this._ws
         // A socket dialled for an earlier change is on the new network already.
         if (ws && ws === this._networkDial && ws.readyState === 0 /* CONNECTING */) return
+        // A channel that cannot silently drop has no network path to lose: it is
+        // as open after the change as before, so the callbacks go out on it now.
+        if (this._noSilentDrop) {
+            this._notifyNetworkChange()
+            return
+        }
         if (ws) console.info('Network changed; reconnecting the WebSocket')
         this._redialNow()
         // Sockets `setToken` replaced ran over the same gone path: their calls get
@@ -732,6 +750,8 @@ export class ApiClient {
         this._wsPingedAt = null
         this._wsHeardAt = -Infinity
         this._wsSentBy = 0
+        // A channel that cannot silently drop needs no keepalive and gives no silence verdict.
+        if (this._noSilentDrop) return
         this._wsPingTimer = setInterval(() => {
             if (this._ws !== ws) return
             // A probe decides for this ping.
@@ -803,6 +823,9 @@ export class ApiClient {
      * goes out.
      */
     private _armPendingProbe(): void {
+        // A request on a channel that cannot silently drop waits out its own
+        // timeout; the socket it went out on is not in question.
+        if (this._noSilentDrop) return
         const now = performance.now()
         let due = Infinity
         for (const pending of this._pendingCalls.values()) {
@@ -1160,9 +1183,12 @@ export class ApiClient {
      * runs moves that probe's verdict earlier — the urgent deadline from
      * the ping it waits on — never later. Without an open socket, or when
      * the socket delivered a message in the last CHECK_CONNECTION_HEARD_MS,
-     * this does nothing.
+     * this does nothing — as it does on a socket of a class that cannot
+     * silently drop (`noSilentDrop`, e.g. the web executor's WorkerSocket):
+     * silence there is a busy peer, not a dead path.
      */
     checkConnection(urgent = false): void {
+        if (this._noSilentDrop) return
         const ws = this._ws
         if (!ws || ws.readyState !== 1 /* OPEN */) return
         if (this._wsProbeTimer) {

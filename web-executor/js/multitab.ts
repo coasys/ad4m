@@ -34,13 +34,18 @@
 //                       {t:'send', tab, cid, text}           one client frame
 //                       {t:'call', tab, id, call, args}      a worker op (flush, status)
 //                       {t:'gone', tab}                      the follower closes: end its connections
-//   leader -> follower: {t:'leader', from}                   I lead (on taking the lock, on hello)
+//   leader -> follower: {t:'leader', from, progress}         I lead (on taking the lock, on
+//                                                            hello); `progress` is the Worker's
+//                                                            latest boot progress, or absent
 //                       {t:'bye', from}                      I stop leading (tab close)
+//                       {t:'progress', from, progress}       one boot-progress update (all tabs; also
+//                                                            from the booting tab before it leads)
 //                       {t:'frame', from, to, cid, text}
 //                       {t:'closed', from, to, cid, code, reason}
 //                       {t:'reply', from, to, id, ok, result|error}
 
 import { makeWorkerSocket, type SocketBackend, type SocketEnd, type WorkerHost } from './WorkerSocket.ts'
+import type { BootProgress } from './protocol.ts'
 import { executorNames } from './identity.ts'
 
 /** The close code of a follower's socket at a leader change (RFC 6455 "service restart"). */
@@ -66,7 +71,12 @@ export interface LocksLike {
 
 export interface TabOptions {
   /** Boots this tab's Worker once the tab leads (`startWebExecutor`'s host). */
-  startLeader: () => Promise<Leader>
+  /**
+   * Boots this tab's Worker. `attach` gets the WorkerHost as soon as it exists, before its
+   * boot finishes, so boot progress reaches this tab's `onProgress` through the wasm, files,
+   * storage and boot phases rather than only after `host.ready`.
+   */
+  startLeader: (attach: (host: WorkerHost) => void) => Promise<Leader>
   /** The Web Lock name (default `ad4m-web`, `identity.ts`): one leader per name. */
   lockName?: string
   /** The BroadcastChannel name (default `ad4m-web`, `identity.ts`). */
@@ -82,6 +92,10 @@ export type TabRole = 'follower' | 'leader' | 'closed'
 export interface Tab {
   /** A WebSocket class for `Ad4mClient`: in this tab's Worker or in the leader's. */
   WorkerSocket: new (url: string, protocols?: string | string[]) => WebSocket
+  /** The leader's latest boot-progress update, or null before the first. */
+  readonly progress: BootProgress | null
+  /** Runs on every boot-progress update of the current leader. */
+  onProgress: ((progress: BootProgress) => void) | null
   readonly role: TabRole
   /** Resolves once this tab leads and its Worker booted; rejects if that boot failed. */
   leading: Promise<void>
@@ -112,6 +126,10 @@ class RemoteBackend implements SocketBackend {
   #nextCid = 0
   #nextCall = 0
   #endedReason: string | null = null
+  /** The leader's latest boot-progress update. */
+  progress: BootProgress | null = null
+  /** Runs on every boot-progress update the leader relays. */
+  onProgress: ((progress: BootProgress) => void) | null = null
 
   constructor(tab: string, post: (message: object) => void) {
     this.#tab = tab
@@ -160,6 +178,7 @@ class RemoteBackend implements SocketBackend {
         if (m.from === this.#leader) return
         if (this.#leader !== null) this.#lost('the leader tab changed')
         this.#leader = m.from
+        if (m.progress) this.#progress(m.progress as BootProgress)
         for (const cid of this.#sockets.keys()) this.#connect(cid)
         for (const id of this.#calls.keys()) this.#sendCall(id)
         return
@@ -168,6 +187,11 @@ class RemoteBackend implements SocketBackend {
           this.#lost('the leader tab closed')
           this.#leader = null
         }
+        return
+      case 'progress':
+        // Before any leader announced, the only tab that posts progress is the one booting
+        // under the lock (one lock holder): a tab that opened mid-boot follows it live.
+        if (m.from === this.#leader || this.#leader === null) this.#progress(m.progress as BootProgress)
         return
     }
     if (m.from !== this.#leader || m.to !== this.#tab) return
@@ -210,6 +234,11 @@ class RemoteBackend implements SocketBackend {
     }
   }
 
+  #progress(update: BootProgress): void {
+    this.progress = update
+    try { this.onProgress?.(update) } catch {}
+  }
+
   #connect(cid: number): void {
     const socket = this.#sockets.get(cid)!
     this.#post({ t: 'connect', tab: this.#tab, cid })
@@ -239,7 +268,7 @@ class FollowerServer {
 
   get served(): number { return this.#conns.size }
 
-  announce(): void { this.#post({ t: 'leader', from: this.#id }) }
+  announce(): void { this.#post({ t: 'leader', from: this.#id, progress: this.#host.progress }) }
 
   receive(m: any): void {
     const key = `${m.tab}\u0000${m.cid}`
@@ -316,6 +345,8 @@ export function startTab(options: TabOptions): Tab {
   const remote = new RemoteBackend(id, post)
   let backend: SocketBackend = remote
   let leader: Leader | null = null
+  /** The host `startLeader` is booting, from its creation until this tab leads. */
+  let booting: WorkerHost | null = null
   let server: FollowerServer | null = null
   let releaseLock: (() => void) | null = null
   const abort = new AbortController()
@@ -352,6 +383,8 @@ export function startTab(options: TabOptions): Tab {
 
   const tab: Tab = {
     WorkerSocket: makeWorkerSocket(switching),
+    get progress() { return leader ? leader.host.progress : booting?.progress ?? remote.progress },
+    onProgress: null,
     get role() { return role },
     leading,
     call(name, args = {}) {
@@ -380,27 +413,56 @@ export function startTab(options: TabOptions): Tab {
 
   channel.onmessage = (event) => {
     if (role === 'closed') return
+    // A tab that opens while this one boots: give it the latest update now, the rest follows live.
+    const hello = event.data as { t?: string }
+    if (!server && booting?.progress && hello?.t === 'hello') {
+      post({ t: 'progress', from: id, progress: booting.progress })
+    }
     if (server) server.receive(event.data)
     else remote.receive(event.data)
   }
 
   // A listener bug must not decide the lock: its error is reported, as `WorkerSocket` does.
+  const report = (error: unknown) => {
+    const raise = (globalThis as { reportError?: (error: unknown) => void }).reportError
+    if (typeof raise === 'function') raise(error)
+    else queueMicrotask(() => { throw error })
+  }
   const notify = () => {
     try {
       tab.onRoleChange?.(role)
     } catch (error) {
-      const report = (globalThis as { reportError?: (error: unknown) => void }).reportError
-      if (typeof report === 'function') report(error)
-      else queueMicrotask(() => { throw error })
+      report(error)
     }
   }
+  const progress = (update: BootProgress) => {
+    try {
+      tab.onProgress?.(update)
+    } catch (error) {
+      report(error)
+    }
+  }
+  remote.onProgress = progress
 
   const becomeLeader = async (): Promise<void> => {
     if (role === 'closed') return
     let started: Leader
+    // Progress is wired at host creation: the booting Worker's updates reach this tab (and the
+    // followers, which take them once this tab announces) from the first one, and the latest is
+    // kept on the host for whoever attaches `onProgress` later.
+    const attach = (host: WorkerHost) => {
+      booting = host
+      host.onProgress = (update) => {
+        if (role === 'closed') return
+        post({ t: 'progress', from: id, progress: update })
+        progress(update)
+      }
+      if (host.progress) progress(host.progress)
+    }
     try {
-      started = await options.startLeader()
+      started = await options.startLeader(attach)
     } catch (error) {
+      booting = null
       // No Worker here: give the lock up, so another tab may try; this tab keeps following.
       leadingHooks.reject(error instanceof Error ? error : new Error(String(error)))
       return
@@ -418,6 +480,8 @@ export function startTab(options: TabOptions): Tab {
     // clients redial, now on this tab's own Worker.
     remote.end(CLOSE_LEADER_CHANGED, 'this tab now leads the web executor')
     backend = started.host
+    if (booting !== started.host) attach(started.host)
+    booting = null
     server = new FollowerServer(id, started.host, post)
     role = 'leader'
     server.announce()

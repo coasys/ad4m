@@ -21,17 +21,28 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value as JsonValue};
 use tokio::sync::Notify;
+use wasm_bindgen::JsValue;
 
 use super::{call, call_language_loader, language, language_hash, set_language_name};
+use crate::api::events_ws::BootProgressEvent;
+use crate::events::{Audience, Event, Topic};
 use crate::languages::error::LanguageError;
 use crate::types::{Expression, LanguageLanguageInput, LanguageMeta};
 use crate::web::boot::{self, BootSeed};
 
 /// Where install's source fetches go (`language-host.ts` `EXPORTS`).
 const LANGUAGE_GET_SOURCE: &str = "languageGetSource";
+
+/// How long one caller waits on one language's install record before it
+/// answers with the timeout error. The wait is per-language and per-caller:
+/// a timed-out install keeps running (its record stays `Running`) and the
+/// next caller joins it again — the error says the language is still
+/// installing, not that it failed.
+const LANGUAGE_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One address's load: the record every caller and waiter of it shares
 /// (native keeps a lock per address in `installs`,
@@ -57,7 +68,7 @@ struct InstallRecord {
 }
 
 /// Which of native's two install paths an attempt runs.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Pipeline {
     /// `fetch_language` + load: the source's hash must be the requested
     /// address. Nothing else is checked — a join asks for a language its
@@ -67,6 +78,10 @@ enum Pipeline {
     /// source) first; the fetched source checked against the meta's own
     /// address; then the load.
     Trusted,
+    /// `language.applyTemplate`: a bundle this executor templated and
+    /// published itself. Its source is already here and hashes to the
+    /// address by construction; it only goes to the loader.
+    Local { source: String, meta: LanguageMeta },
 }
 
 /// The seed's system languages, once their installs finished
@@ -100,6 +115,143 @@ thread_local! {
     /// The system load's own record: `start_system_languages` creates it,
     /// `wait_system_languages` waits on it.
     static SYSTEM_LOAD: RefCell<Option<Arc<InstallRecord>>> = const { RefCell::new(None) };
+
+    /// The page's progress callback (`register_boot_progress`): the worker
+    /// forwards each update to the host, which shows it in Connect's
+    /// "Starting ADAM" view and relays it to follower tabs.
+    static PROGRESS_SINK: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+
+    /// The last emitted update: an `events.watch` that names
+    /// `boot-progress` gets it again on that connection alone, so a client
+    /// that connects mid-boot (or after it) learns where boot stands
+    /// without waiting for the next language.
+    static LAST_PROGRESS: RefCell<Option<BootProgressEvent>> = const { RefCell::new(None) };
+
+    /// The boot plan's order — address → (index, total) — for the languages
+    /// the system load installs, so a progress line can say "language n of
+    /// m". Installs the plan does not name (a join's link language, a
+    /// `language.get`) carry no index.
+    static BOOT_PLAN: RefCell<HashMap<String, (u32, u32)>> = RefCell::new(HashMap::new());
+}
+
+// ── Boot progress ──
+
+/// Registers the page's progress callback: `(progressJson) => void`. Called
+/// once per worker at boot; a second registration is an error (same rule as
+/// the language host and loader).
+pub fn register_progress_sink(call: js_sys::Function) -> Result<(), String> {
+    PROGRESS_SINK.with(|slot| {
+        if slot.borrow().is_some() {
+            return Err("a boot-progress sink is already registered".to_string());
+        }
+        *slot.borrow_mut() = Some(call);
+        Ok(())
+    })
+}
+
+/// The addresses whose install records are `Running` right now.
+fn pending_installs() -> Vec<String> {
+    INSTALLS.with(|installs| {
+        installs
+            .borrow()
+            .iter()
+            .filter(|(_, record)| {
+                matches!(&*record.state.lock().unwrap(), InstallState::Running { .. })
+            })
+            .map(|(address, _)| address.clone())
+            .collect()
+    })
+}
+
+/// One progress update: remembers it (for `events.watch` replays), hands it
+/// to the page (the worker posts it to the host, for Connect's boot view
+/// and follower tabs), and publishes it as the `boot-progress` RPC event
+/// for every client that watched.
+fn emit_progress(
+    phase: &str,
+    language: Option<String>,
+    status: Option<&str>,
+    error: Option<String>,
+) {
+    let (index, total) = language
+        .as_ref()
+        .and_then(|address| BOOT_PLAN.with(|plan| plan.borrow().get(address).copied()))
+        .map(|(index, total)| (Some(index), Some(total)))
+        .unwrap_or((None, None));
+    let progress = BootProgressEvent {
+        phase: phase.to_string(),
+        language,
+        status: status.map(str::to_string),
+        index,
+        total,
+        pending: Some(pending_installs()),
+        error,
+    };
+    LAST_PROGRESS.with(|slot| *slot.borrow_mut() = Some(progress.clone()));
+    if let Ok(payload) = serde_json::to_value(&progress) {
+        crate::pubsub::get_global_pubsub_sync().publish_event(Event::new(
+            Topic::BootProgress,
+            Audience::Operator,
+            payload,
+        ));
+    }
+    PROGRESS_SINK.with(|slot| {
+        if let Some(sink) = &*slot.borrow() {
+            if let Ok(json) = serde_json::to_string(&progress) {
+                let _ = sink.call1(&JsValue::NULL, &JsValue::from_str(&json));
+            }
+        }
+    });
+}
+
+/// An `events.watch` that names `boot-progress` (unscoped — the event has
+/// no perspective) gets the last update again on that connection alone.
+/// `connection_id` is `None` for a `dispatch` frame (no connection); it
+/// replays nothing then.
+pub fn replay_boot_progress(
+    interest: &crate::api::event_interest::SharedInterest,
+    connection_id: Option<&str>,
+) {
+    let Some(connection_id) = connection_id else {
+        return;
+    };
+    let Some(progress) = LAST_PROGRESS.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_value(&progress) else {
+        return;
+    };
+    let event = Event::new(Topic::BootProgress, Audience::Operator, payload);
+    if crate::api::event_interest::wants(interest, &event) {
+        crate::pubsub::get_global_pubsub_sync().publish_event(event.for_connection(connection_id));
+    }
+}
+
+/// The wait every "this call needs that language" path takes: the
+/// address's own install record, bounded by `LANGUAGE_READY_TIMEOUT`. A
+/// call that needs one language never waits on the rest of the boot: a
+/// stalled install answers the timeout error while the record keeps
+/// running for the next caller.
+pub async fn wait_language_ready(address: &str) -> Result<(), String> {
+    if super::is_registered(address) && !install_running(address) {
+        return Ok(());
+    }
+    let record = ensure_install(address, Pipeline::HashOnly);
+    wait_ready_timeout(&record, address).await
+}
+
+/// `wait_ready` bounded by `LANGUAGE_READY_TIMEOUT`; the error names the
+/// address and says the install is still running, which is what the
+/// `boot-progress` stream reports live.
+async fn wait_ready_timeout(record: &Arc<InstallRecord>, address: &str) -> Result<(), String> {
+    crate::rt::time::timeout(LANGUAGE_READY_TIMEOUT, wait_ready(record))
+        .await
+        .map_err(|_| {
+            format!(
+                "language {address} is still installing after {}s",
+                LANGUAGE_READY_TIMEOUT.as_secs()
+            )
+        })?
 }
 
 // ── The records: dedup, spawn, wait ──
@@ -137,7 +289,9 @@ fn ensure_install(address: &str, pipeline: Pipeline) -> Arc<InstallRecord> {
         let record = record.clone();
         let address = address.to_string();
         crate::rt::spawn(async move {
+            emit_progress("languages", Some(address.clone()), Some("installing"), None);
             let result = run_pipeline(&address, pipeline).await;
+            let error = result.as_ref().err().cloned();
             let prev = {
                 let mut state = record.state.lock().unwrap();
                 std::mem::replace(
@@ -154,6 +308,12 @@ fn ensure_install(address: &str, pipeline: Pipeline) -> Arc<InstallRecord> {
             if let InstallState::Running { done } = prev {
                 done.notify_waiters();
             }
+            emit_progress(
+                "languages",
+                Some(address.clone()),
+                Some(if error.is_none() { "loaded" } else { "failed" }),
+                error,
+            );
         });
     }
     record
@@ -203,8 +363,7 @@ pub fn install_running(address: &str) -> bool {
 /// is identified by the CID the publisher wrote, and the fetched bytes
 /// verify themselves against it.
 pub async fn install_language(address: &str) -> Result<(), String> {
-    let record = ensure_install(address, Pipeline::HashOnly);
-    wait_ready(&record).await
+    wait_language_ready(address).await
 }
 
 /// `LanguageController::language_by_ref` for the one argument the web
@@ -224,7 +383,7 @@ pub async fn language_by_address(address: &str) -> Result<LanguageMeta, String> 
         Some(ensure_install(address, Pipeline::Trusted))
     };
     if let Some(record) = &record {
-        wait_ready(record).await?;
+        wait_ready_timeout(record, address).await?;
     }
     Ok(record
         .and_then(|record| record.meta.lock().unwrap().clone())
@@ -235,10 +394,14 @@ pub async fn language_by_address(address: &str) -> Result<LanguageMeta, String> 
 }
 
 /// Waits on the language language's own record:
-/// `load_core_system_languages(true)`, the flag's scope.
+/// `load_core_system_languages(true)`, the flag's scope. Bounded by
+/// `LANGUAGE_READY_TIMEOUT` like every other per-language wait, so a
+/// language-language init that never resolves answers "still installing"
+/// instead of hanging `runtime.linkLanguageTemplates`.
 pub async fn wait_language_language(seed: &BootSeed) -> Result<(), String> {
-    let record = ensure_install(&language_language_address(seed), Pipeline::HashOnly);
-    wait_ready(&record).await
+    let address = language_language_address(seed);
+    let record = ensure_install(&address, Pipeline::HashOnly);
+    wait_ready_timeout(&record, &address).await
 }
 
 /// `system_addresses.neighbourhood_language` on native, for the
@@ -329,36 +492,76 @@ async fn run_system_load_inner() -> Result<(), String> {
         return Ok(());
     };
     let language_language = language_language_address(&seed);
+
+    // The boot plan — what the "n of m" of each progress update counts:
+    // the language language first (everything below it is fetched through
+    // it), then the seed's system addresses in native's order, then the
+    // known link languages.
+    let slots = system_slots(&seed);
+    let plan: Vec<String> = [language_language.clone()]
+        .into_iter()
+        .chain(slots.iter().map(|(_, address)| address.clone()))
+        .chain(seed.known_link_languages.iter().cloned())
+        .collect();
+    let total = plan.len() as u32;
+    BOOT_PLAN.with(|map| {
+        let mut map = map.borrow_mut();
+        for (index, address) in plan.iter().enumerate() {
+            map.insert(address.clone(), (index as u32 + 1, total));
+        }
+    });
+
+    let language_language_only = crate::config::get_global_config()
+        .language_language_only
+        .unwrap_or(false);
+    // The system slots are set before the language language is waited on:
+    // a neighbourhood join or publish made while it is still loading reads
+    // `neighbourhood_language()` and waits on that address's own record
+    // (bounded, and failing with the language language's error), rather
+    // than answering "not loaded" for a slot boot just had not reached.
+    if !language_language_only {
+        for (slot, address) in &slots {
+            set_system_language(*slot, address.clone());
+        }
+    }
+
     let first = ensure_install(&language_language, Pipeline::HashOnly);
     wait_ready(&first)
         .await
         .map_err(|error| format!("the language language did not load: {error}"))?;
 
-    let language_language_only = crate::config::get_global_config()
-        .language_language_only
-        .unwrap_or(false);
     if language_language_only {
+        emit_progress("done", None, None, None);
         return Ok(());
     }
 
-    // The seed's system addresses install in native's order (agent,
-    // neighbourhood, perspective — here sequential, each failure logged as
-    // native logs it and never stopping the rest), then the known link
-    // languages. Each address's slot is set whatever the outcome, as
-    // `sys.*_language = Some(...)` is set unconditionally on native.
-    for (slot, address) in system_slots(&seed) {
-        let record = ensure_install(&address, Pipeline::HashOnly);
+    // The rest of the plan installs at once: a call that needs one of them
+    // waits on its record only, and the first to finish is the first to
+    // serve. Each address's slot was set above, before the language
+    // language's wait — whatever the outcome, as `sys.*_language =
+    // Some(...)` is unconditional on native — so a caller that reads
+    // `system_addresses` finds the record and waits on it rather than
+    // answering "not loaded".
+    let mut records = Vec::with_capacity(slots.len() + seed.known_link_languages.len());
+    for (_, address) in slots {
+        records.push((
+            address.clone(),
+            ensure_install(&address, Pipeline::HashOnly),
+        ));
+    }
+    for address in &seed.known_link_languages {
+        records.push((address.clone(), ensure_install(address, Pipeline::HashOnly)));
+    }
+    // One loop step between kicking and waiting: queued worker messages
+    // (the first RPC frames of the page) run before the installs' awaits
+    // pile onto the event loop.
+    crate::rt::time::sleep(Duration::ZERO).await;
+    for (address, record) in records {
         if let Err(error) = wait_ready(&record).await {
             log::error!("system language {address} failed to install: {error}");
         }
-        set_system_language(slot, address);
     }
-    for address in &seed.known_link_languages {
-        let record = ensure_install(address, Pipeline::HashOnly);
-        if let Err(error) = wait_ready(&record).await {
-            log::error!("known link language {address} failed to install: {error}");
-        }
-    }
+    emit_progress("done", None, None, None);
     Ok(())
 }
 
@@ -436,14 +639,21 @@ async fn run_pipeline(address: &str, pipeline: Pipeline) -> Result<Option<Langua
             .await
             .map(|_| None),
         Pipeline::Trusted => run_trusted(address, &language_language, &seed).await,
+        Pipeline::Local { source, meta } => {
+            require_requested_hash(address, &source)?;
+            load_bundle(address, &source).await?;
+            if !meta.name.is_empty() {
+                set_language_name(address, &meta.name);
+            }
+            Ok(Some(meta))
+        }
     }
 }
 
 /// `install_language`/`fetch_language` (languages/mod.rs): the source must
 /// hash to the address it was fetched under; nothing else is checked.
 async fn run_hash_only(address: &str, language_language: &str) -> Result<(), String> {
-    let source = fetch_source(language_language, address).await?;
-    require_requested_hash(address, &source)?;
+    let source = verified_source(address, language_language).await?;
     load_bundle(address, &source).await
 }
 
@@ -463,6 +673,48 @@ fn require_requested_hash(address: &str, source: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A verified bundle's place in the web file store — `bundle_path` is the
+/// content address itself, so a stored bundle is what its name claims or
+/// the hash check on it fails and the fetch runs anyway. A reload then
+/// skips the fetch entirely: the source is read, verified and loaded from
+/// the store, and nothing goes through the language language's queue.
+fn cached_bundle(address: &str) -> Option<String> {
+    crate::web::fs::read_to_string(bundle_path(address))
+        .ok()
+        .filter(|source| !source.trim().is_empty())
+}
+
+/// The bundle that hashes to `address`: from the file store's cache when it
+/// verifies (a reload's fast path), else fetched, verified and cached for
+/// the next boot. Verification always runs — the cache answers for bytes
+/// that prove themselves against the requested address, and bytes written
+/// between boots that no longer hash to it are fetched fresh.
+async fn verified_source(address: &str, language_language: &str) -> Result<String, String> {
+    if let Some(source) = cached_bundle(address) {
+        if crate::content_hash::verify_content_address(address, &source) {
+            return Ok(source);
+        }
+        log::warn!("the cached bundle for {address} did not verify; fetching it again");
+    }
+    yield_now().await;
+    let source = fetch_source(language_language, address).await?;
+    yield_now().await;
+    require_requested_hash(address, &source)?;
+    if let Err(error) = crate::web::fs::write(bundle_path(address), &source) {
+        log::warn!("the verified bundle for {address} could not be cached: {error}");
+    }
+    yield_now().await;
+    Ok(source)
+}
+
+/// One loop step so an install's synchronous stretches (the hash check, the
+/// loader call's setup) never keep the worker's message loop for long —
+/// the RPC of the page and the other installs get their frame between
+/// steps.
+async fn yield_now() {
+    crate::rt::time::sleep(Duration::ZERO).await;
 }
 
 /// `language_by_ref` (languages/mod.rs): proof, then author (or a trusted
@@ -505,8 +757,7 @@ async fn run_trusted(
                  a meta that names another language does not install"
             ));
         }
-        let source = fetch_source(language_language, address).await?;
-        require_requested_hash(address, &source)?;
+        let source = verified_source(address, language_language).await?;
         load_bundle(address, &source).await?;
         if !meta.name.is_empty() {
             set_language_name(address, &meta.name);
@@ -543,10 +794,16 @@ async fn run_trusted(
 
     let template_params: serde_json::Map<String, JsonValue> = serde_json::from_str(&applied)
         .map_err(|e| format!("Failed to parse template params: {e}"))?;
-    let templated =
-        apply_template_on_source(language_language, &template_source, template_params).await?;
+    let template_bundle = verified_source(&template_source, language_language).await?;
+    let templated = apply_template_on_source(
+        language_language,
+        &template_source,
+        &template_bundle,
+        template_params,
+    )
+    .await?;
 
-    let source = fetch_source(language_language, address).await?;
+    let source = verified_source(address, language_language).await?;
     // `templated.meta.address` is what `content_hash` gives the re-templated
     // bundle; the fetched source must hash to it in whatever format it uses.
     if !crate::content_hash::verify_content_address(&templated.meta.address, &source) {
@@ -556,7 +813,6 @@ async fn run_trusted(
             templated.meta.address
         ));
     }
-    require_requested_hash(address, &source)?;
     load_bundle(address, &source).await?;
     if !meta.name.is_empty() {
         set_language_name(address, &meta.name);
@@ -656,18 +912,79 @@ async fn load_bundle(address: &str, source: &str) -> Result<(), String> {
 
 // ── Templated languages ──
 
+/// Where `language.applyTemplate` keeps a templated bundle in the web file
+/// store: native's `languages/<hash>/bundle.js` under the web root.
+pub fn bundle_path(address: &str) -> String {
+    format!("/ad4m-web/languages/{address}/bundle.js")
+}
+
+/// `language.applyTemplate` (api/languages_ws.rs `apply_template`) on the
+/// web executor. Template `template_address` from the store's source (no
+/// Holochain DNA step: a source with a `var happ = ` line is refused), save
+/// the bundle in the web file store, publish `{ bundle, meta }` through the
+/// language language's `expressionCreate` (the host channel), then hand the
+/// bundle to the page's loader under its hash. Answers the address and name.
+pub async fn apply_template_and_publish(
+    template_address: &str,
+    template_data: serde_json::Map<String, JsonValue>,
+) -> Result<(String, String), String> {
+    let seed = boot::seed()
+        .ok_or_else(|| "language.applyTemplate needs a seed: boot got none".to_string())?;
+    let language_language = language_language_address(&seed);
+    wait_ready(&ensure_install(&language_language, Pipeline::HashOnly))
+        .await
+        .map_err(|error| {
+            format!("Language language not loaded - cannot apply template and publish: {error}")
+        })?;
+
+    let source = verified_source(template_address, &language_language).await?;
+    if source.split('\n').any(|line| line.contains("var happ = ")) {
+        return Err(format!(
+            "language.applyTemplate: template {template_address} carries a Holochain DNA \
+             (`var happ = `); the web executor has no conductor to template it"
+        ));
+    }
+    // The bytes the DNA check passed are the bytes templated: a second fetch
+    // could answer a different bundle (native's apply_template_local fetches
+    // once too).
+    let input =
+        apply_template_on_source(&language_language, template_address, &source, template_data)
+            .await?;
+    let address = input.meta.address.clone();
+    let name = input.meta.name.clone();
+
+    crate::web::fs::write(bundle_path(&address), &input.bundle)
+        .map_err(|e| format!("Failed to save templated language bundle: {e}"))?;
+
+    let content = serde_json::to_value(&input)
+        .map_err(|e| format!("Failed to serialize language input: {e}"))?;
+    language::expression_create(&language_language, content)
+        .await
+        .map_err(|e| format!("Failed to publish language: {e}"))?;
+
+    let record = ensure_install(
+        &address,
+        Pipeline::Local {
+            source: input.bundle,
+            meta: input.meta,
+        },
+    );
+    wait_ready(&record).await?;
+    Ok((address, name))
+}
+
 /// `language_apply_template_on_source` (languages/mod.rs) without the
-/// Holochain DNA step: fetch the template's meta and source through the
-/// store, substitute the applied params into it, and answer the input the
+/// Holochain DNA step: fetch the template's meta through the store, take
+/// the source the caller already fetched and checked, substitute the applied params into it, and answer the input the
 /// templated bundle claims — `meta.address` is the hash the caller's
 /// fetched source must produce.
 async fn apply_template_on_source(
     language_language: &str,
     template_address: &str,
+    source: &str,
     mut template_data: serde_json::Map<String, JsonValue>,
 ) -> Result<LanguageLanguageInput, String> {
     let expression = fetch_meta_expression(language_language, template_address).await?;
-    let source = fetch_source(language_language, template_address).await?;
     let mut source_lines: Vec<String> = source.split('\n').map(String::from).collect();
 
     // `orderObject`: the substitution must be deterministic, so the hash is.

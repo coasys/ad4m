@@ -43,7 +43,8 @@
     "build:index": "tsc --project tsconfig.json && node scripts/esbuild_index.js",
     "build:core": "tsc --project tsconfig.json && node scripts/esbuild.js",
     "build:web": "tsc --project tsconfig.json && node scripts/esbuild_web.js",
-    "build:utils": "tsc --project tsconfig.json && node scripts/esbuild_utils.js"
+    "build:utils": "tsc --project tsconfig.json && node scripts/esbuild_utils.js",
+    "build:web-executor": "node scripts/build_web_executor_assets.js"
   },
   "author": {
     "name": "Nicolas Luck",

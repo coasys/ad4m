@@ -49,11 +49,12 @@ pub enum Topic {
     ConfigChanged,
     LinkTicket,
     InboxMessage,
+    BootProgress,
 }
 
 impl Topic {
     /// Every topic, in the order of `events_ws::event_specs`.
-    pub const ALL: [Topic; 32] = [
+    pub const ALL: [Topic; 33] = [
         Topic::AiSessionChanged,
         Topic::AgentStatusChanged,
         Topic::AgentUpdated,
@@ -86,6 +87,7 @@ impl Topic {
         Topic::ConfigChanged,
         Topic::LinkTicket,
         Topic::InboxMessage,
+        Topic::BootProgress,
     ];
 
     /// The event type on the wire: the `type` field of the socket message and the key
@@ -124,6 +126,7 @@ impl Topic {
             Topic::ConfigChanged => "config-changed",
             Topic::LinkTicket => "link-ticket",
             Topic::InboxMessage => "inbox-message",
+            Topic::BootProgress => "boot-progress",
         }
     }
 
@@ -150,7 +153,10 @@ impl Topic {
             | Topic::IdentityFork
             | Topic::ConfigChanged
             | Topic::LinkTicket
-            | Topic::InboxMessage => caps::AGENT_READ_CAPABILITY.clone(),
+            | Topic::InboxMessage
+            // `agent.status` reads the same boot state the progress event reports;
+            // the executor emits it only for its operator anyway.
+            | Topic::BootProgress => caps::AGENT_READ_CAPABILITY.clone(),
             // An app approval: the sessions that approve apps for the agent (`agent.permitCapability`).
             Topic::AppsChanged => caps::AGENT_PERMIT_CAPABILITY.clone(),
             // `hosting.info`; the main agent's copy needs RUNTIME_USER_MANAGEMENT_READ instead

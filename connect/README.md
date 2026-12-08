@@ -104,6 +104,115 @@ ui.connect().then((client) => {
 });
 ```
 
+### Run ADAM in this browser
+
+The options include **"Run ADAM in this browser"**: the web executor runs in a Worker of the
+app's tab (one leader tab per origin, the other tabs share it). The user creates an agent with a
+passphrase; after a reload Connect starts the executor again and asks only for the passphrase.
+The settings view shows the storage backend (`opfs`, `file-store` or `memory`) and whether the
+browser marked the storage persistent. The client Connect hands out is an operator connection:
+there is no token, and `capabilities` are not asked for (see "Security model" below).
+
+Connect follows the live agent status, so a tab whose agent another tab created or unlocked, or
+which reconnected to a fresh leader after the leading tab closed, shows the right screen. A Worker
+that fails to boot (a missing file, a CSP block, a store that does not open) fails the start at
+once with its error. A new agent that could not be written to IndexedDB (for example quota) stays
+usable in memory, and the settings view says it was not saved.
+
+The executor's page-side code is bundled into Connect's build (no code splitting yet): what is
+lazy is starting the Worker and fetching the ~15 MB Wasm, not the JS. `@coasys/ad4m-executor/browser`
+is a build alias inside this repo, not a published package export.
+
+Connect fetches the files the Worker needs itself, from the `@coasys/ad4m-executor` package
+matching its build — the pkg.pr.new snapshot a snapshot build was made of, else the npm
+tarball of its version:
+
+| File | What |
+|---|---|
+| `worker.js` | the Worker (executor glue, file store, brotli shim) |
+| `web_executor_bg.wasm` | the executor (~15 MB raw) |
+| `brotli_wasm_bg.wasm` | brotli for link-language commits (Chromium has no brotli stream) |
+| `ad4m-host-shim.mjs` | what local language bundles import as `ad4m:host` |
+| `mainnet_seed.json` | the bootstrap seed Connect reads into `config.seed` |
+
+**Integrity.** This code runs as the agent's operator: it reads the stored keystore, receives
+the unlock passphrase and signs as the agent, and the seed is the bootstrap trust root. So
+Connect does not run fetched bytes unchecked. The build that publishes Connect builds the
+executor package first and bakes the sha512 of each of the five files into Connect
+(`AD4M_EXECUTOR_DIGESTS`). Connect checks every file against those digests before it makes any
+`blob:` URL or parses the seed, and refuses to start on a mismatch. A Connect built without the
+digests (a local dev build) refuses the package source; use a same-origin `assetBaseUrl` there.
+
+A Worker script cannot come from another origin, so the fetched files run from `blob:` URLs;
+nothing is served from the app's origin.
+
+**Content-Security-Policy — two scopes to consider.**
+
+*Page CSP* (what the browser enforces for the tab that loads Connect):
+
+- **Package source or cross-origin `assetBaseUrl`**: add `script-src 'self' blob:
+  'wasm-unsafe-eval'`, `worker-src 'self' blob:`, and `connect-src` reaching the package host
+  (pkg.pr.new or registry.npmjs.org) or the asset origin. Know what that grants: `blob:` in
+  `script-src` allows blob scripts *document-wide*, not only in Connect's Worker, and the
+  package host becomes a party that delivers code with agent authority (bounded by the digest
+  check above: it can withhold the files but not alter them).
+- **Same-origin `assetBaseUrl`** (the narrower option): `script-src 'self'
+  'wasm-unsafe-eval'` and `worker-src 'self'` are enough to start the Worker. No `blob:` is
+  needed in the *page* CSP. Your own deploy decides what runs.
+
+*Worker CSP* (what the browser enforces inside the Worker context — a separate policy):
+
+The Worker's language loader imports language bundles as `blob:` URLs regardless of how the
+Worker script itself was loaded. Even on a same-origin deploy, the Worker therefore needs
+`script-src 'self' blob: 'wasm-unsafe-eval'` in the policy that governs the Worker context.
+For a `blob:` Worker the Worker context inherits the page CSP (so the page's `blob:` already
+covers it). For a same-origin Worker the Worker context is governed by the CSP header the
+server sends with `worker.js`; that header must include `blob:`. Concretely: set a
+`Content-Security-Policy` response header on `worker.js` that includes `script-src 'self'
+blob: 'wasm-unsafe-eval'`, or serve it under the same CSP route as the page if your server
+sends the same headers for all same-origin resources.
+
+`webExecutor.assetBaseUrl` overrides the source with a directory of the same files, for an app
+that serves them itself or wants a CDN. On the page's origin the files are served straight and
+not digest-checked (they are your deploy). Cross-origin, the page fetches every file (the
+origin must send `Access-Control-Allow-Origin` for the page), checks it against
+`webExecutor.integrity` (the `digests.json` written beside the files) or else the baked
+digests, and runs it from a `blob:` URL. The files come from the ad4m repo:
+
+```bash
+bash scripts/web-executor/build.sh web     # web-executor/pkg/web
+(cd web-executor/js && npm ci)             # brotli-wasm
+cd connect && pnpm run build:web-executor  # -> dist/ad4m-web-executor/
+cp -r dist/ad4m-web-executor <app>/public/
+```
+
+```js
+getAd4mConnect({
+  ...,
+  webExecutor: {
+    assetBaseUrl: "/static/adam/", // optional; where the four files are
+    // integrity: { ...digests.json },  // for a cross-origin assetBaseUrl
+    name: "my-app",   // one name for all resources: lock, channel, IndexedDB, OPFS (default ad4m-web)
+  },
+});
+```
+
+`webExecutor: false` hides the option. The executor's database (settings, API
+keys, perspectives) is not encrypted at rest; see `web-executor/js/browser.ts` (`StorageStatus`).
+
+#### Security model / limits (pending a decision)
+
+- The executor runs on the **app's origin**. Every Worker socket is an operator session without a
+  token, so the app and **every script on its page** have full operator rights: all perspectives,
+  and the agent's signing once it is unlocked.
+- There is no capability request or grant step, unlike a native node; `core.capabilities`
+  answers the operator's grant (all capabilities) and `core.operator` is true.
+- The passphrase form's event is `composed`, so the page can read the passphrase.
+
+This fits an app that *is* the agent's home (a trusted operator app). It does not fit a
+third-party app that expects the native grant model. Which of the two this mode is for is not
+decided yet; until then, use `webExecutor: false` in apps that load untrusted scripts.
+
 ### In Node.js / Electron
 
 ```js

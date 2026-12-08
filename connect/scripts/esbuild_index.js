@@ -1,3 +1,4 @@
+const { webExecutorPlugin, executorDefines } = require("./webExecutorPlugin");
 const esbuild = require("esbuild");
 
 const isDev = process.env.NODE_ENV !== "production";
@@ -9,6 +10,8 @@ const buildOptions = {
   minify: !isDev,
   sourcemap: isDev,
   outfile: "dist/index.js",
+  plugins: [webExecutorPlugin()],
+  define: executorDefines(),
 };
 
 (async () => {

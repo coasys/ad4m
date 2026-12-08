@@ -12,7 +12,8 @@ JS calls and sends the core's `log` records to the console.
   test); `on_panic(callback)` (the panic message, before the module aborts); `panic_for_test`;
   the language host channel: `register_language_host(call)` (the page's host, once),
   `register_language_loader(call)` (the install path's loader — `local-language.ts`'s
-  `loadFetchedLanguage`), `registerLanguage(address, exports)` and
+  `loadFetchedLanguage`), `register_boot_progress(call)` (the boot's `boot-progress`
+  events, replayed from the latest), `registerLanguage(address, exports)` and
   `isLanguageRegistered(address)` (synchronous host functions a language callback may
   re-enter mid-call).
 - `js/` (erasable TypeScript: Node runs it as it is; a bundler builds the browser side):
@@ -26,17 +27,25 @@ JS calls and sends the core's `log` records to the console.
   message's `testFixture` asks for it — `node.ts`'s test option, never a production boot),
   `local-language.ts` (the `ad4m:host` implementation every loaded bundle calls, plus
   `loadLocalLanguage`/`loadFetchedLanguage` — the loader `register_language_loader` points
-  at), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
+  at), `language-globals.ts` (the realm globals installed before any bundle evaluates:
+  `Buffer`, and the `HTMLElement`/`document`/`customElements`/`window` stubs native's
+  `language_bootstrap.js` gives each language isolate — imported for effect by
+  `local-language.ts`), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
   rewritten to; `?key=<address>` keys the host lookup and gives each address its own cached
-  shim). `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
+  shim), `worker-assets.ts` (the real URL of each file the Worker resolves beside its script,
+  for when the script is a blob: URL — how Connect loads a package or cross-origin worker.js, passed explicitly since a blob: URL is no base; the names
+  come in `browser.ts`'s `assets` Worker option; `tests/web-executor/worker-assets.test.mjs`).
+  `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
 - The boot seed (`config.seed`, `BootSeed` in `rust-executor/src/web/boot.rs`): the same
   keys as the native `BootstrapSeed` plus `languageSettings` (per-language settings by
   address, what the `languageSettings()` host call answers — `{"storagePath": "<dir>"}`
   gives a store language its shared dir). `languageLanguageBundle` is the trust root,
   evaluated directly at the system-language load and never fetched; the seed's system
   addresses (`agentLanguage`, `neighbourhoodLanguage`, `perspectiveLanguage`) and
-  `knownLinkLanguages` install by address through it at boot. `agent.generate` waits out
-  the system load; `languageLanguageOnly` scopes it to the language language alone. A boot
+  `knownLinkLanguages` install by address through it at boot, in the background, each on
+  its own install record — `agent.generate`/`unlock` do not wait on the load; a call that
+  needs one language waits on that language's record (`wait_language_ready`, timed).
+  `languageLanguageOnly` scopes it to the language language alone. A boot
   with no seed: no system languages, and install-by-address errors when asked.
 - The web RPC surface (`rust-executor/src/api/mod_wasm.rs`): `agent.*`, `perspective.*`,
   `language.get` (the only `language.*`: install-by-address — `languages_ws` points at
@@ -100,7 +109,8 @@ JS calls and sends the core's `log` records to the console.
   library; `js/package.json`: `cd web-executor/js && npm ci`). Decompression streams in
   64 KiB steps and errors past 32 MiB (`maxDecompressedBytes`): input comes from other room
   members, so a brotli bomb must not fill the Worker. Its
-  `brotli_wasm_bg.wasm` (1.06 MB, 0.50 MB gzip) must be served next to the Worker's script; it
+  `brotli_wasm_bg.wasm` (1.06 MB, 0.50 MB gzip) must be served next to the Worker's script —
+  or through the `assets` redirect (`worker-assets.ts`) when the script is a blob: URL; it
   is fetched on the first brotli stream only. Do not change a language bundle to avoid
   brotli: the bundle hash is the language address. Test: `node --test
   tests/web-executor/brotli-shim.test.mjs` (shim ↔ Node zlib, both ways; a 211 B → 256 MiB bomb).

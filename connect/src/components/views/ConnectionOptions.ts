@@ -1,7 +1,7 @@
 import { LitElement, html, css, PropertyValues } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { sharedStyles } from "../../styles/shared-styles";
-import { DownloadIcon, LocalIcon, RefreshIcon, CheckIcon, GlobeIcon } from "../icons";
+import { DownloadIcon, LocalIcon, RefreshIcon, CheckIcon, GlobeIcon, BrowserIcon } from "../icons";
 import CrossIcon from "../icons/CrossIcon";
 import { checkConnection } from "../../utils";
 
@@ -9,6 +9,7 @@ import { checkConnection } from "../../utils";
 export class ConnectionOptions extends LitElement {
   @property({ type: Number }) port: number;
   @property({ type: Boolean }) showHosting: boolean = false;
+  @property({ type: Boolean }) showBrowser: boolean = true;
 
   @state() private loading = true;
   @state() private localNodeDetected = false;
@@ -55,6 +56,10 @@ export class ConnectionOptions extends LitElement {
 
   private async connectLocalNode() {
     this.dispatchEvent(new CustomEvent("connect-local-node", { bubbles: true, composed: true }));
+  }
+
+  private runInBrowser() {
+    this.dispatchEvent(new CustomEvent("run-in-browser", { bubbles: true, composed: true }));
   }
 
   private browseHosts() {
@@ -165,6 +170,21 @@ export class ConnectionOptions extends LitElement {
                   ${RefreshIcon()}
                 </button>
               </div>
+            </div>
+          ` : ''}
+
+          ${this.showBrowser ? html`
+            <div class="box">
+              <div class="box-header">
+                ${BrowserIcon()}
+                <h3>This Browser</h3>
+              </div>
+
+              <p>No install: ADAM runs in this tab and keeps your agent in this browser's storage</p>
+
+              <button class="primary" data-testid="run-in-browser" @click=${this.runInBrowser}>
+                Run ADAM in this browser
+              </button>
             </div>
           ` : ''}
 
