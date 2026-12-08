@@ -126,6 +126,13 @@ pub(crate) fn emittable_iri(s: &str) -> bool {
     validate_iri(s).is_ok() && oxigraph::model::NamedNode::new(s).is_ok()
 }
 
+/// Whether the flag `(predicate, value)` can be the timestamp probe of a class: the value is
+/// inlined as `<…>` in the probe, and the predicate must be one SPARQL can name. The id phase's
+/// probe and the scope index's member time read the first flag that passes.
+pub(crate) fn is_probe_flag(predicate: &str, value: &str) -> bool {
+    emittable_iri(value) && validate_iri(predicate).is_ok()
+}
+
 /// One SPARQL line constraining `?{var}` to exactly `ids`.  When every id is a
 /// parseable IRI this is a seekable `VALUES` binding; otherwise it is a
 /// `FILTER(STR(…) IN (…))` test (a scan, but the only correct form for

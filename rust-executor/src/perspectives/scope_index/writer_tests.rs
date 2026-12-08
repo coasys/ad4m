@@ -1,36 +1,47 @@
-//! The index the write paths keep: membership by verified flag links, the
-//! key from the earliest of them, `Under` scopes, counts and support.
+//! The index the write paths keep: membership by admitted flag links, the key
+//! from the earliest of them, `Under` scopes, counts, the layout version.
+
+use chrono::{TimeZone, Utc};
 
 use super::compact::{Compactor, HEAD_WINDOW_MS, PERIOD, THRESHOLD};
 use super::test_support::*;
-use super::writer::{ClassRule, ScopeChange, ScopeDelta};
-use super::{MemberKey, Readiness, Scope, ScopeId};
+use super::writer::{Record, ScopeChange, ScopeDelta};
+use super::{class_hash, member_hash, record_key, Scope, ScopeId, LAYOUT_VERSION, VERSION_KEY};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::SparqlStore;
 
 const CHANNEL: &str = "si://channel/1";
 
-/// A store with `Message` indexed and ready (built over an empty store).
-fn indexed_store(path: Option<&str>) -> (SparqlStore, ClassRule) {
+/// A store whose type rules are those of `Message`, installed over an empty store.
+fn indexed_store(path: Option<&str>) -> SparqlStore {
     let store = SparqlStore::new(path).unwrap();
-    let (rule, new) = store
-        .scope_index_register(&message_shape())
-        .unwrap()
-        .expect("Message has a flag");
-    assert!(new);
-    store.scope_index_build_now(&rule).unwrap();
-    assert_eq!(store.scope_index_readiness(&rule), Readiness::Ready);
-    (store, rule)
+    store.set_type_rules(message_rules()).unwrap();
+    store
 }
 
+fn class_scope() -> Scope {
+    Scope::Class {
+        class: "Message".to_string(),
+    }
+}
+
+fn under(parent: &str) -> Scope {
+    Scope::Under {
+        class: "Message".to_string(),
+        parent: parent.to_string(),
+        relation: IN_CHANNEL.to_string(),
+    }
+}
+
+/// The entries of `scope`, newest first, as `(name, ms)`.
 fn page(store: &SparqlStore, scope: &Scope) -> Vec<(String, u64)> {
     store
         .scope_reader()
-        .page(scope, None, 1000)
-        .unwrap()
-        .members
-        .into_iter()
-        .map(|(m, k)| (m, k.t_ms()))
+        .entries(scope, true)
+        .map(|e| {
+            let (name, ns) = e.unwrap();
+            (name, ns / 1_000_000)
+        })
         .collect()
 }
 
@@ -40,12 +51,12 @@ fn count(store: &SparqlStore, scope: &Scope) -> i64 {
 
 #[test]
 fn a_flag_link_makes_a_member_newest_first() {
-    let (store, rule) = indexed_store(None);
+    let store = indexed_store(None);
     let s = TestSigner::generate();
     for (i, id) in ["si://m/a", "si://m/b", "si://m/c"].iter().enumerate() {
         store.add_link(&flag_link(&s, id, T0 + i as u64)).unwrap();
     }
-    let class = rule.class_scope();
+    let class = class_scope();
     assert_eq!(
         page(&store, &class),
         vec![
@@ -55,8 +66,6 @@ fn a_flag_link_makes_a_member_newest_first() {
         ]
     );
     assert_eq!(count(&store, &class), 3);
-    assert!(store.scope_reader().contains(&class, "si://m/b").unwrap());
-    assert!(!store.scope_reader().contains(&class, "si://m/x").unwrap());
     // A link that is not the flag does nothing to the class.
     store
         .add_link(&signed(
@@ -73,7 +82,7 @@ fn a_flag_link_makes_a_member_newest_first() {
 
 #[test]
 fn a_reload_moves_the_members_with_the_links() {
-    let (store, rule) = indexed_store(None);
+    let store = indexed_store(None);
     let s = TestSigner::generate();
     let kept = flag_link(&s, "si://m/kept", T0 + 1);
     store.add_link(&flag_link(&s, "si://m/gone", T0)).unwrap();
@@ -81,7 +90,7 @@ fn a_reload_moves_the_members_with_the_links() {
     store
         .reload(vec![kept, flag_link(&s, "si://m/new", T0 + 2)])
         .unwrap();
-    let class = rule.class_scope();
+    let class = class_scope();
     assert_eq!(
         page(&store, &class),
         vec![
@@ -94,30 +103,85 @@ fn a_reload_moves_the_members_with_the_links() {
 }
 
 #[test]
+fn members_at_one_instant_are_ordered_by_name() {
+    let store = indexed_store(None);
+    let s = TestSigner::generate();
+    for id in ["si://m/b", "si://m/c", "si://m/a"] {
+        store.add_link(&flag_link(&s, id, T0)).unwrap();
+    }
+    let reader = store.scope_reader();
+    let names = |reverse| -> Vec<String> {
+        reader
+            .entries(&class_scope(), reverse)
+            .map(|e| e.unwrap().0)
+            .collect()
+    };
+    assert_eq!(names(false), ["si://m/a", "si://m/b", "si://m/c"]);
+    assert_eq!(names(true), ["si://m/c", "si://m/b", "si://m/a"]);
+}
+
+#[test]
+fn a_member_has_a_record_with_its_time_and_author() {
+    let store = indexed_store(None);
+    let alice = TestSigner::generate();
+    let bob = TestSigner::generate();
+    store
+        .add_link(&flag_link(&alice, "si://m/1", T0 + 7))
+        .unwrap();
+    let key = record_key(&member_hash("si://m/1"), &class_hash("Message"));
+    let record = |store: &SparqlStore| {
+        Record::decode(&store.raw_store().aux_get(&key).unwrap().unwrap()).unwrap()
+    };
+    let first = record(&store);
+    assert_eq!(first.time_ns, (T0 + 7) * 1_000_000);
+    assert!(first.exact);
+    assert_eq!(first.author, alice.did);
+    // An earlier assertion by another author takes the record over.
+    store
+        .add_link(&flag_link(&bob, "si://m/1", T0 + 3))
+        .unwrap();
+    let second = record(&store);
+    assert_eq!(second.time_ns, (T0 + 3) * 1_000_000);
+    assert_eq!(second.author, bob.did);
+    // A later one changes nothing.
+    store
+        .add_link(&flag_link(&TestSigner::generate(), "si://m/1", T0 + 50))
+        .unwrap();
+    assert_eq!(record(&store), second);
+    assert_eq!(
+        page(&store, &class_scope()),
+        vec![("si://m/1".into(), T0 + 3)]
+    );
+    assert_eq!(count(&store, &class_scope()), 1);
+}
+
+#[test]
 fn both_arrival_orders_give_one_index() {
     let s = TestSigner::generate();
     let flag = flag_link(&s, "si://m/1", T0 + 5);
     let edge = channel_link(&s, CHANNEL, "si://m/1", T0 + 9);
 
-    let (first, rule) = indexed_store(None);
+    let first = indexed_store(None);
     first.add_link(&flag).unwrap();
     first.add_link(&edge).unwrap();
 
-    let (second, _) = indexed_store(None);
+    let second = indexed_store(None);
     second.add_link(&edge).unwrap();
     second.add_link(&flag).unwrap();
 
-    let under = rule.under(CHANNEL, IN_CHANNEL);
     for store in [&first, &second] {
-        assert_eq!(page(store, &under), vec![("si://m/1".into(), T0 + 5)]);
-        assert_eq!(count(store, &under), 1);
-        assert_eq!(count(store, &rule.class_scope()), 1);
+        assert_eq!(
+            page(store, &under(CHANNEL)),
+            vec![("si://m/1".into(), T0 + 5)]
+        );
+        assert_eq!(count(store, &under(CHANNEL)), 1);
+        assert_eq!(count(store, &class_scope()), 1);
         assert_consistent(store);
     }
     assert_eq!(index_view(&first), index_view(&second));
 
     // In one diff, in either order, the same again.
-    let (third, _) = indexed_store(None);
+    let third = indexed_store(None);
     third
         .apply_diff(&[], &[edge.clone(), flag.clone()], true)
         .unwrap();
@@ -126,12 +190,12 @@ fn both_arrival_orders_give_one_index() {
 
 #[test]
 fn one_triple_from_two_authors_is_one_entry_keyed_by_the_earliest() {
-    let (store, rule) = indexed_store(None);
+    let store = indexed_store(None);
     let alice = TestSigner::generate();
     let bob = TestSigner::generate();
     let late = flag_link(&alice, "si://m/1", T0 + 100);
     let early = flag_link(&bob, "si://m/1", T0 + 10);
-    let class = rule.class_scope();
+    let class = class_scope();
 
     store.add_link(&late).unwrap();
     assert_eq!(page(&store, &class), vec![("si://m/1".into(), T0 + 100)]);
@@ -152,9 +216,9 @@ fn one_triple_from_two_authors_is_one_entry_keyed_by_the_earliest() {
 
 #[test]
 fn an_invalid_flag_makes_no_member() {
-    let (store, rule) = indexed_store(None);
+    let store = indexed_store(None);
     let s = TestSigner::generate();
-    let class = rule.class_scope();
+    let class = class_scope();
     store
         .add_link(&forged(&s, "si://m/1", TYPE, MESSAGE, T0))
         .unwrap();
@@ -165,70 +229,90 @@ fn an_invalid_flag_makes_no_member() {
     store
         .add_link(&forged(&s, CHANNEL, IN_CHANNEL, "si://m/2", T0 + 2))
         .unwrap();
-    assert_eq!(count(&store, &rule.under(CHANNEL, IN_CHANNEL)), 0);
+    assert_eq!(count(&store, &under(CHANNEL)), 0);
     assert_eq!(page(&store, &class), vec![("si://m/2".into(), T0 + 1)]);
     assert_consistent(&store);
 }
 
 #[test]
 fn an_entry_goes_only_when_no_support_remains() {
-    let (store, rule) = indexed_store(None);
+    let store = indexed_store(None);
     let alice = TestSigner::generate();
     let bob = TestSigner::generate();
-    let under = rule.under(CHANNEL, IN_CHANNEL);
+    let scope = under(CHANNEL);
     store.add_link(&flag_link(&alice, "si://m/1", T0)).unwrap();
     let edge_a = channel_link(&alice, CHANNEL, "si://m/1", T0 + 1);
     let edge_b = channel_link(&bob, CHANNEL, "si://m/1", T0 + 2);
     store.add_link(&edge_a).unwrap();
     store.add_link(&edge_b).unwrap();
-    assert_eq!(count(&store, &under), 1);
+    assert_eq!(count(&store, &scope), 1);
 
     store.remove_link(&edge_a).unwrap();
-    assert_eq!(page(&store, &under), vec![("si://m/1".into(), T0)]);
+    assert_eq!(page(&store, &scope), vec![("si://m/1".into(), T0)]);
     store.remove_link(&edge_b).unwrap();
-    assert!(page(&store, &under).is_empty());
-    assert_eq!(count(&store, &under), 0);
+    assert!(page(&store, &scope).is_empty());
+    assert_eq!(count(&store, &scope), 0);
 
     // A member that leaves the class leaves every scope of it.
     store.add_link(&edge_a).unwrap();
-    assert_eq!(count(&store, &under), 1);
-    let deltas = store
+    assert_eq!(count(&store, &scope), 1);
+    store
         .apply_diff(&[flag_link(&alice, "si://m/1", T0)], &[], true)
         .unwrap();
-    assert_eq!(
-        deltas
-            .iter()
-            .filter(|d| d.change == ScopeChange::Removed)
-            .count(),
-        2,
-        "the class scope and the channel"
-    );
-    assert_eq!(count(&store, &under), 0);
-    assert_eq!(count(&store, &rule.class_scope()), 0);
+    assert_eq!(count(&store, &scope), 0);
+    assert_eq!(count(&store, &class_scope()), 0);
     assert_consistent(&store);
 }
 
 #[test]
 fn applying_a_diff_twice_changes_nothing_the_second_time() {
-    let (store, _) = indexed_store(None);
+    let store = indexed_store(None);
     let s = TestSigner::generate();
     let links = vec![
         flag_link(&s, "si://m/1", T0),
         channel_link(&s, CHANNEL, "si://m/1", T0 + 1),
     ];
-    assert_eq!(store.apply_diff(&[], &links, true).unwrap().len(), 2);
+    store.apply_diff(&[], &links, true).unwrap();
     let before = index_view(&store);
-    assert!(store.apply_diff(&[], &links, true).unwrap().is_empty());
+    assert_eq!(count(&store, &under(CHANNEL)), 1);
+    store.apply_diff(&[], &links, true).unwrap();
     assert_eq!(index_view(&store), before);
 }
 
 #[test]
-fn counts_and_readiness_survive_a_reopen() {
+fn a_rebuild_gives_the_index_the_writes_made() {
+    let store = indexed_store(None);
+    let s = TestSigner::generate();
+    for i in 0..12u64 {
+        let id = format!("si://m/{i}");
+        store.add_link(&flag_link(&s, &id, T0 + i)).unwrap();
+        if i % 2 == 0 {
+            store
+                .add_link(&channel_link(&s, CHANNEL, &id, T0 + 100 + i))
+                .unwrap();
+        }
+    }
+    store
+        .remove_link(&flag_link(&s, "si://m/3", T0 + 3))
+        .unwrap();
+    store
+        .remove_link(&channel_link(&s, CHANNEL, "si://m/4", T0 + 104))
+        .unwrap();
+    let written = index_view(&store);
+    assert!(!written.entries.is_empty());
+    // Installing the rules again computes everything from the stored links.
+    store.set_type_rules(message_rules()).unwrap();
+    assert_eq!(index_view(&store), written);
+    assert_consistent(&store);
+}
+
+#[test]
+fn counts_survive_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_str().unwrap();
     let s = TestSigner::generate();
-    let rule = {
-        let (store, rule) = indexed_store(Some(path));
+    {
+        let store = indexed_store(Some(path));
         for i in 0..40u64 {
             let id = format!("si://m/{i}");
             store.add_link(&flag_link(&s, &id, T0 + i)).unwrap();
@@ -240,86 +324,46 @@ fn counts_and_readiness_survive_a_reopen() {
         }
         store.remove_link(&flag_link(&s, "si://m/0", T0)).unwrap();
         store.flush().unwrap();
-        rule
-    };
+    }
     let store = SparqlStore::new(Some(path)).unwrap();
-    assert_eq!(store.scope_index_rule(&rule.class), Some(rule.clone()));
-    assert_eq!(store.scope_index_readiness(&rule), Readiness::Ready);
-    assert_eq!(count(&store, &rule.class_scope()), 39);
-    assert_eq!(count(&store, &rule.under(CHANNEL, IN_CHANNEL)), 19);
-    // Writes after the reopen keep counting from there, with fresh keys.
+    assert_eq!(count(&store, &class_scope()), 39);
+    assert_eq!(count(&store, &under(CHANNEL)), 19);
+    // Writes after the reopen keep counting from there.
+    store.set_type_rules(message_rules()).unwrap();
     store
         .add_link(&flag_link(&s, "si://m/new", T0 + 39))
         .unwrap();
-    assert_eq!(count(&store, &rule.class_scope()), 40);
+    assert_eq!(count(&store, &class_scope()), 40);
     assert_consistent(&store);
 }
 
 #[test]
-fn a_time_that_is_not_canonical_is_counted_for_the_class() {
-    let (store, rule) = indexed_store(None);
+fn a_time_that_is_no_instant_is_counted_for_the_class() {
+    let store = indexed_store(None);
     let s = TestSigner::generate();
-    // A time between two milliseconds: the signature covers the time to the
-    // millisecond, so it verifies, but the index keeps whole milliseconds and
-    // would order it by IRI against the members of its millisecond.
-    let mut odd = flag_link(&s, "si://m/odd", T0);
-    odd.timestamp = odd.timestamp.replace(".000Z", ".0005Z");
-    assert!(odd.compute_proof_valid());
+    // A time before 1970 verifies, but its nanoseconds since the epoch are
+    // negative: it has no exact key, so the class is not read from the index.
+    let old = signed_at(
+        &s,
+        "si://m/old",
+        TYPE,
+        MESSAGE,
+        Utc.timestamp_millis_opt(-1000).single().unwrap(),
+    );
+    assert!(old.compute_proof_valid());
     store.add_link(&flag_link(&s, "si://m/1", T0)).unwrap();
-    store.add_link(&odd).unwrap();
-    assert_eq!(store.scope_reader().noncanonical(&rule.class).unwrap(), 1);
-    assert_eq!(count(&store, &rule.class_scope()), 2);
-    store.remove_link(&odd).unwrap();
-    assert_eq!(store.scope_reader().noncanonical(&rule.class).unwrap(), 0);
-    assert_consistent(&store);
-}
-
-#[test]
-fn reader_windows_and_catch_up() {
-    let (store, rule) = indexed_store(None);
-    let s = TestSigner::generate();
-    for i in 0..10u64 {
-        store
-            .add_link(&flag_link(&s, &format!("si://m/{i}"), T0 + i * 10))
-            .unwrap();
-    }
+    store.add_link(&old).unwrap();
     let reader = store.scope_reader();
-    let class = rule.class_scope();
-    let first = reader.page(&class, None, 4).unwrap();
-    let ids: Vec<&str> = first.members.iter().map(|(m, _)| m.as_str()).collect();
-    assert_eq!(ids, ["si://m/9", "si://m/8", "si://m/7", "si://m/6"]);
-    let second = reader.page(&class, first.after, 4).unwrap();
-    assert_eq!(second.members[0].0, "si://m/5");
-
-    let window = reader.window(&class, T0 + 20, T0 + 50, None, 10).unwrap();
-    let ids: Vec<&str> = window.members.iter().map(|(m, _)| m.as_str()).collect();
-    assert_eq!(ids, ["si://m/4", "si://m/3", "si://m/2"]);
-
-    let newest = first.newest.unwrap();
-    assert!(reader
-        .newer_than(&class, newest, 10)
-        .unwrap()
-        .members
-        .is_empty());
-    store
-        .add_link(&flag_link(&s, "si://m/late", T0 + 1000))
-        .unwrap();
-    let caught = reader.newer_than(&class, newest, 10).unwrap();
-    assert_eq!(caught.members.len(), 1);
-    assert_eq!(caught.members[0].0, "si://m/late");
-
-    let parents = vec![
-        (CHANNEL.to_string(), rule.under(CHANNEL, IN_CHANNEL)),
-        ("all".to_string(), class.clone()),
-    ];
-    let pages = reader.children(&parents, 2).unwrap();
-    assert!(pages[0].members.is_empty());
-    assert_eq!(pages[1].members.len(), 2);
+    assert_eq!(reader.noncanonical(&class_scope()).unwrap(), 1);
+    assert_eq!(count(&store, &class_scope()), 2);
+    store.remove_link(&old).unwrap();
+    assert_eq!(reader.noncanonical(&class_scope()).unwrap(), 0);
+    assert_consistent(&store);
 }
 
 #[test]
 fn many_head_removals_start_one_compaction() {
-    let (store, rule) = indexed_store(None);
+    let store = indexed_store(None);
     let s = TestSigner::generate();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -345,7 +389,7 @@ fn many_head_removals_start_one_compaction() {
         .apply_diff(&links[THRESHOLD as usize - 1..], &[], true)
         .unwrap();
     assert_eq!(compactor.started(), 1);
-    assert_eq!(count(&store, &rule.class_scope()), 0);
+    assert_eq!(count(&store, &class_scope()), 0);
 }
 
 /// A scope's count of head removals is dropped once its period ends, so the
@@ -356,8 +400,7 @@ fn a_count_whose_period_ended_is_dropped() {
     let compactor = Compactor::default();
     let removal = |scope: u8| ScopeDelta {
         scope: ScopeId([scope; 16]),
-        member: "si://m/1".to_string(),
-        key: MemberKey::new(T0, 0),
+        time_ms: T0,
         change: ScopeChange::Removed,
     };
     let start = std::time::Instant::now();
@@ -375,45 +418,46 @@ fn a_count_whose_period_ended_is_dropped() {
     assert_eq!(compactor.running(), 0);
 }
 
-/// Every key of one millisecond is taken in the class scope (2^20 members at
-/// one time, as a bulk import with one timestamp can make). A new member at
-/// that millisecond still gets a key, so the write ends, and the class goes to
-/// the SPARQL path while that member is in it.
+/// A store whose index has the previous layout loses its keys when it opens, and
+/// carries the current version; the next rebuild fills it.
 #[test]
-fn a_full_millisecond_does_not_stop_the_writer() {
-    use super::{entry_key, SEQ_BITS};
-    let (store, rule) = indexed_store(None);
-    let scope = rule.class_scope();
-    {
-        let mut tx = store.raw_store().start_transaction().unwrap();
-        for seq in 0..(1u64 << SEQ_BITS) {
-            tx.aux_put(
-                &entry_key(scope.id(), MemberKey::new(T0, seq)),
-                format!("si://filler/{seq}").as_bytes(),
-            );
-        }
-        tx.commit().unwrap();
-    }
+fn an_index_of_the_old_layout_is_wiped_when_the_store_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
     let s = TestSigner::generate();
-    let flag = flag_link(&s, "si://m/new", T0);
-    let (done, result) = std::sync::mpsc::channel();
-    let writer = store.clone();
-    let link = flag.clone();
-    std::thread::spawn(move || {
-        let _ = done.send(writer.add_link(&link).map_err(|e| e.to_string()));
-    });
-    result
-        .recv_timeout(std::time::Duration::from_secs(120))
-        .expect("the write ends")
-        .expect("the write succeeds");
-    let reader = store.scope_reader();
-    assert!(reader.contains(&scope, "si://m/new").unwrap());
+    {
+        // No type rules: the store holds the link and none of the new layout's records.
+        let store = SparqlStore::new(Some(path)).unwrap();
+        store.add_link(&flag_link(&s, "si://m/1", T0)).unwrap();
+        // The previous layout: entries, member and flag records, counters, build
+        // marks and the version 1.
+        let mut tx = store.raw_store().start_transaction().unwrap();
+        for key in [b"Eold-entry".as_slice(), b"Mold-member", b"Fold-flag"] {
+            tx.aux_put(key, b"x");
+        }
+        tx.aux_merge_add(b"Bold-build", 1);
+        tx.aux_put(&VERSION_KEY, &[1]);
+        tx.commit().unwrap();
+        store.flush().unwrap();
+    }
+    let store = SparqlStore::new(Some(path)).unwrap();
+    let raw = store.raw_store();
     assert_eq!(
-        reader.noncanonical(&rule.class).unwrap(),
-        1,
-        "its key is not at its time, so the class is not read from the index"
+        raw.aux_get(&VERSION_KEY).unwrap(),
+        Some(vec![LAYOUT_VERSION])
     );
-    store.remove_link(&flag).unwrap();
-    assert!(!reader.contains(&scope, "si://m/new").unwrap());
-    assert_eq!(reader.noncanonical(&rule.class).unwrap(), 0);
+    assert_eq!(LAYOUT_VERSION, 2);
+    assert!(
+        raw.aux_scan(&[], &[], false)
+            .all(|item| item.unwrap().0 == VERSION_KEY),
+        "no index key of any layout stays but the version"
+    );
+    assert_eq!(count(&store, &class_scope()), 0);
+    // The next rebuild of the type index fills it from the stored links.
+    store.set_type_rules(message_rules()).unwrap();
+    assert_eq!(page(&store, &class_scope()), vec![("si://m/1".into(), T0)]);
+    // A store of the current version keeps its keys across an open.
+    drop(store);
+    let again = SparqlStore::new(Some(path)).unwrap();
+    assert_eq!(count(&again, &class_scope()), 1);
 }

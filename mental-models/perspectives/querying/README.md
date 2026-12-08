@@ -10,6 +10,7 @@ The executor answers four kinds of read over one perspective's Oxigraph store. *
 - [SPARQL queries](sparql.md): the read-only SPARQL method, its limits, and how to read link metadata.
 - [Model queries](model-queries.md): the pipeline that turns a subject class's shape into SPARQL and JSON instances.
 - [Live queries](live-queries.md): when a subscription re-runs, how deltas reach the caller, and notifications.
+- [Ordered index](ordered-index.md): how a page or a count in time order is read from the scope index, for raw SPARQL and model queries alike.
 - [Type index](type-index.md): the derived `rdf:type` triples that answer class membership.
 - [Current values](current-values.md): the derived graphs that hold the one current value of each single-valued property.
 

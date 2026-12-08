@@ -167,7 +167,7 @@ Each of these values has this one getter.
   (`markAllStale`): snapshots keep the last value for display, but one-shot reads go to the
   executor until the resync delivers a result.
   `PerspectiveClient.modelQuery` / `querySparql` answer from a ready live handle with the
-  same key (no `after` cursor). After an own write (`mirror.wrote`) they ask the executor
+  same key. After an own write (`mirror.wrote`) they ask the executor
   until an update changes the result, because the executor sends updates 250 ms or more
   after the write's reply. A write made while a result is on its way (a resync, an open) also
   keeps them closed past the updates already buffered behind it: those came before the write,

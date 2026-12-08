@@ -12,8 +12,7 @@ use crate::perspectives::flow_instance::refusal::FlowError;
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::QueryClasses;
 use crate::perspectives::perspective_instance::{
-    is_sparql_query, model_query_sends_cursor, result_json, SubscriptionIdTaken,
-    MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED, PROLOG_LIVE_QUERY_UNSUPPORTED,
+    is_sparql_query, result_json, SubscriptionIdTaken, PROLOG_LIVE_QUERY_UNSUPPORTED,
 };
 use crate::perspectives::{
     add_perspective, get_perspective,
@@ -766,12 +765,6 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
         (Some(model), None) => {
             let classes = classes_of(model.class_name, model.class_names)?;
             crate::call_diag::model::query(&body.uuid, classes.names(), &model.query_json);
-            // A subscription re-runs one query; cursor paging is `modelQuery`'s.
-            if model_query_sends_cursor(&model.query_json) {
-                return Err(WsRpcError::bad_request(
-                    MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED,
-                ));
-            }
             let perspective = guarded_perspective_as(&params, &ctx).await?;
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective

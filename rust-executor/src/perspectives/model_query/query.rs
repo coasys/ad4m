@@ -7,14 +7,12 @@
 //! target-class shapes (themselves cached).
 
 use super::containment::{contains_patterns, has_child_only, ContainmentEdge};
-use super::cursor::{refuse_unsupported_cursor, KeysetCursor};
 use super::eval_transform::eval_transform;
 use super::filtering::{matches_where, sort_instances};
 use super::getters::evaluate_getters;
 use super::hydration::{
     filter_properties, group_results_by_source, hydrate_instances, ALWAYS_KEPT,
 };
-use super::index_path;
 use super::link_author::refuse_unanswerable_link_author;
 use super::links::{attach_links, resolve_link_keys};
 use super::projection::resolve_projections;
@@ -259,41 +257,6 @@ pub(super) fn order_fully_pushable(
     }
 }
 
-/// Keep the first `n` rows of each anchor, discarding the rest.
-///
-/// SPARQL cannot say this: it has no window functions and its sub-SELECTs are uncorrelated, so
-/// "five replies under each of these twenty comments" has no expression in the query language.
-/// Applied between the phases, the cost stays proportional to rows of one string rather than to
-/// records — the widest branch is over-fetched as ids and never hydrated.
-///
-/// The rows arrive in the order the `ORDER BY` put them, so keeping the first N of each anchor
-/// keeps the *right* N.
-fn slice_per_anchor(rows: &mut Vec<Value>, n: usize) {
-    let before = rows.len();
-    let mut kept: HashMap<String, usize> = HashMap::new();
-    rows.retain(|row| {
-        // A row with no anchor cannot be attributed to one, so it is kept rather than dropped:
-        // losing rows silently is worse than a slice that is occasionally too generous.
-        let Some(anchor) = row[ANCHOR_VAR].as_str() else {
-            return true;
-        };
-        let seen = kept.entry(anchor.to_string()).or_insert(0);
-        if *seen < n {
-            *seen += 1;
-            true
-        } else {
-            false
-        }
-    });
-    log::debug!(
-        "Per-anchor limit {}: kept {} of {} ids across {} anchors",
-        n,
-        rows.len(),
-        before,
-        kept.len()
-    );
-}
-
 /// Walk a relation level by level, keeping `levels[depth]` results per anchor at each depth.
 ///
 /// This is the whole reason the walk belongs in the executor. A caller can drive it — ask for one
@@ -336,8 +299,10 @@ async fn walk_levels(
             predicate: Some(predicate.to_string()),
             transitive: false,
             direction,
-            limit_per_anchor: Some(*limit),
-            levels: None,
+            // The levels mark the read as a walk: the id phase projects the anchor and leaves
+            // the cut to this loop, which de-duplicates as it counts.
+            limit_per_anchor: None,
+            levels: Some(levels.to_vec()),
             max_depth: None,
         });
         // Paging belongs to the caller's whole result, not to a level of the walk.
@@ -381,8 +346,7 @@ async fn walk_levels(
                 continue;
             }
             // A row with no anchor cannot be attributed to one, so it is kept rather than dropped:
-            // losing rows silently is worse than a slice that is occasionally too generous. (Same
-            // reading as `slice_per_anchor`, which the non-walking path still uses.)
+            // losing rows silently is worse than a slice that is occasionally too generous.
             if let Some(anchor) = row[ANCHOR_VAR].as_str() {
                 let used = kept.entry(anchor.to_string()).or_insert(0);
                 if *used >= *limit {
@@ -598,7 +562,6 @@ pub(super) async fn select_ids(
         direction: OrderDirection::ASC,
         offset: None,
         limit: None,
-        keyset: None,
     };
     let InstanceQueryPlan::TwoPhase {
         pagination_subquery,
@@ -641,7 +604,6 @@ pub(super) async fn execute_model_query_inner(
         return Ok(ModelQueryResult {
             instances: vec![],
             total_count: query_input.count.unwrap_or(false).then_some(0),
-            next_cursor: None,
         });
     }
 
@@ -676,24 +638,10 @@ pub(super) async fn execute_model_query_inner(
     // `count()` in TypeScript is exactly `limit: 0`. A walk has to be walked to be counted.
     let wants_count = query_input.count.unwrap_or(false);
     let is_count_only = query_input.limit == Some(0);
-    // The count-only returns below answer before the page pipeline — and its
-    // cursor refusals — runs, so the `after` checks have to come first: a
-    // count-only query has no page a cursor can point into, and an `include`
-    // cursor would be dropped the way it would be on any other early answer.
-    // `refuse_unsupported_cursor` holds every `after` rule that needs no
-    // shape (`model_query_classes_within` runs it ahead of its own empty
-    // answers) and returns the decoded cursor the keyset block below pages
-    // from; what is still refused there needs the shape.
-    let cursor = if depth == 0 {
-        refuse_unsupported_cursor(query_input)?
-    } else {
-        None
-    };
     if is_count_only && !wants_count {
         return Ok(ModelQueryResult {
             instances: vec![],
             total_count: None,
-            next_cursor: None,
         });
     }
     let count_only_can_skip_the_walk = !matches!(
@@ -722,7 +670,6 @@ pub(super) async fn execute_model_query_inner(
             return Ok(ModelQueryResult {
                 instances: vec![],
                 total_count: Some(count),
-                next_cursor: None,
             });
         }
     }
@@ -786,39 +733,12 @@ pub(super) async fn execute_model_query_inner(
     // and the alternative — fetching a level whole to filter it — is what the limit exists to avoid.
     let scope_needs_phases = anchor_limit.is_some() || walk.is_some();
 
-    // Keyset cursor (`after`), top-level queries only: `Some(None)` = first
-    // page in cursor mode, `Some(Some(c))` = continue after `c`. Only the
-    // timestamp order, fully in the store, with a `limit` and without a
-    // non-zero `offset`; see `cursor.rs`. A containment walk with no order is
-    // ordered by the walk, not by timestamp, so it takes no cursor either.
-    // Anything else that sends `after` is refused: a missing `nextCursor`
-    // would read as the last page.
-    let keyset: Option<Option<KeysetCursor>> = match query_input.after.as_deref() {
-        Some(_) if depth == 0 => {
-            // The rules that read only the query ran above; what remains
-            // needs the shape: the page's `where` and `order` must be ones
-            // the store can evaluate, or a `limit` cut in the store would
-            // not be the page the caller asked for.
-            if !can_push_pagination {
-                return Err(Error::msg(
-                    "`after` cursors need the timestamp order (no `order`, or one of \
-                     timestamp/createdAt/updatedAt), a `limit`, a `where` the store can \
-                     evaluate, no non-zero `offset`, and no per-anchor limit or `levels`. \
-                     Page any other query with `offset`.",
-                ));
-            }
-            Some(cursor)
-        }
-        _ => None,
-    };
-
     // A containment walk with no order keeps the walk's order, which the
     // store cannot sort by: it is applied below, with the window, after
     // hydration.
     let sparql_pagination = if walk_order.is_some() {
         None
     } else if scope_needs_phases
-        || keyset.is_some()
         || (can_push_pagination && (query_input.limit.is_some() || query_input.offset.is_some()))
     {
         let direction = query_input
@@ -893,7 +813,6 @@ pub(super) async fn execute_model_query_inner(
                 None
             },
             limit: if push_window { query_input.limit } else { None },
-            keyset: keyset.clone(),
         })
     } else {
         None
@@ -916,10 +835,6 @@ pub(super) async fn execute_model_query_inner(
     // Captures the source IRI order returned by the phase-1 pagination subquery
     // so we can restore it after hydration (which uses BTreeMap, alphabetical order).
     let mut pagination_source_order: Option<Vec<String>> = None;
-    // The scope's size when the scope index gave the page (see `index_path`).
-    let mut index_total: Option<usize> = None;
-    // Cursor mode: size of the id page and its last `(first timestamp, id)`.
-    let mut page_tail: Option<(usize, Option<(String, String)>)> = None;
 
     let raw_results: Vec<Value> = match query_plan {
         InstanceQueryPlan::Single(sparql) => {
@@ -952,44 +867,14 @@ pub(super) async fn execute_model_query_inner(
                     .await?
                 }
                 _ => {
-                    // The scope index gives the page when the store applies the
-                    // window and the query is one it answers exactly; otherwise
-                    // the SPARQL id phase does. The index does not page by a
-                    // cursor, so a cursor query always takes the id phase.
-                    let indexed = match &sparql_pagination {
-                        Some(pg)
-                            if window_pushed
-                                && anchor_limit.is_none()
-                                && walk.is_none()
-                                && keyset.is_none() =>
-                        {
-                            index_path::index_page(stop, store, shape, query_input, pg)?
-                        }
-                        _ => None,
-                    };
-                    if let Some(page) = indexed {
-                        index_total = page.total;
-                        page.ids
-                    } else {
-                        let page_json = store.query_async(stop, &pagination_subquery).await?;
-                        let mut page_results: Vec<Value> = serde_json::from_str(&page_json)?;
-                        if let Some(n) = anchor_limit {
-                            slice_per_anchor(&mut page_results, n);
-                        }
-                        if keyset.is_some() {
-                            let last = page_results.last().and_then(|r| {
-                                Some((
-                                    r["_first_ts"].as_str()?.to_string(),
-                                    r["source"].as_str()?.to_string(),
-                                ))
-                            });
-                            page_tail = Some((page_results.len(), last));
-                        }
-                        page_results
-                            .iter()
-                            .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
-                            .collect()
-                    }
+                    // The store answers the id query from the scope index when it can
+                    // (`sparql_store::ordered`), else from the quads.
+                    let page_json = store.query_async(stop, &pagination_subquery).await?;
+                    let page_results: Vec<Value> = serde_json::from_str(&page_json)?;
+                    page_results
+                        .iter()
+                        .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
+                        .collect()
                 }
             };
 
@@ -1094,13 +979,7 @@ pub(super) async fn execute_model_query_inner(
     // drops rows (no post-hydration filter, no per-anchor slice), and the id phase groups by
     // `?source` over the same scope patterns the COUNT's `DISTINCT ?source` reads, so its page
     // length (not the hydrated instances) is the figure the COUNT would extend.
-    //
-    // A page after a cursor is the exception: the rows before the cursor are skipped by the keyset,
-    // not by an `offset` the page could add back, so a short page there tells only how many rows
-    // follow the cursor. Such a page takes the COUNT; a first cursor page (`after: ""`) starts at
-    // the beginning, like offset 0, and keeps the shortcut.
-    let after_a_cursor = matches!(keyset, Some(Some(_)));
-    let page_total = if window_pushed && !after_a_cursor {
+    let page_total = if window_pushed {
         pagination_source_order.as_ref().and_then(|page| {
             total_from_short_page(query_input.offset, query_input.limit, page.len())
         })
@@ -1112,8 +991,6 @@ pub(super) async fn execute_model_query_inner(
     } else if walk.is_some() {
         Some(instances.len())
     } else if let Some(total) = page_total {
-        Some(total)
-    } else if let Some(total) = index_total {
         Some(total)
     } else if sparql_pagination.is_some() {
         if let Some(count_sparql) = build_count_sparql(shape, query_input, Some(resolver)) {
@@ -1182,18 +1059,6 @@ pub(super) async fn execute_model_query_inner(
         } else {
             instances.into_iter().skip(offset).collect()
         }
-    };
-
-    // A full page may have a successor; a short one is the last.
-    let next_cursor = match (&keyset, query_input.limit, page_tail) {
-        (Some(_), Some(limit), Some((len, Some((ts, id))))) if limit > 0 && len >= limit => {
-            let direction = sparql_pagination
-                .as_ref()
-                .map(|pg| pg.direction)
-                .unwrap_or(OrderDirection::ASC);
-            Some(KeysetCursor::new(ts, id, direction).encode())
-        }
-        _ => None,
     };
 
     // The language-backed values the filter and sort did not read, for the page only, and of
@@ -1267,7 +1132,6 @@ pub(super) async fn execute_model_query_inner(
     Ok(ModelQueryResult {
         instances: final_instances,
         total_count,
-        next_cursor,
     })
 }
 

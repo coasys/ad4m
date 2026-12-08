@@ -8,7 +8,7 @@ A **live query** is a SPARQL or model query that the executor re-runs after rele
 
 <details><summary>How it works</summary>
 
-1. `perspective.subscribe` takes exactly one of `sparql` (`subscribe_and_query`) and `model` (`model_subscribe_and_query`; a model query with an `after` cursor is refused). It registers a `SubscribedQuery` under the `subscriptionId` that the client chose (an id already in use is refused with 409), bound to the calling RPC connection, and returns the first result at revision 0.
+1. `perspective.subscribe` takes exactly one of `sparql` (`subscribe_and_query`) and `model` (`model_subscribe_and_query`). It registers a `SubscribedQuery` under the `subscriptionId` that the client chose (an id already in use is refused with 409), bound to the calling RPC connection, and returns the first result at revision 0.
 2. Every write records its changed predicates (`record_changed_predicates`) and sets `trigger_subscription_check` ([Link write path](../links/write-path.md)).
 3. `subscribed_queries_loop` checks the flag every 200 ms. When it is set, it waits 250 ms to collect a burst, then runs `check_subscribed_queries`.
 4. A subscription is skipped when the writes cannot affect it: SPARQL by predicate overlap; model queries by `TriggerRules` (`any`, `joins`, `near`, `holders`, `scan`, `via`), which also watch classes reached through `include`, projections and `where`.

@@ -1,7 +1,9 @@
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
 
+pub(crate) mod candidates;
 pub(crate) mod current;
 pub(crate) mod facts;
+pub(crate) mod ordered;
 mod overlay;
 pub mod private;
 pub(crate) mod type_index;
@@ -28,7 +30,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use type_index::{TypeRules, RDF_TYPE};
+use type_index::TypeRules;
 
 pub(crate) use facts::timestamp_literal;
 use facts::{fact_term, fact_text, signed_timestamp_annotation};
@@ -430,12 +432,9 @@ pub(crate) mod eval_count {
     }
 }
 
-use super::model_query::types::ModelShape;
-use super::scope_index::build::{self, BuildMark, BuildProgress, BuildState};
-use super::scope_index::import::{index_import, link_candidates, Candidates};
-use super::scope_index::writer::{ClassRule, ScopeDelta, VerifiedDiff};
-use super::scope_index::ClassId;
-use super::scope_index::{Readiness, ScopeIndex, ScopeReader};
+use super::scope_index::links::Touch;
+use super::scope_index::writer::Upkeep;
+use super::scope_index::{ScopeIndex, ScopeReader, BUILT_FROM_KEY};
 
 const ONT_AUTHOR: &str = "ad4m://ontology/author";
 pub(crate) const ONT_TIMESTAMP: &str = "ad4m://ontology/timestamp";
@@ -508,16 +507,6 @@ const ONT_PREFIX: &str = "ad4m://ontology/";
 const SYSTEM_PREFIX: &str = "ad4m://system/";
 /// Where the store keeps its own bookkeeping, apart from any link.
 const MIGRATION_SUBJECT: &str = "ad4m://system/migration";
-
-/// The `(source, predicate)` of each link, as the type index reads a change.
-fn link_keys(links: &[LinkExpression]) -> impl Iterator<Item = (&str, &str)> {
-    links.iter().map(|l| {
-        (
-            l.data.source.as_str(),
-            l.data.predicate.as_deref().unwrap_or(""),
-        )
-    })
-}
 
 /// Whether a link with `predicate` would state one of the store's own facts:
 /// an `rdf:reifies`, a fact about a link in the [`ONT_PREFIX`] vocabulary, or
@@ -1016,14 +1005,21 @@ fn make_direct_triple(link: &LinkExpression) -> (NamedNode, NamedNode, Term) {
     (source_iri, predicate_iri, target_term)
 }
 
-/// The link triples of `links`, for the scope index ([`ScopeIndex`]).
-fn diff_of<'l>(links: impl IntoIterator<Item = &'l LinkExpression>) -> VerifiedDiff {
-    let mut diff = VerifiedDiff::default();
-    for link in links {
-        let (s, p, o) = make_direct_triple(link);
-        diff.push(s, p, o);
-    }
-    diff
+/// The links of `links` as the scope index reads a write of them.
+fn touches_of<'l>(links: impl IntoIterator<Item = &'l LinkExpression>) -> Vec<Touch> {
+    links
+        .into_iter()
+        .map(|link| {
+            let (source, predicate, target) = make_direct_triple(link);
+            Touch {
+                source,
+                predicate,
+                target,
+                reifier: make_reifier_iri(link),
+                timestamp: link.timestamp.clone(),
+            }
+        })
+        .collect()
 }
 
 /// The [`WriteDelta`] of writing `links` in `tx`, read before the write:
@@ -1120,7 +1116,7 @@ fn proof_write(
 
 /// The values stored under `predicate` on `reifier`, as text ([`fact_text`]), as `src` reads
 /// them: a transaction, or the other store of a private store's derived graphs.
-fn annotation_values<Q: QuadSource + ?Sized>(
+pub(crate) fn annotation_values<Q: QuadSource + ?Sized>(
     src: &Q,
     reifier: &NamedNode,
     predicate: &str,
@@ -1693,6 +1689,42 @@ pub const SPARQL_STORE_MAX_OPEN_FILES: u32 = 266;
 /// must sit well above the 1024 default: `fd_limit::raise_fd_limit_at_startup`
 /// (#1462) raises it.
 pub const SPARQL_STORE_FD_BUDGET: usize = 274;
+
+/// A private store in the course of a shared write, and the record of its build to give it back
+/// when its derived state follows the write (`SparqlStore::forget_private_builds`).
+struct PrivateBuild {
+    store: SparqlStore,
+    restore: Option<Vec<u8>>,
+}
+
+/// After a write of the shared store: work the derived graphs of the subjects it touched out
+/// again in every private store, whose links of a subject count with the shared ones. Runs under
+/// the shared writer lock, before the write is announced.
+fn refresh_private_derived(stores: Vec<PrivateBuild>, touches: &[Touch]) -> Result<(), Error> {
+    for PrivateBuild { store, restore } in stores {
+        let _writer = store
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let mut tx = store.store.start_transaction()?;
+        let rules = store.type_rules();
+        let mut up = Upkeep::default();
+        type_index::refresh(
+            &mut tx,
+            &mut up,
+            store.peer_store(),
+            &rules,
+            touches
+                .iter()
+                .map(|t| (t.source.as_str(), t.predicate.as_str())),
+        )?;
+        if let Some(record) = restore {
+            tx.aux_put(&BUILT_FROM_KEY, &record);
+        }
+        store.commit_upkeep(tx, up)?;
+    }
+    Ok(())
+}
 
 /// Oxigraph-backed SPARQL store for AD4M link data.
 /// Uses RDF 1.2 reifiers: direct triples in default graph with metadata
@@ -2383,9 +2415,6 @@ enum ImportKind {
         quads: Vec<Quad>,
         owner: Option<String>,
         names_key: Option<u64>,
-        /// The members of the ready classes the link may change (see
-        /// [`scope_index::import`](super::scope_index::import)).
-        candidates: Vec<(ClassId, String)>,
     },
 }
 
@@ -2407,7 +2436,6 @@ fn build_segment_quads(
     store: &SparqlStore,
     ends_keys: &HashSet<u64>,
     signers: &ImportSigners,
-    ready: &[ClassRule],
     segment: &LinkSegment,
 ) -> Result<SegmentQuads, Error> {
     let mut out = Vec::with_capacity(segment.elements.len());
@@ -2522,19 +2550,12 @@ fn build_segment_quads(
                     &graph,
                 )?;
                 write.quads.extend(receipt);
-                let mut candidates = Vec::new();
-                // The scope index covers the shared store.
-                if owner.is_none() && !ready.is_empty() {
-                    let (s, p, o) = make_direct_triple(&link);
-                    link_candidates(&store.store, ready, &s, &p, &o, &mut candidates)?;
-                }
                 ImportKind::Bulk {
                     names_key: crate::perspectives::monotonic::named_ends_key(&link)
                         .map(|key| crate::perspectives::monotonic::ends_key_hash(&key)),
                     link,
                     quads: write.quads,
                     owner,
-                    candidates,
                 }
             };
         }
@@ -2559,7 +2580,6 @@ fn consume_segment(
     coverable: &mut HashSet<u64>,
     named: &mut HashMap<u64, String>,
     stats: &mut LinkImportStats,
-    candidates: &mut Candidates,
     private: &mut private::PrivateLoads<'_, '_>,
     loader: &mut oxigraph::store::BulkLoader<'_>,
 ) -> Result<(), Error> {
@@ -2593,7 +2613,6 @@ fn consume_segment(
                 quads: built,
                 owner,
                 names_key,
-                candidates: link_candidates,
             } => {
                 if !seen.insert(element.key) {
                     return Err(import_refused!(
@@ -2628,9 +2647,6 @@ fn consume_segment(
                             link.author
                         ),
                     );
-                }
-                for (class, member) in link_candidates {
-                    candidates.entry(class).or_default().insert(member);
                 }
                 match owner {
                     Some(owner) => owned.entry(owner).or_default().extend(built),
@@ -2736,253 +2752,112 @@ impl SparqlStore {
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
-        // Builds a restart interrupted go on from their marks.
-        for rule in this.scope_index.unfinished(&this.store)? {
-            this.spawn_scope_build(rule);
-        }
         Ok(this)
     }
 
-    /// Update the scope index for `diff` in `tx` and commit. The caller holds
-    /// the writer lock. After the commit, head removals go to the compactor.
-    fn commit_indexed(
-        &self,
-        mut tx: Transaction<'_>,
-        diff: &VerifiedDiff,
-    ) -> Result<Vec<ScopeDelta>, Error> {
-        let deltas = if self.scope_index.enabled() {
-            self.scope_index.rules().apply(&self.store, &mut tx, diff)?
-        } else {
-            Vec::new()
-        };
-        tx.commit()?;
-        if deltas
-            .iter()
-            .any(|d| d.change == super::scope_index::writer::ScopeChange::Removed)
-        {
-            self.scope_index.compactor.note(&self.store, &deltas);
-        }
-        Ok(deltas)
+    /// Bring the scope index and the type index in `tx` up to date with the quads it wrote for
+    /// `links`, and commit; in the shared store, bring the private stores' derived state up to
+    /// date too. The caller holds the writer lock. After the commit, head removals go to the
+    /// compactor.
+    fn commit_indexed(&self, tx: Transaction<'_>, links: &[LinkExpression]) -> Result<(), Error> {
+        self.commit_touched(tx, &touches_of(links))
     }
 
-    /// Index the class of `shape` when it has a flag (see
-    /// [`ClassRule::from_shape`]) and the index can answer its queries (see
-    /// [`index_serves`](super::model_query::index_path::index_serves)): a
-    /// shape whose queries always go to SPARQL gets no index to build and keep.
-    /// A class seen for the first time, or with another flag than before, gets
-    /// a build in the background; until it ends, queries of the class use the
-    /// SPARQL path. A class that is not ready and has no build waiting or
-    /// running (its build failed) gets a new one. Returns the rule.
-    pub fn scope_index_ensure(&self, shape: &ModelShape) -> Result<Option<ClassRule>, Error> {
-        if !ClassRule::from_shape(shape)
-            .is_some_and(|rule| super::model_query::index_path::index_serves(shape, &rule))
-        {
-            return Ok(None);
-        }
-        let Some((rule, _)) = self.scope_index_register(shape)? else {
-            return Ok(None);
-        };
-        if self.scope_index.readiness(&rule) == Readiness::Building {
-            self.spawn_scope_build(rule.clone());
-        }
-        Ok(Some(rule))
-    }
-
-    /// Put the rule of `shape` into the index, not ready, with a new build
-    /// mark, unless the index holds that rule already. Returns the rule and
-    /// whether it is new. Starts no build.
-    pub(crate) fn scope_index_register(
-        &self,
-        shape: &ModelShape,
-    ) -> Result<Option<(ClassRule, bool)>, Error> {
-        let Some(rule) = ClassRule::from_shape(shape) else {
-            return Ok(None);
-        };
-        if !self.scope_index.enabled() {
-            return Ok(None);
-        }
-        if self.scope_index.rules().get(rule.id) == Some(&rule) {
-            return Ok(Some((rule, false)));
-        }
-        let _writer = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        if self.scope_index.rules().get(rule.id) == Some(&rule) {
-            return Ok(Some((rule, false)));
-        }
-        let mut tx = self.store.start_transaction()?;
-        build::write_mark(
+    /// [`Self::commit_indexed`] for links in the form the scope index reads.
+    fn commit_touched(&self, mut tx: Transaction<'_>, touches: &[Touch]) -> Result<(), Error> {
+        let mut up = Upkeep::default();
+        up.apply_links(&mut tx, touches)?;
+        let rules = self.type_rules();
+        type_index::refresh(
             &mut tx,
-            &BuildMark {
-                rule: rule.clone(),
-                state: BuildState::Building {
-                    phase: 0,
-                    cursor: Vec::new(),
-                },
-            },
-        );
-        tx.commit()?;
-        // Under the lock: every write from now on indexes the class.
-        self.scope_index.install(rule.clone());
-        Ok(Some((rule, true)))
+            &mut up,
+            self.peer_store(),
+            &rules,
+            touches
+                .iter()
+                .map(|t| (t.source.as_str(), t.predicate.as_str())),
+        )?;
+        // A store with no rules yet derives nothing from these quads.
+        if !touches.is_empty() && !self.scope_index.has_rules() && self.built_from()?.is_some() {
+            tx.aux_delete(&BUILT_FROM_KEY);
+        }
+        let private = self.forget_private_builds(touches)?;
+        self.commit_upkeep(tx, up)?;
+        #[cfg(test)]
+        self.check_stop_before_refresh()?;
+        refresh_private_derived(private, touches)
     }
 
-    /// Queue `rule`'s build, unless it waits or runs already. One worker
-    /// thread per store runs the queued builds one after another.
-    fn spawn_scope_build(&self, rule: ClassRule) {
-        let start_worker = match self.scope_index.builds.lock() {
-            Ok(mut builds) => builds.push(rule),
-            Err(_) => return,
-        };
-        if !start_worker {
-            return;
+    /// The fingerprint of the rules this store's derived state was built from
+    /// ([`TypeRules::fingerprint`]), when the store records one.
+    fn built_from(&self) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.store.aux_get(&BUILT_FROM_KEY)?)
+    }
+
+    /// Remove the record of what the derived state was built from, before a write that does not
+    /// keep that state up to date: the next install of the rules rebuilds it. Returns the record
+    /// removed. The caller holds the writer lock.
+    fn forget_built_from(&self) -> Result<Option<Vec<u8>>, Error> {
+        let record = self.built_from()?;
+        if record.is_some() {
+            let mut tx = self.store.start_transaction()?;
+            tx.aux_delete(&BUILT_FROM_KEY);
+            tx.commit()?;
         }
-        let store = Arc::downgrade(&self.store);
-        let writer = self.writer.clone();
-        let index = self.scope_index.clone();
-        let spawned = std::thread::Builder::new()
-            .name("scope-index-build".into())
-            .spawn(move || loop {
-                let next = match index.builds.lock() {
-                    Ok(mut builds) => builds.take_next(),
-                    Err(_) => None,
-                };
-                let Some(rule) = next else { break };
-                // Phase 1's snapshot, kept across the calls of this build.
-                let mut run = build::BuildRun::default();
-                let began = Instant::now();
-                let mut calls = 0usize;
-                log::info!("Scope index: build of {} started", rule.class);
-                loop {
-                    calls += 1;
-                    let Some(store) = store.upgrade() else { break };
-                    // A few batches per hold of the store, so a closed
-                    // perspective's store is not kept open by its build.
-                    match build::build_class_in(
-                        &store,
-                        &writer,
-                        &index,
-                        &rule,
-                        Some(16),
-                        build::BatchLimits::default(),
-                        &mut run,
-                    ) {
-                        Ok(BuildProgress::Paused) => continue,
-                        Ok(end) => {
-                            log::info!(
-                                "Scope index: build of {} ended ({end:?}) after {:.1} s, {calls} calls of 16 batches",
-                                rule.class,
-                                began.elapsed().as_secs_f64()
-                            );
-                            break;
+        Ok(record)
+    }
+
+    /// [`Self::forget_built_from`] in this store and in every private store beside it.
+    fn forget_all_builds(&self) -> Result<(), Error> {
+        self.forget_built_from()?;
+        for private in self.private.all() {
+            let _writer = private
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            private.forget_built_from()?;
+        }
+        Ok(())
+    }
+
+    /// Before a commit of the shared store: every private store, with the record to give it back
+    /// once its derived state follows the commit. That is a transaction of its own
+    /// ([`refresh_private_derived`]), so the record of a store whose rules read the commit is
+    /// removed first: a process that stops in between leaves the store marked to rebuild. A
+    /// private store has none beside it.
+    fn forget_private_builds(&self, touches: &[Touch]) -> Result<Vec<PrivateBuild>, Error> {
+        self.private
+            .all()
+            .into_iter()
+            .map(|store| {
+                let mut restore = None;
+                {
+                    let _writer = store
+                        .writer
+                        .lock()
+                        .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+                    let rules = store.type_rules();
+                    if !store.scope_index.has_rules() {
+                        if !touches.is_empty() {
+                            store.forget_built_from()?;
                         }
-                        Err(e) => {
-                            log::error!("Scope index: build of {} failed: {e}", rule.class);
-                            break;
-                        }
+                    } else if touches.iter().any(|t| rules.reads(t.predicate.as_str())) {
+                        restore = store.forget_built_from()?;
                     }
                 }
-            });
-        if spawned.is_err() {
-            if let Ok(mut builds) = self.scope_index.builds.lock() {
-                builds.abandon();
-            }
+                Ok(PrivateBuild { store, restore })
+            })
+            .collect()
+    }
+
+    /// Commit `tx`, whose scope index changes `up` holds, and hand its head removals to the
+    /// compactor.
+    fn commit_upkeep(&self, tx: Transaction<'_>, up: Upkeep) -> Result<(), Error> {
+        tx.commit()?;
+        if up.removed_any() {
+            self.scope_index.compactor.note(&self.store, up.deltas());
         }
-    }
-
-    /// Whether `rule`'s build waits or runs.
-    #[cfg(test)]
-    pub(crate) fn scope_index_build_queued(&self, rule: &ClassRule) -> bool {
-        self.scope_index
-            .builds
-            .lock()
-            .map(|builds| builds.contains(rule))
-            .unwrap_or(false)
-    }
-
-    /// Run `rule`'s build on this thread with other batch limits.
-    #[cfg(test)]
-    pub(crate) fn scope_index_build_limited(
-        &self,
-        rule: &ClassRule,
-        batches: Option<usize>,
-        limits: build::BatchLimits,
-    ) -> Result<BuildProgress, Error> {
-        build::build_class_with(
-            &self.store,
-            &self.writer,
-            &self.scope_index,
-            rule,
-            batches,
-            limits,
-        )
-    }
-
-    /// Run at most `batches` batches of `rule`'s build on this thread, with
-    /// `run` kept across calls as the worker keeps it.
-    #[cfg(test)]
-    pub(crate) fn scope_index_build_run(
-        &self,
-        rule: &ClassRule,
-        batches: Option<usize>,
-        limits: build::BatchLimits,
-        run: &mut build::BuildRun,
-    ) -> Result<BuildProgress, Error> {
-        build::build_class_in(
-            &self.store,
-            &self.writer,
-            &self.scope_index,
-            rule,
-            batches,
-            limits,
-            run,
-        )
-    }
-
-    /// Whether this is the first time `rule`'s class is seen with members
-    /// whose flag time is not canonical (see [`ScopeIndex::first_noncanonical`]).
-    pub(crate) fn scope_index_first_noncanonical(&self, rule: &ClassRule) -> bool {
-        self.scope_index.first_noncanonical(rule)
-    }
-
-    /// Run `rule`'s build to the end on this thread (tests and tools).
-    pub fn scope_index_build_now(&self, rule: &ClassRule) -> Result<BuildProgress, Error> {
-        build::build_class(&self.store, &self.writer, &self.scope_index, rule, None)
-    }
-
-    /// Run at most `batches` batches of `rule`'s build on this thread.
-    #[cfg(test)]
-    pub(crate) fn scope_index_build_batches(
-        &self,
-        rule: &ClassRule,
-        batches: usize,
-    ) -> Result<BuildProgress, Error> {
-        build::build_class(
-            &self.store,
-            &self.writer,
-            &self.scope_index,
-            rule,
-            Some(batches),
-        )
-    }
-
-    /// Whether queries of `rule`'s class can read the scope index.
-    pub fn scope_index_readiness(&self, rule: &ClassRule) -> Readiness {
-        self.scope_index.readiness(rule)
-    }
-
-    /// The rule the index holds for `class`, if any.
-    pub fn scope_index_rule(&self, class: &str) -> Option<ClassRule> {
-        self.scope_index
-            .rules()
-            .get(super::scope_index::ClassId::of(class))
-            .cloned()
-    }
-
-    /// The scope index's rule epoch: raised each time a rule is installed.
-    pub(crate) fn scope_index_epoch(&self) -> Option<u64> {
-        self.scope_index.epoch()
+        Ok(())
     }
 
     /// A reader of the scope index.
@@ -2994,6 +2869,38 @@ impl SparqlStore {
     #[cfg(test)]
     pub(crate) fn raw_store(&self) -> &Store {
         &self.store
+    }
+
+    /// How many times this store's type index and scope index were rebuilt since it opened.
+    #[cfg(test)]
+    pub(crate) fn rebuilds(&self) -> usize {
+        self.scope_index
+            .rebuilds
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Make every later commit of links fail before it brings the derived state that follows it
+    /// up to date.
+    #[cfg(test)]
+    pub(crate) fn stop_before_derived_refresh(&self) {
+        self.scope_index
+            .stop_before_refresh
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The test seam [`Self::stop_before_derived_refresh`] sets.
+    #[cfg(test)]
+    fn check_stop_before_refresh(&self) -> Result<(), Error> {
+        if self
+            .scope_index
+            .stop_before_refresh
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(anyhow!(
+                "induced stop before the derived state is refreshed"
+            ));
+        }
+        Ok(())
     }
 
     /// The compactor of this store's scope index.
@@ -3010,23 +2917,51 @@ impl SparqlStore {
             .clone()
     }
 
-    /// Give the type index new rules (a shape was added or changed) and compute the classes of
-    /// every subject again, in one transaction. Returns how many `rdf:type` triples the index
-    /// holds afterwards.
-    pub fn set_type_rules(&self, rules: TypeRules) -> Result<usize, Error> {
+    /// Give the type index its rules: a shape was added or changed, or the executor opened a
+    /// stored perspective. A store whose derived state was built from rules with the same
+    /// fingerprint, on an index that agrees with the quads, only takes the rules: neither a shape
+    /// change that moves no rule nor a restart costs a rebuild. Else the classes of every subject
+    /// are computed again and the scope index filled from them, in one transaction per store,
+    /// under the writer lock.
+    pub fn set_type_rules(&self, rules: TypeRules) -> Result<(), Error> {
         let _writer = self
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let mut tx = self.store.start_transaction()?;
-        let held = type_index::rebuild(&mut tx, self.peer_store(), &rules)?;
-        tx.commit()?;
-        for private in self.private.all() {
-            private.set_type_rules(rules.clone())?;
-        }
-        *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+        self.install_type_rules(Arc::new(rules))
+    }
+
+    /// [`Self::set_type_rules`] for a caller that holds the writer lock.
+    fn install_type_rules(&self, rules: Arc<TypeRules>) -> Result<(), Error> {
+        let fingerprint = rules.fingerprint();
+        self.install_here(&rules, &fingerprint)?;
+        let private = self.private.all().iter().try_for_each(|private| {
+            let _writer = private
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            private.install_here(&rules, &fingerprint)
+        });
         self.note_write(WriteDelta::Other);
-        Ok(held)
+        private
+    }
+
+    /// Give this store alone `rules`, whose fingerprint `fingerprint` is, and rebuild its derived
+    /// state unless it was built from them. The caller holds the writer lock.
+    fn install_here(&self, rules: &Arc<TypeRules>, fingerprint: &[u8; 32]) -> Result<(), Error> {
+        if !self.scope_index.is_ready() || self.built_from()?.as_deref() != Some(&fingerprint[..]) {
+            let mut tx = self.store.start_transaction()?;
+            let (_, up) = type_index::rebuild(&mut tx, &self.store, self.peer_store(), rules)?;
+            self.commit_upkeep(tx, up)?;
+            #[cfg(test)]
+            self.scope_index
+                .rebuilds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.scope_index.set_ready(true);
+        }
+        *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = rules.clone();
+        self.scope_index.set_has_rules();
+        Ok(())
     }
 
     /// The shared store beside this private store; `None` in the shared store.
@@ -3154,25 +3089,6 @@ impl SparqlStore {
         })
     }
 
-    /// Whether the viewer of this handle has a private store holding a member of `class` (an
-    /// `rdf:type` fact of its derived graph). Such a class does not read through the scope index,
-    /// which lists shared members only.
-    pub(crate) fn viewer_holds_class(&self, class: &str) -> bool {
-        self.view_private().is_some_and(|p| {
-            p.store
-                .quads_for_pattern(
-                    None,
-                    Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
-                    Some(NamedNodeRef::new_unchecked(class).into()),
-                    Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
-                        type_index::ALL_GRAPH,
-                    ))),
-                )
-                .next()
-                .is_some()
-        })
-    }
-
     /// Close every private store of this perspective and delete their directories (the
     /// perspective is removed). The shared store's directory is the caller's.
     pub fn discard_private_stores(&self) -> Result<(), Error> {
@@ -3182,14 +3098,24 @@ impl SparqlStore {
         Ok(())
     }
 
-    /// The private store of `did`, opened when it is not yet.
+    /// The private store of `did`, opened when it is not yet. It takes the shared store's rules;
+    /// a store with no quads yet agrees with them, and records so.
     fn private_for_write(&self, did: &str) -> Result<SparqlStore, Error> {
         self.private.get_or_open(did, |dir| {
             let store = Self::open(
                 dir.map(|d| d.to_string_lossy()).as_deref(),
                 Some(self.as_peer()),
             )?;
-            *store.type_rules.write().unwrap_or_else(|e| e.into_inner()) = self.type_rules();
+            if self.scope_index.has_rules() {
+                let rules = self.type_rules();
+                if store.store.is_empty()? {
+                    let mut tx = store.store.start_transaction()?;
+                    tx.aux_put(&BUILT_FROM_KEY, &rules.fingerprint());
+                    tx.commit()?;
+                }
+                *store.type_rules.write().unwrap_or_else(|e| e.into_inner()) = rules;
+                store.scope_index.set_has_rules();
+            }
             Ok(store)
         })
     }
@@ -3217,36 +3143,6 @@ impl SparqlStore {
             Some(private) => holds_reifier(&private.store, link),
             None => Ok(false),
         }
-    }
-
-    /// After a write of the shared store: work the derived graphs of the subjects it touched
-    /// out again in every private store, whose links of a subject count with the shared ones.
-    /// Runs under the shared writer lock, before the write is announced.
-    fn refresh_private_derived<'a>(
-        &self,
-        changed: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Result<(), Error> {
-        let stores = self.private.all();
-        if stores.is_empty() {
-            return Ok(());
-        }
-        let changed: Vec<(&str, &str)> = changed.collect();
-        for private in stores {
-            let _writer = private
-                .writer
-                .lock()
-                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-            let mut tx = private.store.start_transaction()?;
-            let rules = private.type_rules();
-            type_index::refresh(
-                &mut tx,
-                private.peer_store(),
-                &rules,
-                changed.iter().copied(),
-            )?;
-            tx.commit()?;
-        }
-        Ok(())
     }
 
     /// The current write generation. Read it *before* a query whose result
@@ -3374,15 +3270,7 @@ impl SparqlStore {
         let mut tx = self.store.start_transaction()?;
         let delta = added_delta(&tx, std::slice::from_ref(link))?;
         write_link_quads(&mut tx, link, status, own)?;
-        let rules = self.type_rules();
-        type_index::refresh(
-            &mut tx,
-            self.peer_store(),
-            &rules,
-            link_keys(std::slice::from_ref(link)),
-        )?;
-        self.commit_indexed(tx, &diff_of([link]))?;
-        self.refresh_private_derived(link_keys(std::slice::from_ref(link)))?;
+        self.commit_indexed(tx, std::slice::from_ref(link))?;
         self.note_write(delta);
         Ok(())
     }
@@ -3492,8 +3380,7 @@ impl SparqlStore {
         for quad in &quads {
             tx.remove(quad);
         }
-        // A verdict removed can end a membership.
-        self.commit_indexed(tx, &diff_of([link]))?;
+        self.commit_indexed(tx, std::slice::from_ref(link))?;
         self.note_write(WriteDelta::Other);
         Ok(())
     }
@@ -3529,15 +3416,7 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         remove_link_quads(&mut tx, link)?;
-        let rules = self.type_rules();
-        type_index::refresh(
-            &mut tx,
-            self.peer_store(),
-            &rules,
-            link_keys(std::slice::from_ref(link)),
-        )?;
-        self.commit_indexed(tx, &diff_of([link]))?;
-        self.refresh_private_derived(link_keys(std::slice::from_ref(link)))?;
+        self.commit_indexed(tx, std::slice::from_ref(link))?;
         self.note_write(WriteDelta::Other);
         Ok(())
     }
@@ -3549,8 +3428,6 @@ impl SparqlStore {
     /// is skipped, as `add_link` refuses it; a link in the store's metadata
     /// vocabulary fails the whole diff, as `add_link` and `remove_link` refuse it.
     ///
-    /// Returns the scope index entries the diff added or removed.
-    ///
     /// `own`: as [`write_link_quads`] takes it — true only for proofs this executor
     /// created during the call that writes the diff (`add_link` vs `add_link_supplied`).
     pub fn apply_diff(
@@ -3558,7 +3435,7 @@ impl SparqlStore {
         removals: &[LinkExpression],
         additions: &[LinkExpression],
         own: bool,
-    ) -> Result<Vec<ScopeDelta>, Error> {
+    ) -> Result<(), Error> {
         for link in removals.iter().chain(additions) {
             refuse_link_metadata(link)?;
         }
@@ -3599,7 +3476,7 @@ impl SparqlStore {
         if private_parts.is_empty() || !shared_removals.is_empty() || !shared_additions.is_empty() {
             return self.apply_diff_here(&shared_removals, &shared_additions, own);
         }
-        Ok(Vec::new())
+        Ok(())
     }
 
     /// [`Self::apply_diff`] in this store alone.
@@ -3608,7 +3485,7 @@ impl SparqlStore {
         removals: &[LinkExpression],
         additions: &[LinkExpression],
         own: bool,
-    ) -> Result<Vec<ScopeDelta>, Error> {
+    ) -> Result<(), Error> {
         let _writer = self
             .writer
             .lock()
@@ -3639,17 +3516,10 @@ impl SparqlStore {
             };
             write_link_quads(&mut tx, link, status, own)?;
         }
-        let rules = self.type_rules();
-        type_index::refresh(
-            &mut tx,
-            self.peer_store(),
-            &rules,
-            link_keys(removals).chain(link_keys(additions)),
-        )?;
-        let deltas = self.commit_indexed(tx, &diff_of(removals.iter().chain(additions)))?;
-        self.refresh_private_derived(link_keys(removals).chain(link_keys(additions)))?;
+        let links: Vec<LinkExpression> = removals.iter().chain(additions).cloned().collect();
+        self.commit_indexed(tx, &links)?;
         self.note_write(delta);
-        Ok(deltas)
+        Ok(())
     }
 
     /// Return all links in the store using a SPARQL 1.2 reifier query.
@@ -4529,10 +4399,31 @@ impl SparqlStore {
         #[cfg(test)]
         let _eval_count = eval_count::one();
 
+        // A page or a count the scope index answers runs as a query on its candidates.
+        if let Some(json) = ordered::answer(self, stop, query_string, |query| {
+            let prepared = self.sparql_evaluator(stop).for_query(query);
+            self.run_prepared(stop, prepared, query_string, hydrate_target_vars)
+        })? {
+            return Ok(json);
+        }
         let prepared = self
             .sparql_evaluator(stop)
             .parse_query(query_string)
             .map_err(|e| anyhow!("Failed to parse SPARQL query: {}", e))?;
+        Ok(self
+            .run_prepared(stop, prepared, query_string, hydrate_target_vars)?
+            .json)
+    }
+
+    /// Evaluate `prepared` on the dataset of this handle and render its results as JSON rows.
+    /// `query_string` is the text the caller sent, for the error and the test log.
+    fn run_prepared(
+        &self,
+        stop: &EvalStop,
+        prepared: oxigraph::sparql::PreparedSparqlQuery,
+        query_string: &str,
+        hydrate_target_vars: bool,
+    ) -> Result<ordered::Rendered, Error> {
         let results = self.execute_on_view(prepared).map_err(|e| {
             let truncated = &query_string[..query_string.len().min(500)];
             stop.stopped_err("query")
@@ -4591,9 +4482,15 @@ impl SparqlStore {
                     .lock()
                     .map_err(|_| anyhow!("SPARQL store query log lock poisoned"))?
                     .push((query_string.to_string(), rows.len()));
-                Ok(serde_json::to_string(&rows)?)
+                Ok(ordered::Rendered {
+                    rows: rows.len(),
+                    json: serde_json::to_string(&rows)?,
+                })
             }
-            QueryResults::Boolean(b) => Ok(serde_json::to_string(&b)?),
+            QueryResults::Boolean(b) => Ok(ordered::Rendered {
+                json: serde_json::to_string(&b)?,
+                rows: 0,
+            }),
             QueryResults::Graph(triples) => {
                 let mut rows: Vec<serde_json::Map<String, Value>> = Vec::new();
                 for triple_result in triples {
@@ -4613,7 +4510,10 @@ impl SparqlStore {
                     );
                     rows.push(row);
                 }
-                Ok(serde_json::to_string(&rows)?)
+                Ok(ordered::Rendered {
+                    rows: rows.len(),
+                    json: serde_json::to_string(&rows)?,
+                })
             }
         }
     }
@@ -4672,9 +4572,10 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        // The clear is several commits: no store records a build over any part of it.
+        self.forget_all_builds()?;
         // Clearing the default graph leaves the auxiliary space as it is: the
-        // index is emptied after it, with every class unready in between.
-        self.scope_index.begin_rebuild(&self.store)?;
+        // index is emptied after it, under the same writer lock.
         let cleared = self.store.clear_graph(GraphNameRef::DefaultGraph);
         // The classes and current values are derived from the links: no link, neither.
         let derived = [type_index::ALL_GRAPH, current::ALL_GRAPH, UNADMITTED_GRAPH]
@@ -4698,7 +4599,6 @@ impl SparqlStore {
     #[cfg(test)]
     pub(crate) fn begin_clear_for_test(&self) -> Result<(), Error> {
         let _writer = self.writer.lock().unwrap();
-        self.scope_index.begin_rebuild(&self.store)?;
         self.store.clear_graph(GraphNameRef::DefaultGraph)?;
         self.store
             .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
@@ -4735,6 +4635,12 @@ impl SparqlStore {
     /// because writes and compaction keep changing it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn backup(&self, target: &std::path::Path) -> Result<(), Error> {
+        // Held over every checkpoint: a private store's derived state follows the shared links,
+        // and its record says so, only between two writes of the shared store.
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         self.store
             .backup(target)
             .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))?;
@@ -4803,32 +4709,16 @@ impl SparqlStore {
                 .lock()
                 .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
             let mut tx = self.store.start_transaction()?;
-            // The triples the reload removes and the ones it writes: the scope
-            // index reconciles both in this transaction.
-            let mut diff = VerifiedDiff::default();
-            for quad in tx.quads_for_pattern(
-                None,
-                Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            ) {
-                if let Term::Triple(triple) = quad?.object {
-                    if let NamedOrBlankNode::NamedNode(subject) = triple.subject {
-                        diff.push(subject, triple.predicate, triple.object);
-                    }
-                }
-            }
             for graph in link_graphs() {
                 tx.clear_graph(graph)?;
             }
             for link in here.iter().filter(|link| !skip(link)) {
                 write_link_quads(&mut tx, link, explicit_status(link)?, false)?;
-                let (source, predicate, target) = make_direct_triple(link);
-                diff.push(source, predicate, target);
             }
-            // The classes and current values of the new links, in the same commit.
-            type_index::rebuild(&mut tx, self.peer_store(), &self.type_rules())?;
-            self.commit_indexed(tx, &diff)?;
+            // The derived graphs and the scope index of the new links, in the same commit.
+            let (_, up) =
+                type_index::rebuild(&mut tx, &self.store, self.peer_store(), &self.type_rules())?;
+            self.commit_upkeep(tx, up)?;
             self.note_write(WriteDelta::Other);
         }
         if self.peer.is_none() {
@@ -4885,10 +4775,13 @@ impl SparqlStore {
     ///
     /// A refusal of the file's content is an [`ImportRefused`] error (the
     /// RPC answers 400); a failure of the load itself (disk, worker,
-    /// parser) is any other error (500). When links were added the store's
-    /// write generation advances, so readers that cache by generation see
-    /// the load. The key `links` is read as JSON reads it, so an escaped
-    /// spelling of it is the same key.
+    /// parser) is any other error (500).
+    ///
+    /// The load writes no index entry, so the index is not ready while it
+    /// runs. Every load ends with a rebuild, one that failed or added no
+    /// link too, and the store's write generation advances with it, so
+    /// readers that cache by generation see the load. The key `links` is
+    /// read as JSON reads it, so an escaped spelling of it is the same key.
     ///
     /// The file is streamed, never read whole (a snapshot of a large
     /// perspective is gigabytes). The load is a three-stage
@@ -4911,34 +4804,23 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        // The loader writes quads and no index entry: the index is stale until the rebuild
+        // below commits, and a read declines meanwhile. No store records a build until then.
+        self.forget_all_builds()?;
+        self.scope_index.set_ready(false);
         let loaded = self.import_segmented(path, signers);
-        // The classes still building build again, over the links the file added: the
-        // ones that were building when it came, and the ones whose entries the import
-        // could not write. A class that was ready is ready again already.
-        for rule in self.scope_index.unfinished(&self.store)? {
-            self.spawn_scope_build(rule);
-        }
-        let stats = loaded?;
-        if stats.imported > 0 {
-            // The load wrote no diff: the generation moves here, under the writer lock, so a
-            // reader keyed on it (the auto-processor's transcript rows) reads the new links.
+        #[cfg(test)]
+        self.check_stop_before_refresh()?;
+        // Whatever the load did, even nothing: only the rebuild makes the index ready again.
+        let rebuilt = self.install_type_rules(self.type_rules());
+        if rebuilt.is_err() {
+            // The load wrote no diff: the generation moves under the writer lock, so a reader
+            // keyed on it reads any new links. The rebuild moves it when it succeeds.
             self.note_write(WriteDelta::Other);
         }
+        let stats = loaded?;
+        rebuilt?;
         Ok(stats)
-    }
-
-    /// [`Self::import_links_file`] without the builds it starts: the marks
-    /// stay as the import leaves them.
-    #[cfg(test)]
-    pub(crate) fn import_links_file_without_builds(
-        &self,
-        path: &std::path::Path,
-    ) -> Result<LinkImportStats, Error> {
-        let _writer = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        self.import_segmented(path, &ImportSigners::default())
     }
 
     /// The load: scan-segments ‖ worker pool ‖ the bulk loader, consumed
@@ -4953,16 +4835,8 @@ impl SparqlStore {
     ) -> Result<LinkImportStats, Error> {
         // The signature check is the load's one CPU-bound step; quad
         // building and element parsing ride along on the same workers.
-        // The loader writes no scope index entry: every class goes back to building
-        // before it opens (a transaction cannot start while a loader is open), so no
-        // query reads the index as ready over members the file adds, and a crash
-        // after the ingest resumes the builds. After the loader's commit, the
-        // classes that were ready get the entries of the file's links and are ready
-        // again (`scope_index::import`); `import_links_file` starts the builds of the
-        // others, and of these when that step failed. A file the store refuses leaves
-        // the builds to run over the unchanged store.
-        let ready = Arc::new(self.scope_index.ready_rules());
-        self.scope_index.begin_rebuild(&self.store)?;
+        // The loader writes no type index or scope index entry (it writes SSTs, not a
+        // transaction): `import_links_file` rebuilds both from the links after every load.
         let n_workers = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(2).max(1))
             .unwrap_or(1);
@@ -4977,13 +4851,12 @@ impl SparqlStore {
 
         let file = open_import_file(path)?;
 
-        let (stats, candidates) = std::thread::scope(|scope| -> Result<_, Error> {
+        let stats = std::thread::scope(|scope| -> Result<_, Error> {
             let parser = scope.spawn(move || segment_elements(file, seg_tx));
             for _ in 0..n_workers {
                 let seg_rx = Arc::clone(&seg_rx);
                 let quad_tx = quad_tx.clone();
                 let ends_keys = Arc::clone(&ends_keys);
-                let ready = Arc::clone(&ready);
                 let store = self;
                 scope.spawn(move || loop {
                     let segment = match seg_rx.lock() {
@@ -4992,9 +4865,7 @@ impl SparqlStore {
                     };
                     let Ok(segment) = segment else { return };
                     if quad_tx
-                        .send(build_segment_quads(
-                            store, &ends_keys, signers, &ready, &segment,
-                        ))
+                        .send(build_segment_quads(store, &ends_keys, signers, &segment))
                         .is_err()
                     {
                         return;
@@ -5005,7 +4876,6 @@ impl SparqlStore {
             drop(quad_tx);
 
             let mut stats = LinkImportStats::default();
-            let mut candidates = Candidates::new();
             let mut private = private::PrivateLoads::new(scope, self);
             let mut loader = self.store.bulk_loader();
             let mut load_result: Result<(), Error> = Ok(());
@@ -5031,7 +4901,6 @@ impl SparqlStore {
                             &mut coverable,
                             &mut named,
                             &mut stats,
-                            &mut candidates,
                             &mut private,
                             &mut loader,
                         ) {
@@ -5085,14 +4954,8 @@ impl SparqlStore {
             // durable without a memtable flush.
             loader.commit()?;
             private.commit()?;
-            Ok((stats, candidates))
+            Ok(stats)
         })?;
-        // The load is committed: its links stand whether or not the index step
-        // works. A failure leaves the marks building, and the builds that
-        // `import_links_file` starts bring the index level.
-        if let Err(e) = index_import(&self.store, &self.scope_index, &ready, &candidates) {
-            log::error!("Scope index: the import's entries were not written: {e}");
-        }
         Ok(stats)
     }
 
@@ -5138,6 +5001,24 @@ impl SparqlStore {
         if metadata_links.is_empty() {
             return Ok(0);
         }
+        // Their link-scope entries go with them: read the times before the quads go.
+        let mut touches = Vec::new();
+        for (reifier, triple) in &metadata_links {
+            if let (NamedOrBlankNode::NamedNode(reifier), NamedOrBlankNode::NamedNode(source)) =
+                (reifier, &triple.subject)
+            {
+                touches.push(Touch {
+                    source: source.clone(),
+                    predicate: triple.predicate.clone(),
+                    target: triple.object.clone(),
+                    reifier: reifier.clone(),
+                    timestamp: annotation_values(&tx, reifier, ONT_TIMESTAMP)?
+                        .into_iter()
+                        .max()
+                        .unwrap_or_default(),
+                });
+            }
+        }
 
         let mut targeted: Vec<NamedNode> = metadata_links
             .iter()
@@ -5177,15 +5058,9 @@ impl SparqlStore {
         for (link, status) in &restored {
             write_link_quads_proof(&mut tx, link, status, true, false)?;
         }
-        // The removed triples, and the restored links whose verdicts the
-        // removal may have changed.
-        let mut diff = diff_of(restored.iter().map(|(link, _)| link));
-        for (_, triple) in &metadata_links {
-            if let NamedOrBlankNode::NamedNode(s) = &triple.subject {
-                diff.push(s.clone(), triple.predicate.clone(), triple.object.clone());
-            }
-        }
-        self.commit_indexed(tx, &diff)?;
+        // The removed links, and the restored ones whose verdicts the removal may have changed.
+        touches.extend(touches_of(restored.iter().map(|(link, _)| link)));
+        self.commit_touched(tx, &touches)?;
         self.note_write(WriteDelta::Other);
         Ok(metadata_links.len())
     }
@@ -5240,7 +5115,7 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         write_link_quads(&mut tx, link, link.status.as_ref().unwrap(), true)?;
-        self.commit_indexed(tx, &diff_of([link]))?;
+        self.commit_indexed(tx, std::slice::from_ref(link))?;
         self.note_write(WriteDelta::Other);
         Ok(())
     }
@@ -6509,12 +6384,13 @@ mod tests {
     }
 
     /// The scope index follows a verdict re-check: a flag link whose signer's log is not
-    /// known yet makes no member, the re-check that finds it valid adds the member, and the
-    /// one that flags it removes the member.
+    /// known yet makes no member and no link-scope entry, the re-check that finds it valid
+    /// adds both, and the one that flags it removes both.
     #[test]
     fn a_rechecked_verdict_moves_the_scope_index_membership() {
         use crate::identity::cache::global_key_map;
-        use crate::perspectives::scope_index::test_support::{message_shape, MESSAGE, TYPE};
+        use crate::perspectives::scope_index::test_support::{message_rules, MESSAGE, TYPE};
+        use crate::perspectives::scope_index::Scope;
         let mut log = crate::identity::cache::tests::TestLog::new(124);
         let flag = d1_signed(
             &log,
@@ -6526,23 +6402,35 @@ mod tests {
             false,
         );
         let svc = new_service();
-        let (rule, _) = svc
-            .scope_index_register(&message_shape())
-            .unwrap()
-            .expect("Message has a flag");
-        svc.scope_index_build_now(&rule).unwrap();
-        let members = || svc.scope_reader().count(&rule.class_scope()).unwrap();
+        svc.set_type_rules(message_rules()).unwrap();
+        let members = || {
+            svc.scope_reader()
+                .count(&Scope::Class {
+                    class: "Message".into(),
+                })
+                .unwrap()
+        };
+        let flag_links = || {
+            svc.scope_reader()
+                .count(&Scope::Links {
+                    source: "si://m/1".into(),
+                    predicate: TYPE.into(),
+                })
+                .unwrap()
+        };
 
         let since = now_ms();
         pause();
         svc.add_remote_link(&flag).unwrap();
         assert_eq!(verdict_of(&svc), Some(LinkVerdict::CantCheck));
         assert_eq!(members(), 0);
+        assert_eq!(flag_links(), 0, "an unadmitted link is in no link scope");
 
         publish_log(&log, 0);
         svc.rejudge_link(&flag).unwrap();
         assert_eq!(verdict_of(&svc), Some(LinkVerdict::Valid));
         assert_eq!(members(), 1);
+        assert_eq!(flag_links(), 1);
 
         // Revoked from before this store first received the link.
         let mut revoked = crate::identity::cache::tests::TestLog::new(125);
@@ -6564,6 +6452,7 @@ mod tests {
         publish_log(&log, 1);
         svc.rejudge_link(&flag).unwrap();
         assert_eq!(members(), 0);
+        assert_eq!(flag_links(), 0);
         global_key_map().forget(&log.scid());
         global_key_map().forget(&revoked.scid());
     }
@@ -10100,6 +9989,123 @@ mod tests {
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
 
+    /// The bulk loader writes SSTs, not a transaction, so it keeps no scope index entry: the
+    /// import rebuilds the index from the stored links when the load ends.
+    #[test]
+    fn an_import_rebuilds_the_index_of_its_links() {
+        use super::super::scope_index::test_support::{message_rules, MESSAGE, TYPE};
+        use super::super::scope_index::Scope;
+        let signer = TestSigner::generate();
+        // A signer no log lists (asked, answered): the import judges its link valid.
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let flag: DecoratedLinkExpression = (
+            make_link(&signer, "si://m/1", TYPE, MESSAGE),
+            LinkStatus::Shared,
+        )
+            .into();
+        let file = export_file(vec![flag]);
+        let svc = new_service();
+        svc.set_type_rules(message_rules()).unwrap();
+        let class = Scope::Class {
+            class: "Message".to_string(),
+        };
+        assert_eq!(
+            svc.import_links_file(file.path(), &ImportSigners::default())
+                .unwrap()
+                .imported,
+            1
+        );
+        assert!(svc.scope_index.is_ready());
+        assert_eq!(svc.scope_reader().count(&class).unwrap(), 1);
+        let links = Scope::Links {
+            source: "si://m/1".to_string(),
+            predicate: TYPE.to_string(),
+        };
+        assert_eq!(svc.scope_reader().count(&links).unwrap(), 1);
+    }
+
+    /// A load that adds no link still ends with the index ready and its build recorded, so the
+    /// reads keep the index and the next install of the same rules rebuilds nothing.
+    #[test]
+    fn an_import_that_adds_no_link_leaves_the_index_built() {
+        use super::super::scope_index::test_support::{message_rules, MESSAGE};
+        use super::super::scope_index::BUILT_FROM_KEY;
+        let signer = TestSigner::generate();
+        let fact = make_link(&signer, "ad4m://s", "ad4m://acceptedBy", "ad4m://t");
+        let svc = new_service();
+        svc.set_type_rules(message_rules()).unwrap();
+        svc.add_link(&tombstone_for(&signer, &fact, "2026-02-01T00:00:09Z"))
+            .unwrap();
+        let covered: DecoratedLinkExpression = (fact, LinkStatus::Shared).into();
+        let skipped: DecoratedLinkExpression = (
+            make_link(&signer, "si://m/2", ONT_TIMESTAMP, MESSAGE),
+            LinkStatus::Shared,
+        )
+            .into();
+
+        for (case, links, counts) in [
+            ("an empty file", vec![], (0, 0, 0)),
+            ("every link skipped", vec![skipped], (0, 1, 0)),
+            (
+                "every link ended by a stored tombstone",
+                vec![covered],
+                (0, 0, 1),
+            ),
+        ] {
+            let file = export_file(links);
+            let stats = svc
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap();
+            assert_eq!(
+                (stats.imported, stats.skipped, stats.covered),
+                counts,
+                "{case}"
+            );
+            assert!(svc.scope_index.is_ready(), "{case}");
+            assert_eq!(
+                svc.raw_store().aux_get(&BUILT_FROM_KEY).unwrap(),
+                Some(message_rules().fingerprint().to_vec()),
+                "{case}"
+            );
+            let rebuilds = svc.rebuilds();
+            svc.set_type_rules(message_rules()).unwrap();
+            assert_eq!(svc.rebuilds(), rebuilds, "{case}");
+        }
+    }
+
+    /// The bulk load commits quads with no derived state. A process that stops before the
+    /// rebuild leaves a store that the next start rebuilds.
+    #[test]
+    fn a_stop_after_a_bulk_load_rebuilds_at_the_next_start() {
+        use super::super::scope_index::test_support::{message_rules, MESSAGE, TYPE};
+        use super::super::scope_index::Scope;
+        let signer = TestSigner::generate();
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let flag: DecoratedLinkExpression = (
+            make_link(&signer, "si://m/1", TYPE, MESSAGE),
+            LinkStatus::Shared,
+        )
+            .into();
+        let file = export_file(vec![flag]);
+        let dir = tempfile::tempdir().unwrap();
+        let open = || SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
+        let store = open();
+        store.set_type_rules(message_rules()).unwrap();
+        store.stop_before_derived_refresh();
+        store
+            .import_links_file(file.path(), &ImportSigners::default())
+            .expect_err("the induced stop");
+        drop(store);
+
+        let store = open();
+        store.set_type_rules(message_rules()).unwrap();
+        assert_eq!(store.rebuilds(), 1);
+        let class = Scope::Class {
+            class: "Message".to_string(),
+        };
+        assert_eq!(store.scope_reader().count(&class).unwrap(), 1);
+    }
+
     /// A link without a status imports as Shared, as
     /// `sync_existing_links_to_sparql` defaults it.
     #[test]
@@ -10257,9 +10263,10 @@ mod tests {
     }
 
     /// The import advances the store's write generation (a reader keyed on
-    /// it must read the new links), and a file that adds nothing does not.
+    /// it must read the new links). A file that adds nothing advances it too:
+    /// its load ends with a rebuild like any other.
     #[test]
-    fn import_advances_the_write_generation_only_when_it_adds_links() {
+    fn an_import_advances_the_write_generation() {
         let signer = TestSigner::generate();
         let svc = new_service();
         let before = svc.write_generation();
@@ -10288,7 +10295,7 @@ mod tests {
                 .imported,
             0
         );
-        assert_eq!(svc.write_generation(), now);
+        assert_eq!(svc.write_generation(), now + 1);
     }
 
     /// A fact a stored tombstone ends, twice in the file, refuses the file as a
@@ -10845,6 +10852,10 @@ mod fd_tests;
 mod routing_tests;
 
 #[cfg(test)]
+#[path = "sparql_store_reopen_tests.rs"]
+mod reopen_tests;
+
+#[cfg(test)]
 mod expression_data_tests {
     use super::{expression_data_fn, RDF_JSON};
     use oxigraph::model::{Literal, NamedNode, Term};
@@ -10914,5 +10925,30 @@ mod expression_data_tests {
     fn a_node_passes_through() {
         let node: Term = NamedNode::new_unchecked("ad4m://x").into();
         assert_eq!(expression_data_fn(&[node.clone()]), Some(node));
+    }
+
+    /// The named functions are callable from a query by their IRI, as a getter writes them.
+    #[test]
+    fn the_named_functions_run_inside_a_query() {
+        use super::{EvalStop, SparqlStore};
+        let store = SparqlStore::new(None).unwrap();
+        let run = |expr: &str| -> String {
+            let q = format!("SELECT ?v WHERE {{ BIND({expr} AS ?v) }}");
+            let rows: serde_json::Value =
+                serde_json::from_str(&store.query(&EvalStop::none(), &q).unwrap()).unwrap();
+            rows[0]["v"].as_str().unwrap_or_default().to_string()
+        };
+        assert_eq!(
+            run(r#"<ad4m://fn/strip_html>("<p>hello <b>world</b></p>")"#),
+            "hello world"
+        );
+        let envelope =
+            r#"{"author":"did:key:zA","timestamp":"t","data":"the data"}"#.replace('"', "\\\"");
+        assert_eq!(
+            run(&format!(
+                r#"<ad4m://fn/expression_data>("{envelope}"^^<{RDF_JSON}>)"#
+            )),
+            "the data"
+        );
     }
 }
