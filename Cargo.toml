@@ -2,13 +2,16 @@
 resolver = "2"
 members = [
     "ad4m-hash-chain",
+    "ad4m-literal",
     "ad4m-identity-core",
     "ad4m-identity-client",
     "identity-store",
     "cli",
     "rust-client",
     "rust-executor",
-    "ui/src-tauri"
+    "ui/src-tauri",
+    "web-executor",
+    "web-executor-link-test"
 ]
 # scripts/install-hc-toolchain.sh clones coasys/holochain at the rev pinned in
 # our Cargo.lock into .hc-toolchain/src/ and builds `hc` from THERE, but that
