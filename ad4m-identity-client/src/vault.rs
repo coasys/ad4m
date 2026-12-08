@@ -219,7 +219,9 @@ impl Unlocked {
 /// the note below it (`restores`). Each layer carries the [`NoteToken`] of the operation that
 /// wrote it. An operation changes or removes only its own layer, so a take, a removal and a
 /// refresh of the same device never clear or put back a layer that another one wrote, even
-/// one that looks the same. The layers:
+/// one that looks the same. A removal also writes receipts to the notes of the other devices
+/// whose entries it clears, and takes out what removals wrote there once it forgot the key
+/// ([`crate::flows::master`]). The layers:
 ///
 /// - [`CustodyNote::MarkOwed`] with `acquired: false` (an intent): this device will store or
 ///   promote master `index`. A take, a promote and a rotation write it **before** they store
@@ -487,6 +489,11 @@ pub trait Vault: Send + Sync {
 /// operation never puts back a note that another operation owns, and it never removes a note
 /// that another operation wrote. The flows decide from the layers in order from the top
 /// ([`CustodyNote::standing`]).
+///
+/// A removal is the one operation that writes receipts it did not acquire: on the notes of the
+/// other devices whose entries it clears, so their refresh can mark them again. A removal that
+/// forgot the key takes out such receipts, those of earlier removals too
+/// ([`crate::flows::master`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum CustodyNote {

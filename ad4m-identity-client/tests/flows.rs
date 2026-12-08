@@ -16270,6 +16270,342 @@ async fn a_removal_whose_write_answer_is_lost_marks_the_entries_again() {
     assert_eq!(proven_index(&a, &*shared, &did, "d1").await, Some(0));
 }
 
+/// The record store goes down at a removal's clearing write: `after` runs once that write is
+/// committed, and every later record read and write fails. With `lose_answer` the committed
+/// write answers the failure too. `before` runs right before that write.
+struct DownAfterClearing<'a> {
+    inner: &'a Adapted,
+    lose_answer: bool,
+    before: Option<(&'a Custody, &'a MemoryVault, String)>,
+    after: &'a dyn Fn(),
+    down: Cell<bool>,
+}
+
+impl<'a> DownAfterClearing<'a> {
+    fn new(inner: &'a Adapted, lose_answer: bool) -> Self {
+        DownAfterClearing {
+            inner,
+            lose_answer,
+            before: None,
+            after: &|| (),
+            down: Cell::new(false),
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for DownAfterClearing<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let down = || RpcError {
+            code: 503,
+            message: "unavailable: the store is down".into(),
+        };
+        let record = method == "identity.record" || method == "identity.recordPut";
+        if record && self.down.get() {
+            return Err(down());
+        }
+        let put = method == "identity.recordPut";
+        if let (true, Some((app, vault, did))) = (put, &self.before) {
+            refresh_master(*app, *vault, did, &SystemClock, &OsRandom)
+                .await
+                .unwrap();
+        }
+        let answer = self.inner.call(method, params).await;
+        if put && answer.is_ok() {
+            self.down.set(true);
+            (self.after)();
+            if self.lose_answer {
+                return Err(down());
+            }
+        }
+        answer
+    }
+}
+
+/// Two apps `a` and `b` on one vault and a third holder `c` on its own, all listed holding.
+struct SharedPair {
+    a: Custody,
+    b: Custody,
+    c: Custody,
+    shared: Arc<MemoryVault>,
+    c_vault: MemoryVault,
+    did: String,
+    scid: String,
+    /// `b`'s device key id.
+    d2: String,
+}
+
+impl SharedPair {
+    async fn new(entropy: u8) -> Self {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let b = custody(&store, 2);
+        let c = custody(&store, 3);
+        let shared = Arc::new(MemoryVault::new());
+        let c_vault = MemoryVault::new();
+        let did = create(&a, &shared, entropy).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        let d2 = holding_app(
+            &a,
+            &shared,
+            &did,
+            &b,
+            &shared,
+            entry("Other app", DeviceKind::DesktopApp),
+        )
+        .await;
+        holding_app(
+            &a,
+            &shared,
+            &did,
+            &c,
+            &c_vault,
+            entry("Desk", DeviceKind::DesktopApp),
+        )
+        .await;
+        SharedPair {
+            a,
+            b,
+            c,
+            shared,
+            c_vault,
+            did,
+            scid,
+            d2,
+        }
+    }
+
+    async fn holding(&self, key_id: &str) -> HoldsMaster {
+        holding_of(&self.c, &self.c_vault, &self.did, key_id)
+            .await
+            .0
+    }
+
+    async fn refresh(&self, app: &Custody) -> Refreshed {
+        refresh_master(app, &*self.shared, &self.did, &SystemClock, &OsRandom)
+            .await
+            .unwrap()
+    }
+
+    /// `b`'s own refresh lists it on the shared vault again, with its own proof, and leaves
+    /// nothing owed.
+    async fn sibling_repairs(&self) {
+        let refreshed = self.refresh(&self.b).await;
+        assert!(
+            matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+            "{refreshed:?}"
+        );
+        assert_eq!(
+            holding_of(&self.c, &self.c_vault, &self.did, &self.d2).await,
+            (
+                HoldsMaster::Yes,
+                Some(0),
+                Some(vault_of(&*self.shared, &self.did))
+            )
+        );
+        assert_eq!(
+            proven_index(&self.b, &*self.shared, &self.did, &self.d2).await,
+            Some(0)
+        );
+        assert_eq!(note_of(&*self.shared, &self.scid, &self.d2), None);
+    }
+}
+
+/// The clearing write lands, its answer is lost, and the store stays down while the removal
+/// marks the entries again. The other app on the vault still gets its entry back: the removal
+/// left it an owed mark, which its own refresh makes.
+#[tokio::test]
+async fn a_removal_that_cannot_mark_a_sibling_again_leaves_it_owed() {
+    let pair = SharedPair::new(206).await;
+    let down = ViaExecutor::new(DownAfterClearing::new(pair.a.rpc(), true));
+    let failed = remove_master(&down, &*pair.shared, &pair.did, &OsRandom).await;
+    assert!(
+        matches!(&failed, Err(ClientError::Rpc(e)) if e.code == 503),
+        "{failed:?}"
+    );
+    assert_eq!(pair.holding(&pair.d2).await, HoldsMaster::No);
+    pair.sibling_repairs().await;
+    let own = pair.refresh(&pair.a).await;
+    assert!(
+        matches!(own, Refreshed::Repaired { record: Ok(_), .. }),
+        "{own:?}"
+    );
+    assert_eq!(pair.holding("d1").await, HoldsMaster::Yes);
+}
+
+/// The same when the forget fails and the store is down for the marks after it.
+#[tokio::test]
+async fn a_failed_forget_that_cannot_mark_a_sibling_again_leaves_it_owed() {
+    let pair = SharedPair::new(207).await;
+    let stopped = FaultVault::new(pair.shared.clone());
+    stopped
+        .fail_forget
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let down = ViaExecutor::new(DownAfterClearing::new(pair.a.rpc(), false));
+    let failed = remove_master(&down, &stopped, &pair.did, &OsRandom).await;
+    assert!(matches!(failed, Err(ClientError::Vault(_))), "{failed:?}");
+    assert_eq!(pair.holding(&pair.d2).await, HoldsMaster::No);
+    pair.sibling_repairs().await;
+}
+
+/// The same when the forget keeps a key installed since and the store is down for the marks.
+#[tokio::test]
+async fn a_kept_removal_that_cannot_mark_a_sibling_again_leaves_it_owed() {
+    let pair = SharedPair::new(208).await;
+    let seed = words::seed(&words::from_entropy(&[208; 16]));
+    let secret = words::master_key(&seed, 0).unwrap().to_bytes();
+    let again = || {
+        pair.shared
+            .store_master(&pair.scid, 0, ad4m_identity_client::Secret::new(secret))
+            .unwrap();
+    };
+    let down = ViaExecutor::new(DownAfterClearing {
+        after: &again,
+        ..DownAfterClearing::new(pair.a.rpc(), false)
+    });
+    let failed = remove_master(&down, &*pair.shared, &pair.did, &OsRandom).await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(pair.shared.master_index(&pair.scid).unwrap(), Some(0));
+    assert_eq!(pair.holding(&pair.d2).await, HoldsMaster::No);
+    pair.sibling_repairs().await;
+}
+
+/// A forget that keeps a newer key: what the removal owes the other app moves to that key's
+/// index, the one its refresh can then make.
+#[tokio::test]
+async fn a_kept_newer_key_moves_what_a_sibling_is_owed_to_it() {
+    let pair = SharedPair::new(213).await;
+    let seed = words::seed(&words::from_entropy(&[213; 16]));
+    let secret = words::master_key(&seed, 1).unwrap().to_bytes();
+    let newer = || {
+        pair.shared
+            .store_master(&pair.scid, 1, ad4m_identity_client::Secret::new(secret))
+            .unwrap();
+    };
+    let down = ViaExecutor::new(DownAfterClearing {
+        after: &newer,
+        ..DownAfterClearing::new(pair.a.rpc(), false)
+    });
+    remove_master(&down, &*pair.shared, &pair.did, &OsRandom)
+        .await
+        .unwrap_err();
+    let owed = note_of(&*pair.shared, &pair.scid, &pair.d2);
+    assert!(
+        matches!(
+            owed,
+            Some(CustodyNote::MarkOwed {
+                index: 1,
+                acquired: true,
+                ..
+            })
+        ),
+        "{owed:?}"
+    );
+}
+
+/// The other app refreshes between the owed mark and the clearing write, while its entry still
+/// says `true`: the removal is pending, so the refresh keeps what is owed.
+#[tokio::test]
+async fn a_sibling_refresh_before_the_clearing_write_keeps_what_is_owed() {
+    let pair = SharedPair::new(209).await;
+    let down = ViaExecutor::new(DownAfterClearing {
+        before: Some((&pair.b, &*pair.shared, pair.did.clone())),
+        ..DownAfterClearing::new(pair.a.rpc(), true)
+    });
+    let failed = remove_master(&down, &*pair.shared, &pair.did, &OsRandom).await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(pair.holding(&pair.d2).await, HoldsMaster::No);
+    pair.sibling_repairs().await;
+}
+
+/// A removal cut off right after its clearing write. Its release on the vault keeps every mark
+/// from `true` until the custody epoch moves (here a later removal's reservation); then the
+/// other app's refresh makes the mark the removal left it.
+#[tokio::test]
+async fn a_removal_cut_off_after_clearing_leaves_a_sibling_owed() {
+    let pair = SharedPair::new(210).await;
+    let cut = ViaExecutor::new(CutAfterWrite {
+        inner: pair.a.rpc(),
+        cut: Cell::new(false),
+    });
+    tokio::select! {
+        removed = remove_master(&cut, &*pair.shared, &pair.did, &OsRandom) => {
+            panic!("the removal was not cut off: {removed:?}")
+        }
+        () = async {
+            while !cut.rpc().cut.get() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    let pending = pair.refresh(&pair.b).await;
+    assert!(matches!(pending, Refreshed::Current), "{pending:?}");
+    assert_eq!(pair.holding(&pair.d2).await, HoldsMaster::No);
+    pair.shared.reserve_removal(&pair.scid).unwrap();
+    pair.sibling_repairs().await;
+}
+
+/// A removal that finishes leaves the other app nothing owed, also what an earlier attempt that
+/// failed left it: the same key kept again later is not the other app's by that.
+#[tokio::test]
+async fn a_finished_removal_leaves_no_sibling_owed() {
+    let pair = SharedPair::new(211).await;
+    let down = ViaExecutor::new(DownAfterClearing::new(pair.a.rpc(), true));
+    remove_master(&down, &*pair.shared, &pair.did, &OsRandom)
+        .await
+        .unwrap_err();
+    remove_master(&pair.a, &*pair.shared, &pair.did, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(note_of(&*pair.shared, &pair.scid, &pair.d2), None);
+    let seed = words::seed(&words::from_entropy(&[211; 16]));
+    let secret = words::master_key(&seed, 0).unwrap().to_bytes();
+    pair.shared
+        .store_master(&pair.scid, 0, ad4m_identity_client::Secret::new(secret))
+        .unwrap();
+    let refreshed = pair.refresh(&pair.b).await;
+    assert!(matches!(refreshed, Refreshed::Current), "{refreshed:?}");
+    assert_eq!(pair.holding(&pair.d2).await, HoldsMaster::No);
+}
+
+/// What a removal owes another app goes under that app's open intents and never over its
+/// release.
+#[tokio::test]
+async fn a_removal_never_owes_over_a_sibling_release() {
+    for released in [true, false] {
+        let pair = SharedPair::new(212).await;
+        let theirs = if released {
+            CustodyNote::released(0, &OsRandom)
+        } else {
+            CustodyNote::owed(0, 0, &OsRandom)
+        };
+        assert!(pair
+            .shared
+            .swap_custody_note(&pair.scid, &pair.d2, None, Some(&theirs))
+            .unwrap());
+        let down = ViaExecutor::new(DownAfterClearing::new(pair.a.rpc(), true));
+        remove_master(&down, &*pair.shared, &pair.did, &OsRandom)
+            .await
+            .unwrap_err();
+        let layers = note_of(&*pair.shared, &pair.scid, &pair.d2)
+            .unwrap()
+            .layers();
+        assert_eq!(layers[0], theirs);
+        if released {
+            assert_eq!(layers.len(), 1, "{layers:?}");
+        } else {
+            assert!(
+                matches!(layers[1..], [CustodyNote::MarkOwed { acquired: true, .. }]),
+                "{layers:?}"
+            );
+        }
+    }
+}
+
 /// Right before a removal's first record write, another holder removes its own copy: the write
 /// is stale, and on the newer version the removal is of the only copy.
 struct LastOtherGoes<'a> {

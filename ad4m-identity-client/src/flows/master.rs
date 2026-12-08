@@ -56,14 +56,16 @@
 //! note is a stack of layers. Each operation puts one layer on top and keeps the note below in
 //! that layer. Each layer has a random token ([`crate::NoteToken`]). An operation changes,
 //! removes or clears only its own layer, found by its token, with a compare-and-swap of the
-//! whole note. It never puts back a note that another operation owns. The layers:
+//! whole note. It never puts back a note that another operation owns. The one exception is what
+//! a removal owes the other apps (below). The layers:
 //!
 //! - an **intent** ([`CustodyNote::MarkOwed`], `acquired: false`): an acquisition read the
 //!   custody epoch and will store or promote a key. An intent proves nothing. It never lets a
 //!   mark say `holdsMaster: true`, and a release below it stays in effect.
 //! - a **receipt** (`MarkOwed`, `acquired: true`): this operation's own store or promote
-//!   answered [`crate::Stored::Stored`]. Only a receipt lets a mark say `holdsMaster: true`, and
-//!   only for its own index, while the vault keeps that index.
+//!   answered [`crate::Stored::Stored`], or a removal owes this device its mark again. Only a
+//!   receipt lets a mark say `holdsMaster: true`, and only for its own index, while the vault
+//!   keeps that index.
 //! - a **release** ([`CustodyNote::Released`]): a removal read the custody epoch and will
 //!   forget the key at it.
 //!
@@ -95,13 +97,28 @@
 //!   removals on an empty vault keep one release. Intents and receipts stay.
 //! - **repair** ([`refresh_master`], on a vault that keeps the current master): a `MarkOwed`
 //!   note first takes a master key that still waits in the inbox (an acquisition cut off
-//!   before its ack). Else it marks this device only when the note has landed
+//!   before its ack). Nothing is marked or cleared while a removal of the vault is pending
+//!   (the vault's release, below). Else it marks this device only when the note has landed
 //!   ([`CustodyNote::landed`]: its standing is a receipt for the index the vault keeps). A note
 //!   that has not landed (open intents, a receipt for another index) is cleared and marks
 //!   nothing. A note that stands released never marks. With no note, only a device that the
 //!   record lists `holdsMaster: true` on this vault already is re-attested or carried forward.
 //!   An entry on another vault, or without a vault id, is not carried. A device with
 //!   no note that the record does not list holding never unlocks or prompts.
+//!
+//! **What a removal owes the other apps** ([`owe_restore`]). A removal's write also marks
+//! `false` the other device keys on this vault, and those apps asked for nothing. So before that
+//! write the removal puts a receipt, for the index the vault keeps, on the note of each: under
+//! its open intents, and never over its release. A removal that releases nothing marks the
+//! entries again and takes its receipts out. Where that fails too (the store stays down, or the
+//! app stops), the receipt stays and that app's own refresh makes the mark, as for any mark it
+//! owes. A removal that forgot the key takes out what removals owed, its own and those of
+//! earlier attempts ([`retire_forgotten`]). Limits: like any receipt it is for one index, so a
+//! rotation before that refresh ends it, and the entry stays `false`. After a removal that was
+//! cut off, the vault's release (below) keeps the refresh from marking until the custody epoch
+//! moves. A removal cut off between its forget and taking them out leaves them until a later
+//! removal on the vault finishes; meanwhile they can mark only while the vault keeps that
+//! index again.
 //!
 //! **Which layer wins.** A receipt removes the releases above it whose epoch is not later than
 //! its intent's ([`commit_own`]): its store moved the epoch past them, so their forget cannot
@@ -171,7 +188,8 @@
 //! later take cannot bring the removed key back; then the vault forgets the key and its retry
 //! list for the identity. A failed record write, acknowledgement or forget releases nothing:
 //! the key stays and the entries are marked from the vault again ([`mark_kept_again`]), this
-//! device's by its next refresh, which proves custody anew. When the custody
+//! device's by its next refresh, which proves custody anew; another app's entry that could not
+//! be marked then is marked by that app's refresh (what a removal owes, above). When the custody
 //! epoch moved between the release and that write (a store came between), the write marks only
 //! this device: the other entries can name the new key. Before that write the release goes on
 //! the vault's own note too, so no mark through another device key on this vault writes `true`
@@ -1918,6 +1936,12 @@ async fn repair_mark<R: ExecutorRpc>(
             }
             _ => {}
         }
+        // A removal of this vault is pending: no mark may say `true` now, and the receipt that
+        // removal puts on this note ([`owe_restore`]) must stay while its write may still
+        // replace the `true` the record lists. Read after the note, before the record.
+        if note.is_some() && vault_emptying(vault, &scid, vault.custody_epoch(&scid)?)? {
+            return Ok(None);
+        }
         let opened = match record::read_as(
             executor,
             vault,
@@ -2139,7 +2163,9 @@ async fn mark_gated<R: ExecutorRpc>(
 /// the vault and the note in place ([`hold_mark`]), and the other entries on this vault that
 /// the write marked `false` are marked again from the vault ([`mark_cleared_again`]). The
 /// vault's release is taken out right after the forget, and before this device's release on
-/// every failure. A failed record write, inbox read, acknowledgement or forget released
+/// every failure. Before the record write, each other entry it clears gets a receipt on its
+/// device's custody note ([`owe_restore`]), so marks that cannot be written again here are made
+/// by that device's own [`refresh_master`]. A failed record write, inbox read, acknowledgement or forget released
 /// nothing either, the key still in the vault: this device's release is removed too, the error
 /// is the answer, and the entries the write marked `false` (a failed write may have landed) are
 /// marked from the vault again ([`mark_kept_again`]; this device's by the next
@@ -2193,8 +2219,12 @@ pub async fn remove_master<R: ExecutorRpc>(
         return Err(e);
     }
     // The other entries on this vault that the write marks `false`, read on the version it
-    // builds on: a forget that keeps a key installed since marks them again.
-    let cleared: RefCell<Vec<KeyId>> = RefCell::new(Vec::new());
+    // builds on, each with the token of the receipt owed on its note ([`owe_restore`]): a
+    // removal that releases nothing marks them again.
+    let cleared: RefCell<Vec<(KeyId, NoteToken)>> = RefCell::new(Vec::new());
+    // Every other device the record lists: their notes on this vault, if any, are retired once
+    // the forget landed ([`retire_forgotten`]).
+    let others: RefCell<Vec<KeyId>> = RefCell::new(Vec::new());
     // Whether that version listed this device as a holder: a forget that fails marks it again.
     let held_own = Cell::new(false);
     let removed = async {
@@ -2203,9 +2233,12 @@ pub async fn remove_master<R: ExecutorRpc>(
         // key, so the other entries on this vault are left as they are.
         let moved = Cell::new(false);
         let check = |record: Option<&PrivateRecord>, chain: &KelChain| {
-            // Only an attempt that passes leaves something to mark again.
+            // Only an attempt that passes leaves something to mark again. An earlier attempt
+            // wrote nothing, so what it owed goes.
             held_own.set(false);
-            cleared.borrow_mut().clear();
+            for (key_id, owed) in cleared.take() {
+                pop_own(vault, &scid, &key_id, owed)?;
+            }
             // An acquisition of this device put its note over the release: it wins, and its
             // mark follows this write. Nothing is released.
             if vault.custody_note(&scid, &own)?.map(|note| note.token()) != Some(token) {
@@ -2226,6 +2259,9 @@ pub async fn remove_master<R: ExecutorRpc>(
                     .get(&own)
                     .is_some_and(|entry| entry.holds_master == HoldsMaster::Yes)
             }));
+            *others.borrow_mut() = record
+                .map(|r| r.devices.keys().filter(|id| *id != &own).cloned().collect())
+                .unwrap_or_default();
             *cleared.borrow_mut() = match record {
                 Some(r) if !moved.get() => r
                     .devices
@@ -2235,10 +2271,17 @@ pub async fn remove_master<R: ExecutorRpc>(
                             && entry.holds_master == HoldsMaster::Yes
                             && entry.vault == Some(here)
                     })
-                    .map(|(id, _)| id.clone())
+                    .map(|(id, _)| (id.clone(), restore_token(random)))
                     .collect(),
                 _ => Vec::new(),
             };
+            // Owed before the write that clears them: a write whose answer is lost, marks that
+            // fail after it and an app that stops all leave each device its own way back.
+            if let Some(kept) = vault.master_index(&scid)? {
+                for (key_id, owed) in cleared.borrow().iter() {
+                    owe_restore(vault, &scid, key_id, kept, epoch, *owed)?;
+                }
+            }
             Ok(())
         };
         let own_false = Change::HoldsMaster {
@@ -2339,6 +2382,8 @@ pub async fn remove_master<R: ExecutorRpc>(
     };
     let version = match forgot {
         Forgot::Forgot => {
+            // The key is gone: no removal's owed mark for another device may outlive it.
+            retire_forgotten(vault, &scid, &others.take(), epoch)?;
             // A holder mark that read the custody before this forget (between the write
             // above and here) may have written `true` back: mark again from the vault and
             // the release (`false`), so the record matches the vault once the key is gone.
@@ -2409,7 +2454,8 @@ fn clear_after_removal(vault: &dyn Vault, scid: &str, chain: &KelChain) -> Resul
 /// removal's write marked `false` are marked from it again. This device's own (when it was
 /// listed holding, `held_own`) as an owed mark with its receipt, so a refresh makes the mark
 /// when this write fails; the others (`cleared`) by [`mark_cleared_again`], whatever this
-/// device's mark met.
+/// device's mark met. Each of the others has its receipt already ([`owe_restore`]), which stays
+/// when its mark cannot be written.
 ///
 /// This device's mark is not written here when the record has a holder fact of it and the vault
 /// keeps no usable proof ([`has_proven_fact`]: the removal's "keeps none" is newer): proving
@@ -2423,7 +2469,7 @@ async fn mark_kept_again<R: ExecutorRpc>(
     own: &KeyId,
     held_own: bool,
     here: VaultId,
-    cleared: &[KeyId],
+    cleared: &[(KeyId, NoteToken)],
     random: &dyn Random,
 ) -> Result<(), ClientError> {
     let Some(kept) = vault.master_index(scid)? else {
@@ -2543,6 +2589,94 @@ fn retire_below(
     Ok(retired.unwrap_or_default())
 }
 
+/// The first bytes of the token of a receipt that a removal owes another device
+/// ([`owe_restore`]): by them a finished removal tells these from the receipts of acquisitions
+/// ([`retire_forgotten`]), whichever removal wrote them.
+const RESTORE: [u8; 8] = *b"restore:";
+
+/// A fresh token for [`owe_restore`].
+fn restore_token(random: &dyn Random) -> NoteToken {
+    let mut token = NoteToken::new(random);
+    token.0[..RESTORE.len()].copy_from_slice(&RESTORE);
+    token
+}
+
+/// Puts, or moves to `kept`, the receipt of `token` on the custody note of device `key_id`:
+/// another app on this vault, whose entry a removal's write marks `false`. While the vault
+/// keeps master `kept`, that device's own [`refresh_master`] then marks it `true` again, as for
+/// any mark it owes ([`repair_mark`]). `epoch` is the custody epoch the removal read.
+///
+/// The receipt goes under the open intents of the note, so an acquisition in flight puts its
+/// own receipt above it, and above the receipt in effect, so the clear of an earlier mark does
+/// not take it. It never goes over a release: that device gave its copy up.
+fn owe_restore(
+    vault: &dyn Vault,
+    scid: &str,
+    key_id: &str,
+    kept: u32,
+    epoch: u64,
+    token: NoteToken,
+) -> Result<(), ClientError> {
+    let receipt = CustodyNote::MarkOwed {
+        index: kept,
+        epoch,
+        token,
+        acquired: true,
+        restores: None,
+    };
+    swap_layers(vault, scid, key_id, |layers| {
+        if let Some(at) = layers.iter().position(|layer| layer.token() == token) {
+            layers[at] = receipt.clone();
+            return Some(());
+        }
+        let at = layers
+            .iter()
+            .position(|layer| {
+                !matches!(
+                    layer,
+                    CustodyNote::MarkOwed {
+                        acquired: false,
+                        ..
+                    }
+                )
+            })
+            .unwrap_or(layers.len());
+        if matches!(layers.get(at), Some(CustodyNote::Released { .. })) {
+            return None;
+        }
+        layers.insert(at, receipt.clone());
+        Some(())
+    })?;
+    Ok(())
+}
+
+/// After a removal forgot the key at custody epoch `epoch`: takes from the notes of `key_ids`
+/// what removals owed those devices ([`owe_restore`], known by [`RESTORE`]) at `epoch` or
+/// before, whether this removal or an earlier one that failed wrote it. The forget took the key
+/// those marks are about; left standing, one would claim a key that another app keeps here
+/// later. The receipts of acquisitions stay.
+fn retire_forgotten(
+    vault: &dyn Vault,
+    scid: &str,
+    key_ids: &[KeyId],
+    epoch: u64,
+) -> Result<(), ClientError> {
+    for key_id in key_ids {
+        swap_layers(vault, scid, key_id, |layers| {
+            let before = layers.len();
+            layers.retain(|layer| {
+                !matches!(
+                    layer,
+                    CustodyNote::MarkOwed { token, epoch: read, .. }
+                        if token.0.starts_with(&RESTORE) && *read <= epoch
+                )
+            });
+            (layers.len() != before).then_some(())
+        })?;
+    }
+    Ok(())
+}
+
 /// Whether a removal of this vault is pending for `scid` at custody epoch `epoch`: the vault's
 /// own note ([`VAULT_NOTE`]) has a release that read `epoch`. A release that read an older
 /// epoch is past: a store, a promote or a forget came after it, so its forget no longer takes
@@ -2555,10 +2689,14 @@ fn vault_emptying(vault: &dyn Vault, scid: &str, epoch: u64) -> Result<bool, Cli
     }))
 }
 
-/// After a removal's forget kept a key installed since ([`Forgot::Kept`]): marks the entries
+/// After a removal released nothing ([`Forgot::Kept`], or a failure before its forget): marks
+/// the entries
 /// `cleared` (the other device keys on vault `here` that the removal's write marked `false`)
 /// `holdsMaster: true` again with the index the vault keeps, as they were before a removal that
-/// released nothing. An entry is left as it is when its device's own note stands released (it
+/// released nothing. Each of `cleared` comes with the token of the receipt owed on its device's
+/// note ([`owe_restore`]): moved to the index the vault keeps before the write, and taken out
+/// once the entry says `true`. A mark that is not written leaves it to that device's
+/// [`refresh_master`]. An entry is left as it is when its device's own note stands released (it
 /// gave its copy up), or the record no longer lists it or lists it `true` already (its own
 /// mark, or the carry of another mark on this vault, came first). Nothing is written while a
 /// removal of this vault is pending ([`vault_emptying`]) or the vault keeps no key.
@@ -2574,7 +2712,7 @@ async fn mark_cleared_again<R: ExecutorRpc>(
     did: &str,
     scid: &str,
     here: VaultId,
-    cleared: &[KeyId],
+    cleared: &[(KeyId, NoteToken)],
     random: &dyn Random,
 ) -> Result<Option<u64>, ClientError> {
     // Entries the record no longer lists, or lists `true` already: never written here.
@@ -2591,13 +2729,16 @@ async fn mark_cleared_again<R: ExecutorRpc>(
             return Ok(written);
         }
         let mut planned = Vec::new();
-        for key_id in cleared {
+        for (key_id, owed) in cleared {
             if skipped.borrow().contains(key_id) {
                 continue;
             }
+            // Owed at the index the vault keeps now, before the write: one that fails, or never
+            // runs, leaves the device's own refresh the mark.
+            owe_restore(vault, scid, key_id, kept, fenced, *owed)?;
             let note = vault.custody_note(scid, key_id)?;
             if note.as_ref().map(CustodyNote::standing) != Some(Standing::Released) {
-                planned.push((key_id.clone(), note));
+                planned.push((key_id.clone(), *owed, note));
             }
         }
         if planned.is_empty() {
@@ -2605,7 +2746,7 @@ async fn mark_cleared_again<R: ExecutorRpc>(
         }
         let changes: Vec<Change> = planned
             .iter()
-            .map(|(key_id, _)| Change::Holds {
+            .map(|(key_id, ..)| Change::Holds {
                 key_id: key_id.clone(),
                 index: kept,
                 vault: here,
@@ -2619,12 +2760,13 @@ async fn mark_cleared_again<R: ExecutorRpc>(
             }
             // Every entry not to write goes in one pass: each retry is one of the few.
             let mut settled = false;
-            for (key_id, note) in &planned {
+            for (key_id, owed, note) in &planned {
                 if vault.custody_note(scid, key_id)? != *note {
                     return Err(ClientError::CustodyNoteMoved);
                 }
                 let listed = record.and_then(|r| r.devices.get(key_id));
                 if listed.is_none_or(|entry| entry.holds_master == HoldsMaster::Yes) {
+                    pop_own(vault, scid, key_id, *owed)?;
                     skipped.borrow_mut().push(key_id.clone());
                     settled = true;
                 }
@@ -2638,7 +2780,12 @@ async fn mark_cleared_again<R: ExecutorRpc>(
             // A note, the vault's note or an entry changed: decide again.
             Err(ClientError::CustodyNoteMoved) => continue,
             Err(e) => return Err(e),
-            Ok(version) if vault.custody_epoch(scid)? == fenced => return Ok(Some(version)),
+            Ok(version) if vault.custody_epoch(scid)? == fenced => {
+                for (key_id, owed, _) in &planned {
+                    pop_own(vault, scid, key_id, *owed)?;
+                }
+                return Ok(Some(version));
+            }
             // Custody moved under the write: follow what it moved to.
             Ok(version) => written = Some(version),
         }

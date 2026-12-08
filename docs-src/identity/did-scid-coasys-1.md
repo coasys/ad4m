@@ -882,7 +882,8 @@ custody note per identity and device key. The note is a stack of layers: each op
 one layer on top and keeps the note below it (`restores`). Each layer carries a random 16-byte
 token. An operation changes or removes only its own layer, found by its token, with a
 compare-and-swap on the whole note. It never puts back or removes a layer that another
-operation wrote, even one with the same index and epoch. There are three kinds of layer:
+operation wrote, even one with the same index and epoch (a removal also takes out what earlier
+removals owed other devices; see the removal below). There are three kinds of layer:
 
 - `MarkOwed {index, epoch, token, acquired: false}` is an intent. The device reads the vault's
   custody epoch, writes the intent, and only then stores or promotes the key. An intent proves
@@ -911,7 +912,7 @@ shared vault without a receipt of this device can be another device's. A device 
 own entry only from its note: when the note is a `MarkOwed`, a later check of its custody
 first takes a master key still waiting in its inbox; else, when the note stands on a receipt
 for the index the vault keeps, it writes the mark (re-attesting a stale recovery pair with the
-master first). A note with open intents only (a crash before the receipt) it clears, and it
+master first); while a removal of the vault is pending, it leaves the note and writes nothing. A note with open intents only (a crash before the receipt) it clears, and it
 writes nothing. When the note stands released it never writes `true`; with no note it repairs
 nothing, apart from a device the record already lists as holding the key on this vault (its
 entry names this vault's id), which re-attests a stale pair and keeps its mark. A device the record does not list, or one whose note stands
@@ -1259,6 +1260,14 @@ current master key:
   the entries of other device keys on the vault that the write marked `false` are marked from
   the vault again, as after any failed step. When the vault keeps no key, the app writes `false`
   on the entries that still name this vault.
+  Those other devices asked for no removal, so before its record write the removal puts a
+  receipt on the custody note of each, for the index the vault keeps: below that note's open
+  intents and never over a release. It takes the receipt out once the entry says `true` again.
+  When that write fails too, or the app stops, the receipt stays, and that device's next check
+  of its custody writes the mark. A removal that forgot the key takes out these receipts, its
+  own and those of earlier attempts. The receipt is for one index: after a rotation it writes
+  nothing and the entry stays `false`. After a removal that was cut off, no mark says `true`
+  until the custody epoch moves.
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
   `vault` id of the vault that keeps master #0 and its `holderFact`, so it

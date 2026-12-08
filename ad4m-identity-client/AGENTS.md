@@ -80,6 +80,17 @@ master key for the person.
     device's next removal retires it with the device releases it retires. A refresh does not
     take it out: it cannot tell a cut-off removal from one still in flight in another flow of
     the same app.
+  - what a removal owes the other apps (`owe_restore`): before its `VaultEmptied` write it puts
+    a receipt on the note of each other device key whose entry the write clears (under that
+    note's open intents, above the receipt in effect, never over a release). Its token starts
+    with `RESTORE`. `mark_cleared_again` moves it to the kept index and pops it once the entry
+    says `true`; when that write fails or the app stops, it stays and that app's `refresh_master`
+    makes the mark. `repair_mark` neither marks nor clears a note while `vault_emptying`, so a
+    refresh between the push and the write keeps it. A removal that forgot the key takes every
+    `RESTORE` layer of its epoch or earlier off the listed devices' notes (`retire_forgotten`);
+    receipts of acquisitions stay. Not covered: a rotation before that refresh (the receipt is
+    for one index, and goes as stale); a cut-off removal until the epoch moves; a stop between
+    the forget and `retire_forgotten`, which leaves the layers until a later removal finishes.
 
   `CustodyNote::standing`: from the top, pass over open intents; the first release or receipt
   decides. `commit_own` removes releases above its intent with an epoch ≤ the intent's (its

@@ -15,7 +15,7 @@ remove:     release ──► record: false ──► ack waiting keys ──►
 
 1. A vault draws one **vault id** per identity (`VaultId`, 16 random bytes, not secret) and keeps it when it forgets the key. A write of `holdsMaster: true` to the [Private record](../store-data/private-record.md) names it. An entry without a vault id proves no copy.
 2. The vault's **custody epoch** changes with each store, promote and forget of the kept key.
-3. The **custody note** (`CustodyNote`), one per identity and device key, is a stack of layers. A flow adds a layer with a random token, writes the note by compare-and-swap, and takes back only its own layer on a failure.
+3. The **custody note** (`CustodyNote`), one per identity and device key, is a stack of layers. A flow adds a layer with a random token, writes the note by compare-and-swap, and takes back only its own layer on a failure. A removal also writes to the notes of the other apps on its vault (item 11).
 
 | Layer | A flow writes it | Meaning |
 |---|---|---|
@@ -30,7 +30,7 @@ remove:     release ──► record: false ──► ack waiting keys ──►
 8. For a kept current key without a note, `refresh_master` writes again only an entry that already says `true` for this vault and has a stale recovery pair or another index.
 9. `remove_master` is refused (`OnlyCopy`) unless another vault has a copy: another device, valid at the head and let keep the key by the log, is listed `true` with the current index and another vault id, and its own holder fact says that it keeps that key in that vault. The check runs on the record version that the write builds on.
 10. A removal writes a release to the device's note and to the vault's own note (`VAULT_NOTE`), which every device key on the vault reads. One record write marks this device and the other entries of the vault `false`, with this device's holder fact that it keeps none. Then each master-key message that waits in this device's [Device inbox](../store-data/device-inbox.md) is acknowledged, so a later take cannot bring the removed key back. Then the vault forgets the key, only at the epoch that the removal read before its check, and the removal marks this device again from the vault. A vault that cannot tell the index of its key keeps it.
-11. A key stored during a removal stays, and the removal marks the entries again from the vault. A removal whose record write, acknowledgement or forget fails takes back its own releases and marks the entries again from the vault, which keeps the key (a failed write may have landed). Its own entry waits for the next `refresh_master` when the vault's proof is older than the removal's "keeps none".
+11. A key stored during a removal stays, and the removal marks the entries again from the vault. A removal whose record write, acknowledgement or forget fails takes back its own releases and marks the entries again from the vault, which keeps the key (a failed write may have landed). Its own entry waits for the next `refresh_master` when the vault's proof is older than the removal's "keeps none". Before its record write, the removal puts a receipt on the note of each other device whose entry it clears. When the removal releases nothing and cannot mark that entry again, or stops, the receipt stays and that device's `refresh_master` makes the mark, unless the key rotated first. A removal that forgets the key takes these receipts out.
 12. A removal also discards a staged key that is not ahead of the log, and empties the retry list of the identity.
 
 </details>
