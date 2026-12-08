@@ -1456,12 +1456,14 @@ fn write_link_quads_kept(
             LinkVerdict::Invalid(InvalidReason::BadSignature)
         )),
     )?;
-    // `person` is `None`: the link rows are the web executor's, where no log names a person.
+    // `person` and `by_bot` are `None`/`false`: the link rows are the web executor's, where
+    // no log names a person.
     let judgement = Judgement {
         keep: false,
         valid: verdict.counts(),
         verdict: verdict.stored(),
         person: None,
+        by_bot: false,
     };
     write_link_quads_checked(tx, link, status, false, reifier_iri, judgement)
 }
