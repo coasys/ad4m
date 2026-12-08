@@ -28,19 +28,19 @@ exclude = [
 ]
 
 [patch.crates-io]
-# coasys/lair 0.7.1-coasys-rusqlite-0.40 fork: upstream lair 0.7.1 with
-# rusqlite bumped from ^0.37 to ^0.40. Needed because upstream lair 0.7.1's
+# coasys/lair 0.9.0-coasys-rusqlite-0.40 fork: upstream lair 0.9.0 with
+# rusqlite bumped from ^0.37 to ^0.40. Needed because upstream lair 0.9.0's
 # rusqlite ^0.37 uses libsqlite3-sys ^0.35, which conflicts with coasys/deno
 # v2.9.5's deno_cache (rusqlite ^0.40 → libsqlite3-sys ^0.38) via the
 # Cargo links="sqlite3" single-owner constraint. Bumping lair's rusqlite pin
 # up aligns the whole chain.
 #
-# The identical [patch] lives in coasys/holochain 0.7.1-space-override-coasys
+# The identical [patch] lives in coasys/holochain 0.7.2-space-override-coasys
 # so HC itself resolves; but cargo [patch.crates-io] does NOT propagate through
 # git deps into the consuming workspace, so AD4M must redeclare it here.
-lair_keystore = { git = "https://github.com/coasys/lair.git", branch = "0.7.1-coasys-rusqlite-0.40" }
-lair_keystore_api = { git = "https://github.com/coasys/lair.git", branch = "0.7.1-coasys-rusqlite-0.40" }
-hc_seed_bundle = { git = "https://github.com/coasys/lair.git", branch = "0.7.1-coasys-rusqlite-0.40" }
+lair_keystore = { git = "https://github.com/coasys/lair.git", branch = "0.9.0-coasys-rusqlite-0.40" }
+lair_keystore_api = { git = "https://github.com/coasys/lair.git", branch = "0.9.0-coasys-rusqlite-0.40" }
+hc_seed_bundle = { git = "https://github.com/coasys/lair.git", branch = "0.9.0-coasys-rusqlite-0.40" }
 
 # coasys/sqlx fork: upstream sqlx 0.9.0 with sqlx-sqlite's libsqlite3-sys
 # upper bound loosened from <0.38 to <0.39. Needed because coasys/holochain
