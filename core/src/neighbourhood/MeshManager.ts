@@ -70,6 +70,7 @@
 import type { PerspectiveExpression, PerspectiveUnsignedInput } from "../perspectives/Perspective"
 import type { SfuDataMessage } from "./SfuTypes"
 import { safeIceEndpoint } from "./iceEndpoint"
+import { withoutVp9ReceiveLimits } from "./meshSdp"
 
 // ── Protocol ────────────────────────────────────────────────────────
 
@@ -1831,7 +1832,11 @@ export class MeshManager {
                  * sections are already on this connection, beside any it created.
                  */
                 if (description.type === "offer" && this.shouldReseatForOffer(slot)) this.reseat(peerId, slot)
-                await slot.pc.setRemoteDescription(description)
+                await slot.pc.setRemoteDescription(
+                    description.sdp === undefined
+                        ? description
+                        : { type: description.type, sdp: withoutVp9ReceiveLimits(description.sdp) },
+                )
                 this.releaseRejectedSenders(slot)
                 if (description.type === "offer") slot.remoteOffer = message.offer
                 if (description.type === "answer" && message.superseded !== undefined) {

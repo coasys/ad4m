@@ -77,7 +77,9 @@ pub const NO_LOG_TTL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const PENDING_TTL: Duration = Duration::from_secs(15 * 60);
 /// The most logs, the most "no log" answers and the most pending marks the key map holds.
 /// Past it the logs and the "no log" answers start over and fill again from the cache and the
-/// store; the pending marks never do ([`KeyMap::note_pending`]).
+/// store; the pending marks never do ([`KeyMap::note_pending`]). Over it stay only the logs of
+/// local identities ([`KeyMap::pin`]), and the logs and "no log" answers of the keys held now
+/// ([`KeyMap::hold`]).
 pub(crate) const KEY_MAP_BOUND: usize = 16_384;
 
 /// The trusted part of one log: its state and the seq of its accepted, store-signed head.
@@ -104,7 +106,7 @@ struct KeyMapInner {
     /// Signing multikey → SCID, for every key a trusted log lists at or below its trusted seq.
     keys: HashMap<String, String>,
     logs: HashMap<String, Arc<TrustedLog>>,
-    /// Keys no log lists, with when the store said so.
+    /// Keys no log lists, with when the store said so. The bound keeps a held key's answer.
     no_log: HashMap<String, Instant>,
     /// Signing keys asked about and not answered yet: the key index not asked (a batch's
     /// discovery cap) or not answering, or a log that lists the key only past its
@@ -116,8 +118,9 @@ struct KeyMapInner {
     pending_full_until: Option<Instant>,
     /// The signing keys of batches being judged now, each with how many [`PendingHold`]s name
     /// it: one of them with no answer at judgment is pending, whatever became of its mark
-    /// (pruned past [`PENDING_TTL`], or never held while the marks were full). Outside the
-    /// bound: it holds only the keys of batches in flight, and each batch drops its own.
+    /// (pruned past [`PENDING_TTL`], or never held while the marks were full), and the bound
+    /// keeps a log that lists one and the "no log" answer of one. Outside the bound: it holds
+    /// only the keys of batches in flight, and each batch drops its own.
     held: HashMap<String, usize>,
     /// The SCIDs of local identities (a row in `identity_agents`): the bound never drops them.
     pinned: HashSet<String>,
@@ -138,10 +141,12 @@ pub struct KeyMap {
     inner: StdMutex<KeyMapInner>,
 }
 
-/// The signing keys of one batch, held as pending while its links are judged
-/// ([`KeyMap::hold`]). Keep it until the last link of the batch is judged; dropping it lets the
-/// keys go. `PendingHold::none()` holds nothing (no key map to hold them in).
-#[must_use = "the batch's keys are pending only while the hold lives: keep it until its links are judged"]
+/// The signing keys of one batch, held while its links are judged ([`KeyMap::hold`]): one with
+/// no answer is pending, and the log that lists one stays in the map. Keep it until the last
+/// link of the batch is judged; dropping it lets the keys go. `PendingHold::none()` holds
+/// nothing (no key map to hold them in).
+#[derive(Default)]
+#[must_use = "the batch's keys are held only while the hold lives: keep it until its links are judged"]
 pub struct PendingHold {
     map: Option<Arc<KeyMap>>,
     keys: Vec<String>,
@@ -150,10 +155,15 @@ pub struct PendingHold {
 impl PendingHold {
     /// A hold of no key.
     pub fn none() -> Self {
-        PendingHold {
-            map: None,
-            keys: Vec::new(),
-        }
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for PendingHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingHold")
+            .field("keys", &self.keys.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -245,17 +255,28 @@ impl KeyMap {
     }
 
     fn put(inner: &mut KeyMapInner, scid: &str, log: TrustedLog) {
-        if inner.logs.len() >= KEY_MAP_BOUND && !inner.logs.contains_key(scid) {
+        // Room for one log per held key on top of the bound, so a hold past the bound does
+        // not make every new log walk the map again.
+        if inner.logs.len() >= KEY_MAP_BOUND + inner.held.len() && !inner.logs.contains_key(scid) {
             let KeyMapInner {
                 keys,
                 logs,
+                held,
                 pinned,
                 confirmed,
                 ..
             } = inner;
-            logs.retain(|held, _| pinned.contains(held));
-            keys.retain(|_, held| pinned.contains(held));
-            confirmed.retain(|held, _| pinned.contains(held));
+            logs.retain(|scid, log| {
+                pinned.contains(scid)
+                    || log
+                        .state
+                        .masters
+                        .iter()
+                        .chain(log.state.keys.values())
+                        .any(|record| held.contains_key(&record.sign))
+            });
+            keys.retain(|_, scid| logs.contains_key(scid));
+            confirmed.retain(|scid, _| pinned.contains(scid) || logs.contains_key(scid));
         }
         let trusted = log.trusted;
         for record in log.state.masters.iter().chain(log.state.keys.values()) {
@@ -268,7 +289,8 @@ impl KeyMap {
         inner.logs.insert(scid.to_string(), Arc::new(log));
     }
 
-    /// The store's answer that no log lists `key`.
+    /// The store's answer that no log lists `key`. A full map first drops the expired answers,
+    /// then every other one; a held key's answer ([`KeyMap::hold`]) stays through both.
     pub fn note_no_log(&self, key: &str) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
@@ -276,10 +298,13 @@ impl KeyMap {
         if inner.keys.contains_key(key) {
             return;
         }
-        if inner.no_log.len() >= KEY_MAP_BOUND {
-            inner.no_log.retain(|_, at| at.elapsed() < NO_LOG_TTL);
-            if inner.no_log.len() >= KEY_MAP_BOUND {
-                inner.no_log.clear();
+        // Room for one answer per held key on top of the bound, as for logs ([`KeyMap::put`]).
+        let bound = KEY_MAP_BOUND + inner.held.len();
+        if inner.no_log.len() >= bound {
+            let KeyMapInner { no_log, held, .. } = &mut *inner;
+            no_log.retain(|key, at| held.contains_key(key) || at.elapsed() < NO_LOG_TTL);
+            if no_log.len() >= bound {
+                no_log.retain(|key, _| held.contains_key(key));
             }
         }
         inner.pending.remove(key);
@@ -355,10 +380,12 @@ impl KeyMap {
                 .is_none_or(|at| at.elapsed() >= NO_LOG_TTL)
     }
 
-    /// Holds `keys` (signing multikeys) as pending for one batch until the returned hold drops:
-    /// a key of them the map has no answer for when the batch's links are judged is pending
+    /// Holds `keys` (signing multikeys) for one batch until the returned hold drops. A key of
+    /// them the map has no answer for when the batch's links are judged is pending
     /// ([`KeyMap::is_pending`]), so its unanchored link is `CantCheck`, not `Valid` as one by a
-    /// key no log lists. The marks of [`KeyMap::note_pending`] are bounded and age out after
+    /// key no log lists. A log that lists a key of them and the "no log" answer of one stay
+    /// past [`KEY_MAP_BOUND`], so what the batch read is there to judge by; a newer head still
+    /// replaces it. The marks of [`KeyMap::note_pending`] are bounded and age out after
     /// [`PENDING_TTL`]; nothing bounds how long a batch takes between its prepare and its
     /// judgment (each signer's refresh waits on the store), so the batch keeps its own.
     pub fn hold(self: &Arc<Self>, keys: impl IntoIterator<Item = String>) -> PendingHold {
@@ -420,27 +447,6 @@ impl KeyMap {
             .lock()
             .map(|inner| inner.keys.keys().cloned().collect())
             .unwrap_or_default()
-    }
-
-    /// The listed bot keys with a scope whose `expires` falls in `(after, upto]` (unix
-    /// seconds): the keys whose links the clock, not a new head, may have turned invalid.
-    pub fn expiring(&self, after: u64, upto: u64) -> Vec<String> {
-        let Ok(inner) = self.inner.lock() else {
-            return Vec::new();
-        };
-        inner
-            .logs
-            .values()
-            .flat_map(|log| log.state.keys.values())
-            .filter(|record| {
-                record
-                    .scopes
-                    .iter()
-                    .any(|(_, scope)| after < scope.expires && scope.expires <= upto)
-            })
-            .filter(|record| inner.keys.contains_key(&record.sign))
-            .map(|record| record.sign.clone())
-            .collect()
     }
 
     /// Keeps the log of the local identity `scid` through the bound, from now on (an agent of
@@ -665,30 +671,14 @@ CREATE TABLE IF NOT EXISTS identity_fork_signers (
     theirs TEXT NOT NULL,
     PRIMARY KEY (scid, signer)
 );
--- One row per key-verdict change (`expires` NULL) and per bot scope `expires` an
--- accepted head publishes, so the re-check recovers from a change its receiver lagged
--- past and finds a scope that expires after its log left the bounded key map.
+-- One row per key-verdict change an accepted head publishes, so the re-check recovers from
+-- a change its receiver lagged past, after the log left the bounded key map too.
 CREATE TABLE IF NOT EXISTS identity_key_marks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     multikey TEXT NOT NULL,
     scid TEXT NOT NULL,
-    expires INTEGER,
-    UNIQUE (multikey, scid, expires)
+    UNIQUE (multikey, scid)
 );";
-
-/// Applied after [`META_SCHEMA`], in order, each safe to run again. A mark is one row per
-/// `(multikey, scid, expires-or-none)`: the table's own `UNIQUE` does not hold for a
-/// NULL `expires` (SQLite treats NULLs as distinct), so the first statement collapses the
-/// duplicates an earlier release wrote (keeping the newest id, the one a sweep from an
-/// older mark still finds), the unique index then makes a repeated mark a no-op, and the
-/// last index leads on `expires` for [`KelCache::marked_expiring`] and the retirement.
-const MARKS_MIGRATION: &str = "DELETE FROM identity_key_marks WHERE id NOT IN (
-    SELECT MAX(id) FROM identity_key_marks GROUP BY multikey, scid, IFNULL(expires, -1)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS identity_key_marks_once
-    ON identity_key_marks (multikey, scid, IFNULL(expires, -1));
-CREATE INDEX IF NOT EXISTS identity_key_marks_expires
-    ON identity_key_marks (expires) WHERE expires IS NOT NULL;";
 
 fn now() -> u64 {
     super::now()
@@ -876,7 +866,6 @@ impl KelCache {
         key_map: Arc<KeyMap>,
     ) -> Result<Self, CacheError> {
         meta.execute_batch(META_SCHEMA).map_err(storage)?;
-        meta.execute_batch(MARKS_MIGRATION).map_err(storage)?;
         Ok(KelCache {
             store,
             meta: StdMutex::new(meta),
@@ -899,8 +888,7 @@ impl KelCache {
     }
 
     /// Fires when an accepted head changes a key's verdict at the trusted seq (a revocation,
-    /// an expiry the head reaches, a key a log lists for the first time after the key map
-    /// answered "no log" for it). A receiver that lags misses changes: it re-checks everything
+    /// a key a log lists for the first time after the key map answered "no log" for it). A receiver that lags misses changes: it re-checks everything
     /// it holds then.
     pub fn subscribe(&self) -> broadcast::Receiver<VerdictChange> {
         self.changes.subscribe()
@@ -912,7 +900,6 @@ impl KelCache {
     /// from what the map held. For a log the map did not hold: each key it had answered "no
     /// log" for or was still asking about, and each device key that no longer counts.
     fn publish_trusted(&self, scid: &str, state: &KeyState, trusted: u64, confirmed: Option<u64>) {
-        let now = now();
         let had_no_log = self.key_map.no_log_keys(state, trusted);
         let Some(held) = self.key_map.publish_newer(
             scid,
@@ -931,12 +918,12 @@ impl KelCache {
             .map(|r| r.sign.clone());
         let mut changed_keys = Vec::new();
         for key in keys {
-            let verdict = key_verdict(state, trusted, &key, now);
+            let verdict = key_verdict(state, trusted, &key);
             let changed = match &held {
-                Some(h) => key_verdict(&h.state, h.trusted, &key, now) != verdict,
+                Some(h) => key_verdict(&h.state, h.trusted, &key) != verdict,
                 // A log the map did not hold (loaded after a restart, or evicted and read
                 // again): its device keys that no longer count may have stored links judged
-                // while the log was away, an expired bot scope or a revocation among them.
+                // while the log was away, a revocation among them.
                 None => {
                     had_no_log.contains(&key)
                         || (verdict != KeyVerdict::Valid && state.device_key_id_of(&key).is_some())
@@ -952,45 +939,24 @@ impl KelCache {
                 });
             }
         }
-        self.journal_marks(scid, state, trusted, &changed_keys);
+        self.journal_marks(scid, &changed_keys);
     }
 
-    /// Writes `identity_key_marks` rows for this publish: one per changed key, and one per
-    /// bot scope `expires` `state` holds at `trusted`. A change the re-check's bounded
-    /// receiver lags past is still found in the journal after the log left the bounded key
-    /// map ([`KelCache::marked_since`]), and a scope that expires while its log is away is
-    /// still re-checked ([`KelCache::marked_expiring`]). A failed write only logs: the next
-    /// publish of a later head marks the same keys again.
-    fn journal_marks(&self, scid: &str, state: &KeyState, trusted: u64, changed_keys: &[String]) {
+    /// Writes one `identity_key_marks` row per changed key of this publish. A change the
+    /// re-check's bounded receiver lags past is still found in the journal after the log left
+    /// the bounded key map ([`KelCache::marked_since`]). A failed write only logs.
+    fn journal_marks(&self, scid: &str, changed_keys: &[String]) {
         let Ok(meta) = self.meta.lock() else {
             return;
         };
         for key in changed_keys {
             if let Err(e) = meta.execute(
-                "INSERT INTO identity_key_marks (multikey, scid, expires) VALUES (?1, ?2, NULL)
+                "INSERT INTO identity_key_marks (multikey, scid) VALUES (?1, ?2)
                  ON CONFLICT DO NOTHING",
                 params![key, scid],
             ) {
                 log::warn!("identity: could not journal the change of {key} in {scid}: {e}");
                 return;
-            }
-        }
-        for record in state.keys.values() {
-            if record.added > trusted {
-                continue;
-            }
-            for (_, scope) in &record.scopes {
-                if let Err(e) = meta.execute(
-                    "INSERT INTO identity_key_marks (multikey, scid, expires) VALUES (?1, ?2, ?3)
-                     ON CONFLICT DO NOTHING",
-                    params![record.sign, scid, scope.expires as i64],
-                ) {
-                    log::warn!(
-                        "identity: could not journal a scope expiry of {} in {scid}: {e}",
-                        record.sign
-                    );
-                    return;
-                }
             }
         }
     }
@@ -1009,33 +975,27 @@ impl KelCache {
         rows.collect::<Result<_, _>>().map_err(storage)
     }
 
-    /// Retires the marks nothing reads again, after their consumers processed them. The
-    /// rule follows the two readers: [`KelCache::marked_since`] only reads ids past the
-    /// recovery's `swept` mark, so a change mark (no `expires`) at or below `swept` is
-    /// spent; [`KelCache::marked_expiring`] only reads `expires` past the tick's
-    /// `expired_until`, so a scope mark at or below it is spent (the tick keeps a failed
-    /// re-check's signers itself, and a lag sweep does not need a scope mark, which is not a
-    /// verdict change). A mark neither reader will read again is never needed: a repeated
-    /// change writes a fresh row. Returns the rows deleted.
-    pub(crate) fn retire_marks(&self, swept: u64, expired_until: u64) -> Result<usize, CacheError> {
+    /// Retires the marks nothing reads again: [`KelCache::marked_since`] only reads ids past
+    /// the lag recovery's `swept` mark, and a repeated change writes a fresh row. Returns the
+    /// rows deleted.
+    pub(crate) fn retire_marks(&self, swept: u64) -> Result<usize, CacheError> {
         let meta = self.meta.lock().map_err(storage)?;
         meta.execute(
-            "DELETE FROM identity_key_marks
-             WHERE (expires IS NULL AND id <= ?1) OR (expires IS NOT NULL AND expires <= ?2)",
-            params![swept as i64, expired_until as i64],
+            "DELETE FROM identity_key_marks WHERE id <= ?1",
+            params![swept as i64],
         )
         .map_err(storage)
     }
 
-    /// Every journal row as `(id, multikey, scid, expires)`, for tests.
+    /// Every journal row as `(id, multikey, scid)`, for tests.
     #[cfg(test)]
-    pub(crate) fn mark_rows(&self) -> Vec<(i64, String, String, Option<i64>)> {
+    pub(crate) fn mark_rows(&self) -> Vec<(i64, String, String)> {
         let meta = self.meta.lock().unwrap();
         let mut statement = meta
-            .prepare("SELECT id, multikey, scid, expires FROM identity_key_marks ORDER BY id")
+            .prepare("SELECT id, multikey, scid FROM identity_key_marks ORDER BY id")
             .unwrap();
         statement
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
@@ -1051,29 +1011,6 @@ impl KelCache {
         )
         .map(|id| id as u64)
         .map_err(storage)
-    }
-
-    /// The `(key, scid)` of bot scopes whose `expires` falls in `(after, upto]` journaled
-    /// under [`KelCache::journal_marks`] — including of logs the key map has since dropped,
-    /// which [`KeyMap::expiring`] can no longer see; the `scid` reads such a log back.
-    pub(crate) fn marked_expiring(
-        &self,
-        after: u64,
-        upto: u64,
-    ) -> Result<Vec<(String, String)>, CacheError> {
-        let meta = self.meta.lock().map_err(storage)?;
-        let mut statement = meta
-            .prepare(
-                "SELECT DISTINCT multikey, scid FROM identity_key_marks
-                 WHERE expires IS NOT NULL AND expires > ?1 AND expires <= ?2",
-            )
-            .map_err(storage)?;
-        let rows = statement
-            .query_map(params![after as i64, upto as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .map_err(storage)?;
-        rows.collect::<Result<_, _>>().map_err(storage)
     }
 
     /// Pins the local identity `scid` in the key map ([`KeyMap::pin`]) and loads its trusted
@@ -1191,8 +1128,8 @@ impl KelCache {
     }
 
     /// Reads the trusted part of every log the cache holds a head for into the key map, so the
-    /// map fires a [`VerdictChange`] for each key that no longer counts (a bot scope expired
-    /// while the executor was down, a revocation) and the signer re-check re-judges the links
+    /// map fires a [`VerdictChange`] for each key that no longer counts (a revocation) and
+    /// the signer re-check re-judges the links
     /// stored `valid` by it ([`KelCache::publish_trusted`] on a log the map did not hold).
     /// Called once, at start, once the perspectives are open. A log that fails to read is
     /// logged and skipped: its next read fires the same changes. The number of logs read.
@@ -2066,6 +2003,30 @@ pub(crate) mod tests {
         assert!(matches!(map.lookup("z6MkAnswered"), KeyLookup::NoLog));
     }
 
+    /// A held key's "no log" answer stays past the bound, as a held key's log does: an
+    /// import asks about many unknown signers before it reads their answers.
+    #[test]
+    fn a_held_keys_no_log_answer_stays_past_the_bound() {
+        let map = Arc::new(KeyMap::new());
+        let _hold = map.hold(["z6MkA".to_string(), "z6MkB".to_string()]);
+        for i in 0..KEY_MAP_BOUND {
+            map.note_no_log(&format!("z6MkFill{i}"));
+        }
+        map.note_no_log("z6MkA");
+        map.note_no_log("z6MkB");
+        assert!(matches!(map.lookup("z6MkA"), KeyLookup::NoLog));
+        assert!(matches!(map.lookup("z6MkB"), KeyLookup::NoLog));
+
+        // A full map of fresh answers still drops the unheld ones.
+        for i in 0..KEY_MAP_BOUND {
+            map.note_no_log(&format!("z6MkMore{i}"));
+        }
+        assert!(matches!(map.lookup("z6MkA"), KeyLookup::NoLog));
+        assert!(matches!(map.lookup("z6MkB"), KeyLookup::NoLog));
+        assert!(matches!(map.lookup("z6MkFill0"), KeyLookup::Unknown));
+        assert!(map.inner.lock().unwrap().no_log.len() <= KEY_MAP_BOUND + 2);
+    }
+
     /// The store key [`FakeStore`] signs its heads with.
     pub(crate) fn store_key() -> TestStoreKey {
         TestStoreKey::new(9)
@@ -2333,7 +2294,6 @@ pub(crate) mod tests {
                 head: self.key.sign_head(chain.id(), head.seq, &head.hash, 1),
                 note: None,
                 vouched: false,
-                pauses: vec![],
             })
         }
     }
@@ -2394,9 +2354,7 @@ pub(crate) mod tests {
                     added: 0,
                     revoked: None,
                     unlinked: None,
-                    bot: None,
-                    expires: None,
-                    paused: false,
+                    bot: false,
                     head: signed,
                 }),
                 (None, Some(record)) => Some(KeyIndexEntry {
@@ -2405,9 +2363,7 @@ pub(crate) mod tests {
                     added: record.added,
                     revoked: record.revoked,
                     unlinked: record.unlinked,
-                    bot: None,
-                    expires: record.scopes.last().map(|(_, scope)| scope.expires),
-                    paused: false,
+                    bot: record.bot,
                     head: signed,
                 }),
                 (None, None) => None,
@@ -3655,41 +3611,19 @@ pub(crate) mod tests {
     }
 
     /// A log the map did not hold yet (loaded after a restart, or evicted and read again)
-    /// may list a bot key whose scope already expired, or a device revoked meanwhile. The
-    /// stored links of such a key were judged before, so the publish must fire a verdict
-    /// change for it, as it does for a head that newly revokes a key.
+    /// may list a device revoked meanwhile. The stored links of such a key were judged
+    /// before, so the publish must fire a verdict change for it, as it does for a head that
+    /// newly revokes a key.
     #[tokio::test]
     async fn a_log_first_published_fires_for_its_keys_that_no_longer_count() {
         use crate::identity::verdict::KeyVerdict;
-        use ad4m_identity_core::build::add_unsigned;
-        use ad4m_identity_core::BotScope;
         let mut log = TestLog::new(76);
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
-        let chain = log.chain();
-        let device = DeviceKey {
-            id: chain.state().next_device_id(),
-            sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[77; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 1,
-            }),
-        };
-        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
-        cosign(&mut event, "m0", &log.master).unwrap();
-        log.events.push(event);
         log.revoke_d1();
 
         let cache = trusting();
         let mut changes = cache.subscribe();
         accept_signed(&cache, &log.events).await;
         let fired: Vec<VerdictChange> = std::iter::from_fn(|| changes.try_recv().ok()).collect();
-        assert!(
-            fired
-                .iter()
-                .any(|c| c.key == bot.key() && c.verdict == KeyVerdict::Expired),
-            "the expired bot key: {fired:?}"
-        );
         assert!(
             fired
                 .iter()

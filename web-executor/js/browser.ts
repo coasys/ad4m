@@ -46,7 +46,8 @@ export interface WebExecutorOptions {
   onProgress?: (update: BootProgress) => void
   /**
    * Gets the Worker's host right after it is created, before the boot finishes: boot progress
-   * and the early ops reach the caller from there. `startTabExecutor` uses it.
+   * and the early ops reach the caller from there. `startTabExecutor` uses it. The `abort`
+   * stops the Worker before its `ready` (this tab lost the leader lock mid-boot).
    */
   onHost?: (host: WorkerHost, abort: () => void) => void
 }

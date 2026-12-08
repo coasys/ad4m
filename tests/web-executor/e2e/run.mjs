@@ -356,12 +356,16 @@ const cases = [
       // A previous owner still holds the storage lock: this tab's Worker boots up to it.
       await e(page, () => globalThis.e2e.holdStorageLock());
       await page.evaluate(([p]) => globalThis.e2e.putStoredFile(p, JSON.stringify({ did: 'did:key:zBeforeFlush', didDocument: '', signingKeyId: '', keystore: '' })), [AGENT]);
-      await e(page, () => globalThis.e2e.startTab());
-      // The peek reaches this tab's booting Worker, not the relay that waits for a leader.
-      const peek = await page.evaluate(() => Promise.race([
-        globalThis.e2e.call('agent.peek'),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('agent.peek waited for boot')), 10000)),
-      ]));
+      // As Connect does: `startTabExecutor`, then `agent.peek` at once, in one task, before the
+      // Web Lock grant lands. The peek must reach this tab's booting Worker once it exists,
+      // not the relay that waits for a leader until boot ends.
+      const peek = await page.evaluate(() => {
+        globalThis.e2e.startTab();
+        return Promise.race([
+          globalThis.e2e.call('agent.peek'),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('agent.peek waited for boot')), 10000)),
+        ]);
+      });
       if (peek.did !== 'did:key:zBeforeFlush') fail(`early peek ${JSON.stringify(peek)}`);
       const role = await e(page, () => globalThis.e2e.role());
       if (role !== 'follower') fail(`the tab is ${role} while the storage lock is held`);

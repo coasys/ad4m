@@ -1,10 +1,9 @@
-//! Key validity over seqs and time (section 6 of the format spec).
+//! Key validity over seqs (section 6 of the format spec).
 #![cfg(feature = "build")]
 
 mod common;
 
-use ad4m_identity_core::build;
-use ad4m_identity_core::{BotScope, ChainError, FoldError, KeyLife};
+use ad4m_identity_core::{ChainError, FoldError, KeyLife};
 use common::*;
 
 #[cfg(target_arch = "wasm32")]
@@ -13,7 +12,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 #[test]
 fn nothing_applies_after_an_ending_rotate() {
     let mut log = Log::new();
-    log.add(bot(&["read"], 2_000_000_000)); // d2, seq 1
+    log.add(KeyLife::Bot); // d2, seq 1
     log.rotate(&[], true); // seq 2: m1, end
     let state = log.chain.state();
     assert!(state.ended);
@@ -37,16 +36,11 @@ fn nothing_applies_after_an_ending_rotate() {
             offer: "o".into(),
             co_sig: "c".into(),
         },
-        ad4m_identity_core::Op::Scope {
-            key: "d2".into(),
-            can: vec!["read".into()],
-            expires: 3_000_000_000,
-        },
         ad4m_identity_core::Op::Rotate {
             master: mk(&master(2)),
             salt: salt(2),
             next: Some(next(3)),
-            revoke: vec![],
+            unlink: vec![],
         },
     ];
     for op in ops {
@@ -93,7 +87,7 @@ fn encryption_keys_leave_out_bots() {
     // A bot has no inbox (the document's `keyAgreement` rule): sealing to the person through
     // `encryption_keys_at` must never seal to a bot, though the bot's record carries `enc`.
     let mut log = Log::new();
-    let bot_id = log.add(bot(&["read"], 2_000_000_000)); // d2 at 1
+    let bot_id = log.add(KeyLife::Bot); // d2 at 1
     let state = log.chain.state();
     assert!(state.key_valid_at(&bot_id, 1));
     assert!(state.record(&bot_id).unwrap().enc.is_some());
@@ -110,7 +104,7 @@ fn content_signers_resolve_device_keys_only() {
     // A master never signs for the person (spec section 9): `device_key_id_of` answers no
     // master, current or replaced, while `key_id_of` still finds every key of the log.
     let mut log = Log::new();
-    let bot_id = log.add(bot(&["read"], 2_000_000_000)); // d2 at 1
+    let bot_id = log.add(KeyLife::Bot); // d2 at 1
     log.rotate(&[], false); // m1 at 2
     let state = log.chain.state();
     for (n, id) in [(0, "m0"), (1, "m1")] {
@@ -128,125 +122,27 @@ fn content_signers_resolve_device_keys_only() {
 }
 
 #[test]
-fn bot_key_lapses_and_comes_back_with_a_later_scope() {
+fn a_bot_key_is_valid_like_any_device_key_until_revoked() {
     let mut log = Log::new();
-    let id = log.add(bot(&["read", "write"], 1_000)); // seq 1
-    let state = log.chain.state().clone();
-    assert!(state.key_valid_at_time(&id, 1, 999));
-    assert!(!state.key_valid_at_time(&id, 1, 1_000), "at expires");
-    assert!(!state.key_valid_at_time(&id, 1, 5_000), "after expires");
-    assert!(state.key_valid_at(&id, 1), "key_valid_at reads no expiry");
-    assert_eq!(
-        state.bot_scope_at(&id, 1),
-        Some(&BotScope {
-            can: vec!["read".into(), "write".into()],
-            expires: 1_000
-        })
-    );
-    assert_eq!(state.bot_scope_at("d1", 1), None);
-
-    log.scope(&id, &["read"], 10_000); // seq 2
+    let id = log.add(KeyLife::Bot); // seq 1
     let state = log.chain.state();
-    assert!(state.key_valid_at_time(&id, 2, 5_000), "valid again");
-    assert!(
-        !state.key_valid_at_time(&id, 1, 5_000),
-        "the old scope still holds at seq 1"
-    );
-    assert!(!state.key_valid_at_time(&id, 2, 10_000));
-    assert_eq!(state.bot_scope_at(&id, 2).unwrap().can, vec!["read"]);
-    assert_eq!(state.bot_scope_at(&id, 1).unwrap().expires, 1_000);
+    assert!(state.is_bot(&id) && state.is_bot(&mk(&dev(2))));
+    assert!(!state.is_bot("d1") && !state.is_bot("d9"));
+    assert!(state.key_valid_at(&id, 1));
 
-    log.revoke(&[&id]); // seq 3: retires the bot
+    log.revoke(&[&id]); // seq 2: retires the bot
     let state = log.chain.state();
-    assert!(!state.key_valid_at_time(&id, 3, 5_000));
-    let scope = build::scope(
-        &log.chain,
-        &master(0),
-        &id,
-        &BotScope {
-            can: vec!["read".into()],
-            expires: 99_999,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        log.try_push(&scope),
-        Err(ChainError::Policy(FoldError::RevokedKey(id)))
-    );
+    assert!(state.key_valid_at(&id, 1));
+    assert!(!state.key_valid_at(&id, 2));
+    assert!(state.is_bot(&id), "a retired bot key stays a bot key");
 }
 
 #[test]
-fn a_scope_names_a_listed_bot_key_and_known_actions() {
-    let mut log = Log::new();
-    let bot_id = log.add(bot(&["read"], 2_000_000_000));
-    let scope = |can: &[&str]| BotScope {
-        can: can.iter().map(|s| s.to_string()).collect(),
-        expires: 2_100_000_000,
-    };
-    let signed = |log: &Log, key: &str, can: &[&str]| {
-        let mut event = build::scope_unsigned(&log.chain, &key.to_string(), &scope(can)).unwrap();
-        sign(&mut event, "m0", &master(0));
-        event
-    };
-    assert_eq!(
-        log.try_push(&signed(&log, "d9", &["read"])),
-        Err(ChainError::Policy(FoldError::UnknownKey("d9".into())))
-    );
-    assert_eq!(
-        log.try_push(&signed(&log, &bot_id, &[])),
-        Err(ChainError::Policy(FoldError::EmptyScope))
-    );
-    assert_eq!(
-        log.try_push(&signed(&log, &bot_id, &["read", "admin"])),
-        Err(ChainError::Policy(FoldError::Format(
-            ad4m_identity_core::FormatError::UnknownAction("admin".into())
-        )))
-    );
-    // Every listed action folds, `join` included.
-    log.scope(&bot_id, &["join"], 2_100_000_000);
-    let at = log.seq();
-    assert_eq!(
-        log.chain.state().bot_scope_at(&bot_id, at).unwrap().can,
-        vec!["join".to_string()]
-    );
-    log.scope(&bot_id, &["read", "write", "join"], 2_200_000_000);
-}
-
-#[test]
-fn standing_key_has_no_expiry_and_is_never_scoped() {
-    let log = Log::incept(vec![
-        device(1, KeyLife::Standing),
-        device(2, KeyLife::Standing),
-    ]);
-    let state = log.chain.state();
-    assert!(
-        state.key_valid_at_time("d2", 0, u64::MAX),
-        "a standing key has no expiry"
-    );
-    assert_eq!(state.bot_scope_at("d2", 0), None);
-    // A scope never gives a standing key an expiry.
-    let scope = build::scope(
-        &log.chain,
-        &master(0),
-        &"d2".to_string(),
-        &BotScope {
-            can: vec!["read".into()],
-            expires: 9_999,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        log.try_push(&scope),
-        Err(ChainError::Policy(FoldError::NotABot("d2".into())))
-    );
-}
-
-#[test]
-fn masters_have_no_expiry() {
+fn a_master_ends_at_its_rotation_and_has_no_enc_key() {
     let mut log = Log::new();
     log.rotate(&[], false);
     let state = log.chain.state();
-    assert!(state.key_valid_at_time("m1", 1, u64::MAX));
-    assert!(!state.key_valid_at_time("m0", 1, 0));
+    assert!(state.key_valid_at("m1", 1));
+    assert!(!state.key_valid_at("m0", 1));
     assert!(state.record("m1").unwrap().enc.is_none());
 }

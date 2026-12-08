@@ -58,6 +58,43 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   shared `~/.cargo` package-cache lock.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
   `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
+- `clippy` starts with the pipeline, beside `build`, and only lints
+  (`cargo clippy --all --exclude ad4m-launcher`). It does not restore `build`'s
+  artifacts. The Deno snapshot comes from the host-wide cache; a miss writes
+  compile-only stubs and no stamp (`.circleci/scripts/clippy-snapshot.sh`).
+  `dapp/dist` is created only when it is absent. The release tests that used
+  to run in this job are `rust-crate-tests`.
+- `rust-crate-tests` (after `build`, beside `rust-tests`) runs the release
+  tests of the cli, the identity crates and ad4m-literal, and the wasm32
+  checks. ad4m-ldk is its own workspace and runs on the test profile
+  (`cd ad4m-ldk/rust && cargo test`), not `--release`. The job restores the
+  non-test release units `build` saved (`.circleci/scripts/release-units.sh`),
+  including the registry crates those rlibs link and the host-profile crates
+  their build scripts and proc-macros link, and links them. Restore extracts
+  into `release-units/`, not `target/`, and does not rewrite the build
+  workdir's path in those files: Cargo hashes it. Each cargo command runs
+  under `.circleci/scripts/with-release-root.sh`, which bind-mounts this
+  workdir onto that path, and `release-units/target` onto the recorded
+  `target`, in a private mount namespace. This runner's `target/` is
+  unchanged. The heavy pool's workdirs are `ci-workdir` and `ci-workdir-2`
+  through `ci-workdir-6`.
+  The wrapper saves the caller's environment and sources it after `sudo`,
+  because `sudo`'s `secure_path` drops `~/.cargo/bin`. Bash sources
+  `$BASH_ENV` before that save. `setup_env` writes the cargo `PATH` there.
+  `cargo test -p ad4m` is a separate invocation from the identity-client
+  tests, so identity-core stays on the `build` feature the executor was
+  compiled with. `build` records `target/release/.release-units-since` before
+  it compiles, and `target/release/.release-units-keep`, the artifact hashes
+  Cargo reported for that build, including a unit it reused. `save` archives
+  those slots and any slot newer than the marker, then the deps those units
+  link, including a dep this build reused. A slot this build did not compile
+  and Cargo did not report is not archived, so a test whose feature set the
+  build did not compile builds that unit from this checkout. `restore`
+  still gives the archived files one mtime, after the test checkout, so the
+  units this build did produce stay fresh. It is not part of `rust-tests`: nextest
+  compiles rust-executor only as a cfg(test) harness, which these tests do
+  not link, and that job is already the long one. `draft_gate`, so a PR
+  whose base is not dev still runs them.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.

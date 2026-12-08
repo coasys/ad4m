@@ -6,8 +6,8 @@ use std::sync::Arc;
 use ad4m_hash_chain::store::{SqliteChainStore, StoreError, StoredEntry};
 use ad4m_hash_chain::{verify_proof, ForkEvidence, Head, Multikey};
 use ad4m_identity_core::{
-    commitment, did_of, error_code, event_hash, pow, ChainError, ChainPolicy, DeviceKey, Event,
-    FoldError, FormatError, KelChain, KelPolicy, KeyLife, Op, KEL_DOMAIN,
+    commitment, did_of, error_code, event_hash, pow, ChainError, ChainPolicy, Event, FoldError,
+    FormatError, KelChain, KelPolicy, Op, KEL_DOMAIN,
 };
 use ad4m_ldk::identity::{AppendRequest, KeyIndexEntry, LogPage, SignedHead};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -27,8 +27,6 @@ pub const PAGE_EVENTS: u32 = ad4m_ldk::identity::LOG_PAGE_EVENTS;
 /// event past this bound would never reach a reader. An append that would grow a log past it is
 /// `400 log-full`.
 pub const MAX_LOG_EVENTS: u64 = 64 * PAGE_EVENTS as u64;
-/// The furthest ahead a bot scope's `expires` in an `incept` or `add` may lie: 400 days.
-pub const MAX_KEY_LIFE_S: u64 = 400 * 86_400;
 
 fn chain_error(e: &ChainError<FoldError>) -> ApiError {
     let code = error_code(e);
@@ -94,35 +92,6 @@ pub fn admit_new_log(
     Ok(())
 }
 
-/// The store's own check of expiries (the core reads no clock): a bot scope's `expires` in an
-/// `incept` or `add` neither in the past nor more than 400 days ahead, by the store's clock.
-/// Only a bot key expires; the core refuses an `expires` without the bot mark on replay.
-fn check_expires(event: &Event, now: u64) -> Result<(), ApiError> {
-    let keys: &[DeviceKey] = match &event.op {
-        Op::Incept { add, .. } | Op::Add { add, .. } => add,
-        _ => return Ok(()),
-    };
-    for key in keys {
-        let KeyLife::Bot(scope) = &key.life else {
-            continue;
-        };
-        let expires = scope.expires;
-        if expires <= now {
-            return Err(ApiError::invalid(
-                "expires",
-                format!("{} expires in the past", key.id),
-            ));
-        }
-        if expires > now + MAX_KEY_LIFE_S {
-            return Err(ApiError::invalid(
-                "expires",
-                format!("{} expires more than 400 days ahead", key.id),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// The signing keys an event lists: masters and device keys.
 fn listed_keys(event: &Event) -> Vec<&str> {
     match &event.op {
@@ -131,7 +100,7 @@ fn listed_keys(event: &Event) -> Vec<&str> {
             .collect(),
         Op::Add { add, .. } => add.iter().map(|k| k.sign.as_str()).collect(),
         Op::Rotate { master, .. } => vec![master.as_str()],
-        Op::Revoke { .. } | Op::Unlink { .. } | Op::Scope { .. } => Vec::new(),
+        Op::Revoke { .. } | Op::Unlink { .. } => Vec::new(),
     }
 }
 
@@ -139,7 +108,7 @@ fn listed_keys(event: &Event) -> Vec<&str> {
 /// replay): the master current before `event.seq`, or for a `rotate` the master it names, which
 /// must be the key the stored log rotated onto there or, at the current master, the key the
 /// stored next-key commitment names (its id the next master id). Only masters sign events after
-/// #0 (`KelPolicy`: `add`, `revoke`, `unlink` and `scope` by the current master, `rotate` by the
+/// #0 (`KelPolicy`: `add`, `revoke` and `unlink` by the current master, `rotate` by the
 /// master it reveals); a device key signs only its own `unlink` ([`self_unlink_signer`]). `Err` is the refusal the replay
 /// would give: `Ended` past the end, `NextMismatch` for a `rotate` onto another key,
 /// `InceptAfterGenesis` for an `incept`.
@@ -610,11 +579,10 @@ impl Store {
             }
         }
 
-        // Expiries by the store's clock, the one-key check and the claim check.
+        // The one-key check and the claim check.
         let mut spends = Vec::new();
         let mut supersede = false;
         for (event, claim_check) in events.iter().zip(claim_checks) {
-            check_expires(event, now)?;
             for key in listed_keys(event) {
                 if db::key_owner(&tx, key)?.is_some() {
                     return Err(ApiError::key_taken(key));
@@ -666,7 +634,7 @@ impl Store {
                 params![scid, to_sql(now)?],
             )?;
         }
-        db::put_keys(&tx, chain.state(), head.seq)?;
+        db::put_keys(&tx, chain.state())?;
         for entry in &entries {
             tx.execute(
                 "INSERT INTO feed (scid, seq, hash) VALUES (?1, ?2, ?3)",
@@ -713,7 +681,6 @@ impl Store {
             // No vouching notes yet: `vouched` reads false and `note` is empty.
             note: None,
             vouched: false,
-            pauses: Vec::new(),
         }))
     }
 

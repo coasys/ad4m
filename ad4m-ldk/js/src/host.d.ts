@@ -47,9 +47,10 @@ declare module "ad4m:host" {
     export function httpFetch(url: string, method: string, headersJson: string, body: string, maxBytes?: number): Promise<HttpFetchResponse>;
 
     // Runtime utilities (Spec section 7.7)
-    // Canonical AD4M content-address hash: SHA-256 -> CIDv1 -> base58btc,
-    // prefixed with "Qm". The deterministic address function used by
-    // every content-addressed Language.
+    // Canonical AD4M content-address hash: SHA-256 multihash in a CIDv1
+    // (raw codec), base32-lower multibase — a "bafk…" string. The
+    // deterministic address function used by every content-addressed
+    // Language. (Legacy "Qmz…" addresses were `ad4m-legacy-hash-v0`.)
     export function hash(data: string): string;
 
     // Language context (Spec section 7.3)

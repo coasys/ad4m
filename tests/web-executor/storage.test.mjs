@@ -11,7 +11,7 @@
 //   node tests/web-executor/storage.test.mjs
 
 import { fileURLToPath } from 'node:url';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -89,6 +89,26 @@ const cases = [
     if (all.length) fail(`an in-memory executor saw ${all.length} perspective(s)`);
     await host.terminate();
     return 'memory';
+  }],
+  ['recorded in OPFS, OPFS unavailable: the boot fails, no empty memory database', async () => {
+    // Node has no OPFS: a store whose owner record says `opfs` is a persistent owner this
+    // Worker cannot open. Serving an empty memory database in its place would lose it.
+    const recorded = await mkdtemp(path.join(tmpdir(), 'ad4m-web-a2-opfs-'));
+    try {
+      await writeFile(path.join(recorded, encodeURIComponent('/ad4m-web/db-backend')), 'opfs');
+      let started = null;
+      try {
+        started = await startWebExecutor({ files: recorded, quiet: true, logLevel: 'error' });
+      } catch (error) {
+        if (!/recorded in OPFS/.test(error.message)) fail(`boot failed for another reason: ${error.message}`);
+        return 'boot refused';
+      }
+      const status = await started.call('storage.status').catch((e) => ({ error: e.message }));
+      await started.terminate();
+      fail(`booted anyway: ${JSON.stringify(status)}`);
+    } finally {
+      await rm(recorded, { recursive: true, force: true });
+    }
   }],
 ];
 

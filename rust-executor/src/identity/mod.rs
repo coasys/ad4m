@@ -405,8 +405,7 @@ pub const RECHECK_EVERY: Duration = Duration::from_secs(60);
 
 /// The re-check of stored links: the links of each key whose verdict the cache changed (a
 /// revocation, a key a log lists for the first time), and every [`RECHECK_EVERY`] the links
-/// that could not be checked, and those of each bot key whose scope expired since the last tick
-/// (since start on the first). When the receiver lags, the changes it missed are made up
+/// that could not be checked. When the receiver lags, the changes it missed are made up
 /// for by [`lag_scopes`], which sweeps the marks the cache journaled as well as the key
 /// map, so a lost change of a log the map's bound dropped is found anyway. Each re-check
 /// judges a link again from the key map and rewrites it only when its verdict or person
@@ -418,9 +417,8 @@ async fn run_recheck(
     use tokio::sync::broadcast::error::{RecvError, TryRecvError};
     // The stored links are there to re-judge once the perspectives are open. Every log the
     // cache holds is read into the key map then: each key that no longer counts fires a change
-    // (a log the map did not hold), so a link stored `valid` by a bot whose scope expired, or
-    // a device revoked, while this executor was down is re-judged though its log may never be
-    // read again otherwise.
+    // (a log the map did not hold), so a link stored `valid` by a device revoked while this
+    // executor was down is re-judged though its log may never be read again otherwise.
     crate::perspectives::opened().await;
     match cache.load_held().await {
         Ok(read) => log::debug!("identity: read {read} key logs for the re-check"),
@@ -436,7 +434,6 @@ async fn run_recheck(
     let mut tick = crate::rt::time::interval(RECHECK_EVERY);
     #[cfg(not(target_arch = "wasm32"))]
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut expired_until = 0;
     // The id of the last journaled mark a lag recovery already swept ([`lag_scopes`]).
     let mut marks_swept = 0;
     // Signers whose re-check failed in some perspective: asked again on the next tick.
@@ -492,7 +489,7 @@ async fn run_recheck(
                 let scopes = if lagged {
                     let (scopes, swept) = lag_scopes(&cache, signers, marks_swept).await;
                     marks_swept = swept;
-                    retire_spent_marks(&cache, marks_swept, expired_until);
+                    retire_spent_marks(&cache, marks_swept);
                     scopes
                 } else {
                     vec![crate::perspectives::Recheck::Signers(signers)]
@@ -510,21 +507,7 @@ async fn run_recheck(
                 }
             }
             _ = tick.tick() => {
-                let now = now();
-                let (mut signers, logs) =
-                    expired_signers(&cache, expired_until, now);
-                expired_until = now;
-                // A journaled scope may belong to a log the map's bound dropped: read it
-                // back, so the re-check judges the bot's links with it.
-                for scid in logs {
-                    if let Err(e) = cache.trusted(&scid).await {
-                        log::warn!(
-                            "identity: could not read the journaled log {scid} for the expiry re-check: {e}"
-                        );
-                    }
-                }
-                retire_spent_marks(&cache, marks_swept, expired_until);
-                signers.append(&mut failed);
+                let signers = std::mem::take(&mut failed);
                 if !signers.is_empty() {
                     let scope = crate::perspectives::Recheck::Signers(signers);
                     if !crate::perspectives::recheck_links(&scope).await {
@@ -544,38 +527,12 @@ async fn run_recheck(
     }
 }
 
-/// Deletes the journal rows both readers are past ([`KelCache::retire_marks`]): the
-/// change marks the lag recovery swept (`marks_swept`) and the scope marks the expiry tick
-/// read (`expired_until`). A failure only logs; the rows go with the next call.
-pub(crate) fn retire_spent_marks(cache: &KelCache, marks_swept: u64, expired_until: u64) {
-    if let Err(e) = cache.retire_marks(marks_swept, expired_until) {
+/// Deletes the journal rows the lag recovery swept ([`KelCache::retire_marks`]). A failure
+/// only logs; the rows go with the next call.
+pub(crate) fn retire_spent_marks(cache: &KelCache, marks_swept: u64) {
+    if let Err(e) = cache.retire_marks(marks_swept) {
         log::warn!("identity: could not retire the spent journal marks: {e}");
     }
-}
-
-/// The signers (`did:key`) of the bot keys whose scope expired in `(after, upto]` — the
-/// keys the key map still lists and those journaled under the cache's marks for a log the
-/// map has since dropped ([`KelCache::marked_expiring`]) — and the `scid`s of those
-/// journaled logs, for the caller to read back into the map before the re-check.
-pub(crate) fn expired_signers(
-    cache: &KelCache,
-    after: u64,
-    upto: u64,
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut signers: BTreeSet<String> = cache::global_key_map()
-        .expiring(after, upto)
-        .into_iter()
-        .map(|key| format!("did:key:{key}"))
-        .collect();
-    let mut logs = BTreeSet::new();
-    match cache.marked_expiring(after, upto) {
-        Ok(marks) => marks.into_iter().for_each(|(key, scid)| {
-            signers.insert(format!("did:key:{key}"));
-            logs.insert(scid);
-        }),
-        Err(e) => log::warn!("identity: could not read the journaled scope expiries: {e}"),
-    }
-    (signers, logs)
 }
 
 /// The re-checks after the receiver lagged (changes were missed): the links of `signers`
@@ -658,14 +615,14 @@ pub fn check_signed_entered<T: serde::Serialize>(
     )
 }
 
-/// [`check_signed_entered`] for the bulk import ([`resolver::check_signed_import_with`]): the
-/// import fetches no log, so a signer the key map does not know leaves its unanchored link
-/// `cantCheck` for the periodic re-check, not `valid`.
+/// [`check_signed_entered`] for the bulk import ([`resolver::check_signed_import_with`]):
+/// `signers` is what the import read about its file's signers before this judgement.
 pub fn check_signed_import<T: serde::Serialize>(
     expr: &Expression<T>,
+    signers: &resolver::ImportSigners,
     received_at: Option<u64>,
 ) -> CheckedLink {
-    resolver::check_signed_import_with(expr, &cache::global_key_map(), received_at, now())
+    resolver::check_signed_import_with(expr, &cache::global_key_map(), signers, received_at, now())
 }
 
 /// [`check_signed_entered`] for a link this executor signs during the call that writes it —
@@ -715,14 +672,10 @@ pub async fn read_logs_of(people: &[&str]) -> Result<(), String> {
     if people.is_empty() {
         return Ok(());
     }
-    #[cfg(test)]
-    if let Ok(resolver) = TEST_RESOLVER.try_with(Arc::clone) {
-        return resolver.read_logs(people).await;
+    match current_resolver() {
+        Some(resolver) => resolver.read_logs(people).await,
+        None => Ok(()),
     }
-    let Some(resolver) = started_resolver() else {
-        return Ok(());
-    };
-    resolver.read_logs(people).await
 }
 
 /// Fills the key map for the signers of `links` before they are checked and stored: the key
@@ -735,27 +688,32 @@ pub async fn read_logs_of(people: &[&str]) -> Result<(), String> {
 /// answer for is pending ([`cache::KeyMap::hold`]), so its link is `CantCheck`, however long
 /// the prepare took.
 pub async fn prepare_link_signers(links: &[LinkExpression]) -> cache::PendingHold {
+    match current_resolver() {
+        Some(resolver) => resolver.prepare(&signers_to_prepare(links)).await,
+        None => cache::PendingHold::none(),
+    }
+}
+
+/// The resolver that reads signers' logs: the started module's, `None` before [`init`].
+pub(crate) fn current_resolver() -> Option<Arc<Resolver>> {
     #[cfg(test)]
     if let Ok(resolver) = TEST_RESOLVER.try_with(Arc::clone) {
-        return resolver.prepare(&signers_to_prepare(links)).await;
+        return Some(resolver);
     }
-    let Some(resolver) = started_resolver() else {
-        return cache::PendingHold::none();
-    };
-    resolver.prepare(&signers_to_prepare(links)).await
+    started_resolver()
 }
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Test-only: the resolver [`prepare_link_signers`] uses inside [`with_test_resolver`],
+    /// Test-only: the resolver [`current_resolver`] answers inside [`with_test_resolver`],
     /// in place of the one [`init`] puts in [`SERVICE`]. Scoped to one test's task, so a test
     /// can drive an entry point through the prepare step on a fake store without setting the
     /// process-wide `SERVICE` (a `OnceLock`) under every other test in the binary.
     static TEST_RESOLVER: Arc<Resolver>;
 }
 
-/// Test-only: runs `fut` with `resolver` standing in for the started module's resolver in
-/// [`prepare_link_signers`].
+/// Test-only: runs `fut` with `resolver` standing in for the started module's resolver
+/// ([`current_resolver`]).
 #[cfg(test)]
 pub(crate) async fn with_test_resolver<F: std::future::Future>(
     resolver: Arc<Resolver>,
@@ -1064,70 +1022,18 @@ mod tests {
     /// Adds a second device key to `log` at the next seq; the agent's d1 stays.
     fn add_device(log: &mut TestLog, seed: u8) {
         use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        use ad4m_identity_core::{DeviceKey, KeyLife};
+        let added = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let chain = log.chain();
         let device = DeviceKey {
             id: chain.state().next_device_id(),
-            sign: bot.key(),
+            sign: added.key(),
             enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 4_000_000_000,
-            }),
+            life: KeyLife::Bot,
         };
         let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
         cosign(&mut event, "m0", &log.master).unwrap();
         log.events.push(event);
-    }
-
-    /// The tick re-checks the links of each bot key whose scope expired since the last tick:
-    /// once, and never a key without a scope or one whose scope has not expired. The marks
-    /// the cache journaled answer the same after the key map dropped the log.
-    #[tokio::test]
-    async fn the_tick_rechecks_the_bot_keys_whose_scope_expired_since_the_last_one() {
-        use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
-        let mut log = TestLog::new(64);
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[66; 32]);
-        let chain = log.chain();
-        let device = DeviceKey {
-            id: chain.state().next_device_id(),
-            sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[66; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 1_500,
-            }),
-        };
-        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
-        cosign(&mut event, "m0", &log.master).unwrap();
-        log.events.push(event);
-        let person = TestLog::new(65);
-        let cache = trusting();
-        accept_signed(&cache, &log.events).await;
-        accept_signed(&cache, &person.events).await;
-        let bot_signer = BTreeSet::from([format!("did:key:{}", bot.key())]);
-        assert!(
-            expired_signers(&cache, 0, 1_000).0.is_empty(),
-            "not expired yet"
-        );
-        assert_eq!(expired_signers(&cache, 1_000, 2_000).0, bot_signer);
-        assert!(
-            expired_signers(&cache, 2_000, 3_000).0.is_empty(),
-            "already rechecked"
-        );
-        assert_eq!(
-            expired_signers(&cache, 0, 3_000).0,
-            bot_signer,
-            "after a restart"
-        );
-        // The journaled mark still answers after the key map dropped the log, and names
-        // the log to read back.
-        cache.key_map().forget(&log.scid());
-        let (signers, logs) = expired_signers(&cache, 0, 3_000);
-        assert_eq!(signers, bot_signer, "the map forgot the log");
-        assert_eq!(logs, BTreeSet::from([log.scid()]));
     }
 
     /// After the receiver lags, the journaled marks name every key whose verdict changed —
@@ -1172,13 +1078,8 @@ mod tests {
         log.revoke_d1();
         accept_signed(&cache, &log.events).await;
         let key = log.device.key().to_string();
-        let rows_of_key = |cache: &KelCache| {
-            cache
-                .mark_rows()
-                .into_iter()
-                .filter(|r| r.1 == key && r.3.is_none())
-                .count()
-        };
+        let rows_of_key =
+            |cache: &KelCache| cache.mark_rows().into_iter().filter(|r| r.1 == key).count();
         assert_eq!(rows_of_key(&cache), 1, "one row for the revocation");
         // Evicted and read back: the load reports the revoked key again.
         for _ in 0..2 {
@@ -1192,108 +1093,28 @@ mod tests {
         );
     }
 
-    /// Change marks go once the lag sweep passed them, scope marks once the tick read their
-    /// expiry; `marked_expiring` answers exactly the due rows until then.
+    /// Marks go once the lag sweep passed them, and a later change is journaled afresh.
     #[tokio::test]
     async fn spent_marks_are_retired_and_the_rest_kept() {
-        use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
         let mut log = TestLog::new(81);
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[82; 32]);
-        let chain = log.chain();
-        let device = DeviceKey {
-            id: chain.state().next_device_id(),
-            sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[82; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 1_500,
-            }),
-        };
-        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
-        cosign(&mut event, "m0", &log.master).unwrap();
-        log.events.push(event);
         let cache = trusting();
         accept_signed(&cache, &log.events).await;
         log.revoke_d1();
         accept_signed(&cache, &log.events).await;
-        let bot_key = bot.key().to_string();
-        let scope_rows = |cache: &KelCache| {
-            cache
-                .mark_rows()
-                .into_iter()
-                .filter(|r| r.3.is_some())
-                .count()
-        };
-        assert_eq!(scope_rows(&cache), 1);
-        let changes = cache
-            .mark_rows()
-            .into_iter()
-            .filter(|r| r.3.is_none())
-            .count();
+        let changes = cache.mark_rows().len();
         assert!(changes > 0, "the revocation is journaled");
 
-        // marked_expiring answers exactly the due rows.
-        assert!(cache.marked_expiring(0, 1_499).unwrap().is_empty());
-        assert_eq!(
-            cache.marked_expiring(1_000, 2_000).unwrap(),
-            vec![(bot_key.clone(), log.scid())]
-        );
-        assert!(cache.marked_expiring(1_500, 2_000).unwrap().is_empty());
-
-        // The tick has not reached the expiry and no sweep ran: nothing goes.
-        assert_eq!(cache.retire_marks(0, 1_000).unwrap(), 0);
-        assert_eq!(cache.mark_rows().len(), changes + 1);
-        // The tick passed the expiry: the scope row goes, the change rows stay.
-        assert_eq!(cache.retire_marks(0, 1_500).unwrap(), 1);
-        assert_eq!(scope_rows(&cache), 0);
-        assert!(cache.marked_expiring(0, 3_000).unwrap().is_empty());
+        // No sweep ran: nothing goes.
+        assert_eq!(cache.retire_marks(0).unwrap(), 0);
         assert_eq!(cache.mark_rows().len(), changes);
-        // A sweep passed them: the change rows go; the journal is empty.
+        // A sweep passed them: the journal is empty.
         let (_, swept) = lag_scopes(&cache, BTreeSet::new(), 0).await;
-        retire_spent_marks(&cache, swept, 1_500);
+        retire_spent_marks(&cache, swept);
         assert!(cache.mark_rows().is_empty());
         // A later change is journaled afresh and found past the sweep's mark.
         cache.key_map().forget(&log.scid());
         cache.trusted(&log.scid()).await.unwrap();
         assert!(!cache.marked_since(swept).unwrap().is_empty());
-    }
-
-    /// A journal an earlier release wrote, with the same NULL-expiry mark many times, is
-    /// collapsed when the cache opens; the newest id of each mark stays, scope rows stay.
-    #[tokio::test]
-    async fn the_migration_collapses_duplicate_marks() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ad4m_db.sqlite");
-        {
-            let old = rusqlite::Connection::open(&path).unwrap();
-            old.execute_batch(
-                "CREATE TABLE identity_key_marks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    multikey TEXT NOT NULL,
-                    scid TEXT NOT NULL,
-                    expires INTEGER,
-                    UNIQUE (multikey, scid, expires)
-                );
-                INSERT INTO identity_key_marks (multikey, scid, expires) VALUES
-                    ('k1', 's1', NULL), ('k2', 's1', NULL), ('k1', 's1', NULL),
-                    ('k1', 's1', 900), ('k1', 's1', NULL), ('k1', 's2', NULL);",
-            )
-            .unwrap();
-        }
-        let cache = on_file(&path, vec![store_key().multikey()]);
-        let rows = cache.mark_rows();
-        let key = |r: &(i64, String, String, Option<i64>)| (r.1.clone(), r.2.clone(), r.3);
-        assert_eq!(
-            rows.iter().map(key).collect::<Vec<_>>(),
-            vec![
-                ("k2".into(), "s1".into(), None),
-                ("k1".into(), "s1".into(), Some(900)),
-                ("k1".into(), "s1".into(), None),
-                ("k1".into(), "s2".into(), None),
-            ]
-        );
-        assert_eq!(rows[2].0, 5, "the newest duplicate stays");
     }
 
     /// The anchor of a bound agent is its log's trusted seq, read from the key map with no
