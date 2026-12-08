@@ -1,6 +1,6 @@
 # Agents
 
-An **agent** is a DID with an Ed25519 key pair; the executor signs and stores data on its behalf. One **executor** hosts the **main agent**, which the **operator** owns, and **managed agents**: one per user account in multi-user mode, and one per [bot](identity/person-identity/bots/README.md). Each caller opens a **session**: it is the operator, an agent within a **grant**, the custody service, or anonymous.
+An **agent** is a DID with an Ed25519 key pair; the executor signs and stores data on its behalf. One **executor** hosts the **main agent**, which the **operator** owns, and in multi-user mode one **managed agent** per user account. Each caller opens a **session**: it is the operator, an agent within a **grant**, the custody service, or anonymous.
 
 **Why:** The agent signs every expression, not the app or the server. The code names an agent only by its DID (`AgentContext`). One executor can therefore host many agents on the same code paths.
 
@@ -34,7 +34,7 @@ An **agent** is a DID with an Ed25519 key pair; the executor signs and stores da
 |---|---|---|---|
 | Operator | `Principal::Operator` | no (acts as the main agent) | the admin credential, or a key login of the operator record's identity |
 | Main agent | `AgentContext::Main` | yes | the operator |
-| Managed agent | `AgentContext::Managed { did }` | yes | a user account (email + password), or a bot (its token) |
+| Managed agent | `AgentContext::Managed { did }` | yes | a user account (email + password) |
 | App | `Principal::Agent(..)` from a JWT | no; acts as the agent of its grant | a grant on one agent |
 | Custody service | `Principal::Custody` | no; acts as the main agent | the custody credential ([Custody channel](identity/person-identity/custody-channel.md)) |
 | Anonymous | `Principal::Anonymous` | no | nobody |

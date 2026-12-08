@@ -166,12 +166,6 @@ Each of these values has this one getter.
   results stale when the socket is lost (`ApiClient._onClose`), on `lagged` and on reconnect
   (`markAllStale`): snapshots keep the last value for display, but one-shot reads go to the
   executor until the resync delivers a result.
-  A subscription the executor ended (`subscription-ended`) is not reopened by a reconnect,
-  `lagged` or a retry: it answers no one-shot read, a new view opens a subscription of its
-  own, and the views on it get `ended` until one of them calls `resubscribe()`, which
-  subscribes once for all of them. `ApiClient` hands the event to the mirror
-  (`Mirror.subscriptionEnded`), so a `LiveSubscription` listens on the socket only for its
-  updates.
   `PerspectiveClient.modelQuery` / `querySparql` answer from a ready live handle with the
   same key (no `after` cursor). After an own write (`mirror.wrote`) they ask the executor
   until an update changes the result, because the executor sends updates 250 ms or more

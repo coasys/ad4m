@@ -7,12 +7,10 @@
 //! the only way over MCP to run an action the class declares but no
 //! `instance_*` tool models (custom actions, local-only links, …).
 //!
-//! It calls `PerspectiveInstance::execute_commands` directly, after the check of the
-//! perspective RPC methods that write (`get_logged_writable_perspective`): for a bot, its
-//! grant, and an activity entry this tool settles with the write's answer.
+//! It calls `PerspectiveInstance::execute_commands` directly, after the guard of the
+//! perspective RPC methods that write (`get_writable_perspective`).
 
 use super::{error_json, pretty, Ad4mMcpHandler};
-use crate::api::ws_handler::WsRpcError;
 use crate::perspectives::perspective_instance::{Command, Parameter};
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
@@ -30,10 +28,6 @@ pub struct ExecuteCommandsParams {
     pub expression_address: String,
     /// Optional parameters as JSON string
     pub parameters: Option<String>,
-    /// Why you make this change. Required when you are a bot: the executor refuses a bot's
-    /// write without one (`reason-required`) and keeps it in the activity log your owner reads.
-    // Declares the argument in the schema; `call_tool` reads it from the raw arguments.
-    pub reason: Option<String>,
 }
 
 impl Ad4mMcpHandler {
@@ -56,14 +50,12 @@ impl Ad4mMcpHandler {
             None => Vec::new(),
         };
 
-        let (mut perspective, agent_context, bot_write) = match self
-            .get_logged_writable_perspective(&p.perspective_id, "execute_commands")
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let executed = perspective
+        let (mut perspective, agent_context) =
+            match self.get_writable_perspective(&p.perspective_id).await {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+        match perspective
             .execute_commands(
                 commands,
                 p.expression_address.clone(),
@@ -71,15 +63,8 @@ impl Ad4mMcpHandler {
                 None,
                 &agent_context,
             )
-            .await;
-        if let Some(entry) = bot_write {
-            let failed = executed
-                .as_ref()
-                .err()
-                .map(|e| WsRpcError::internal(e.to_string()));
-            entry.finish(failed.as_ref().map_or(Ok(()), Err));
-        }
-        match executed {
+            .await
+        {
             Ok(()) => pretty(&json!({
                 "executed": true,
                 "perspective_id": p.perspective_id,

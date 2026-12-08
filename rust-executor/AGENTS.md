@@ -57,7 +57,6 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `holochain_service/` | Embedded Holochain conductor behind an actor channel; signal fan-in | `src/holochain_service/AGENTS.md` |
 | `agent/` | Agent keys/DID, signing, multi-user (managed agents by DID; a user's email is only the login name), `capabilities/` (auth tokens, capability defs) | — |
 | `identity/` | `did:scid:coasys:1` on the executor: `KelCache` (key logs on `ad4m-hash-chain`'s `SqliteChainStore` in `ad4m_db.sqlite`), the agent-language backend, the operator record and first-link rule, `ClaimService`, the `identity.*` calls (handlers in `api/identity_ws.rs`), the device inbox, the private record and the request box, the `identity-fork`, `link-ticket` and `inbox-message` events | `src/identity/AGENTS.md` |
-| `bots/` | Bots: managed agents whose key the owner's log marks as a bot's, the owner's grant (spaces, actions, pause, revoke) checked before the guard of every call a bot makes, the activity log with each write's reason, `bot.*` | `src/bots/AGENTS.md` |
 | `db.rs`, `db/` | All SQLite access (`rusqlite`): `impl Ad4mDb` in `db.rs` plus child modules in `db/`. Executor code reaches it through `db_backend::db_backend()`, never `Ad4mDb` directly. Perspective **links** are not here (they are in `perspectives/sparql_store.rs`); `db` holds handles, diffs, agent data, AI models/tasks, users, billing, notifications. | `src/db/AGENTS.md` |
 | `db_backend.rs` | `DbBackend`: the executor's database, one domain method per `Ad4mDb` method that executor code calls (`ad4m_db_methods!`), plus key-value methods for the shared records. `LocalDb` runs on SQLite; `SharedDb` (`config.db_backend == "shared"`) serves the key-value methods from the platform Worker over HTTP and every domain method from SQLite | `src/db/AGENTS.md` |
 | `metrics.rs` | Resource counters for `GET /metrics` (`api/metrics.rs`): `PerspectiveCounters` on each `PerspectiveInstance` (`metrics` field), `LanguageCallStats` on each `LanguageRuntimeHandle`, `UserCounters` per acting DID, two executor-wide gauges. Hot paths only add to atomics; a client query counts from `query_gate` until its `EvalStop` drops; link writes count in `write_link_diff`, for the caller of the RPC request (`metrics::as_caller` in `HandlerMap::dispatch`); gauges owned elsewhere (subscriptions, owners, store bytes) are read at scrape time | — |
@@ -259,9 +258,9 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   records a fork, keeps the history and fires `identity-fork`; a store answering a shorter log
   is behind (or an unverified conflict), records nothing, and the cache answers.
   `ad4m-executor init --operator <did:scid>` records the operator (`operator_record`, never
-  replaced by `init`); `identity.claimOffer` (operator only) claims with the main wallet key and
-  refuses `already-linked` / `no-operator` / `first-link` inside
-  `ClaimService::claim_for_main`. `agent.status` and `agent.get` gain `identity`; `did` stays the
+  replaced by `init`); `identity.claimOffer` claims with the wallet key of the calling agent
+  (the operator for the main agent, or a managed user) and refuses `already-linked` there, and
+  `no-operator` / `first-link` for the main agent, inside `ClaimService::claim`. `agent.status` and `agent.get` gain `identity`; `did` stays the
   device `did:key`. `identity.resolve` (`identity/resolver.rs`) answers a DID Core resolution
   result for a `did:scid:coasys:1` DID URL or a device `did:key`; a URL's `src` must name a
   public HTTPS host unless `identity.allowPrivateSrc` is set. `identity.rekey` (local only, or

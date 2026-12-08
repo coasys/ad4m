@@ -2,7 +2,7 @@
 //! put its key into the log.
 //!
 //! The holder opens an [`Offer`] (a commit of a 32-byte secret `s`, an expiry, an optional bound
-//! key or bot scope) and signs it with the current master key ([`sign_offer`], domain
+//! key) and signs it with the current master key ([`sign_offer`], domain
 //! `coasys:offer`). It hands the device an offer string that carries `s` ([`OfferString`]). The
 //! device makes a [`Claim`]: its signing key, its X25519 key, `s`, and a co-signature over
 //! [`ClaimBody`] (domain `coasys:claim`). Both sides show the [`match_code`]; the holder checks
@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use crate::domain::{signing_bytes, verify_signed, DomainError};
-use crate::event::{BotScope, Event, KeyLife, Op, BOT_ACTIONS};
+use crate::event::{Event, KeyLife, Op};
 use crate::keys::{is_ed25519_multikey, is_x25519_multikey};
 use crate::{KelChain, KeyId, KeyState};
 
@@ -95,9 +95,6 @@ pub struct Offer {
     /// A bound offer: only this signing key may claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<Multikey>,
-    /// A bot offer names the actions and expiry the holder will add.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot: Option<BotScope>,
 }
 
 /// The log position of the master key that signed an offer.
@@ -312,17 +309,7 @@ pub fn claim_view(claim: &Claim, claimed_at: u64) -> ClaimView {
     }
 }
 
-fn check_bot_scope(scope: &BotScope) -> Result<(), LinkError> {
-    if scope.can.is_empty() || scope.can.iter().any(|a| !BOT_ACTIONS.contains(&a.as_str())) {
-        return Err(malformed("a bot scope names read, write or join"));
-    }
-    if scope.expires > ad4m_hash_chain::MAX_SAFE_INTEGER {
-        return Err(malformed("bot expires is not a safe integer"));
-    }
-    Ok(())
-}
-
-/// The shape of an offer: ids and keys well formed, `bot` set exactly for a bot offer.
+/// The shape of an offer: ids and keys well formed.
 pub fn check_offer_shape(offer: &Offer) -> Result<(), LinkError> {
     if b58_exact(&offer.offer_id, OFFER_ID_LEN, ID_TEXT_MAX).is_none() {
         return Err(malformed("offerId is 16 bytes of base58btc"));
@@ -338,12 +325,7 @@ pub fn check_offer_shape(offer: &Offer) -> Result<(), LinkError> {
             return Err(malformed("deviceKey is an Ed25519 multikey"));
         }
     }
-    match (offer.kind, &offer.bot) {
-        (OfferKind::Bot, Some(scope)) => check_bot_scope(scope),
-        (OfferKind::Bot, None) => Err(malformed("a bot offer carries its bot scope")),
-        (_, Some(_)) => Err(malformed("only a bot offer carries a bot scope")),
-        (_, None) => Ok(()),
-    }
+    Ok(())
 }
 
 /// Signs `offer` at the position `by` with the current master key.
@@ -629,12 +611,11 @@ pub fn check_add(
     if key.sign != claim.device_key || key.enc != claim.enc_key || co_sig != &claim.co_sig {
         return Err(LinkError::Claim("the key is not the claimed key"));
     }
-    match (offer.offer.kind, &key.life) {
-        (OfferKind::Bot, KeyLife::Bot(scope)) if Some(scope) == offer.offer.bot.as_ref() => Ok(()),
-        (OfferKind::Bot, _) => Err(LinkError::Claim(
-            "a bot offer adds a bot key with the offer's scope",
-        )),
-        (_, KeyLife::Bot(_)) => Err(LinkError::Claim("only a bot offer adds a bot key")),
+    match (offer.offer.kind, key.life) {
+        (OfferKind::Bot, KeyLife::Standing) => Err(LinkError::Claim("a bot offer adds a bot key")),
+        (OfferKind::Device | OfferKind::Node, KeyLife::Bot) => {
+            Err(LinkError::Claim("only a bot offer adds a bot key"))
+        }
         _ => Ok(()),
     }
 }

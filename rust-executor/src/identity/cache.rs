@@ -446,27 +446,6 @@ impl KeyMap {
             .unwrap_or_default()
     }
 
-    /// The listed bot keys with a scope whose `expires` falls in `(after, upto]` (unix
-    /// seconds): the keys whose links the clock, not a new head, may have turned invalid.
-    pub fn expiring(&self, after: u64, upto: u64) -> Vec<String> {
-        let Ok(inner) = self.inner.lock() else {
-            return Vec::new();
-        };
-        inner
-            .logs
-            .values()
-            .flat_map(|log| log.state.keys.values())
-            .filter(|record| {
-                record
-                    .scopes
-                    .iter()
-                    .any(|(_, scope)| after < scope.expires && scope.expires <= upto)
-            })
-            .filter(|record| inner.keys.contains_key(&record.sign))
-            .map(|record| record.sign.clone())
-            .collect()
-    }
-
     /// Keeps the log of the local identity `scid` through the bound, from now on (an agent of
     /// this executor speaks for it). The pin outlives [`KeyMap::forget`].
     pub fn pin(&self, scid: &str) {
@@ -689,30 +668,14 @@ CREATE TABLE IF NOT EXISTS identity_fork_signers (
     theirs TEXT NOT NULL,
     PRIMARY KEY (scid, signer)
 );
--- One row per key-verdict change (`expires` NULL) and per bot scope `expires` an
--- accepted head publishes, so the re-check recovers from a change its receiver lagged
--- past and finds a scope that expires after its log left the bounded key map.
+-- One row per key-verdict change an accepted head publishes, so the re-check recovers from
+-- a change its receiver lagged past, after the log left the bounded key map too.
 CREATE TABLE IF NOT EXISTS identity_key_marks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     multikey TEXT NOT NULL,
     scid TEXT NOT NULL,
-    expires INTEGER,
-    UNIQUE (multikey, scid, expires)
+    UNIQUE (multikey, scid)
 );";
-
-/// Applied after [`META_SCHEMA`], in order, each safe to run again. A mark is one row per
-/// `(multikey, scid, expires-or-none)`: the table's own `UNIQUE` does not hold for a
-/// NULL `expires` (SQLite treats NULLs as distinct), so the first statement collapses the
-/// duplicates an earlier release wrote (keeping the newest id, the one a sweep from an
-/// older mark still finds), the unique index then makes a repeated mark a no-op, and the
-/// last index leads on `expires` for [`KelCache::marked_expiring`] and the retirement.
-const MARKS_MIGRATION: &str = "DELETE FROM identity_key_marks WHERE id NOT IN (
-    SELECT MAX(id) FROM identity_key_marks GROUP BY multikey, scid, IFNULL(expires, -1)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS identity_key_marks_once
-    ON identity_key_marks (multikey, scid, IFNULL(expires, -1));
-CREATE INDEX IF NOT EXISTS identity_key_marks_expires
-    ON identity_key_marks (expires) WHERE expires IS NOT NULL;";
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -903,7 +866,6 @@ impl KelCache {
         key_map: Arc<KeyMap>,
     ) -> Result<Self, CacheError> {
         meta.execute_batch(META_SCHEMA).map_err(storage)?;
-        meta.execute_batch(MARKS_MIGRATION).map_err(storage)?;
         Ok(KelCache {
             store,
             meta: StdMutex::new(meta),
@@ -926,8 +888,7 @@ impl KelCache {
     }
 
     /// Fires when an accepted head changes a key's verdict at the trusted seq (a revocation,
-    /// an expiry the head reaches, a key a log lists for the first time after the key map
-    /// answered "no log" for it). A receiver that lags misses changes: it re-checks everything
+    /// a key a log lists for the first time after the key map answered "no log" for it). A receiver that lags misses changes: it re-checks everything
     /// it holds then.
     pub fn subscribe(&self) -> broadcast::Receiver<VerdictChange> {
         self.changes.subscribe()
@@ -939,7 +900,6 @@ impl KelCache {
     /// from what the map held. For a log the map did not hold: each key it had answered "no
     /// log" for or was still asking about, and each device key that no longer counts.
     fn publish_trusted(&self, scid: &str, state: &KeyState, trusted: u64, confirmed: Option<u64>) {
-        let now = now();
         let had_no_log = self.key_map.no_log_keys(state, trusted);
         let Some(held) = self.key_map.publish_newer(
             scid,
@@ -958,12 +918,12 @@ impl KelCache {
             .map(|r| r.sign.clone());
         let mut changed_keys = Vec::new();
         for key in keys {
-            let verdict = key_verdict(state, trusted, &key, now);
+            let verdict = key_verdict(state, trusted, &key);
             let changed = match &held {
-                Some(h) => key_verdict(&h.state, h.trusted, &key, now) != verdict,
+                Some(h) => key_verdict(&h.state, h.trusted, &key) != verdict,
                 // A log the map did not hold (loaded after a restart, or evicted and read
                 // again): its device keys that no longer count may have stored links judged
-                // while the log was away, an expired bot scope or a revocation among them.
+                // while the log was away, a revocation among them.
                 None => {
                     had_no_log.contains(&key)
                         || (verdict != KeyVerdict::Valid && state.device_key_id_of(&key).is_some())
@@ -979,45 +939,24 @@ impl KelCache {
                 });
             }
         }
-        self.journal_marks(scid, state, trusted, &changed_keys);
+        self.journal_marks(scid, &changed_keys);
     }
 
-    /// Writes `identity_key_marks` rows for this publish: one per changed key, and one per
-    /// bot scope `expires` `state` holds at `trusted`. A change the re-check's bounded
-    /// receiver lags past is still found in the journal after the log left the bounded key
-    /// map ([`KelCache::marked_since`]), and a scope that expires while its log is away is
-    /// still re-checked ([`KelCache::marked_expiring`]). A failed write only logs: the next
-    /// publish of a later head marks the same keys again.
-    fn journal_marks(&self, scid: &str, state: &KeyState, trusted: u64, changed_keys: &[String]) {
+    /// Writes one `identity_key_marks` row per changed key of this publish. A change the
+    /// re-check's bounded receiver lags past is still found in the journal after the log left
+    /// the bounded key map ([`KelCache::marked_since`]). A failed write only logs.
+    fn journal_marks(&self, scid: &str, changed_keys: &[String]) {
         let Ok(meta) = self.meta.lock() else {
             return;
         };
         for key in changed_keys {
             if let Err(e) = meta.execute(
-                "INSERT INTO identity_key_marks (multikey, scid, expires) VALUES (?1, ?2, NULL)
+                "INSERT INTO identity_key_marks (multikey, scid) VALUES (?1, ?2)
                  ON CONFLICT DO NOTHING",
                 params![key, scid],
             ) {
                 log::warn!("identity: could not journal the change of {key} in {scid}: {e}");
                 return;
-            }
-        }
-        for record in state.keys.values() {
-            if record.added > trusted {
-                continue;
-            }
-            for (_, scope) in &record.scopes {
-                if let Err(e) = meta.execute(
-                    "INSERT INTO identity_key_marks (multikey, scid, expires) VALUES (?1, ?2, ?3)
-                     ON CONFLICT DO NOTHING",
-                    params![record.sign, scid, scope.expires as i64],
-                ) {
-                    log::warn!(
-                        "identity: could not journal a scope expiry of {} in {scid}: {e}",
-                        record.sign
-                    );
-                    return;
-                }
             }
         }
     }
@@ -1036,33 +975,27 @@ impl KelCache {
         rows.collect::<Result<_, _>>().map_err(storage)
     }
 
-    /// Retires the marks nothing reads again, after their consumers processed them. The
-    /// rule follows the two readers: [`KelCache::marked_since`] only reads ids past the
-    /// recovery's `swept` mark, so a change mark (no `expires`) at or below `swept` is
-    /// spent; [`KelCache::marked_expiring`] only reads `expires` past the tick's
-    /// `expired_until`, so a scope mark at or below it is spent (the tick keeps a failed
-    /// re-check's signers itself, and a lag sweep does not need a scope mark, which is not a
-    /// verdict change). A mark neither reader will read again is never needed: a repeated
-    /// change writes a fresh row. Returns the rows deleted.
-    pub(crate) fn retire_marks(&self, swept: u64, expired_until: u64) -> Result<usize, CacheError> {
+    /// Retires the marks nothing reads again: [`KelCache::marked_since`] only reads ids past
+    /// the lag recovery's `swept` mark, and a repeated change writes a fresh row. Returns the
+    /// rows deleted.
+    pub(crate) fn retire_marks(&self, swept: u64) -> Result<usize, CacheError> {
         let meta = self.meta.lock().map_err(storage)?;
         meta.execute(
-            "DELETE FROM identity_key_marks
-             WHERE (expires IS NULL AND id <= ?1) OR (expires IS NOT NULL AND expires <= ?2)",
-            params![swept as i64, expired_until as i64],
+            "DELETE FROM identity_key_marks WHERE id <= ?1",
+            params![swept as i64],
         )
         .map_err(storage)
     }
 
-    /// Every journal row as `(id, multikey, scid, expires)`, for tests.
+    /// Every journal row as `(id, multikey, scid)`, for tests.
     #[cfg(test)]
-    pub(crate) fn mark_rows(&self) -> Vec<(i64, String, String, Option<i64>)> {
+    pub(crate) fn mark_rows(&self) -> Vec<(i64, String, String)> {
         let meta = self.meta.lock().unwrap();
         let mut statement = meta
-            .prepare("SELECT id, multikey, scid, expires FROM identity_key_marks ORDER BY id")
+            .prepare("SELECT id, multikey, scid FROM identity_key_marks ORDER BY id")
             .unwrap();
         statement
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
@@ -1078,29 +1011,6 @@ impl KelCache {
         )
         .map(|id| id as u64)
         .map_err(storage)
-    }
-
-    /// The `(key, scid)` of bot scopes whose `expires` falls in `(after, upto]` journaled
-    /// under [`KelCache::journal_marks`] — including of logs the key map has since dropped,
-    /// which [`KeyMap::expiring`] can no longer see; the `scid` reads such a log back.
-    pub(crate) fn marked_expiring(
-        &self,
-        after: u64,
-        upto: u64,
-    ) -> Result<Vec<(String, String)>, CacheError> {
-        let meta = self.meta.lock().map_err(storage)?;
-        let mut statement = meta
-            .prepare(
-                "SELECT DISTINCT multikey, scid FROM identity_key_marks
-                 WHERE expires IS NOT NULL AND expires > ?1 AND expires <= ?2",
-            )
-            .map_err(storage)?;
-        let rows = statement
-            .query_map(params![after as i64, upto as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .map_err(storage)?;
-        rows.collect::<Result<_, _>>().map_err(storage)
     }
 
     /// Pins the local identity `scid` in the key map ([`KeyMap::pin`]) and loads its trusted
@@ -1218,8 +1128,8 @@ impl KelCache {
     }
 
     /// Reads the trusted part of every log the cache holds a head for into the key map, so the
-    /// map fires a [`VerdictChange`] for each key that no longer counts (a bot scope expired
-    /// while the executor was down, a revocation) and the signer re-check re-judges the links
+    /// map fires a [`VerdictChange`] for each key that no longer counts (a revocation) and
+    /// the signer re-check re-judges the links
     /// stored `valid` by it ([`KelCache::publish_trusted`] on a log the map did not hold).
     /// Called once, at start, once the perspectives are open. A log that fails to read is
     /// logged and skipped: its next read fires the same changes. The number of logs read.
@@ -2233,8 +2143,6 @@ pub(crate) mod tests {
         pub key: TestStoreKey,
         pub events: StdMutex<Vec<Event>>,
         pub log_calls: AtomicUsize,
-        /// `log` calls per DID asked.
-        pub log_calls_for: StdMutex<HashMap<String, usize>>,
         /// The key index's answer for every key, when set: a did:scid that need not list it.
         pub key_owner_override: StdMutex<Option<String>>,
         /// When set, the first `log` call notifies `.0`, then waits for `.1`.
@@ -2273,8 +2181,6 @@ pub(crate) mod tests {
         pub inbox_afters: StdMutex<Vec<u64>>,
         /// The claims made, with their offer id.
         pub claims: StdMutex<Vec<(String, Claim)>>,
-        /// A claim is answered as one of a bot offer, instead of a device offer.
-        pub bot_offers: AtomicBool,
         /// The state an offer reads as, by offer id, instead of `claimed`.
         pub offer_states: StdMutex<HashMap<String, String>>,
         /// The private record it holds, with the receipt it signed for it.
@@ -2294,7 +2200,6 @@ pub(crate) mod tests {
                 key: store_key(),
                 events: StdMutex::new(events),
                 log_calls: AtomicUsize::new(0),
-                log_calls_for: StdMutex::new(HashMap::new()),
                 key_owner_override: StdMutex::new(None),
                 pause_store: StdMutex::new(None),
                 stall_for: StdMutex::new(HashMap::new()),
@@ -2314,7 +2219,6 @@ pub(crate) mod tests {
                 inbox_page_limit: StdMutex::new(None),
                 inbox_afters: StdMutex::new(vec![]),
                 claims: StdMutex::new(vec![]),
-                bot_offers: AtomicBool::new(false),
                 offer_states: StdMutex::new(HashMap::new()),
                 record: StdMutex::new(None),
                 requests: StdMutex::new(vec![]),
@@ -2390,7 +2294,6 @@ pub(crate) mod tests {
                 head: self.key.sign_head(chain.id(), head.seq, &head.hash, 1),
                 note: None,
                 vouched: false,
-                pauses: vec![],
             })
         }
     }
@@ -2399,12 +2302,6 @@ pub(crate) mod tests {
     impl IdentityBackend for FakeStore {
         async fn log(&self, _did: &str, from: u64) -> Result<Option<LogPage>, IdentityError> {
             self.log_calls.fetch_add(1, Ordering::SeqCst);
-            *self
-                .log_calls_for
-                .lock()
-                .unwrap()
-                .entry(_did.to_string())
-                .or_default() += 1;
             let stalled = self.stall_for.lock().unwrap().get(_did).cloned();
             if let Some(entered) = stalled {
                 entered.notify_one();
@@ -2457,9 +2354,7 @@ pub(crate) mod tests {
                     added: 0,
                     revoked: None,
                     unlinked: None,
-                    bot: None,
-                    expires: None,
-                    paused: false,
+                    bot: false,
                     head: signed,
                 }),
                 (None, Some(record)) => Some(KeyIndexEntry {
@@ -2468,9 +2363,7 @@ pub(crate) mod tests {
                     added: record.added,
                     revoked: record.revoked,
                     unlinked: record.unlinked,
-                    bot: None,
-                    expires: record.scopes.last().map(|(_, scope)| scope.expires),
-                    paused: false,
+                    bot: record.bot,
                     head: signed,
                 }),
                 (None, None) => None,
@@ -2539,10 +2432,7 @@ pub(crate) mod tests {
             }
             Ok(ClaimReceipt {
                 state: "claimed".into(),
-                kind: match self.bot_offers.load(Ordering::SeqCst) {
-                    true => ad4m_ldk::identity::OfferKind::Bot,
-                    false => ad4m_ldk::identity::OfferKind::Device,
-                },
+                kind: ad4m_ldk::identity::OfferKind::Device,
                 expires: u64::MAX / 2,
             })
         }
@@ -3721,41 +3611,19 @@ pub(crate) mod tests {
     }
 
     /// A log the map did not hold yet (loaded after a restart, or evicted and read again)
-    /// may list a bot key whose scope already expired, or a device revoked meanwhile. The
-    /// stored links of such a key were judged before, so the publish must fire a verdict
-    /// change for it, as it does for a head that newly revokes a key.
+    /// may list a device revoked meanwhile. The stored links of such a key were judged
+    /// before, so the publish must fire a verdict change for it, as it does for a head that
+    /// newly revokes a key.
     #[tokio::test]
     async fn a_log_first_published_fires_for_its_keys_that_no_longer_count() {
         use crate::identity::verdict::KeyVerdict;
-        use ad4m_identity_core::build::add_unsigned;
-        use ad4m_identity_core::BotScope;
         let mut log = TestLog::new(76);
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
-        let chain = log.chain();
-        let device = DeviceKey {
-            id: chain.state().next_device_id(),
-            sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[77; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 1,
-            }),
-        };
-        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
-        cosign(&mut event, "m0", &log.master).unwrap();
-        log.events.push(event);
         log.revoke_d1();
 
         let cache = trusting();
         let mut changes = cache.subscribe();
         accept_signed(&cache, &log.events).await;
         let fired: Vec<VerdictChange> = std::iter::from_fn(|| changes.try_recv().ok()).collect();
-        assert!(
-            fired
-                .iter()
-                .any(|c| c.key == bot.key() && c.verdict == KeyVerdict::Expired),
-            "the expired bot key: {fired:?}"
-        );
         assert!(
             fired
                 .iter()

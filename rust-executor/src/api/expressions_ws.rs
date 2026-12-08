@@ -10,7 +10,6 @@ use crate::languages::LanguageController;
 use crate::types::*;
 
 use super::guards::Guard;
-use super::perspectives_ws::guarded_perspective;
 use super::types::*;
 use super::ws_handler::{HandlerMap, ParamExt, WsRpcError};
 
@@ -37,46 +36,6 @@ async fn read_expression(params: Value, raw: bool) -> Result<Value, WsRpcError> 
             None => Value::Null,
         },
     )
-}
-
-/// `perspective.getLinkedExpression { uuid, url }`: what `expression.get` answers for `url`,
-/// when a link of the perspective names `url` as its source or target; else 404. The read a
-/// bot has: its grant names spaces, and `expression.get` names none.
-///
-/// Only a link that counts (`proof.valid`) names an address, so a link claiming another
-/// author opens nothing. A predicate does not count: it names the relation, not content.
-/// The guard checks the perspective; the expression capability is checked here, so querying a
-/// perspective alone reads no expression.
-async fn get_linked_expression(
-    params: Value,
-    ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
-    ctx.require(&EXPRESSION_READ_CAPABILITY)
-        .map_err(WsRpcError::forbidden)?;
-    let url = params.require_str("url")?;
-    let perspective = guarded_perspective(&params).await?;
-    let named_as = [
-        LinkQuery {
-            source: Some(url.clone()),
-            ..Default::default()
-        },
-        LinkQuery {
-            target: Some(url.clone()),
-            ..Default::default()
-        },
-    ];
-    for query in &named_as {
-        let links = perspective
-            .get_links(query)
-            .await
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-        if links.iter().any(|link| link.counts()) {
-            return read_expression(params, false).await;
-        }
-    }
-    Err(WsRpcError::not_found(format!(
-        "No link of the perspective names {url}"
-    )))
 }
 
 /// Most URLs one `expression.getMany` call may name.
@@ -276,12 +235,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .read()
     .guard(read());
-    map.method::<PerspectiveLinkedExpressionRequest, Option<ExpressionRendered>>(
-        "perspective.getLinkedExpression",
-        get_linked_expression,
-    )
-    .read()
-    .guard(Guard::perspective(perspective_query_capability));
     // The caller signs the new expression as itself (`ctx.acts_as()`).
     map.method::<CreateExpressionRequest, String>("expression.create", create_expression)
         .guard(Guard::Cap(EXPRESSION_CREATE_CAPABILITY.clone()));

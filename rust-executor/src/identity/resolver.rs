@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use ad4m_identity_core::{
-    did_document, did_of, scid_of, BotScope, Event, ForkEvidence, ImportOutcome, KelChain,
+    did_document, did_of, scid_of, Event, ForkEvidence, ImportOutcome, KelChain,
 };
 use serde_json::Value;
 
@@ -73,12 +73,12 @@ const ADMISSION_FAILED_BOUND: usize = 1024;
 
 /// Whether the signing multikey `key` speaks for `did` by the cached log alone, read up to its
 /// trusted seq ([`KelCache::trusted`]: the accepted, store-signed head): the log lists it as a
-/// device key (a master signs the log, never for the person), valid at that seq by `now` (unix
-/// seconds) and without the bot mark. A key added past the trusted seq does not count yet, nor
+/// device key (a master signs the log, never for the person), valid at that seq and without the
+/// bot mark. A key added past the trusted seq does not count yet, nor
 /// does a revocation past it. `false` when the cache holds no log of `did`, no store-signed head
 /// of it, or cannot read it: a log only a foreign `src` served shows its keys but proves nothing
 /// about whose they are (spec section 11). `IdentityService::identity_of` reads it.
-pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str, now: u64) -> bool {
+pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str) -> bool {
     let Some((chain, trusted)) = trusted_log(cache, did).await else {
         return false;
     };
@@ -86,7 +86,7 @@ pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str, now: u64) ->
     let Some(id) = device_key_id(state, key) else {
         return false;
     };
-    state.bot_scope_at(&id, trusted).is_none() && state.key_valid_at_time(&id, trusted, now)
+    !state.is_bot(&id) && state.key_valid_at(&id, trusted)
 }
 
 /// The id (`d<n>`) of the device key whose signing multikey is `key`; `None` for a master key
@@ -135,8 +135,8 @@ pub async fn verify_expression<T: serde::Serialize>(
     verify_expression_at(cache, backend, expr, record, now).await
 }
 
-/// [`verify_expression`] by the clock `now` (unix seconds): the freshness window and key
-/// expiry are judged at `now`.
+/// [`verify_expression`] by the clock `now` (unix seconds): the freshness window is judged at
+/// `now`.
 pub(crate) async fn verify_expression_at<T: serde::Serialize>(
     cache: &KelCache,
     backend: Option<&dyn IdentityBackend>,
@@ -159,7 +159,7 @@ pub(crate) async fn verify_expression_at<T: serde::Serialize>(
     if !record_signature_holds(expr, key, &record)? {
         return Ok(false);
     }
-    let admits = || key_valid_at_anchor(cache, &expr.author, key, record.anchor, now);
+    let admits = || key_valid_at_anchor(cache, &expr.author, key, record.anchor);
     let mut admitted = admits().await;
     if let Some(backend) = backend {
         // Admitted or not, a log is read from the store at most once per window: a key that
@@ -229,16 +229,9 @@ fn record_signature_holds<T: serde::Serialize>(
 
 /// Whether the signing multikey `key` spoke for `did` at seq `anchor` of the cached log: the
 /// anchor is at or below the log's trusted seq ([`KelCache::trusted`]: the accepted,
-/// store-signed head), and the log lists `key` as a device key, valid at the anchor by `now` and
-/// without the bot mark there (the rule the store and the agent language apply to an agent
-/// record). A key revoked at seq N signs nothing valid anchored at or after N.
-pub async fn key_valid_at_anchor(
-    cache: &KelCache,
-    did: &str,
-    key: &str,
-    anchor: u64,
-    now: u64,
-) -> bool {
+/// store-signed head), and the log lists `key` as a device key, valid at the anchor and without
+/// the bot mark (the rule the store and the agent language apply to an agent record). A key revoked at seq N signs nothing valid anchored at or after N.
+pub async fn key_valid_at_anchor(cache: &KelCache, did: &str, key: &str, anchor: u64) -> bool {
     let Some((chain, trusted)) = trusted_log(cache, did).await else {
         return false;
     };
@@ -249,7 +242,7 @@ pub async fn key_valid_at_anchor(
     let Some(id) = device_key_id(state, key) else {
         return false;
     };
-    state.bot_scope_at(&id, anchor).is_none() && state.key_valid_at_time(&id, anchor, now)
+    !state.is_bot(&id) && state.key_valid_at(&id, anchor)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -266,12 +259,8 @@ pub enum Author {
         key_id: String,
         revoked: Option<u64>,
     },
-    /// A bot key: it sits in its owner's log with the bot mark (the scope at the trusted seq).
-    Bot {
-        owner: String,
-        key_id: String,
-        scope: BotScope,
-    },
+    /// A bot key: it sits in its owner's log with the bot mark.
+    Bot { owner: String, key_id: String },
     /// No log lists the key (a device-only identity), or the key does not parse.
     NoLog,
     /// The lookup failed. Callers that count or filter treat it as no person.
@@ -295,17 +284,17 @@ fn author_in(scid: &str, log: &TrustedLog, key: &str) -> Author {
         .get(&id)
         .and_then(|r| r.revoked)
         .filter(|r| *r <= log.trusted);
-    match state.bot_scope_at(&id, log.trusted) {
-        Some(scope) => Author::Bot {
+    if state.is_bot(&id) {
+        Author::Bot {
             owner: did_of(scid),
             key_id: id,
-            scope: scope.clone(),
-        },
-        None => Author::Person {
+        }
+    } else {
+        Author::Person {
             did: did_of(scid),
             key_id: id,
             revoked,
-        },
+        }
     }
 }
 
@@ -415,7 +404,6 @@ fn check_signed_inner<T: serde::Serialize>(
         log,
         entered_after_revoke,
         received_at,
-        now,
     });
     // A link not counted yet is admitted only on a head the store confirmed within
     // `ADMIT_FRESHNESS`, whatever its anchor: an older head may miss a revocation of its key.
@@ -889,14 +877,12 @@ pub enum SessionKeyError {
     StoreUnavailable,
 }
 
-/// [`SessionKey`] of `key` in the log `state` of `scid` at the trusted seq `trusted`, by the
-/// clock `now`. A master key is not a device key and is never listed here.
+/// [`SessionKey`] of `key` in the log `state` of `scid` at the trusted seq `trusted`. A master key is not a device key and is never listed here.
 pub fn session_key_in(
     scid: &str,
     state: &ad4m_identity_core::KeyState,
     trusted: u64,
     key: &str,
-    now: u64,
     checked_at: u64,
 ) -> Result<SessionKey, SessionKeyError> {
     let id = device_key_id(state, key).ok_or(SessionKeyError::NotListed)?;
@@ -905,8 +891,8 @@ pub fn session_key_in(
     }
     Ok(SessionKey {
         scid: scid.to_string(),
-        verdict: super::verdict::key_verdict(state, trusted, key, now),
-        bot: state.bot_scope_at(&id, trusted).is_some(),
+        verdict: super::verdict::key_verdict(state, trusted, key),
+        bot: state.is_bot(&id),
         key_id: id,
         head_seq: trusted,
         checked_at,
@@ -1455,7 +1441,6 @@ impl Resolver {
             chain.state(),
             trusted,
             key,
-            super::service::now(),
             self.cache.read_ok_at(scid).unwrap_or(0),
         )
     }
@@ -1696,12 +1681,7 @@ impl Resolver {
             }
             keys.insert(key.to_string(), scid.clone());
         }
-        // A bot key past its scope's `expires` is no longer valid, as `key_speaks_for` reads it.
-        meta.key_valid = Some(chain.state().key_valid_at_time(
-            &key_id,
-            trusted,
-            super::service::now(),
-        ));
+        meta.key_valid = Some(chain.state().key_valid_at(&key_id, trusted));
         meta.key_id = Some(key_id);
         self.answer(&chain, None, None, meta).await
     }
@@ -3041,26 +3021,6 @@ pub(crate) mod tests {
         assert!(methods(&result).is_empty());
     }
 
-    /// A bot key past its scope's `expires` resolves to its person with `coasys:keyValid:
-    /// false`, as `key_speaks_for` reads it; one still in its scope is valid.
-    #[tokio::test]
-    async fn an_expired_bot_key_resolves_as_not_valid() {
-        let mut log = TestLog::new(86);
-        let expired = add_bot_until(&mut log, 87, 1_000);
-        let live = add_bot(&mut log, 88);
-        let store = Arc::new(FakeStore::new(log.events.clone()));
-        let (resolver, _) = resolver(in_memory(vec![store.key.multikey()]), store, None);
-        for (bot, id, valid) in [(&expired, "d2", false), (&live, "d3", true)] {
-            let result = resolver
-                .resolve(&format!("did:key:{}", bot.key()), false)
-                .await;
-            let meta = &result.did_resolution_metadata;
-            assert_eq!(meta.error, None, "{result:?}");
-            assert_eq!(meta.key_id.as_deref(), Some(id));
-            assert_eq!(meta.key_valid, Some(valid), "{id}");
-        }
-    }
-
     #[tokio::test]
     async fn an_unknown_device_key_is_not_found() {
         let log = TestLog::new(1);
@@ -3215,26 +3175,17 @@ pub(crate) mod tests {
         assert!(!verifies(&cache, &with_record(&profile, &log.device, 1, 0)).await);
     }
 
-    /// Adds a bot key (`read`, never expiring) to `log` at the next seq; its secret.
-    fn add_bot(log: &mut TestLog, seed: u8) -> ed25519_dalek::SigningKey {
-        add_bot_until(log, seed, 4_000_000_000)
-    }
-
-    /// Adds a bot key (`read`, expiring at `expires`, unix seconds) to `log` at the next seq;
-    /// its secret.
-    fn add_bot_until(log: &mut TestLog, seed: u8, expires: u64) -> ed25519_dalek::SigningKey {
+    /// Adds a bot key to `log` at the next seq; its secret.
+    pub(super) fn add_bot(log: &mut TestLog, seed: u8) -> ed25519_dalek::SigningKey {
         use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
+        use ad4m_identity_core::{DeviceKey, KeyLife};
         let bot = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let chain = log.chain();
         let device = DeviceKey {
             id: chain.state().next_device_id(),
             sign: bot.key(),
             enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires,
-            }),
+            life: KeyLife::Bot,
         };
         let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
         cosign(&mut event, "m0", &log.master).unwrap();
@@ -3243,16 +3194,16 @@ pub(crate) mod tests {
     }
 
     /// At start the re-check reads every log the cache holds ([`KelCache::load_held`]), so a
-    /// bot scope that ended while the executor was down is reported, and the links stored
-    /// `valid` by it are judged again, though no link or lookup asks for its log again.
+    /// key that no longer counts is reported, and the links stored `valid` by it are judged
+    /// again, though no link or lookup asks for its log again.
     #[tokio::test]
-    async fn the_start_load_reports_bot_keys_that_expired_while_down() {
+    async fn the_start_load_reports_keys_that_no_longer_count() {
         use super::super::cache::KeyMap;
         use super::super::verdict::KeyVerdict;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ad4m_db.sqlite");
         let mut log = TestLog::new(86);
-        let bot = add_bot_until(&mut log, 87, super::super::service::now() - 10);
+        log.revoke_d1();
         let keys = vec![store_key().multikey()];
         {
             let cache =
@@ -3263,11 +3214,9 @@ pub(crate) mod tests {
         let cache = KelCache::open_with_map(&path, keys, Arc::new(KeyMap::new())).unwrap();
         let mut changes = cache.subscribe();
         assert_eq!(cache.load_held().await.unwrap(), 1);
-        let change = changes
-            .try_recv()
-            .expect("a change for the expired bot key");
-        assert_eq!(change.key, bot.key());
-        assert_eq!(change.verdict, KeyVerdict::Expired);
+        let change = changes.try_recv().expect("a change for the revoked key");
+        assert_eq!(change.key, log.device.key());
+        assert_eq!(change.verdict, KeyVerdict::Revoked);
         assert!(cache.key_map().log(&log.scid()).is_some());
     }
 
@@ -3372,11 +3321,10 @@ pub(crate) mod tests {
             .ingest(&attacker.scid(), &attacker.events)
             .await
             .unwrap();
-        let now = super::super::service::now();
         assert!(cache.chain(&attacker.scid()).await.unwrap().is_some());
         // The victim's key is d2 at seq 1 of X's log, the attacker's own d1 at seq 0.
-        assert!(!key_valid_at_anchor(&cache, &x, &victim.device.key(), 1, now).await);
-        assert!(!key_valid_at_anchor(&cache, &x, &attacker.device.key(), 0, now).await);
+        assert!(!key_valid_at_anchor(&cache, &x, &victim.device.key(), 1).await);
+        assert!(!key_valid_at_anchor(&cache, &x, &attacker.device.key(), 0).await);
 
         let rewritten = signed_profile(&x, &victim.device);
         assert!(!verifies(&cache, &with_record(&rewritten, &victim.device, 1, 1)).await);
@@ -3394,16 +3342,15 @@ pub(crate) mod tests {
         let second = ed25519_dalek::SigningKey::from_bytes(&[54; 32]);
         add_key(&mut log, &second, 54);
         cache.ingest(&log.scid(), &log.events[1..]).await.unwrap();
-        let now = super::super::service::now();
         // The second key is d2, added at seq 1; the trusted seq is 0.
         let profile = with_record(&signed_profile(&did, &second), &second, 1, 1);
-        assert!(!key_valid_at_anchor(&cache, &did, &second.key(), 1, now).await);
+        assert!(!key_valid_at_anchor(&cache, &did, &second.key(), 1).await);
         assert!(!verifies(&cache, &profile).await);
         // The key listed at the trusted seq still speaks.
-        assert!(key_valid_at_anchor(&cache, &did, &log.device.key(), 0, now).await);
+        assert!(key_valid_at_anchor(&cache, &did, &log.device.key(), 0).await);
 
         accept_signed(&cache, &log.events).await;
-        assert!(key_valid_at_anchor(&cache, &did, &second.key(), 1, now).await);
+        assert!(key_valid_at_anchor(&cache, &did, &second.key(), 1).await);
         assert!(verifies(&cache, &profile).await);
     }
 
@@ -3542,7 +3489,7 @@ pub(crate) mod tests {
             "d1 is revoked at the store's head: {result:?}"
         );
         assert_eq!(trusted_seq(&resolver.cache, &log.scid()).await, Some(1));
-        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 1, 1).await);
+        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 1).await);
     }
 
     /// The trusted seq of the cached log of `scid` ([`KelCache::trusted`]).
@@ -3579,7 +3526,7 @@ pub(crate) mod tests {
             let held = resolver.cache.chain(&log.scid()).await.unwrap();
             assert!(held.is_none(), "the src's prefix is not cached");
             assert!(
-                !key_valid_at_anchor(&resolver.cache, &did, &d1, 0, 1).await,
+                !key_valid_at_anchor(&resolver.cache, &did, &d1, 0).await,
                 "the src's prefix speaks for the person before the store answered"
             );
             release.notify_one();
@@ -3590,7 +3537,7 @@ pub(crate) mod tests {
             "d1 is revoked at the store's head"
         );
         assert_eq!(trusted_seq(&resolver.cache, &log.scid()).await, Some(1));
-        assert!(!key_valid_at_anchor(&resolver.cache, &did, &d1, 1, 1).await);
+        assert!(!key_valid_at_anchor(&resolver.cache, &did, &d1, 1).await);
     }
 
     #[tokio::test]
@@ -3621,7 +3568,7 @@ pub(crate) mod tests {
             .unwrap()
             .is_empty());
         assert!(resolver.cache.accepted_head(&log.scid()).unwrap().is_none());
-        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 0, 1).await);
+        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 0).await);
     }
 
     /// A foreign log that differs from the cache's at a seq both hold: the answer is the
@@ -3815,8 +3762,7 @@ pub(crate) mod tests {
         let log = TestLog::new(83);
         let did = did_of(&log.scid());
         let cache = cache_holding(&log).await;
-        let now = super::super::service::now();
-        assert!(!key_valid_at_anchor(&cache, &did, &log.master.key(), 0, now).await);
+        assert!(!key_valid_at_anchor(&cache, &did, &log.master.key(), 0).await);
         let by_master = signed_profile(&did, &log.master);
         assert!(!verifies(&cache, &with_record(&by_master, &log.master, 1, 0)).await);
         let by_device = signed_profile(&did, &log.device);
@@ -4375,125 +4321,19 @@ mod link_check_tests {
         );
     }
 
-    /// Adds a bot key that may do `can` until `expires` to `log` at the next seq; its secret.
-    // Lal #1671 P2: a bot's links anchor at its owner's trusted seq (the bot row names the
-    // owner; a bot is not in `identity_agents`). Without an anchor a reader judges the link
-    // at the key's add, so once the owner extends the scope past its first expiry, the bot's
-    // new links would all read `invalid:expired`.
+    /// A bot key is a device key with the mark: its agent's links anchor like any device's
+    /// and count for the person, marked `by_bot`.
     #[tokio::test]
-    async fn a_bots_links_anchor_at_its_owners_trusted_seq() {
-        use ad4m_identity_core::BotScope;
+    async fn a_bot_keys_link_counts_for_its_person_with_the_bot_mark() {
         let mut log = TestLog::new(67);
-        let bot = add_bot_key(&mut log, 68, &["read", "write"], 2_000);
-        let chain = log.chain();
-        let id = chain
-            .state()
-            .device_key_id_of(&bot.key().to_string())
-            .expect("the bot key is listed")
-            .clone();
-        let longer = BotScope {
-            can: vec!["read".into(), "write".into()],
-            expires: 4_000_000_000,
-        };
-        let extended = ad4m_identity_core::build::scope(&chain, &log.master, &id, &longer).unwrap();
-        log.events.push(extended);
+        let bot = super::tests::add_bot(&mut log, 68);
         let cache = cache_with(&log).await;
-
-        let bot_did = format!("did:key:{}", bot.key());
-        crate::bots::remember(crate::db::BotRow {
-            did: bot_did.clone(),
-            username: "anchor-bot@bots.ad4m".into(),
-            name: "anchor".into(),
-            owner: log.scid(),
-            offer_id: "offer".into(),
-            created_at: 1,
-            grant: crate::db::BotGrantRow {
-                spaces: vec![],
-                can: vec!["write".into()],
-                expires: None,
-                state: "active".into(),
-                version: 1,
-                updated_at: 1,
-            },
-        });
-        assert_eq!(
-            crate::identity::signer_identity(&bot_did),
-            Some(log.scid()),
-            "a bot signs for its owner"
-        );
-        let anchor = crate::identity::anchor_in(cache.key_map(), &bot_did, &log.scid());
-        assert_eq!(
-            anchor,
-            Some(2),
-            "the trusted seq, after the scope was extended"
-        );
-
-        let after_first_expiry = 3_000;
-        let anchored = signed_with(&bot, anchor);
-        assert_eq!(
-            check_signed_with(&anchored, cache.key_map(), None, after_first_expiry),
-            valid_for_bot(did_of(&log.scid())),
-            "counted for the owner, marked as their bot's"
-        );
-        let unanchored = signed_with(&bot, None);
-        assert_eq!(
-            check_signed_with(&unanchored, cache.key_map(), None, after_first_expiry).verdict,
-            LinkVerdict::Invalid(InvalidReason::Expired),
-            "judged at the key's add, the first scope"
-        );
-    }
-
-    fn add_bot_key(
-        log: &mut TestLog,
-        seed: u8,
-        can: &[&str],
-        expires: u64,
-    ) -> ed25519_dalek::SigningKey {
-        use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
-        let chain = log.chain();
-        let device = DeviceKey {
-            id: chain.state().next_device_id(),
-            sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: can.iter().map(|a| a.to_string()).collect(),
-                expires,
-            }),
-        };
-        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
-        cosign(&mut event, "m0", &log.master).unwrap();
-        log.events.push(event);
-        bot
-    }
-
-    /// A reader enforces the scope the owner's log gives a bot key: a link is a write, so a
-    /// key the log lets only read (or join) authors nothing, at its own seq or unanchored;
-    /// with `write` its link counts for the owner.
-    #[tokio::test]
-    async fn a_bot_key_without_write_authors_no_link_for_its_owner() {
-        let mut log = TestLog::new(72);
-        let reader = add_bot_key(&mut log, 73, &["read"], NOW + 1_000);
-        let joiner = add_bot_key(&mut log, 74, &["join"], NOW + 1_000);
-        let writer = add_bot_key(&mut log, 75, &["read", "write"], NOW + 1_000);
-        let cache = cache_with(&log).await;
-        for (bot, seq) in [(&reader, 1), (&joiner, 2)] {
-            for anchor in [Some(seq), Some(3), None] {
-                assert_eq!(
-                    check(&cache, &signed_with(bot, anchor)),
-                    CheckedLink {
-                        verdict: LinkVerdict::Invalid(InvalidReason::NotInScope),
-                        person: None,
-                        by_bot: false,
-                    },
-                    "anchor {anchor:?}"
-                );
-            }
-        }
-        for anchor in [Some(3), None] {
+        let agent = format!("did:key:{}", bot.key());
+        let anchor = crate::identity::anchor_in(cache.key_map(), &agent, &log.scid());
+        assert_eq!(anchor, Some(1), "the trusted seq");
+        for anchor in [anchor, None] {
             assert_eq!(
-                check(&cache, &signed_with(&writer, anchor)),
+                check(&cache, &signed_with(&bot, anchor)),
                 valid_for_bot(did_of(&log.scid())),
                 "anchor {anchor:?}"
             );

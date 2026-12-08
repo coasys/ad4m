@@ -8,7 +8,7 @@ An **access check** applies a session's grant to one call: a capability check pl
 
 <details><summary>How it works</summary>
 
-`HandlerMap::dispatch`: method (404) → params fit the contract (400) → for a bot's session, the [bot grant](../identity/person-identity/bots/grant.md) check → the guard's capability, for every guard but `Open` and `Operator` (403) → the guard's rule → for a `.local_only()` method, the operator on this machine only (403 `LOCAL_ONLY`) → the handler. A custody session meets its own method list instead ([Custody channel](../identity/person-identity/custody-channel.md)).
+`HandlerMap::dispatch`: method (404) → params fit the contract (400) → the guard's capability, for every guard but `Open` and `Operator` (403) → the guard's rule → for a `.local_only()` method, the operator on this machine only (403 `LOCAL_ONLY`) → the handler. A custody session meets its own method list instead ([Custody channel](../identity/person-identity/custody-channel.md)).
 
 | Guard | Rule after the capability |
 |---|---|
@@ -17,7 +17,7 @@ An **access check** applies a session's grant to one call: a capability check pl
 | `Cap(cap)` | none: any session that holds `cap`; the handler acts as `ctx.acts_as()` |
 | `CapAnyPointer(cap)` | none, but `cap` needs to match on one pointer only; the handler narrows its answer to the pointers the session may read (`perspective.all`) |
 | `Executor(cap)` | the operator or a grant on the main agent, else 403 (calls on the executor itself) |
-| `UserOrOperator(cap)` | the operator or a session on a managed agent; a grant on the main agent gets 403 (`identity.cosignIncept`, `identity.publish`, `identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`) |
+| `UserOrOperator(cap)` | the operator or a session on a managed agent; a grant on the main agent gets 403 (`identity.claimOffer`, `identity.cosignIncept`, `identity.publish`, `identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`) |
 | `UserLoginOrOperator(cap)` | the operator or a managed agent's login session; every other grant gets 403 (`identity.unlinkSelf`) |
 | `Owns { cap, id, owner }` | the resource that `id` names exists and the session's agent owns it (`guards::owns`), else 404; the operator reaches all |
 
@@ -38,15 +38,12 @@ Ownership rule (`can_access_perspective_with_did`):
 - The main agent reaches unowned perspectives and those it owns.
 - The operator skips the check.
 
-A bot's session passes two checks: its [bot grant](../identity/person-identity/bots/grant.md), at each method call, `events.watch`, event and perspective that an MCP tool takes, and then the checks of this page. A bot can call only some [MCP](../interfaces/mcp-server.md) tools, and no HTTP route.
-
 </details>
 
 <details><summary>Where in the code</summary>
 
 - [rust-executor/src/api/guards.rs](../../../rust-executor/src/api/guards.rs): `Guard`, `Owner`, `IdParam`, `owns`, `OPERATOR_ONLY`, `LOCAL_ONLY`.
-- [rust-executor/src/api/ws_handler.rs](../../../rust-executor/src/api/ws_handler.rs): `HandlerMap::dispatch`, `admit`, `admit_entry`, `admit_guarded` (the bot grant, the guard and the local-only check), `local_only`, `require_guards`, `shared_handler_map`.
-- [rust-executor/src/bots/mod.rs](../../../rust-executor/src/bots/mod.rs): `admit`, `admit_watch`, `delivery` (the checks of a bot's session).
+- [rust-executor/src/api/ws_handler.rs](../../../rust-executor/src/api/ws_handler.rs): `HandlerMap::dispatch`, `admit`, `admit_entry` (the local-only check), `local_only`, `require_guards`, `shared_handler_map`.
 - [rust-executor/src/api/perspectives_ws.rs](../../../rust-executor/src/api/perspectives_ws.rs): `get_perspective_with_access`, `guarded_perspective`, `check_credits`.
 - [rust-executor/src/helpers.rs](../../../rust-executor/src/helpers.rs): `can_access_perspective`, `can_access_perspective_with_did`.
 - [rust-executor/src/mcp/tools/mod.rs](../../../rust-executor/src/mcp/tools/mod.rs): `call_method`, `admit_method`, `get_readable_perspective`, `get_writable_perspective`, `method_error`.

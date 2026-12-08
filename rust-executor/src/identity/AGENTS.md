@@ -8,7 +8,7 @@ identity each local agent's device key speaks for, the key logs it checked, and 
 |---|---|
 | `mod.rs` | `init` (at start, after the database), `service()`, `IdentitySettings` (`identity.storeUrl`, `identity.storeKeys`, else the network seed's `identityStore`; `identity.allowPrivateSrc`), `write_agent_language_settings`, the `identity-fork` publisher; re-exports `verify_expression` |
 | `resolver.rs` | The one place that decides what a log says. `key_valid_at_anchor` and `verify_expression` (both up to the log's trusted seq, `KelCache::trusted`) (an expression by a `did:scid` author with its `proof.record`, for `LanguageController::verify_expression_proof`; the record anchors the key); `Resolver::resolve` (`identity.resolve`): DID URL parsing, sources, the up-front `src` check, the negative cache, `did:key` → person, the DID Core result. Links: `check_signed_with` (the verdict and person of a signed link from the key map, no I/O), `Resolver::author_of` / `lookup_signer` (key map, then the key index confirmed against the log), `Resolver::prepare` (fills the key map before links are stored). Sessions: `Resolver::session_key` / `cached_session_key` (`SessionKey`: a device key's verdict and bot mark in a named log at its trusted seq, the log read from the store when older than the caller allows, where only a successful read counts as fresh (a failed attempt or a store `Behind` the cached head never does); a failed admission read backs off per identity for `SESSION_READ_BACKOFF` and answers `StoreUnavailable` meanwhile; `SessionKeyError::StoreUnavailable` fails closed) |
-| `key_login.rs` | Login with a device key: `Challenges` (one use, 60 s; by `ChallengeSource`: at most 100 open per address, loopback one address, IPv6 by /64, 10 000 in all; a key session's renewal challenge from its grant's own slot, outside that pool, replaced on reissue; expired ones go on every issue), `login` (challenge, executor DID, `audience` origin against `Audiences`, signature over `signing_bytes("coasys:session", statement)`, key, role: the operator record's identity gets the operator role, else the local agent that speaks for it, else `not-known`; after the grant is minted, a fresh read bounded by `KEY_READ_TIMEOUT` checks the key and the selected agent again and ends the grant if either no longer qualifies, falling back to the cached verdict in an outage; a login dropped after the mint ends its grant (`EndUnlessAnswered`)), `renew` (the whole read — lock wait included — is bounded by `RENEW_READ_TIMEOUT`, under the SDK's call timeout and capped by what is left of the grant's validity less a small margin, so a stalled read never starves the cached-verdict fallback nor lets the session's end cancel the call before it answers; a cache that cannot read its log is an outage, not a verdict), `session_info`, `end_all_sessions`, `sign_statement` (`agent.signSessionStatement`, `.local_only()`: a key-login operator is never "on this machine", on a loopback listener too, so it and every other local-only method refuse it; every other method admits it as the operator, `agent.generate`, `agent.import`, `agent.lock`, `runtime.exportData` and `runtime.importData` included), `end_key_grants_revoked_in_cache` (the start-up pass over every key-bound grant against the cached verdict alone, run in `lib.rs` after `load_local_identities`, once the agent service is initialised and the agent loaded — its `agent_speaks` check reads the main DID and panics before — and before the API serves: ends a grant whose key the persisted log shows revoked or unlisted, even when no grant-table write of its end ever landed), `run_key_session_watch` (ends a key's grants on its `VerdictChange`, on a subscription `init` makes before the replay at start — it waits for the main agent's DID before its first pass, the subscription holding what fires meanwhile — and on the 5-minute re-check, a store read whatever the cache's age: the per-key reads run together under one deadline — the interval — least-recently-attempted first (`RecheckAttempts`, whose entries a pass drops for keys no longer live) and at once-count sized to the key count, so every key's read starts within the interval and a stalled read starves no other key; a key whose read came back not-admitting ends its grants when that verdict arrives, not at the deadline; a pass made due while one runs starts when the running pass ends, not on the next tick; beside each pass the watcher runs the bots' key sweep as its own bounded task (`recheck_bot_keys`: least-recently-attempted first on its own `RecheckAttempts`, its own interval deadline, reads-at-once sized to the bot count, and never overlapping itself — a pass that finds one still running starts none), so a stalled owner's log holds neither the pass nor the next pass; a key whose read fails or times out is judged on the cached verdict first: a cached revocation — or a trusted log that does not list the key at all — ends its grants now, while a cached valid verdict is no fresh check and the outage grace still applies; a cache holding no log of the identity at all is no verdict either, so the same grace holds it). Every path that ends or keeps a key-bound grant — the change, the re-check, the start-up pass and renewal — also ends it when the grant's agent no longer speaks for the identity (bound to another identity in `identity_agents` — a missing binding keeps the grant — or its own device key not admitted at the trusted seq: `NotListed` ends it, a cache that cannot judge — unreadable or holding no log — keeps it), as `role_for` asked at the mint) |
+| `key_login.rs` | Login with a device key: `Challenges` (one use, 60 s; by `ChallengeSource`: at most 100 open per address, loopback one address, IPv6 by /64, 10 000 in all; a key session's renewal challenge from its grant's own slot, outside that pool, replaced on reissue; expired ones go on every issue), `login` (challenge, executor DID, `audience` origin against `Audiences`, signature over `signing_bytes("coasys:session", statement)`, key, role: the operator record's identity gets the operator role, else the local agent that speaks for it, else `not-known`; after the grant is minted, a fresh read bounded by `KEY_READ_TIMEOUT` checks the key and the selected agent again and ends the grant if either no longer qualifies, falling back to the cached verdict in an outage; a login dropped after the mint ends its grant (`EndUnlessAnswered`)), `renew` (the whole read — lock wait included — is bounded by `RENEW_READ_TIMEOUT`, under the SDK's call timeout and capped by what is left of the grant's validity less a small margin, so a stalled read never starves the cached-verdict fallback nor lets the session's end cancel the call before it answers; a cache that cannot read its log is an outage, not a verdict), `session_info`, `end_all_sessions`, `sign_statement` (`agent.signSessionStatement`, `.local_only()`: a key-login operator is never "on this machine", on a loopback listener too, so it and every other local-only method refuse it; every other method admits it as the operator, `agent.generate`, `agent.import`, `agent.lock`, `runtime.exportData` and `runtime.importData` included), `end_key_grants_revoked_in_cache` (the start-up pass over every key-bound grant against the cached verdict alone, run in `lib.rs` after `load_local_identities`, once the agent service is initialised and the agent loaded — its `agent_speaks` check reads the main DID and panics before — and before the API serves: ends a grant whose key the persisted log shows revoked or unlisted, even when no grant-table write of its end ever landed), `run_key_session_watch` (ends a key's grants on its `VerdictChange`, on a subscription `init` makes before the replay at start — it waits for the main agent's DID before its first pass, the subscription holding what fires meanwhile — and on the 5-minute re-check, a store read whatever the cache's age: the per-key reads run together under one deadline — the interval — least-recently-attempted first (`RecheckAttempts`, whose entries a pass drops for keys no longer live) and at once-count sized to the key count, so every key's read starts within the interval and a stalled read starves no other key; a key whose read came back not-admitting ends its grants when that verdict arrives, not at the deadline; a pass made due while one runs starts when the running pass ends, not on the next tick; a key whose read fails or times out is judged on the cached verdict first: a cached revocation — or a trusted log that does not list the key at all — ends its grants now, while a cached valid verdict is no fresh check and the outage grace still applies; a cache holding no log of the identity at all is no verdict either, so the same grace holds it). Every path that ends or keeps a key-bound grant — the change, the re-check, the start-up pass and renewal — also ends it when the grant's agent no longer speaks for the identity (bound to another identity in `identity_agents` — a missing binding keeps the grant — or its own device key not admitted at the trusted seq: `NotListed` ends it, a cache that cannot judge — unreadable or holding no log — keeps it), as `role_for` asked at the mint) |
 | `verdict.rs` | `LinkVerdict` (`Valid`, `Invalid(reason)`, `CantCheck`, `Flagged`) and `judge`, a pure function of the signature, the anchor, the signer's log and the space order; `KeyVerdict`, `VerdictChange`, `key_verdict` |
 | `src_fetch.rs` | `SrcFetch`: the executor's reader of a foreign `src` over the did:scid host profile (`GET /v1/logs/{scid}?from=`), for `Resolver` only. `PublicOnly` (the client's DNS resolver: public addresses only), `refuse_private_host` (IP literals, `localhost`), no redirects, no proxy, HTTPS only, timeouts, body cap |
 | `backend.rs` | `IdentityBackend` (`log(did, from)`, `key_owner`, …), `IdentityError`; `AgentLanguageBackend` calls the agent language through `agent_language_for` (a JS envelope reads refusals back as `IdentityErrorCode`) |
@@ -22,13 +22,13 @@ identity each local agent's device key speaks for, the key logs it checked, and 
 | `rekey.rs` | `identity.rekey` (`.local_only()`): a new main wallet key, nothing in a log; the table of every place that holds the main agent's DID and how each moves. One re-key at a time, in its own task (a dropped caller does not stop it); owners move from every retired main key, so the next re-key repairs what an earlier one left |
 | `unlink.rs` | `identity.unlinkSelf` (`UserLoginOrOperator(agent:UPDATE)`: the operator or a user's own login, no app token): the device key unlinks itself from its identity, signed with its own wallet key (the core's `build::unlink_self`), no master key; then the key is dead here: the main agent re-keys (`rekey::rekey_main`), a managed agent's key is retired (`AgentService::retire_managed_key`) and its grants revoked, and in both cases the retired key's secret is deleted (`AgentService::destroy_retired_key` → `Wallet::destroy_secret`; the public key stays, so what it signed still verifies). Before the publish an intent is stored (`db/identity.rs` `identity_unlinks`) and the key is fenced (`agent/fence.rs`: `sign_for_context` refuses it; only the `unlink` signs through `sign_for_context_unfenced`). The device seed also derives the key's X25519 key, so the deletion destroys that too: anything sealed only to the old `did:key` cannot be opened on this executor afterwards. The deletion also removes the legacy keystore backup (`agent.json.legacy`), which holds the secret otherwise; when that fails the intent stays and the resume tries again. A sure refusal clears both only when the store said so (400, 403, key-taken, or a check before the append; `publish_classified`/`PublishFailure::refused`), the log read afresh shows no `unlink`, and this call made the intent; a refusal on top of an intent an earlier call left, a refusal whose log read fails, and every ambiguous failure (transport, 429, 5xx, a cache error after the append) keep both; a retry, startup (`load_local_identities`) and wallet unlock finish a pending intent (`resume_pending`), and a retry on a key the log shows unlinked or revoked whose secret is still here cleans it up instead of answering `key-dead`. Refused with 409 `no-identity`, `not-listed`, `key-dead` (already ended and cleaned up) or `cannot-retire-key` (a shared wallet). One at a time; the cleanup runs on its own task. `end_sessions_of`: when the cache learns that a key of an agent here was unlinked or revoked in its log (by another device, with the master key), that agent is ended the same way: grants end, the key is retired and its secret deleted (the main agent re-keys); an agent with a pending intent is left to its own cleanup. While the wallet is locked a key cannot be told live from absent, so the end is recorded as an intent and the key fenced, and the unlock's `resume_pending` finishes it (an intent whose key is no longer in the wallet is only cleaned up: grants, retired secret, intent). Reacts to the live `VerdictChange`s and to the keys found at start; on a lag, and after the held logs load, `sweep_dead_keys` checks every local agent against its own trusted log |
 | `person.rs` | the person's profile: `person_record` (the agent record under the `did:scid` and its signed request, by the device key at the trusted head), `IdentityService::publish_person_profile` |
-| `claim.rs` | `ClaimService::claim_for_main` (`already-linked`, first-link rule, claim with the main wallet key; `canKeepMaster` as the caller says, which only the custody channel may: `custody::admit` on the RPC path, the channel itself on the ticket path; a repeated claim keeps the offer's row: 409 `cancelled`, 409 `offer-conflict`), `join_status` (the main agent's claims only; `awaiting-accept`, `cancelled`), `accept_join` (`identity.acceptJoin`), `cancel_join` (`identity.cancelJoin`). `claim_for_agent` is the claim itself for any agent of this executor: `claim_for_main` runs it after its rules and its join row, `bot.createAgent` claims a bot offer with a bot's key through it (no join row, no accept) |
-| `bot_key.rs` | `IdentityService::bot_key`: a bot's key in its owner's log (`BotKey`: verdict and bot scope at the trusted seq, the log read when older than `BOT_KEY_MAX_AGE`; `BotKeyError::StoreUnavailable` fails closed), read by `bots/` on a bot's reads and events. `bot_key_now`, for a bot's writes and joins, reads the store on each call and falls back to a read under `BOT_WRITE_GRACE` old |
+| `claim.rs` | `ClaimService::claim` (any agent of this executor, with its wallet key: `already-linked`, the main agent's first-link rule; `canKeepMaster` as the caller says, which only the custody channel may: `custody::admit` on the RPC path, the channel itself on the ticket path; a repeated claim keeps the offer's row: 409 `cancelled`, 409 `offer-conflict`), `join_status` (the asking agent's claims only; `awaiting-accept`, `cancelled`), `accept_join` (`identity.acceptJoin`), `cancel_join` (`identity.cancelJoin`) |
 | `service.rs` | `IdentityService`: status (`revoked` and `unlinked` of the device key), log, resetLog, cosignIncept, publish, openOffer, offers, devices, keyOwner (`identity.keyOwner`: the store's key index for a key, `null` when no log lists it; `agent:READ` like the logs); error mapping |
 | `types.rs` | the RPC contracts (ts-rs) mirroring `ad4m_ldk::identity`'s JSON, `IdentityForkEvent`, `AgentWithIdentity`; the key session contracts (`KeyStatement`, `SignedKeyStatement`, `SessionChallenge`, `KeySessionResult`, `SessionInfo`, ...) |
 
 Rows in `db/identity.rs`, reached through `db_backend()` (`service::db`): `operator_record`, `identity_agents` (agent `did:key` → SCID),
-`identity_joins` (claims to follow; written before the store call, so a claim the store
+`identity_joins` (claims to follow, each with the agent that made it, `agent_did`, empty for the
+main agent; written before the store call, so a claim the store
 committed whose answer was lost is still followed by `joinStatus`, and a refused one reports
 the offer's state. Written once per offer: `add_join` inserts only when the offer has no row
 and answers `JoinAdded`, so a repeated claim keeps the first row's identity and decision).
@@ -141,7 +141,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   speaks for that person. The state counts at that seq: a key added past it does not speak yet, a revocation past it does not
   count yet. The readers: `key_speaks_for` (so `IdentityService::identity_of`),
   `key_valid_at_anchor` (so `verify_expression`), the `did:key` confirmation in `resolve_key`,
-  `record_agent_if_listed` / `bind_agent_if_listed` (binding a local agent to an identity; a bot key binds none) and `main_is_linked`
+  `record_agent_if_listed` / `bind_agent_if_listed` (binding a local agent to an identity) and `ClaimService::is_linked`
   (`already-linked`). Events past the trusted seq, and every event a foreign `src` served, are
   for resolution display only (`identity.resolve` shows them, `coasys:headTrusted: false`).
   `identity.status`, `identity.log` and `identity.devices` show the cached log as it is.
@@ -180,9 +180,12 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `ad4m-identity-client` as `IdentityStatus::store`) tells apps which store this executor uses and
   whether it trusts a key for it. Without a store the agent language answers every identity
   call `invalid` (`store-url`), which reaches callers as an error, never a panic.
-- Every claim for the main agent goes through `ClaimService::claim_for_main_with_r`, which runs the
-  first-link rule itself: `already-linked` while the main key is valid in its identity's log at
-  the trusted seq, `no-operator` without a record, `first-link` for another identity. One
+- Every claim goes through `ClaimService::claim_with_r`, for any agent of this executor:
+  `already-linked` while the agent's key is valid in its identity's log at the trusted seq. For
+  the main agent it runs the first-link rule itself: `no-operator` without a record,
+  `first-link` for another identity. A managed agent's claim runs no such rule and is never held;
+  `joinStatus` answers each agent its own claims only, and a second agent claiming an offer is
+  409 `offer-conflict`. `acceptJoin` and `cancelJoin` are for the main agent's claims. One
   exception (`FirstLink::FirstRun`): a `--custody-channel` executor (a desktop app, which never
   runs `init --operator`) with no record and no identity for its main agent may claim any
   offer. The claim records nothing and is held: anyone who sees the device string can deliver
@@ -206,7 +209,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   identity. Where the holder had confirmed at the store, the claimed key is listed in that
   log, and the store refuses a later claim with it (409 `key-taken`). From then on the rule
   applies as above: a claim for any other identity is `first-link`. Both the ticket path and
-  `identity.claimOffer` (a pasted link) go through `claim_for_main_with_r` and end in `joinStatus`,
+  `identity.claimOffer` (a pasted link) go through `claim_with_r` and end in `joinStatus`,
   so both get it. A claim that sets no operator record (`not-needed`) binds on `spent`
   without accept (`Binding::Claim`); a legacy row (`not-needed`) with no operator record is
   held as `awaiting`. `identity.cancelJoin` (`ClaimService::cancel_join`, same guard) cancels
@@ -233,7 +236,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   incept of any other identity, and `publish` of an incept by the main agent runs it again
   before the store commits (an incept co-signed before the record existed). Managed users are
   not bound by the record.
-- `cosignIncept` and `publish` bind the caller's agent for good, and every app holds
+- `cosignIncept`, `publish` and `claimOffer` bind the caller's agent for good, and every app holds
   `agent:SIGN` and `agent:UPDATE` by default, so their guard is `Guard::UserOrOperator`: for
   the main agent only the operator (the admin credential; the custody credential reaches them
   through `CUSTODY_METHODS`, acting as the main agent), never an
@@ -271,8 +274,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
     `coasys:agent-record` signature over `{profile, version, anchor}`, `profile` the expression without
     `proof.record` (and without `proof.valid`/`proof.invalid`), as `AgentRecord::signed_value`
     builds it; the anchor must be at or below the trusted seq (not merely the cached head);
-    the log must list the key as a device key, valid at the anchor by the clock now
-    (`key_valid_at_time`) and without the bot mark there. A profile signed before a revocation
+    the log must list the key as a device key without the bot mark, valid at the anchor. A profile signed before a revocation
     stays valid after it. A `proof.record` that does not hold (malformed, an unknown member, a
     bad signature, an anchor past the trusted seq, a key not valid there) makes the expression
     invalid. The anchor counts only through the record signature.
@@ -313,7 +315,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   listener (`service::change_listener`) spawns `main_status_after_log_change`: when the main
   agent is bound to that SCID, `publish_main_status` publishes the status if its identity
   differs from the one the last event carried (`main_identity`). The bind publishes through the
-  same helper, always. A change by time alone (a key's expiry) fires no cache change and no event.
+  same helper, always.
 - **An agent that speaks for a person publishes the person's profile** under the `did:scid`
   (`person.rs`, `identityPutAgent`), on the first binding (`record_agent_if_listed`: a claim
   spent, or `publish` of a log listing the key; main agent or managed user) and on every
@@ -366,8 +368,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   key: `valid`, as before key logs. No anchor and a log lists the key: judged as anchored at
   the seq that added the key. With an anchor: no log lists the key, `invalid`; nothing known
   or the anchor past the trusted seq, `cantCheck`; a master key, `invalid`; the key added
-  after the anchor, revoked at or before it, or unlinked at or before it, `invalid`; a bot key whose scope is past its
-  `expires` by the clock now, `invalid`. A key revoked after the anchor: `valid` only when the
+  after the anchor, revoked at or before it, or unlinked at or before it, `invalid`. A key revoked after the anchor: `valid` only when the
   link is known to have entered before the `revoke`, else `flagged`. The only order a store
   knows is its own history (`check_entered`): a link it already counted (stored `valid`)
   before the revocation was accepted. Otherwise the link is `flagged`, and stays so until
@@ -414,7 +415,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   link, and a "no log" answer holds as long: the exposure after a revocation is the length
   of that import, unless the revocation reaches the key map meanwhile, and a link counted
   in that window stays counted as below (`flagged` by the re-check only if the `revoke`
-  names a `since` at or before its receipt, or its bot scope expired). `ImportSigners`
+  names a `since` at or before its receipt). `ImportSigners`
   holds the file's signing keys (`KeyMap::hold`) for the load, so a file with more signers
   than `KEY_MAP_BOUND` keeps every log and "no log" answer it read: until the import ends
   the map takes up to `KEY_MAP_BOUND` of each plus one per signer of the file. An unanchored link
@@ -442,21 +443,17 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   nothing bounds how long a prepare's serial refreshes take. A log that lists a held key
   also stays in the map past `KEY_MAP_BOUND`.
 - **The person** is derived, never on the wire: the `did:scid` of the signer's log (a bot
-  key: its owner), only for a `valid` link. The link store keeps it beside the verdict
-  (`ad4m://ontology/person`, `ad4m://ontology/linkVerdict`) for SPARQL; `proofValid` is `true`
+  key: its owner), only for a `valid` link, with `byBot` when the log marks the key as a bot's.
+  The link store keeps both beside the verdict (`ad4m://ontology/person`,
+  `ad4m://ontology/byBot`, `ad4m://ontology/linkVerdict`) for SPARQL; `proofValid` is `true`
   exactly for `valid`. A found person stays for good; "no log" holds for 15 minutes.
   In a flow's authority checks a bot never acts as its owner: a bot-signed link counts
   under the bot's own `did:key` only (`perspectives::flow_instance::atom::flow_person`), so
-  `person` there is display, not authority. That rests on the bot mark reaching the flow:
-  the engine reads proposal and role links as `model_query` `__links` rows
-  (`model_query::links::decorated_link`, from `attach_links` and `containment`), so every
-  stored-link read selects `byBot` and `judgementVersion` beside `person` and decodes them as
-  `sparql_store::decode_proof` does (a stale judgement: no person, no mark). A new read of
-  stored links that keeps `person` must keep both.
+  `person` there is display, not authority. The engine reads proposal and role links as
+  `model_query` `__links` rows (`model_query::links::decorated_link`, from `attach_links` and
+  `containment`), so a read of stored links that keeps `person` must keep `byBot` too.
 - **The re-check** (`run_recheck`, started by `init`): on each `VerdictChange` the links of
-  that key; every 60 s the links of bot keys
-  whose scope `expires` fell since the last tick (`KeyMap::expiring` plus the journaled
-  marks, below — a log the map dropped still has its row), then the `cantCheck` links. A
+  that key; every 60 s the `cantCheck` links. A
   `flagged` link is not swept: it waits for 3.B's space order. Each is judged again and
   rewritten when
   the verdict or person changed (`PerspectiveInstance::recheck_links`), except that neither
@@ -473,25 +470,18 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   its links keep their stored verdict for now, and the scope answers failure, so
   `run_recheck` runs it again on the next tick (`failed` signers, `logged_failed`).
 - **The change journal** (`identity_key_marks` in `ad4m_db.sqlite`, written by
-  `publish_trusted`): one row per key a newly accepted head changed, one per bot scope that
-  expires, each with its log's scid. It survives a receiver lag, a restart and a key-map
+  `publish_trusted`): one row per key a newly accepted head changed, with its log's scid. It survives a receiver lag, a restart and a key-map
   eviction — the three ways the key map alone forgets a change. When the change receiver
   lags (a start-up load past the bound overflows `CHANGES_CAPACITY` while it evicts logs),
   `lag_scopes` re-checks the keys the map lists, the keys journaled since the last sweep
   (`marked_since`, their logs read back into the map first so the links are judged with
   them) and then every link stored with a person (`Recheck::Logged`), so a lost change of a
   log already evicted is still made up for — including a link stored `valid` with no person
-  whose log only arrived inside the lost window. The expiry tick likewise reads a journaled
-  log back before re-judging its bot's links (`expired_signers`, `marked_expiring`). `reset`
+  whose log only arrived inside the lost window. `reset`
   drops a log's rows with the rest of its copy. The journal stays small: a mark is one row
-  per `(key, scid, expires-or-none)` (a unique index over `IFNULL(expires, -1)`, since the
-  table's own `UNIQUE` does not hold for NULL; a repeated mark, such as a revoked key
-  reported again when its evicted log is read back, is `ON CONFLICT DO NOTHING`; the schema
-  migration collapses duplicates an earlier release wrote). `run_recheck` retires rows once
-  their reader is past them (`retire_marks`): a change mark when a lag sweep passed its id
-  (`marks_swept`), a scope mark when the tick read its `expires` (`expired_until`). With no
-  lag, change marks stay until the next sweep, at most one per key and log.
-  `marked_expiring` uses an index that leads on `expires`. Reads page by
+  per `(key, scid)` (a repeated mark, such as a revoked key reported again when its evicted log
+  is read back, is `ON CONFLICT DO NOTHING`), and `run_recheck` retires rows a lag sweep passed
+  (`retire_marks`, `marks_swept`). With no lag, marks stay until the next sweep. Reads page by
   reifier IRI (`RECHECK_BATCH` rows): a key's links are read to the last page; the
   `cantCheck` pass reads one page per tick from `recheck_cursor` and wraps at the end, so
   links that stay unresolvable do not hide the ones after them. Rewritten links go through
@@ -560,9 +550,8 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   `identityKeyOwner`, `GET /v1/keys/{multikey}`) is a hint: the named log (cache, then store;
   re-read once from the store when the cached log does not list the key up to its trusted seq)
   must list the key as a device key added at or below the trusted seq. Answer: the person's
-  document at the head with `coasys:keyId` and `coasys:keyValid` (`key_valid_at_time` at the
-  trusted seq by the clock now, as `key_speaks_for`; a revoked key, or a bot key past its scope's
-  `expires`, resolves `false`). Unknown key: `notFound`. A log that does not list it:
+  document at the head with `coasys:keyId` and `coasys:keyValid` (`key_valid_at` at the
+  trusted seq; a revoked or unlinked key resolves `false`). Unknown key: `notFound`. A log that does not list it:
   `notFound` with `coasys:keyIndexMismatch: true` and a warning in the log. A log that lists it
   only past its trusted seq (or has no store-signed head, e.g. only a foreign `src` served it):
   `notFound`, no mismatch flag. A confirmed key → SCID sits in a bounded in-memory map.
@@ -643,7 +632,7 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   so a second claim of a read finds itself `cancelled`. A cancel that fails does not stop the
   pass; the call answers the error, and the same accept again finishes it. The claim left
   uncancelled cannot be accepted beside the winner: the rule is read from the join rows
-  (`another-accepted`), so it holds after a restart. `claim_for_main_with_r` (the first-link
+  (`another-accepted`), so it holds after a restart. `claim_with_r` (the first-link
   rule) claims a ticket that passes `check_payload` (its signed offer checked against the
   identity's log, refreshed from the store). With `{enc}` (the custody service's own X25519
   key; the custody credential only, `custody::admit`, 403 otherwise; 400 for a key that is no
@@ -663,7 +652,7 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   device string: Cancel on the code screen, before or after a `link-ticket`. It cancels the
   read's token, then takes the read's `turn` (held while one round takes its tickets), so a
   round under way finishes first and the next takes nothing. Then every offer the read tried
-  to claim (noted in `Prepared::offers` before `claim_for_main_with_r` writes the row) gets
+  to claim (noted in `Prepared::offers` before `claim_with_r` writes the row) gets
   `db.cancel_join`, the rule of `identity.cancelJoin`: final, and never both a cancel and a
   bind. Answers `{state: "ended", cancelled}` (those offers; none when no ticket came), or
   `{state: "already-joined", offerId, did}` when one bound already. `ended` is local, as

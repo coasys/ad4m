@@ -43,8 +43,6 @@ pub mod web;
 pub mod ai_service;
 #[path = "web/stubs/ai_sessions.rs"]
 pub mod ai_sessions;
-#[path = "web/stubs/bots.rs"]
-pub mod bots;
 #[path = "web/stubs/config_rpc.rs"]
 pub mod config_rpc;
 #[path = "web/stubs/email_service.rs"]

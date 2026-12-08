@@ -154,19 +154,12 @@ wins over the default.
 
 `auth_status()` reports on the session every other tool uses: the token in
 your `Authorization` header, or the one `generate_jwt` / `login_email` /
-`verify_email_code` stored. `authenticated: true` means the session works
-(each tool still checks its own call, and a bot may call only some tools,
-within its bot grant); the answer also names the `principal` (`operator`,
-`app`, `user` or `custody`), the `did` you act as and your `capabilities`.
-A token that stopped working
+`verify_email_code` stored. `authenticated: true` means a tool call would
+pass; the answer also names the `principal` (`operator`, `app`, `user` or `custody`),
+the `did` you act as and your `capabilities`. A token that stopped working
 (revoked, expired, logged out) answers `authenticated: false` with the
 reason in `error`. It and the other auth tools need no authentication
 themselves.
-
-If you are a bot, give a `reason` argument with every write or join
-(`add_link`, `execute_commands`, `neighbourhood_join_from_url`). Without one
-the executor refuses the call (`reason-required`). Your owner reads the reason
-in your activity log.
 
 - **Admin credential** — if the executor was started with
   `AD4M_ADMIN_CREDENTIAL` / `--admin-credential`, send the credential as an

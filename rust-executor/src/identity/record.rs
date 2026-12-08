@@ -96,7 +96,7 @@ impl DevicePosition {
 
 impl IdentityService {
     /// `agent`'s [`DevicePosition`]: bound to an identity (`identity_agents`), its key a device
-    /// key of that log valid at the trusted seq by the clock now, without the bot mark. `None`
+    /// key of that log valid at the trusted seq, without the bot mark. `None`
     /// when the agent speaks for no one.
     pub async fn device_position(
         &self,
@@ -110,9 +110,9 @@ impl IdentityService {
             return Ok(None);
         };
         let (state, trusted) = (chain.state(), head.seq);
-        let Some(key_id) = super::resolver::device_key_id(state, &key).filter(|id| {
-            state.bot_scope_at(id, trusted).is_none() && state.key_valid_at_time(id, trusted, now())
-        }) else {
+        let Some(key_id) = super::resolver::device_key_id(state, &key)
+            .filter(|id| !state.is_bot(id) && state.key_valid_at(id, trusted))
+        else {
             return Ok(None);
         };
         Ok(Some(DevicePosition {

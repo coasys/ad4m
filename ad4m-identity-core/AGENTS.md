@@ -15,9 +15,9 @@ request box), is informative.
 | File | What |
 |---|---|
 | `src/lib.rs` | `FORMAT`, `DID_PREFIX`, `KEL_DOMAIN`, `KelChain`, `fold`, `fold_stored` (feature `stored-fold`), `fold_json`, `import`, `import_json`, `event_hash`, `derive_scid`, `commitment`, `error_code`, `did_of`, `scid_of`; re-exports of the module (`Hash`, `Proof`, `Head`, `Chain`, `ChainError`, `ChainPolicy`, `Entry`, `ForkEvidence`, `ImportOutcome`) |
-| `src/event.rs` | `Event`, `Op`, `DeviceKey`, `KeyLife`, `BotScope`, `Kind`; the strict JSON parser `Event::from_json`, and `Event::from_json_text` for text (also behind `Deserialize`; refuses a duplicate member name) |
+| `src/event.rs` | `Event`, `Op`, `DeviceKey`, `KeyLife`, `Kind`; the strict JSON parser `Event::from_json`, and `Event::from_json_text` for text (also behind `Deserialize`; refuses a duplicate member name) |
 | `src/policy.rs` | `KelPolicy` (`genesis`, `apply`), `FoldError`, `FormatError` |
-| `src/state.rs` | `KeyState`, `KeyRecord`: `key_valid_at`, `key_valid_at_time`, `bot_scope_at`, `current_master`, `key_id_of`, `device_key_id_of` (content signers: device keys only), `next_device_id`, `encryption_keys_at` |
+| `src/state.rs` | `KeyState`, `KeyRecord`: `key_valid_at`, `is_bot`, `current_master`, `key_id_of`, `device_key_id_of` (content signers: device keys only), `next_device_id`, `encryption_keys_at` |
 | `src/keys.rs` | X25519 multikeys; key-type checks; `X25519Secret`, `x25519_multikey_of`, `x25519_secret_of_ed25519` (an executor key's `enc` secret) |
 | `src/seal.rs` | the one HPKE construction (RFC 9180 base mode, X25519/HKDF-SHA256/ChaCha20-Poly1305, `base64url(enc ‖ ct)`), crate-private; used by `inbox` and `record` |
 | `src/inbox.rs` | the device inbox (spec section 17): `InboxAddress`, `pre_address`, `InboxPayload`, `InboxBody` (`OfferTicket`, `Master`), `sign_payload`, `seal`/`open`, `check_payload` → `Accept` (`ClaimOffer`, `KeepMaster`, `Stale`), `PreInboxAuth` (`sign_pre_auth`, `verify_pre_auth`), `check_sealed` (the store's shape check), the limits (`InboxBody::ttl_s`: `MASTER_TTL_S` 24 hours, `JOINED_TTL_S` 30 days) |
@@ -27,14 +27,14 @@ request box), is informative.
 | `src/domain.rs` | the signing-domain registry and labels (spec sections 7 and 16); `signing_bytes`, `verify_signed`, `check_domain`; `LINK_DOMAIN`, `AGENT_RECORD_DOMAIN`, `HEAD_DOMAIN`, `REQUEST_DOMAIN`, `SESSION_DOMAIN` (key statements: a device key's login on an executor); `HeadStatement` (what the store signs for a head; the store signs it, executors verify it) |
 | `src/pow.rs` | `Pow`, `solve`, `solve_range`, `check` (the brake's proof of work, bound to the SCID; host policy, spec section 14) |
 | `src/link.rs` | device linking: `Offer`, `SignedOffer`, `Claim`, `ClaimBody`, `ClaimView`, `OfferState`, `LinkError`; `offer_commit`, `sign_offer`/`verify_offer`, `make_claim`/`verify_claim`, `verify_claim_view` (the holder's check of the store's claim view before `add_claimed`), `check_secret`, `match_code`, `check_add` (conditions 2–5 of the store's claim check, `identity-store/AGENTS.md`), `may_keep_master` (whether the log lets a device key keep the master key: a standing key of the incept, or an `add` whose co-signature is over a claim that said `canKeepMaster`; never the record's kind), `OfferString` (offer string and link), `DeviceString` |
-| `src/build.rs` | feature `build`: `*_unsigned` builders, `signing_input`, `attach_proof`, `Signer`, `cosign`, `incept_human`, `add_claimed`, `revoke` (with an optional `since`), `unlink` and `unlink_self` (signed by the key itself), `scope`, `rotate`, `sign_domain` |
+| `src/build.rs` | feature `build`: `*_unsigned` builders, `signing_input`, `attach_proof`, `Signer`, `cosign`, `incept_human`, `add_claimed`, `revoke` (with an optional `since`), `unlink` and `unlink_self` (signed by the key itself), `rotate`, `sign_domain` |
 | `src/words.rs` | feature `words`: `generate`, `parse`, `seed`, `master_key`, `salt`, `next_commitment`, `recovery_secret`, `derive_ed25519` |
 | `src/wasm.rs` | feature `wasm`: the `KelChain` class (`fold`, `import`) and `KelHandle` (`state`, `didDocument(version?, alsoKnownAs?)`) |
 | `tests/common/mod.rs` | fixed keys, the `Log` builder, the refusal cases, the vector builders and checkers |
 
 ## Rules
 
-- **No I/O and no clock.** Callers pass `now` to `key_valid_at_time`. Randomness only in
+- **No I/O and no clock.** Randomness only in
   `words::generate` (OS source) and in the caller's RNG (`words::generate_with`, `inbox::seal`,
   `record::seal_record`). Every feature builds for `wasm32-unknown-unknown`.
 - **One seal.** Everything sealed to an X25519 key goes through `seal.rs`; its `info` is a
@@ -115,12 +115,11 @@ request box), is informative.
   with no fields is an empty struct variant (`DeviceRequestBody::SendMaster {}`).
 - The executor and the store enable `build`, never `words`: no node can make the words. Only
   the store enables `stored-fold`.
-- Only a bot scope expires. A device key's validity over time comes from the log's events, so
-  `fold` refuses `expires` on a key without `kind: "bot"` (`ExpiresWithoutBotMark`).
-- The DID document is time-free: it lists the keys `key_valid_at` gives at the seq and carries
-  a bot scope's expiry in `coasys:bot`, never as a filter. Bot keys go only in
-  `capabilityInvocation`; masters are never in the document. `deactivated` says the log has
-  ended, whatever the version.
+- A bot key is a device key with the bot mark (`kind: "bot"`, `KeyState::is_bot`). Its validity
+  is every device key's: from the log's events, never from a clock.
+- The DID document is time-free: it lists the keys `key_valid_at` gives at the seq and marks a
+  bot key with `coasys:bot`. Bot keys go only in `capabilityInvocation`; masters are never in
+  the document. `deactivated` says the log has ended, whatever the version.
 - Signed or long-lived data (log events, link anchors, agent records, expressions) carries the
   bare DID, never a DID URL with `src`. `src` belongs only where a reader needs a place to look
   (shared links, QR codes, `alsoKnownAs`).
@@ -149,7 +148,7 @@ request box), is informative.
   peer, a client or a wallet: a forged proof or a reused key would pass. Executors and
   wallets use `fold` and `import`. It sits behind the `stored-fold` feature, which only the
   identity store enables, so no other crate reaches it by accident. Every other check runs in
-  it, the canonical X25519 encoding and the bot actions of a `scope` included.
+  it, the canonical X25519 encoding included.
 - Changing an encoding, a field or a derivation changes the vectors: that is a format change
   and needs the spec updated with it.
 
