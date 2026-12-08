@@ -1,6 +1,9 @@
 // AI: not in the web executor (wasm32).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod agent_session;
+#[cfg(target_arch = "wasm32")]
+#[path = "../web/stubs/agent_session.rs"]
+pub(crate) mod agent_session;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod agent_session_tests;
@@ -22,6 +25,9 @@ pub(crate) mod hosted_status;
 pub(crate) mod ingest;
 pub mod instances;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod interpretation;
+#[cfg(target_arch = "wasm32")]
+#[path = "../web/stubs/interpretation.rs"]
 pub mod interpretation;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -843,9 +849,15 @@ pub async fn import_perspective(
     // `instance.links` is already `LinkExpression`. Decorating just to persist
     // would convert back at the store boundary. Missing status defaults to
     // Local, matching the previous decorate path (not Shared).
+    // A link in the store's own metadata vocabulary is skipped, as
+    // `SparqlStore::reload` and `import_links_file` skip it: no store keeps
+    // one, and the write path refuses it, which would fail the whole import.
     let additions: Vec<crate::types::LinkExpression> = instance
         .links
         .into_iter()
+        .filter(|link| {
+            !sparql_store::is_link_metadata(link.data.predicate.as_deref().unwrap_or(""))
+        })
         .map(|mut link| {
             if link.status.is_none() {
                 link.status = Some(LinkStatus::Local);
@@ -1036,6 +1048,45 @@ mod tests {
         assert_eq!(imported_links[0].data.source, test_link.data.source);
         assert_eq!(imported_links[0].proof.signature, test_link.proof.signature);
 
+        remove_perspective(&handle.uuid).await;
+    }
+
+    #[tokio::test]
+    async fn an_import_skips_a_link_in_the_store_metadata_vocabulary() {
+        setup();
+        let handle = PerspectiveHandle::new_from_name("Import with metadata".to_string());
+        let link = |predicate: &str| LinkExpression {
+            author: "did:test:author".to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            data: Link {
+                source: "test://source".to_string(),
+                predicate: Some(predicate.to_string()),
+                target: "test://target".to_string(),
+            },
+            proof: ExpressionProof {
+                key: "test-key".to_string(),
+                signature: "test-signature".to_string(),
+                anchor: None,
+            },
+            status: Some(LinkStatus::Local),
+        };
+        let metadata = "ad4m://system/status";
+        assert!(sparql_store::is_link_metadata(metadata));
+
+        import_perspective(SerializedPerspective {
+            handle: handle.clone(),
+            links: vec![link("test://predicate"), link(metadata)],
+        })
+        .await
+        .expect("the metadata link is skipped, not a failure");
+
+        let links = get_perspective(&handle.uuid)
+            .unwrap()
+            .get_links(&LinkQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].data.predicate.as_deref(), Some("test://predicate"));
         remove_perspective(&handle.uuid).await;
     }
 

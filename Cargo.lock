@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "ad4m"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.26"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-client"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.26"
 dependencies = [
  "ad4m-literal",
  "anyhow",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-executor"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.26"
 dependencies = [
  "ad4m-client",
  "ad4m-hash-chain",
@@ -119,8 +119,10 @@ dependencies = [
  "hyper 0.14.32",
  "include_dir",
  "itertools 0.10.5",
+ "js-sys",
  "json5",
- "jsonwebtoken",
+ "jsonwebtoken 10.4.0",
+ "jsonwebtoken 8.3.0",
  "lair_keystore_api",
  "lazy_static",
  "lettre",
@@ -187,9 +189,9 @@ dependencies = [
  "urlencoding",
  "uuid 1.24.1",
  "voice_activity_detector",
+ "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
- "wasmtimer",
  "web-time",
  "webbrowser",
  "x509-parser 0.16.0",
@@ -273,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-launcher"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.26"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -337,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-literal"
-version = "0.13.1-staging.24"
+version = "0.13.1-staging.26"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -9956,6 +9958,28 @@ dependencies = [
  "serde",
  "serde_json",
  "simple_asn1",
+]
+
+[[package]]
+name = "jsonwebtoken"
+version = "10.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eba32bfb4ffdeaca3e34431072faf01745c9b26d25504aa7a6cf5684334fc4fc"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek 2.2.0",
+ "getrandom 0.2.17",
+ "hmac 0.12.1",
+ "js-sys",
+ "p256 0.13.2",
+ "p384",
+ "rand 0.8.5",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "signature 2.2.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -20883,20 +20907,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasmtimer"
-version = "0.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c62b7f338e4397a45d054c15a2b36a93d57cccdda7be11a7d7b045d47b5e70ce"
-dependencies = [
- "futures",
- "js-sys",
- "parking_lot",
- "pin-project-lite",
- "slab",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "wast"
 version = "257.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -20989,6 +20999,30 @@ dependencies = [
  "log",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "web-executor"
+version = "0.0.0"
+dependencies = [
+ "ad4m-executor",
+ "console_error_panic_hook",
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "web-executor-link-test"
+version = "0.0.0"
+dependencies = [
+ "ad4m-executor",
+ "futures",
+ "jsonwebtoken 10.4.0",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
 ]
 
 [[package]]

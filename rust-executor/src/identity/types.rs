@@ -118,6 +118,32 @@ pub struct LogParams {
     pub fresh: Option<bool>,
 }
 
+/// `identity.keyOwner` params.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyOwnerParams {
+    /// An Ed25519 multikey (`z6Mk…`): a device key or a master key.
+    pub key: String,
+}
+
+/// `identity.keyOwner`: the identity whose log lists a key, by the store's key index. A hint
+/// only: a caller reads the named log and checks the key there.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyOwner {
+    /// The owner's `did:scid:coasys:1:…`.
+    pub did: String,
+    /// The key's id in that log (`m0`, `d3`).
+    pub key_id: String,
+    /// The seq of the event that added it.
+    #[ts(type = "number")]
+    pub added: u64,
+    /// The seq of the revoke that ended it, the rotate that replaced it (a master key), or the
+    /// event that ended the log. `None` for a key that was only unlinked.
+    #[ts(type = "number | null")]
+    pub revoked: Option<u64>,
+}
+
 /// `identity.resetLog` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -683,6 +709,43 @@ pub struct RecordStored {
     /// the one sent.
     pub sig: String,
     pub receipt: RecordReceipt,
+}
+
+/// `identity.signHolderFact` params: the index of the master key this device keeps (without it
+/// the device keeps none), and the fact's counter.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SignHolderFactParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub master_index: Option<u32>,
+    /// Higher than the `n` of every earlier fact of this device: a reader refuses a lower one
+    /// than it has seen. The caller, which reads the record, picks it.
+    #[ts(type = "number")]
+    pub n: u64,
+}
+
+/// `identity.signHolderFact`: this device's word on whether it keeps the master key, for its
+/// entry of the private record (`ad4m_identity_core::record::HolderFact`, domain
+/// `coasys:holder-fact`). Signed for the custody channel only, by the device key alone: a fact
+/// that names a master counts in the record once the app that keeps that master adds
+/// `masterSig`, its signature over the same bytes (the executor has no master key).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HolderFact {
+    pub scid: String,
+    /// This device's key id in the log (`d3`).
+    pub key_id: String,
+    pub holds_master: bool,
+    /// The index of the master key kept; absent when `holdsMaster` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub master_index: Option<u32>,
+    /// The counter of this device's facts, as the caller passed it.
+    #[ts(type = "number")]
+    pub n: u64,
+    /// The device key's signature, base58btc (`z…`).
+    pub sig: String,
 }
 
 /// `identity.unwrapRecordKey` params: this executor's entry of a record's `wrapped`.

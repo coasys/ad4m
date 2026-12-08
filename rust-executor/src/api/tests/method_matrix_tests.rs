@@ -709,6 +709,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "offer": "coasys:offer:1:x" }),
     ),
     ("identity.joinStatus", || json!({ "offerId": "o" })),
+    ("identity.keyOwner", || json!({ "key": "z6Mk" })),
     ("identity.acceptJoin", || json!({ "offerId": "o" })),
     ("identity.cancelJoin", || json!({ "offerId": "o" })),
     ("identity.endPrepared", || json!({ "device": "d" })),
@@ -727,6 +728,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("identity.deleteRequest", || json!({ "id": "r" })),
     ("identity.unwrapRecordKey", || json!({ "wrapped": "w" })),
+    (
+        "identity.signHolderFact",
+        || json!({ "masterIndex": 0, "n": 1 }),
+    ),
     // Key sessions.
     (
         "user.loginWithKey",
@@ -1233,6 +1238,7 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "identity.inboxSealed",
             "identity.prepareDevice",
             "identity.rekey",
+            "identity.signHolderFact",
             "identity.unwrapRecordKey",
             "runtime.quit",
             "runtime.restart",
@@ -1505,6 +1511,7 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "identity.prepareDevice",
             "identity.rekey",
             "identity.resetLog",
+            "identity.signHolderFact",
             "identity.unwrapRecordKey",
             "runtime.config",
             "runtime.grantNotification",
