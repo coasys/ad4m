@@ -358,6 +358,11 @@ impl Ad4mDb {
                 .as_str()
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("unyt_settlement {} without tx_json in import", id))?;
+            // The poll parses tx_json as JSON and ignores a row that fails; reject it here,
+            // before the commit, so the obligation is not silently dropped.
+            serde_json::from_str::<serde_json::Value>(tx_json).map_err(|e| {
+                anyhow::anyhow!("unyt_settlement {} has invalid tx_json in import: {}", id, e)
+            })?;
             let network_id = row["network_id"]
                 .as_str()
                 .filter(|v| !v.is_empty())
@@ -823,6 +828,26 @@ mod tests {
             assert_eq!(settlement(&target, "net:local").status, "pending");
             assert_eq!(request_status(&target, "uhCkkR"), "completed");
         }
+    }
+
+    /// A pending row with non-empty but invalid tx_json fails the import and rolls back.
+    #[test]
+    fn an_import_with_invalid_tx_json_rolls_back() {
+        let db = db();
+        db.add_user("payer@t", "did:key:payer", "hash").unwrap();
+        db.set_user_credits("payer@t", 7.0).unwrap();
+        db.create_payment_request("did:key:payer", "4", "uhCkkZ").unwrap();
+        db.record_unyt_settlement("net:keep", "net", "{}").unwrap();
+
+        let snapshot = serde_json::json!({
+            "users": [{"username": "payer@t", "did": "did:key:payer", "password_hash": "x", "remaining_credits": 99.0}],
+            "unyt_settlements": [{"id": "net:bad", "status": "pending", "tx_json": "{", "network_id": "net"}],
+            "payment_requests": [],
+        });
+        assert!(db.import_from_json(snapshot, None).is_err());
+        assert_eq!(db.get_user_credits("payer@t").unwrap(), 7.0);
+        assert_eq!(settlement(&db, "net:keep").status, "pending");
+        assert_eq!(request_status(&db, "uhCkkZ"), "pending");
     }
 
     /// A tracked payment credits the user that holds the payer's DID at settle time, in
