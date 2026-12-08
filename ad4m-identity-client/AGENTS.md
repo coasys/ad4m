@@ -60,7 +60,8 @@ master key for the person.
     A `create`'s receipt also carries the words' recovery key, attested by master #0
     (`recovery`). The `create` pushes its intent before its store and settles it right after,
     before it keeps or publishes the incept (`create::install`): a vault that cannot keep the
-    note publishes nothing, and a failed store takes the intent out. A vault that cannot read
+    note publishes nothing, and after a failed store it tries to take the intent out (an intent
+    left when that also fails is only an intent: it proves no store and makes no mark). A vault that cannot read
     the epoch gives the intent epoch 0, so its receipt takes out no release written over it.
     When the first record write, or a step before it, fails, or `resume` finished the publish,
     the repair or `complete_pending_mark` installs it with a master-signed write, so the words open the record it makes. The key is
