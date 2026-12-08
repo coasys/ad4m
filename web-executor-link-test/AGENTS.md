@@ -11,7 +11,10 @@ wasm32-unknown-unknown`, which also gives the Wasm size.
   runs them): SQLite and Oxigraph open in memory, the handler map serves only `agent.*` and
   `perspective.*`, Prolog reads answer empty matches, `rt::fs` keeps files in memory, `rt::JoinSet` reaps and aborts its tasks, the
   timers (`rt::time`) keep firing after many cancelled sleeps, links get the verdict their
-  signature earns (`verdict.rs`, through `boot` and `dispatch`). The executor's own `--lib` tests do
+  signature earns (`verdict.rs`, through `boot` and `dispatch`), and a `cantCheck` link
+  counts and stays marked under the web executor's interim policy (`cant_check_counts.rs`:
+  modelQuery, a `proofValid "true"` SPARQL filter, a `links` row's `verdict`,
+  `perspective.subscribe`). The executor's own `--lib` tests do
   not build for wasm32 (its ring-2 test modules use native-only helpers), so tests that need
   the real crate on wasm32 go here.
 - Native: `#![cfg(target_arch = "wasm32")]` and a wasm32-only dependency, so it is an empty

@@ -14,7 +14,7 @@ A **SPARQL query** (`perspective.querySparql`) runs a caller's read-only SPARQL 
 4. `query_arbitrary` returns the executor's own JSON shape, not the W3C SPARQL JSON results format: `SELECT` rows as an array of JSON objects keyed by variable name, `ASK` as a boolean, and graph results as subject/predicate/object rows. Unlike the internal `query`, it does not re-encode `?target` / `?t` bindings as `literal:` strings.
 5. Two custom functions are registered: `<ad4m://fn/parse_literal>(?x)` decodes a `literal:` value, `<ad4m://fn/strip_html>(?x)` removes HTML tags.
 
-Read a link with its metadata. SPARQL also returns links that are not `valid` ([Link verdicts](../links/verdicts.md)); to read only `valid` links, add `?r <ad4m://ontology/proofValid> "true"` to the pattern.
+Read a link with its metadata. SPARQL also returns links that are not `valid` ([Link verdicts](../links/verdicts.md)); to read only counted links, add `?r <ad4m://ontology/proofValid> "true"` to the pattern — on the web executor that admits `cantCheck` links too, whose `linkVerdict` tells them apart.
 
 ```sparql
 SELECT ?s ?p ?o ?author WHERE {
