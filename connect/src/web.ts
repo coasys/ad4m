@@ -911,7 +911,11 @@ export class Ad4mConnectElement extends LitElement {
                   <adam-status
                     .status=${this.adamStatus}
                     .refreshing=${this.adamStatusRefreshing}
+                    .recovery=${true}
+                    .copyState=${this.adamCopyState}
                     @refresh=${this.refreshAdamStatus}
+                    @copy=${this.copyAdamDiagnostics}
+                    @takeover=${() => this.core.takeoverBrowserTab()}
                   ></adam-status>
                 ` : ''}
               </div>

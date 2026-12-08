@@ -7,14 +7,19 @@ import type { BrowserStatus } from "../../browserExecutor";
  * The "ADAM status" panel of the Connect dialog, for browser mode: what the in-tab
  * executor is doing — while it boots, while it asks to unlock, and in the Status tab of
  * a connected session. `status` is a snapshot; `refresh` asks the parent for a new one.
- * The actions that act on the executor (take over, copy diagnostics) are the dialog's
- * Advanced tab, not this panel's.
+ * The actions that act on the executor (take over, copy diagnostics) are the connected
+ * dialog's Advanced tab; before a connection there is no Advanced tab, so the boot
+ * surface sets `recovery` and this panel offers them itself.
  */
 @customElement("adam-status")
 export class AdamStatus extends LitElement {
   @property({ attribute: false }) status: BrowserStatus | null = null;
   /** A `refresh` is being answered. */
   @property({ type: Boolean }) refreshing = false;
+  /** Offer take-over and copy diagnostics here (the boot/unlock/error surface). */
+  @property({ type: Boolean }) recovery = false;
+  /** Copy feedback the parent reports: 'idle' | 'busy' | 'copied' | 'failed'. */
+  @property({ type: String }) copyState: "idle" | "busy" | "copied" | "failed" = "idle";
 
   static styles = [
     sharedStyles,
@@ -135,6 +140,14 @@ export class AdamStatus extends LitElement {
 
   private refresh() {
     this.dispatchEvent(new CustomEvent("refresh", { bubbles: true, composed: true }));
+  }
+
+  private copy() {
+    this.dispatchEvent(new CustomEvent("copy", { bubbles: true, composed: true }));
+  }
+
+  private takeover() {
+    this.dispatchEvent(new CustomEvent("takeover", { bubbles: true, composed: true }));
   }
 
   private leaderBuild(): string {
@@ -262,9 +275,22 @@ export class AdamStatus extends LitElement {
         </div>
 
         <div class="actions">
+          ${this.recovery && s && !s.leader ? html`
+            <button class="secondary" type="button" data-testid="adam-takeover" @click=${this.takeover}>
+              Run ADAM in this tab
+            </button>
+          ` : ""}
           <button class="secondary" type="button" ?disabled=${this.refreshing} @click=${this.refresh}>
             ${this.refreshing ? "…" : "Refresh"}
           </button>
+          ${this.recovery ? html`
+            <button class="secondary" type="button" data-testid="adam-copy" ?disabled=${this.copyState === "busy"} @click=${this.copy}>
+              ${this.copyState === "busy" ? "Copying…"
+                : this.copyState === "copied" ? "Copied"
+                : this.copyState === "failed" ? "Copy failed"
+                : "Copy diagnostics"}
+            </button>
+          ` : ""}
         </div>
       </div>
     `;

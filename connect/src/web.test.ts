@@ -130,6 +130,30 @@ describe('<ad4m-connect> run in this browser', () => {
     expect(ui.currentView).toBe('browser-agent');
     expect(ui.browserError).toMatch(/could not load worker\.js/);
   });
+
+  it('a follower before authentication can take over a frozen leader and copy diagnostics', async () => {
+    const { core } = lockedAfterReload();
+    vi.spyOn(core, 'browserStatus').mockResolvedValue({
+      mode: 'browser', leader: false, leaderInfo: { id: 'l', unresponsive: true },
+    } as any);
+    const takeover = vi.spyOn(core, 'takeoverBrowserTab').mockImplementation(() => {});
+    element = Ad4mConnectUI(core);
+    const ui = element as any;
+    await vi.waitFor(() => expect(core.connectInBrowser).toHaveBeenCalled());
+    expect(core.authState).not.toBe('authenticated');
+    ui.modalOpen = true;
+    await ui.refreshAdamStatus();
+    await element.updateComplete;
+
+    const panel = element.renderRoot.querySelector('adam-status') as any;
+    expect(panel).toBeTruthy();
+    await panel.updateComplete;
+    const btn = panel.renderRoot.querySelector('[data-testid="adam-takeover"]') as HTMLButtonElement;
+    expect(btn).toBeTruthy();
+    expect(panel.renderRoot.querySelector('[data-testid="adam-copy"]')).toBeTruthy();
+    btn.click();
+    expect(takeover).toHaveBeenCalledOnce();
+  });
 });
 
 describe('<ad4m-connect> the connected dialog', () => {
