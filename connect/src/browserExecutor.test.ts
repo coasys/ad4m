@@ -668,6 +668,47 @@ describe('Run ADAM in this browser', () => {
       expect(opts.config.iceServers).toEqual(APP_SERVERS);
     });
 
+    it('a stored value with malformed entries boots with the valid ones, or the app\'s list', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      localStorage.setItem('ad4m-ice-servers', JSON.stringify([null, {}, { urls: 'stun:a.example:3478' }, { urls: [] }]));
+      let core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      expect((startTabExecutor.mock.calls[0] as any[])[0].config.iceServers).toEqual([{ urls: ['stun:a.example:3478'] }]);
+      expect(warn).toHaveBeenCalled();
+
+      startTabExecutor.mockClear();
+      localStorage.setItem('ad4m-ice-servers', '[null, {"username":"u"}]');
+      core = new Ad4mConnect(options({ config: { iceServers: APP_SERVERS } }));
+      await core.connectInBrowser();
+      expect((startTabExecutor.mock.calls[0] as any[])[0].config.iceServers).toEqual(APP_SERVERS);
+      warn.mockRestore();
+    });
+
+    it('writeIceServers refuses malformed entries and stores nothing', () => {
+      expect(() => writeIceServers([{}])).toThrow(/Entry 0/);
+      expect(() => writeIceServers([null] as any)).toThrow();
+      expect(localStorage.getItem('ad4m-ice-servers')).toBeNull();
+      writeIceServers([{ urls: 'turn:t.example:3478', username: 'u' }]);
+      expect(readIceServers()).toEqual([{ urls: ['turn:t.example:3478'], username: 'u' }]);
+    });
+
+    it('refuses a non-string secret on save, drops it on read, and logs no raw values', () => {
+      expect(() => writeIceServers([{ urls: 'turn:r.example:3478', secret: 123 }])).toThrow(/Entry 0/);
+      expect(localStorage.getItem('ad4m-ice-servers')).toBeNull();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      localStorage.setItem('ad4m-ice-servers', JSON.stringify([
+        { urls: 'turn:r.example:3478', secret: 123 },
+        { urls: 'turn:hunter2@r.example:99999', username: 'bob' },
+        { urls: 'stun:ok.example:3478' },
+      ]));
+      expect(readIceServers()).toEqual([{ urls: ['stun:ok.example:3478'] }]);
+      const logged = JSON.stringify(warn.mock.calls);
+      expect(logged).toMatch(/server 0/);
+      expect(logged).not.toMatch(/hunter2|bob|r\.example/);
+      warn.mockRestore();
+    });
+
     it('clearIceServers reverts the next boot to the app\'s list', async () => {
       writeIceServers(SETTING_SERVERS);
       expect(readIceServers()).toEqual(SETTING_SERVERS);

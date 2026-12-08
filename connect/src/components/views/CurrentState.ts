@@ -1,4 +1,5 @@
 import { LitElement, html, css, nothing } from "lit";
+import { validateIceServers } from "../../iceServers";
 import { customElement, property, state } from "lit/decorators.js";
 import { sharedStyles } from "../../styles/shared-styles";
 import { Ad4mLogo, BrowserIcon, CrossIcon, LocalIcon, RemoteIcon } from "../icons";
@@ -427,13 +428,14 @@ export class CurrentState extends LitElement {
       this.iceServersError = `Invalid JSON: ${e instanceof Error ? e.message : e}`;
       return;
     }
-    if (!Array.isArray(servers)) {
-      this.iceServersError = "ICE servers must be a JSON array";
+    const v = validateIceServers(servers);
+    if (v.error !== null) {
+      this.iceServersError = v.error;
       return;
     }
     this.iceServersError = "";
     this.dispatchEvent(new CustomEvent("save-ice-servers", {
-      detail: servers, bubbles: true, composed: true,
+      detail: v.servers, bubbles: true, composed: true,
     }));
   }
 

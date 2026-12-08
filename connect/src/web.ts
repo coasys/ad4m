@@ -763,6 +763,7 @@ export class Ad4mConnectElement extends LitElement {
           .progress=${this.browserProgress}
           @create-agent=${(e: CustomEvent) => this.browserPassphrase(true, e.detail.passphrase)}
           @unlock-agent=${(e: CustomEvent) => this.browserPassphrase(false, e.detail.passphrase)}
+          @reset-ice-servers=${this.resetIceServers}
         ></browser-agent>
       `;
     }
