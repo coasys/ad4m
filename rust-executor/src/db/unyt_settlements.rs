@@ -636,6 +636,99 @@ mod tests {
     }
 
 
+    /// The poll's path over a tracked request, as `process_incoming_payment` /
+    /// `process_settlement` take it: a completed request closes the settlement without a
+    /// credit, a pending one settles for the payer's DID.
+    fn poll_tracked(db: &Ad4mDb, hash: &str, did: &str, amount: f64) {
+        for row in db.due_unyt_settlements("net", 10).unwrap() {
+            let req = db.get_payment_request_by_hash(hash).unwrap().unwrap();
+            if req.status == "completed" {
+                db.mark_unyt_settlement_settled(&row.id).unwrap();
+            } else {
+                db.settle_incoming_payment_for_did(&row.id, did, amount, Some(hash))
+                    .unwrap();
+            }
+        }
+    }
+
+    fn request_status(db: &Ad4mDb, hash: &str) -> String {
+        db.get_payment_request_by_hash(hash).unwrap().unwrap().status
+    }
+
+    /// A full rollback restores the tracked request with the balance and the ledger: the
+    /// target completed R / settled S at B+x, the snapshot has R and S pending at B. The
+    /// poll after the restore credits x exactly once and ends R completed, S settled.
+    #[test]
+    fn restoring_a_pending_tracked_request_over_a_completed_one_credits_once() {
+        const B: f64 = 10.0;
+        const X: f64 = 4.0;
+        let setup = |db: &Ad4mDb| {
+            db.add_user("payer@t", "did:key:payer", "hash").unwrap();
+            db.set_user_credits("payer@t", B).unwrap();
+            db.create_payment_request("did:key:payer", "4", "uhCkkR")
+                .unwrap();
+            db.record_unyt_settlement("net:uhCkkR", "net", "{}").unwrap();
+        };
+        let old = db();
+        setup(&old);
+        let snapshot = old.export_all_to_json().unwrap();
+
+        let target = db();
+        setup(&target);
+        poll_tracked(&target, "uhCkkR", "did:key:payer", X);
+        assert_eq!(target.get_user_credits("payer@t").unwrap(), B + X);
+        assert_eq!(request_status(&target, "uhCkkR"), "completed");
+        assert_eq!(settlement(&target, "net:uhCkkR").status, "settled");
+
+        target.import_from_json(snapshot, None).unwrap();
+        assert_eq!(target.get_user_credits("payer@t").unwrap(), B);
+        assert_eq!(request_status(&target, "uhCkkR"), "pending");
+        assert_eq!(settlement(&target, "net:uhCkkR").status, "pending");
+
+        poll_tracked(&target, "uhCkkR", "did:key:payer", X);
+        poll_tracked(&target, "uhCkkR", "did:key:payer", X);
+        assert_eq!(target.get_user_credits("payer@t").unwrap(), B + X);
+        assert_eq!(request_status(&target, "uhCkkR"), "completed");
+        assert_eq!(settlement(&target, "net:uhCkkR").status, "settled");
+    }
+
+    /// A bad user row fails the restore and rolls back balances, settlements and requests.
+    #[test]
+    fn a_bad_user_row_rolls_back_the_whole_billing_restore() {
+        let target = db();
+        target.add_user("payer@t", "did:key:payer", "hash").unwrap();
+        target.set_user_credits("payer@t", 7.0).unwrap();
+        target
+            .create_payment_request("did:key:payer", "4", "uhCkkR")
+            .unwrap();
+        target.record_unyt_settlement("net:uhCkkR", "net", "{}").unwrap();
+        target
+            .settle_incoming_payment_for_did("net:uhCkkR", "did:key:payer", 4.0, Some("uhCkkR"))
+            .unwrap();
+        target.record_unyt_settlement("net:local", "net", "{}").unwrap();
+
+        for bad_user in [
+            serde_json::json!({"did": "did:key:x", "remaining_credits": 1.0}),
+            serde_json::json!("not a user"),
+        ] {
+            let snapshot = serde_json::json!({
+                "users": [
+                    {"username": "payer@t", "did": "did:key:payer", "password_hash": "x", "remaining_credits": 1.0},
+                    bad_user,
+                ],
+                "unyt_settlements": [{"id": "net:uhCkkR", "status": "pending", "tx_json": "{}", "network_id": "net"}],
+                "payment_requests": [{"agent_did": "did:key:payer", "amount_hot": "4",
+                                      "proposal_action_hash": "uhCkkR", "status": "pending",
+                                      "created_at": "2026-01-01 00:00:00"}],
+            });
+            assert!(target.import_from_json(snapshot, None).is_err());
+            assert_eq!(target.get_user_credits("payer@t").unwrap(), 11.0);
+            assert_eq!(settlement(&target, "net:uhCkkR").status, "settled");
+            assert_eq!(settlement(&target, "net:local").status, "pending");
+            assert_eq!(request_status(&target, "uhCkkR"), "completed");
+        }
+    }
+
     /// A tracked payment credits the user that holds the payer's DID at settle time, in
     /// the settle transaction: a username moved to another DID gets nothing.
     #[test]
