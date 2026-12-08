@@ -154,6 +154,29 @@ describe('<ad4m-connect> run in this browser', () => {
     btn.click();
     expect(takeover).toHaveBeenCalledOnce();
   });
+  it('a fresh follower whose status never settles still offers take-over from its own role', async () => {
+    const { core } = lockedAfterReload();
+    // A frozen leader never answers: the status snapshot stays pending.
+    vi.spyOn(core, 'browserStatus').mockReturnValue(new Promise(() => {}) as any);
+    const takeover = vi.spyOn(core, 'takeoverBrowserTab').mockImplementation(() => {});
+    element = Ad4mConnectUI(core);
+    const ui = element as any;
+    await vi.waitFor(() => expect(core.connectInBrowser).toHaveBeenCalled());
+    (core as any).browserTab = { ...(core as any).browserTab, role: 'follower' };
+    ui.modalOpen = true;
+    void ui.refreshAdamStatus();
+    ui.requestUpdate();
+    await element.updateComplete;
+
+    expect(ui.adamStatus).toBeNull();
+    const panel = element.renderRoot.querySelector('adam-status') as any;
+    expect(panel).toBeTruthy();
+    await panel.updateComplete;
+    const btn = panel.renderRoot.querySelector('[data-testid="adam-takeover"]') as HTMLButtonElement;
+    expect(btn).toBeTruthy();
+    btn.click();
+    expect(takeover).toHaveBeenCalledOnce();
+  });
 });
 
 describe('<ad4m-connect> the connected dialog', () => {

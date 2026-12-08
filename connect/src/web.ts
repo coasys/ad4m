@@ -912,6 +912,7 @@ export class Ad4mConnectElement extends LitElement {
                     .status=${this.adamStatus}
                     .refreshing=${this.adamStatusRefreshing}
                     .recovery=${true}
+                    .follower=${this.core.browserTab?.role === "follower"}
                     .copyState=${this.adamCopyState}
                     @refresh=${this.refreshAdamStatus}
                     @copy=${this.copyAdamDiagnostics}
