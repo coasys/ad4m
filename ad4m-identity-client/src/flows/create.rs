@@ -36,7 +36,7 @@ use ed25519_dalek::SigningKey;
 use crate::executor::{ExecutorRpc, IdentityStatus, ViaExecutor};
 use crate::flows::master;
 use crate::flows::rotate::{master_of, recovery_key_of};
-use crate::record::Reader;
+use crate::record::{Reader, RecoveryWrite};
 use crate::secret::Secret;
 use crate::vault::{CustodyNote, Stored, Vault};
 use crate::{fold, ClientError, Clock, Random};
@@ -236,7 +236,7 @@ pub async fn create_from_seed<R: ExecutorRpc>(
             &created.device_key_id,
             &reader,
             Some(&this_device),
-            Some(&recovery_key_of(seed)),
+            RecoveryWrite::Replace(&recovery_key_of(seed)),
             unproven,
             random,
         )

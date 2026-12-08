@@ -60,7 +60,7 @@ use ad4m_ldk::identity::SignedHead;
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::master::{self, unanswered, Sealer};
 use crate::flows::revoke::check_keys;
-use crate::record::{self, Change, Reader};
+use crate::record::{self, Change, Reader, RecoveryWrite};
 use crate::request::{
     chain_of, mark_published, master_log_for, master_log_of, publish_by_master, scid_of, Ending,
     Publishing,
@@ -463,7 +463,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         &own,
         reader,
         entry.as_ref(),
-        Some(recovery_key),
+        RecoveryWrite::Replace(recovery_key),
         unproven,
         random,
     )

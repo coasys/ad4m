@@ -232,7 +232,8 @@ impl Unlocked {
 ///   [`Vault::store_master`] or [`Vault::promote_master`] answered [`Stored::Stored`]. Only a
 ///   receipt lets a mark say `holdsMaster: true`, for its own `index`, and only while the vault
 ///   keeps that index ([`CustodyNote::landed`]). The receipt is cleared once the fenced mark
-///   has met it. A crash, a cancelled unlock or a failed write after the receipt leaves the
+///   has met it; one with a recovery key (a `create`'s) only once the record has a recovery
+///   pair too. A crash, a cancelled unlock or a failed write after the receipt leaves the
 ///   obligation here, never only in memory. Another holder re-attesting the record's recovery
 ///   pair erases nothing of it.
 /// - [`CustodyNote::Released`]: this device chose to give its copy up. `remove_master` writes
@@ -515,7 +516,8 @@ pub enum CustodyNote {
         acquired: bool,
         /// A `create` only: the words' recovery key, attested by master #0 while the words
         /// were in hand. The words are gone by the time a repair writes the record, so this is
-        /// what lets it install the key ([`CustodyNote::recovery_key`]).
+        /// what lets it install the key ([`CustodyNote::recovery_key`]), in a record that names
+        /// none. The receipt stays until the record has a recovery pair.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recovery: Option<Recovery>,
         /// The note this one was written over.

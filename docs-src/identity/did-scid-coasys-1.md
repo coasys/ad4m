@@ -1244,8 +1244,10 @@ current master key:
   the removed key back. The vault forgets the key only after the write and these
   acknowledgements; when the write or one of them fails, the app keeps the key and reports the
   error, and the person removes it again. The write may have landed with its answer lost, so the
-  app marks the entries it set to `false` from the vault again; its own entry, when its proof is
-  older than the removal's fact, at its next refresh, with a new proof. When the vault cannot tell which key it keeps, if any, the app
+  app tries at once to mark the entries it set to `false` from the vault again; its own entry,
+  when its proof is older than the removal's fact, at its next refresh, with a new proof. That
+  attempt is best effort: only a device whose own holder fact says it keeps a key in this vault
+  gets a receipt that survives its failure, so another entry can stay `false`. When the vault cannot tell which key it keeps, if any, the app
   forgets none and reports an error, but still discards a staged key that is not ahead of the
   log and empties the retry list of the identity; so a second removal on an emptied vault is
   an error too, and it finishes a removal whose forget landed and whose later step failed. A master key sent after the removal is a new delivery. Of two
@@ -1262,17 +1264,20 @@ current master key:
   app without the custody channel signs no fact in its removal, and there such a mark can say
   "held" until the forget, after which the removal marks again). A proof for a key stored
   before the reservation is not kept after it. A key stored after the release read the epoch is
-  not forgotten: the app marks the device from it, reports that custody moved, and the person
-  removes it again. A key stored between the reservation and that read belongs to the epoch the
+  not forgotten, and the person removes it again (the two answers are below). A key stored between the reservation and that read belongs to the epoch the
   forget takes.
   The removal also pushes a release on this device's custody note (the vault's own note, under
   the reserved key `vault`, takes the same release) before its record write. While a release
   holds the current custody epoch, a mark through any device key on the vault writes no `true`.
   A store, a promote or a forget moves the epoch past it. The removal takes its release out
-  after the forget, and on every failure; a layer of another operation's acquisition on top
-  stops it with `CustodyNoteMoved`. When the forget keeps a key installed after the release,
-  the entries of other device keys on the vault that the write marked `false` are marked from
-  the vault again, as after any failed step. After a failed step the removing device writes its
+  after the forget, and on every failure.
+  A take or another acquisition by this same device can supersede the release: its layer on the
+  note lies over it before the removal's record write. The removal then writes nothing, does not
+  ask the vault to forget, and reports `CustodyNoteMoved`; the mark is that acquisition's. When
+  instead the forget itself keeps a key installed after the release (`Forgot::Kept`), the app
+  marks this device from the vault and its note, marks again the entries of other device keys on
+  the vault that its write marked `false`, and, when those writes succeed, reports
+  `CustodyMoved`. After a failed step the removing device writes its
   own receipt and mark again only when its write found its entry holding on this vault and its
   own `holderFact` said that it keeps a key there (of the index the vault keeps or an earlier
   one). When the vault keeps no key, the app writes `false`
@@ -1281,8 +1286,9 @@ current master key:
   receipt on the custody note of each whose own `holderFact` says that it keeps a key in this
   vault (of the index the vault keeps or an earlier one), for the index the vault keeps: below
   that note's open intents and never over a release. The entry's `holdsMaster` and `vault` alone
-  earn no receipt, because any linked device can write them. It takes the receipt out once the
-  entry says `true` again. When that write fails too, or the app stops, the receipt stays, and
+  earn no receipt, because any linked device can write them. It takes the receipt out once its
+  own write marked the entry `true` again; it writes that mark over a `true` that is there
+  already, which any linked device can write. When that write fails too, or the app stops, the receipt stays, and
   that device's next check of its custody writes the mark. A device with such a receipt writes
   its mark even when its entry says `true` already, because the removal's record write can still
   be on its way: a store after the removal read the epoch ends its release. The new record
@@ -1297,7 +1303,9 @@ current master key:
   write fails, the app's next refresh writes the first version from its custody note. Before the
   write, the app keeps on that note the words' recovery key with master #0's attestation, so
   this first version names it too, signed by master #0, and the words open it. A refresh adds the
-  key the same way to a record that another write made meanwhile without it. The repair runs
+  key the same way to a record that another write made meanwhile without it, and never over a
+  recovery key that the record names. A mark that leaves the record without a recovery key keeps
+  the note. The repair runs
   only while that note is saved and the record is missing, or lacks the key or the mark. A
   creation write that landed with its answer lost leaves the full record: the next refresh finds
   it and clears the note. An app stopped between the publish and the note has neither, and the

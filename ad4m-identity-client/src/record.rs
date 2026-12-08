@@ -821,12 +821,12 @@ pub async fn write_as<R: ExecutorRpc>(
         did,
         reader,
         changes,
-        recovery_key,
+        recovery_key.map_or(RecoveryWrite::Keep, RecoveryWrite::Replace),
         &|_, _| Ok(()),
         random,
     )
     .await
-    .map(|(version, _)| version)
+    .map(|written| written.version)
 }
 
 /// A condition a write holds to: it sees the record the write builds on (`None` before the
@@ -855,22 +855,42 @@ pub async fn write_if<R: ExecutorRpc>(
         did,
         &Reader::Executor,
         changes,
-        None,
+        RecoveryWrite::Keep,
         check,
         random,
     )
     .await
-    .map(|(version, _)| version)
+    .map(|written| written.version)
+}
+
+/// The recovery key a master-signed write of [`write_checked`] asks for. Each attempt decides on
+/// the version it builds on. A stale pair is attested again whichever it is.
+#[derive(Clone, Copy)]
+pub(crate) enum RecoveryWrite<'a> {
+    /// The one the record names.
+    Keep,
+    /// This one, over any other: the words' key, from the flow that holds it.
+    Replace(&'a Multikey),
+    /// This one only where the record names none: the key a custody receipt kept, which a
+    /// later write may have replaced.
+    IfMissing(&'a Multikey),
+}
+
+/// What [`write_checked`] wrote.
+pub(crate) struct Written {
+    pub version: u64,
+    /// It claims a master kept ([`Change::HolderFact`]) with no fact that proves it
+    /// ([`lacks_fact`]).
+    pub unbacked: bool,
+    /// It carries a recovery pair that counts, so the words open it.
+    pub recoverable: bool,
 }
 
 /// [`write_if`] as `reader`: a device write, or a master-signed one ([`Reader::Master`],
-/// [`Reader::Recovery`]) that re-attests a stale recovery pair as it writes (with
-/// `recovery_key`, as [`write_as`]). `check` runs on every version the write builds on, so a
+/// [`Reader::Recovery`]) that re-attests a stale recovery pair as it writes (with `wanted`). `check` runs on every version the write builds on, so a
 /// condition it reads from outside the record (this device's custody note in the vault) is
 /// checked after that version was read: a change made outside before the record moved on is
-/// seen, and one made after it can only be followed by a newer version. Answers the version
-/// written, and whether it claims a master kept ([`Change::HolderFact`]) with no fact that
-/// proves it ([`lacks_fact`]).
+/// seen, and one made after it can only be followed by a newer version.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_checked<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -878,10 +898,10 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
     did: &str,
     reader: &Reader<'_>,
     changes: &[Change],
-    recovery_key: Option<&Multikey>,
+    wanted: RecoveryWrite<'_>,
     check: Precondition<'_>,
     random: &dyn Random,
-) -> Result<(u64, bool), ClientError> {
+) -> Result<Written, ClientError> {
     for _ in 0..MAX_WRITES {
         let mut chain = write_log(executor, vault, did, reader).await?;
         let found = newest(executor, vault, did, &mut chain, reader, random).await?;
@@ -901,7 +921,9 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
             } => {
                 // A stale pair's key is only the distrusted writer's word: it is never
                 // attested, so only the caller's own (the words') may replace it.
-                if stale && (matches!(reader, Reader::Executor) || recovery_key.is_none()) {
+                if stale
+                    && (matches!(reader, Reader::Executor) || matches!(wanted, RecoveryWrite::Keep))
+                {
                     return Err(ClientError::RecoveryNeedsReattest);
                 }
                 (version + 1, None, recovery, None)
@@ -982,25 +1004,29 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
             }
             Some((sealer, clock)) => {
                 // The master signs the envelope itself, so the write may install the
-                // recovery key: kept unchanged when it still counts, else `recovery_key` —
-                // or the stale key the stored record names — attested by `master` (a
-                // rotation re-attests it with the new master).
+                // recovery key: kept unchanged when it still counts, unless replaced; else
+                // the replacement, the stale key the stored record names, or the key for a
+                // record that names none, attested by `master` (a rotation re-attests it
+                // with the new master).
                 // Another flow may have used the master key at a later head while the record
                 // was read: checked before the master signs, and again right before the put.
                 check_used(vault, chain.id(), &chain, None)?;
                 // After the reads: an unlock that expired during them signs nothing.
                 let master = sealer.signer(clock.now())?;
-                let recovery = match carried {
-                    Some(kept) if recovery_key.is_none_or(|key| *key == kept.key) => Some(kept),
-                    _ => recovery_key
-                        .or(stored_key.as_ref())
-                        .map(|key| {
-                            // One more than the highest counter this client has seen.
-                            let seen = vault.record_seen(chain.id())?;
-                            attest_recovery_key(&chain, key.clone(), &seen, master)
-                                .map_err(ClientError::from)
-                        })
-                        .transpose()?,
+                let attest = match (&carried, wanted) {
+                    (Some(kept), RecoveryWrite::Replace(key)) if *key != kept.key => Some(key),
+                    (Some(_), _) => None,
+                    (None, RecoveryWrite::Replace(key)) => Some(key),
+                    (None, RecoveryWrite::IfMissing(key)) => stored_key.as_ref().or(Some(key)),
+                    (None, RecoveryWrite::Keep) => stored_key.as_ref(),
+                };
+                let recovery = match attest {
+                    Some(key) => {
+                        // One more than the highest counter this client has seen.
+                        let seen = vault.record_seen(chain.id())?;
+                        Some(attest_recovery_key(&chain, key.clone(), &seen, master)?)
+                    }
+                    None => carried,
                 };
                 let sealed = seal_record(
                     &chain,
@@ -1033,6 +1059,8 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
         match put {
             Ok((stored, sealed)) => {
                 let version = sealed.version;
+                // Sealed only with a pair that counts ([`recovery_of`]), carried or attested.
+                let recoverable = sealed.recovery_key.is_some();
                 let facts = Seen::of_facts(&record, &chain);
                 // The log may have grown between its read and the store's receipt.
                 let chain = if stored.receipt.seq > chain.head().seq {
@@ -1046,7 +1074,11 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
                 let mut written = proven(sealed, stored, &chain, &stores)?;
                 written.raise(&facts);
                 vault.mark_record_seen(chain.id(), &written)?;
-                return Ok((version, unbacked));
+                return Ok(Written {
+                    version,
+                    unbacked,
+                    recoverable,
+                });
             }
             Err(e) if moved(&e) => continue,
             Err(e) => return Err(e.into()),

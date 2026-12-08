@@ -1272,6 +1272,14 @@ async fn words_open_the_record(store: &Arc<TestStore>, entropy: u8) {
         .await
         .unwrap();
     assert!(flow.record_error().is_none(), "{:?}", flow.record_error());
+    // No error is also the answer where there is no record. A device's name comes only from an
+    // opened one: a repair has no name for the creator, so it records its key id.
+    let named: Vec<_> = flow
+        .devices()
+        .iter()
+        .filter_map(|device| device.name.as_deref())
+        .collect();
+    assert_eq!(named, ["d1"]);
 }
 
 /// The first record a repair writes carries the words' recovery key, as the create's own write
@@ -1362,6 +1370,166 @@ async fn a_repair_installs_no_recovery_key_the_master_did_not_attest() {
     );
     let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
     assert_eq!(opened.recovery_key, None);
+}
+
+/// A mark the device signs writes no recovery key: it does not meet the receipt that carries
+/// one, and the next refresh installs it.
+#[tokio::test]
+async fn a_holder_mark_without_the_recovery_key_keeps_the_creates_receipt() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create_without_record(&a, &vault, 214).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+
+    hold_mark(&a, &vault, &did, &record::Reader::Executor, &OsRandom)
+        .await
+        .unwrap();
+    let owed = note_of(&vault, &scid, "d1");
+    assert!(
+        matches!(
+            owed,
+            Some(CustodyNote::MarkOwed {
+                recovery: Some(_),
+                ..
+            })
+        ),
+        "{owed:?}"
+    );
+
+    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    assert_eq!(note_of(&vault, &scid, "d1"), None);
+    words_open_the_record(&store, 214).await;
+}
+
+/// A newer receipt met by such a mark leaves the older one that carries the recovery key.
+#[tokio::test]
+async fn clearing_a_newer_receipt_keeps_the_one_that_carries_the_recovery_key() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create_without_record(&a, &vault, 215).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let created = note_of(&vault, &scid, "d1").unwrap();
+    let newer = CustodyNote::MarkOwed {
+        index: 0,
+        epoch: vault.custody_epoch(&scid).unwrap(),
+        token: ad4m_identity_client::NoteToken([7; 16]),
+        acquired: true,
+        recovery: None,
+        restores: Some(Box::new(created.clone())),
+    };
+    assert!(vault
+        .swap_custody_note(&scid, "d1", Some(&created), Some(&newer))
+        .unwrap());
+
+    hold_mark(&a, &vault, &did, &record::Reader::Executor, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(note_of(&vault, &scid, "d1"), Some(created));
+}
+
+/// The recovery key of the words of `entropy`.
+fn recovery_key_of_words(entropy: u8) -> ad4m_identity_core::Multikey {
+    let seed = words::seed(&words::from_entropy(&[entropy; 16]));
+    ad4m_identity_core::x25519_multikey_of(&words::recovery_secret(&seed))
+}
+
+/// A master-signed write that installs `key` as the record's recovery key.
+async fn install_recovery_key(
+    executor: &Custody,
+    vault: &MemoryVault,
+    did: &str,
+    key: &ad4m_identity_core::Multikey,
+) {
+    let scid = ad4m_identity_core::scid_of(did).unwrap();
+    let unlocked = vault
+        .unlock(scid, MasterUse::Record, SystemClock.now())
+        .unwrap();
+    let reader = record::Reader::Master {
+        master: &unlocked,
+        clock: &SystemClock,
+    };
+    record::write_as(executor, vault, did, &reader, &[], Some(key), &OsRandom)
+        .await
+        .unwrap();
+}
+
+/// The key a receipt carries is only for a record that has none: one installed since stays.
+#[tokio::test]
+async fn a_pending_mark_keeps_a_recovery_key_installed_since() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create_without_record(&a, &vault, 216).await;
+    let given = recovery_key_of_words(217);
+    install_recovery_key(&a, &vault, &did, &given).await;
+
+    complete_pending_mark(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(opened.recovery.unwrap().key, given);
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    assert_eq!(note_of(&vault, scid, "d1"), None);
+}
+
+/// Installs `key` right before the first record put through it.
+struct KeyInstalledFirst<'a> {
+    inner: &'a Custody,
+    vault: &'a MemoryVault,
+    did: String,
+    key: ad4m_identity_core::Multikey,
+    done: Cell<bool>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for KeyInstalledFirst<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.rpc().keys()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "identity.recordPut" && !self.done.replace(true) {
+            install_recovery_key(self.inner, self.vault, &self.did, &self.key).await;
+        }
+        self.inner.rpc().call(method, params).await
+    }
+}
+
+/// The same when the other key lands between the repair's read and its put: the write's retry
+/// decides again on the version it builds on.
+#[tokio::test]
+async fn a_repair_keeps_a_recovery_key_installed_under_its_write() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create_without_record(&a, &vault, 218).await;
+    let given = recovery_key_of_words(219);
+    let racing = ViaExecutor::new(KeyInstalledFirst {
+        inner: &a,
+        vault: &vault,
+        did: did.clone(),
+        key: given.clone(),
+        done: Cell::new(false),
+    });
+
+    let refreshed = refresh_master(&racing, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    assert!(racing.rpc().done.get());
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(opened.recovery.unwrap().key, given);
 }
 
 #[tokio::test]
@@ -16744,6 +16912,68 @@ async fn a_kept_newer_key_moves_what_a_sibling_is_owed_to_it() {
         ),
         "{owed:?}"
     );
+}
+
+/// Once the first record put landed, another device writes `true` for `b` with no vault.
+struct StrayTrueAfterClearing<'a> {
+    inner: &'a Adapted,
+    pair: &'a SharedPair,
+    done: Cell<bool>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for StrayTrueAfterClearing<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let answer = self.inner.call(method, params).await;
+        if method == "identity.recordPut" && answer.is_ok() && !self.done.replace(true) {
+            let stray = [Change::HoldsMaster {
+                key_id: self.pair.d2.clone(),
+                holds: HoldsMaster::Yes,
+            }];
+            record::write(
+                &self.pair.c,
+                &self.pair.c_vault,
+                &self.pair.did,
+                &stray,
+                &OsRandom,
+            )
+            .await
+            .unwrap();
+        }
+        answer
+    }
+}
+
+/// Any linked device can write `true` on an entry, so that is not the mark a removal owes: the
+/// removal that released nothing writes its own before it takes the receipt out.
+#[tokio::test]
+async fn a_stray_true_does_not_drop_what_a_sibling_is_owed() {
+    let pair = SharedPair::new(220).await;
+    let stopped = FaultVault::new(pair.shared.clone());
+    stopped
+        .fail_forget
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let stray = ViaExecutor::new(StrayTrueAfterClearing {
+        inner: pair.a.rpc(),
+        pair: &pair,
+        done: Cell::new(false),
+    });
+    let failed = remove_master(&stray, &stopped, &pair.did, &OsRandom).await;
+    assert!(matches!(failed, Err(ClientError::Vault(_))), "{failed:?}");
+    assert!(stray.rpc().done.get());
+    assert_eq!(
+        holding_of(&pair.c, &pair.c_vault, &pair.did, &pair.d2).await,
+        (
+            HoldsMaster::Yes,
+            Some(0),
+            Some(vault_of(&*pair.shared, &pair.did))
+        )
+    );
+    assert_eq!(note_of(&*pair.shared, &pair.scid, &pair.d2), None);
 }
 
 /// The other app refreshes between the owed mark and the clearing write, while its entry still
