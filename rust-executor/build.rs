@@ -93,12 +93,12 @@ fn embed_git_commit() {
 }
 
 fn download_alliance_dna() {
-    // Only re-run this build script when build.rs itself changes
-    // (i.e. when the DNA version/URL is updated).
+    // Re-run when the pinned version changes or the cached DNA is replaced.
     println!("cargo:rerun-if-changed=build.rs");
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let dest = Path::new(&out_dir).join("alliance.dna");
+    println!("cargo:rerun-if-changed={}", dest.display());
 
     // A cached file is kept only when it has the pinned hash (an older version's DNA does not).
     if sha256_of(&dest).as_deref() == Some(ALLIANCE_DNA_SHA256) {
@@ -141,6 +141,18 @@ fn download_alliance_dna() {
             ALLIANCE_DNA_URL, got, ALLIANCE_DNA_SHA256, ALLIANCE_DNA_VERSION
         );
     }
+    // Cargo takes a file newer than the start of this run for a change, so one written now
+    // would re-run the script, and recompile the crate, on the next build as well. Date it
+    // back to this script's binary, which was built before the run started.
+    let built = std::env::current_exe()
+        .and_then(std::fs::metadata)
+        .and_then(|m| m.modified())
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&partial)
+        .and_then(|f| f.set_modified(built))
+        .unwrap();
     std::fs::rename(&partial, &dest).unwrap();
 
     let size = std::fs::metadata(&dest).unwrap().len();
