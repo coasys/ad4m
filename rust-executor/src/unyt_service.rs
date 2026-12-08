@@ -330,7 +330,8 @@ async fn do_install(
     std::fs::create_dir_all(&happ_dir)?;
 
     // The manifest names the network: seed and properties from the joining config.
-    let happ_yaml = joining_config().happ_yaml(&dna_path.to_string_lossy());
+    let joining = joining_config();
+    let happ_yaml = joining.happ_yaml(&dna_path.to_string_lossy());
     let happ_yaml_path = happ_dir.join("happ.yaml");
     std::fs::write(&happ_yaml_path, &happ_yaml)?;
 
@@ -435,6 +436,14 @@ async fn do_install(
                 warn!("Failed to store installed agent key: {}", e);
             } else {
                 info!("Stored installed Unyt agent key: {}", installed_key_str);
+            }
+            // The network of the cell installed now. The joining config can change before
+            // the next install, so it names that install, not this one: settlement ids, the
+            // HF unit index and the retry check read this seed instead.
+            if let Err(e) = crate::db_backend::db_backend()
+                .set_setting(INSTALLED_NETWORK_SEED_KEY, &joining.network_seed)
+            {
+                warn!("Failed to store the installed Unyt network seed: {}", e);
             }
         }
         Err(e) => {
@@ -680,7 +689,23 @@ roles:
     }
 }
 
-/// The stored joining config, or MainNet when none is stored.
+/// Setting key: the network seed of the alliance cell that is installed now.
+const INSTALLED_NETWORK_SEED_KEY: &str = "unyt_installed_network_seed";
+
+/// The network seed of the installed alliance cell: stored by the install that created
+/// it. An install from before this key existed stored none; its cell was installed from
+/// the joining config, which nothing changes yet, so that config's seed is used.
+pub fn installed_network_seed() -> String {
+    crate::db_backend::db_backend()
+        .get_setting(INSTALLED_NETWORK_SEED_KEY)
+        .ok()
+        .flatten()
+        .filter(|seed| !seed.is_empty())
+        .unwrap_or_else(|| joining_config().network_seed)
+}
+
+/// The stored joining config, or MainNet when none is stored. It names the network of the
+/// NEXT install; the installed cell's network is [`installed_network_seed`].
 pub fn joining_config() -> JoiningConfig {
     crate::db_backend::db_backend()
         .get_setting("unyt_joining_config")
@@ -1134,9 +1159,9 @@ pub fn hf_unit_index(units: &JsonValue) -> Option<String> {
 }
 
 /// The HoloFuel unit index of this network: asked of the DNA once
-/// (`get_global_units_details`), then kept with the joining config it belongs to.
+/// (`get_global_units_details`), then kept under the installed network seed.
 async fn resolve_hf_unit_index() -> Result<String, AnyError> {
-    let seed = joining_config().network_seed;
+    let seed = installed_network_seed();
     let key = format!("unyt_hf_unit_index:{seed}");
     if let Some(index) = crate::db_backend::db_backend()
         .get_setting(&key)
@@ -1302,7 +1327,7 @@ fn credit_and_complete(request: &crate::db::PaymentRequest, status: &JsonValue) 
         }
     };
 
-    let network_id = joining_config().network_seed;
+    let network_id = installed_network_seed();
     let id = namespaced_settlement_id(&network_id, action_hash);
     if let Err(e) = crate::db_backend::db_backend().record_unyt_settlement(
         &id,
@@ -1512,7 +1537,7 @@ pub async fn handle_signal(payload_json: &JsonValue) {
     // payment has no payment-request row for the poller to find, so this row is what a
     // restart and the payment poll retry; the namespaced id is also the dedup guard that
     // keeps a redelivered signal from paying twice, whatever the first outcome was.
-    let network_id = joining_config().network_seed;
+    let network_id = installed_network_seed();
     let id = namespaced_settlement_id(&network_id, settlement_id);
     let recorded = match crate::db_backend::db_backend().record_unyt_settlement(
         &id,
@@ -1798,12 +1823,11 @@ async fn retry_due_settlements() {
         // Network provenance: the row's amount is a unit map of the network it arrived
         // on. Under another network it is never reinterpreted — no credit under a foreign
         // HF unit index — and the row stays pending for its own network.
-        if row.network_id != joining_config().network_seed {
+        let installed = installed_network_seed();
+        if row.network_id != installed {
             warn!(
-                "Unyt settlement {} is from network {}, not the current {}; leaving it pending",
-                row.id,
-                row.network_id,
-                joining_config().network_seed
+                "Unyt settlement {} is from network {}, not the installed {}; leaving it pending",
+                row.id, row.network_id, installed
             );
             continue;
         }
@@ -2965,5 +2989,154 @@ mod tests {
         assert!(due.iter().all(|row| row.attempts == 0));
 
         restore_conductor(running, was_installed).await;
+    }
+
+    /// A mock conductor that answers nothing but counts the requests it gets: a test whose
+    /// HF unit index is stored must make no conductor call at all.
+    fn count_conductor_calls(mut receiver: mpsc::UnboundedReceiver<Envelope>) -> Arc<StdMutex<usize>> {
+        let calls = Arc::new(StdMutex::new(0usize));
+        let counted = calls.clone();
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                *counted.lock().unwrap() += 1;
+                if let HolochainServiceRequest::CallZomeFunction { response, .. } =
+                    envelope.request
+                {
+                    let _ = response.send(HolochainServiceResponse::CallZomeFunction(Err(
+                        deno_core::anyhow::anyhow!("no conductor call expected"),
+                    )));
+                }
+            }
+        });
+        calls
+    }
+
+    /// Lal's item 4: no bound on settled rows may drop the dedup guard. After 2,000 settled
+    /// payments, a redelivery of the earliest one (and a poll) credits nothing.
+    #[tokio::test]
+    async fn dedup_survives_many_settlements() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, _did, wallet) = unyt_user(&tag);
+        let seed = set_joining_seed(&format!("unyt-many-{tag}"));
+        let db = crate::db_backend::db_backend();
+        db.set_setting(&format!("unyt_hf_unit_index:{seed}"), "2")
+            .unwrap();
+        let (receiver, running, was_installed) = install_mock_conductor().await;
+        let calls = count_conductor_calls(receiver);
+
+        let first = json!({
+            "id": format!("tx-first-{tag}"),
+            "proposal": format!("proposal-first-{tag}"),
+            "tx_type": "Accept",
+            "amount": { "2": "1" },
+            "counterparty": [wallet]
+        });
+        handle_signal(&first).await;
+        let first_id = namespaced_settlement_id(&seed, &format!("proposal-first-{tag}"));
+        assert_eq!(db.get_unyt_settlement(&first_id).unwrap().unwrap().status, "settled");
+
+        for n in 1..2000 {
+            let id = namespaced_settlement_id(&seed, &format!("bulk-{n}-{tag}"));
+            assert!(db.record_unyt_settlement(&id, &seed, "{}").unwrap());
+            assert!(db.settle_incoming_payment(&id, &email, 1.0, None).unwrap());
+        }
+        let before = db.get_user_credits(&email).unwrap();
+
+        handle_signal(&first).await;
+        check_pending_payments().await;
+        let after = db.get_user_credits(&email).unwrap();
+        let first_status = db.get_unyt_settlement(&first_id).unwrap().unwrap().status;
+        let claims = SETTLEMENT_CLAIMS.lock().unwrap().len();
+        restore_conductor(running, was_installed).await;
+
+        assert_eq!(before, 2000.0);
+        assert_eq!(after, 2000.0, "the earliest settlement was credited again");
+        assert_eq!(first_status, "settled");
+        assert_eq!(claims, 0, "claims are released, not accumulated");
+        assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    /// Provenance: the joining config names the NEXT install. When it changes before a
+    /// reinstall, signals of the installed cell are still namespaced, read and retried
+    /// under the installed network.
+    #[tokio::test]
+    async fn a_changed_joining_config_does_not_move_the_installed_network() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, _did, wallet) = unyt_user(&tag);
+        let installed = format!("unyt-installed-{tag}");
+        let next = format!("unyt-next-{tag}");
+        let db = crate::db_backend::db_backend();
+        db.set_setting(INSTALLED_NETWORK_SEED_KEY, &installed).unwrap();
+        db.set_setting(&format!("unyt_hf_unit_index:{installed}"), "2")
+            .unwrap();
+        // The next network uses another HF index; reading under it would credit 999.
+        db.set_setting(&format!("unyt_hf_unit_index:{next}"), "0")
+            .unwrap();
+        let (receiver, running, was_installed) = install_mock_conductor().await;
+        let calls = count_conductor_calls(receiver);
+
+        // A settlement of the installed network is pending when the config changes.
+        let pending_tx = json!({
+            "id": format!("tx-pending-{tag}"),
+            "proposal": format!("proposal-pending-{tag}"),
+            "tx_type": "Receipt",
+            "amount": { "0": "999", "2": "3" },
+            "counterparty": [wallet]
+        });
+        let pending_id = namespaced_settlement_id(&installed, &format!("proposal-pending-{tag}"));
+        assert!(db
+            .record_unyt_settlement(&pending_id, &installed, &pending_tx.to_string())
+            .unwrap());
+
+        // A joining response for another network is stored; no reinstall happens yet.
+        set_joining_seed(&next);
+        assert_eq!(installed_network_seed(), installed);
+
+        let signal = json!({
+            "id": format!("tx-new-{tag}"),
+            "proposal": format!("proposal-new-{tag}"),
+            "tx_type": "Accept",
+            "amount": { "0": "999", "2": "5" },
+            "counterparty": [wallet]
+        });
+        handle_signal(&signal).await;
+        let signal_row = db
+            .get_unyt_settlement(&namespaced_settlement_id(
+                &installed,
+                &format!("proposal-new-{tag}"),
+            ))
+            .unwrap();
+        let foreign_row = db
+            .get_unyt_settlement(&namespaced_settlement_id(&next, &format!("proposal-new-{tag}")))
+            .unwrap();
+
+        check_pending_payments().await;
+        wait_for_credits(&email, 8.0).await;
+        let pending_status = db.get_unyt_settlement(&pending_id).unwrap().unwrap().status;
+        restore_conductor(running, was_installed).await;
+
+        let signal_row = signal_row.expect("the signal is recorded under the installed network");
+        assert_eq!(signal_row.network_id, installed);
+        assert_eq!(signal_row.status, "settled");
+        assert!(foreign_row.is_none(), "nothing is recorded under the next network");
+        assert_eq!(pending_status, "settled", "the poll retries the installed network's row");
+        assert_eq!(db.get_user_credits(&email).unwrap(), 8.0);
+        assert_eq!(*calls.lock().unwrap(), 0);
     }
 }
