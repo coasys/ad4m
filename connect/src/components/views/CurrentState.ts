@@ -6,6 +6,8 @@ import type { Ad4mClient } from "@coasys/ad4m";
 import type { AuthStates } from "../../types";
 import type { BrowserStatus, BrowserStorage } from "../../browserExecutor";
 import { getLocal, setLocal } from "../../utils";
+import { maskIceServers, probeIceServers } from "../../iceProbe";
+import type { IceProbeOutcome } from "../../iceProbe";
 import "./AiSection";
 import "./AdamStatus";
 
@@ -52,6 +54,8 @@ export class CurrentState extends LitElement {
   @property({ type: String }) saveError = "";
   /** The ICE servers calls would boot with next, as JSON (the "Calls" setting or the app's default); empty when there are none. */
   @property({ type: String }) iceServers = "";
+  /** Which list `iceServers` is: the browser's own "Calls" setting, the app's configured default, or nothing at all. */
+  @property({ type: String }) iceServersSource: "override" | "default" | "none" = "none";
   /** What the in-tab executor reports (see `browserStatus()`), for the ADAM status panel. */
   @property({ attribute: false }) adamStatus: BrowserStatus | null = null;
   /** A status refresh is being answered. */
@@ -63,6 +67,8 @@ export class CurrentState extends LitElement {
 
   @state() private activeTab: TabId = (getLocal(TAB_KEY) as TabId | null) ?? "status";
   @state() private iceServersError = "";
+  /** The "Test TURN/STUN" run: undefined before the first run, [] while it runs, else its per-URL outcomes. */
+  @state() private iceProbeResults: IceProbeOutcome[] | undefined = undefined;
   /** The agent of a native or remote executor, read from the client. */
   @state() private clientDid = "";
 
@@ -317,6 +323,53 @@ export class CurrentState extends LitElement {
         color: rgba(255, 255, 255, 0.4);
       }
 
+      /* The effective ICE list, credentials masked. */
+      .ice-json {
+        margin: 0;
+        padding: 10px 12px;
+        border-radius: 8px;
+        box-shadow: 0 0 0 1px var(--ac-border-color-light);
+        background: #00091e5c;
+        font-family: monospace;
+        font-size: 12px;
+        white-space: pre-wrap;
+        word-break: break-all;
+        max-height: 140px;
+        overflow-y: auto;
+        box-sizing: border-box;
+      }
+
+      /* One "Test TURN/STUN" row per probed URL. */
+      .ice-result {
+        font-size: 12px;
+        gap: 8px;
+        align-items: baseline;
+      }
+
+      .ice-result .url {
+        font-family: monospace;
+        word-break: break-all;
+        flex: 1 1 auto;
+      }
+
+      .ice-result .verdict {
+        flex-shrink: 0;
+        font-weight: 600;
+      }
+
+      .ice-result .verdict.ok {
+        color: var(--ac-success-color, #5dd27d);
+      }
+
+      .ice-result .verdict.fail {
+        color: var(--ac-danger-color, #e5484d);
+      }
+
+      .ice-result .cause {
+        flex-basis: 100%;
+        opacity: 0.7;
+      }
+
       .actions {
         display: flex;
         flex-wrap: wrap;
@@ -442,6 +495,20 @@ export class CurrentState extends LitElement {
     this.dispatchEvent(new CustomEvent("reset-ice-servers", { bubbles: true, composed: true }));
   }
 
+  /** "Test TURN/STUN": probe every URL of the effective list and list what each answered. */
+  private async runIceProbe() {
+    let servers: unknown;
+    try {
+      servers = JSON.parse(this.iceServers || "[]");
+    } catch {
+      this.iceServersError = "The configured ICE servers are not valid JSON — fix or reset them first";
+      return;
+    }
+    this.iceServersError = "";
+    this.iceProbeResults = [];
+    this.iceProbeResults = await probeIceServers(Array.isArray(servers) ? servers : []);
+  }
+
   private get iceServersInput(): HTMLTextAreaElement | null {
     return this.renderRoot.querySelector<HTMLTextAreaElement>("#ice-servers");
   }
@@ -541,11 +608,25 @@ export class CurrentState extends LitElement {
   }
 
   private renderCalls() {
+    const source = this.iceServersSource;
+    const masked = maskIceServers(this.iceServers);
+    const probing = this.iceProbeResults !== undefined && this.iceProbeResults.length === 0;
     return html`
       <div class="box" data-testid="calls">
         <div class="box-header">
           <h3>Calls</h3>
         </div>
+        <div class="row">
+          <span>ICE servers in effect:</span>
+          <span class="detail-value" data-testid="ice-source">${source === "override"
+            ? "this browser's setting"
+            : source === "default" ? "the app's configured list" : "none"}</span>
+        </div>
+        ${masked
+          ? html`<pre class="ice-json" data-testid="ice-effective">${masked}</pre>`
+          : html`<p class="hint" data-testid="ice-empty">No ICE servers are configured — calls fall back to
+            a public STUN server (stun.l.google.com:19302), which cannot help when both callers sit
+            behind strict NAT. Calls across the internet need a TURN server.</p>`}
         <p class="hint">ICE servers (STUN/TURN) calls go over, as a JSON array
           — <code>[{"urls": ["turn:…"], "username": "…", "credential": "…"}]</code>.
           Overrides the app's defaults; applies at the next start of the in-tab executor.</p>
@@ -558,6 +639,26 @@ export class CurrentState extends LitElement {
           <button class="secondary" @click=${this.saveIceServers}>Save</button>
           <button class="secondary" @click=${this.resetIceServers}>Reset to default</button>
         </div>
+        <div class="row">
+          <button class="secondary" type="button" data-testid="ice-probe"
+            ?disabled=${probing || !masked}
+            @click=${this.runIceProbe}>
+            ${probing ? "Testing…" : "Test TURN/STUN"}
+          </button>
+        </div>
+        ${this.iceProbeResults?.length ? html`
+          ${this.iceProbeResults.map((outcome) => html`
+            <div class="row ice-result" data-testid="ice-result">
+              <span class="url">${outcome.url}</span>
+              <span class="verdict ${outcome.result === "relay" || outcome.result === "srflx" ? "ok" : "fail"}"
+                >${outcome.result === "relay" ? "relay ✓" : outcome.result === "srflx" ? "srflx ✓"
+                  : outcome.result === "error" ? "error" : "no answer"}</span>
+              <span class="cause">${outcome.detail}${outcome.note ? ` (${outcome.note})` : ""}</span>
+            </div>`)}
+          <p class="hint">relay = TURN answered with an allocation; srflx = STUN mapped this browser.
+            A TURN <code>secret</code> entry's credential is minted per call by the executor, so it
+            tests without one — a 401 there does not mean calls would fail.</p>
+        ` : ''}
       </div>
     `;
   }
