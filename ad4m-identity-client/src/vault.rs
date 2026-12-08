@@ -156,8 +156,8 @@ impl Unlocked {
 
 /// The custody of master keys on one surface.
 ///
-/// `create` keeps master #0 and the co-signed incept here *before* it publishes the incept
-/// ([`Vault::store_pending_incept`]), and forgets the incept once the publish is confirmed
+/// `create` keeps master #0, its receipt ([`CustodyNote`]) and the co-signed incept here
+/// *before* it publishes the incept ([`Vault::store_pending_incept`]), and forgets the incept once the publish is confirmed
 /// ([`Vault::incept_published`]): a publish whose answer is lost is finished later from the
 /// vault (`flows::create::resume`), with the same master key and the same identity.
 ///

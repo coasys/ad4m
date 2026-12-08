@@ -85,7 +85,7 @@
 //!   [`refresh_master`] do the same around their acquisition. A promote that another app made
 //!   first is not an acquisition of this device: its intent is removed. A `create` writes no
 //!   intent: it builds the intent in memory before its store, and the first note it persists
-//!   is the receipt ([`commit_own`]), after the publish, once the device has a key id.
+//!   is the receipt ([`commit_own`]), right after that store and before the publish.
 //! - **remove** ([`remove_master`]): read the custody epoch → push the release with it → read
 //!   the epoch again (when it moved, a store came between: the release is removed and the
 //!   steps start again) → record `holdsMaster: false`, only while the release is still the top
@@ -117,8 +117,8 @@
 //! `vault`, so those fields alone earn no receipt. A removal that releases nothing marks every
 //! entry it cleared again, one that says `true` already included, and then takes its receipts
 //! out. Where that fails too (the store stays
-//! down, or the app stops), the receipt stays and that app's own refresh makes the mark, as for
-//! any mark it owes. Such a note is cleared by a mark that writes, never because the entry says
+//! down, or the app stops before the forget), the receipt stays and that app's own refresh makes
+//! the mark while the vault keeps the key, as for any mark it owes. Such a note is cleared by a mark that writes, never because the entry says
 //! `true` already ([`owes_restore`]): a store between the removal's custody check and its write
 //! ends the vault's release while that write is still on its way. A removal that forgot the key takes out what removals owed, its own and those of
 //! earlier attempts ([`retire_forgotten`]). Limits: like any receipt it is for one index, so a
@@ -1951,7 +1951,8 @@ async fn retake_owed<R: ExecutorRpc>(
 ///   ([`record::lacks_fact`]), its
 ///   recovery pair is current and no removal owes it ([`owes_restore`]); else marked from the vault's
 ///   custody while the note is still that one ([`Gate::Repair`]), then cleared. With no
-///   record at all, that mark is its first version (a create whose write failed). A note
+///   record at all, that mark is its first version (a create whose write failed, or one that
+///   `resume` finished). A note
 ///   that carries a recovery key ([`CustodyNote::recovery_key`]) the record lacks is
 ///   written as the master, which installs it;
 /// - no note: only a device the record lists `holdsMaster: true` on this vault already, whose
@@ -2026,8 +2027,8 @@ async fn repair_mark<R: ExecutorRpc>(
                 .is_none_or(|o| o.recovery.is_none() && o.recovery_key.is_none());
         // Here a note is a landed receipt.
         let (gate, stale) = match opened {
-            // No record yet (a create whose first write failed): the receipt owes it, and the
-            // mark's write makes it.
+            // No record yet (a create whose first write failed, or one that `resume`
+            // finished): the receipt owes it, and the mark's write makes it.
             None => match note {
                 Some(owed) => (Gate::Repair(Some(owed)), false),
                 None => return Ok(None),

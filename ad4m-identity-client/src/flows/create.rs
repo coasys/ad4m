@@ -6,9 +6,10 @@
 //! 3. Master #0 and the commitment to master #1 from the seed; an `incept` listing the
 //!    executor's device key as `d1` with its `enc` key (`identity.status`); the executor adds
 //!    its proof (`identity.cosignIncept`); the client folds the event; `identity.publish`.
-//! 4. The vault keeps master #0 and the co-signed incept *before* the publish: a vault that
-//!    refuses (a cancelled prompt, no screen lock) leaves nothing in the store, and a
-//!    published identity always has its master key on this surface.
+//! 4. The vault keeps master #0, the receipt for that store ([`master::commit_own`], with the
+//!    words' recovery key) and the co-signed incept *before* the publish: a vault that refuses
+//!    (a cancelled prompt, no screen lock) leaves nothing in the store, and a published
+//!    identity always has its master key and its receipt on this surface.
 //! 5. `identity.publish`; once it answers, the vault forgets the incept. When the publish
 //!    fails or its answer is lost, [`resume`] (or `finish` with the same words) publishes the
 //!    kept incept again: the executor answers a repeat of the events its store holds with the
@@ -76,12 +77,11 @@ pub struct Created {
     pub head: SignedHead,
     /// The record write that sets the words' recovery key and lists this device as holding
     /// master #0, or as holding none where the vault refused the holder fact and keeps the
-    /// key with none (`None` from [`resume`], which has no words; a later rotation sets it).
-    /// The identity stands either way. After a failed write, or a failed step before it, the next
-    /// [`refresh_master`](crate::flows::master::refresh_master) writes the first record from the
-    /// receipt this call kept, with the words' recovery key it carries (one more unlock: only
-    /// the master installs that key). A vault that failed to keep the receipt leaves nothing to
-    /// write from.
+    /// key with none (`None` from [`resume`], which has no words).
+    /// The identity stands either way. After [`resume`], a failed write or a failed step before
+    /// it, the next [`refresh_master`](crate::flows::master::refresh_master) writes the first
+    /// record from the receipt the create kept before its publish, with the words' recovery key
+    /// it carries (one more unlock: only the master installs that key).
     pub record: Option<Result<u64, ClientError>>,
 }
 
@@ -200,12 +200,6 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     // public from here, so what fails is reported on the record; no mark is written without
     // its fence.
     let written = async {
-        // The receipt for this call's own store, now that the device has a key id: the mark
-        // below holds exactly what this call kept. It comes before every other step: the
-        // incept is forgotten, so only the receipt lets a refresh write the record.
-        if let Some((_, owed)) = &owed {
-            master::commit_own(vault, &created.scid, &created.device_key_id, owed)?;
-        }
         let kept = vault.master_index(&created.scid)?;
         let master = master_of(seed, 0)?;
         let mut unproven = None;
@@ -270,8 +264,9 @@ async fn publish_from_seed<R: ExecutorRpc>(
     let status = executor.status().await?;
     let master = words::master_key(seed, 0)?;
     let (next, _) = words::next_commitment(seed, 1)?;
+    let key_id = "d1";
     let device = DeviceKey {
-        id: "d1".into(),
+        id: key_id.into(),
         sign: status.device_key.clone(),
         enc: status.device_enc.clone(),
         life: KeyLife::Standing,
@@ -288,7 +283,7 @@ async fn publish_from_seed<R: ExecutorRpc>(
         let installed = match vault.master_index(&pending.scid)? {
             Some(0) => {
                 let chain = fold(std::slice::from_ref(&pending))?;
-                install(vault, &chain, &master, seed, random)?
+                install(vault, &chain, key_id, &master, seed, random)?
             }
             _ => None,
         };
@@ -310,22 +305,24 @@ async fn publish_from_seed<R: ExecutorRpc>(
             "the incept names another master".into(),
         ));
     }
-    // Custody first: nothing is public until the vault holds the master key and the incept.
-    let installed = install(vault, &chain, &master, seed, random)?;
+    // Custody first: nothing is public until the vault holds the master key, its receipt and
+    // the incept. The receipt comes before the incept, so no `resume` finds an incept without
+    // one.
+    let installed = install(vault, &chain, key_id, &master, seed, random)?;
     vault.store_pending_incept(&cosigned)?;
     let created = publish_kept(executor, vault, &status, cosigned).await?;
     Ok((created, installed))
 }
 
-/// Stores `master` as master #0 of `chain`'s identity. The custody epoch the store moved to and
-/// the owed mark for it (read before the store; kept in memory only: no note is written here,
-/// and the receipt is the first one persisted, once the device has a key id,
-/// [`master::commit_own`]); `None` where the vault keeps a newer key. The owed mark carries the
-/// recovery key of `seed`, attested by `master`, for a repair to install if the first record
-/// write fails.
+/// Stores `master` as master #0 of `chain`'s identity and keeps the receipt for that store on
+/// device `key_id`'s custody note ([`master::commit_own`]; no intent is written before the
+/// store). Answers the custody epoch the store moved to and the receipt's note; `None` where the
+/// vault keeps a newer key. The receipt carries the recovery key of `seed`, attested by
+/// `master`, for a repair to install while the record has none.
 fn install(
     vault: &dyn Vault,
     chain: &KelChain,
+    key_id: &str,
     master: &SigningKey,
     seed: &Seed,
     random: &dyn Random,
@@ -336,19 +333,17 @@ fn install(
     // record reports the vault. The store moved the epoch on, so the epoch before it is
     // one below what the store answers.
     let before = vault.custody_epoch(scid).ok();
-    Ok(
-        match vault.store_master(scid, 0, Secret::new(master.to_bytes()))? {
-            Stored::Stored { epoch } => {
-                let read = before.unwrap_or(epoch.saturating_sub(1));
-                let mut owed = CustodyNote::owed(0, read, random);
-                if let CustodyNote::MarkOwed { recovery, .. } = &mut owed {
-                    *recovery = Some(attested);
-                }
-                Some((epoch, owed))
-            }
-            Stored::AlreadyNewer { .. } => None,
-        },
-    )
+    let Stored::Stored { epoch } = vault.store_master(scid, 0, Secret::new(master.to_bytes()))?
+    else {
+        return Ok(None);
+    };
+    let read = before.unwrap_or(epoch.saturating_sub(1));
+    let mut owed = CustodyNote::owed(0, read, random);
+    if let CustodyNote::MarkOwed { recovery, .. } = &mut owed {
+        *recovery = Some(attested);
+    }
+    master::commit_own(vault, scid, key_id, &owed)?;
+    Ok(Some((epoch, owed)))
 }
 
 /// Finishes a `create` whose publish failed or went unanswered: publishes the incept the vault

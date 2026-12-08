@@ -1288,8 +1288,9 @@ current master key:
   that note's open intents and never over a release. The entry's `holdsMaster` and `vault` alone
   earn no receipt, because any linked device can write them. It takes the receipt out once its
   own write marked the entry `true` again; it writes that mark over a `true` that is there
-  already, which any linked device can write. When that write fails too, or the app stops, the receipt stays, and
-  that device's next check of its custody writes the mark. A device with such a receipt writes
+  already, which any linked device can write. When that write fails too, or the app stops before the forget, the
+  receipt stays, and that device's next check of its custody writes the mark while the vault keeps the key. An app
+  that stops after the forget can leave the receipt too, but the vault keeps no key, so that check writes no mark. A device with such a receipt writes
   its mark even when its entry says `true` already, because the removal's record write can still
   be on its way: a store after the removal read the epoch ends its release. The new record
   version makes that write stale. A removal that forgot the key takes out these receipts, its
@@ -1299,17 +1300,17 @@ current master key:
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
   `vault` id of the vault that keeps master #0 and its `holderFact`, so it
-  counts as a copy and a rotation on another device sends it the new master key. When that
-  write, or a step before it, fails, the app's next refresh writes the first version from its
-  custody note. Before the write, the app keeps on that note the words' recovery key with master #0's attestation, so
-  this first version names it too, signed by master #0, and the words open it. A refresh adds the
-  key the same way to a record that another write made meanwhile without it, and never over a
-  recovery key that the record names. A mark that leaves the record without a recovery key keeps
-  the note. The repair runs
-  only while that note is saved and the record is missing, or lacks the key or the mark. A
-  creation write that landed with its answer lost leaves the full record: the next refresh finds
-  it and clears the note. An app that stops, or whose vault fails, before it saves the note has
-  neither, and the record waits for a rotation.
+  counts as a copy and a rotation on another device sends it the new master key. Before it
+  publishes the `incept`, the app saves a receipt on its custody note, with the words' recovery
+  key and master #0's attestation. A vault that cannot save it publishes nothing. When the first
+  write, or a step before it, fails, or the app finished the publish later without the words,
+  its next refresh writes the first version from that note, so this first version names the
+  recovery key too, signed by master #0, and the words open it. A refresh adds the key the same
+  way to a record that another write made meanwhile without it, and never over a recovery key
+  that the record names. A mark that leaves the record without a recovery key keeps the note. The
+  repair runs only while that note is saved and the record is missing, or lacks the key or the
+  mark. A creation write that landed with its answer lost leaves the full record: the next
+  refresh finds it and clears the note.
 - *Chooses who gets a rotated master by its own word, on a log read last.* After a rotation the
   app writes the record, then reads the log and the record again and sends master *n*+1 only
   to the devices

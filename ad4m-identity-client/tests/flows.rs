@@ -1305,6 +1305,124 @@ async fn a_create_whose_index_read_fails_leaves_its_receipt_for_a_refresh() {
     words_open_the_record(&store, 220).await;
 }
 
+/// A vault that cannot keep the create's receipt stops the create before its publish: nothing is
+/// public, no incept is left for a `resume` without the receipt, and the same words start again.
+#[tokio::test]
+async fn a_create_that_cannot_keep_its_receipt_publishes_nothing() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = RefusingVault(MemoryVault::new(), &["keep_note"]);
+
+    let failed = confirmed(221)
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await;
+    assert!(matches!(failed, Err(ClientError::Vault(_))), "{failed:?}");
+    assert_eq!(a.status().await.unwrap().did, None);
+    assert!(vault.0.pending_incepts().unwrap().is_empty());
+
+    let created = confirmed(221)
+        .finish(&a, &vault.0, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(matches!(created.record, Some(Ok(_))), "{created:?}");
+}
+
+/// `resume` has no words. The receipt the create kept before its publish has their recovery key:
+/// the next refresh writes the first record.
+#[tokio::test]
+async fn a_refresh_writes_the_first_record_of_a_resumed_create() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    a.fake().lose_publish_answer.set(true);
+    assert!(confirmed(222)
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .is_err());
+    let created = resume(&a, &vault).await.unwrap().expect("a kept incept");
+
+    let refreshed = refresh_master(&a, &vault, &created.did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    assert_eq!(proven_index(&a, &vault, &created.did, "d1").await, Some(0));
+    assert_eq!(note_of(&vault, &created.scid, "d1"), None);
+    words_open_the_record(&store, 222).await;
+}
+
+/// Another app on the vault asks to remove the key while the create's publish is out, and is
+/// refused: the record has no other copy. Its release stood over the create's record write, so
+/// that says the device holds none. The receipt stays below the release, and the next refresh
+/// marks the device.
+#[tokio::test]
+async fn a_removal_refused_during_a_create_leaves_its_receipt_for_a_refresh() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+
+    let ((create_paused, on_create), (removal_paused, on_removal)) =
+        (oneshot::channel(), oneshot::channel());
+    let ((release_create, create_released), (finish, finished)) =
+        (oneshot::channel(), oneshot::channel());
+    let creating = PausedAt::executor(
+        a.rpc(),
+        "identity.publish",
+        true,
+        create_paused,
+        create_released,
+        None,
+    );
+    // Paused with its release written, before it reads the record.
+    let removing = PausedAt::executor(
+        a.rpc(),
+        "identity.log",
+        false,
+        removal_paused,
+        finished,
+        None,
+    );
+    let (created, removed) = raced(
+        async {
+            let created = confirmed(223)
+                .finish(&creating, &vault, this_computer(), &SystemClock, &OsRandom)
+                .await
+                .unwrap();
+            finish.send(()).expect("the removal waits");
+            created
+        },
+        async {
+            on_create.await.expect("the create published its incept");
+            let did = a.status().await.unwrap().did.expect("the incept landed");
+            let (removed, ()) =
+                tokio::join!(remove_master(&removing, &vault, &did, &OsRandom), async {
+                    on_removal.await.expect("the removal wrote its release");
+                    release_create.send(()).expect("the create waits");
+                });
+            removed
+        },
+    )
+    .await;
+    assert!(matches!(removed, Err(ClientError::OnlyCopy)), "{removed:?}");
+    created.record.unwrap().unwrap();
+    let holds = |opened: record::Opened| opened.record.devices["d1"].holds_master;
+    let before = record::read(&a, &vault, &created.did).await.unwrap();
+    assert_eq!(holds(before.unwrap()), HoldsMaster::No);
+
+    let refreshed = refresh_master(&a, &vault, &created.did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    let after = record::read(&a, &vault, &created.did).await.unwrap();
+    assert_eq!(holds(after.unwrap()), HoldsMaster::Yes);
+    assert_eq!(proven_index(&a, &vault, &created.did, "d1").await, Some(0));
+}
+
 /// The words of `entropy` alone, on a computer the log does not list, open the record.
 async fn words_open_the_record(store: &Arc<TestStore>, entropy: u8) {
     let new = custody(store, 9);
@@ -1879,8 +1997,9 @@ impl Vault for RefusingVault {
         expected: Option<&CustodyNote>,
         note: Option<&CustodyNote>,
     ) -> Result<bool, ad4m_identity_client::VaultError> {
-        if note.is_none() {
-            self.allows("clear_note")?;
+        match note {
+            None => self.allows("clear_note")?,
+            Some(_) => self.allows("keep_note")?,
         }
         self.0.swap_custody_note(scid, key_id, expected, note)
     }
