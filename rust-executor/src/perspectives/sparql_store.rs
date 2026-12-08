@@ -1329,6 +1329,24 @@ fn link_quads(
     })
 }
 
+/// The status `link` is stored with. The caller decides it; it is not
+/// defaulted here. A silent `None => Shared` fallback would let any write path
+/// that forgot to set it mislabel a local link as shared — the kind of quiet
+/// conflation that never surfaces in tests. Every production path
+/// (add/update/batch, link-language ingest, migration, boot rebuild) assigns
+/// status at its own boundary; a `None` reaching the store is a bug, and
+/// refusing the insert makes it fail loudly.
+fn explicit_status(link: &LinkExpression) -> Result<&LinkStatus, Error> {
+    link.status.as_ref().ok_or_else(|| {
+        anyhow!(
+            "Refusing to store link without an explicit local/shared status: {} -[{}]-> {}",
+            link.data.source,
+            link.data.predicate.as_deref().unwrap_or(""),
+            link.data.target
+        )
+    })
+}
+
 /// Write all quads of `link` with `status` in `tx`: the direct triple, its
 /// reifier, and the reifier's annotations, each replacing what the reifier
 /// held for it. The proof annotations are written as [`proof_write`] allows.
@@ -2571,21 +2589,7 @@ impl SparqlStore {
         skip_local: bool,
         own: bool,
     ) -> Result<bool, Error> {
-        // Status must be decided by the caller, not defaulted here. A silent
-        // `None => Shared` fallback would let any write path that forgot to
-        // set it mislabel a local link as shared — the kind of quiet
-        // conflation that never surfaces in tests. Every production path
-        // (add/update/batch, link-language ingest, migration, boot rebuild)
-        // assigns status at its own boundary; a `None` reaching this point is
-        // a bug, and refusing the insert makes it fail loudly.
-        let status = link.status.as_ref().ok_or_else(|| {
-            anyhow!(
-                "Refusing to store link without an explicit local/shared status: {} -[{}]-> {}",
-                link.data.source,
-                link.data.predicate.as_deref().unwrap_or(""),
-                link.data.target
-            )
-        })?;
+        let status = explicit_status(link)?;
         refuse_link_metadata(link)?;
         let _writer = self
             .writer
@@ -3802,8 +3806,17 @@ impl SparqlStore {
             .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))
     }
 
-    /// Clear the store and bulk-insert all provided links, except those in
-    /// the store's own metadata vocabulary, which no store keeps.
+    /// Replace every link in the store with `links`, except those in the
+    /// store's own metadata vocabulary, which no store keeps. The receipts
+    /// stay, as in [`Self::clear`]. The clear and the rewrite are one
+    /// transaction under the writer lock: a read in one SPARQL query or one
+    /// store call sees the old links or the new ones, never an empty or partly
+    /// written store. A read that makes several store calls, such as the scan
+    /// in `for_each_matched_link`, takes a snapshot per call and can still
+    /// see both sides, as it can with any write. A reload that
+    /// fails (a link without a status) leaves the store as it was. The bulk
+    /// loader of [`Self::import_links_file`] only adds quads, so it cannot
+    /// do this.
     ///
     /// `reload` is for import and recovery only. Its one production caller
     /// is boot rebuilding an empty store from the persisted link list, and
@@ -3815,18 +3828,27 @@ impl SparqlStore {
     /// store before. Do not reach for it to reorder or re-admit links in a
     /// live store.
     pub fn reload(&self, links: Vec<LinkExpression>) -> Result<(), Error> {
-        self.clear()?;
-        for link in &links {
-            if refuse_link_metadata(link).is_err() {
-                log::warn!(
-                    "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
-                    link.data.source,
-                    link.data.predicate.as_deref().unwrap_or(""),
-                    link.data.target
-                );
-                continue;
+        {
+            let _writer = self
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            let mut tx = self.store.start_transaction()?;
+            tx.clear_graph(GraphNameRef::DefaultGraph)?;
+            for link in &links {
+                if refuse_link_metadata(link).is_err() {
+                    log::warn!(
+                        "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
+                        link.data.source,
+                        link.data.predicate.as_deref().unwrap_or(""),
+                        link.data.target
+                    );
+                    continue;
+                }
+                write_link_quads(&mut tx, link, explicit_status(link)?, false)?;
             }
-            self.insert_link_triples(link, false)?;
+            tx.commit()?;
+            self.note_write(WriteDelta::Other);
         }
         // wasm32 stores are in memory: there is no flush and nothing to flush.
         #[cfg(not(target_arch = "wasm32"))]
@@ -5158,6 +5180,98 @@ mod tests {
 
         let all = svc.get_all_links(&EvalStop::none()).unwrap();
         assert_eq!(all.len(), 3);
+    }
+
+    /// A reload is one transaction: one that fails part way (here on a link
+    /// without a status, which the store refuses) leaves the store as it was.
+    #[test]
+    fn a_reload_that_fails_leaves_the_old_contents() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let old = make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://t");
+        svc.add_link(&old).unwrap();
+
+        let new = make_link(&signer, "ad4m://new", "ad4m://p", "ad4m://t");
+        let mut no_status = make_link(&signer, "ad4m://bad", "ad4m://p", "ad4m://t");
+        no_status.status = None;
+        assert!(svc.reload(vec![new, no_status]).is_err());
+
+        let sources: Vec<String> = svc
+            .get_all_links(&EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.source)
+            .collect();
+        assert_eq!(sources, vec!["ad4m://old".to_string()]);
+    }
+
+    /// A reader running beside a reload sees the links from before it or the
+    /// links after it, never an empty or partly written store.
+    #[test]
+    fn a_reader_never_sees_a_reload_half_done() {
+        const OLD: usize = 50;
+        const NEW: usize = 1000;
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        for i in 0..OLD {
+            svc.add_link(&make_link(
+                &signer,
+                &format!("ad4m://old/{i}"),
+                "ad4m://p",
+                "ad4m://t",
+            ))
+            .unwrap();
+        }
+        let new: Vec<LinkExpression> = (0..NEW)
+            .map(|i| make_link(&signer, &format!("ad4m://new/{i}"), "ad4m://p", "ad4m://t"))
+            .collect();
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (looked, first_look) = std::sync::mpsc::channel();
+        let reader = {
+            let svc = svc.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    seen.push(svc.get_all_links(&EvalStop::none()).unwrap().len());
+                    // The receiver takes the first one only.
+                    let _ = looked.send(());
+                }
+                seen
+            })
+        };
+        // The reader's first look comes before the reload.
+        first_look.recv().unwrap();
+        svc.reload(new).unwrap();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let seen = reader.join().unwrap();
+
+        assert!(!seen.is_empty());
+        let torn: Vec<usize> = seen
+            .into_iter()
+            .filter(|n| *n != OLD && *n != NEW)
+            .collect();
+        assert!(
+            torn.is_empty(),
+            "a reader saw a reload half done: link counts {torn:?}"
+        );
+        assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), NEW);
+    }
+
+    /// A reload replaces the links, not the receipts: as after `clear`, a
+    /// statement keeps the time it was first received.
+    #[test]
+    fn a_reload_keeps_the_receipts() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let link = make_link(&signer, "ad4m://a", "ad4m://p", "ad4m://t");
+        svc.add_link(&link).unwrap();
+        let first = svc.received_at(&link).unwrap().expect("a receipt");
+
+        svc.reload(vec![]).unwrap();
+
+        assert_eq!(svc.received_at(&link).unwrap(), Some(first));
     }
 
     #[test]

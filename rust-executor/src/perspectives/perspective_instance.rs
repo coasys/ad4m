@@ -4387,9 +4387,13 @@ impl PerspectiveInstance {
             .cloned()
             .collect();
 
-        // One store transaction for the whole diff, so a batch lands as one
-        // write. On failure nothing was written; fall back to one link at a
-        // time.
+        // One store transaction for the whole diff: readers see all of it or
+        // none of it, and a write the store refuses (a link in its metadata
+        // vocabulary, a storage error) fails the call with nothing written.
+        // Every caller publishes and commits the diff only after this returns
+        // `Ok`, so it must not report or send links the store does not hold. A
+        // peer's diff takes `persist_remote_diff`, which keeps the links it
+        // can write.
         //
         // A class's SHACL written or removed by any path (`register_shapes`, a raw
         // link write, a sync, an import) can change which classes are abstract,
@@ -4405,46 +4409,11 @@ impl PerspectiveInstance {
                 .chain(additions.iter())
                 .map(|link| &link.data),
         );
-        match self.sparql_store.apply_diff(&removals, &additions, own) {
-            Ok(()) => {
-                if touches {
-                    self.clear_shape_cache();
-                }
-                crate::metrics::record_link_writes(&self.metrics, additions.len(), removals.len());
-                return Ok(effects);
-            }
-            Err(e) => log::warn!(
-                "Failed to apply link diff to SPARQL store in one transaction, \
-                 writing links one by one: {:?}",
-                e
-            ),
-        }
-
-        // Removals first
-        let mut removed = 0;
-        for removal in &removals {
-            match self.sparql_store.remove_link(removal) {
-                Ok(_) => removed += 1,
-                Err(e) => log::warn!("Failed to remove link from SPARQL store: {:?}", e),
-            }
-        }
-        // Additions after
-        let mut added = 0;
-        for addition in &additions {
-            let write = if own {
-                self.sparql_store.add_link(addition)
-            } else {
-                self.sparql_store.add_link_supplied(addition)
-            };
-            match write {
-                Ok(_) => added += 1,
-                Err(e) => log::warn!("Failed to add link to SPARQL store: {:?}", e),
-            }
-        }
+        self.sparql_store.apply_diff(&removals, &additions, own)?;
         if touches {
             self.clear_shape_cache();
         }
-        crate::metrics::record_link_writes(&self.metrics, added, removed);
+        crate::metrics::record_link_writes(&self.metrics, additions.len(), removals.len());
 
         // EXPERIMENT: removed per-write flush. The fix-branch added a flush
         // call here to reclaim memtable memory, but flushing on EVERY single
@@ -7968,6 +7937,119 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// A write the store refuses fails the call, and the call writes nothing:
+    /// here one of two links is in the store's metadata vocabulary (#1564).
+    /// Before, `persist_link_diff` fell back to writing the links one by one,
+    /// logged the refusal and returned `Ok`, so the caller reported both
+    /// links added and committed the refused one to the link language.
+    #[tokio::test]
+    async fn a_link_the_store_refuses_fails_add_links_and_writes_nothing() {
+        let mut perspective = setup().await;
+        let context = AgentContext::main_agent();
+        let sent = record_committed_targets(&perspective).await;
+
+        let result = perspective
+            .add_links(
+                vec![create_link(), refused_link()],
+                LinkStatus::Shared,
+                None,
+                &context,
+            )
+            .await;
+
+        assert!(result.is_err(), "the refused link must fail the call");
+        assert_only_the_next_write_is_stored_and_sent(&mut perspective, &sent).await;
+    }
+
+    /// The same for a batch: `commit_batch` sends nothing to the link language
+    /// before the store has taken the diff.
+    #[tokio::test]
+    async fn a_batch_the_store_refuses_writes_and_sends_nothing() {
+        let mut perspective = setup().await;
+        let context = AgentContext::main_agent();
+        let sent = record_committed_targets(&perspective).await;
+
+        let batch_id = perspective.create_batch().await;
+        perspective
+            .add_links(
+                vec![create_link(), refused_link()],
+                LinkStatus::Shared,
+                Some(batch_id.clone()),
+                &context,
+            )
+            .await
+            .unwrap();
+        let result = perspective.commit_batch(batch_id, &context).await;
+
+        assert!(result.is_err(), "the refused link must fail the commit");
+        assert_only_the_next_write_is_stored_and_sent(&mut perspective, &sent).await;
+    }
+
+    /// A link the store refuses: its predicate is in the metadata vocabulary.
+    fn refused_link() -> Link {
+        Link {
+            source: "ad4m://n".to_string(),
+            predicate: Some("ad4m://ontology/author".to_string()),
+            target: "did:key:someone".to_string(),
+        }
+    }
+
+    /// Make `perspective` a neighbourhood and return the targets of the
+    /// additions its link language is sent.
+    async fn record_committed_targets(
+        perspective: &PerspectiveInstance,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = sent.clone();
+        perspective
+            .persisted
+            .update(|h| h.neighbourhood = Some(DecoratedNeighbourhoodExpression::default()))
+            .await;
+        *perspective.link_language.write().await = Some(Language::with_test_commit(
+            "test-link-language".to_string(),
+            Arc::new(move |diff: PerspectiveDiff| {
+                let targets = diff.additions.into_iter().map(|l| l.data.target);
+                record.lock().unwrap().extend(targets);
+                Ok(None)
+            }),
+        ));
+        sent
+    }
+
+    /// Write one more link and wait for the link language to get it. Commits
+    /// go out in order, so anything an earlier call sent has arrived by then.
+    async fn assert_only_the_next_write_is_stored_and_sent(
+        perspective: &mut PerspectiveInstance,
+        sent: &std::sync::Mutex<Vec<String>>,
+    ) {
+        let next = create_link().normalize();
+        perspective
+            .add_link(
+                next.clone(),
+                LinkStatus::Shared,
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !sent.lock().unwrap().contains(&next.target) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the next write reaches the link language");
+        assert_eq!(*sent.lock().unwrap(), vec![next.target.clone()]);
+        let stored: Vec<String> = perspective
+            .get_links(&LinkQuery::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.target.clone())
+            .collect();
+        assert_eq!(stored, vec![next.target]);
     }
 
     /// A removal that matches no stored link is not committed, even when the
