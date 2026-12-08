@@ -19,6 +19,13 @@ AWS_LC_SYS_PREBUILT_NASM = "1"
 # cmake. Explicit CMAKE_BUILDER=1 ensures the cmake path is taken directly.
 AWS_LC_SYS_CMAKE_BUILDER = "1"
 
+# V8 flags for the Node under wasm-bindgen-test-runner (comma separated; only that runner reads
+# this). The runner ends Node with process.exit(), which in Node 24 deadlocks while a background
+# compile job waits for a garbage collection: the tests pass and the process never ends.
+# https://github.com/nodejs/node/issues/64274 -- remove once every Node in use has the fix.
+# web-executor-link-test/tests/node_flags.rs fails without these.
+NODE_ARGS = "--no-concurrent-sparkplug,--no-concurrent-recompilation"
+
 [net]
 # Use system git instead of cargo's built-in libgit2.
 # Required because coasys/deno.git has heavy chromium submodules
