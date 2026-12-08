@@ -32,7 +32,8 @@ import type { PerspectiveExpression, PerspectiveUnsignedInput } from "../perspec
  * Host candidates arrive first and reach nobody on another machine; the last
  * one (as a server-reflexive candidate does) is the only path that works. A
  * pair connects once each side holds the other's description and that
- * candidate, whether it came inside the description or on its own.
+ * candidate, whether it came inside the description or on its own. An ICE
+ * restart gathers again, on both sides; its offer says so with `ice=N`.
  */
 interface Gathering {
     /** How many candidates each connection gathers, the working one included. */
@@ -45,6 +46,12 @@ interface Gathering {
 
 let nextConnection = 0
 
+interface LocalDescription {
+    type: RTCSdpType
+    sdp: string
+    candidates: string[]
+}
+
 class GatheringConnection {
     readonly id = `pc${(nextConnection += 1)}`
     signalingState: RTCSignalingState = "stable"
@@ -56,10 +63,16 @@ class GatheringConnection {
     ontrack: unknown = null
     onconnectionstatechange: (() => void) | null = null
 
-    private local: { type: RTCSdpType; sdp: string } | null = null
+    private current: LocalDescription | null = null
+    private pending: LocalDescription | null = null
+    /** The candidates of the ICE generation being gathered, or last gathered. */
     private gathered: string[] = []
     private remoteCandidates: string[] = []
     private asked = false
+    private restartWanted = false
+    private restarts = 0
+    /** The peer's last ICE restart this side answered. */
+    private answeredRestart = 0
 
     constructor(
         private readonly gathering: Gathering,
@@ -68,10 +81,23 @@ class GatheringConnection {
         all.set(this.id, this)
     }
 
-    /** As a browser's: the description includes the candidates gathered so far. */
+    /** As a browser's: a pending offer, else what was last agreed. */
     get localDescription(): RTCSessionDescriptionInit | null {
-        if (!this.local) return null
-        return { type: this.local.type, sdp: [this.local.sdp, ...this.gathered].join("\n") }
+        return this.describe(this.pending ?? this.current)
+    }
+
+    get currentLocalDescription(): RTCSessionDescriptionInit | null {
+        return this.describe(this.current)
+    }
+
+    /** As a browser's: a description includes the candidates gathered for it so far. */
+    private describe(local: LocalDescription | null): RTCSessionDescriptionInit | null {
+        return local && { type: local.type, sdp: [local.sdp, ...local.candidates].join("\n") }
+    }
+
+    restartIce() {
+        this.restartWanted = true
+        queueMicrotask(() => { if (this.signalingState === "stable") this.onnegotiationneeded?.() })
     }
 
     addTransceiver() {
@@ -92,22 +118,43 @@ class GatheringConnection {
 
     async setLocalDescription(description?: RTCSessionDescriptionInit) {
         const type = description!.type!
-        this.local = { type, sdp: `v=0 ${type} ${this.id}` }
+        const offered = Number(this.remoteDescription?.sdp?.split("\n")[0].split("ice=")[1] ?? 0)
+        let again = this.iceGatheringState === "new"
+        if (type === "offer" && this.restartWanted) {
+            this.restartWanted = false
+            this.restarts += 1
+            again = true
+        }
+        if (type === "answer" && offered > this.answeredRestart) {
+            this.answeredRestart = offered
+            again = true
+        }
+        if (again) this.gathered = []
+        const local = { type, sdp: `v=0 ${type} ${this.id} ice=${this.restarts}`, candidates: this.gathered }
+        if (type === "offer") {
+            this.pending = local
+        } else {
+            this.current = local
+            this.pending = null
+        }
         this.signalingState = type === "offer" ? "have-local-offer" : "stable"
-        if (this.iceGatheringState === "new") this.gather()
+        if (again) this.gather()
         this.check()
     }
 
     private gather() {
         this.iceGatheringState = "gathering"
+        const generation = this.gathered
         const emit = (candidate: string) => {
-            this.gathered.push(`a=candidate:${candidate}`)
+            // A restart ends the gathering before it.
+            if (generation !== this.gathered) return
+            generation.push(`a=candidate:${candidate}`)
             this.onicecandidate?.({ candidate: { toJSON: () => ({ candidate: `a=candidate:${candidate}` }) } })
         }
         for (let i = 1; i < this.gathering.candidates; i += 1) setTimeout(() => emit(`host-${this.id}-${i}`), i)
         setTimeout(() => {
             emit(`works-${this.id}`)
-            if (!this.gathering.completes) return
+            if (generation !== this.gathered || !this.gathering.completes) return
             this.iceGatheringState = "complete"
             this.onicecandidate?.({ candidate: null })
         }, this.gathering.lastAfterMs)
@@ -115,6 +162,9 @@ class GatheringConnection {
 
     async setRemoteDescription(description: RTCSessionDescriptionInit) {
         this.remoteDescription = description
+        // An answer settles the pending offer; the peer's offer rolls it back.
+        if (description.type === "answer") this.current = this.pending
+        this.pending = null
         this.signalingState = description.type === "offer" ? "have-remote-offer" : "stable"
         this.remoteCandidates.push(...description.sdp!.split("\n").slice(1))
         this.check()
@@ -226,12 +276,22 @@ async function call(network: Network, placement: Record<string, string>, gatheri
     const connections = new Map<string, GatheringConnection>()
     const settings: Gathering = { candidates: 12, lastAfterMs: 30, completes: true, ...gathering }
     const meshes = new Map<string, MeshManager>()
+    const latest = new Map<string, GatheringConnection>()
+    const networkChanged = new Map<string, () => void>()
     for (const [name, node] of Object.entries(placement)) {
         const mesh = new MeshManager({
             channel: createTelepresenceChannel(network.proxy(did(name), node), did(name), "d"),
             callId: "room",
             selfId: `${did(name)}#d`,
-            createPeerConnection: () => new GatheringConnection(settings, connections) as unknown as RTCPeerConnection,
+            createPeerConnection: () => {
+                const connection = new GatheringConnection(settings, connections)
+                latest.set(name, connection)
+                return connection as unknown as RTCPeerConnection
+            },
+            onNetworkChange: (changed) => {
+                networkChanged.set(name, changed)
+                return () => networkChanged.delete(name)
+            },
         })
         await mesh.join(new MediaStream())
         meshes.set(name, mesh)
@@ -246,7 +306,9 @@ async function call(network: Network, placement: Record<string, string>, gatheri
             0,
         )
     const leave = async () => { for (const mesh of meshes.values()) await mesh.leave() }
-    return { meshes, connected, leave }
+    const connection = (name: string) => latest.get(name)!
+    const changeNetwork = (name: string) => networkChanged.get(name)!()
+    return { meshes, connected, connection, changeNetwork, leave }
 }
 
 const pass = (ms: number) => jest.advanceTimersByTimeAsync(ms)
@@ -337,6 +399,35 @@ describe("what a connection puts on the signalling channel", () => {
         await pass(GATHERING_BOUND_MS * 2)
 
         expect(network.ofKind("description")).toEqual([])
+    })
+
+    it("sends an answer still gathering before a new offer takes its place", async () => {
+        const network = new Network()
+        const { connected, connection, changeNetwork, leave } = await call(network, pair)
+        await pass(2_000)
+        expect(connected()).toBe(2)
+        const before = network.sent.length
+        const since = (name: string) =>
+            network.sent.slice(before).filter((sent) => sent.from === did(name)).map((sent) => sent.message.description!)
+
+        // Alice (impolite) restarts ICE; Bob answers, and his answer waits for gathering.
+        changeNetwork("alice")
+        await pass(100)
+        expect(connection("bob").localDescription!.type).toBe("answer")
+        expect(since("bob")).toEqual([])
+
+        // Bob's network changes too. Alice would ignore his offer while hers is unanswered.
+        changeNetwork("bob")
+        // Well inside the sweep's repair interval.
+        await pass(2_000)
+
+        expect(since("bob").map((description) => description.type)).toEqual(["answer", "offer"])
+        const [answer] = since("bob")
+        expect(answer.sdp!.split("\n")[0]).toMatch(/^v=0 answer /)
+        expect(answer.sdp).toMatch(/a=candidate:/)
+        expect(since("alice").map((description) => description.type)).toEqual(["offer", "answer"])
+        expect([connection("alice").signalingState, connection("bob").signalingState]).toEqual(["stable", "stable"])
+        await leave()
     })
 })
 

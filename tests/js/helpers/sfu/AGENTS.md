@@ -514,10 +514,15 @@ The executor refuses a mesh signal for another node while 8 wait
 (`MAX_PENDING_BROADCASTS`), so a pair costs few signals: a description carries
 its candidates (sent when gathering completes, or after
 `GATHERING_BOUND_MS`), and the telepresence channel sends a refused signal for
-one peer again, giving up before `HANDSHAKE_GRACE_MS`. Never send application
-data or a beat again: the agents on the sender's executor already have it.
-`core/src/neighbourhood/MeshManager.signalling.test.ts` pins both. T21's
-`mixed_audio_ms` shows a pair that waited for the sweep as about 10 s.
+one peer again. It schedules no resend at or past `HANDSHAKE_GRACE_MS`, but a
+resend still pending then reports later. Never send application data or a beat
+again: the agents on the sender's executor already have it. A new offer
+replaces an offer still gathering, but an answer still gathering is sent first:
+an impolite peer that waits for it ignores the offer.
+`core/src/neighbourhood/MeshManager.signalling.test.ts` pins these. T21's
+`mixed_audio_ms` is not a pair's handshake time: its clock starts after the
+roster and `sfuServesAllMembers` checks, so it is the audio wait left then, and
+a pair that waited for the sweep can show less than 10 s.
 
 Mesh codecs: the two browsers negotiate with each other. Before the mesh
 applies a peer's description, it removes `max-fs` and `max-fr` from the VP9

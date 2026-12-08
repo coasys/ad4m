@@ -256,9 +256,10 @@ export function agentOfMeshPeer(peerId: string): string {
  *
  * The executor fails a broadcast while its queue for other nodes is full, and
  * only this call knows which message that was. One addressed to a peer is sent
- * again, waiting twice as long each time, and given up before
- * {@link HANDSHAKE_GRACE_MS}; it reports one result, at the end, so the mesh
- * counts it outstanding until then. A peer drops or re-answers a copy it
+ * again, waiting twice as long each time; none is scheduled for
+ * {@link HANDSHAKE_GRACE_MS} or later after the first send, though the last
+ * one's own reply can come after that. It reports one result, at the end, so
+ * the mesh counts it outstanding until then. A peer drops or re-answers a copy it
  * already has, which the agents on this executor do: they got it before the
  * refusal. A message for all (application data, a beat) is not sent again,
  * because they would get it twice.
@@ -520,7 +521,7 @@ interface PeerSlot {
     /** Candidates that cannot be applied yet, each with the peer connection that gathered it. */
     earlyCandidates: { gen?: string; candidate: RTCIceCandidateInit }[]
     /** A local description waiting for ICE gathering; see {@link MeshManager.sendDescription}. */
-    unsent: { send: () => void; timer: ReturnType<typeof setTimeout> } | null
+    unsent: { type: RTCSdpType; send: () => void; timer: ReturnType<typeof setTimeout> } | null
     /** The last description this side sent, so a lost one can be sent again rather than rebuilt. */
     lastSent: Extract<CallBody, { kind: "description" }> | null
     /** How many offers this connection has made: the last one's `offer` number. */
@@ -1030,8 +1031,13 @@ export class MeshManager {
      * what a message per candidate would, and those overrun the executor's
      * broadcast queue. Candidates gathered later go one by one.
      * A connection that reports no gathering state has nothing to wait for.
+     *
+     * A new offer replaces an offer still waiting. An answer still waiting goes
+     * first: the peer has its own offer out until the answer lands, and an
+     * impolite one ignores ours as glare.
      */
     private sendDescription(peerId: string, slot: PeerSlot): void {
+        if (slot.unsent?.type === "answer") slot.unsent.send()
         this.dropUnsent(slot)
         const pc = slot.pc
         const { type } = pc.localDescription!
@@ -1040,10 +1046,12 @@ export class MeshManager {
         const superseded = type === "answer" && slot.offers > 0 ? slot.offers : undefined
         const send = () => {
             this.dropUnsent(slot)
+            // Read now: it includes the candidates gathered since it was set. A newer
+            // offer hides an answer from `localDescription`, not from the current one.
+            const local = type === "answer" ? (pc.currentLocalDescription ?? pc.localDescription) : pc.localDescription
             slot.lastSent = {
                 kind: "description",
-                // Read now: it includes the candidates gathered since it was set.
-                description: { type, sdp: pc.localDescription!.sdp },
+                description: { type, sdp: local!.sdp },
                 ...(offer !== undefined ? { offer } : {}),
                 ...(superseded !== undefined ? { superseded } : {}),
             }
@@ -1054,7 +1062,7 @@ export class MeshManager {
             pc.iceGatheringState === undefined ||
             (pc.iceGatheringState === "complete" && /^a=candidate:/m.test(pc.localDescription!.sdp ?? ""))
         if (gathered) send()
-        else slot.unsent = { send, timer: setTimeout(send, GATHERING_BOUND_MS) }
+        else slot.unsent = { type, send, timer: setTimeout(send, GATHERING_BOUND_MS) }
     }
 
     private dropUnsent(slot: PeerSlot): void {
@@ -1848,7 +1856,9 @@ export class MeshManager {
                  * Before the description is applied. Afterwards the offer's
                  * sections are already on this connection, beside any it created.
                  */
-                // A description of ours still waiting is rolled back or replaced by this one.
+                // A description of ours still waiting is rolled back or replaced by this one:
+                // an answer here means that was an offer, and an offer here is one we
+                // answer anew (a waiting answer was to the peer's earlier offer).
                 this.dropUnsent(slot)
                 if (description.type === "offer" && this.shouldReseatForOffer(slot)) this.reseat(peerId, slot)
                 await slot.pc.setRemoteDescription(
