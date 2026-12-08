@@ -1263,6 +1263,48 @@ async fn a_refresh_writes_the_first_record_a_create_could_not() {
     assert_eq!(note_of(&vault, &scid, "d1"), None);
 }
 
+/// The vault can fail to tell its key right after the publish. The receipt is kept by then: the
+/// create reports the vault on the record, and the next refresh writes the first record with the
+/// words' recovery key, without the words.
+#[tokio::test]
+async fn a_create_whose_index_read_fails_leaves_its_receipt_for_a_refresh() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let inner = Arc::new(MemoryVault::new());
+    let vault = FaultVault::new(inner.clone());
+    vault
+        .fail_index_after_incept
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let created = confirmed(220)
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(created.record, Some(Err(ClientError::Vault(_)))),
+        "{:?}",
+        created.record
+    );
+    assert!(inner.pending_incepts().unwrap().is_empty());
+    assert_eq!(record::read(&a, &*inner, &created.did).await.unwrap(), None);
+
+    let refreshed = refresh_master(&a, &*inner, &created.did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    assert_eq!(proven_index(&a, &*inner, &created.did, "d1").await, Some(0));
+    let opened = record::read(&a, &*inner, &created.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.recovery.unwrap().key, recovery_key_of_words(220));
+    assert_eq!(note_of(&*inner, &created.scid, "d1"), None);
+    words_open_the_record(&store, 220).await;
+}
+
 /// The words of `entropy` alone, on a computer the log does not list, open the record.
 async fn words_open_the_record(store: &Arc<TestStore>, entropy: u8) {
     let new = custody(store, 9);
@@ -1530,6 +1572,9 @@ async fn a_repair_keeps_a_recovery_key_installed_under_its_write() {
     assert!(racing.rpc().done.get());
     let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
     assert_eq!(opened.recovery.unwrap().key, given);
+    assert_eq!(proven_index(&a, &vault, &did, "d1").await, Some(0));
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    assert_eq!(note_of(&vault, scid, "d1"), None);
 }
 
 #[tokio::test]
@@ -13497,6 +13542,9 @@ struct FaultVault {
     /// The first custody-epoch read after a publish is done fails, once.
     fail_epoch_after_publish: std::sync::atomic::AtomicBool,
     published: std::sync::atomic::AtomicBool,
+    /// The first master-index read after a `create`'s publish is answered fails, once.
+    fail_index_after_incept: std::sync::atomic::AtomicBool,
+    incepted: std::sync::atomic::AtomicBool,
     again_after_store: std::sync::atomic::AtomicBool,
     /// Master `.1` of `.0`, stored again right before the next release is written: another
     /// app on the same device completes a take of the same key (stored, its note cleared, its
@@ -13518,6 +13566,8 @@ impl FaultVault {
             fail_forget: false.into(),
             fail_epoch_after_publish: false.into(),
             published: false.into(),
+            fail_index_after_incept: false.into(),
+            incepted: false.into(),
             again_after_store: false.into(),
             store_before_release: std::sync::Mutex::new(None),
             fact_after_keep: std::sync::Mutex::new(None),
@@ -13622,6 +13672,13 @@ impl Vault for FaultVault {
         Ok(stored)
     }
     fn master_index(&self, scid: &str) -> Result<Option<u32>, ad4m_identity_client::VaultError> {
+        if self.incepted.load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .fail_index_after_incept
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Self::crashed());
+        }
         self.inner.master_index(scid)
     }
     fn keep_holder_fact(
@@ -13693,6 +13750,8 @@ impl Vault for FaultVault {
         self.inner.pending_incepts()
     }
     fn incept_published(&self, scid: &str) -> Result<(), ad4m_identity_client::VaultError> {
+        self.incepted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.inner.incept_published(scid)
     }
     fn keep_push(&self, push: &PendingPush) -> Result<(), ad4m_identity_client::VaultError> {

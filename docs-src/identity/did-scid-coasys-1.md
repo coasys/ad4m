@@ -1300,16 +1300,16 @@ current master key:
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
   `vault` id of the vault that keeps master #0 and its `holderFact`, so it
   counts as a copy and a rotation on another device sends it the new master key. When that
-  write fails, the app's next refresh writes the first version from its custody note. Before the
-  write, the app keeps on that note the words' recovery key with master #0's attestation, so
+  write, or a step before it, fails, the app's next refresh writes the first version from its
+  custody note. Before the write, the app keeps on that note the words' recovery key with master #0's attestation, so
   this first version names it too, signed by master #0, and the words open it. A refresh adds the
   key the same way to a record that another write made meanwhile without it, and never over a
   recovery key that the record names. A mark that leaves the record without a recovery key keeps
   the note. The repair runs
   only while that note is saved and the record is missing, or lacks the key or the mark. A
   creation write that landed with its answer lost leaves the full record: the next refresh finds
-  it and clears the note. An app stopped between the publish and the note has neither, and the
-  record waits for a rotation.
+  it and clears the note. An app that stops, or whose vault fails, before it saves the note has
+  neither, and the record waits for a rotation.
 - *Chooses who gets a rotated master by its own word, on a log read last.* After a rotation the
   app writes the record, then reads the log and the record again and sends master *n*+1 only
   to the devices

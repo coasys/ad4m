@@ -77,10 +77,11 @@ pub struct Created {
     /// The record write that sets the words' recovery key and lists this device as holding
     /// master #0, or as holding none where the vault refused the holder fact and keeps the
     /// key with none (`None` from [`resume`], which has no words; a later rotation sets it).
-    /// The identity stands either way. After a failed write, the next
+    /// The identity stands either way. After a failed write, or a failed step before it, the next
     /// [`refresh_master`](crate::flows::master::refresh_master) writes the first record from the
     /// receipt this call kept, with the words' recovery key it carries (one more unlock: only
-    /// the master installs that key).
+    /// the master installs that key). A vault that failed to keep the receipt leaves nothing to
+    /// write from.
     pub record: Option<Result<u64, ClientError>>,
 }
 
@@ -199,13 +200,14 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     // public from here, so what fails is reported on the record; no mark is written without
     // its fence.
     let written = async {
-        let kept = vault.master_index(&created.scid)?;
-        let master = master_of(seed, 0)?;
         // The receipt for this call's own store, now that the device has a key id: the mark
-        // below holds exactly what this call kept.
+        // below holds exactly what this call kept. It comes before every other step: the
+        // incept is forgotten, so only the receipt lets a refresh write the record.
         if let Some((_, owed)) = &owed {
             master::commit_own(vault, &created.scid, &created.device_key_id, owed)?;
         }
+        let kept = vault.master_index(&created.scid)?;
+        let master = master_of(seed, 0)?;
         let mut unproven = None;
         if let (Some(epoch), Some(0)) = (installed, kept) {
             // Custody that moved on since keeps nothing, and the mark follows the vault.
