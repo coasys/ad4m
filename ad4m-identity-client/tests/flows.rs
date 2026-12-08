@@ -1829,7 +1829,7 @@ async fn a_bot_offer_adds_a_device_key_with_the_bot_mark_by_the_same_flow() {
     let log = a.log(&did, 0, true).await.unwrap();
     let events: Vec<ad4m_identity_core::Event> = serde_json::from_value(json!(log.events)).unwrap();
     let chain = ad4m_identity_core::fold(&events).unwrap();
-    assert!(chain.state().is_bot(&"d2".to_string()));
+    assert!(chain.state().is_bot("d2"));
     let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
     assert!(!opened.record.devices.is_empty());
     assert!(record::read(&b, &vault, &did).await.is_err());
