@@ -33,6 +33,7 @@ const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const { startTab } = await import(path.join(root, 'web-executor/js/multitab.ts'));
 const { WorkerHost } = await import(path.join(root, 'web-executor/js/WorkerSocket.ts'));
+const { plannedStop } = await import(path.join(root, 'web-executor/js/stop.ts'));
 
 let origin = 0;
 /** A fresh lock + channel name per case, as if each case were its own origin. */
@@ -399,6 +400,48 @@ test('close during an attached boot fences it: nothing runs after close, the loc
   await tick(50);
   if (w.executed.length) fail(`executed after close: ${w.executed}`);
   await within(2000, c.tab.leading, 'probe leading after the boot settled');
+  c.tab.close();
+});
+
+test('close while only the build probe is out: the ready Worker flushes, then closes, then terminates; the lock waits', async () => {
+  const n = names();
+  const events = [];
+  const pending = [];
+  const persisted = [];
+  let host;
+  host = new WorkerHost((message) => queueMicrotask(() => {
+    if (events.includes('terminate')) return;
+    if (message.op === 'boot') { host.receive({ op: 'ready' }); return; }
+    if (message.op !== 'call') return;
+    events.push(message.call);
+    const reply = (result) => host.receive({ op: 'reply', id: message.id, ok: true, result });
+    switch (message.call) {
+      case 'executor.status': return; // never answers: the probe stays out (no storage gate)
+      case 'perspective.add': pending.push('p1'); return reply({ ok: true });
+      case 'files.flush': persisted.push(...pending.splice(0)); return reply(null);
+      case 'worker.close': return reply('closed');
+      default: return reply(null);
+    }
+  }));
+  let terminated;
+  const terminatedP = new Promise((resolve) => { terminated = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    attach(host, () => { events.push('abort'); host.died('aborted'); });
+    host.boot();
+    await host.ready;
+    return { host, stop: () => plannedStop(host, () => { events.push('terminate'); terminated(); }) };
+  } });
+  await untilTrue(() => events.includes('executor.status'), 1000, 'build probe sent');
+  // A mutation completes on the ready Worker while the probe is still out.
+  await within(500, a.call('perspective.add', {}), 'mutation reply');
+  const c = probe(n);
+  a.close();
+  a.leading.catch(() => {});
+  await within(1000, terminatedP, 'Worker terminated');
+  const order = events.filter((e) => ['files.flush', 'worker.close', 'terminate', 'abort'].includes(e)).join(',');
+  if (order !== 'files.flush,worker.close,terminate') fail(`stop order ${order}`);
+  if (persisted.join() !== 'p1') fail(`write not persisted before terminate: ${persisted}`);
+  await within(2000, c.tab.leading, 'probe leading after the stop');
   c.tab.close();
 });
 
