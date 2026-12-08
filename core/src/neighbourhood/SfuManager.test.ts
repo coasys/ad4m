@@ -899,6 +899,45 @@ test("a roster that arrives before the join completes applies after it", async (
     expect(joined).toEqual([ALICE])
 })
 
+test("an older roster held for the join does not remove someone the join's mapping added (#2109 job 114487)", async () => {
+    const api = fakeApi()
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementation(() => join.promise)
+    const { manager, joined, left } = recordedManager(api)
+    const joining = manager.join(fakeStream())
+    await flush()
+
+    // Published before Bob joined, delivered while this join is in flight.
+    api.emitRoster(roster([["pa", ALICE]]))
+    await flush()
+    // The join landed after Bob: its mapping names him.
+    join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
+    await joining
+    await flush()
+
+    expect(left).toEqual([])
+    expect(joined.sort()).toEqual([ALICE, BOB].sort())
+    await manager.leave()
+})
+
+test("a roster after the join that leaves someone out still removes them", async () => {
+    const api = fakeApi()
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementation(() => join.promise)
+    const { manager, left } = recordedManager(api)
+    const joining = manager.join(fakeStream())
+    await flush()
+    api.emitRoster(roster([["pa", ALICE]]))
+    join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
+    await joining
+    await flush()
+
+    api.emitRoster(roster([["pa", ALICE]]))
+    await flush()
+    expect(left).toEqual([BOB])
+    await manager.leave()
+})
+
 test("a roster for another room is ignored", async () => {
     const api = fakeApi()
     const { manager, joined } = recordedManager(api)

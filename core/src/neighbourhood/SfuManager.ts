@@ -430,6 +430,8 @@ export class SfuManager {
      *  revisions across all its rooms, and a restarted executor counts
      *  from 1 again. */
     private rosterRevision = 0
+    /** Whether the join reply of the current connection has been applied. */
+    private joinLanded = false
     /** The receive-stall watchdog's poll, while a connection is the call's: see `watchReceiving`.
      *  The one timer of the call layer's media judgement: RTP statistics raise no event, so they
      *  are read at an interval. */
@@ -861,6 +863,10 @@ export class SfuManager {
             }),
             false,
         )
+        this.joinLanded = true
+        console.debug(
+            `SFU roster: join mapping applied, held revision ${this.rosterRevision}, ids [${session.streamMapping.join(",")}]`,
+        )
 
         // Flush buffered trickle ICE candidates
         joinComplete = true
@@ -1149,6 +1155,7 @@ export class SfuManager {
         this.offerQueue = Promise.resolve()
         this.listedAtRevision = 0
         this.rosterRevision = 0
+        this.joinLanded = false
         // Per-session offer state: offer ids name one session's offers,
         // so this session decides on its own ids afresh, and the old
         // session's last answer is not this one's to send.
@@ -1175,11 +1182,21 @@ export class SfuManager {
         )
         this.rosterUnsubscribe = this.neighbourhood.subscribeSfuRoomRoster((roster) => {
             if (!ours(roster) || this.state.peerConnection !== pc) return
-            if (roster.revision <= this.rosterRevision) return
+            if (roster.revision <= this.rosterRevision) {
+                this.traceRoster("stale", roster)
+                return
+            }
             this.rosterRevision = roster.revision
+            // The join reply's mapping carries no revision, so a roster received
+            // before it settles cannot be ordered against it: it may predate a
+            // session the mapping names (#2109 job 114487). Only the newest such
+            // roster applies, and it only adds; the next roster removes for real.
+            const beforeJoin = !this.joinLanded
+            this.traceRoster(beforeJoin ? "held" : "apply", roster)
             void joined.then(() => {
                 if (this.state.peerConnection !== pc) return
-                this.applyRoster(roster.participants, true)
+                if (beforeJoin && roster.revision !== this.rosterRevision) return
+                this.applyRoster(roster.participants, !beforeJoin)
                 this.noticeRoster(pc, roster.participants, roster.revision)
             })
         })
@@ -1524,6 +1541,15 @@ export class SfuManager {
             }
             this.emit("participant-left", participant)
         }
+    }
+
+    /** Debug trace of every roster received, so CI artifacts show revisions and sessions. */
+    private traceRoster(verdict: "stale" | "held" | "apply", roster: SfuRoomRoster): void {
+        console.debug(
+            `SFU roster ${verdict}: revision ${roster.revision} (applied ${this.rosterRevision}), ids [${roster.participants
+                .map((p) => p.participantId)
+                .join(",")}]`,
+        )
     }
 
     /** The participant for session `participantId` of `did`, joining them to the call if they are new. */
