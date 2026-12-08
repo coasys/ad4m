@@ -206,7 +206,6 @@ impl LanguageController {
         crate::language_host::language::expression_get(lang_address, expression_address).await
     }
 
-
     /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native
     /// `verify_expression_proof` does on every read. Whatever the URL carried in those fields is
     /// overwritten. The check is `identity::check_signed_own`, the stubs' one real-work path:
