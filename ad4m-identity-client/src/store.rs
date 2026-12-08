@@ -53,7 +53,7 @@
 //!
 //! | `identity.*` | Route |
 //! |---|---|
-//! | `status` | for the identity above, `GET /v1/logs/{scid}` for `keyId`, `revoked`, `head` |
+//! | `status` | for the identity above, `GET /v1/logs/{scid}` for `keyId`, `revoked`, `unlinked`, `head` |
 //! | `log` | `GET /v1/logs/{scid}` paged from 0 to the head; `from` only trims the answer |
 //! | `keyOwner` | `GET /v1/keys/{key}` (`404` → `null`) |
 //! | `publish` | `POST /v1/logs/{scid}/events` (`409` → head when the log holds the events) |
@@ -1037,7 +1037,8 @@ impl ViaStore {
     }
 
     /// `identity.status`: the keys this device holds, the identity it speaks for
-    /// ([`ViaStore::scid_of_self`]), and `keyId`, `revoked`, `head` from the folded log.
+    /// ([`ViaStore::scid_of_self`]), and `keyId`, `revoked`, `unlinked`, `head` from the
+    /// folded log.
     async fn status(&self) -> Result<Value, RpcError> {
         let mut out = json!({
             "did": Value::Null,
@@ -1045,6 +1046,7 @@ impl ViaStore {
             "deviceEnc": self.enc.enc(),
             "keyId": Value::Null,
             "revoked": Value::Null,
+            "unlinked": Value::Null,
             "head": Value::Null,
             "fork": Value::Null,
             "storeBehind": Value::Null,
@@ -1061,10 +1063,9 @@ impl ViaStore {
         let state = chain.state();
         let key_id = state.key_id_of(&self.device.key());
         out["keyId"] = key_id.map_or(Value::Null, |id| json!(id));
-        out["revoked"] = key_id
-            .and_then(|id| state.keys.get(id))
-            .and_then(|r| r.revoked)
-            .map_or(Value::Null, |r| json!(r));
+        let record = key_id.and_then(|id| state.keys.get(id));
+        out["revoked"] = json!(record.and_then(|r| r.revoked));
+        out["unlinked"] = json!(record.and_then(|r| r.unlinked));
         out["head"] = serde_json::to_value(head).unwrap_or(Value::Null);
         Ok(out)
     }
@@ -1481,6 +1482,7 @@ impl ViaStore {
                     "bot": record.bot,
                     "addedSeq": record.added,
                     "revokedSeq": record.revoked,
+                    "unlinkedSeq": record.unlinked,
                     "thisDevice": record.sign == key,
                 })
             })

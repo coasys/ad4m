@@ -12,6 +12,7 @@ use ad4m_identity_client::flows::link::LinkFlow;
 use ad4m_identity_client::flows::master::{refresh_master, remove_master, take_master, Refreshed};
 use ad4m_identity_client::flows::requests::{answer, ask_for_master, check_poster, Answered};
 use ad4m_identity_client::flows::revoke::revoke;
+use ad4m_identity_client::flows::unlink::unlink_key;
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::store::{
     Checkpoint, CheckpointError, HttpClient, HttpError, HttpRequest, HttpResponse, LogCheckpoints,
@@ -1832,6 +1833,71 @@ async fn a_bot_offer_links_through_via_store_and_the_bot_signs_nothing_for_the_p
         "{}",
         refusal.message
     );
+}
+
+// A device the log shows unlinked: `identity.devices` names the seq in `unlinkedSeq` and the
+// device's own `identity.status` in `unlinked`, as the executor answers both from the log. A
+// live key has `null`, and an unlink is no revoke.
+#[tokio::test]
+async fn an_unlinked_device_shows_the_unlink_seq_in_devices_and_status() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 48).await;
+
+    let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+    let other = phone(&router, 9, None);
+    let claimed = claim(&other, &flow.offer_string(), None).await;
+    accept(&other, &claimed["offerId"]).await;
+    confirm(&flow).await;
+    join_status(&other, &claimed["offerId"]).await;
+    let linked = status(&other).await;
+    assert_eq!(linked["keyId"], "d2");
+    assert_eq!(linked.get("unlinked"), Some(&Value::Null), "{linked}");
+
+    let unlinked = unlink_key(
+        &holder,
+        &holder_vault,
+        &did,
+        &"d2".to_string(),
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let seq = unlinked.head.seq;
+
+    let devices = holder
+        .rpc()
+        .call("identity.devices", json!({}))
+        .await
+        .unwrap();
+    let seqs: Vec<(&str, Option<&Value>, Option<&Value>)> = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["keyId"].as_str().unwrap(),
+                d.get("unlinkedSeq"),
+                d.get("revokedSeq"),
+            )
+        })
+        .collect();
+    let (none, at) = (Value::Null, json!(seq));
+    assert_eq!(
+        seqs,
+        [
+            ("d1", Some(&none), Some(&none)),
+            ("d2", Some(&at), Some(&none)),
+        ]
+    );
+
+    let own = status(&other).await;
+    assert_eq!(own["unlinked"], json!(seq), "{own}");
+    assert!(own["revoked"].is_null(), "{own}");
+    let holders = status(&holder).await;
+    assert_eq!(holders.get("unlinked"), Some(&Value::Null), "{holders}");
 }
 
 // The restore's record reads and writes: a record sealed with `recoveryKey` is read through
