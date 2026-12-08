@@ -908,8 +908,14 @@ test("an older roster held for the join does not remove someone the join's mappi
     await flush()
 
     // Published before Bob joined, delivered while this join is in flight.
-    api.emitRoster(roster([["pa", ALICE]]))
+    const held = roster([["pa", ALICE]])
+    api.emitRoster(held)
     await flush()
+    // The executor's current roster, asked after the join, has Bob.
+    api.sfuCallResume.mockResolvedValue({
+        listed: true,
+        roster: { revision: nextRevision++, participants: [...held.participants, { participantId: "pb", agentDid: BOB }] },
+    })
     // The join landed after Bob: its mapping names him.
     join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
     await joining
@@ -927,13 +933,62 @@ test("a roster after the join that leaves someone out still removes them", async
     const { manager, left } = recordedManager(api)
     const joining = manager.join(fakeStream())
     await flush()
-    api.emitRoster(roster([["pa", ALICE]]))
+    const held = roster([["pa", ALICE]])
+    api.emitRoster(held)
+    // The post-join reconcile still sees Bob; he leaves only afterwards.
+    api.sfuCallResume.mockResolvedValue({
+        listed: true,
+        roster: { revision: nextRevision++, participants: [...held.participants, { participantId: "pb", agentDid: BOB }] },
+    })
     join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
     await joining
     await flush()
 
     api.emitRoster(roster([["pa", ALICE]]))
     await flush()
+    expect(left).toEqual([BOB])
+    await manager.leave()
+})
+
+test("someone who leaves during the join is removed by the post-join reconcile, with no later roster (Lal on #2156)", async () => {
+    const api = fakeApi()
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementation(() => join.promise)
+    const { manager, joined, left } = recordedManager(api)
+    const joining = manager.join(fakeStream())
+    await flush()
+
+    // Bob left after the executor snapshotted the join's mapping; the roster says so.
+    const held = roster([["pa", ALICE]])
+    api.emitRoster(held)
+    api.sfuCallResume.mockResolvedValue({ listed: true, roster: { revision: nextRevision++, participants: held.participants } })
+    join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
+    await joining
+    await flush()
+    await flush()
+
+    expect(joined.sort()).toEqual([ALICE, BOB].sort())
+    expect(api.sfuCallResume).toHaveBeenCalledTimes(1)
+    expect(left).toEqual([BOB])
+    await manager.leave()
+})
+
+test("the post-join reconcile applies a roster of the same revision as the held one", async () => {
+    const api = fakeApi()
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementation(() => join.promise)
+    const { manager, left } = recordedManager(api)
+    const joining = manager.join(fakeStream())
+    await flush()
+
+    const held = roster([["pa", ALICE]])
+    api.emitRoster(held)
+    api.sfuCallResume.mockResolvedValue({ listed: true, roster: { revision: held.revision, participants: held.participants } })
+    join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
+    await joining
+    await flush()
+    await flush()
+
     expect(left).toEqual([BOB])
     await manager.leave()
 })

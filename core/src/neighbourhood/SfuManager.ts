@@ -432,6 +432,10 @@ export class SfuManager {
     private rosterRevision = 0
     /** Whether the join reply of the current connection has been applied. */
     private joinLanded = false
+    /** A roster held for the join applied only additively: the next `sfu.callResume`
+     *  reply's roster applies as complete even at the same revision, so a departure
+     *  during the join takes effect without waiting for another roster event. */
+    private reconcileAfterJoin = false
     /** The receive-stall watchdog's poll, while a connection is the call's: see `watchReceiving`.
      *  The one timer of the call layer's media judgement: RTP statistics raise no event, so they
      *  are read at an interval. */
@@ -1156,6 +1160,7 @@ export class SfuManager {
         this.listedAtRevision = 0
         this.rosterRevision = 0
         this.joinLanded = false
+        this.reconcileAfterJoin = false
         // Per-session offer state: offer ids name one session's offers,
         // so this session decides on its own ids afresh, and the old
         // session's last answer is not this one's to send.
@@ -1197,7 +1202,15 @@ export class SfuManager {
                 if (this.state.peerConnection !== pc) return
                 if (beforeJoin && roster.revision !== this.rosterRevision) return
                 this.applyRoster(roster.participants, !beforeJoin)
+                if (!beforeJoin) this.reconcileAfterJoin = false
                 this.noticeRoster(pc, roster.participants, roster.revision)
+                // The held roster could not remove anyone: ask the executor for the
+                // current roster once, and apply that as complete (Lal on #2156).
+                if (beforeJoin && this.rosterRevision === roster.revision) {
+                    this.reconcileAfterJoin = true
+                    // A roster without this session has already asked.
+                    if (this.resumeInFlight !== pc) this.resume(pc)
+                }
             })
         })
         // A notice can name the id the join in flight is about to return.
@@ -1481,7 +1494,12 @@ export class SfuManager {
             void this.reconnect()
             return
         }
-        if (result.roster && result.roster.revision > this.rosterRevision) {
+        const reconcile = this.reconcileAfterJoin
+        this.reconcileAfterJoin = false
+        if (
+            result.roster &&
+            (result.roster.revision > this.rosterRevision || (reconcile && result.roster.revision === this.rosterRevision))
+        ) {
             this.rosterRevision = result.roster.revision
             this.applyRoster(result.roster.participants, true)
             // The reply says the session is listed, whatever the roster it carries shows.
