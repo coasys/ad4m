@@ -24,8 +24,6 @@ export interface WebExecutor {
   WorkerSocket: WorkerHost['WorkerSocket']
   /** Resolves with the reason once the Worker is dead. */
   dead: Promise<string>
-  /** Panics in the core (worker-death test only). */
-  panicForTest(message: string): void
   terminate(): Promise<void>
   worker: Worker
 }
@@ -50,7 +48,6 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   return {
     WorkerSocket: host.WorkerSocket,
     dead: host.dead,
-    panicForTest: (message) => host._post({ op: 'panic-for-test', message }),
     terminate: async () => {
       host.shutDown()
       await worker.terminate()

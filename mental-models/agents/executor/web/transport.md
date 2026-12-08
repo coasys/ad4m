@@ -14,13 +14,13 @@ A page talks to the [web executor](README.md) with `Ad4mClient` and a `WorkerSoc
 4. The message loop is the [RPC API](../../interfaces/rpc-api.md). This transport sends no WebSocket protocol ping. It does not close an idle connection.
 5. A panic aborts the Wasm module. The Worker posts `{op: 'dead', reason}`. Every open socket closes with code 1011 and that reason. A later socket closes the same way. When the host stops the Worker, sockets close with code 1001.
 
-`dispatch` stays the one-frame entry for the smoke test. It stands outside a connection ([Web executor boot](boot.md)).
+There is no other way in: the smoke test and the wasm tests use `connect` too. The test-only `panic_for_test` export and its `panic-for-test` op exist only in a `test-hooks` build.
 
 </details>
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/web/session.rs](../../../../rust-executor/src/web/session.rs): `connect`, `Socket`. The writer calls `ConnStats::sent` and `ConnStats::pong_left`.
+- [rust-executor/src/web/session.rs](../../../../rust-executor/src/web/session.rs): `connect`, `Socket`. The writer calls `ConnStats::wrote`, as the native writer does.
 - [rust-executor/src/api/rpc_session.rs](../../../../rust-executor/src/api/rpc_session.rs): `serve`, `Connection`, `ConnStats`, `PONG`. The [RPC API](../../interfaces/rpc-api.md) owns this loop.
 - [web-executor/src/lib.rs](../../../../web-executor/src/lib.rs): wasm-bindgen `connect`, `Connection`, `on_panic`. Empty on native.
 - [web-executor/js/protocol.ts](../../../../web-executor/js/protocol.ts): the host and Worker messages. `CLOSE_DEAD` is 1011.

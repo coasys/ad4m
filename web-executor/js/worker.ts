@@ -15,7 +15,8 @@ export interface WebExecutorCore {
   boot(config: string, logLevel?: string): void
   connect(token: string, onFrame: (text: string) => void, onClosed: () => void): CoreConnection
   on_panic(callback: (message: string) => void): void
-  panic_for_test(message: string): void
+  /** Only in a `test-hooks` build (`build.sh node test`); a release core has no such export. */
+  panic_for_test?(message: string): void
 }
 
 export interface CoreConnection {
@@ -104,7 +105,12 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
         connections.delete(message.cid)
         connection?.close()
       }); break
-      case 'panic-for-test': guarded(() => core.panic_for_test(message.message)); break
+      // Answered only by a test build of the core; a release core ignores it.
+      case 'panic-for-test': {
+        const panic = core.panic_for_test
+        if (typeof panic === 'function') guarded(() => panic.call(core, message.message))
+        break
+      }
     }
   }
 

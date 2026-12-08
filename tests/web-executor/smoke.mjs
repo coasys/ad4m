@@ -37,9 +37,23 @@ const fail = (msg) => { throw new Error(msg); };
 const events = [];
 let nextId = 0;
 
+// The calls go over one connection of the core (`connect`, no token: the operator), as a
+// page's WorkerSocket sends them. Opened after `boot`.
+let callConn;
+const pending = new Map();
+function openCalls() {
+  callConn = core.connect('', (text) => {
+    const frame = JSON.parse(text);
+    pending.get(frame.id)?.(frame);
+    pending.delete(frame.id);
+  }, () => {});
+}
+
 async function call(type, params) {
   const id = `smoke-${++nextId}`;
-  const reply = JSON.parse(await core.dispatch(JSON.stringify({ id, type, params })));
+  const replied = new Promise((resolve) => pending.set(id, resolve));
+  if (!callConn.send(JSON.stringify({ id, type, params }))) fail('the call connection is closed');
+  const reply = await replied;
   if (reply.id !== id) fail(`reply id ${reply.id} for request ${id}`);
   if (reply.error) fail(`${reply.error.code} ${reply.error.message}`);
   return reply.result;
@@ -89,13 +103,14 @@ let passed = 0;
 const t0 = performance.now();
 core.boot('{}', process.env.SMOKE_LOG || 'error');
 console.log(`boot ${ms(performance.now() - t0)}`);
+openCalls();
 // The events: one connection of the core's own loop (`connect`), watching the three kinds the
-// calls cause. The calls themselves go through `dispatch`, one frame each.
+// calls cause. The calls themselves go over the call connection, one frame each.
 const watch = { 'agent-status-changed': null, 'perspective-added': null, 'link-added': null };
 const eventsSeen = Promise.withResolvers();
 let watchConn; // Keep the wasm Connection alive until its final watched event.
 await new Promise((resolve) => {
-  watchConn = core.connect((frame) => {
+  watchConn = core.connect('', (frame) => {
     const msg = JSON.parse(frame);
     if (msg.id === 'watch') resolve();
     else if (msg.type) {
@@ -138,7 +153,7 @@ if (survivorSaw({ type: 'query-subscription-update', subscriptionId: 'survivor',
 function queryConnection() {
   const closed = Promise.withResolvers(), changed = Promise.withResolvers();
   const replies = new Map();
-  const conn = core.connect((text) => {
+  const conn = core.connect('', (text) => {
     const frame = JSON.parse(text);
     replies.get(frame.id)?.resolve(frame);
     if (survivorSaw(frame)) changed.resolve();
@@ -184,6 +199,7 @@ if (idle > 0) {
 await Promise.race([eventsSeen.promise, new Promise((_, reject) =>
   realSetTimeout(() => reject(new Error('missing smoke event: ' + events.map((e) => e.type))), 5000))]);
 watchConn.close();
+callConn.close();
 console.log(`events: ${events.length} (${[...new Set(events.map((e) => e.type))].join(', ')})`);
 console.log(`${passed}/6 ok`);
 process.exit(passed === 6 ? 0 : 1);

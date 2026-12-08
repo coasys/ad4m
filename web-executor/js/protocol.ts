@@ -7,7 +7,8 @@
 //                                    `?token=`; empty for the operator)
 //   {op: 'send', cid, text}          one client frame on it
 //   {op: 'close', cid}               the socket closed: end the connection
-//   {op: 'panic-for-test', message}  only for tests/web-executor/worker-death.test.mjs
+//   {op: 'panic-for-test', message}  test builds only (feature test-hooks, pkg/node-test):
+//                                    a release core has no panic_for_test and ignores it
 // Worker -> host:
 //   {op: 'ready'}                    the core booted
 //   {op: 'frame', cid, text}         one frame the core sent on `cid` (reply, pong, event)

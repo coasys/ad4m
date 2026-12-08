@@ -1,8 +1,8 @@
 # Web executor boot
 
-The [web executor](README.md) starts in memory. `dispatch` serves one RPC frame at a time, outside a connection. The crate `web-executor` exports `boot` and `dispatch` for that. A page's sockets are [Web executor transport](transport.md). A reload starts with no agent and no perspectives.
+The [web executor](README.md) starts in memory. The crate `web-executor` exports `boot`. Every call then goes through a connection: a page's sockets are [Web executor transport](transport.md). A reload starts with no agent and no perspectives.
 
-**Why:** The host has no disk path and no HTTP server of its own. `boot` opens one operator session with an empty token on a loopback listener, the same rule as an executor with no admin credential. Every `dispatch` uses that session.
+**Why:** The host has no disk path and no HTTP server of its own. A connection with an empty token is the operator: a loopback listener on an executor with no admin credential, the native rule. `boot` checks that this holds.
 
 **Parent:** [Web executor](README.md)
 
@@ -11,7 +11,7 @@ The [web executor](README.md) starts in memory. `dispatch` serves one RPC frame 
 1. `boot(config_json)` reads a JSON object. Every key is optional. Unknown keys are refused. `{}` is the default. `languageLanguageOnly` is stored and has no effect: no system language loads. A second boot fails.
 2. The core sets `Ad4mConfig::unprepared()` with no app data path, Holochain off and the dapp server off. SQLite is `:memory:`. The wallet is a `LocalWallet`. The agent service uses the path prefix `/ad4m-web`, which is only a key in [rt::fs](../runtime.md). Each perspective's store is in memory.
 3. The operator context is `RequestContext::open` with an empty token and `ListenerReach::Loopback`.
-4. `dispatch(frame_json)` takes one frame `{id, type, params}` and returns `{id, result}` or `{id, error}`. It does not fail the promise. A frame that is not JSON answers 400. A call before `boot` answers 503. It does not serve `events.watch` or `request.cancel`. Its context has no `connection_id`.
+4. There is no one-frame entry: tests use `connect` as a page does.
 5. `load_core_system_languages` returns `Ok(())`. There is no system language to load. A later request for a language still answers that the language runtime is not available. `agent.generate` and `agent.unlock` call this after the keys are made.
 6. The SPARQL eval watchdog is a task ([eval_watchdog.rs](../../../../rust-executor/src/web/eval_watchdog.rs)), not a thread. `spawn_blocking` runs the eval on the caller's stack before that task is polled, so the watchdog does not stop an eval that is already running. It marks the stop on the deadline or on cancel, and an eval that starts after that mark sees the stop.
 7. The smoke test calls `agent.generate`, `agent.status`, `perspective.create`, `perspective.addLink`, `perspective.queryLinks` and `perspective.querySparql`.
@@ -20,9 +20,9 @@ The [web executor](README.md) starts in memory. `dispatch` serves one RPC frame 
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/web/boot.rs](../../../../rust-executor/src/web/boot.rs): `boot`, `dispatch`, `BootConfig`.
+- [rust-executor/src/web/boot.rs](../../../../rust-executor/src/web/boot.rs): `boot`, `BootConfig`.
 - [web-executor/src/lib.rs](../../../../web-executor/src/lib.rs): the wasm-bindgen exports. Logs go to the console. The level argument defaults to `warn`. The code does not read `AD4M_WEB_LOG`. Empty on native.
-- [scripts/web-executor/build.sh](../../../../scripts/web-executor/build.sh): release build, then wasm-bindgen glue for Node (`web-executor/pkg/node`) or the browser (`web-executor/pkg/web`). The CLI version must match `wasm-bindgen` in `Cargo.lock`. `wasm-opt -Oz` runs when it is installed.
-- [tests/web-executor/smoke.mjs](../../../../tests/web-executor/smoke.mjs): the six calls.
+- [scripts/web-executor/build.sh](../../../../scripts/web-executor/build.sh): release build, then wasm-bindgen glue for Node (`web-executor/pkg/node`) or the browser (`web-executor/pkg/web`). `build.sh node test` adds the `test-hooks` feature (`panic_for_test`) into `pkg/node-test`. The CLI version must match `wasm-bindgen` in `Cargo.lock`. `wasm-opt -Oz` runs when it is installed.
+- [tests/web-executor/smoke.mjs](../../../../tests/web-executor/smoke.mjs): the six calls, over a `connect` connection.
 
 </details>

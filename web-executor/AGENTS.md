@@ -5,12 +5,13 @@ and `js/`, which runs it in a Worker behind a WebSocket the unchanged `Ad4mClien
 core side is `rust-executor/src/web/` (`boot.rs`, `session.rs`); this crate only turns it into
 JS calls and sends the core's `log` records to the console.
 
-- `src/lib.rs`: `boot(config_json, log_level?)`; `connect(on_frame, on_closed) -> Connection`
+- `src/lib.rs`: `boot(config_json, log_level?)`; `connect(token, on_frame, on_closed) -> Connection`
   (`send(frame)`, `close()`): one RPC connection on the core's own loop (`api/rpc_session.rs`),
   so `ping`, `request.cancel`, `events.watch` and live queries use the native socket protocol. Unlike native, the Worker
   runs SPARQL evaluation inline and cannot process cancellation until it returns.
-  `dispatch(frame_json) -> Promise<string>` (one frame outside any connection, for the smoke
-  test); `on_panic(callback)` (the panic message, before the module aborts); `panic_for_test`.
+  `on_panic(callback)` (the panic message, before the module aborts). Feature `test-hooks`
+  only (`build.sh node test`, glue in `pkg/node-test`): `panic_for_test`. A release build
+  has no test-only export.
 - `js/` (erasable TypeScript: Node runs it as it is; a bundler builds the browser side):
   `WorkerSocket.ts` (`WorkerHost`, and the WebSocket surface `ApiClient` uses: each socket is
   one connection), `worker.ts` (the Worker's side), `node.ts` + `node-worker.ts`
@@ -22,7 +23,8 @@ JS calls and sends the core's `log` records to the console.
   lockfile's version, `wasm-opt -Oz` when installed). Glue in `pkg/` (not committed).
 - Tests (after `build.sh` and `cd core && pnpm run build`): `node tests/web-executor/smoke.mjs`
   (six calls, `6/6 ok`; `SMOKE_IDLE_MS=10000` counts timer wake-ups),
-  `client.test.mjs` (`Ad4mClient` through the Worker, `7 passed`), `worker-death.test.mjs`.
+  `client.test.mjs` (`Ad4mClient` through the Worker, `7 passed`), `worker-death.test.mjs`
+  (needs `build.sh node test`).
 - In memory only: a reload starts with no agent and no perspectives. A socket's
   token (`?token=` in its URL) selects its session, as on native; an empty token is the
   operator, so a script on the page without a token can call anything.

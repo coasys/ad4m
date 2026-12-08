@@ -1,6 +1,7 @@
 //! The web executor: `ad4m-executor` built for wasm32, behind wasm-bindgen exports: `boot`,
-//! `connect` (one RPC connection, the Worker's `WorkerSocket`), `dispatch` (one frame, for
-//! tests), `on_panic`.
+//! `connect` (one RPC connection, the Worker's `WorkerSocket`), `on_panic`. A build with the
+//! `test-hooks` feature (`build.sh node test`) adds `panic_for_test`; a release build has no
+//! test-only export.
 //! The core's side is `rust_executor::web::boot`; this crate only turns it into JS calls and
 //! sends the core's log to the console. Empty on native.
 #![cfg(target_arch = "wasm32")]
@@ -65,15 +66,6 @@ pub fn boot(config_json: &str, log_level: Option<String>) -> Result<(), JsValue>
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(level);
     boot::boot(config_json).map_err(|e| JsValue::from_str(&e))
-}
-
-/// One request frame (`{"id", "type", "params"}`, a JSON string) in; resolves to its reply
-/// frame (`{"id", "result"}` or `{"id", "error"}`, a JSON string). Never rejects.
-#[wasm_bindgen]
-pub fn dispatch(frame_json: String) -> js_sys::Promise {
-    wasm_bindgen_futures::future_to_promise(async move {
-        Ok(JsValue::from_str(&boot::dispatch(frame_json).await))
-    })
 }
 
 /// One RPC connection: what a `WorkerSocket` holds in the Worker.
@@ -164,8 +156,10 @@ fn panic_hook(info: &std::panic::PanicHookInfo<'_>) {
     });
 }
 
-/// Panics with `message` in a task on the event loop, as a fault in the core would. Only for
-/// the test that a panic kills the Worker (`tests/web-executor/worker-death.test.mjs`).
+/// Panics with `message` in a task on the event loop, as a fault in the core would. Only in a
+/// `test-hooks` build, for the test that a panic kills the Worker
+/// (`tests/web-executor/worker-death.test.mjs`).
+#[cfg(feature = "test-hooks")]
 #[wasm_bindgen]
 pub fn panic_for_test(message: String) {
     wasm_bindgen_futures::spawn_local(async move { panic!("{message}") });

@@ -3,6 +3,8 @@
 # glue with the wasm-bindgen CLI. From the repo root:
 #   bash scripts/web-executor/build.sh            # Node glue in web-executor/pkg/node
 #   bash scripts/web-executor/build.sh web        # browser/Worker glue in web-executor/pkg/web
+#   bash scripts/web-executor/build.sh node test  # test build (feature test-hooks: adds
+#                                                 # panic_for_test) in web-executor/pkg/node-test
 #
 # The CLI must be the version of the `wasm-bindgen` crate in Cargo.lock (the glue and the
 # Wasm speak one schema): `cargo install wasm-bindgen-cli --version <that version>`.
@@ -18,7 +20,13 @@ JS_TARGET="${1:-nodejs}"
 case "$JS_TARGET" in
 nodejs | node) JS_TARGET=nodejs OUT="web-executor/pkg/node" ;;
 web) OUT="web-executor/pkg/web" ;;
-*) echo "usage: $0 [node|web]" >&2; exit 2 ;;
+*) echo "usage: $0 [node|web] [test]" >&2; exit 2 ;;
+esac
+FEATURES=()
+case "${2:-}" in
+"") ;;
+test) FEATURES=(--features test-hooks) OUT="$OUT-test" ;;
+*) echo "usage: $0 [node|web] [test]" >&2; exit 2 ;;
 esac
 
 LOCKED=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
@@ -29,7 +37,7 @@ if [ "$CLI" != "$LOCKED" ]; then
     exit 1
 fi
 
-cargo build --release -p web-executor --target wasm32-unknown-unknown
+cargo build --release -p web-executor --target wasm32-unknown-unknown "${FEATURES[@]}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 WASM="$TARGET_DIR/wasm32-unknown-unknown/release/web_executor.wasm"
 

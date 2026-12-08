@@ -2,7 +2,8 @@
 // Worker entry catches the RuntimeError, closes every socket with a reason, and the host learns
 // that the Worker is dead (S10, S9 report point 5). One case; exit 0 when it passes.
 //
-//   bash scripts/web-executor/build.sh         # once: web-executor/pkg/node
+//   bash scripts/web-executor/build.sh node test   # once: web-executor/pkg/node-test
+//                                                  # (feature test-hooks: panic_for_test)
 //   (cd core && pnpm run build)                # once: core/lib
 //   node tests/web-executor/worker-death.test.mjs
 
@@ -25,7 +26,9 @@ try {
   const { Ad4mClient } = await import(path.join(root, 'core/lib/index.js'));
   const { startWebExecutor } = await import(path.join(root, 'web-executor/js/node.ts'));
   // The core logs the panic to the console; keep the test's output to its one line.
-  host = await startWebExecutor({ logLevel: 'off', quiet: true });
+  // The test build: a release core has no `panic_for_test`.
+  const glue = path.join(root, 'web-executor/pkg/node-test/web_executor.js');
+  host = await startWebExecutor({ logLevel: 'off', quiet: true, glue });
 
   const ad4m = new Ad4mClient('http://web-executor.invalid', '', { webSocketImpl: host.WorkerSocket });
   await ad4m.agent.generate('s10-passphrase');
@@ -33,7 +36,7 @@ try {
   await new Promise((resolve) => raw.addEventListener('open', resolve));
   const closed = closeOf(raw);
 
-  host.panicForTest('s10 test panic');
+  host.worker.postMessage({ op: 'panic-for-test', message: 's10 test panic' });
 
   const reason = await within(5000, host.dead, 'dead notice');
   if (!/s10 test panic/.test(reason)) fail(`host.dead: ${reason}`);
