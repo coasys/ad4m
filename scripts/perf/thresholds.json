@@ -1,5 +1,5 @@
 {
-  "_comment": "Per-metric limits for scripts/perf/check. Each rule matches a job and a metric (glob: * is any run of characters, dots too); later matching rules win. This file is the only place for limits. factor: a value worse than factor x the baseline median is a regression (default 1.5). min_delta: and at least this much worse, in the metric's unit (small timings jitter by more than half). ceiling (lower is better) and floor (higher is better): absolute limits, checked even before the history has 3 runs.",
+  "_comment": "Per-metric limits for scripts/perf/check. Each rule matches a job and a metric (glob: * is any run of characters, dots too) and, when it has params, only the series with those param values; later matching rules win. This file is the only place for limits. factor: a value worse than factor x the baseline median is a regression (default 1.5). min_delta: and at least this much worse, in the metric's unit (small timings jitter by more than half). ceiling (lower is better) and floor (higher is better): absolute limits, checked even before the history has 3 runs.",
   "rules": [
     { "job": "integration-tests-sfu", "metric": "sfu.*", "min_delta": 500 },
     { "job": "integration-tests-sfu", "metric": "sfu.*.duration_ms", "min_delta": 5000, "ceiling": 600000 },
@@ -8,7 +8,8 @@
 
     { "job": "integration-tests-sfu-capacity", "metric": "sfu_capacity.*", "factor": 1.2, "min_delta": 1, "_factor": "20 % around the baseline median. Two local runs differed by 2 % (packets per second, loop passes) to 13 % (CPU at 16 participants). One series per call size and camera size (params participants, video)." },
     { "job": "integration-tests-sfu-capacity", "metric": "sfu_capacity.cpu_percent", "factor": 1.2, "min_delta": 3, "_min_delta": "Percent of one core: 3 participants use 2, 16 use 31 to 35." },
-    { "job": "integration-tests-sfu-capacity", "metric": "sfu_capacity.cpu_ms_per_kdatagram", "factor": 1.2, "min_delta": 50, "_min_delta": "This is cpu_percent divided by the datagram rate, so its noise follows the smallest call: 3 participants send 0.6 thousand datagrams a second, and the 3 points of cpu_percent noise above are 50 ms a thousand there (nightly values 34 to 91 with no change in the SFU). At 8 and 16 participants the cpu_percent rule still catches a CPU regression." },
+    { "job": "integration-tests-sfu-capacity", "metric": "sfu_capacity.cpu_ms_per_kdatagram", "factor": 1.2, "min_delta": 3 },
+    { "job": "integration-tests-sfu-capacity", "metric": "sfu_capacity.cpu_ms_per_kdatagram", "params": { "participants": 3 }, "min_delta": 50, "_min_delta": "This is cpu_percent divided by the datagram rate. 3 participants send 0.6 thousand datagrams a second, so the 3 points of cpu_percent noise above are 50 ms a thousand there (nightly values 34 to 91 with no change in the SFU). At 8 and 16 participants the same 3 points are 5.7 and 1.4 ms, so those calls keep 3 ms." },
     { "job": "integration-tests-sfu-capacity", "metric": "sfu_capacity.datagrams_per_s", "factor": 1.2, "min_delta": 25, "_min_delta": "The fake cameras send at a fixed rate, so the datagrams per second follow the call size, not the host. A drop means the SFU stopped forwarding." },
     { "job": "integration-tests-sfu-capacity", "metric": "sfu_capacity.loop_iterations_per_s", "factor": 1.2, "min_delta": 25 },
 
