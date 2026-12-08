@@ -9,8 +9,8 @@ import { serveCore, type WebExecutorCore } from './worker.ts'
 
 const options = (workerData ?? {}) as { glue?: string; quiet?: boolean }
 if (options.quiet) {
-  console.error = () => {}
-  console.warn = () => {}
+  // The core's records go to console.error/warn/log/info/debug/trace by level: drop them all.
+  for (const level of ['error', 'warn', 'log', 'info', 'debug', 'trace'] as const) console[level] = () => {}
 }
 const glue = options.glue ?? fileURLToPath(new URL('../pkg/node/web_executor.js', import.meta.url))
 const core = createRequire(import.meta.url)(glue) as WebExecutorCore

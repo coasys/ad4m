@@ -21,6 +21,7 @@ JS calls and sends the core's `log` records to the console.
   message, and every socket closes 1011 with it; later sockets close at once the same way.
 - Build: `bash scripts/web-executor/build.sh [node|web]` (release, wasm-bindgen CLI of the
   lockfile's version, `wasm-opt -Oz` when installed). Glue in `pkg/` (not committed).
+- Node tests need Node >= 22.18 (default TypeScript stripping; `node.ts` refuses older).
 - Tests (after `build.sh` and `cd core && pnpm run build`): `node tests/web-executor/smoke.mjs`
   (six calls, `6/6 ok`; `SMOKE_IDLE_MS=10000` counts timer wake-ups),
   `client.test.mjs` (`Ad4mClient` through the Worker, `7 passed`), `worker-death.test.mjs`

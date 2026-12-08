@@ -7,6 +7,14 @@
 // empty token is the operator.
 
 import { Worker } from 'node:worker_threads'
+
+// This entry (and the Worker) are TypeScript that Node runs by default type stripping, from 22.18.
+{
+  const [major, minor] = process.versions.node.split('.').map(Number)
+  if (major < 22 || (major === 22 && minor < 18)) {
+    throw new Error(`the web executor on Node needs Node 22.18 or later (type stripping); this is ${process.versions.node}`)
+  }
+}
 import { WorkerHost } from './WorkerSocket.ts'
 
 export interface WebExecutorOptions {
