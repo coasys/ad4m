@@ -119,7 +119,10 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   let ready = false
   let stopping: Promise<void> | null = null
   const stop = () => (stopping ??= plannedStop(host, () => worker.terminate()))
+  let signalAbort!: () => void
+  const aborted = new Promise<'aborted'>((resolve) => { signalAbort = () => resolve('aborted') })
   options.onHost?.(host, () => {
+    signalAbort()
     if (ready) { void stop().catch(() => {}); return }
     worker.terminate()
     host.died('the web executor boot was aborted: this tab lost the leader lock')
@@ -138,8 +141,16 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   let storage: StorageStatus
   let isPersistent: Awaited<typeof persistent>
   try {
-    isPersistent = await persistent
-    storage = await host.call('storage.status') as StorageStatus
+    // A permission prompt can leave `persist()` pending forever: the abort ends the wait.
+    const interrupted = Symbol('aborted')
+    const raced = <T,>(p: Promise<T>) =>
+      Promise.race([p, aborted.then(() => interrupted as typeof interrupted)])
+    const first = await raced(persistent)
+    if (first === interrupted) throw new Error('the web executor start was aborted: this tab lost the leader lock')
+    isPersistent = first as boolean
+    const status = await raced(host.call('storage.status') as Promise<StorageStatus>)
+    if (status === interrupted) throw new Error('the web executor start was aborted: this tab lost the leader lock')
+    storage = status as StorageStatus
   } catch (error) {
     // Aborted meanwhile: the caller (holding the lock) must not go on before the flush ended.
     if (stopping) await (stopping as Promise<void>).catch(() => {})

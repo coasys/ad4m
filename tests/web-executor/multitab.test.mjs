@@ -1055,6 +1055,50 @@ test("the Worker's progress posts reach tab.onProgress from the first one", asyn
   a.close();
 });
 
+// Last: it swaps globals and leaves a pending persist() behind.
+test('close with persist() pending forever: one flush, then the ordinary successor gets the lock', async () => {
+  const log = [];
+  const savedWorker = globalThis.Worker;
+  const savedStorage = Object.getOwnPropertyDescriptor(globalThis.navigator, 'storage');
+  Object.defineProperty(globalThis.navigator, 'storage', {
+    configurable: true,
+    value: { persisted: () => new Promise(() => {}), persist: () => new Promise(() => {}) },
+  });
+  globalThis.Worker = class {
+    #listeners = [];
+    addEventListener(type, fn) { if (type === 'message') this.#listeners.push(fn); }
+    #send(data) { queueMicrotask(() => { for (const fn of this.#listeners) fn({ data }); }); }
+    postMessage(m) {
+      if (m.op === 'boot') return this.#send({ op: 'ready' });
+      if (m.op !== 'call') return;
+      log.push(m.call);
+      if (m.call === 'storage.status') return; // never answers either: the abort must not wait on it
+      this.#send({ op: 'reply', id: m.id, ok: true, result: m.call === 'worker.close' ? { closed: true } : null });
+    }
+    terminate() { log.push('terminate'); }
+  };
+  try {
+    const { startTabExecutor } = await import(path.join(root, 'web-executor/js/browser.ts'));
+    const { executorNames } = await import(path.join(root, 'web-executor/js/identity.ts'));
+    const name = 'persist-pending-test';
+    const a = startTabExecutor({ name });
+    await tick(150); // the Worker is ready; the persist() await is now the only thing pending
+    const names = executorNames(name);
+    const successor = startTab({ lockName: names.lock, channelName: names.channel, startLeader: echoLeader });
+    a.close();
+    a.leading.catch(() => {});
+    await within(2000, successor.leading, 'successor leading while persist() is still pending');
+    const flushes = log.filter((e) => e === 'files.flush').length;
+    if (flushes !== 1) fail(`flush count ${flushes}: ${log}`);
+    if (log.filter((e) => e === 'terminate').length !== 1) fail(`terminate: ${log}`);
+    successor.close();
+  } finally {
+    globalThis.Worker = savedWorker;
+    if (savedStorage) Object.defineProperty(globalThis.navigator, 'storage', savedStorage);
+    else delete globalThis.navigator.storage;
+  }
+});
+
 let failed = 0;
 for (const [name, fn] of cases) {
   try {
