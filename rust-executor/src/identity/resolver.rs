@@ -1312,7 +1312,7 @@ impl Resolver {
     pub async fn read_import_signers(&self, signers: &[(String, Option<u64>)]) -> ImportSigners {
         let map = self.cache.key_map();
         let mut read = ImportSigners {
-            read_since: Some(super::service::now()),
+            read_since: Some(super::now()),
             no_log: HashSet::new(),
             _hold: map.hold(
                 signers
