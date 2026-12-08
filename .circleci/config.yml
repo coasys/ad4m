@@ -53,7 +53,8 @@ references:
 # at once (.circleci/scripts/should-run-heavy.sh). The light jobs (build, clippy,
 # rust-crate-tests, fmt, js-unit-tests, plugin-ad4m-tests, deploy-scripts,
 # publish-executor) use `draft_gate`: they halt on a draft only. rust-crate-tests
-# is still on coasys/marvin: a miss on the restored release units compiles Rust.
+# is on coasys/marvin-host: it restores the stash, and a miss on the restored release
+# units compiles Rust.
 # The heavy jobs (rust-tests, rust-client-tests, the integration suites) use `heavy_gate`: they
 # also halt on a PR whose base is not dev, or a branch with no PR. The full-ci label or [full-ci]
 # in the commit message runs everything anyway; a branch with no PR runs the light jobs. A new
@@ -1089,7 +1090,7 @@ jobs:
   # `--release`: that directory is its own workspace.
   rust-crate-tests:
     machine: true
-    resource_class: coasys/marvin
+    resource_class: *host_class
     steps:
       - fix_workdir
       - checkout
