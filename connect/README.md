@@ -109,15 +109,20 @@ ui.connect().then((client) => {
 The options include **"Run ADAM in this browser"**: the web executor runs in a Worker of the
 app's tab (one leader tab per origin, the other tabs share it). The user creates an agent with a
 passphrase; after a reload Connect starts the executor again and asks only for the passphrase.
-The settings view shows the storage backend (`opfs`, `file-store` or `memory`) and whether the
-browser marked the storage persistent. The client Connect hands out is an operator connection:
+The connected dialog is a compact header (logo, "Connected", the agent, its lock state,
+Disconnect) over tabs, and it reopens on the tab last used: **Status** shows the storage backend
+(`opfs`, `file-store` or `memory`), whether the browser marked the storage persistent, and the
+ADAM status panel; **AI** lists the model servers found on this machine and adds one by hand;
+**Calls** holds the ICE servers calls go over; **Advanced** asks the browser to keep the data,
+lets a tab that follows another run ADAM itself, and copies diagnostics. A native or remote node
+shows its connection details alone. The client Connect hands out is an operator connection:
 there is no token, and `capabilities` are not asked for (see "Security model" below).
 
 Connect follows the live agent status, so a tab whose agent another tab created or unlocked, or
 which reconnected to a fresh leader after the leading tab closed, shows the right screen. A Worker
 that fails to boot (a missing file, a CSP block, a store that does not open) fails the start at
 once with its error. A new agent that could not be written to IndexedDB (for example quota) stays
-usable in memory, and the settings view says it was not saved.
+usable in memory, and the dialog's Status tab says it was not saved.
 
 The executor's page-side code is bundled into Connect's build (no code splitting yet): what is
 lazy is starting the Worker and fetching the ~15 MB Wasm, not the JS. `@coasys/ad4m-executor/browser`

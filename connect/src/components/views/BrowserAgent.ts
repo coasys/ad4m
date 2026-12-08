@@ -1,8 +1,88 @@
-import { LitElement, html, css } from "lit";
+import { LitElement, html, css, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { sharedStyles } from "../../styles/shared-styles";
 import { BrowserIcon, CrossIcon } from "../icons";
 import type { BrowserProgress } from "../../browserExecutor";
+
+/** A byte count for the step line: "512 B", "820 KB", "6.1 MB". */
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** `index of total` for a counted step — the count when the total is still unknown. */
+function countOf(p: BrowserProgress, unit: string): string {
+  const index = p.index?.toLocaleString() ?? "?";
+  return p.total ? `${index} of ${p.total.toLocaleString()} ${unit}` : `${index} ${unit}`;
+}
+
+/**
+ * What the boot is doing now, in one line — `null` when there is nothing to say.
+ * The step's `index`/`total` joins the line when it counts: download bytes, a
+ * perspective's place in the boot, its rows and proofs, a language's place in
+ * the seed's plan.
+ */
+export function bootStepText(p: BrowserProgress): string | null {
+  const name = (address: string) =>
+    address.length > 14 ? `…${address.slice(-8)}` : address;
+  const plan = p.total ? ` (${p.index ?? "?"} of ${p.total})` : "";
+  if (p.phase.startsWith("perspective ")) {
+    const space = p.phase.slice(12);
+    switch (p.status) {
+      case "restoring": return `Restoring ${space} — ${countOf(p, "rows")}…`;
+      case "verifying": return `Rechecking ${space} signatures — ${countOf(p, "proofs")}…`;
+      default: return `Restoring ${space}${plan}…`;
+    }
+  }
+  if (p.phase.startsWith("sync ")) {
+    const space = p.phase.slice(5);
+    return p.status === "synced" ? `${space} is in sync.` : `Syncing ${space}…`;
+  }
+  switch (p.phase) {
+    case "cache": return "Checking the cached executor…";
+    case "download":
+      if (p.status === "cached") return "Loading the cached executor…";
+      if (p.index != null) {
+        return p.total != null
+          ? `Downloading the executor — ${formatBytes(p.index)} of ${formatBytes(p.total)}…`
+          : `Downloading the executor — ${formatBytes(p.index)}…`;
+      }
+      return "Downloading the executor…";
+    case "verify": return "Verifying the executor…";
+    case "worker": return "Starting the executor worker…";
+    case "wasm": return "Loading the executor module…";
+    case "files": return "Restoring your data…";
+    case "storage": return "Opening the database…";
+    case "boot": return "Booting the core…";
+    case "ready": return "The core is up.";
+    case "languages":
+      switch (p.status) {
+        case "installing": return `Installing a language${p.language ? ` ${name(p.language)}` : ""}${plan}…`;
+        case "loaded": {
+          const left = p.pending?.length ?? 0;
+          return left > 0 ? `Loaded${plan} — ${left} still installing…` : `Languages loaded.`;
+        }
+        case "failed": return `A language could not be loaded${p.error ? `: ${p.error}` : ""}`;
+        default: return "Loading languages…";
+      }
+    case "passphrase": return "Waiting for your passphrase…";
+    case "done": return null;
+    default: return null;
+  }
+}
+
+/**
+ * The bar's ARIA numbers: `now`/`max` when the step's total is known (a
+ * determinate fill), `max` alone while it is not — the indeterminate bar
+ * carries no `aria-valuenow`.
+ */
+export function bootStepFill(p: BrowserProgress | null): { now?: number; max: number } {
+  if (p?.index != null && p?.total != null && p.total > 0) {
+    return { now: Math.min(p.index, p.total), max: p.total };
+  }
+  return { max: 100 };
+}
 
 /**
  * "Run ADAM in this browser": starting the in-tab executor, then creating its agent (new
@@ -41,6 +121,33 @@ export class BrowserAgent extends LitElement {
         width: 100%;
       }
 
+      .boot-bar {
+        width: 100%;
+        max-width: 420px;
+        height: 6px;
+        margin: 0 auto;
+        border-radius: 3px;
+        background: var(--ac-border-color-light);
+        overflow: hidden;
+      }
+
+      .boot-bar-fill {
+        height: 100%;
+        border-radius: 3px;
+        background: var(--ac-primary-color);
+        transition: width 0.2s ease;
+      }
+
+      .boot-bar-fill.indeterminate {
+        width: 40%;
+        animation: boot-bar-slide 1.4s ease-in-out infinite;
+      }
+
+      @keyframes boot-bar-slide {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(250%); }
+      }
+
       .progress-note {
         font-size: 12px;
         opacity: 0.6;
@@ -56,35 +163,23 @@ export class BrowserAgent extends LitElement {
 
   /** What the boot is doing now, in one line — `null` when there is nothing to say. */
   private get progressLine(): string | null {
-    const p = this.progress;
-    if (!p) return null;
-    const name = (address: string) =>
-      address.length > 14 ? `…${address.slice(-8)}` : address;
-    const plan = p.total ? ` (${p.index ?? "?"} of ${p.total})` : "";
-    if (p.phase.startsWith("perspective "))
-      return `Restoring ${p.phase.slice(12)}…`;
-    switch (p.phase) {
-      case "download": return p.status === "cached" ? "Loading the cached executor…" : "Downloading the executor…";
-      case "verify": return "Verifying the executor…";
-      case "worker": return "Starting the executor worker…";
-      case "wasm": return "Loading the executor…";
-      case "files": return "Restoring your data…";
-      case "storage": return "Opening the database…";
-      case "boot": return "Booting the core…";
-      case "ready": return "The core is up.";
-      case "languages":
-        switch (p.status) {
-          case "installing": return `Installing a language${p.language ? ` ${name(p.language)}` : ""}${plan}…`;
-          case "loaded": {
-            const left = p.pending?.length ?? 0;
-            return left > 0 ? `Loaded${plan} — ${left} still installing…` : `Languages loaded.`;
-          }
-          case "failed": return `A language could not be loaded${p.error ? `: ${p.error}` : ""}`;
-          default: return "Loading languages…";
-        }
-      case "done": return null;
-      default: return null;
-    }
+    return this.progress && bootStepText(this.progress);
+  }
+
+  /**
+   * The bar: determinate while the step's count is known, else a sliding
+   * indeterminate fill. `aria-valuetext` gives the step's line to assistive tech.
+   */
+  private get bootBar() {
+    const line = this.progressLine ?? "Starting ADAM in this browser…";
+    const { now, max } = bootStepFill(this.progress);
+    return html`
+      <div class="boot-bar" role="progressbar" aria-label="Starting ADAM" aria-valuemin="0"
+           aria-valuemax=${max} aria-valuenow=${now ?? nothing} aria-valuetext=${line}>
+        <div class="boot-bar-fill ${now === undefined ? "indeterminate" : ""}"
+             style=${now === undefined ? nothing : `width:${(now / max) * 100}%`}></div>
+      </div>
+    `;
   }
 
   private submit(e: Event) {
@@ -103,7 +198,13 @@ export class BrowserAgent extends LitElement {
             <h1>Starting ADAM</h1>
             <h3>${this.progressLine ?? "Loading the executor in this browser…"}</h3>
           </div>
-          ${this.error ? html`<div class="state danger">${CrossIcon()}<p>${this.error}</p></div>` : html`<div class="spinner"></div>`}
+          ${this.error ? html`<div class="state danger">${CrossIcon()}<p>${this.error}</p></div>
+            <div class="row center">
+              <button class="secondary" data-testid="reset-ice-servers"
+                @click=${() => this.dispatchEvent(new CustomEvent("reset-ice-servers", { bubbles: true, composed: true }))}>
+                Reset Calls setting to default
+              </button>
+            </div>` : this.bootBar}
         </div>
       `;
     }
@@ -149,8 +250,9 @@ export class BrowserAgent extends LitElement {
               ${this.busy ? (create ? "Creating…" : "Unlocking…") : (create ? "Create agent" : "Unlock")}
             </button>
           </form>
-          ${this.progress?.phase === "languages" && this.progressLine
-            ? html`<p class="progress-note">${this.progressLine}</p>` : ""}
+          ${this.progress?.phase && this.progress.phase !== "passphrase" && this.progressLine
+            ? html`${this.bootBar}<p class="progress-note">${this.progressLine}</p>`
+            : ""}
         </div>
       </div>
     `;

@@ -33,6 +33,7 @@
 // build:web-executor` in connect/ writes the files and their digests.json to
 // `dist/ad4m-web-executor/` for an app that serves them itself.
 
+import { validateIceEntry, validateIceServers } from './iceServers';
 //@ts-ignore
 import { version } from '../../package.json';
 import type { WebExecutorOptions } from './types';
@@ -101,12 +102,18 @@ export function resolveSeedUrl(
 /**
  * One boot-progress update of the in-tab executor (web-executor's `BootProgress`; the
  * `boot-progress` RPC event carries the same payload). The page reports its own phases
- * first — `download` (the package/files fetch, or `status` `'cached'` when the verified
- * asset cache answered), `verify` (the digest check), `worker` (the Worker start) — then
- * the Worker's `phase` walks wasm → files → storage → boot → ready, then `perspective
- * <name>` once per stored perspective while its links restore, then `languages` —
- * one update per language install — until `done`. `index`/`total` is the seed's "n of m"
- * plan; `pending` the addresses still installing; `error` a failed step's reason.
+ * first — `cache` (the verified asset cache check), `download` (the package/files
+ * fetch — `index`/`total` bytes once the body's Content-Length is in — or `status`
+ * `'cached'` when the cache answered), `verify` (the digest check), `worker` (the
+ * Worker start) — then the Worker's `phase` walks wasm → files → storage → boot →
+ * ready, then `perspective <name>` once per stored perspective while its links
+ * restore (`index`/`total` the boot's "n of m", and `status` `'restoring'` the rows
+ * written, `'verifying'` the proofs rechecked), then `languages` — one update per
+ * language install, `index`/`total` the seed's "n of m" plan — until `done`; a
+ * neighbourhood's link language posts `sync <name>` on its first sync ('synced' when
+ * it lands). `pending` the addresses still installing; `error` a failed step's reason.
+ * `phase` `'passphrase'` is Connect's own: `done` arrived while the agent still waits
+ * for its passphrase.
  */
 export interface BrowserProgress {
   phase: string;
@@ -319,6 +326,52 @@ export function clearMode(): void {
     localStorage.removeItem(MODE_KEY);
     versionedModeKeys().forEach((key) => localStorage.removeItem(key));
   });
+}
+
+/**
+ * localStorage key of the "Calls" setting: the ICE servers `sfu.getConfig`
+ * hands out (the boot config's `iceServers`: `stun:`/`turn:`/`turns:` urls
+ * with a `username`/`credential`, or a relay's shared `secret`), as a JSON
+ * array. Read at every executor start in place of the app's
+ * `config.iceServers` — the setting overrides the app's (e.g. a
+ * `VITE_ICE_SERVERS` build default).
+ */
+export const ICE_SERVERS_KEY = 'ad4m-ice-servers';
+
+/** The stored "Calls" ICE servers, or null when none is set (or the value does not parse). */
+export function readIceServers(): unknown[] | null {
+  return withStorage(null, () => {
+    const raw = localStorage.getItem(ICE_SERVERS_KEY);
+    if (raw === null) return null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return null;
+      // Drop entries the executor could not deserialize (also ones saved by older builds):
+      // a bad stored value must never block boot.
+      const valid: unknown[] = [];
+      parsed.forEach((entry, i) => {
+        const r = validateIceEntry(entry);
+        if (r.error === null) valid.push(r.entry);
+        else console.warn(`[Ad4m Connect] Ignoring invalid stored ICE server ${i}: ${r.error}`);
+      });
+      return valid.length > 0 ? valid : (parsed.length === 0 ? parsed : null);
+    } catch {
+      return null;
+    }
+  });
+}
+
+/** Store `servers` as the "Calls" setting; it applies at the next executor start. */
+export function writeIceServers(servers: unknown[]): void {
+  const v = validateIceServers(servers);
+  if (v.error !== null) throw new Error(v.error);
+  servers = v.servers;
+  withStorage(undefined, () => localStorage.setItem(ICE_SERVERS_KEY, JSON.stringify(servers)));
+}
+
+/** Forget the "Calls" setting: the app's `config.iceServers` (or none) applies again. */
+export function clearIceServers(): void {
+  withStorage(undefined, () => localStorage.removeItem(ICE_SERVERS_KEY));
 }
 
 /**
@@ -572,6 +625,7 @@ async function remoteDir(base: URL, options: WebExecutorOptions, progress: (upda
   const withSeed = options.seedUrl === undefined && !(options.config && 'seed' in options.config);
   const names = withSeed ? EXECUTOR_FILES : EXECUTOR_FILES.filter((name) => name !== SEED_FILE);
   const cacheAt = performance.now();
+  progress({ phase: 'cache' });
   const cached = await readAssetCache(names, digests);
   logPhase('cache', cacheAt, cached ? ` (hit: ${cached.size} files)` : ' (miss)');
   if (cached) {
@@ -581,10 +635,23 @@ async function remoteDir(base: URL, options: WebExecutorOptions, progress: (upda
   progress({ phase: 'download' });
   const downloadAt = performance.now();
   const files = new Map<string, Uint8Array>();
-  // Fetch each file with a per-file ceiling: do not buffer an oversize response.
+  // Fetch each file with a per-file ceiling: do not buffer an oversize response. The byte
+  // count is determinate once every file's Content-Length is in.
+  const lengths = new Map<string, number>();
+  let received = 0;
   await Promise.all(names.map(async (name) => {
     const response = await fetchOk(new URL(name, base), name);
-    const buf = await streamBounded(response, MAX_DIR_FILE_BYTES, name, new URL(name, base));
+    let fileDone = 0;
+    const buf = await streamBounded(response, MAX_DIR_FILE_BYTES, name, new URL(name, base), (done, total) => {
+      received += done - fileDone;
+      fileDone = done;
+      if (total != null) lengths.set(name, total);
+      progress({
+        phase: 'download',
+        index: received,
+        ...(lengths.size === names.length ? { total: [...lengths.values()].reduce((a, b) => a + b, 0) } : {}),
+      });
+    });
     files.set(name, new Uint8Array(buf));
   }));
   logPhase('download', downloadAt);
@@ -608,6 +675,7 @@ async function remotePackage(url: URL, options: WebExecutorOptions, progress: (u
   // The digest-keyed cache is read first; the seed counts only while the boot wants it.
   const names = EXECUTOR_FILES.filter((name) => name !== SEED_FILE || !seedOptedOut);
   const cacheAt = performance.now();
+  progress({ phase: 'cache' });
   const cached = await readAssetCache(names, digests);
   logPhase('cache', cacheAt, cached ? ` (hit: ${cached.size} files)` : ' (miss)');
   if (cached) {
@@ -619,7 +687,8 @@ async function remotePackage(url: URL, options: WebExecutorOptions, progress: (u
   const downloadAt = performance.now();
   const response = await fetchOk(url, 'package');
   // Stream the body: cancel before the ceiling, do not buffer the whole oversize response.
-  const compressed = await streamBounded(response, MAX_PACKAGE_COMPRESSED_BYTES, 'package', url);
+  const compressed = await streamBounded(response, MAX_PACKAGE_COMPRESSED_BYTES, 'package', url, (done, total) =>
+    progress({ phase: 'download', index: done, ...(total != null ? { total } : {}) }));
   logPhase('download', downloadAt);
   const untarAt = performance.now();
   const keep = EXECUTOR_FILES.map((name) => `package/dist/${name}`);
@@ -646,20 +715,34 @@ const UTF8 = new TextDecoder();
 /**
  * Reads a `Response` body as a stream, cancelling it once more than `maxBytes` arrive.
  * Unlike `response.arrayBuffer()` this refuses an oversize body before it is fully buffered.
+ * `onBytes` gets the count received after each chunk, and the body's Content-Length when
+ * it is known — the download's "n of m" for the boot bar.
  */
-async function streamBounded(response: Response, maxBytes: number, what: string, url: URL): Promise<ArrayBuffer> {
+async function streamBounded(
+  response: Response,
+  maxBytes: number,
+  what: string,
+  url: URL,
+  onBytes?: (done: number, total?: number) => void,
+): Promise<ArrayBuffer> {
   const cl = response.headers?.get('content-length') ?? null;
+  let expected: number | undefined;
   if (cl !== null) {
     const length = parseInt(cl, 10);
-    if (Number.isFinite(length) && length > maxBytes) {
-      await response.body?.cancel();
-      throw new Error(
-        `the web executor's ${what} (${url}) reports ${length} bytes, larger than the ${maxBytes}-byte limit`);
+    if (Number.isFinite(length)) {
+      if (length > maxBytes) {
+        await response.body?.cancel();
+        throw new Error(
+          `the web executor's ${what} (${url}) reports ${length} bytes, larger than the ${maxBytes}-byte limit`);
+      }
+      expected = length;
     }
   }
   if (!response.body) {
     // Fallback for environments (tests) where body is null but arrayBuffer is provided.
-    return response.arrayBuffer();
+    const buf = await response.arrayBuffer();
+    onBytes?.(buf.byteLength, buf.byteLength);
+    return buf;
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -674,6 +757,7 @@ async function streamBounded(response: Response, maxBytes: number, what: string,
         `the web executor's ${what} (${url}) exceeds the ${maxBytes}-byte limit`);
     }
     chunks.push(value);
+    onBytes?.(total, expected);
   }
   const result = new Uint8Array(total);
   let at = 0;
@@ -827,6 +911,11 @@ export async function startBrowserTab(
     if (seed !== undefined) config = { ...config, seed };
   }
 
+  // The "Calls" setting's ICE servers override the app's `config.iceServers`
+  // (e.g. a `VITE_ICE_SERVERS` build default) for `sfu.getConfig` to hand out.
+  const iceServers = readIceServers();
+  if (iceServers !== null) config = { ...config, iceServers };
+
   progress({ phase: 'worker' });
   const tab = mod.startTabExecutor({
     name: options.name,
@@ -850,4 +939,13 @@ export async function readBrowserStorage(tab: BrowserTab, options: WebExecutorOp
   const status = await tab.call('storage.status') as { backend: BrowserStorage['backend'] };
   const persistent = await navigator.storage?.persisted?.().catch(() => false) ?? false;
   return { backend: status.backend, persistent, role: tab.role, filesSaved: options.files !== null };
+}
+
+/**
+ * `navigator.storage.persist()`: ask the browser to keep this origin's data when it is short
+ * of storage. It may refuse (a site the person does not use often, or never installed), and a
+ * browser without the API refuses too — `false` in both cases.
+ */
+export async function requestPersistentStorage(): Promise<boolean> {
+  return await navigator.storage?.persist?.().catch(() => false) ?? false;
 }
