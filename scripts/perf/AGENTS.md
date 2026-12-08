@@ -35,7 +35,7 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   is below the median ÷ `factor` or below `floor`; the factor rule also needs the
   value at least `min_delta` worse than the median. `factor`
   (default 1.5), `min_delta` (default 0), `ceiling` and `floor` are per job and
-  metric, and live only in `scripts/perf/thresholds.json`; a ceiling or floor
+  metric (a rule with `params` narrows to those series), and live only in `scripts/perf/thresholds.json`; a ceiling or floor
   fails at any history. With fewer than 3 earlier runs, the factor rule only
   reports. Values with different `params` (such as another LLM
   model) never compare. A regressed run stays out of later baselines.
