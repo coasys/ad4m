@@ -81,11 +81,10 @@
 //!   removed) → mark → clear when the mark met this receipt
 //!   ([`clear_own`]: the receipt and the layers below it go) → ack the inbox message when the
 //!   record write passed. A rotation's promote or store
-//!   ([`super::rotate::rotate`], a restore's enrolment) and the promote of a staged rotation in
-//!   [`refresh_master`] do the same around their acquisition. A promote that another app made
-//!   first is not an acquisition of this device: its intent is removed. A `create` writes no
-//!   intent: it builds the intent in memory before its store, and the first note it persists
-//!   is the receipt ([`commit_own`]), right after that store and before the publish.
+//!   ([`super::rotate::rotate`], a restore's enrolment), a `create`'s store (before its publish)
+//!   and the promote of a staged rotation in [`refresh_master`] do the same around their
+//!   acquisition. A promote that another app made first is not an acquisition of this device:
+//!   its intent is removed.
 //! - **remove** ([`remove_master`]): read the custody epoch → push the release with it → read
 //!   the epoch again (when it moved, a store came between: the release is removed and the
 //!   steps start again) → record `holdsMaster: false`, only while the release is still the top

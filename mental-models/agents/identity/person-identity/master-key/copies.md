@@ -19,7 +19,7 @@ remove:     release ──► record: false ──► ack waiting keys ──►
 
 | Layer | A flow writes it | Meaning |
 |---|---|---|
-| intent (`MarkOwed`, not acquired) | before a store or a promote (`create` keeps its intent in memory only) | proves nothing |
+| intent (`MarkOwed`, not acquired) | before a store or a promote | proves nothing |
 | receipt (`MarkOwed`, acquired) | after its own store or promote kept the key | the record is owed `true` for that index; a `create`'s also carries the attested recovery key |
 | release (`Released`) | before a removal | the device gave up its copy |
 

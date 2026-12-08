@@ -1301,8 +1301,9 @@ current master key:
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
   `vault` id of the vault that keeps master #0 and its `holderFact`, so it
   counts as a copy and a rotation on another device sends it the new master key. Before it
-  publishes the `incept`, the app saves a receipt on its custody note, with the words' recovery
-  key and master #0's attestation. A vault that cannot save it publishes nothing. When the first
+  stores master #0, the app writes an intent on its custody note, with the words' recovery key
+  and master #0's attestation. The store makes the intent a receipt before the app publishes the
+  `incept`. A vault that cannot save the note publishes nothing. When the first
   write, or a step before it, fails, or the app finished the publish later without the words,
   its next refresh writes the first version from that note, so this first version names the
   recovery key too, signed by master #0, and the words open it. A refresh adds the key the same

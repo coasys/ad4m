@@ -1305,8 +1305,9 @@ async fn a_create_whose_index_read_fails_leaves_its_receipt_for_a_refresh() {
     words_open_the_record(&store, 220).await;
 }
 
-/// A vault that cannot keep the create's receipt stops the create before its publish: nothing is
-/// public, no incept is left for a `resume` without the receipt, and the same words start again.
+/// A vault that cannot keep the create's custody note stops the create before its store and its
+/// publish: no key is kept, nothing is public, no incept is left for a `resume` without the
+/// receipt, and the same words start again.
 #[tokio::test]
 async fn a_create_that_cannot_keep_its_receipt_publishes_nothing() {
     let store = TestStore::new();
@@ -1325,6 +1326,15 @@ async fn a_create_that_cannot_keep_its_receipt_publishes_nothing() {
         .await
         .unwrap();
     assert!(matches!(created.record, Some(Ok(_))), "{created:?}");
+
+    // The same words and device keys make the same identity: the refused try kept no key of it.
+    let refusing = RefusingVault(MemoryVault::new(), &["keep_note"]);
+    let other = custody(&TestStore::new(), 1);
+    assert!(confirmed(221)
+        .finish(&other, &refusing, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .is_err());
+    assert_eq!(refusing.0.master_index(&created.scid).unwrap(), None);
 }
 
 /// `resume` has no words. The receipt the create kept before its publish has their recovery key:
@@ -1421,6 +1431,159 @@ async fn a_removal_refused_during_a_create_leaves_its_receipt_for_a_refresh() {
     let after = record::read(&a, &vault, &created.did).await.unwrap();
     assert_eq!(holds(after.unwrap()), HoldsMaster::Yes);
     assert_eq!(proven_index(&a, &vault, &created.did, "d1").await, Some(0));
+}
+
+/// The release on top of note `id` goes and the note below it comes back, as a removal takes its
+/// own release out.
+fn take_back_release(vault: &dyn Vault, scid: &str, id: &str) {
+    let note = note_of(vault, scid, id);
+    let Some(CustodyNote::Released { restores, .. }) = &note else {
+        panic!("expected a release on {id}: {note:?}");
+    };
+    assert!(vault
+        .swap_custody_note(scid, id, note.as_ref(), restores.as_deref())
+        .unwrap());
+}
+
+/// Another app's removal puts its release on the notes after the create's store and before its
+/// receipt, and is then refused. The receipt stays below the release, so the next refresh writes
+/// the first record with the words' recovery key.
+#[tokio::test]
+async fn a_release_written_before_a_creates_receipt_does_not_drop_it() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let inner = Arc::new(MemoryVault::new());
+    let vault = FaultVault::new(inner.clone());
+    vault
+        .release_before_receipt
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    a.fake().refuse_record_put.set(true);
+
+    let created = confirmed(224)
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(record::read(&a, &*inner, &created.did).await.unwrap(), None);
+    take_back_release(&*inner, &created.scid, ad4m_identity_client::VAULT_NOTE);
+    take_back_release(&*inner, &created.scid, "d1");
+    let note = note_of(&*inner, &created.scid, "d1");
+    assert!(
+        matches!(
+            &note,
+            Some(CustodyNote::MarkOwed {
+                acquired: true,
+                recovery: Some(recovery),
+                ..
+            }) if recovery.key == recovery_key_of_words(224)
+        ),
+        "{note:?}"
+    );
+
+    let refreshed = refresh_master(&a, &*inner, &created.did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    let opened = record::read(&a, &*inner, &created.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.recovery.unwrap().key, recovery_key_of_words(224));
+    assert_eq!(proven_index(&a, &*inner, &created.did, "d1").await, Some(0));
+}
+
+/// The publish answer is lost, a refresh writes the first record and clears the receipt, and the
+/// same words finish the create: master #0 is stored again. A release written before that
+/// store's receipt, by a removal that is then refused, leaves the receipt: the next refresh marks
+/// the device.
+#[tokio::test]
+async fn a_release_written_before_a_retried_creates_receipt_does_not_drop_it() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let inner = Arc::new(MemoryVault::new());
+    let vault = FaultVault::new(inner.clone());
+    a.fake().lose_publish_answer.set(true);
+    assert!(confirmed(225)
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .is_err());
+    let did = a.status().await.unwrap().did.expect("the incept landed");
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    assert_eq!(note_of(&*inner, &scid, "d1"), None);
+
+    vault
+        .release_before_receipt
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let created = confirmed(225)
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    created.record.unwrap().unwrap();
+    take_back_release(&*inner, &scid, ad4m_identity_client::VAULT_NOTE);
+    take_back_release(&*inner, &scid, "d1");
+
+    let refreshed = refresh_master(&a, &*inner, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    let opened = record::read(&a, &*inner, &did).await.unwrap().unwrap();
+    assert_eq!(opened.record.devices["d1"].holds_master, HoldsMaster::Yes);
+    assert_eq!(opened.recovery.unwrap().key, recovery_key_of_words(225));
+    assert_eq!(proven_index(&a, &*inner, &did, "d1").await, Some(0));
+}
+
+/// A removal that succeeds between the create's store and its receipt wins: the record says this
+/// device holds none, and a key that another app keeps in the vault later is not marked as this
+/// device's.
+#[tokio::test]
+async fn a_removal_that_succeeds_before_a_creates_receipt_stays_won() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let inner = Arc::new(MemoryVault::new());
+    let vault = FaultVault::new(inner.clone());
+    vault
+        .release_before_receipt
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    vault
+        .forget_before_receipt
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let created = confirmed(226)
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    created.record.unwrap().unwrap();
+    let holds = |opened: Option<record::Opened>| opened.unwrap().record.devices["d1"].holds_master;
+    assert_eq!(inner.master_index(&created.scid).unwrap(), None);
+    let opened = record::read(&a, &*inner, &created.did).await.unwrap();
+    assert_eq!(holds(opened), HoldsMaster::No);
+
+    let key = words::master_key(&words::seed(&words::from_entropy(&[226; 16])), 0).unwrap();
+    inner
+        .store_master(
+            &created.scid,
+            0,
+            ad4m_identity_client::Secret::new(key.to_bytes()),
+        )
+        .unwrap();
+    let refreshed = refresh_master(&a, &*inner, &created.did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(matches!(refreshed, Refreshed::Current), "{refreshed:?}");
+    let opened = record::read(&a, &*inner, &created.did).await.unwrap();
+    assert_eq!(holds(opened), HoldsMaster::No);
 }
 
 /// The words of `entropy` alone, on a computer the log does not list, open the record.
@@ -2159,6 +2322,11 @@ async fn create_publishes_nothing_when_the_vault_cannot_keep_the_master_key() {
         .unwrap();
     assert_eq!(a.status().await.unwrap().did, Some(created.did.clone()));
     assert!(vault.unlock(&created.scid, MasterUse::Link, 0).is_ok());
+    assert_eq!(
+        note_of(&refusing, &created.scid, "d1"),
+        None,
+        "the failed store takes its intent out"
+    );
 }
 
 #[tokio::test]
@@ -13672,6 +13840,11 @@ struct FaultVault {
     /// Kept right after the next holder fact: the vault keeps one fact, so another app on it
     /// replaces this app's with its own, and the custody epoch stays.
     fact_after_keep: std::sync::Mutex<Option<record_core::HolderFact>>,
+    /// Right before the next receipt is written, another app's removal on the same device
+    /// reserves and puts its release on the device's note and the vault's.
+    release_before_receipt: std::sync::atomic::AtomicBool,
+    /// That removal also forgets the key and takes the vault's release out: it succeeds.
+    forget_before_receipt: std::sync::atomic::AtomicBool,
     intents: std::sync::Mutex<Vec<CustodyNote>>,
 }
 
@@ -13690,6 +13863,8 @@ impl FaultVault {
             again_after_store: false.into(),
             store_before_release: std::sync::Mutex::new(None),
             fact_after_keep: std::sync::Mutex::new(None),
+            release_before_receipt: false.into(),
+            forget_before_receipt: false.into(),
             intents: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -13922,6 +14097,34 @@ impl Vault for FaultVault {
             if let Some((scid, index, key)) = self.store_before_release.lock().unwrap().take() {
                 self.inner
                     .store_master(&scid, index, ad4m_identity_client::Secret::new(key))?;
+            }
+        }
+        if matches!(note, Some(CustodyNote::MarkOwed { acquired: true, .. }))
+            && self
+                .release_before_receipt
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let epoch = self.inner.reserve_removal(scid)?;
+            let released = CustodyNote::released(epoch, &OsRandom);
+            for id in [key_id, ad4m_identity_client::VAULT_NOTE] {
+                let below = self.inner.custody_note(scid, id)?;
+                let mut over = released.clone();
+                if let CustodyNote::Released { restores, .. } = &mut over {
+                    *restores = below.clone().map(Box::new);
+                }
+                assert!(self
+                    .inner
+                    .swap_custody_note(scid, id, below.as_ref(), Some(&over))?);
+            }
+            if self
+                .forget_before_receipt
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                assert_eq!(
+                    self.inner.forget_master_at(scid, epoch)?,
+                    ad4m_identity_client::Forgot::Forgot
+                );
+                take_back_release(&*self.inner, scid, ad4m_identity_client::VAULT_NOTE);
             }
         }
         let swapped = self.inner.swap_custody_note(scid, key_id, expected, note)?;

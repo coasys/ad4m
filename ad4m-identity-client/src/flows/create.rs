@@ -6,10 +6,11 @@
 //! 3. Master #0 and the commitment to master #1 from the seed; an `incept` listing the
 //!    executor's device key as `d1` with its `enc` key (`identity.status`); the executor adds
 //!    its proof (`identity.cosignIncept`); the client folds the event; `identity.publish`.
-//! 4. The vault keeps master #0, the receipt for that store ([`master::commit_own`], with the
-//!    words' recovery key) and the co-signed incept *before* the publish: a vault that refuses
-//!    (a cancelled prompt, no screen lock) leaves nothing in the store, and a published
-//!    identity always has its master key and its receipt on this surface.
+//! 4. *Before* the publish, the vault keeps the intent on `d1`'s custody note, master #0, the
+//!    receipt that the intent becomes ([`master::settle`], with the words' recovery key) and the
+//!    co-signed incept: a vault that refuses (a cancelled prompt, no screen lock) leaves nothing
+//!    in the store, and a published identity always has its master key and its receipt on this
+//!    surface.
 //! 5. `identity.publish`; once it answers, the vault forgets the incept. When the publish
 //!    fails or its answer is lost, [`resume`] (or `finish` with the same words) publishes the
 //!    kept incept again: the executor answers a repeat of the events its store holds with the
@@ -314,11 +315,12 @@ async fn publish_from_seed<R: ExecutorRpc>(
     Ok((created, installed))
 }
 
-/// Stores `master` as master #0 of `chain`'s identity and keeps the receipt for that store on
-/// device `key_id`'s custody note ([`master::commit_own`]; no intent is written before the
-/// store). Answers the custody epoch the store moved to and the receipt's note; `None` where the
-/// vault keeps a newer key. The receipt carries the recovery key of `seed`, attested by
-/// `master`, for a repair to install while the record has none.
+/// Stores `master` as master #0 of `chain`'s identity, as every acquisition does: the intent goes
+/// on device `key_id`'s custody note before the store ([`master::note_owed`]), and the store
+/// settles it ([`master::settle`]). So a release that another app writes after the store stays
+/// above the receipt and does not drop it. Answers the custody epoch the store moved to and the
+/// receipt's note; `None` where the vault keeps a newer key. The receipt carries the recovery key
+/// of `seed`, attested by `master`, for a repair to install while the record has none.
 fn install(
     vault: &dyn Vault,
     chain: &KelChain,
@@ -329,21 +331,25 @@ fn install(
 ) -> Result<Option<(u64, CustodyNote)>, ClientError> {
     let scid = chain.id();
     let attested = attest_recovery_key(chain, recovery_key_of(seed), &Seen::default(), master)?;
-    // An unreadable epoch fails nothing here: the identity is public once published, and the
-    // record reports the vault. The store moved the epoch on, so the epoch before it is
-    // one below what the store answers.
-    let before = vault.custody_epoch(scid).ok();
-    let Stored::Stored { epoch } = vault.store_master(scid, 0, Secret::new(master.to_bytes()))?
-    else {
-        return Ok(None);
-    };
-    let read = before.unwrap_or(epoch.saturating_sub(1));
+    // An unreadable epoch fails nothing here: a retried create's identity can be public already,
+    // and the record reports the vault. The intent then names epoch 0, so its receipt takes out
+    // no release written over it.
+    let read = vault.custody_epoch(scid).unwrap_or(0);
     let mut owed = CustodyNote::owed(0, read, random);
     if let CustodyNote::MarkOwed { recovery, .. } = &mut owed {
         *recovery = Some(attested);
     }
-    master::commit_own(vault, scid, key_id, &owed)?;
-    Ok(Some((epoch, owed)))
+    master::note_owed(vault, scid, key_id, &owed)?;
+    let installed = match vault.store_master(scid, 0, Secret::new(master.to_bytes())) {
+        Ok(Stored::Stored { epoch }) => Some(epoch),
+        Ok(Stored::AlreadyNewer { .. }) => None,
+        Err(e) => {
+            master::settle(vault, scid, key_id, &owed, false)?;
+            return Err(e.into());
+        }
+    };
+    master::settle(vault, scid, key_id, &owed, installed.is_some())?;
+    Ok(installed.map(|epoch| (epoch, owed)))
 }
 
 /// Finishes a `create` whose publish failed or went unanswered: publishes the incept the vault

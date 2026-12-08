@@ -49,7 +49,7 @@ master key for the person.
   operation changes or removes only its own layer (`settle`, `commit_own`, `pop_own`,
   `clear_own` in `flows/master.rs`), so it never puts back or removes a layer that another
   operation wrote. The layers:
-  - intent, `MarkOwed {index, epoch, token, acquired: false}`: a take, promote, rotate or
+  - intent, `MarkOwed {index, epoch, token, acquired: false}`: a take, promote, create, rotate or
     restore reads the custody epoch, pushes the intent, and only then stores or promotes. An
     intent proves nothing and never lets a mark say `true`.
   - receipt, `acquired: true`: set by `settle` only when the operation's own
@@ -58,8 +58,10 @@ master key for the person.
     the mark; `clear_own` takes the receipt and the layers below it once the mark
     met it (`Marked::met`), and a take acknowledges its message only after that.
     A `create`'s receipt also carries the words' recovery key, attested by master #0
-    (`recovery`). The `create` saves this receipt right after its store, before it keeps or
-    publishes the incept (`create::install`): a vault that cannot save it publishes nothing.
+    (`recovery`). The `create` pushes its intent before its store and settles it right after,
+    before it keeps or publishes the incept (`create::install`): a vault that cannot keep the
+    note publishes nothing, and a failed store takes the intent out. A vault that cannot read
+    the epoch gives the intent epoch 0, so its receipt takes out no release written over it.
     When the first record write, or a step before it, fails, or `resume` finished the publish,
     the repair or `complete_pending_mark` installs it with a master-signed write, so the words open the record it makes. The key is
     install-if-missing (`record::RecoveryWrite::IfMissing`, decided on the version each write
@@ -238,8 +240,8 @@ master key for the person.
   --no-default-features --features store` must pass. A synchronous surface drives the async
   flows on a current-thread executor (`futures::executor::block_on`, or tokio's
   `Builder::new_current_thread`): nothing in `ViaStore` needs `Send` or multi-thread.
-- **Custody before publish.** `create` stores master #0, its receipt and the co-signed incept
-  in the vault before `identity.publish`, and forgets the incept only when the publish answers. A vault that
+- **Custody before publish.** `create` stores master #0, its receipt (from the intent it pushed
+  before the store) and the co-signed incept in the vault before `identity.publish`, and forgets the incept only when the publish answers. A vault that
   refuses leaves nothing public; a lost answer is finished by `resume` (or `finish` with the
   same words), which publishes the identical incept again (the executor answers a repeat of a
   held log with the store's head).

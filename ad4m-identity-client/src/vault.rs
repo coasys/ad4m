@@ -499,8 +499,8 @@ pub trait Vault: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum CustodyNote {
-    /// The device is acquiring master `index` (a take's store, a promote, a rotation's or a
-    /// restore's store) and owes the record its mark. Written **before** the store or promote
+    /// The device is acquiring master `index` (a take's store, a promote, a create's, a
+    /// rotation's or a restore's store) and owes the record its mark. Written **before** the store or promote
     /// (an intent, `acquired: false`). `epoch` is the custody epoch read before the intent was
     /// written. The operation sets `acquired` (the receipt) only after its own
     /// [`Vault::store_master`] or [`Vault::promote_master`] answered [`Stored::Stored`].
