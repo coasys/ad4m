@@ -1,10 +1,10 @@
 /** One participant loses all its existing and newly opened sockets, then returns unaided. */
 import { leaseNet, netAvailable, socketPorts, type NetLease } from "../../net.js";
-import { e2eScenario, faultSteps, type ScenarioRow } from "../scenario.js";
-import { all } from "../call.js";
+import { e2eScenario, faultSteps, type E2eContext } from "../scenario.js";
+import { all, type Call } from "../call.js";
 
 const EVERYONE = ["u1", "u2", "u3"];
-export const e15Row: ScenarioRow = {
+export const e15Row = {
   id: "e15", name: "One participant drops out",
   description: "One participant loses its network for 4 s, then 30 s; media returns without user action",
   topology: "sfu", clients: ["wrtc", "wrtc", "wrtc"], rules: { recoverMs: 60_000 },
@@ -14,9 +14,8 @@ export const e15Row: ScenarioRow = {
   },
   // The port retains the original row's gate; no new kernel fault implementation.
   unavailable: () => netAvailable() ? null : "needs passwordless `sudo -n tc`",
-  steps(ctx, call) {
+  steps(ctx: E2eContext, call: Call, net: NetLease) {
     return [4_000, 30_000].map((hold) => {
-      let net: NetLease | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let extensionError: unknown;
       let rebuilds = 0;
@@ -31,18 +30,17 @@ export const e15Row: ScenarioRow = {
           kind: `participant-dropout-${hold}`,
           async apply() {
             rebuilds = (await call.who("u2").snapshot()).monitor.rebuilds;
-            net = await leaseNet();
             const first = fresh();
             if (!first.length) throw new Error("u2 has no sockets to impair");
             net.impair(first, { lossPct: 100 }); remember(first);
             const extend = () => {
-              try { const ports = fresh(); if (ports.length) { net!.extend(ports); remember(ports); } }
+              try { const ports = fresh(); if (ports.length) { net.extend(ports); remember(ports); } }
               catch (error) { extensionError = error; return; }
               timer = setTimeout(extend, 100);
             };
             timer = setTimeout(extend, 100);
           },
-          async clear() { clearTimeout(timer); await net?.release(); if (extensionError) throw extensionError; },
+          async clear() { clearTimeout(timer); net.clear(); if (extensionError) throw extensionError; },
         },
         async during() { await call.eventually(call.noVideoFrom("u2"), 5_000, "the cut takes effect"); },
         async recovered() {
@@ -55,10 +53,15 @@ export const e15Row: ScenarioRow = {
       };
     });
   },
-  async run(ctx) {
+  async run(ctx: E2eContext) {
     const call = ctx.call("space", "e15");
     await ctx.step("three join and settle", () => call.settle(EVERYONE));
-    await faultSteps(ctx, call, await e15Row.steps(ctx, call));
+    // Acquire the host lease before any fault window consumes its departure allowance.
+    const net = await leaseNet();
+    try {
+      await call.monitor.untilIdentified();
+      await faultSteps(ctx, call, e15Row.steps(ctx, call, net));
+    } finally { await net.release(); }
     await ctx.step("no session error", () => call.now(call.noErrors(), "errors"));
   },
 };

@@ -1,4 +1,11 @@
 import { expect } from "chai";
+import { runInNewContext } from "node:vm";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough } from "node:stream";
+import { EventEmitter } from "node:events";
+import { leaseNet } from "../helpers/sfu/net.js";
+import { installCallHarness } from "../helpers/sfu/browser/page.js";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -186,7 +193,7 @@ describe("SFU Monitor", () => {
     feed(50, (t) => { t[0].connections = [connection("1", 0)]; }, 150);
     feed(150, (t) => {
       t[0].connections = [connection("1", 0), connection("2", 150)];
-      t[0].failures = [{ at: 149, kind: "ice", reason: "failed before replacement" }];
+      t[0].failures = [{ connection: "1", at: 149, kind: "ice", reason: "failed before replacement" }];
       for (const p of t[0].pairs) p.audioPkts = p.videoPkts = p.videoFrames = 1;
     });
     expect(violations("media")).to.deep.equal([]);
@@ -237,7 +244,10 @@ describe("SFU Monitor", () => {
   const rebuilt = (at: number, failure = false) => (t: Tick[]) => {
     t[0].incarnation = "2"; t[0].rebuilds = 1;
     t[0].rebuildEvents = [{ at, incarnation: "2", reason: "connection recreated" }];
-    if (failure) t[0].failures = [{ at: at - 1, kind: "ice", reason: "failed" }];
+    if (failure) {
+      t[0].connections = [{ incarnation: "pc", at: 0, ice: "failed", session: 1, peers: ["sfu"] }];
+      t[0].failures = [{ connection: "pc", at: at - 1, kind: "ice", reason: "failed" }];
+    }
   };
   it("allows a rebuild inside a fault and its bounded recovery window", () => {
     for (const at of [50, 250]) {
@@ -550,15 +560,27 @@ describe("SFU Monitor sampling and fault continuity", () => {
     try {
       const metrics: Record<string, unknown> = {};
       const ctx = { metric: (name: string, value: unknown) => { metrics[name] = value; } } as E2eContext;
+      const switches: [string, number][] = [];
+      let started = 0;
+      let finishSwitch!: () => void;
       const call = {
-        switchTo: async () => {}, topologyIs: () => () => [], rosterIsEveryone: () => () => [],
+        switchTo: async (name: string) => {
+          switches.push([name, Date.now() - started]);
+          if (name === "u3") await new Promise<void>((resolve) => { finishSwitch = resolve; });
+        }, topologyIs: () => () => [], rosterIsEveryone: () => () => [],
         hearsEveryone: () => () => [], seesEveryone: () => () => [],
         eventually: () => new Promise<number>((resolve) => setTimeout(() => resolve(100), 100)),
       } as unknown as Call;
       const { monitor } = setup();
       for (const step of await e16Row.steps(ctx, call)) {
         const fault = injectFault(monitor, step.fault, step.users, step);
-        const apply = fault.apply(); await clock.tickAsync(2_000); await apply;
+        switches.length = 0; started = Date.now();
+        let applied = false;
+        const apply = fault.apply().then(() => { applied = true; });
+        await clock.tickAsync(2_000);
+        expect(switches).to.deep.equal([["u1", 0], ["u2", 1_200], ["u3", 2_000]]);
+        expect(applied).to.equal(false);
+        finishSwitch(); await apply;
         await fault.clear();
         const recovered = step.recovered!(fault); await clock.tickAsync(100); await recovered;
       }
@@ -877,4 +899,201 @@ describe("SFU Monitor timestamped identity replacements", () => {
       expect(violations("departure")).to.have.length(count);
     });
   }
+});
+
+
+describe("SFU Monitor review regressions", () => {
+  it("keeps independent packet/frame freshness while either frozen counter fails", () => {
+    for (const frozen of [null, "videoPkts", "videoFrames"] as const) {
+      const { monitor, feed, violations } = setup();
+      for (let at = 0; at <= 300; at += 25) feed(at, (batch) => {
+        const pair = batch[0].pairs[0];
+        pair.videoPkts = 1 + Math.floor(at / 50);
+        pair.videoFrames = 1 + Math.floor((at + 25) / 50);
+        if (frozen) pair[frozen] = 1;
+      });
+      expect(violations("media").length > 0).to.equal(frozen !== null);
+      if (!frozen) expect(monitor.result().violations).to.deep.equal([]);
+    }
+  });
+  it("unmute needs new counters but retains initial grace", () => {
+    for (const resumes of [true, false]) {
+      const { feed, violations } = setup();
+      feed(0, () => {}, 100);
+      feed(10, (batch) => { batch[1].intent.video = "muted"; }, 100);
+      const frozen = (batch: Tick[]) => { batch[0].pairs[0].videoPkts = batch[0].pairs[0].videoFrames = 100; };
+      feed(20, frozen); feed(121, frozen);
+      expect(violations("media")).to.deep.equal([]);
+      feed(150, resumes ? () => {} : frozen);
+      feed(221, resumes ? () => {} : frozen);
+      expect(violations("media").length > 0).to.equal(!resumes);
+    }
+  });
+  it("does not recover using an earlier pair that stalled before the last pair grew", () => {
+    const { monitor, feed } = setup();
+    feed(0);
+    monitor.addFault({ id: "f", kind: "loss", users: ["a"], start: 1, end: 100, recoverMs: 500 });
+    const late = (batch: Tick[]) => { batch[0].pairs[1].videoFrames = 1; };
+    feed(101, late); feed(201, late);
+    feed(302, (batch) => { batch[0].pairs[0].videoFrames = 202; });
+    expect(monitor.result().metrics.recoveryMs.loss).to.equal(undefined);
+    feed(350);
+    expect(monitor.result().metrics.recoveryMs.loss).to.deep.equal([250]);
+  });
+  it("accepts an explicit same-ms leave and rejoin without excusing unrelated departures", () => {
+    const { truth, monitor, feed, violations } = setup();
+    feed(0);
+    truth.delete("b"); monitor.truthChanged(10);
+    truth.add("b"); monitor.truthChanged(10);
+    feed(11, (batch) => {
+      batch[0].left = [{ at: 10, participantId: "b-1" }, { at: 10, participantId: "c-1" }];
+    });
+    expect(violations("departure")).to.have.length(1);
+    expect(violations("departure")[0].detail).to.contain("c-1");
+  });
+  it("waits for the sampler's missing identity before allowing a fault", async () => {
+    const clock = sinon.useFakeTimers();
+    try {
+      const { monitor } = setup();
+      monitor.observe(ticks(0).slice(0, 2));
+      let done = false;
+      const pending = monitor.untilIdentified().then(() => { done = true; });
+      await clock.tickAsync(50); expect(done).to.equal(false);
+      monitor.observe(ticks(50));
+      await clock.tickAsync(50); await pending; expect(done).to.equal(true);
+    } finally { clock.restore(); }
+  });
+  it("ignores superseded join identity without losing its result or latency", async () => {
+    let complete!: (result: { participantId: string }) => void;
+    const api = { sfuCallJoin: () => new Promise<{ participantId: string }>((resolve) => { complete = resolve; }) };
+    const telemetry = createTelemetry(api);
+    telemetry.beginJoin(null, true, true);
+    const pending = api.sfuCallJoin();
+    telemetry.beginJoin("mesh-current", true, true);
+    const reply = { participantId: "stale-sfu" }; complete(reply);
+    expect(await pending).to.equal(reply);
+    expect(telemetry.read().participantId).to.equal("mesh-current");
+    expect(telemetry.read().rpcLatencyMs).to.have.length(1);
+  });
+  it("retains PC failures beyond the evidence horizon for longer recovery rules", () => {
+    const clock = sinon.useFakeTimers();
+    try {
+      const telemetry = createTelemetry({});
+      const pc = { iceConnectionState: "failed", getReceivers: () => [], addEventListener() {}, close() {},
+        createOffer() {}, createAnswer() {}, setLocalDescription() {}, setRemoteDescription() {},
+      } as unknown as RTCPeerConnection;
+      telemetry.connection(pc);
+      clock.tick(40_000);
+      expect(telemetry.read().failures).to.have.length(1);
+    } finally { clock.restore(); }
+  });
+});
+
+
+describe("SFU Monitor connection-scoped failures", () => {
+  for (const reported of [false, true]) for (const wrongPeer of [false, true]) it(`matches the failed link (${reported ? "SDK" : "physical"}, ${wrongPeer ? "unrelated" : "same"})`, () => {
+    const { feed, violations } = setup();
+    const connection = (incarnation: string, peer: string, at: number, session = 1) => ({ incarnation, peers: [peer], session, at, ice: "connected" });
+    const old = [connection("ab", "b-1", 0), connection("ac", "c-1", 0)];
+    feed(0, (batch) => { batch[0].connections = old; });
+    feed(50, (batch) => {
+      const peer = wrongPeer ? "c-1" : "b-1";
+      batch[0].connections = [...old, connection("new", peer, 50)];
+      batch[0].failures = [{ connection: "ab", at: 49, kind: "sdp", reason: "bad SDP" }];
+      if (reported) {
+        batch[0].incarnation = "2"; batch[0].rebuilds = 1;
+        batch[0].rebuildEvents = [{ at: 50, incarnation: "2", connection: "new", peer, reason: "rebuild" }];
+      }
+    });
+    expect(violations("rebuild")).to.have.length(wrongPeer ? 1 : 0);
+  });
+});
+
+
+describe("SFU Monitor failure lifetime", () => {
+  it("rejects a previous session's same-peer failure and an expired current failure", () => {
+    for (const session of [1, 2]) for (const at of [50, 250]) {
+      const { feed, violations } = setup(); feed(0);
+      feed(at, (batch) => {
+        batch[0].connections = [
+          { incarnation: "failed", at: 0, ice: "failed", session: 1, peers: ["b-1"] },
+          { incarnation: "current", at, ice: "connected", session, peers: ["b-1"] },
+        ];
+        batch[0].failures = [{ at: 1, connection: "failed", kind: "ice", reason: "failed" }];
+        batch[0].rebuildEvents = [{ at, incarnation: "2", connection: "current", peer: "b-1", reason: "rebuild" }];
+        batch[0].incarnation = "2"; batch[0].rebuilds = 1;
+      });
+      expect(violations("rebuild")).to.have.length(session === 1 && at === 50 ? 0 : 1);
+    }
+  });
+});
+
+describe("browser report snapshot consistency", () => {
+  it("keeps old stats on the old connection when a replacement binds during getStats", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const track = { id: "video" };
+    let pcNumber = 0;
+    class Native {
+      number = ++pcNumber;
+      connectionState = "connected"; iceConnectionState = "connected";
+      getReceivers() { return [{ track, getStats: async () => {
+        if (this.number === 1) await pending;
+        return new Map([["rtp", { type: "inbound-rtp", kind: "video", packetsReceived: this.number === 1 ? 100 : 0, framesDecoded: this.number === 1 ? 100 : 0 }]]);
+      } }]; }
+      getSenders() { return []; }
+      async getStats() { return new Map(); }
+      addEventListener() {} close() { this.connectionState = "closed"; }
+      createOffer() {} createAnswer() {} setLocalDescription() {} setRemoteDescription() {}
+    }
+    let old!: Native;
+    const session = {
+      participants: [{ participantId: "remote", agentDid: "remote-did", stream: { getTracks: () => [track], getAudioTracks: () => [] } }],
+      on() {}, getState: () => "active", join: async () => { old = new w.RTCPeerConnection(); },
+    };
+    const proxy = { sfuConfig: async () => ({ mode: "mesh" }), createSession: async () => session };
+    const w: any = { RTCPeerConnection: Native, __sfuTelemetryFactory: createTelemetry, ad4m: { Ad4mClient: class {
+      neighbourhood = {};
+      perspective = { all: async () => [{ sharedUrl: "space", getNeighbourhoodProxy: () => proxy }] };
+    } } };
+    runInNewContext(`(${installCallHarness.toString()})()`, { window: w, document: { createElement: () => ({}) },
+      setInterval() {}, performance, navigator: { mediaDevices: { getUserMedia: async () => ({}) } }, localStorage: { getItem: () => "device" } });
+    await w.__call.join({ name: "a", did: "a", neighbourhoodUrl: "space" });
+    const report = w.__call.report();
+    old.close(); new w.RTCPeerConnection(); release();
+    const before = await report;
+    expect(before.joinError).to.equal(null);
+    expect(before.monitor.pairs[0].videoFrames).to.equal(100);
+    expect(before.monitor.connections).to.have.length(1);
+    const after = await w.__call.report();
+    expect(after.monitor.connections).to.have.length(2);
+    expect(after.monitor.pairs[0].videoFrames).to.equal(0);
+  });
+});
+
+
+describe("SFU network lease extension", () => {
+  it("adds only filters, keeping the previous impairment closed, and rejects extension after clear", async () => {
+    const guard = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+    const spawn = sinon.stub(childProcess, "spawn").returns(guard as any);
+    const exec = sinon.stub(childProcess, "execSync").returns(Buffer.from("qdisc prio ad4: root"));
+    syncBuiltinESMExports();
+    guard.stdin.on("data", (data) => { if (data.toString().includes("release")) guard.emit("close"); });
+    let lease: Awaited<ReturnType<typeof leaseNet>> | undefined;
+    try {
+      const acquiring = leaseNet(); guard.stdout.write("locked\n"); lease = await acquiring;
+      expect(() => lease!.extend([{ protocol: "udp", port: 5001 }])).to.throw("active netem");
+      lease.impair([{ protocol: "tcp", port: 5000 }], { lossPct: 100 });
+      exec.resetHistory();
+      lease.extend([{ protocol: "udp", port: 5001 }]);
+      expect(exec.callCount).to.equal(2);
+      for (const call of exec.getCalls()) {
+        expect(call.args[0]).to.contain("filter add");
+        expect(call.args[0]).to.contain("5001");
+        expect(call.args[0]).not.to.contain("qdisc");
+      }
+      lease.clear();
+      expect(() => lease!.extend([{ protocol: "udp", port: 5002 }])).to.throw("active netem");
+    } finally { await lease?.release(); spawn.restore(); exec.restore(); syncBuiltinESMExports(); }
+  });
 });

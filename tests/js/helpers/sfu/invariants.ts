@@ -16,7 +16,7 @@ export interface PairView {
 }
 export interface Rebuild { at: number; incarnation: string; reason: string; connection?: string; peer?: string }
 export interface Connection { incarnation: string; at: number; ice: string; session: number; peers: string[] }
-export interface Failure { at: number; kind: "ice" | "sdp"; reason: string }
+export interface Failure { connection: string; at: number; kind: "ice" | "sdp"; reason: string }
 export interface RpcPending { id: string; method: string; start: number }
 export interface RpcLatency extends RpcPending { at: number; ms: number }
 export interface Tick {
@@ -81,14 +81,19 @@ export interface MonitorOptions {
   schedule?: unknown;
   capture?: () => unknown;
 }
+interface TrackState {
+  intent: TrackIntent; at: number; ready: boolean;
+  baseline?: PairView;
+  progress?: Record<string, number>;
+}
 interface PairState {
   receiver: string;
   sender: string;
   previous?: PairView;
   history: { pair: PairView; from: number; at: number }[];
   at: number;
-  audio: { intent: TrackIntent; at: number; ready: boolean };
-  video: { intent: TrackIntent; at: number; ready: boolean };
+  audio: TrackState;
+  video: TrackState;
   grewAt: number;
   growthFrom: number;
 }
@@ -218,14 +223,25 @@ export class Monitor {
         const needed = intent.audio === "send" || intent.video === "send";
         const growth = mediaGrowth(state.previous, current, intent);
         const growing = needed && growth.length === 0 && state.previous !== undefined;
-        const initial = mediaGrowth(undefined, current, intent);
         for (const kind of ["audio", "video"] as const) {
           if (state[kind].intent !== intent[kind]) {
-            state[kind] = { intent: intent[kind], at: tick.at, ready: false };
+            state[kind] = { intent: intent[kind], at: tick.at, ready: false, baseline: current ?? state.previous };
             state.history = []; state.grewAt = state.growthFrom = -Infinity;
           }
-          if (intent[kind] !== "send" || !growth.some((p) => p.startsWith(kind))) state[kind].at = tick.at;
-          if (intent[kind] === "send" && !initial.some((p) => p.startsWith(kind))) state[kind].ready = true;
+          const track = state[kind];
+          const counters: (keyof PairView)[] = kind === "audio"
+            ? [current?.audioFrames !== undefined ? "audioFrames" : "audioPkts"]
+            : current?.audioFrames !== undefined ? ["videoFrames"] : ["videoPkts", "videoFrames"];
+          track.progress ??= Object.fromEntries(counters.map((field) => [field, track.at]));
+          for (const field of counters) {
+            const value = current?.[field], was = state.previous ? state.previous[field] : 0;
+            if (typeof value === "number" && typeof was === "number" && Number.isFinite(value) && Number.isFinite(was) && value > was) track.progress[field] = tick.at;
+          }
+          if (intent[kind] !== "send") track.at = tick.at;
+          else {
+            track.at = Math.min(...counters.map((field) => track.progress![field] ?? track.at));
+            if (!mediaGrowth(track.baseline, current, { audio: kind === "audio" ? "send" : "muted", video: kind === "video" ? "send" : "muted" }).length) track.ready = true;
+          }
         }
         // A whole baseline collection must predate this collection by a growth span.
         const baseline = [...state.history].reverse().find((b) => b.at <= from - Math.min(GROWTH_MS, this.rules.deadPairMs));
@@ -281,9 +297,9 @@ export class Monitor {
       if (!previous) continue; // A new mesh peer's first receiving connection.
       if (!events.some((e) => e.connection === connection.incarnation && (!e.peer || e.peer === peer))) {
         this.judgeRebuild(tick, old, {
-          at: connection.at, incarnation: connection.incarnation, peer,
+          at: connection.at, incarnation: connection.incarnation, connection: connection.incarnation, peer,
           reason: `replaced physical connection to ${peer} (${previous.incarnation} -> ${connection.incarnation}) without a rebuild record`,
-        }, `physical:${key}:${connection.incarnation}`, previous.at);
+        }, `physical:${key}:${connection.incarnation}`, previous.at, previous);
       }
     }
     if (old && tick.incarnation !== old.incarnation && events.every((e) => e.incarnation !== tick.incarnation)) events.push({ at: tick.at, incarnation: tick.incarnation, reason: "incarnation changed without a rebuild record" });
@@ -291,7 +307,7 @@ export class Monitor {
     for (const event of events) this.judgeRebuild(tick, old, event, `rebuild:${tick.user}:${event.at}:${event.incarnation}`);
   }
   /** Physical replacements and SDK reports use the same endpoint-aware authorization. */
-  private judgeRebuild(tick: Tick, old: Tick | undefined, event: Rebuild, key: string, since = old?.at): void {
+  private judgeRebuild(tick: Tick, old: Tick | undefined, event: Rebuild, key: string, since = old?.at, replaced?: Connection): void {
     if (this.seen.has(key)) return;
     this.seen.add(key);
     const remote = [...this.membership].reverse().flatMap((m) => [...m.ids]).find(([, id]) => id === event.peer)?.[0];
@@ -299,7 +315,18 @@ export class Monitor {
     // A user-directed leave/rejoin starts another call, not an autonomous rebuild.
     if (since !== undefined && this.membership.some((m) => m.at >= since && m.at <= event.at && users.some((u) => !m.users.has(u)))) return;
     this.metrics.rebuilds++;
-    const failure = [...(old?.failures ?? []), ...tick.failures].some((f) => f.at <= event.at && event.at - f.at <= this.rules.recoverMs);
+    const history = [...(old?.connections ?? []), ...(tick.connections ?? [])];
+    const peer = event.peer ?? "sfu";
+    const current = [...history].reverse().find((c) => c.incarnation === event.connection)
+      ?? history.filter((c) => c.at <= event.at && c.peers.includes(peer)).slice(-1)[0];
+    const failure = [...(old?.failures ?? []), ...tick.failures].some((f) => {
+      if (f.at > event.at || event.at - f.at > this.rules.recoverMs) return false;
+      if (replaced) return f.connection === replaced.incarnation;
+      // An SDK report names the repaired link; only that link in this call
+      // session can lend it a failure. Never borrow another mesh peer's failure.
+      const failed = [...history].reverse().find((c) => c.incarnation === f.connection);
+      return !!current && !!failed && failed.session === current.session && failed.peers.includes(peer);
+    });
     if (!this.covered(users, event.at).length && !failure) this.fail("rebuild", event.at, key, `${tick.user} rebuilt ${event.incarnation}: ${event.reason}`, tick.user);
   }
   private checkDepartures(tick: Tick): void {
@@ -307,9 +334,13 @@ export class Monitor {
       const key = `left:${tick.user}:${event.at}:${event.participantId}`;
       if (this.seen.has(key)) continue;
       this.seen.add(key);
-      // Teardown can precede an awaited command's reply and the parent's rejoin
-      // record in one millisecond. Ties belong to the state before the change.
-      const truth = [...this.membership].reverse().find((m) => m.at < event.at);
+      // Same-ms removals belong to teardown; additions cannot move a rejoin
+      // ahead of the old session's events. Apply only removals to the prior truth.
+      const before = [...this.membership].reverse().find((m) => m.at < event.at);
+      const truth = before && { ...before, users: new Set(before.users) };
+      if (truth) for (const change of this.membership.filter((m) => m.at === event.at)) {
+        for (const user of truth.users) if (!change.users.has(user)) truth.users.delete(user);
+      }
       const identityAt = (name: string) => {
         const source = this.latest.get(name);
         return source?.identities?.filter((id) => id.at < event.at).slice(-1)[0]?.participantId ?? truth?.ids.get(name)
@@ -357,11 +388,20 @@ export class Monitor {
     for (const w of this.faults) {
       if (w.end === null || this.recovered.has(w.id)) continue;
       const relevant = [...this.pairs].filter(([, p]) => w.users.includes(p.receiver) || w.users.includes(p.sender));
-      const healthy = relevant.every(([, p]) => ![p.audio, p.video].some((t) => t.intent === "send") || p.growthFrom >= w.end! && p.grewAt <= w.end! + (w.recoverMs ?? this.rules.recoverMs));
+      const healthy = relevant.every(([, p]) => ![p.audio, p.video].some((t) => t.intent === "send") || p.growthFrom >= w.end! && p.grewAt <= w.end! + (w.recoverMs ?? this.rules.recoverMs)
+        && [p.audio, p.video].every((t) => t.intent !== "send" || t.ready && at - t.at < this.rules.deadPairMs));
       if (at >= w.end && healthy && relevant.length) {
         this.recovered.add(w.id);
         (this.metrics.recoveryMs[w.kind] ??= []).push(at - w.end);
       } else if (at >= w.end + (w.recoverMs ?? this.rules.recoverMs)) this.fail("recovery", at, w.id, `${w.kind}: no fresh media on every affected pair within ${w.recoverMs ?? this.rules.recoverMs}ms`);
+    }
+  }
+  /** Wait on the existing sampler, never collect concurrently with it. */
+  async untilIdentified(timeoutMs = this.rules.rpcMaxMs): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while ([...this.truth()].some((user) => !this.latest.get(user)?.participantId)) {
+      if (Date.now() >= deadline) throw new Error("participants lack sampled identities before fault apply");
+      await new Promise((resolve) => setTimeout(resolve, Math.min(100, deadline - Date.now())));
     }
   }
   hasJudged(window: FaultWindow): boolean { return this.judged.has(window.id); }

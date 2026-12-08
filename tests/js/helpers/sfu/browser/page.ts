@@ -208,10 +208,14 @@ export function installCallHarness(): void {
 
   async function report(): Promise<PageReport> {
     const live = connections.filter((pc) => pc.connectionState !== "closed");
+    if (!telemetry) throw new Error("call telemetry has not been installed");
+    const monitor = telemetry.read();
+    const joined = session?.getState() === "active";
+    const participants = [...(session?.participants ?? [])];
     const inbound: Record<string, Inbound> = {};
     const pairs: Tick["pairs"] = [];
     const now = performance.now();
-    for (const participant of session?.participants ?? []) {
+    for (const participant of participants) {
       const tracks = new Set(participant.stream.getTracks().map((t: MediaStreamTrack) => t.id));
       const counts: Inbound = {
         audioPackets: 0, videoPackets: 0, framesDecoded: 0, frameWidth: 0,
@@ -280,9 +284,8 @@ export function installCallHarness(): void {
       });
       connectionReports.push({ connection: pc.connectionState, ice: pc.iceConnectionState, signaling: pc.signalingState, local, remote, pair });
     }
-    if (!telemetry) throw new Error("call telemetry has not been installed");
     return {
-      monitor: { ...telemetry.read(), at: Date.now(), user, joined: session?.getState() === "active", pairs, errors: [...sessionErrors] },
+      monitor: { ...monitor, at: Date.now(), user, joined, pairs, errors: [...sessionErrors] },
       state: session?.getState() ?? "none",
       topology,
       participants: (session?.participants ?? []).map((p: any) => p.agentDid),

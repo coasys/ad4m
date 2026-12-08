@@ -125,8 +125,10 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   and stops it after the last step. Browser and capacity runs use the same
   checker through `browser/probe.ts`. Probes report observations only; joined
   truth comes from scenario actions, with a participant id per device/session.
-  Departures use membership and identity bindings strictly before the event;
-  a same-millisecond change belongs after it, including an immediate rejoin.
+  Departures use prior membership and identity bindings; same-millisecond
+  removals apply, while additions stay after the event, including an immediate rejoin.
+  Media freshness tracks each required counter independently. Unmute requires new
+  growth before readiness, and recovery requires currently fresh counters.
   The six rules cover media growth and bounded recovery, justified rebuilds,
   bounded roster convergence, signalling RPC p95/max (pending ages included),
   no departure of a joined participant, and a receiver dead for every sender
@@ -142,7 +144,9 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   counter baselines; only explicit identity/connection replacement resets them.
   `telemetry.ts` records SDK rebuild peer/reason/time and physical connections.
   Both evidence sources use one authorization decision covering either endpoint
-  of a mesh connection, bounded fault recovery, ICE/SDP failure and explicit rejoin.
+  of a mesh connection, bounded fault recovery, connection-scoped ICE/SDP failure
+  and explicit rejoin. Failure records stay for the call; only the failed physical
+  connection or its repaired link in that session can authorize a rebuild.
   Receiver tracks bind mesh connections to public participant streams; closed
   connection records survive sampling gaps. A replacement of a bound connection
   is judged even without a recovery event; a new peer's first receiving
@@ -151,9 +155,12 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   RTP packets and decoded video frames. Tone, dimensions, audibility, luminance
   and payload-type assertions remain scenario-specific. E25/E26 check tone and
   video throughout the active socket fault, including in the PR set.
+- E15 acquires one host network lease before registering its dropout windows.
+  Newly opened sockets add filters to the existing netem, without reopening the
+  already-cut ports; each cut clears its filters, and the run releases the lease.
 - `faults/inject.ts` owns each window: register before applying, close after
   clearing. Recovery permits rebuilds only until `end + recoverMs`; ICE/SDP
-  failure evidence expires after the same bound. Windows name affected users,
+  failures authorize rebuilds only within the Monitor rule's `recoverMs` from failure. Windows name affected users,
   so an unrelated pair remains accountable. An `uninterrupted` socket fault
   keeps established pairs accountable inside the window and its recovery;
   each new pair becomes accountable when it first carries media. A quick

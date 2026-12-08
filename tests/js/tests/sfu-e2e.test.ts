@@ -404,8 +404,10 @@ describe("SFU: end to end through the SDK", function () {
   scenario(e12Topology, 900_000);
   scenario(e13Mesh, 900_000);
   scenario(e14AdvertisedAddress, 600_000);
-  scenario(e15OneDropout, 240_000);
-  scenario(e16SwitchTopology, 240_000);
+  // Include executor startup (300 s), settling, drain/cleanup and one binding-crash retry.
+  // E15 additionally acquires the host network lease (up to 600 s per attempt).
+  scenario(e15OneDropout, 3_600_000);
+  scenario(e16SwitchTopology, 1_800_000);
   scenario(e17NetworkSwitch, 600_000);
   scenario(e18NetworkChangeEvent, 600_000);
   scenario(e19TabOpensSpace, 600_000);

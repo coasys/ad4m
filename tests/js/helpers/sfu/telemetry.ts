@@ -54,7 +54,7 @@ export function createTelemetry(api: any) {
     if (typeof api[name] !== "function") continue;
     const original = api[name].bind(api);
     api[name] = async (...args: any[]) => {
-      const start = Date.now(), id = `${rpcEpoch}:${++next}`;
+      const start = Date.now(), id = `${rpcEpoch}:${++next}`, joinSession = sessionId;
       pending.set(id, { id, method, start });
       if (name === "sfuCallJoin") {
         sfu = true; bindConnections();
@@ -63,7 +63,7 @@ export function createTelemetry(api: any) {
       }
       try {
         const result = await original(...args);
-        if (name === "sfuCallJoin") identify(result.participantId);
+        if (name === "sfuCallJoin" && joinSession === sessionId) identify(result.participantId);
         return result;
       } finally {
         pending.delete(id);
@@ -96,7 +96,7 @@ export function createTelemetry(api: any) {
       const changed = () => {
         bindConnections();
         ice.set(pc, pc.iceConnectionState);
-        if (pc.iceConnectionState === "failed") failures.push({ at: Date.now(), kind: "ice", reason: "ICE failed" });
+        if (pc.iceConnectionState === "failed") failures.push({ connection: record.incarnation, at: Date.now(), kind: "ice", reason: "ICE failed" });
         if (pc.iceConnectionState === "closed") { ice.delete(pc); connections.delete(pc); }
       };
       pc.addEventListener("iceconnectionstatechange", changed);
@@ -105,7 +105,7 @@ export function createTelemetry(api: any) {
         const original = (pc[method] as Function).bind(pc);
         (pc as any)[method] = async (...args: any[]) => {
           try { return await original(...args); }
-          catch (error) { failures.push({ at: Date.now(), kind: "sdp", reason: `${method}: ${String(error)}` }); throw error; }
+          catch (error) { failures.push({ connection: record.incarnation, at: Date.now(), kind: "sdp", reason: `${method}: ${String(error)}` }); throw error; }
         };
       }
     },
@@ -113,7 +113,8 @@ export function createTelemetry(api: any) {
       bindConnections();
       // Events are cumulative within this evidence horizon; repeated reads never consume them.
       const cutoff = Date.now() - 20_000;
-      for (const list of [completed, failures, left] as { at: number }[][]) while (list.length && list[0].at < cutoff) list.shift();
+      // Failures, like rebuilds, live for the call: Monitor owns the recovery bound.
+      for (const list of [completed, left] as { at: number }[][]) while (list.length && list[0].at < cutoff) list.shift();
       return { identities: [...identities], connections: connectionHistory.map((c) => ({ ...c, peers: [...c.peers] })), participantId, incarnation: String(incarnation), rebuilds: incarnation, rebuildEvents: [...rebuildEvents], failures: [...failures],
         left: [...left], roster: [...roster], participantIds: (observedSession?.participants ?? []).map((p: any) => p.participantId ?? p.did ?? p.agentDid), ice: [...ice.values()], rpcLatencyMs: [...completed], rpcInFlight: [...pending.values()], intent: { ...intent } };
     },

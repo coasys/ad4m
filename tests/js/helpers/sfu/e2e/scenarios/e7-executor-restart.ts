@@ -29,6 +29,7 @@ export const e7Definition: E2eDefinition = {
       await call.eventually(call.hearsEveryone(), 60_000, "audio");
     });
 
+    await call.monitor.untilIdentified();
     const fault = injectFault(call.monitor, { kind: "executor-restart", apply: () => world.restartExecutor(), clear: async () => {} }, EVERYONE, {
       recoverMs: 90_000,
       // The host loses every session; only their pre-restart IDs may depart.
