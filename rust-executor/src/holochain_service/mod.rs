@@ -1047,10 +1047,19 @@ fn resolve_relay_url(local_config: &LocalConductorConfig) -> String {
 /// Turn a configured relay URL into the base URL iroh 1.5 expects: strip a
 /// trailing `/relay` path segment, end with exactly one `/`. See
 /// `resolve_relay_url` for why.
+///
+/// Only the path is normalized: a host named `relay` (`http://relay`) stays.
+/// An unparseable URL falls back to plain string trimming.
 fn relay_base_url(url: &str) -> String {
-    let trimmed = url.trim_end_matches('/');
-    let base = trimmed.strip_suffix("/relay").unwrap_or(trimmed);
-    format!("{}/", base.trim_end_matches('/'))
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        let trimmed = url.trim_end_matches('/');
+        return format!("{trimmed}/");
+    };
+    let path = parsed.path().trim_end_matches('/');
+    let path = path.strip_suffix("/relay").unwrap_or(path);
+    let path = format!("{}/", path.trim_end_matches('/'));
+    parsed.set_path(&path);
+    parsed.to_string()
 }
 
 /// Normalize a relay URL to the scheme iroh expects.
@@ -1130,6 +1139,9 @@ mod tests {
             ("http://127.0.0.1:39549", "http://127.0.0.1:39549/"),
             ("http://127.0.0.1:39549/", "http://127.0.0.1:39549/"),
             ("https://relay.example/sub", "https://relay.example/sub/"),
+            ("http://relay", "http://relay/"),
+            ("http://relay/", "http://relay/"),
+            ("http://relay:4433/relay", "http://relay:4433/"),
             (
                 "https://use1-1.relay.n0.iroh-canary.iroh.link./",
                 "https://use1-1.relay.n0.iroh-canary.iroh.link./",

@@ -18,12 +18,13 @@ use crate::agent::AgentContext;
 use crate::identity::types::{
     AcceptJoinParams, CancelJoinParams, ClaimOfferParams, ClaimOfferResult, CosignInceptParams,
     DeleteRequestParams, DeviceKeys, DeviceRequest, DeviceView, DidResolutionResult,
-    EndPreparedParams, IdentityLog, IdentityStatus, InboxAckParams, InboxEntry, InboxPutParams,
-    InboxStored, JoinAccepted, JoinCancelled, JoinStatus, JoinStatusParams, LogParams,
-    OfferListing, OfferOpened, OffersParams, OpenOfferParams, PostRequestParams,
-    PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams, RecordParams,
-    RecordPutParams, RecordStored, RequestPosted, RequestsParams, ResetLogParams, ResolveParams,
-    SealedInboxMessage, SignedHead, StoredRecord,
+    EndPreparedParams, HolderFact, IdentityLog, IdentityStatus, InboxAckParams, InboxEntry,
+    InboxPutParams, InboxStored, JoinAccepted, JoinCancelled, JoinStatus, JoinStatusParams,
+    KeyOwner, KeyOwnerParams, LogParams, OfferListing, OfferOpened, OffersParams, OpenOfferParams,
+    PostRequestParams, PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams,
+    RecordKey, RecordParams, RecordPutParams, RecordStored, RequestPosted, RequestsParams,
+    ResetLogParams, ResolveParams, SealedInboxMessage, SignHolderFactParams, SignedHead,
+    StoredRecord, UnwrapRecordKeyParams,
 };
 use crate::types::RequestContext;
 
@@ -93,6 +94,11 @@ async fn log(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcErr
         .log(&p.did, p.from.unwrap_or(0), p.fresh.unwrap_or(false))
         .await?;
     answer(log)
+}
+
+async fn key_owner(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: KeyOwnerParams = parse(params)?;
+    answer(crate::identity::service()?.key_owner(&p.key).await?)
 }
 
 async fn reset_log(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -187,7 +193,7 @@ async fn claim_offer(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     answer(
         crate::identity::service()?
             .claims()
-            .claim_for_main(&offer, p.enc.as_deref(), p.hint)
+            .claim(&ctx.acts_as(), &offer, p.enc.as_deref(), p.hint)
             .await?,
     )
 }
@@ -311,6 +317,30 @@ async fn record_put(params: Value, ctx: Arc<RequestContext>) -> Result<Value, Ws
     )
 }
 
+/// `identity.unwrapRecordKey`: the main agent's record key of one version, for the app on this
+/// machine that opens the record (the desktop's custody service).
+async fn unwrap_record_key(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: UnwrapRecordKeyParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .unwrap_record_key(&AgentContext::main_agent(), &p)
+            .await?,
+    )
+}
+
+/// `identity.signHolderFact`: the custody channel's call. This device's word on whether it
+/// keeps the master key decides where the next one is sent and what counts as a copy, so only
+/// the custody service, which keeps that key, has the main agent's device key sign it.
+async fn sign_holder_fact(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    crate::identity::custody::admit(&ctx.session, crate::config::custody_channel_on())?;
+    let p: SignHolderFactParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .sign_holder_fact(&AgentContext::main_agent(), &p)
+            .await?,
+    )
+}
+
 async fn requests(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: RequestsParams = parse(params)?;
     answer(
@@ -361,6 +391,10 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<LogParams, IdentityLog>("identity.log", log)
         .read()
         .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
+    // The identity whose log lists a key: the store's key index, public like the logs.
+    map.method::<KeyOwnerParams, Option<KeyOwner>>("identity.keyOwner", key_owner)
+        .read()
+        .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
     // Any DID's document: public data derived from public logs.
     map.method::<ResolveParams, DidResolutionResult>("identity.resolve", resolve)
         .read()
@@ -388,11 +422,12 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<OffersParams, Vec<OfferListing>>("identity.offers", offers)
         .read()
         .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
-    // Claims for the main agent with its wallet key: the operator only. The first-link rule
-    // runs inside `claim_for_main`, so it never depends on this guard.
+    // Claims with the acting agent's wallet key: for the main agent the operator only, a user
+    // for their own agent. The first-link rule runs inside `claim`, so it never depends on
+    // this guard.
     map.method::<ClaimOfferParams, ClaimOfferResult>("identity.claimOffer", claim_offer)
-        .guard(Guard::Operator);
-    // A write, though it answers a state: on `spent` it binds the main agent to the identity
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    // A write, though it answers a state: on `spent` it binds the claiming agent to the identity
     // and may record the operator, so a client does not replay it as a read.
     map.method::<JoinStatusParams, JoinStatus>("identity.joinStatus", join_status)
         .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
@@ -448,6 +483,17 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
     map.method::<RecordPutParams, RecordStored>("identity.recordPut", record_put)
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    // The record key of the main agent's entry, opened in the wallet for the app on this
+    // machine that reads the record through this executor: the operator here only.
+    map.method::<UnwrapRecordKeyParams, RecordKey>("identity.unwrapRecordKey", unwrap_record_key)
+        .local_only()
+        .guard(Guard::Operator);
+    // The device key's own word on the master key it keeps, for its record entry: the custody
+    // channel only (`identity::custody::admit`), since only the custody service keeps that key.
+    // Another caller's entry carries no fact, so it is sent no master and counts as no copy.
+    map.method::<SignHolderFactParams, HolderFact>("identity.signHolderFact", sign_holder_fact)
+        .local_only()
+        .guard(Guard::Operator);
     map.method::<RequestsParams, Vec<DeviceRequest>>("identity.requests", requests)
         .read()
         .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
@@ -540,8 +586,9 @@ mod tests {
     /// Each call carries its guard: reads the agent read capability; co-signing, publishing and
     /// every call on the private record and the request box the agent capabilities, and for the
     /// main agent the operator (unlinking, a user's login or the operator, no app); other
-    /// writes the agent update capability; a claim for the main agent and a log reset the
-    /// operator.
+    /// writes the agent update capability; a claim the agent capability, for the main agent the
+    /// operator; a log reset, a rekey and
+    /// the main agent's record key (`identity.unwrapRecordKey`) the operator.
     #[test]
     fn every_identity_call_has_its_guard() {
         let mut map = HandlerMap::new();
@@ -551,7 +598,10 @@ mod tests {
         let expected = [
             ("identity.acceptJoin", format!("{:?}", Guard::Operator)),
             ("identity.cancelJoin", format!("{:?}", Guard::Operator)),
-            ("identity.claimOffer", format!("{:?}", Guard::Operator)),
+            (
+                "identity.claimOffer",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             (
                 "identity.cosignIncept",
                 format!("{:?}", Guard::UserOrOperator(AGENT_SIGN_CAPABILITY.clone())),
@@ -568,6 +618,7 @@ mod tests {
             ("identity.inboxPut", cap(&AGENT_UPDATE_CAPABILITY)),
             ("identity.inboxSealed", format!("{:?}", Guard::Operator)),
             ("identity.joinStatus", cap(&AGENT_READ_CAPABILITY)),
+            ("identity.keyOwner", cap(&AGENT_READ_CAPABILITY)),
             ("identity.log", cap(&AGENT_READ_CAPABILITY)),
             ("identity.offers", cap(&AGENT_READ_CAPABILITY)),
             ("identity.openOffer", cap(&AGENT_UPDATE_CAPABILITY)),
@@ -595,6 +646,7 @@ mod tests {
             ),
             ("identity.resetLog", format!("{:?}", Guard::Operator)),
             ("identity.resolve", cap(&AGENT_READ_CAPABILITY)),
+            ("identity.signHolderFact", format!("{:?}", Guard::Operator)),
             ("identity.status", cap(&AGENT_READ_CAPABILITY)),
             (
                 "identity.unlinkSelf",
@@ -603,6 +655,7 @@ mod tests {
                     Guard::UserLoginOrOperator(AGENT_UPDATE_CAPABILITY.clone())
                 ),
             ),
+            ("identity.unwrapRecordKey", format!("{:?}", Guard::Operator)),
         ];
         let got: Vec<(String, String)> = map
             .guards()
@@ -679,6 +732,7 @@ mod tests {
                 "identity.devices",
                 "identity.inbox",
                 "identity.inboxSealed",
+                "identity.keyOwner",
                 "identity.log",
                 "identity.offers",
                 "identity.record",
@@ -718,10 +772,15 @@ mod tests {
             ("identity.rekey", serde_json::json!({})),
             ("identity.custodyStatus", serde_json::json!({})),
             ("identity.inboxSealed", serde_json::json!({})),
+            ("identity.signHolderFact", serde_json::json!({ "n": 1 })),
             ("identity.prepareDevice", serde_json::json!({})),
             ("identity.endPrepared", serde_json::json!({ "device": "d" })),
             ("identity.inbox", serde_json::json!({})),
             ("identity.inboxAck", serde_json::json!({ "id": "m1" })),
+            (
+                "identity.unwrapRecordKey",
+                serde_json::json!({ "wrapped": "x" }),
+            ),
             ("identity.acceptJoin", serde_json::json!({ "offerId": "o" })),
             ("identity.cancelJoin", serde_json::json!({ "offerId": "o" })),
         ] {
@@ -863,6 +922,68 @@ mod tests {
                 refused.message
             );
         }
+    }
+
+    /// This device's holder fact decides where a rotation sends the new master key and what
+    /// counts as a copy of it, so only the custody service has it signed: not an operator
+    /// session (an app's window may hold the admin credential), not an operator without a
+    /// credential, not a user. The custody service gets it on a `--custody-channel` executor
+    /// only.
+    #[tokio::test]
+    async fn only_the_custody_channel_has_a_holder_fact_signed() {
+        use crate::agent::session::{Principal, Session};
+        let mut map = HandlerMap::new();
+        register_ws_handlers(&mut map);
+        let call = |ctx: RequestContext| {
+            map.dispatch(
+                "identity.signHolderFact",
+                serde_json::json!({ "masterIndex": 0, "n": 1 }),
+                Arc::new(ctx),
+            )
+        };
+        let custody =
+            || RequestContext::for_session(Session::for_test(Principal::Operator).as_custody());
+        let defaults = crate::agent::capabilities::get_user_default_capabilities();
+
+        let channel = crate::config::CustodyChannelForTest::on();
+        let others = [
+            call(RequestContext::operator_for_test()).await,
+            call(RequestContext::for_session(
+                Session::for_test(Principal::Operator).without_credential(),
+            ))
+            .await,
+            call(RequestContext::user_for_test("did:key:alice", defaults)).await,
+        ];
+        // Past the guard and the channel, the custody session reaches the handler: this test's
+        // executor runs no identity service, which is what answers it.
+        let admitted = call(custody()).await;
+        drop(channel);
+        for answer in others {
+            let refused = answer.expect_err("only custody has a holder fact signed");
+            assert_eq!(refused.code, 403, "{}", refused.message);
+        }
+        if let Err(e) = admitted {
+            assert_ne!(e.code, 403, "{}", e.message);
+        }
+
+        let saved = crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        crate::config::set_global_config(crate::Ad4mConfig::default());
+        let off = call(custody()).await;
+        *crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved;
+        let refused = off.expect_err("no custody channel, no holder fact");
+        assert_eq!(refused.code, 403);
+        assert!(
+            refused
+                .message
+                .starts_with(crate::identity::custody::NO_CUSTODY_CHANNEL),
+            "{}",
+            refused.message
+        );
     }
 
     /// The WE main renderer's socket is the admin credential on a loopback listener: an operator

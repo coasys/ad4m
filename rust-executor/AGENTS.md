@@ -18,6 +18,10 @@ cargo test --release -- --test-threads=1 <name>   # one test
 cd .. && pnpm run test-main                        # JS integration suites against built binary; pkill -9 ad4m-executor first
 ```
 
+**Formatting:** run `scripts/fmt.sh` from the repo root (`--check` before a push), not
+`cargo fmt` alone. `src/lib.rs` pulls `lib_native.rs` and `lib_wasm.rs` in with `include!`,
+which rustfmt does not follow, so `cargo fmt` skips every module of this crate and exits 0.
+
 `--release` and `--test-threads=1` are required: the tests share global singletons, and some
 are time-sensitive and expect a release build.
 
@@ -77,7 +81,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   75 `runtime.restart`, 78 a refused config (the CLI's resolve, the admin-credential check,
   `--custody-channel` with multi-user mode, without a custody credential of at least 32 bytes
   on stdin's first line,
-  or with `AD4M_CUSTODY_CREDENTIAL` set), 79 another
+  or with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set), 79 another
   executor holds
   `<app_data_path>/executor.lock`, 80 the API port does not bind; any other code is a crash.
   `run` returns a refused start through its handle as a `StartRefused`, and
@@ -92,8 +96,10 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   credential required" for a caller without the credential); the admin credential on a
   network listener gets 403 `local-only`. It is on `agent.unlock`,
   `agent.signSessionStatement`, `identity.rekey`, `identity.custodyStatus`,
-  `identity.inboxSealed`, `identity.prepareDevice`, `identity.endPrepared`, `identity.inbox`, `identity.inboxAck`,
-  `identity.acceptJoin`, `identity.cancelJoin`, `runtime.quit` and `runtime.restart`, and `runtime.setConfig`
+  `identity.inboxSealed`, `identity.prepareDevice`, `identity.endPrepared`, `identity.inbox`,
+  `identity.inboxAck`, `identity.unwrapRecordKey`, `identity.signHolderFact`,
+  `identity.acceptJoin`, `identity.cancelJoin`,
+  `runtime.quit` and `runtime.restart`, and `runtime.setConfig`
   refuses its `machine` keys the same way (the guard table in `api/AGENTS.md` marks them).
   An operator from a key login is never on this machine, so these refuse it too; it calls
   every other method as the operator, `agent.generate`, `agent.import`, `agent.lock`,
@@ -252,16 +258,16 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   records a fork, keeps the history and fires `identity-fork`; a store answering a shorter log
   is behind (or an unverified conflict), records nothing, and the cache answers.
   `ad4m-executor init --operator <did:scid>` records the operator (`operator_record`, never
-  replaced by `init`); `identity.claimOffer` (operator only) claims with the main wallet key and
-  refuses `already-linked` / `no-operator` / `first-link` inside
-  `ClaimService::claim_for_main`. `agent.status` and `agent.get` gain `identity`; `did` stays the
+  replaced by `init`); `identity.claimOffer` claims with the wallet key of the calling agent
+  (the operator for the main agent, or a managed user) and refuses `already-linked` there, and
+  `no-operator` / `first-link` for the main agent, inside `ClaimService::claim`. `agent.status` and `agent.get` gain `identity`; `did` stays the
   device `did:key`. `identity.resolve` (`identity/resolver.rs`) answers a DID Core resolution
   result for a `did:scid:coasys:1` DID URL or a device `did:key`; a URL's `src` must name a
   public HTTPS host unless `identity.allowPrivateSrc` is set. `identity.rekey` (local only, or
   `ad4m-executor rekey`) gives the main agent a new wallet key and moves the places that hold
   its DID (`identity/rekey.rs`); tokens signed with the old key stop working. A perspective
   that is not open at the time keeps the retired DID as owner until a later unlock moves it.
-  `identity.custodyStatus` and `identity.inboxSealed` are the custody channel
+  `identity.custodyStatus`, `identity.inboxSealed` and `identity.signHolderFact` are the custody channel
   (`identity/custody.rs`): only the custody credential (a session with
   `Principal::Custody`) on a loopback listener opens it, never the admin credential,
   which an app's window may hold. The custody credential is no operator: off a loopback

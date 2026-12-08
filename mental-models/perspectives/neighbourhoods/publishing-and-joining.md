@@ -10,10 +10,11 @@
 
 Publish (`neighbourhood.publish(perspectiveUuid, linkLanguage, meta)`):
 
+0. A perspective that already has a `shared_url` (published or joined) is refused with an error and left unchanged: its link language attaches once, so a second neighbourhood would get no attach and no shared links. The handle write in step 3 checks `shared_url` again, so of two racing publishes one fails with the same error and changes nothing.
 1. `LanguageController::install_language(linkLanguage)`. The client normally creates a unique link language from a template first ([Language trust and templates](../../languages/runtime/installing/trust-and-templates.md)).
 2. `create_neighbourhood_with_context` stores `Neighbourhood { link_language, meta }`, signed as the caller's agent.
 3. Set `shared_url`, `neighbourhood`, state `NeighbourhoodCreationInitiated`; add the caller's DID to `owners`.
-4. `share_links_after_publish`: commit every existing shared link the link language lacks, in batches of up to 3 MB; a link larger than 3 MB goes alone in its batch. If a commit fails, that batch and the ones after it are queued, without the links removed meanwhile. If the language cannot render yet, or any other step of the push fails (that queueing too), `queue_unsent_shared_links` queues every shared link that no queued or parked diff holds, in pending diffs of the same size; a batch the room took may be sent again, and the link server takes each hash once. `attach_link_language` does it again when the link language attaches while the state is still `NeighbourhoodCreationInitiated`.
+4. In the background, the state update wakes `ensure_link_language`, which attaches the link language. While the state is `NeighbourhoodCreationInitiated`, `attach_link_language` queues every shared link that no queued or parked diff holds (`queue_unsent_shared_links`), without asking the language which links it lacks: the new room is empty. The pending-diffs loop sends them (batches, queue and retry: [Neighbourhood sync](sync.md) loop 1 and step 4). The state stays `NeighbourhoodCreationInitiated` until the attach has queued the links; nothing else moves it out, not a failed install or the language's own early `Synced`, so after a restart the attach reads it again.
 
 Join (`neighbourhood.join(url)`):
 
@@ -29,7 +30,7 @@ Join (`neighbourhood.join(url)`):
 - [api/neighbourhoods_ws.rs](../../../rust-executor/src/api/neighbourhoods_ws.rs): `publish_neighbourhood`, `join_neighbourhood`.
 - [types/domain.rs](../../../rust-executor/src/types/domain.rs): `PerspectiveHandle` (`owners`, `add_owner`, `is_owned_by`), `Neighbourhood`, `DecoratedNeighbourhoodExpression`.
 - [db.rs](../../../rust-executor/src/db.rs): `add_owner_to_neighbourhood`, `get_neighbourhood_owners`.
-- [perspectives/fallback_sync.rs](../../../rust-executor/src/perspectives/fallback_sync.rs): `share_links_after_publish`.
+- [perspectives/fallback_sync.rs](../../../rust-executor/src/perspectives/fallback_sync.rs): `queue_unsent_shared_links`.
 - [perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `attach_link_language`, `update_local_agents`.
 - SDK: [core/src/neighbourhood/NeighbourhoodClient.ts](../../../core/src/neighbourhood/NeighbourhoodClient.ts).
 
