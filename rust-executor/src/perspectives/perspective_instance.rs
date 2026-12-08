@@ -10662,10 +10662,13 @@ mod tests {
 
     /// A file-store restart: the link rows keep their verdicts, but the KEL cache starts empty
     /// and a restored `valid` row has no person. The boot `Logged` sweep alone (no unrelated
-    /// link or lookup) must still find its signer through the key index, set the person, and,
-    /// when the signer was revoked while the tab was off, turn the row non-`valid` in the store
-    /// and in a subscription.
-    async fn restart_with_empty_kel_cache(seed: u8, revoked: bool) {
+    /// link or lookup) must still find its signer through the key index and set the person.
+    /// `revoked_received`: the signer was revoked while the tab was off with `since` =
+    /// [`OFFLINE_SINCE`], and the row kept this receipt time. The receipt is the row's own,
+    /// not the restart's clock: received before `since`, the counted row stays `valid` (Rule
+    /// 5: it was counted before the revocation reached the key map); received at or after it,
+    /// the row is flagged, in the store and in a subscription.
+    async fn restart_with_empty_kel_cache(seed: u8, revoked_received: Option<u64>) {
         use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
         use crate::identity::cache::{global_key_map, KelCache, NO_LOG_TTL};
         use crate::identity::resolver::Resolver;
@@ -10695,11 +10698,22 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
-        // The restore of a link row: the kept `valid` is written back unjudged, with no person.
+        // The restore of a link row: the kept `valid` is written back unjudged, with no person,
+        // and with the receipt time the row kept.
+        let receipt = match revoked_received {
+            Some(at) => crate::perspectives::sparql_store::RowReceipt::At(at),
+            None => crate::perspectives::sparql_store::RowReceipt::Fresh,
+        };
         perspective
             .sparql_store
-            .reload_rows(vec![(link.clone(), false, Some(LinkVerdict::Valid))])
+            .reload_rows(vec![(
+                link.clone(),
+                false,
+                Some(LinkVerdict::Valid),
+                receipt,
+            )])
             .unwrap();
+        let revoked = revoked_received.is_some_and(|at| at >= OFFLINE_SINCE);
         let stored = perspective
             .sparql_store
             .get_all_links(&EvalStop::none())
@@ -10731,8 +10745,8 @@ mod tests {
 
         // Offline: the signer may be revoked. The restart forgets the in-memory answers; the
         // KEL cache is a new, empty one; the key index answers.
-        if revoked {
-            log.revoke_d1_since(Some(1));
+        if revoked_received.is_some() {
+            log.revoke_d1_since(Some(OFFLINE_SINCE));
         }
         map.note_no_log_at(
             &key,
@@ -10760,10 +10774,17 @@ mod tests {
             .get_all_links(&EvalStop::none())
             .unwrap();
         // The sweep gives the row its person. A signer revoked while offline with a `since`
-        // flags the restored row (received after `since`), though the store counted it before.
+        // flags the restored row received at or after `since`, though the store counted it
+        // before; one received before `since` keeps the `valid` the store counted.
         if revoked {
             assert_eq!(stored[0].verdict, Some(LinkVerdict::Flagged));
             assert_eq!(stored[0].person, None);
+        } else if revoked_received.is_some() {
+            assert_eq!(
+                stored[0].verdict,
+                Some(LinkVerdict::Valid),
+                "received before `since`: the restart's clock must not flag it"
+            );
         } else {
             assert_eq!(stored[0].person.as_deref(), Some(person.as_str()));
             assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
@@ -10819,12 +10840,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_restart_with_an_empty_kel_cache_finds_the_signer_of_a_restored_valid_row() {
-        restart_with_empty_kel_cache(171, false).await;
+        restart_with_empty_kel_cache(171, None).await;
     }
+
+    /// The `since` of the offline revocations in [`restart_with_empty_kel_cache`] (unix ms):
+    /// long before the test runs, so a receipt stamped with the restart's clock is after it.
+    const OFFLINE_SINCE: u64 = 1_000_000_000_000;
 
     #[tokio::test]
     async fn a_restart_with_an_empty_kel_cache_flags_a_restored_row_whose_signer_was_revoked_while_offline() {
-        restart_with_empty_kel_cache(172, true).await;
+        restart_with_empty_kel_cache(172, Some(OFFLINE_SINCE + 1)).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_valid_a_restored_row_received_before_the_offline_revocations_since() {
+        restart_with_empty_kel_cache(173, Some(OFFLINE_SINCE - 1)).await;
     }
 
     /// The lag recovery's sweep of the links stored with a person reads each person's log back
