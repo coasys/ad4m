@@ -155,6 +155,12 @@ describe("thresholds.json", () => {
     assert.equal(limits("failures").factor, 2);
   });
 
+  test("an llm-e2e test's duration needs 4 times its median and 30 s more", () => {
+    const rules = loadThresholds();
+    const limits = limitsFor({ job: "llm-e2e", metric: "test.rust.some_real_llm_test.duration" }, rules);
+    assert.deepEqual(limits, { factor: 4, min_delta: 30 });
+  });
+
   test("the agent-scale rules: later rules win, a growth is a ratio, a leak has a ceiling of 0", () => {
     const rules = loadThresholds();
     const limits = (metric) => limitsFor({ job: "agent-scale", metric }, rules);
