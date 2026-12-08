@@ -2723,6 +2723,21 @@ impl Ad4mDb {
                 let did = user["did"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("User {} without a did in import", username))?;
+                // A balance is a number or null (no balance yet); anything else is a
+                // corrupt snapshot and fails the whole import, never a silent NULL.
+                let remaining_credits = match &user["remaining_credits"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::Number(n) => Some(n.as_f64().ok_or_else(|| {
+                        anyhow::anyhow!("User {} has an invalid remaining_credits", username)
+                    })?),
+                    other => {
+                        return Err(anyhow::anyhow!(
+                            "User {} has a non-numeric remaining_credits {} in import",
+                            username,
+                            other
+                        ))
+                    }
+                };
                 self.conn
                     .execute(
                         "INSERT OR REPLACE INTO users (username, did, password_hash, last_seen, remaining_credits, hot_wallet_address, free_access)
@@ -2732,7 +2747,7 @@ impl Ad4mDb {
                             did,
                             user["password_hash"].as_str().unwrap_or(""),
                             user["last_seen"].as_i64(),
-                            user["remaining_credits"].as_f64(),
+                            remaining_credits,
                             user["hot_wallet_address"].as_str(),
                             user["free_access"].as_bool()
                         ],
@@ -2801,6 +2816,26 @@ impl Ad4mDb {
             .ok_or_else(|| anyhow::anyhow!("Invalid JSON data"))?;
 
         let mut result = ImportResult::new();
+
+        // Billing restore policy (first, before any other section writes, so a failed
+        // billing restore leaves the whole database untouched): the users' balances, the `unyt_settlements` dedup
+        // ledger and the tracked `payment_requests` come from the same snapshot, in one
+        // transaction. A snapshot that carries any of them replaces all three: the
+        // existing settlement and request rows are deleted and the snapshot's rows (none
+        // for an export without the table) are inserted. Mixing a restored balance with
+        // the target's own rows loses or doubles credits: a local `settled` row or a local
+        // `completed` request over an older balance blocks the missing credit, and a local
+        // `pending` row under a balance that already includes the payment credits it
+        // twice. Any failure in this block (a user row that cannot be parsed or stored, a
+        // bad settlement or request row) fails the import and rolls all three back.
+        let restores_billing = data.contains_key("users")
+            || data.contains_key("unyt_settlements")
+            || data.contains_key("payment_requests");
+        if restores_billing {
+            let tx = self.conn.unchecked_transaction()?;
+            self.import_billing(data, &mut result)?;
+            tx.commit()?;
+        }
 
         // Import perspectives first since other items may depend on them
         if let Some(perspectives) = data.get("perspectives") {
@@ -3195,25 +3230,6 @@ impl Ad4mDb {
         //         )?;
         //     }
         // }
-
-        // Billing restore policy: the users' balances, the `unyt_settlements` dedup
-        // ledger and the tracked `payment_requests` come from the same snapshot, in one
-        // transaction. A snapshot that carries any of them replaces all three: the
-        // existing settlement and request rows are deleted and the snapshot's rows (none
-        // for an export without the table) are inserted. Mixing a restored balance with
-        // the target's own rows loses or doubles credits: a local `settled` row or a local
-        // `completed` request over an older balance blocks the missing credit, and a local
-        // `pending` row under a balance that already includes the payment credits it
-        // twice. Any failure in this block (a user row that cannot be parsed or stored, a
-        // bad settlement or request row) fails the import and rolls all three back.
-        let restores_billing = data.contains_key("users")
-            || data.contains_key("unyt_settlements")
-            || data.contains_key("payment_requests");
-        if restores_billing {
-            let tx = self.conn.unchecked_transaction()?;
-            self.import_billing(data, &mut result)?;
-            tx.commit()?;
-        }
 
         // Import notifications (after users: older exports name their owner by email)
         if let Some(notifications) = data.get("notifications") {

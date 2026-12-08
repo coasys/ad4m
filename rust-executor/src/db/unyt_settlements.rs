@@ -47,8 +47,10 @@ pub(super) fn create_table(conn: &Connection) -> Ad4mDbResult<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_unyt_settlements_due
          ON unyt_settlements(status, next_attempt_at);
-        -- The poll's query: pending rows of one network in due order. Seeks to the
-        -- network and reads in order, so a foreign backlog costs it nothing.
+        -- The poll's query: pending rows of one network in due order. Its due filter is
+        -- on the same expression (a NULL next_attempt_at is due: created_at is never in
+        -- the future), so it is a range on this index: neither a foreign backlog nor
+        -- rows due later are scanned.
         CREATE INDEX IF NOT EXISTS idx_unyt_settlements_pending_due
          ON unyt_settlements(network_id, COALESCE(next_attempt_at, created_at))
          WHERE status = 'pending';",
@@ -119,7 +121,7 @@ impl Ad4mDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, status, tx_json, network_id, attempts, next_attempt_at, created_at, updated_at
              FROM unyt_settlements
-             WHERE status = 'pending' AND network_id = ?1 AND (next_attempt_at IS NULL OR next_attempt_at <= datetime('now'))
+             WHERE status = 'pending' AND network_id = ?1 AND COALESCE(next_attempt_at, created_at) <= datetime('now')
              ORDER BY COALESCE(next_attempt_at, created_at) ASC
              LIMIT ?2",
         )?;
@@ -164,12 +166,7 @@ impl Ad4mDb {
             )
             .optional()?;
         let status = status.ok_or_else(|| anyhow::anyhow!("No Unyt settlement {}", id))?;
-        if status == "settled" {
-            // Someone settled this payment already: no second credit. The request may
-            // still be pending when that settle did not know it.
-            if let Some(hash) = request_hash {
-                Self::complete_payment_request_on(&tx, hash)?;
-            }
+        if !Self::settle_needs_credit_on(&tx, id, &status, request_hash)? {
             tx.commit()?;
             return Ok(false);
         }
@@ -207,10 +204,7 @@ impl Ad4mDb {
             )
             .optional()?;
         let status = status.ok_or_else(|| anyhow::anyhow!("No Unyt settlement {}", id))?;
-        if status == "settled" {
-            if let Some(hash) = request_hash {
-                Self::complete_payment_request_on(&tx, hash)?;
-            }
+        if !Self::settle_needs_credit_on(&tx, id, &status, request_hash)? {
             tx.commit()?;
             return Ok(None);
         }
@@ -234,15 +228,43 @@ impl Ad4mDb {
         Ok(Some(username))
     }
 
-    /// Marks a settlement settled without crediting (the tracked request it names was
-    /// completed by another path). A settled row stays as it is.
-    pub fn mark_unyt_settlement_settled(&self, id: &str) -> Ad4mDbResult<()> {
-        self.conn.execute(
-            "UPDATE unyt_settlements SET status = 'settled', updated_at = datetime('now')
-             WHERE id = ?1 AND status = 'pending'",
-            params![id],
-        )?;
-        Ok(())
+    /// The compare-and-set step of a settle, run inside the settle transaction on the
+    /// state read there (never on a state read before it, so a restore in between is
+    /// seen): `true` when the caller must credit. A `settled` row adds no credit but may
+    /// complete its request, which the settle that won may not have known. A row whose
+    /// tracked request is `completed` in this same state was paid by the tracked path,
+    /// so the row is closed without a second credit. Every no-credit write happens here,
+    /// in the caller's transaction, and none is ever made by a separate follow-up write.
+    fn settle_needs_credit_on(
+        tx: &Connection,
+        id: &str,
+        status: &str,
+        request_hash: Option<&str>,
+    ) -> Ad4mDbResult<bool> {
+        if status == "settled" {
+            if let Some(hash) = request_hash {
+                Self::complete_payment_request_on(tx, hash)?;
+            }
+            return Ok(false);
+        }
+        if let Some(hash) = request_hash {
+            let request_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM payment_requests WHERE proposal_action_hash = ?1",
+                    params![hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if request_status.as_deref() == Some("completed") {
+                tx.execute(
+                    "UPDATE unyt_settlements SET status = 'settled', updated_at = datetime('now')
+                     WHERE id = ?1 AND status = ?2",
+                    params![id, status],
+                )?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Marks a settlement that can never pay a local user, so a redelivered signal does
@@ -330,6 +352,18 @@ impl Ad4mDb {
                     status
                 ));
             }
+            // A row without its network or transaction could never be retried (the poll
+            // selects by network and replays the transaction), so it fails the import.
+            let tx_json = row["tx_json"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("unyt_settlement {} without tx_json in import", id))?;
+            let network_id = row["network_id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("unyt_settlement {} without network_id in import", id)
+                })?;
             self.conn.execute(
                 "INSERT INTO unyt_settlements
                  (id, status, tx_json, network_id, attempts, next_attempt_at, created_at, updated_at)
@@ -337,8 +371,8 @@ impl Ad4mDb {
                 params![
                     id,
                     status,
-                    row["tx_json"].as_str().unwrap_or(""),
-                    row["network_id"].as_str().unwrap_or(""),
+                    tx_json,
+                    network_id,
                     row["attempts"].as_i64().unwrap_or(0),
                     row["next_attempt_at"].as_str(),
                     row["created_at"].as_str(),
@@ -636,18 +670,80 @@ mod tests {
     }
 
 
-    /// The poll's path over a tracked request, as `process_incoming_payment` /
-    /// `process_settlement` take it: a completed request closes the settlement without a
-    /// credit, a pending one settles for the payer's DID.
+    /// A settlement row without its network or transaction could never be retried, so it
+    /// fails the import and rolls the billing state back.
+    #[test]
+    fn a_settlement_row_without_network_or_tx_fails_the_import() {
+        let target = db();
+        user(&target, "host@t");
+        target.set_user_credits("host@t", 7.0).unwrap();
+        for bad in [
+            serde_json::json!({"id": "net:x", "status": "pending", "tx_json": "{}", "network_id": null}),
+            serde_json::json!({"id": "net:x", "status": "pending", "tx_json": "", "network_id": "net"}),
+        ] {
+            let snapshot = serde_json::json!({
+                "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                           "password_hash": "x", "remaining_credits": 1.0}],
+                "unyt_settlements": [bad],
+            });
+            assert!(target.import_from_json(snapshot, None).is_err());
+            assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
+        }
+    }
+
+    /// A non-numeric balance fails the import as a whole (rollback); null is a balance
+    /// not set yet and imports as NULL.
+    #[test]
+    fn a_non_numeric_remaining_credits_fails_the_import() {
+        let target = db();
+        user(&target, "host@t");
+        target.set_user_credits("host@t", 7.0).unwrap();
+        target.record_unyt_settlement("net:local", "net", "{}").unwrap();
+        for bad in [serde_json::json!("12"), serde_json::json!(true), serde_json::json!({})] {
+            let snapshot = serde_json::json!({
+                "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                           "password_hash": "x", "remaining_credits": bad}],
+                "unyt_settlements": [],
+            });
+            assert!(target.import_from_json(snapshot, None).is_err(), "{bad} must fail");
+            assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
+            assert!(target.get_unyt_settlement("net:local").unwrap().is_some());
+        }
+        let snapshot = serde_json::json!({
+            "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                       "password_hash": "x", "remaining_credits": null}],
+            "unyt_settlements": [],
+        });
+        target.import_from_json(snapshot, None).unwrap();
+        assert!(target.get_unyt_settlement("net:local").unwrap().is_none());
+    }
+
+    /// A pending row whose request is completed in the state the settle transaction
+    /// reads is closed without a credit; once a restore makes the request pending again,
+    /// the same transaction credits it.
+    #[test]
+    fn the_settle_transaction_decides_on_the_request_state_it_reads() {
+        let db = db();
+        db.add_user("payer@t", "did:key:payer", "hash").unwrap();
+        db.set_user_credits("payer@t", 0.0).unwrap();
+        db.create_payment_request("did:key:payer", "4", "uhCkkC").unwrap();
+        db.complete_payment_request("uhCkkC").unwrap();
+        db.record_unyt_settlement("net:uhCkkC", "net", "{}").unwrap();
+        assert_eq!(
+            db.settle_incoming_payment("net:uhCkkC", "payer@t", 4.0, Some("uhCkkC"))
+                .unwrap(),
+            false
+        );
+        assert_eq!(db.get_user_credits("payer@t").unwrap(), 0.0);
+        assert_eq!(settlement(&db, "net:uhCkkC").status, "settled");
+    }
+
+    /// A poll over the due rows through the one settle transaction the service uses: it
+    /// decides on the state it reads itself whether to credit or only close the row.
     fn poll_tracked(db: &Ad4mDb, hash: &str, did: &str, amount: f64) {
         for row in db.due_unyt_settlements("net", 10).unwrap() {
-            let req = db.get_payment_request_by_hash(hash).unwrap().unwrap();
-            if req.status == "completed" {
-                db.mark_unyt_settlement_settled(&row.id).unwrap();
-            } else {
-                db.settle_incoming_payment_for_did(&row.id, did, amount, Some(hash))
-                    .unwrap();
-            }
+            db.settle_incoming_payment_for_did(&row.id, did, amount, Some(hash))
+                .unwrap();
         }
     }
 
@@ -777,7 +873,7 @@ mod tests {
             .conn
             .prepare(
                 "EXPLAIN QUERY PLAN SELECT id FROM unyt_settlements
-                 WHERE status = 'pending' AND network_id = ?1 AND (next_attempt_at IS NULL OR next_attempt_at <= datetime('now'))
+                 WHERE status = 'pending' AND network_id = ?1 AND COALESCE(next_attempt_at, created_at) <= datetime('now')
                  ORDER BY COALESCE(next_attempt_at, created_at) ASC LIMIT ?2",
             )
             .unwrap()
@@ -787,7 +883,8 @@ mod tests {
             .unwrap();
         let plan = plan.join("\n");
         assert!(
-            plan.contains("idx_unyt_settlements_pending_due (network_id=?)"),
+            // A range on the due expression, not a scan of the network's future rows.
+            plan.contains("idx_unyt_settlements_pending_due (network_id=? AND <expr><?)"),
             "{plan}"
         );
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");

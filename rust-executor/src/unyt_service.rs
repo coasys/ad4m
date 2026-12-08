@@ -1655,49 +1655,75 @@ const UNRECORDED_SETTLEMENTS_CAP: usize = 10_000;
 /// One signal whose settlement row could not be written: `(id, network_id, tx_json)`.
 type UnrecordedSettlement = (String, String, String);
 
+/// The buffer of [`UNRECORDED_SETTLEMENTS`]: FIFO order plus an id set, so the duplicate
+/// check does not grow with the buffer's depth.
+#[derive(Default)]
+struct UnrecordedBuffer {
+    queue: std::collections::VecDeque<UnrecordedSettlement>,
+    ids: HashSet<String>,
+}
+
 lazy_static! {
     /// Signals whose first durable write failed. A one-shot signal is not sent again and an
     /// ad-hoc payment has no request row, so this buffer keeps it in memory until the next
     /// poll can record it ([`record_unrecorded_settlements`]). Nothing is credited from
-    /// here: only a recorded row is ever settled.
-    static ref UNRECORDED_SETTLEMENTS: std::sync::Mutex<std::collections::VecDeque<UnrecordedSettlement>> =
-        std::sync::Mutex::new(std::collections::VecDeque::new());
+    /// here: only a recorded row is ever settled. An entry leaves the buffer only once its
+    /// row is written, so an entry the poll is writing still counts against the cap and a
+    /// new signal can never take its slot.
+    static ref UNRECORDED_SETTLEMENTS: std::sync::Mutex<UnrecordedBuffer> =
+        std::sync::Mutex::new(UnrecordedBuffer::default());
 }
 
 fn buffer_unrecorded_settlement(id: String, network_id: String, tx_json: String) {
     let mut buffer = UNRECORDED_SETTLEMENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if buffer.iter().any(|(buffered, _, _)| buffered == &id) {
+    if buffer.ids.contains(&id) {
         return;
     }
-    if buffer.len() >= UNRECORDED_SETTLEMENTS_CAP {
+    if buffer.queue.len() >= UNRECORDED_SETTLEMENTS_CAP {
         error!(
             "Unyt signal: retry buffer full, dropping settlement {} (tx {})",
             id, tx_json
         );
         return;
     }
-    buffer.push_back((id, network_id, tx_json));
+    buffer.ids.insert(id.clone());
+    buffer.queue.push_back((id, network_id, tx_json));
 }
 
-/// Writes the buffered signals' settlement rows. A row written now is due at once, so the
-/// retry of due settlements that follows settles it; a write that fails again stays
-/// buffered. A row that exists already (a redelivery recorded it) needs nothing more.
+/// Writes the buffered signals' settlement rows. A row written now is due at once and
+/// becomes eligible for the bounded retry of due settlements; a write that fails again
+/// stays buffered in its place. A row that exists already (a redelivery recorded it)
+/// needs nothing more. The entries stay in the buffer while they are written: only the
+/// ones written are removed afterwards.
 fn record_unrecorded_settlements() {
-    let drained: Vec<UnrecordedSettlement> = UNRECORDED_SETTLEMENTS
+    let pending: Vec<UnrecordedSettlement> = UNRECORDED_SETTLEMENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .drain(..)
+        .queue
+        .iter()
+        .cloned()
         .collect();
-    for (id, network_id, tx_json) in drained {
+    let mut written = HashSet::new();
+    for (id, network_id, tx_json) in pending {
         match crate::db_backend::db_backend().record_unyt_settlement(&id, &network_id, &tx_json) {
-            Ok(_) => info!("Unyt settlement {} recorded on retry", id),
-            Err(e) => {
-                warn!("Unyt settlement {} still cannot be recorded: {}", id, e);
-                buffer_unrecorded_settlement(id, network_id, tx_json);
+            Ok(_) => {
+                info!("Unyt settlement {} recorded on retry", id);
+                written.insert(id);
             }
+            Err(e) => warn!("Unyt settlement {} still cannot be recorded: {}", id, e),
         }
+    }
+    if written.is_empty() {
+        return;
+    }
+    let mut buffer = UNRECORDED_SETTLEMENTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    buffer.queue.retain(|(id, _, _)| !written.contains(id));
+    for id in &written {
+        buffer.ids.remove(id);
     }
 }
 
@@ -1744,13 +1770,8 @@ async fn process_incoming_payment(
     let proposal_hash = incoming_proposal_hash(tx);
     let tracked_request = match proposal_hash {
         Some(hash) => match crate::db_backend::db_backend().get_payment_request_by_hash(hash) {
-            Ok(Some(req)) if req.status == "completed" => {
-                info!(
-                    "Unyt signal: payment for proposal {} already completed, ignoring duplicate",
-                    hash
-                );
-                return IncomingPaymentOutcome::Completed;
-            }
+            // A completed request is not short-cut here: whether it is still completed is
+            // decided inside the settle transaction, on the state read there.
             Ok(Some(req)) => Some(req),
             Ok(None) => None,
             Err(e) => {
@@ -1903,11 +1924,10 @@ async fn process_settlement(id: &str, tx: &JsonValue, driver: SettlementDriver) 
     }
     match process_incoming_payment(tx, id, &network_id).await {
         IncomingPaymentOutcome::Completed => {
-            // The credit settled the row already; this also closes a row whose tracked
-            // request was completed by another path.
-            if let Err(e) = crate::db_backend::db_backend().mark_unyt_settlement_settled(id) {
-                warn!("Failed to mark Unyt settlement {} settled: {}", id, e);
-            }
+            // Nothing more to write: the settle transaction credited and closed the row,
+            // or closed it because its request was completed — on the state it read
+            // itself. A follow-up write here could straddle a restore and close a
+            // restored pending row without its credit.
         }
         IncomingPaymentOutcome::Retry => {
             // A signal's first failure stays due: the next poll retries it at once. Only
@@ -3010,6 +3030,138 @@ mod tests {
         }
     }
 
+    /// A restore that lands while a settlement is in flight cannot make that settlement
+    /// close the restored pending row without its credit. Before: the request completed
+    /// (credited) elsewhere, its settlement row still pending. The retry starts on that
+    /// state and stalls in the conductor; a restore brings back the snapshot where the
+    /// request, the row and the zero balance are all pending; then the stall clears. The
+    /// real processing path must decide on the restored state: the payment is credited
+    /// exactly once, a later poll adds nothing, and the row is never closed uncredited.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_during_an_in_flight_settlement_never_closes_the_row_uncredited() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, did, wallet) = unyt_user(&tag);
+        let seed = set_joining_seed(&format!("unyt-restore-{tag}"));
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+
+        let units = json!([
+            { "index": 0, "unit_symbol": "Z" },
+            { "index": 2, "unit_symbol": "HF" }
+        ]);
+        let pending = json!({ "status": "Pending" });
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release = Arc::new(StdMutex::new(Some(release_rx)));
+        let arrivals = Arc::new(StdMutex::new(0usize));
+        let seen = arrivals.clone();
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                let HolochainServiceRequest::CallZomeFunction {
+                    fn_name, response, ..
+                } = envelope.request
+                else {
+                    panic!("unexpected request {}", envelope.request.name());
+                };
+                let result = match fn_name.as_str() {
+                    "get_global_units_details" => {
+                        let attempt = {
+                            let mut calls = seen.lock().unwrap();
+                            *calls += 1;
+                            *calls
+                        };
+                        if attempt == 1 {
+                            let gate = release.lock().unwrap().take();
+                            if let Some(gate) = gate {
+                                let _ = gate.await;
+                            }
+                        }
+                        ZomeCallResponse::Ok(ExternIO::encode(&units).unwrap())
+                    }
+                    // The later poll's status check: the payment is not reported again.
+                    "get_status" => ZomeCallResponse::Ok(ExternIO::encode(&pending).unwrap()),
+                    other => panic!("unexpected zome call {other}"),
+                };
+                let _ = response.send(HolochainServiceResponse::CallZomeFunction(Ok(result)));
+            }
+        });
+
+        let request_hash = "uhCkkdwAAuHr_AKFTzF2vjvVzlkWTOxdAhqZ00jcBe9GZQs77BSjQ";
+        let id = namespaced_settlement_id(&seed, request_hash);
+        let tx = json!({
+            "id": format!("restore-tx-{tag}"),
+            "proposal": request_hash,
+            "tx_type": "Accept",
+            "amount": { "2": "3.25" },
+            "counterparty": [wallet]
+        });
+        Ad4mDb::with_global_instance(|db| {
+            db.create_payment_request(&did, "3.25", request_hash).unwrap();
+            db.record_unyt_settlement(&id, &seed, &tx.to_string()).unwrap();
+        });
+        // The snapshot: request pending, row pending, no balance.
+        let snapshot = Ad4mDb::with_global_instance(|db| db.export_all_to_json().unwrap());
+
+        // The live state before the retry: the request was completed and credited by
+        // another path, its settlement row still pending.
+        Ad4mDb::with_global_instance(|db| {
+            db.complete_payment_request(request_hash).unwrap();
+            db.set_user_credits(&email, 3.25).unwrap();
+        });
+
+        // The retry reads that state and stalls in the conductor.
+        let in_flight = tokio::spawn(retry_due_settlements());
+        wait_until("the in-flight settlement to stall", || {
+            *arrivals.lock().unwrap() >= 1
+        })
+        .await;
+
+        // The restore lands while the settlement is in flight.
+        Ad4mDb::with_global_instance(|db| db.import_from_json(snapshot, None).unwrap());
+        assert_eq!(
+            crate::db_backend::db_backend().get_user_credits(&email).unwrap(),
+            0.0
+        );
+
+        release_tx.send(()).unwrap();
+        in_flight.await.unwrap();
+        wait_until("the restored row to be settled", || {
+            crate::db_backend::db_backend()
+                .get_unyt_settlement(&id)
+                .unwrap()
+                .unwrap()
+                .status
+                != "pending"
+        })
+        .await;
+        // Settled only together with its credit.
+        assert_eq!(
+            crate::db_backend::db_backend().get_user_credits(&email).unwrap(),
+            3.25,
+            "the restored pending row is never closed without its credit"
+        );
+
+        // Later polls find nothing left to pay.
+        check_pending_payments().await;
+        retry_due_settlements().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let db = crate::db_backend::db_backend();
+        assert_eq!(db.get_user_credits(&email).unwrap(), 3.25, "credited exactly once");
+        assert_eq!(db.get_unyt_settlement(&id).unwrap().unwrap().status, "settled");
+        assert_eq!(
+            db.get_payment_request_by_hash(request_hash).unwrap().unwrap().status,
+            "completed"
+        );
+
+        restore_conductor(running, was_installed).await;
+    }
+
     /// A backlog of failing settlements holds up neither the tracked-payment checks of the
     /// same poll (they run regardless of the backlog) nor the batch bound: one poll
     /// retries at most `SETTLEMENT_RETRY_BATCH` rows.
@@ -3316,11 +3468,7 @@ mod tests {
             .unwrap()
             .iter()
             .any(|due| due.id == id));
-        assert!(!UNRECORDED_SETTLEMENTS
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(buffered, _, _)| buffered == &id));
+        assert!(!UNRECORDED_SETTLEMENTS.lock().unwrap().ids.contains(&id));
     }
 
     /// An app installed before the installed seed was stored is labelled with the seed of
