@@ -21,7 +21,9 @@
 //! **No record to build on.** Before the first write, and over a distrusted writer's version
 //! (below), [`write`] starts from an empty record that lists this device, with a generic entry
 //! ([`generic_entry`]), and then applies its changes. A master-signed write does the same. A device
-//! key that has no id in the log gets no entry.
+//! key that has no id in the log gets no entry. A write that carries the recovery key of a custody
+//! receipt adds the same entry to a record that does not list this device
+//! ([`crate::flows::master`]).
 //!
 //! **A distrusted writer.** The newest version no longer opens when a revoke of its writer
 //! names a `since` at or before the store's receipt time (K17,
@@ -872,7 +874,8 @@ pub(crate) enum RecoveryWrite<'a> {
     /// This one, over any other: the words' key, from the flow that holds it.
     Replace(&'a Multikey),
     /// This one only where the record names none: the key a custody receipt kept, which a
-    /// later write may have replaced.
+    /// later write may have replaced. The write also lists this device where the record does
+    /// not.
     IfMissing(&'a Multikey),
 }
 
@@ -931,19 +934,20 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
             Newest::Missing => (1, None, None, None),
         };
         check(base.as_ref(), &chain)?;
-        // With no record to build on, the next one starts with this device.
-        let mut record = match base {
-            Some(record) => record,
-            None => {
-                let mut own = PrivateRecord::default();
-                // A device key with no id in the log gets no entry: the record lists only
-                // device keys the log names.
-                if let Some(key_id) = executor.status().await?.key_id {
-                    own.devices.insert(key_id.clone(), generic_entry(&key_id));
-                }
-                own
+        // With no record to build on, the next one starts with this device. A write of a
+        // custody receipt's recovery key lists it too, where another device made the record.
+        let lists_own = base.is_none() || matches!(wanted, RecoveryWrite::IfMissing(_));
+        let mut record = base.unwrap_or_default();
+        if lists_own {
+            // A device key with no id in the log gets no entry: the record lists only device
+            // keys the log names.
+            if let Some(key_id) = executor.status().await?.key_id {
+                record
+                    .devices
+                    .entry(key_id.clone())
+                    .or_insert_with(|| generic_entry(&key_id));
             }
-        };
+        }
         merge(&mut record, &chain, changes);
         let unbacked = sign_facts(executor, vault, &chain, &mut record, changes).await?;
         // The marks may have risen since the read (another flow on this vault), and the stored

@@ -65,7 +65,10 @@ master key for the person.
     When the first record write, or a step before it, fails, or `resume` finished the publish,
     the repair or `complete_pending_mark` installs it with a master-signed write, so the words open the record it makes. The key is
     install-if-missing (`record::RecoveryWrite::IfMissing`, decided on the version each write
-    attempt builds on): one installed since stays. `clear_own` keeps a receipt with `recovery`,
+    attempt builds on): one installed since stays. Another device can make the first record
+    before this repair, and that record does not list the creator. The same write then adds the
+    creator's entry and leaves the other entries. `repair_mark` does this only for a note whose
+    recovery key the record lacks. It leaves any other unlisted device as it is. `clear_own` keeps a receipt with `recovery`,
     also under a newer receipt it clears, while the version written has no recovery pair
     (`Marked::recoverable`), e.g. after a device-signed mark.
   - release, `Released {epoch, token}`: `remove_master` pushes it, re-reads the epoch (when it
@@ -280,7 +283,8 @@ master key for the person.
   and over a distrusted writer's version, `record::write` starts from an empty record that
   lists the executor's device (`generic_entry`), then applies its changes. A `write_if`
   precondition sees `None` there, so it never takes that unwritten entry for a stored one. A
-  device key that has no id in the log gets no entry.
+  device key that has no id in the log gets no entry. A `RecoveryWrite::IfMissing` write adds
+  the same entry to a stored record that does not list the device.
 - **A distrusted writer does not stick the record.** When a `since` refuses the newest
   version's writer (K17), `record::read` answers `RecordError::Distrusted`, and every write
   (`write`, `write_as` with any `Reader`) writes the next version over it (any other refusal is

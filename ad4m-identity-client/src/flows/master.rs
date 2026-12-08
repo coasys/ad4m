@@ -1519,7 +1519,7 @@ pub async fn reattest_recovery<R: ExecutorRpc>(
 /// then this device's `holdsMaster` as the vault's custody, signed by the master the vault
 /// keeps ([`record::Reader::Master`]) — the same write re-attests the record's recovery
 /// pair when it is stale, and installs the recovery key a `create`'s receipt carries when the
-/// record names none. The holder fact written is the one proven when the key was
+/// record names none (that write also adds this device's entry to a record without one). The holder fact written is the one proven when the key was
 /// installed ([`Vault::holder_fact`]); where the vault keeps no usable one of this device (a
 /// promote whose own mark failed at the unlock or the signing, another app's proof on a shared
 /// vault, a removal's newer "keeps none"), the unlocked master proves it first. The mark is
@@ -1953,7 +1953,9 @@ async fn retake_owed<R: ExecutorRpc>(
 ///   record at all, that mark is its first version (a create whose write failed, or one that
 ///   `resume` finished). A note
 ///   that carries a recovery key ([`CustodyNote::recovery_key`]) the record lacks is
-///   written as the master, which installs it;
+///   written as the master, which installs it, and adds this device's entry where another
+///   device made the record without one. A record that does not list the device is otherwise
+///   left as it is;
 /// - no note: only a device the record lists `holdsMaster: true` on this vault already, whose
 ///   own holder fact says that it keeps `current` or an earlier master here ([`keeps_here`]),
 ///   and whose recovery pair is stale or whose entry names another index, is written again
@@ -2025,17 +2027,18 @@ async fn repair_mark<R: ExecutorRpc>(
                 .as_ref()
                 .is_none_or(|o| o.recovery.is_none() && o.recovery_key.is_none());
         // Here a note is a landed receipt.
-        let (gate, stale) = match opened {
+        let listed = opened
+            .as_ref()
+            .and_then(|o| Some((o, o.record.devices.get(&key_id)?)));
+        let (gate, stale) = match listed {
             // No record yet (a create whose first write failed, or one that `resume`
-            // finished): the receipt owes it, and the mark's write makes it.
+            // finished), or one another device made first that does not list this device and
+            // lacks the key the create kept: the receipt owes it, and the mark's write makes it.
             None => match note {
-                Some(owed) => (Gate::Repair(Some(owed)), false),
-                None => return Ok(None),
+                Some(owed) if opened.is_none() || install => (Gate::Repair(Some(owed)), false),
+                _ => return Ok(None),
             },
-            Some(opened) => {
-                let Some(entry) = opened.record.devices.get(&key_id) else {
-                    return Ok(None);
-                };
+            Some((opened, entry)) => {
                 let stale = opened.recovery.is_none() && opened.recovery_key.is_some();
                 // A listed `true` counts here only when it names this vault: one that names
                 // another vault says nothing about the key this vault keeps.

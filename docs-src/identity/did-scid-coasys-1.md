@@ -922,9 +922,11 @@ nothing, apart from a device the record already lists as holding the key on this
 entry names this vault's id) and whose own `holderFact` says that it keeps a key in this vault
 (of the index the vault keeps or an earlier one). Such a device re-attests a stale pair and
 carries its mark to the index the vault keeps. The entry's `holdsMaster`, `vault` and
-`masterIndex` alone start no repair, because any linked device can write them. A device the
-record does not list, one without that fact and without a note, or one whose note stands
-released, is never asked to unlock its master for a repair. Every write of the device's
+`masterIndex` alone start no repair, because any linked device can write them. A device
+without that fact and without a note, or one whose note stands released, is never asked to
+unlock its master for a repair. The same holds for a device that a stored record does not
+list, unless its note carries a recovery key that the record lacks (the creating device, see
+below). Every write of the device's
 `holdsMaster`, a rotation's hand-over included, reads the custody epoch, then the note and the
 vault's note, and re-reads them inside the record's version check. The record's versions order the writes: a
 removal that wrote `Released` before that check makes the write fail and retry with `false`,
@@ -1308,7 +1310,8 @@ current master key:
   its next refresh writes the first version from that note, so this first version names the
   recovery key too, signed by master #0, and the words open it. A refresh adds the key the same
   way to a record that another write made meanwhile without it, and never over a recovery key
-  that the record names. A mark that leaves the record without a recovery key keeps the note. The
+  that the record names. When another device made that record, it does not list the creating
+  device: the same write adds its entry and leaves the other entries. A mark that leaves the record without a recovery key keeps the note. The
   repair runs only while that note is saved and the record is missing, or lacks the key or the
   mark. A creation write that landed with its answer lost leaves the full record: the next
   refresh finds it and clears the note.

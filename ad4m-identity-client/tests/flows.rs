@@ -1660,6 +1660,134 @@ async fn a_repair_adds_the_recovery_key_to_a_record_made_without_it() {
     words_open_the_record(&store, 210).await;
 }
 
+/// A create whose first record write failed, a second device it linked (the link's record writes
+/// failed too), and that device's write as the first record: it opens for `d1` and lists no entry
+/// for it. Answers the identity and the second device's entry.
+async fn first_record_by_a_second_device(
+    store: &Arc<TestStore>,
+    a: &Custody,
+    vault: &MemoryVault,
+    entropy: u8,
+) -> (String, DeviceEntry) {
+    let b = custody(store, 2);
+    let did = create_without_record(a, vault, entropy).await;
+    let flow = LinkFlow::open(
+        a,
+        vault,
+        &did,
+        OfferKind::Device,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let claimed_b = claim(&b, &flow.offer_string(), None).await.unwrap();
+    let claimed = flow.wait_for_claim().await.unwrap();
+    a.fake().refuse_record_puts.set(2);
+    let linked = flow
+        .confirm(&claimed, entry("Desk", DeviceKind::DesktopApp), false)
+        .await
+        .unwrap();
+    assert!(linked.record.is_err(), "{:?}", linked.record);
+    join(&b, &claimed_b["offerId"]).await;
+    record::write(&b, &MemoryVault::new(), &did, &[], &OsRandom)
+        .await
+        .unwrap();
+    let opened = record::read(a, vault, &did).await.unwrap().unwrap();
+    assert_eq!(opened.recovery_key, None);
+    assert_eq!(
+        opened.record.devices.keys().collect::<Vec<_>>(),
+        [&linked.key_id]
+    );
+    (did, opened.record.devices[&linked.key_id].clone())
+}
+
+/// `d1` is listed as the holder of master #0 in `vault`, with its proof and the words' recovery
+/// key; the second device's entry is as it was; the create's receipt is gone.
+async fn creator_listed_beside(
+    a: &Custody,
+    vault: &MemoryVault,
+    did: &str,
+    entropy: u8,
+    second: &DeviceEntry,
+) {
+    let scid = ad4m_identity_core::scid_of(did).unwrap().to_string();
+    let opened = record::read(a, vault, did).await.unwrap().unwrap();
+    let mine = &opened.record.devices["d1"];
+    assert_eq!(
+        (mine.holds_master, mine.master_index, mine.vault),
+        (
+            HoldsMaster::Yes,
+            Some(0),
+            Some(vault.vault_id(&scid).unwrap())
+        )
+    );
+    assert_eq!(proven_index(a, vault, did, "d1").await, Some(0));
+    assert_eq!(opened.recovery.unwrap().key, recovery_key_of_words(entropy));
+    assert_eq!(opened.record.devices.len(), 2);
+    assert_eq!(
+        opened.record.devices.values().find(|e| e.name != "d1"),
+        Some(second)
+    );
+    assert_eq!(note_of(vault, &scid, "d1"), None);
+}
+
+/// Another device can make the first record before the creator's repair runs, and lists only
+/// itself: the repair adds the creator's entry and installs the recovery key the create kept.
+#[tokio::test]
+async fn a_repair_lists_the_creator_in_a_record_another_device_made_first() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let (did, second) = first_record_by_a_second_device(&store, &a, &vault, 227).await;
+
+    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+        "{refreshed:?}"
+    );
+    creator_listed_beside(&a, &vault, &did, 227, &second).await;
+}
+
+/// [`complete_pending_mark`] makes the same write.
+#[tokio::test]
+async fn a_pending_mark_lists_the_creator_in_a_record_another_device_made_first() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let (did, second) = first_record_by_a_second_device(&store, &a, &vault, 228).await;
+
+    complete_pending_mark(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    creator_listed_beside(&a, &vault, &did, 228, &second).await;
+}
+
+/// Without the receipt, a device the record does not list owes nothing: no write.
+#[tokio::test]
+async fn an_unlisted_creator_without_a_receipt_writes_nothing() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let (did, _) = first_record_by_a_second_device(&store, &a, &vault, 229).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let note = note_of(&vault, &scid, "d1");
+    assert!(vault
+        .swap_custody_note(&scid, "d1", note.as_ref(), None)
+        .unwrap());
+
+    let puts = a.fake().record_puts.get();
+    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(matches!(refreshed, Refreshed::Current), "{refreshed:?}");
+    assert_eq!(a.fake().record_puts.get(), puts);
+}
+
 /// The custody note is not secret: a recovery key it carries that master #0 did not attest is
 /// never installed.
 #[tokio::test]

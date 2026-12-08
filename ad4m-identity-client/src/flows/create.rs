@@ -82,7 +82,8 @@ pub struct Created {
     /// The identity stands either way. After [`resume`], a failed write or a failed step before
     /// it, the next [`refresh_master`](crate::flows::master::refresh_master) writes the first
     /// record from the receipt the create kept before its publish, with the words' recovery key
-    /// it carries (one more unlock: only the master installs that key).
+    /// it carries (one more unlock: only the master installs that key). When another device made
+    /// the record first, that write adds this device's entry and the key to it.
     pub record: Option<Result<u64, ClientError>>,
 }
 
