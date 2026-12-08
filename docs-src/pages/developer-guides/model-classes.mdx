@@ -1056,7 +1056,7 @@ post.__links["app://revoked"]; // [] when there is no such link
 ```
 
 - **Entries** are property or relation names the model declares, or absolute predicate IRIs. An IRI may be one the model does not declare. If an entry matches both, the name wins.
-- **Rows** have the shape of the `LinkExpression` that `perspective.get()` returns (`LinkRow` in the SDK). That includes `proof.valid` / `proof.invalid`, the signature verdict the executor recorded when it stored the link. `valid` is `true` only when the signature verifies against `author`. Links whose signature did not verify are left out unless the query sets `includeUnverified` (see [Unverified Links](#unverified-links)), so by default every row reads `valid: true`. With `includeUnverified`, a link stored without a proof arrives with an empty `key` and `signature` and `valid: false`. `invalid` is always `!valid` (never `null`), as in `perspective.get()`, so `invalid: true` covers both a failed signature and a link nobody signed; to tell them apart, check whether `proof.signature` is empty. Anything that acts on a row, such as counting a vote or honouring a grant, should still require `proof.valid`, so it stays correct when the query sets `includeUnverified`. `data.target` is the target exactly as it was signed (a literal written in another encoding than `Literal.from(v).toUrl()` keeps its original bytes), and the verdict was computed over those bytes, so verifying `proof` yourself gives the same answer. Each row also carries the link's `status` (`"SHARED"` or `"LOCAL"`, as `perspective.get()` spells it). It is not signed: it says where this executor holds the link, not who wrote it. Rows are sorted oldest first, and ties have a fixed order, so every replica returns the same array.
+- **Rows** have the shape of the `LinkExpression` that `perspective.get()` returns (`LinkRow` in the SDK). That includes `proof.valid` / `proof.invalid`, the signature verdict the executor recorded when it stored the link. A query reads only links whose verdict is `valid` (see [Unverified Links](#unverified-links)), so every row reads `valid: true`. `data.target` is the target exactly as it was signed (a literal written in another encoding than `Literal.from(v).toUrl()` keeps its original bytes), and the verdict was computed over those bytes, so verifying `proof` yourself gives the same answer. Each row also carries the link's `status` (`"SHARED"` or `"LOCAL"`, as `perspective.get()` spells it). It is not signed: it says where this executor holds the link, not who wrote it. Rows are sorted oldest first, and ties have a fixed order, so every replica returns the same array.
 - **Per-item provenance for collections:** `links: ["members"]` answers "who added each member, when, and does their signature hold". The plain `members` array stays as it is.
 - **Every requested entry is present** on every returned instance, as `[]` when it has no such link. A query that doesn't ask has no `__links` key.
 - **Errors instead of `[]`:** the query fails for an entry that is neither a declared name nor an absolute IRI, such as a typo. It also fails for a reverse relation (`@BelongsToOne` / `@BelongsToMany`). Those links point *at* the instance, and `links` reads outgoing links only, so ask for the relation on the class at the other end.
@@ -1113,7 +1113,7 @@ Each result is an instance of the class it was read as, and carries `__subjectCl
 
 | Situation | Result |
 |---|---|
-| A record conforms to several of the classes | Returned once, when any of its readings passes the query (`where`, `linkStatus`, `includeUnverified`), the same answer a query per class gives. It is read as a class whose reading passes: the first such `preferClasses` entry (a target class IRI or a name; by default the classes given, in order), otherwise the most specific of them. A reading the query cannot see, such as a Local flag under `linkStatus: "shared"`, is never chosen. |
+| A record conforms to several of the classes | Returned once, when any of its readings passes the query (`where`, `linkStatus`), the same answer a query per class gives. It is read as a class whose reading passes: the first such `preferClasses` entry (a target class IRI or a name; by default the classes given, in order), otherwise the most specific of them. A reading the query cannot see, such as a Local flag under `linkStatus: "shared"`, is never chosen. |
 | `where` on a property a class does not declare | That class's rows are excluded. `{ status: "open" }` returns only records that have an open status. |
 | `order` on a property a class does not declare, or a record with no value | Those rows sort last in both directions. Ties are broken by id. |
 | `limit` / `offset` | Applied once, over the union, after `where` and `order`. `totalCount` counts the union after `where`. Without `order`, paging uses `createdAt` ascending, then id. |
@@ -1220,30 +1220,13 @@ The rules:
 
 ### Unverified Links
 
-Every link carries its author's signature, and the executor checks it when the link is stored. Queries only hydrate from links whose signature verified. A link that fails the check is withheld, for example a gossiped link whose data was changed after signing. Such a link never becomes a property value, a relation target, the instance's `author` or its `updatedAt`, even when it is newer than the signed value. Last-write-wins would otherwise let it win. It is also left out of the rows under [`__links`](#per-link-rows-with-links) and of the sort keys behind `order` with `limit`/`offset`.
+Every link carries its author's signature, and the executor checks it when the link is stored. A query reads only links whose verdict is `valid`. Every other link is withheld, for example one whose data was changed after signing, or one whose signer the executor cannot check yet. Such a link never becomes a property value, a relation target, the instance's `author` or its `updatedAt`, even when it is newer than the signed value. Last-write-wins would otherwise let it win. It is also left out of the rows under [`__links`](#per-link-rows-with-links) and of the sort keys behind `order` with `limit`/`offset`.
 
-A link that arrives from a Neighbourhood is checked before it is stored. If its signature does not verify against its `author`, the executor drops it, so no query returns it, not even with `includeUnverified`. A copy of a link this agent holds as Local is dropped too, and so is a removal of one. Once a link is stored with a signature that verifies, a later copy of it (same author, source, predicate, target and timestamp) does not replace its signature, key or signed target bytes, whichever way it arrives ([#1146](https://github.com/coasys/ad4m/issues/1146)).
+A link that arrives from a Neighbourhood is checked before it is stored. If its signature does not verify against its `author`, the executor drops it, so no query returns it. A copy of a link that its author holds as Local on this executor is dropped too, and a removal from the Neighbourhood never removes a Local link. Once a link is stored with a signature that verifies, a later copy of it (same author, source, predicate, target and timestamp) does not replace its signature, key or signed target bytes, whichever way it arrives ([#1146](https://github.com/coasys/ad4m/issues/1146)).
 
-This includes a typed relation such as `@HasMany(() => Comment, { through: "recipe://comment" })`, whose generated conformance getter the executor filters too. A relation `where`, as in `@HasMany(() => Comment, { through: "recipe://comment", where: { status: "approved" } })`, reads each target's values through the same filter, so an unverified `status` link neither admits a comment nor drops one. A `getter` you write yourself is different: the executor runs it as written, so `includeUnverified` does not apply to it and it reads unverified links too. To skip them, join the link's verdict in the getter:
+This includes a typed relation such as `@HasMany(() => Comment, { through: "recipe://comment" })`, filled by its generated conformance getter. A relation `where`, as in `@HasMany(() => Comment, { through: "recipe://comment", where: { status: "approved" } })`, reads each target's values from the same links, so an unverified `status` link neither admits a comment nor drops one. A `getter` you write yourself runs over the same links as the rest of the query, and so does `querySparql`: neither needs a check of its own.
 
-```typescript
-@HasMany({
-  getter: `SELECT ?target WHERE {
-    <Base> <recipe://comment> ?target .
-    ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <Base> <recipe://comment> ?target )>> ;
-       <ad4m://ontology/proofValid> true .
-  }`,
-})
-comments: string[] = [];
-```
-
-To *show* an unverified claim, for example a UI that marks a value as unverified, opt in:
-
-```typescript
-const recipes = await Recipe.findAll(perspective, { includeUnverified: true });
-```
-
-Included relations inherit the setting unless their own sub-query sets `includeUnverified`. Never use the opt-in for data you act on, such as vote counts or role checks.
+No query option returns an unverified link.
 
 **Selection follows the same rule.** Unverified links are skipped both by what *hydrates* an instance and by what decides *which* instances match: `where` conditions (a nested or side-by-side `author`, relation membership, `NOT`), `count`/`totalCount`, the sort order behind `limit`/`offset`, a `parent` scope's link, and what a `$` projection counts or lists, `transitive` projections included. So a forged link cannot:
 
@@ -1252,9 +1235,7 @@ Included relations inherit the setting unless their own sub-query sets `includeU
 - exclude an instance through `NOT`,
 - change a count, reorder a page or push a genuine instance off it.
 
-With `includeUnverified: true`, selection reads unverified links as well, the same as hydration. There are two exceptions. A hand-written `getter` runs as written (see above). Class membership does not change: an instance is a member of a class only through links with a valid signature.
-
-> **Links stored before [#1141](https://github.com/coasys/ad4m/pull/1141):** a link whose literal target was not encoded the way the SDK encodes it (a raw space as in `literal:string:Write the guide`, raw `literal:json:{"a":1}`, or `-_.~` escaped by `expression.create(_, "literal")`) and that was stored before #1141 reads back in the canonical encoding. The node that signed it still returns it, but the copy it publishes to a Neighbourhood does not verify, so joiners drop it when it arrives and do not return it even with `includeUnverified`. Literals written by the SDK (`Literal.from(v).toUrl()`) and links written after #1141 are not affected.
+> **Links stored before [#1141](https://github.com/coasys/ad4m/pull/1141):** a link whose literal target was not encoded the way the SDK encodes it (a raw space as in `literal:string:Write the guide`, raw `literal:json:{"a":1}`, or `-_.~` escaped by `expression.create(_, "literal")`) and that was stored before #1141 reads back in the canonical encoding. The node that signed it still returns it, but the copy it publishes to a Neighbourhood does not verify, so joiners drop it when it arrives and do not return it. Literals written by the SDK (`Literal.from(v).toUrl()`) and links written after #1141 are not affected.
 
 ### Reading by Link Status
 
@@ -1268,25 +1249,17 @@ const cards = await Card.findAll(perspective, { linkStatus: "shared" });
 const drafts = await Card.findAll(perspective, { linkStatus: "local" });
 ```
 
-Use `linkStatus: "shared"` when the result is shown to another user: no Local link is used for the values returned or to decide which instances are returned (`where`, `count`/`totalCount`, the order behind `limit`/`offset`, `parent` scopes and `$` projections). An instance whose flag links are all Local is not an instance under `"shared"`. Under `"local"` and with no status, an instance is a member of its class through Shared or Local links, and `"local"` only restricts the links that give its values. Under `"shared"`, a `local: true` property always comes back empty. Typed relations are filtered too, including the ones filled by the SDK's generated conformance getter; a hand-written `getter` runs as written and reads links of any status. Included relations and `$` projection targets inherit the setting, unless an include's own sub-query sets `linkStatus`. The [`__links` rows](#per-link-rows-with-links) are restricted the same way: under `"shared"` they list only Shared links.
+Use `linkStatus: "shared"` when the result is shown to another user: no Local link is used for the values returned or to decide which instances are returned (`where`, `count`/`totalCount`, the order behind `limit`/`offset`, `parent` scopes and `$` projections). An instance whose flag links are all Local is not an instance under `"shared"`. With no status, an instance is a member of its class through Shared or Local links. `"local"` returns only the instances you hold a Local flag or required-property link of, with their values taken from Local links. Under `"shared"`, a `local: true` property always comes back empty. Typed relations are filtered too, including the ones filled by the SDK's generated conformance getter; a hand-written `getter` runs over the same links as the rest of the query. Included relations and `$` projection targets inherit the setting, unless an include's own sub-query sets `linkStatus`. The [`__links` rows](#per-link-rows-with-links) are restricted the same way: under `"shared"` they list only Shared links.
 
-`linkStatus` and [`includeUnverified`](#unverified-links) are independent and both apply to the same link: a link is read only when it has the requested status **and** its signature verified (or the query sets `includeUnverified`). For a Local link whose signature did not verify:
+`linkStatus` does not widen what is read: a link whose signature did not verify is [not read](#unverified-links) under any status.
 
-| `linkStatus` | `includeUnverified` | Read? |
-| --- | --- | --- |
-| unset | unset | no (unverified) |
-| unset | `true` | yes |
-| `"local"` | unset | no (unverified) |
-| `"local"` | `true` | yes |
-| `"shared"` | unset or `true` | no (Local) |
+Class membership comes from the executor's type index, which keeps two answers: one from Shared links only, and one for each agent that has Local flag or required-property links, from those and the Shared links. `"shared"` reads the first, `"local"` the second, and a read with no status both. A link whose signature did not verify gives no membership.
 
-Class membership comes from the executor's type index, which keeps two answers: one from Shared links only, and one from Shared and Local links. `"shared"` reads the first, every other read the second. A link whose signature did not verify gives no membership, whatever `includeUnverified` says.
-
-A link makes an instance a member when it is a flag or a required property of the class. A class with no flag value and no required property is not in the index. A query for it tests the links when it runs, and `linkStatus` and `includeUnverified` apply to that test.
+A link makes an instance a member when it is a flag or a required property of the class. A class with no flag value and no required property is not in the index. A query for it tests the links when it runs, and `linkStatus` applies to that test.
 
 | Flag link | `linkStatus` unset | `"local"` | `"shared"` |
 | --- | --- | --- | --- |
-| Shared only | returned | returned | returned |
+| Shared only | returned | not returned, unless you hold a Local link of a required property | returned |
 | Local only | returned | returned | not returned |
 | both | returned | returned | returned |
 

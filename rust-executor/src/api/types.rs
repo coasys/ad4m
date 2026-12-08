@@ -550,7 +550,8 @@ pub struct RunInterpretationRequest {
     /// URI namespace new instance identities are minted under, e.g. `soa://ext/`.
     pub base_prefix: String,
     /// Local names of the subject classes to extract into (e.g. `["Task","Belief"]`).
-    /// `None`/empty selects all subject classes registered in the perspective.
+    /// `None`/empty selects all subject classes registered in the perspective
+    /// except those with a `Local` property; naming such a class is an error.
     #[serde(default)]
     #[ts(optional)]
     pub classes: Option<Vec<String>>,
@@ -613,7 +614,8 @@ pub struct RunInterpretationWithHarnessRequest {
     /// URI namespace new instance identities are minted under, e.g. `soa://ext/`.
     pub base_prefix: String,
     /// Local names of the subject classes to extract into (e.g. `["Task","Belief"]`).
-    /// `None`/empty selects all subject classes registered in the perspective.
+    /// `None`/empty selects all subject classes registered in the perspective
+    /// except those with a `Local` property; naming such a class is an error.
     #[serde(default)]
     #[ts(optional)]
     pub classes: Option<Vec<String>>,

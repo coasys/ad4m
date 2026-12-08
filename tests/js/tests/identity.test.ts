@@ -60,6 +60,17 @@ class RevocationNote extends Ad4mModel {
     type = "rev://note";
 }
 
+/**
+ * `client`'s copy of the note link `id`, whatever its verdict. No read returns a link that
+ * waits or is refused; the export of the perspective carries it.
+ */
+async function exportedNoteLink(client: Ad4mClient, uuid: string, id: string): Promise<LinkExpression | undefined> {
+    const file = path.join(TEST_DIR, `identity-export-${uuid}.json`);
+    await client.runtime.exportPerspective(uuid, file);
+    const { links } = JSON.parse(fs.readFileSync(file, "utf8")) as { links: LinkExpression[] };
+    return links.find((l) => l.data.source === `rev://${id}` && l.data.predicate === "rev://type");
+}
+
 /** The server link language that prepare-test-local published. */
 function serverLinkLanguageHash(): string {
     const file = path.join(__dirname, "..", "scripts", "server-link-language-hash");
@@ -522,14 +533,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         await RevocationNote.register(readerProxy);
 
         const note = (id: string) => ({ source: `rev://${id}`, predicate: "rev://type", target: "rev://note" });
-        /** The reader's copy of the note link `id`, whatever its verdict. */
-        const onReaderLink = async (id: string): Promise<LinkExpression | undefined> => {
-            const links = await reader.client.perspective.queryLinks(
-                onReader.uuid,
-                new LinkQuery({ source: `rev://${id}`, predicate: "rev://type", includeUnverified: true }),
-            );
-            return links[0];
-        };
+        const onReaderLink = (id: string) => exportedNoteLink(reader.client, onReader.uuid, id);
         /** Waits until the reader has the note link `id` with a verdict other than cantCheck. */
         const judgedOnReader = async (id: string): Promise<LinkExpression> => {
             let link: LinkExpression | undefined;
@@ -541,10 +545,6 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         };
         /** The notes that a logic read on the reader counts. */
         const counted = async () => (await RevocationNote.findAll(readerProxy)).map((n) => n.id).sort();
-        /** The notes that a model read with the opt-in returns. Class membership reads
-         *  verified links only, so the opt-in does not add a note. */
-        const optedIn = async () =>
-            (await RevocationNote.findAll(readerProxy, { includeUnverified: true })).map((n) => n.id).sort();
 
         // 1. d2 signs L1 before the revocation. The reader counts it, for the person.
         bOldKey = (await b.client.identity.status()).deviceKey;
@@ -600,13 +600,13 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
 
         // 4. A link that d2 signed before the revocation, but that gets to the reader only after
         // it (a copy of the key can do this too): the reader does not know that it entered
-        // before the revoke, so it is flagged. A display read shows it; a logic read does not
+        // before the revoke, so it is flagged. No read returns it, and a logic read does not
         // count it.
         const late = await reader.client.perspective.addLinkExpression(onReader.uuid, lateLink, "local");
         expect(late.proof.anchor).to.equal(1);
         expect(late.verdict).to.deep.equal({ kind: "flagged" });
         const lateShown = await reader.client.perspective.queryLinks(onReader.uuid, new LinkQuery({ source: "rev://late" }));
-        expect(lateShown.map((l) => l.verdict)).to.deep.equal([{ kind: "flagged" }]);
+        expect(lateShown).to.deep.equal([]);
         expect(await counted()).to.deep.equal(["rev://l1"]);
 
         // 5. B reads its log again (identity.status does), so the revocation gets to B's key
@@ -643,10 +643,9 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(l3.person).to.equal(did);
 
         // 7. At the end, the logic read counts L1 and L3, not the late link. L1 is still
-        // valid. The late link is not evidence of class membership, also with includeUnverified.
+        // valid, and the late link is still held, flagged.
         expect((await onReaderLink("l1"))!.verdict).to.deep.equal({ kind: "valid" });
         expect(await counted()).to.deep.equal(["rev://l1", "rev://l3"]);
-        expect(await optedIn()).to.deep.equal(["rev://l1", "rev://l3"]);
         expect((await onReaderLink("late"))!.verdict).to.deep.equal({ kind: "flagged" });
     });
 
@@ -663,13 +662,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
             return state === PerspectiveState.LinkLanguageInstalledButNotSynced || state === PerspectiveState.Synced;
         }, { timeoutMs: 60_000, intervalMs: 500, label: "the late reader's link language attached" });
 
-        const onLateLink = async (id: string): Promise<LinkExpression | undefined> => {
-            const links = await lateReader.client.perspective.queryLinks(
-                onLate.uuid,
-                new LinkQuery({ source: `rev://${id}`, predicate: "rev://type", includeUnverified: true }),
-            );
-            return links[0];
-        };
+        const onLateLink = (id: string) => exportedNoteLink(lateReader.client, onLate.uuid, id);
 
         // L1 is flagged on the late reader, where the early reader counted it.
         let l1: LinkExpression | undefined;

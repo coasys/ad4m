@@ -6,8 +6,9 @@
 //! sets must be equal.
 
 use super::index_membership_tests::Rng;
-use super::test_helpers::{flag, prop, shape, signed_link, StaticShapeResolver};
+use super::test_helpers::{flag, prop, shape, signed_link_by, StaticShapeResolver};
 use super::types::{ModelQueryInput, ModelShape, ShapeProperty};
+use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::current;
 use crate::perspectives::sparql_store::type_index::{self, TypeRules};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
@@ -15,6 +16,7 @@ use crate::perspectives::subject_classes_of::{class_rules, single_valued};
 use crate::types::{LinkExpression, LinkStatus};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 const KIND: &str = "ns://kind";
 const TITLE: &str = "ns://title";
@@ -80,8 +82,14 @@ fn registered() -> (SparqlStore, StaticShapeResolver) {
     (store, resolver)
 }
 
+/// The agent that writes every link of these tests: its `Local` links are in its private store.
+fn author() -> &'static TestSigner {
+    static AUTHOR: OnceLock<TestSigner> = OnceLock::new();
+    AUTHOR.get_or_init(TestSigner::generate)
+}
+
 fn link(subject: &str, predicate: &str, target: &str, tick: u64, local: bool) -> LinkExpression {
-    let mut link = signed_link(subject, predicate, target, &tick.to_string());
+    let mut link = signed_link_by(author(), subject, predicate, target, &tick.to_string());
     link.status = Some(if local {
         LinkStatus::Local
     } else {
@@ -98,6 +106,7 @@ fn write(
     tick: &mut u64,
     count: usize,
 ) {
+    let store = store.view_for(&author().did);
     for _ in 0..count {
         *tick += 1;
         if !live.is_empty() && rng.below(8) == 0 {
@@ -202,18 +211,68 @@ async fn the_current_value_graphs_hold_what_hydration_reads() {
     let mut tick = 0u64;
     for round in 0..6 {
         write(&store, &mut live, &mut rng, &mut tick, 120);
-        for (status, graph) in [
-            (None, current::ALL_GRAPH),
-            (Some(LinkStatus::Shared), current::SHARED_GRAPH),
+        // The author reads its private links with the shared ones; the shared view (what a
+        // `linkStatus: shared` query and every other agent reads) has the shared links only.
+        for (viewer, status) in [
+            (store.view_for(&author().did), None),
+            (store.shared_only(), Some(LinkStatus::Shared)),
         ] {
-            let want = hydrated(&store, &resolver, status).await;
+            let want = hydrated(&viewer, &resolver, status).await;
             assert!(want.len() > 5, "round {round}: {} values", want.len());
-            assert_eq!(derived(&store, graph), want, "round {round}: <{graph}>");
+            assert_eq!(
+                derived(&viewer, current::ALL_GRAPH),
+                want,
+                "round {round}: view of {:?}",
+                viewer.viewer()
+            );
         }
     }
-    let drafts = |graph| derived(&store, graph).iter().any(|(_, p, _)| p == DRAFT);
-    assert!(drafts(current::ALL_GRAPH));
-    assert!(!drafts(current::SHARED_GRAPH), "a local property");
+    let drafts = |store: &SparqlStore| {
+        derived(store, current::ALL_GRAPH)
+            .iter()
+            .any(|(_, p, _)| p == DRAFT)
+    };
+    assert!(drafts(&store.view_for(&author().did)));
+    assert!(!drafts(&store.shared_only()), "a local property");
+}
+
+/// A change of the rules computes the derived graphs again, as a start does. It gives what the
+/// writes gave: an agent's `Local` value of a shared instance stays, and a `Local` link that is
+/// no flag and no required property makes no member of a `linkStatus: local` read.
+#[test]
+fn a_rebuild_gives_the_derived_graphs_the_writes_gave() {
+    let (store, resolver) = registered();
+    let done = "ns://s/override";
+    for link in [
+        link(done, KIND, "ns://task", 1, false),
+        link(done, TITLE, "literal:string:t", 2, false),
+        link(done, DONE, "literal:string:theirs", 3, false),
+        link(done, DONE, "literal:string:mine", 4, true),
+    ] {
+        store.view_for(&author().did).add_link(&link).unwrap();
+    }
+    let view = store.view_for(&author().did);
+    let local = view.for_query(Some(&LinkStatus::Local));
+    let types = |view: &SparqlStore| -> BTreeSet<Vec<String>> {
+        let graph = type_index::ALL_GRAPH;
+        let query = format!("SELECT ?s ?c WHERE {{ GRAPH <{graph}> {{ ?s a ?c }} }}");
+        select(view, &query, &["s", "c"]).into_iter().collect()
+    };
+    let mine = (done.to_string(), DONE.to_string(), "mine".to_string());
+    assert!(derived(&view, current::ALL_GRAPH).contains(&mine));
+    assert!(types(&local).is_empty(), "{:?}", types(&local));
+
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    write(&store, &mut Vec::new(), &mut rng, &mut 10, 400);
+    let snapshot = || [&view, &local, &store].map(|v| (types(v), derived(v, current::ALL_GRAPH)));
+    let written = snapshot();
+    store
+        .set_type_rules(TypeRules {
+            classes: class_rules(&resolver, [TASK.to_string(), NOTE.to_string()]),
+            ..TypeRules::default()
+        })
+        .unwrap();
+    assert_eq!(snapshot(), written);
 }
 
 /// The values are derived from the links: a wipe takes them with the links.
@@ -224,16 +283,25 @@ fn clear_removes_the_current_values() {
         link("ns://s/1", KIND, "ns://task", 1, false),
         link("ns://s/1", TITLE, "literal:string:t", 2, false),
     ] {
-        store.add_link(&link).unwrap();
+        store.view_for(&author().did).add_link(&link).unwrap();
     }
-    for graph in [current::ALL_GRAPH, current::SHARED_GRAPH] {
-        assert!(!derived(&store, graph).is_empty(), "before the wipe");
+    store
+        .view_for(&author().did)
+        .add_link(&link("ns://s/1", TITLE, "literal:string:mine", 3, true))
+        .unwrap();
+    let author = store.view_for(&author().did);
+    for view in [&store, &author] {
+        assert!(
+            !derived(view, current::ALL_GRAPH).is_empty(),
+            "before the wipe"
+        );
     }
     store.clear().unwrap();
-    for graph in [current::ALL_GRAPH, current::SHARED_GRAPH] {
+    for view in [&store, &author] {
         assert!(
-            derived(&store, graph).is_empty(),
-            "<{graph}> after the wipe"
+            derived(view, current::ALL_GRAPH).is_empty(),
+            "{:?} after the wipe",
+            view.viewer()
         );
     }
 }
@@ -248,29 +316,32 @@ fn a_query_names_a_derived_graph_to_read_it() {
         link("ns://s/1", TITLE, "literal:string:new", 3, false),
         link("ns://s/1", TITLE, "literal:string:mine", 4, true),
     ] {
-        store.add_link(&link).unwrap();
+        store.view_for(&author().did).add_link(&link).unwrap();
     }
-    let titles = |graph: Option<&str>| -> Vec<String> {
+    let titles = |view: &SparqlStore, graph: Option<&str>| -> Vec<String> {
         let pattern = format!("<ns://s/1> <{TITLE}> ?o");
         let pattern = match graph {
             Some(graph) => format!("GRAPH <{graph}> {{ {pattern} }}"),
             None => pattern,
         };
         let query = format!("SELECT (STR(?o) AS ?v) WHERE {{ {pattern} }} ORDER BY ?v");
-        select(&store, &query, &["v"]).concat()
+        select(view, &query, &["v"]).concat()
     };
     // `STR` of a typed literal is its value.
-    assert_eq!(titles(None), ["mine", "new", "old"], "every link");
-    assert_eq!(titles(Some(current::ALL_GRAPH)), ["mine"]);
-    assert_eq!(titles(Some(current::SHARED_GRAPH)), ["new"]);
+    let mine = store.view_for(&author().did);
+    assert_eq!(titles(&mine, None), ["mine", "new", "old"], "every link");
+    assert_eq!(titles(&mine, Some(current::ALL_GRAPH)), ["mine"]);
+    // Another agent reads the shared value.
+    let view = store.shared_only();
+    assert_eq!(titles(&view, None), ["new", "old"], "the shared links");
+    assert_eq!(titles(&view, Some(current::ALL_GRAPH)), ["new"]);
 
     let ask = |pattern: &str| {
-        store
-            .query_arbitrary(&EvalStop::none(), &format!("ASK {{ {pattern} }}"))
+        view.query_arbitrary(&EvalStop::none(), &format!("ASK {{ {pattern} }}"))
             .unwrap()
     };
     let typed = format!("<ns://s/1> a <{TASK}>");
     assert_eq!(ask(&typed), "false");
-    let shared = format!("GRAPH <{}> {{ {typed} }}", type_index::SHARED_GRAPH);
-    assert_eq!(ask(&shared), "true");
+    let derived = format!("GRAPH <{}> {{ {typed} }}", type_index::ALL_GRAPH);
+    assert_eq!(ask(&derived), "true");
 }

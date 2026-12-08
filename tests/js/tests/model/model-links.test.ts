@@ -18,9 +18,9 @@
  *      predicate the model does not declare (a subscribed revocation check
  *      must not keep reporting `[]` after the tombstone is written).
  *   6. Per-item provenance for a collection (#1115): each member's row carries
- *      its author, timestamp and the stored signature verdict, so a member
+ *      its author, timestamp and the stored signature verdict. A member
  *      written under someone else's name with a signature that does not verify
- *      reads `valid: false` next to a genuine one.
+ *      is not a member.
  *   7. Each row carries its link's status (`"SHARED"` / `"LOCAL"`), spelled as
  *      `perspective.get()` spells it, so a reader can tell its own Local
  *      bookkeeping from a Shared link (#1103).
@@ -40,6 +40,7 @@ import { startAgent, waitUntil } from "../../helpers/index.js";
 import { getSharedAgent } from "./hooks.js";
 import { wipePerspective, sleep } from "../../utils/utils.js";
 import { TestComment, TestPost, TestTag, TestReaction } from "./models.js";
+import { testPeer } from "../../utils/testPeer.js";
 
 /** Not declared by any test model: an annotation such as a revocation tombstone. */
 const TOMBSTONE = "test://revoked";
@@ -254,27 +255,29 @@ describe("Ad4mModel — links option (per-link rows)", function () {
   it("gives each collection member its own author, timestamp and signature verdict", async () => {
     const post = await TestPost.create(perspective, { title: "provenance" });
     const mine = await TestComment.create(perspective, { body: "signed by me" });
-    const theirs = await TestComment.create(perspective, { body: "claimed by someone else" });
+    const theirs = await TestComment.create(perspective, { body: "added by a peer" });
+    const forged = await TestComment.create(perspective, { body: "claimed by someone else" });
     await post.addComments(mine.id);
-    await sleep(20);
 
-    // A member link under another agent's name whose signature is not theirs:
-    // stored as given, verdict computed from the signature at insert time.
-    const forgedAuthor = "did:key:z6MkForgedAuthorForgedAuthorForgedAuthorForged";
-    const forgedAt = new Date().toISOString();
-    await perspective.addLinkExpression({
-      author: forgedAuthor,
-      timestamp: forgedAt,
-      data: { source: post.id, predicate: HAS_COMMENT, target: theirs.id },
-      proof: { key: `${forgedAuthor}#key`, signature: "00".repeat(64) },
+    // A member link a peer signed, stamped after mine.
+    const peer = testPeer();
+    const peerAt = new Date(Date.now() + 1_000).toISOString();
+    await perspective.addLinkExpression(
+      peer.link({ source: post.id, predicate: HAS_COMMENT, target: theirs.id }, peerAt) as any,
+    );
+    // A member link under the peer's name whose signature is not theirs: it is
+    // stored with the verdict `invalid`, and no read returns it.
+    const added = await perspective.addLinkExpression({
+      author: peer.did,
+      timestamp: peerAt,
+      data: { source: post.id, predicate: HAS_COMMENT, target: forged.id },
+      proof: { key: `${peer.did}#key`, signature: "00".repeat(64) },
     } as any);
+    expect(added.verdict?.kind).to.equal("invalid");
 
-    // The forged member link does not verify, so it is withheld unless the
-    // query opts in (#1113); this test is about the row's verdict.
     const [found] = await TestPost.findAll(perspective, {
       where: { id: post.id },
       links: ["comments"],
-      includeUnverified: true,
     });
 
     // The plain array stays as it is.
@@ -282,27 +285,22 @@ describe("Ad4mModel — links option (per-link rows)", function () {
 
     const rows = found.__links!.comments;
     expect(rows.map((r) => r.data.target)).to.deep.equal([mine.id, theirs.id]);
-    const [own, forged] = rows;
+    const [own, peers] = rows;
 
     expect(own.author).to.equal(me);
     expect(own.proof.valid).to.equal(true);
     expect(own.proof.invalid).to.equal(false);
 
-    expect(forged.author).to.equal(forgedAuthor);
-    expect(new Date(forged.timestamp).getTime()).to.equal(new Date(forgedAt).getTime());
-    expect(new Date(forged.timestamp).getTime()).to.be.above(
-      new Date(own.timestamp).getTime(),
-    );
-    expect(forged.proof.valid).to.equal(false);
-    expect(forged.proof.invalid).to.equal(true);
-    // A failed signature is told apart from an unsigned link by its non-empty
-    // signature, since `invalid` alone covers both.
-    expect(forged.proof.signature).to.equal("00".repeat(64));
+    expect(peers.author).to.equal(peer.did);
+    expect(new Date(peers.timestamp).getTime()).to.equal(new Date(peerAt).getTime());
+    expect(peers.proof.valid).to.equal(true);
+    expect(peers.proof.invalid).to.equal(false);
 
-    // Same verdict perspective.get() reports for the stored link.
+    // Same links and verdicts as perspective.get() reports.
     const stored = await perspective.get(
       new LinkQuery({ source: post.id, predicate: HAS_COMMENT }),
     );
+    expect(stored.map((s) => s.data.target).sort()).to.deep.equal([mine.id, theirs.id].sort());
     for (const s of stored) {
       const row = rows.find((r) => r.data.target === s.data.target)!;
       expect(!!row.proof.valid, `verdict for ${s.data.target}`).to.equal(!!s.proof.valid);

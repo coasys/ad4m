@@ -256,7 +256,9 @@ pub(crate) async fn setup_perspective_no_llm(
         .map(|(class, sdna)| shape_from_sdna(class, sdna))
         .collect();
 
-    (perspective, shapes, ctx)
+    // The instance as the main agent's calls hold it: a read sees the shared links and the
+    // agent's own `Local` ones, as a read through the API does.
+    (perspective.for_caller(&ctx), shapes, ctx)
 }
 
 // ---- real-LLM harness (llama-server /v1) ------------------------------------
@@ -1182,7 +1184,7 @@ pub(crate) async fn seed_message(
                 predicate: Some(body_predicate.into()),
                 target: format!("literal:string:{body}"),
             },
-            LinkStatus::Local,
+            LinkStatus::Shared,
             None,
             ctx,
         )
@@ -1195,7 +1197,7 @@ pub(crate) async fn seed_message(
                 predicate: Some("ns://author".into()),
                 target: author.into(),
             },
-            LinkStatus::Local,
+            LinkStatus::Shared,
             None,
             ctx,
         )
@@ -1243,7 +1245,7 @@ pub(crate) async fn seed_flow(
         super::shacl_parser::parse_flow_to_links(flow_json, flow_name).expect("parse_flow_to_links")
     {
         perspective
-            .add_link(link, LinkStatus::Local, None, ctx)
+            .add_link(link, LinkStatus::Shared, None, ctx)
             .await
             .expect("add_link(flow definition)");
     }

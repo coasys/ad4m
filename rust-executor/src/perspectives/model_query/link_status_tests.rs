@@ -1,8 +1,7 @@
 //! #1116: `linkStatus` reads an instance from links of one status only, for
 //! every predicate.
 //!
-//! #1028's `local_status_filter` constrains only predicates a class declares
-//! `local: true`. Here the class declares nothing local. `note` is an ordinary
+//! A `local: true` property reads only the Local links of the private store. Here the class declares nothing local. `note` is an ordinary
 //! property that happens to have been written Local, which is the case a
 //! multi-user read (#1024) must not leak to another user.
 //!
@@ -266,10 +265,15 @@ async fn link_status_applies_to_includes_and_reverse_relations() {
         let shape = shape.clone();
         let resolver = &resolver;
         async move {
-            super::query::execute_model_query(store, shape.as_ref(), &query, resolver)
-                .await
-                .unwrap()
-                .instances[0]
+            super::query::execute_model_query(
+                &store.as_sole_private_owner(),
+                shape.as_ref(),
+                &query,
+                resolver,
+            )
+            .await
+            .unwrap()
+            .instances[0]
                 .clone()
         }
     };
@@ -456,15 +460,14 @@ async fn link_status_shared_does_not_combine_a_local_link_with_a_forged_shared_o
     );
 }
 
-/// How `linkStatus` combines with #1123's `includeUnverified`: both apply to the
-/// same link, independently. A link is read only when it has the requested
-/// status and its signature verified, or the query opted in to unverified
-/// links. So a Local link that does not verify is withheld by default and
-/// under `linkStatus: local`, returned under `includeUnverified` with `local`
-/// or no status, and never under `shared`. Checked on the hydrated `note` and
-/// on its `__links` rows, on both instance-query plans.
+/// How `linkStatus` combines with admission: both apply to the same link,
+/// independently. A Local link that does not verify is not in a query's
+/// dataset, whatever its `linkStatus`. A handle that reads the unadmitted
+/// links keeps the narrowing: it has the link under `local` or no status, and
+/// never under `shared`. Checked on the hydrated `note` and on its `__links`
+/// rows, on both instance-query plans.
 #[tokio::test]
-async fn link_status_and_include_unverified_both_apply_to_a_local_unverified_link() {
+async fn link_status_and_admission_both_apply_to_a_local_unverified_link() {
     let store = SparqlStore::new(None).unwrap();
     let signer = TestSigner::generate();
     let c = "ls://c/1";
@@ -510,21 +513,25 @@ async fn link_status_and_include_unverified_both_apply_to_a_local_unverified_lin
     store.add_link(&forged_local).unwrap();
 
     for limit in [None, Some(10)] {
-        for (link_status, include_unverified, read) in [
-            (None, None, false),
-            (None, Some(true), true),
-            (Some(LinkStatus::Local), None, false),
-            (Some(LinkStatus::Local), Some(true), true),
-            (Some(LinkStatus::Shared), None, false),
-            (Some(LinkStatus::Shared), Some(true), false),
+        for (link_status, unadmitted, read) in [
+            (None, false, false),
+            (None, true, true),
+            (Some(LinkStatus::Local), false, false),
+            (Some(LinkStatus::Local), true, true),
+            (Some(LinkStatus::Shared), false, false),
+            (Some(LinkStatus::Shared), true, false),
         ] {
+            let dataset = if unadmitted {
+                store.with_unadmitted()
+            } else {
+                store.clone()
+            };
             let result = execute_model_query_from_json(
-                &store,
+                &dataset,
                 "Card",
                 &ModelQueryInput {
                     limit,
                     link_status: link_status.clone(),
-                    include_unverified,
                     links: Some(vec!["note".to_string()]),
                     ..Default::default()
                 },
@@ -532,9 +539,8 @@ async fn link_status_and_include_unverified_both_apply_to_a_local_unverified_lin
             )
             .await
             .unwrap();
-            let case = format!(
-                "limit {limit:?}, linkStatus {link_status:?}, includeUnverified {include_unverified:?}"
-            );
+            let case =
+                format!("limit {limit:?}, linkStatus {link_status:?}, unadmitted {unadmitted}");
             let inst = result
                 .instances
                 .first()

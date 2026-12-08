@@ -434,19 +434,14 @@ export type Query = {
    * Relations include typed `@HasMany` / `@HasOne` relations, which are filled
    * by the conformance getter the SDK generates: the executor adds the status
    * check to that getter's relation link. A hand-written `getter` is run as
-   * written, so it reads links of any status unless it checks
-   * `<ad4m://ontology/status>` itself.
+   * written, over the same links as the rest of the read.
    *
    * Included relations and the instances a `$` projection hydrates inherit
    * the setting, unless an include's sub-query sets its own. The `__links`
    * rows (see {@link Query.links}) are restricted the same way.
    *
-   * Combines with {@link Query.includeUnverified}: a link must have the
-   * requested status **and** pass the signature check, both on the same link.
-   * So a Local link whose signature did not verify is withheld under
-   * `linkStatus: 'local'` too, and comes back only with
-   * `linkStatus: 'local', includeUnverified: true` (or with no `linkStatus`
-   * and `includeUnverified: true`).
+   * No status reads a link whose signature did not verify: a read sees only
+   * links with a valid signature.
    *
    * Scope: this restricts the links that hydrate an instance and the links
    * that select it by value (`where`, `count`/`totalCount`, `$` projections,
@@ -456,29 +451,6 @@ export type Query = {
    * `'local'` and with no status it is a member through Shared or Local links.
    */
   linkStatus?: LinkStatus;
-  /**
-   * Also hydrate from links whose signature did not verify.
-   *
-   * By default the executor withholds every link whose stored signature
-   * verdict is not valid, so a forged or tampered link never becomes a
-   * property value, a relation target, `author` or `updatedAt`. That
-   * includes a typed relation's generated conformance getter. A `getter` you
-   * write yourself runs as written, so it reads unverified links unless it
-   * joins the link's `ad4m://ontology/proofValid` itself. Set this to
-   * `true` only to *display* an unverified claim, e.g. a UI that marks a value
-   * as unverified. Anything that acts on the data, such as a vote counter or a
-   * role check, must leave it off.
-   *
-   * Included relations inherit the setting unless their sub-query sets its own.
-   *
-   * The same applies to the rows under `__links` and to what selects an
-   * instance by value: `where` (including a per-link `author`),
-   * `count`/`totalCount`, the order behind `limit`/`offset`, `parent` scopes
-   * and `$` projections, `transitive` ones included. With `true`, these read
-   * unverified links too. It does not change class membership: an instance is
-   * a member of a class only through links with a valid signature.
-   */
-  includeUnverified?: boolean;
   /**
    * Return the individual links behind each instance, with their own author,
    * timestamp, signature and signature verdict, under `instance.__links`. For
@@ -697,8 +669,6 @@ export type TypedRelationSubQuery<U extends Ad4mModel> = {
   offset?: number;
   /** See {@link Query.linkStatus}. Inherited from the parent query when unset. */
   linkStatus?: LinkStatus;
-  /** See {@link Query.includeUnverified}. Inherited from the parent query when unset. */
-  includeUnverified?: boolean;
   links?: string[];
 };
 
@@ -765,8 +735,6 @@ type StrictTypedQuery<T extends Ad4mModel> = {
   deepQuery?: boolean;
   /** See {@link Query.linkStatus}. */
   linkStatus?: LinkStatus;
-  /** See {@link Query.includeUnverified}. */
-  includeUnverified?: boolean;
   links?: string[];
 };
 

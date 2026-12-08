@@ -103,12 +103,7 @@ impl PerspectiveInstance {
             .abstract_class_iris()
             .map(str::to_string)
             .collect();
-        // The web executor cannot load the built-in classes: it has no key log, so it
-        // judges the scratch signature of their definitions `cantCheck`, and a shape
-        // read counts `valid` definitions only.
-        if cfg!(not(target_arch = "wasm32")) {
-            abstract_classes.extend([TEXT_CONTENT_URI.to_string(), MENTIONING_URI.to_string()]);
-        }
+        abstract_classes.extend([TEXT_CONTENT_URI.to_string(), MENTIONING_URI.to_string()]);
         for abstract_class in abstract_classes {
             let resolution = self.resolve_abstract(&abstract_class)?;
             rules

@@ -219,8 +219,18 @@ pub struct TestSigner {
 #[cfg(test)]
 impl TestSigner {
     pub fn generate() -> Self {
+        Self::with_seed(None)
+    }
+
+    /// The signer of `seed`: the same key, and so the same DID, on every run. A fixture that
+    /// names its authors as constant DIDs uses this.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self::with_seed(Some(&seed))
+    }
+
+    fn with_seed(seed: Option<&[u8]>) -> Self {
         use did_key::{DIDCore, Ed25519KeyPair};
-        let keypair = did_key::generate::<Ed25519KeyPair>(None);
+        let keypair = did_key::generate::<Ed25519KeyPair>(seed);
         // Only the ids are read; the wallet's public config keeps this from
         // being the one place that still builds documents with secrets.
         let document = keypair.get_did_document(crate::wallet::DID_DOCUMENT_CONFIG);

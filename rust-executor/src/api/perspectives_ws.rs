@@ -9,6 +9,7 @@ use ts_rs::TS;
 use crate::agent::capabilities::*;
 use crate::helpers::can_access_perspective_with_did;
 use crate::perspectives::flow_instance::refusal::FlowError;
+use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::QueryClasses;
 use crate::perspectives::perspective_instance::{
     is_sparql_query, model_query_sends_cursor, result_json, SubscriptionIdTaken,
@@ -307,6 +308,19 @@ pub(crate) async fn guarded_perspective(params: &Value) -> Result<PerspectiveIns
     get_perspective_or_404(&crate::api::guards::UUID_PARAM.require(&params)?).await
 }
 
+/// [`guarded_perspective`] as the caller sees it ([`PerspectiveInstance::for_caller`]): the
+/// shared links and the caller's own `Local` links. A handler that reads or writes links for
+/// an agent takes its perspective here; one that acts for the executor takes
+/// [`guarded_perspective`], which reads the shared links alone.
+pub(crate) async fn guarded_perspective_as(
+    params: &Value,
+    ctx: &RequestContext,
+) -> Result<PerspectiveInstance, WsRpcError> {
+    Ok(guarded_perspective(params)
+        .await?
+        .for_caller(&ctx.acts_as()))
+}
+
 async fn get_perspective_handler(
     params: Value,
     _ctx: Arc<RequestContext>,
@@ -317,10 +331,10 @@ async fn get_perspective_handler(
 }
 
 async fn get_snapshot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = guarded_perspective_as(&params, &ctx).await?;
     let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let links = perspective
-        .get_links_shown_stopped(
+        .get_links_stopped(
             &gate.stop(),
             &LinkQuery {
                 source: None,
@@ -329,7 +343,6 @@ async fn get_snapshot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
                 from_date: None,
                 until_date: None,
                 limit: None,
-                include_unverified: None,
             },
         )
         .await
@@ -346,7 +359,7 @@ async fn publish_snapshot(_params: Value, _ctx: Arc<RequestContext>) -> Result<V
 }
 
 async fn query_links(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = guarded_perspective_as(&params, &ctx).await?;
 
     let query = LinkQuery {
         source: params.opt_str("source"),
@@ -362,12 +375,11 @@ async fn query_links(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             .get("limit")
             .and_then(|v| v.as_i64())
             .map(|v| v as i32),
-        include_unverified: params.get("includeUnverified").and_then(|v| v.as_bool()),
     };
 
     let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let links = perspective
-        .get_links_shown_stopped(&gate.stop(), &query)
+        .get_links_stopped(&gate.stop(), &query)
         .await
         .map_err(query_eval_error_ws)?;
     Ok(serde_json::to_value(links)?)
@@ -419,7 +431,7 @@ async fn add_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRp
     let body: AddLinkRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
     let agent_context = ctx.acts_as();
 
     let status = parse_link_status(body.status.as_deref())?;
@@ -450,7 +462,7 @@ async fn add_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     let body: AddLinksBulkRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
     let agent_context = ctx.acts_as();
 
     let status = parse_link_status(body.status.as_deref())?;
@@ -482,7 +494,7 @@ async fn remove_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Va
     let body: RemoveLinksBulkRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
     let agent_context = ctx.acts_as();
 
     if let Some(batch_id) = body.batch_id {
@@ -519,7 +531,7 @@ async fn link_mutations(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     let body: LinkMutationsRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
     let agent_context = ctx.acts_as();
 
     let status = parse_link_status(body.status.as_deref())?;
@@ -552,7 +564,7 @@ async fn add_link_expression(params: Value, ctx: Arc<RequestContext>) -> Result<
     let body: AddLinkExpressionRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
 
     let status = parse_link_status(body.status.as_deref())?;
 
@@ -574,7 +586,7 @@ async fn update_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     let body: UpdateLinkRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
     let agent_context = ctx.acts_as();
 
     let result = perspective
@@ -590,11 +602,11 @@ async fn update_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     Ok(serde_json::to_value(result)?)
 }
 
-async fn remove_link(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn remove_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: RemoveLinkRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
 
     let link_expr = LinkExpression::from_input_without_proof(body.link);
     perspective
@@ -607,7 +619,7 @@ async fn remove_link(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
 
 async fn query_prolog(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let query = params.require_str("query")?;
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = guarded_perspective_as(&params, &ctx).await?;
     let agent_context = ctx.acts_as();
 
     let res = perspective
@@ -660,7 +672,7 @@ async fn query_sparql(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
     let engine = params
         .opt_str("engine")
         .unwrap_or_else(|| "sparql".to_string());
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = guarded_perspective_as(&params, &ctx).await?;
 
     match engine.as_str() {
         "sparql" => {
@@ -718,7 +730,7 @@ async fn commit_batch(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
     let body: CommitBatchRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
     let agent_context = ctx.acts_as();
 
     let diff = perspective
@@ -760,7 +772,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                     MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED,
                 ));
             }
-            let perspective = guarded_perspective(&params).await?;
+            let perspective = guarded_perspective_as(&params, &ctx).await?;
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective
                 .model_subscribe_and_query(
@@ -779,7 +791,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
             if !is_sparql_query(&sparql) {
                 return Err(WsRpcError::bad_request(PROLOG_LIVE_QUERY_UNSUPPORTED));
             }
-            let perspective = guarded_perspective(&params).await?;
+            let perspective = guarded_perspective_as(&params, &ctx).await?;
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective
                 .subscribe_and_query(
@@ -876,7 +888,7 @@ async fn resync_subscription(params: Value, ctx: Arc<RequestContext>) -> Result<
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
     let connection_id = connection_id(&ctx)?;
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = guarded_perspective_as(&params, &ctx).await?;
     match perspective
         .subscription_state(&body.subscription_id, &connection_id)
         .await
@@ -897,7 +909,7 @@ async fn dispose_query(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
     let connection_id = connection_id(&ctx)?;
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = guarded_perspective_as(&params, &ctx).await?;
     Ok(Value::Bool(
         perspective
             .dispose_query_subscription(&body.subscription_id, &connection_id)
@@ -909,7 +921,7 @@ async fn get_subject_data(params: Value, ctx: Arc<RequestContext>) -> Result<Val
     let body: GetSubjectDataRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
     let agent_context = ctx.acts_as();
 
     let subject_class = crate::perspectives::perspective_instance::SubjectClassOption {
@@ -948,7 +960,7 @@ async fn subject_classes_of_handler(
         })?,
     };
 
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = guarded_perspective_as(&params, &ctx).await?;
 
     // The same gate every query call gets: deadline, cancel, connection
     // close, one of the connection's running-query slots. Classification is
@@ -977,7 +989,7 @@ async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<
         &query_json,
     );
 
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = guarded_perspective_as(&params, &ctx).await?;
 
     // The same gate every query call gets: deadline, cancel, connection
     // close, one of the connection's running-query slots.
@@ -1021,7 +1033,7 @@ async fn evaluate_getters_handler(
                 .collect()
         });
 
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = guarded_perspective_as(&params, &ctx).await?;
 
     // The same gate every query call gets. The eval runs on a blocking
     // thread under a clone of its stop, which the gate still owns: a
@@ -1045,6 +1057,64 @@ async fn evaluate_getters_handler(
     }
 }
 
+/// The shapes one interpretation call runs over: the classes it names, or, when it names none,
+/// every subject class of the perspective that interpretation accepts. A class with a `Local`
+/// property ([`require_shared_property`]) is left out of that default; a named one stays in,
+/// so the pass refuses it.
+///
+/// [`require_shared_property`]: crate::perspectives::interpretation::require_shared_property
+fn interpretation_shapes(
+    perspective: &PerspectiveInstance,
+    requested: Option<&[String]>,
+    method: &str,
+) -> Result<Vec<ModelShape>, WsRpcError> {
+    let requested = requested.filter(|names| !names.is_empty());
+    let class_names = match requested {
+        Some(names) => names.to_vec(),
+        None => perspective
+            .class_names()
+            .map_err(|e| WsRpcError::internal(e.to_string()))?,
+    };
+    let mut shapes = Vec::with_capacity(class_names.len());
+    let mut unresolved: Vec<String> = Vec::new();
+    for name in &class_names {
+        let shape = match perspective.get_shape(name) {
+            Ok(shape) => shape,
+            Err(e) => {
+                log::warn!("{method}: skipping class '{name}': {e}");
+                unresolved.push(name.clone());
+                continue;
+            }
+        };
+        if requested.is_none() {
+            let shared = shape.properties.iter().try_for_each(|property| {
+                crate::perspectives::interpretation::require_shared_property(name, property)
+            });
+            if let Err(e) = shared {
+                log::debug!("{method}: leaving out class '{name}': {e}");
+                continue;
+            }
+        }
+        shapes.push((*shape).clone());
+    }
+    // Explicit-selection failure surfaces the actual cause: the caller
+    // passed class names and every one of them failed to resolve. Falling
+    // back to the "no subject classes to extract into" default-path
+    // message would misdirect them.
+    if requested.is_some() && !unresolved.is_empty() && shapes.is_empty() {
+        return Err(WsRpcError::bad_request(format!(
+            "{method}: none of the requested classes could be resolved: [{}]",
+            unresolved.join(", ")
+        )));
+    }
+    if shapes.is_empty() {
+        return Err(WsRpcError::bad_request(
+            "perspective has no subject classes to extract into",
+        ));
+    }
+    Ok(shapes)
+}
+
 async fn run_interpretation_handler(
     params: Value,
     ctx: Arc<RequestContext>,
@@ -1061,41 +1131,7 @@ async fn run_interpretation_handler(
     // class's SDNA `local` flags (same rule as app code) — there is no caller-facing
     // link-status knob on this path.
 
-    // Target classes: the caller's explicit selection, or (default) all subject
-    // classes registered in the perspective.
-    let explicit_selection = matches!(&body.classes, Some(sel) if !sel.is_empty());
-    let class_names = match &body.classes {
-        Some(sel) if !sel.is_empty() => sel.clone(),
-        _ => perspective
-            .class_names()
-            .map_err(|e| WsRpcError::internal(e.to_string()))?,
-    };
-    let mut shapes = Vec::with_capacity(class_names.len());
-    let mut unresolved: Vec<String> = Vec::new();
-    for name in &class_names {
-        match perspective.get_shape(name) {
-            Ok(shape) => shapes.push((*shape).clone()),
-            Err(e) => {
-                log::warn!("runInterpretation: skipping class '{}': {}", name, e);
-                unresolved.push(name.clone());
-            }
-        }
-    }
-    // Explicit-selection failure surfaces the actual cause: the caller
-    // passed class names and every one of them failed to resolve. Falling
-    // back to the "no subject classes to extract into" default-path
-    // message would misdirect them.
-    if explicit_selection && !unresolved.is_empty() && shapes.is_empty() {
-        return Err(WsRpcError::bad_request(format!(
-            "runInterpretation: none of the requested classes could be resolved: [{}]",
-            unresolved.join(", ")
-        )));
-    }
-    if shapes.is_empty() {
-        return Err(WsRpcError::bad_request(
-            "perspective has no subject classes to extract into",
-        ));
-    }
+    let shapes = interpretation_shapes(&perspective, body.classes.as_deref(), "runInterpretation")?;
 
     // The public WS turn carries `speaker`/`text` only. `timestamp` stays an
     // AutoProcessor concern: it is bound by the scope query's SPARQL gather so
@@ -1286,43 +1322,11 @@ async fn run_interpretation_with_harness_handler(
     let mut perspective = guarded_perspective(&params).await?;
     let agent_context = ctx.acts_as();
 
-    // Class resolution mirrors `run_interpretation_handler`: explicit
-    // selection if provided, otherwise every registered subject class in
-    // the perspective. Explicit-selection failure surfaces the actual
-    // cause rather than the "no subject classes" default-path message.
-    let explicit_selection = matches!(&body.classes, Some(sel) if !sel.is_empty());
-    let class_names = match &body.classes {
-        Some(sel) if !sel.is_empty() => sel.clone(),
-        _ => perspective
-            .class_names()
-            .map_err(|e| WsRpcError::internal(e.to_string()))?,
-    };
-    let mut shapes = Vec::with_capacity(class_names.len());
-    let mut unresolved: Vec<String> = Vec::new();
-    for name in &class_names {
-        match perspective.get_shape(name) {
-            Ok(shape) => shapes.push((*shape).clone()),
-            Err(e) => {
-                log::warn!(
-                    "runInterpretationWithHarness: skipping class '{}': {}",
-                    name,
-                    e
-                );
-                unresolved.push(name.clone());
-            }
-        }
-    }
-    if explicit_selection && !unresolved.is_empty() && shapes.is_empty() {
-        return Err(WsRpcError::bad_request(format!(
-            "runInterpretationWithHarness: none of the requested classes could be resolved: [{}]",
-            unresolved.join(", ")
-        )));
-    }
-    if shapes.is_empty() {
-        return Err(WsRpcError::bad_request(
-            "perspective has no subject classes to extract into",
-        ));
-    }
+    let shapes = interpretation_shapes(
+        &perspective,
+        body.classes.as_deref(),
+        "runInterpretationWithHarness",
+    )?;
 
     // Same as the single-shot path: WS turns carry speaker + text only.
     let transcript: Vec<crate::perspectives::interpretation::TranscriptTurn> = body
@@ -2230,10 +2234,6 @@ pub struct PerspectiveQueryLinksParams {
     pub until_date: Option<String>,
     #[ts(optional, type = "number")]
     pub limit: Option<i64>,
-    /// The read leaves out links whose verdict is `invalid`; `true` returns them too,
-    /// each with its verdict.
-    #[ts(optional)]
-    pub include_unverified: Option<bool>,
 }
 
 #[derive(Deserialize, TS)]

@@ -611,18 +611,17 @@ export async function assertStaysFalse(
 }
 
 /**
- * Clears all links in a perspective, invalid ones included. Removes each link
- * independently so one failing remove (an already-gone link, or an invalid
- * Shared monotonic link the executor refuses) cannot reject the whole wipe.
+ * Clears every link a read of the perspective returns. A link that did not
+ * verify stays: no read returns it and it counts for nothing. Removes each link
+ * independently so one failing remove (an already-gone link) cannot reject the
+ * whole wipe.
  * Import from here or from helpers/assertions to get a clean slate before each test.
  */
 export async function wipePerspective(
   perspective: import("@coasys/ad4m").PerspectiveProxy,
 ): Promise<void> {
   const { LinkQuery } = await import("@coasys/ad4m");
-  // `includeUnverified`: a plain read leaves out invalid (e.g. forged) links,
-  // which would then survive the wipe.
-  const links = await perspective.get(new LinkQuery({ includeUnverified: true }));
+  const links = await perspective.get(new LinkQuery({}));
   if (links.length > 0) {
     await Promise.allSettled(links.map((link) => perspective.remove(link)));
   }

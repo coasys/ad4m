@@ -301,6 +301,145 @@ async fn a_rerun_update_reaches_only_its_subscriber() {
     );
 }
 
+/// A live query is its subscriber's view: the first result and every re-run read the shared
+/// links and the subscriber's own `Local` ones. A private write re-runs the subscriptions of its
+/// author only, so the other owner's query is neither run again nor told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_query_reads_its_subscribers_local_links_and_no_ones_else() {
+    use crate::api::tests::local_links_isolation_tests::MEMO_SHACL;
+    use crate::types::Link;
+
+    let _multi_user = crate::test_utils::MultiUserMode::on();
+    let (main_view, _shapes, _main) = setup_perspective_no_llm(&[("Memo", MEMO_SHACL)]).await;
+    // Managed users write below: a handle of no viewer, which files each link under its signer.
+    let mut perspective = main_view.viewed_as(None);
+    let alice = crate::test_utils::create_test_user("live-alice@example.org");
+    let bob = crate::test_utils::create_test_user("live-bob@example.org");
+    perspective
+        .persisted
+        .update(|h| h.owners = Some(vec![alice.clone(), bob.clone()]))
+        .await;
+    let alice_ctx = AgentContext::Managed { did: alice.clone() };
+    let link = |predicate: &str, target: &str| Link {
+        source: "ns://memo/1".into(),
+        predicate: Some(predicate.into()),
+        target: target.into(),
+    };
+    let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    perspective
+        .add_link(
+            link(rdf_type, "ns://Memo"),
+            LinkStatus::Shared,
+            None,
+            &alice_ctx,
+        )
+        .await
+        .expect("the Shared class link");
+    // A Memo has no required property: it is read for the agent that sees a property of it.
+    perspective
+        .add_link(
+            link("ns://memo_title", "literal://string:shared-title"),
+            LinkStatus::Shared,
+            None,
+            &alice_ctx,
+        )
+        .await
+        .expect("the Shared title");
+    // A Local note of Alice, before anyone subscribes.
+    perspective
+        .add_link(
+            link("ns://memo_note", "literal://string:first-note"),
+            LinkStatus::Local,
+            None,
+            &alice_ctx,
+        )
+        .await
+        .expect("the first Local link");
+
+    let mut subscriptions = Vec::new();
+    let mut first = Vec::new();
+    for did in [&alice, &bob] {
+        let (id, _, initial) = perspective
+            .viewed_as(Some(did))
+            .model_subscribe_and_query(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                "Memo".into(),
+                "{}".into(),
+                uuid::Uuid::new_v4().to_string(),
+                format!("{did}-connection"),
+                Some(did.clone()),
+            )
+            .await
+            .expect("model subscribe");
+        subscriptions.push(id);
+        first.push(initial);
+    }
+    assert!(
+        first[0].contains("first-note"),
+        "Alice's first result: {}",
+        first[0]
+    );
+    assert!(
+        first[1].contains("ns://memo/1"),
+        "Bob's first result: {}",
+        first[1]
+    );
+    assert!(
+        !first[1].contains("first-note"),
+        "Bob's first result: {}",
+        first[1]
+    );
+
+    let mut rx = get_global_pubsub().await.subscribe_events();
+    // Alice's private write re-runs her subscription only.
+    perspective
+        .add_link(
+            link("ns://memo_note", "literal://string:second-note"),
+            LinkStatus::Local,
+            None,
+            &alice_ctx,
+        )
+        .await
+        .expect("the second Local link");
+    perspective
+        .check_subscribed_queries_with(
+            ChangedPredicates::NoneRecorded,
+            HashMap::from([(
+                alice.clone(),
+                ChangedPredicates::Specific(HashSet::from(["ns://memo_note".to_string()]).into()),
+            )]),
+        )
+        .await;
+    let update = next_update_for(&mut rx, &perspective.uuid, &subscriptions[0]).await;
+    assert!(
+        update.to_string().contains("second-note"),
+        "Alice's re-run carries her new note: {update}"
+    );
+
+    // A Shared write re-runs both: the sentinel on the channel Bob's updates come on.
+    perspective
+        .add_link(
+            link("ns://memo_title", "literal://string:sentinel-title"),
+            LinkStatus::Shared,
+            None,
+            &alice_ctx,
+        )
+        .await
+        .expect("the Shared write");
+    perspective
+        .check_subscribed_queries_with(
+            ChangedPredicates::Specific(HashSet::from(["ns://memo_title".to_string()]).into()),
+            HashMap::new(),
+        )
+        .await;
+    let bobs = next_update_for(&mut rx, &perspective.uuid, &subscriptions[1]).await;
+    assert!(bobs.to_string().contains("sentinel-title"), "{bobs}");
+    assert!(
+        !bobs.to_string().contains("-note"),
+        "Bob's first update is the Shared write, with no note of Alice's: {bobs}"
+    );
+}
+
 /// A class sharing `Task`'s flag predicate (with its own value) and declaring
 /// a predicate `Task` does not: `ns://body`.
 const NOTE_SDNA: &str = r#"{
@@ -325,7 +464,7 @@ async fn union_model_subscription_reruns_on_an_edit_to_either_class() {
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             classes,
-            r#"{"includeUnverified":true,"count":true}"#.into(),
+            r#"{"count":true}"#.into(),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
@@ -397,7 +536,7 @@ async fn union_model_subscription_ignores_a_write_outside_its_classes() {
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             classes,
-            r#"{"includeUnverified":true}"#.into(),
+            "{}".into(),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
@@ -451,7 +590,7 @@ async fn union_model_subscriptions_answer_the_same_regardless_of_class_order() {
     use crate::perspectives::model_query::QueryClasses;
     let (perspective, _shapes, _ctx) =
         setup_perspective_no_llm(&[("Task", TASK_SDNA), ("Note", NOTE_SDNA)]).await;
-    let query_json = r#"{"includeUnverified":true}"#;
+    let query_json = "{}";
     let (a, _, result_a) = perspective
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),

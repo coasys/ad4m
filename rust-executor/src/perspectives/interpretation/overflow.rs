@@ -539,7 +539,9 @@ mod tests {
     fn overflow_notes(
         perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
     ) -> String {
-        let Ok(json) = perspective.sparql_query(
+        // The notes are `Local` links of the agent that ran the pass.
+        let main = perspective.for_caller(&crate::agent::AgentContext::main_agent());
+        let Ok(json) = main.sparql_query(
             "SELECT ?resp WHERE { ?run <ad4m://interp/debug_response> ?resp }".into(),
         ) else {
             return String::new();

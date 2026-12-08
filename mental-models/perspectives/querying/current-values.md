@@ -8,13 +8,17 @@ The **current-value graphs** hold one triple for each single-valued property of 
 
 <details><summary>How it works</summary>
 
-| Named graph | Evidence |
+Each [store](../links/oxigraph-store.md) holds its own graph `ad4m://derived/current`:
+
+| Store | Evidence |
 |---|---|
-| `ad4m://derived/current-shared` | `valid` links with status `shared` |
-| `ad4m://derived/current` | `valid` links with status `shared` or `local` |
+| shared | `valid` links of the shared store |
+| private store of an agent, for each subject it holds a `local` link of that a class reads (flag, required or single-valued property) | its `valid` `local` links and the `valid` shared links |
+
+A read for an agent sees the private store's value in place of the shared one. A read of the shared store alone sees the shared value.
 
 1. The link with the latest timestamp is current. With equal timestamps, the greater target is current. Model query hydration uses the same function (`supersedes`).
-2. A property declared `local: true` takes its `local` links only, and is not in `ad4m://derived/current-shared`.
+2. A property declared `local: true` takes its `local` links only, so the shared store holds no value for it.
 3. A collection, a flag, a getter property and a reverse relation have no current value.
 4. A link write computes the values of its bases again, in the same transaction as the [type index](type-index.md).
 

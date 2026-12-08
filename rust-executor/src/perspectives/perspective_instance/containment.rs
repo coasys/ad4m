@@ -64,12 +64,10 @@ impl PerspectiveInstance {
             .is_none_or(|p| p.iter().any(|k| k == "children"));
         containment::fill_container_rows(
             stop,
-            &self.sparql_store,
+            &self.sparql_store.for_query(query.link_status.as_ref()),
             &mut result.instances,
             &edges,
             selected,
-            query.link_status.as_ref(),
-            query.include_unverified,
         )
         .await
     }

@@ -10,8 +10,7 @@ The **type index** holds one derived `rdf:type` triple for each instance of a su
 
 | Named graph | Evidence |
 |---|---|
-| `ad4m://derived/shared` | `valid` links with status `shared` |
-| `ad4m://derived/all` | `valid` links with status `shared` or `local` |
+| `ad4m://derived/all` | `valid` links in the store: in the shared store the shared links, in a private store, for a subject with a `local` flag or required-property link, its owner's local links and the shared ones |
 
 1. The executor builds one rule for each concrete subject class from its shape, and one list of concrete classes for each abstract class.
 2. The store keeps the rules in memory only. When the executor opens a stored perspective at start-up, and after each shape change, it gives the store the rules, and the store computes every base again.

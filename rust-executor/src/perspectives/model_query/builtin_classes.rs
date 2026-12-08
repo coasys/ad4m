@@ -103,8 +103,11 @@ fn read_back(name: &str, sdna: &str) -> ModelShape {
     // `load_shape` reads every definition triple through a *counting* reifier
     // — a link whose signature does not hold never counts. These are the
     // executor's own bundled definitions with no agent to sign as, so they
-    // carry a throwaway `did:key` signature: verified at insert, judged
-    // `valid`, never trusted elsewhere.
+    // carry a throwaway `did:key` signature: verified at insert, never
+    // trusted elsewhere. The web executor has no key log, so it judges the
+    // signature `cantCheck` and keeps the links out of the admitted graph:
+    // the read takes the unadmitted links too, as the scratch store holds
+    // nothing but these definitions.
     let signer = ScratchSigner::new();
     for link in parse_shacl_to_links(sdna, name)
         .unwrap_or_else(|e| panic!("built-in class {name}: invalid SHACL: {e}"))
@@ -113,7 +116,7 @@ fn read_back(name: &str, sdna: &str) -> ModelShape {
             .add_link(&signer.sign(link))
             .unwrap_or_else(|e| panic!("built-in class {name}: {e}"));
     }
-    load_shape_from_store(&store, name)
+    load_shape_from_store(&store.with_unadmitted(), name)
         .unwrap_or_else(|e| panic!("built-in class {name}: shape did not load: {e}"))
 }
 

@@ -10,25 +10,11 @@ use super::test_helpers::StaticShapeResolver;
 use super::types::{IncludeValue, ModelQueryInput, OrderDirection};
 use super::utils::literal_percent_encode;
 use crate::perspectives::sparql_store::SparqlStore;
-use crate::types::{ExpressionProof, Link, LinkExpression};
+use crate::types::LinkExpression;
 use std::collections::HashMap;
 
 fn link(source: &str, predicate: &str, target: &str, ts: u64) -> LinkExpression {
-    LinkExpression {
-        author: "did:key:test123".to_string(),
-        timestamp: ts.to_string(),
-        data: Link {
-            source: source.to_string(),
-            predicate: Some(predicate.to_string()),
-            target: target.to_string(),
-        },
-        proof: ExpressionProof {
-            key: "key".to_string(),
-            signature: "sig".to_string(),
-            anchor: None,
-        },
-        status: Some(crate::types::LinkStatus::Shared),
-    }
+    super::test_helpers::signed_link(source, predicate, target, &ts.to_string())
 }
 
 const POST_SHAPE: &str = r#"{
@@ -120,13 +106,16 @@ async fn included(
             relation.to_string(),
             IncludeValue::SubQuery(Box::new(sub)),
         )])),
-        // The fixture's proofs do not verify; these tests are about paging.
-        include_unverified: Some(true),
         ..Default::default()
     };
-    let result = super::query::execute_model_query(store, post_shape.as_ref(), &query, &resolver)
-        .await
-        .unwrap();
+    let result = super::query::execute_model_query(
+        &store.as_sole_private_owner(),
+        post_shape.as_ref(),
+        &query,
+        &resolver,
+    )
+    .await
+    .unwrap();
     assert_eq!(result.instances.len(), 2, "both posts are on the page");
     result
         .instances
@@ -347,6 +336,7 @@ async fn an_include_where_filters_before_the_per_parent_limit() {
 #[tokio::test]
 async fn an_include_where_matched_after_hydration_is_not_cut_in_the_store() {
     let store = store_with_two_posts();
+    let other = crate::agent::signatures::TestSigner::generate();
     for (p, post) in ["we://post/1", "we://post/2"].iter().enumerate() {
         let c = comment(p + 1, 0);
         let ts = 1_700_000_000_001 + (p as u64) * 100;
@@ -354,8 +344,7 @@ async fn an_include_where_matched_after_hydration_is_not_cut_in_the_store() {
             (c.as_str(), "we://cflag", "we://comment"),
             (*post, "we://comment", c.as_str()),
         ] {
-            let mut l = link(s, pred, t, ts);
-            l.author = "did:key:other".to_string();
+            let l = super::test_helpers::signed_link_by(&other, s, pred, t, &ts.to_string());
             store.add_link(&l).unwrap();
         }
     }
@@ -367,7 +356,7 @@ async fn an_include_where_matched_after_hydration_is_not_cut_in_the_store() {
             order: latest_first(),
             where_clause: Some(std::collections::BTreeMap::from([(
                 "author".to_string(),
-                super::types::WhereCondition::String("did:key:other".to_string()),
+                super::types::WhereCondition::String(other.did.clone()),
             )])),
             ..Default::default()
         },
@@ -425,13 +414,16 @@ async fn a_limit_on_a_to_one_include_keeps_the_relations_value() {
     ] {
         let query = ModelQueryInput {
             include: Some(HashMap::from([("pinned".to_string(), sub)])),
-            include_unverified: Some(true),
             ..Default::default()
         };
-        let result =
-            super::query::execute_model_query(&store, post_shape.as_ref(), &query, &resolver)
-                .await
-                .unwrap();
+        let result = super::query::execute_model_query(
+            &store.as_sole_private_owner(),
+            post_shape.as_ref(),
+            &query,
+            &resolver,
+        )
+        .await
+        .unwrap();
         let post = result
             .instances
             .iter()
@@ -535,12 +527,16 @@ async fn an_include_limit_on_a_getter_relation_pages_what_the_getter_lists() {
                 ..Default::default()
             })),
         )])),
-        include_unverified: Some(true),
         ..Default::default()
     };
-    let result = super::query::execute_model_query(&store, post_shape.as_ref(), &query, &resolver)
-        .await
-        .unwrap();
+    let result = super::query::execute_model_query(
+        &store.as_sole_private_owner(),
+        post_shape.as_ref(),
+        &query,
+        &resolver,
+    )
+    .await
+    .unwrap();
     let got: HashMap<String, Vec<String>> = result
         .instances
         .iter()

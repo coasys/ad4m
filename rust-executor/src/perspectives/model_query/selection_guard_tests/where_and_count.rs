@@ -3,7 +3,7 @@
 
 use super::super::test_helpers::execute_model_query_from_json;
 use super::super::types::{ModelQueryInput, ModelQueryResult};
-use super::{add, forged, ids, opted_in, run, signed, SG_SHAPE_JSON};
+use super::{add, forged, ids, run, signed, SG_SHAPE_JSON};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::SparqlStore;
 use serde_json::{json, Value};
@@ -79,7 +79,7 @@ async fn selection_a_forged_admin_link_does_not_satisfy_an_author_condition() {
             vec!["sg://g/3"],
         ),
     ];
-    for (clause, expected, expected_opted_in) in cases {
+    for (clause, expected, expected_unadmitted) in cases {
         for limit in [json!(null), json!(10)] {
             let query = json!({ "where": clause, "limit": limit });
             let got = run(&store, query.clone()).await;
@@ -96,8 +96,12 @@ async fn selection_a_forged_admin_link_does_not_satisfy_an_author_condition() {
                 "{query} without count"
             );
             assert_eq!(got_uncounted.total_count, None, "{query} without count");
-            let got = run(&store, opted_in(query.clone())).await;
-            assert_eq!(ids(&got), expected_opted_in, "{query} with the opt-in");
+            let got = run(&store.with_unadmitted(), query.clone()).await;
+            assert_eq!(
+                ids(&got),
+                expected_unadmitted,
+                "{query} with the unadmitted handle"
+            );
         }
     }
 }
@@ -123,13 +127,21 @@ async fn selection_a_forged_flag_does_not_make_a_node_conform() {
         let got = run(&store, query.clone()).await;
         assert_eq!(ids(&got), vec!["sg://g/1"], "{query}");
         assert_eq!(got.total_count.unwrap(), 1, "{query}: totalCount");
-        let got = run(&store, opted_in(query.clone())).await;
-        assert_eq!(got.total_count.unwrap(), 2, "{query} with the opt-in");
+        let got = run(&store.with_unadmitted(), query.clone()).await;
+        assert_eq!(
+            got.total_count.unwrap(),
+            1,
+            "{query} with the unadmitted handle: class membership counts admitted flags only"
+        );
     }
     let count = run(&store, json!({ "limit": 0 })).await;
     assert_eq!(count.total_count.unwrap(), 1, "a forged flag was counted");
-    let count = run(&store, opted_in(json!({ "limit": 0 }))).await;
-    assert_eq!(count.total_count.unwrap(), 2, "the opt-in counts it");
+    let count = run(&store.with_unadmitted(), json!({ "limit": 0 })).await;
+    assert_eq!(
+        count.total_count.unwrap(),
+        1,
+        "the unadmitted handle does not add a forged flag to the class"
+    );
 }
 
 /// Grants `a`, `b`, `c`, typed in that order... except that `c`'s type link is
@@ -168,8 +180,12 @@ async fn selection_a_forged_value_is_not_counted() {
             2,
             "{query}: a forged value was counted"
         );
-        let got = run(&store, opted_in(query.clone())).await;
-        assert_eq!(got.total_count.unwrap(), 3, "{query}: the opt-in counts it");
+        let got = run(&store.with_unadmitted(), query.clone()).await;
+        assert_eq!(
+            got.total_count.unwrap(),
+            3,
+            "{query}: the unadmitted handle counts it"
+        );
     }
 
     let not_x = json!({ "where": { "NOT": { "name": "x" } } });
@@ -179,8 +195,11 @@ async fn selection_a_forged_value_is_not_counted() {
         vec!["sg://g/c"],
         "a forged value must not exclude"
     );
-    let got = run(&store, opted_in(not_x)).await;
-    assert!(ids(&got).is_empty(), "the opt-in lets it exclude");
+    let got = run(&store.with_unadmitted(), not_x).await;
+    assert!(
+        ids(&got).is_empty(),
+        "the unadmitted handle lets it exclude"
+    );
 }
 
 /// A forged value must not select an instance into a page. `c` sorts first,
@@ -199,11 +218,11 @@ async fn selection_a_forged_value_does_not_move_an_instance_across_a_page() {
     let second = run(&store, page(2)).await;
     assert!(ids(&second).is_empty(), "page 2: {:?}", ids(&second));
 
-    let first = run(&store, opted_in(page(0))).await;
+    let first = run(&store.with_unadmitted(), page(0)).await;
     assert_eq!(
         ids(&first),
         vec!["sg://g/c", "sg://g/a"],
-        "the opt-in selects c onto page 1"
+        "the unadmitted handle selects c onto page 1"
     );
 }
 
@@ -248,35 +267,42 @@ async fn selection_a_forged_link_does_not_pass_a_scope_or_a_projection_where() {
         let got = run(&store, query.clone()).await;
         assert_eq!(ids(&got), vec!["sg://g/1"], "{query}");
         assert_eq!(got.total_count.unwrap(), 1, "{query}: totalCount");
-        let got = run(&store, opted_in(query.clone())).await;
+        let got = run(&store.with_unadmitted(), query.clone()).await;
         assert_eq!(
             ids(&got),
             vec!["sg://g/1", "sg://g/2"],
-            "{query} with the opt-in"
+            "{query} with the unadmitted handle"
         );
     }
 
-    let projected = |include_unverified: bool| {
-        let (store, resolver) = (&store, &resolver);
+    let projected = |dataset: SparqlStore| {
+        let resolver = &resolver;
         async move {
             let query: ModelQueryInput = serde_json::from_value(json!({
                 "where": { "id": "sg://g/1" },
-                "includeUnverified": include_unverified,
                 "projections": { "$x": {
                     "from": "replies", "count": true,
                     "targetClassName": "Reply", "where": { "name": "x" } } },
             }))
             .unwrap();
             let shape = resolver.get_shape("Grant").unwrap();
-            let got = super::super::query::execute_model_query(store, &shape, &query, resolver)
+            let got = super::super::query::execute_model_query(&dataset, &shape, &query, resolver)
                 .await
                 .unwrap();
             got.instances[0]["$x"].clone()
         }
     };
     use super::super::types::ShapeResolver;
-    assert_eq!(projected(false).await, json!(1), "a forged value passed");
-    assert_eq!(projected(true).await, json!(2), "the opt-in counts it");
+    assert_eq!(
+        projected(store.clone()).await,
+        json!(1),
+        "a forged value passed"
+    );
+    assert_eq!(
+        projected(store.with_unadmitted()).await,
+        json!(2),
+        "the unadmitted handle counts it"
+    );
 }
 
 /// A relation quantifier's link, its target's conformance and its nested
@@ -366,16 +392,18 @@ async fn selection_a_forged_link_does_not_pass_a_quantifier_or_structural_confor
         );
     }
     use super::super::types::ShapeResolver;
-    let run_class = |class: &'static str, query: Value| {
-        let (store, resolver) = (&store, &resolver);
+    let run_on = |dataset: SparqlStore, class: &'static str, query: Value| {
+        let resolver = &resolver;
         async move {
             let query: ModelQueryInput = serde_json::from_value(query).unwrap();
             let shape = resolver.get_shape(class).unwrap();
-            super::super::query::execute_model_query(store, &shape, &query, resolver)
+            super::super::query::execute_model_query(&dataset, &shape, &query, resolver)
                 .await
                 .unwrap()
         }
     };
+    let run_class = |class, query| run_on(store.clone(), class, query);
+    let run_unadmitted = |class, query| run_on(store.with_unadmitted(), class, query);
 
     let sorted = |r: ModelQueryResult| {
         let mut v = ids(&r);
@@ -388,9 +416,9 @@ async fn selection_a_forged_link_does_not_pass_a_quantifier_or_structural_confor
         vec!["sg://g/1"]
     );
     assert_eq!(
-        sorted(run_class("Grant", opted_in(approved)).await),
-        vec!["sg://g/1", "sg://g/2", "sg://g/3", "sg://g/4"],
-        "with the opt-in"
+        sorted(run_unadmitted("Grant", approved).await),
+        vec!["sg://g/1", "sg://g/2", "sg://g/3"],
+        "with the unadmitted handle: g/4's vote has only a forged Vote flag, and class membership counts admitted flags only"
     );
 
     // A node matched only by a forged link hydrates no rows, so the leak
@@ -403,8 +431,12 @@ async fn selection_a_forged_link_does_not_pass_a_quantifier_or_structural_confor
             1,
             "{query}: a forged link conformed a Note"
         );
-        let got = run_class("Note", opted_in(query.clone())).await;
-        assert_eq!(got.total_count.unwrap(), 2, "{query} with the opt-in");
+        let got = run_unadmitted("Note", query.clone()).await;
+        assert_eq!(
+            got.total_count.unwrap(),
+            2,
+            "{query} with the unadmitted handle"
+        );
     }
     assert_eq!(sorted(run_class("Note", json!({})).await), vec!["sg://n/1"]);
 }
@@ -442,16 +474,14 @@ async fn selection_a_forged_flag_does_not_make_a_typed_relation_target() {
         }
     })
     .to_string();
-    let votes = |include_unverified: bool| {
-        let (store, shape_json) = (&store, &shape_json);
+    let votes = |dataset: SparqlStore| {
+        let shape_json = &shape_json;
         async move {
             let mut out = Vec::new();
             for limit in [json!(null), json!(10)] {
-                let query: ModelQueryInput = serde_json::from_value(
-                    json!({ "limit": limit, "includeUnverified": include_unverified }),
-                )
-                .unwrap();
-                let got = execute_model_query_from_json(store, "Grant", &query, shape_json)
+                let query: ModelQueryInput =
+                    serde_json::from_value(json!({ "limit": limit })).unwrap();
+                let got = execute_model_query_from_json(&dataset, "Grant", &query, shape_json)
                     .await
                     .unwrap();
                 let mut v: Vec<String> = got.instances[0]["votes"]
@@ -467,8 +497,11 @@ async fn selection_a_forged_flag_does_not_make_a_typed_relation_target() {
             out.remove(0)
         }
     };
-    assert_eq!(votes(false).await, vec!["sg://v/real"]);
-    assert_eq!(votes(true).await, vec!["sg://v/real", "sg://v/retyped"]);
+    assert_eq!(votes(store.clone()).await, vec!["sg://v/real"]);
+    assert_eq!(
+        votes(store.with_unadmitted()).await,
+        vec!["sg://v/real", "sg://v/retyped"]
+    );
 }
 
 /// The selection guard joins a reifier per triple, so two links that both pass
@@ -498,7 +531,7 @@ async fn selection_two_passing_links_on_one_triple_do_not_duplicate_an_instance(
         json!({ "limit": 10, "projections": { "$n": { "from": "members", "count": true } } }),
     ] {
         let guarded = run(&store, query.clone()).await;
-        let open = run(&store, opted_in(query.clone())).await;
+        let open = run(&store.with_unadmitted(), query.clone()).await;
         assert_eq!(
             guarded.instances.len(),
             1,

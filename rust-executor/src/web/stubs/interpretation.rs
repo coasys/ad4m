@@ -1,9 +1,10 @@
 //! `crate::perspectives::interpretation` on wasm32: no LLM interpretation in the web
 //! executor.
 //!
-//! Real: `types` (the native `interpretation/types.rs` by path), and two pure helpers that
-//! ring 2 uses outside interpretation, copied from native (`class_local_name` from
-//! `graph/mod.rs`, `decode_literal_string` from `graph/read.rs`); keep them the same.
+//! Real: `types` (the native `interpretation/types.rs` by path), and three pure helpers that
+//! ring 2 uses outside interpretation, copied from native (`class_local_name` and
+//! `require_shared_property` from `graph/mod.rs`, `decode_literal_string` from
+//! `graph/read.rs`); keep them the same.
 //! Stubbed: every interpretation run, transcript read and overlay call is an error
 //! ([`NotAvailable`](crate::web::stubs::NotAvailable)).
 
@@ -28,6 +29,21 @@ pub(crate) fn class_local_name(target_class: &str) -> &str {
         .rsplit(|c| c == '/' || c == ':' || c == '#')
         .find(|seg| !seg.is_empty())
         .unwrap_or(target_class)
+}
+
+/// Copy of native `graph::require_shared_property`.
+pub(crate) fn require_shared_property(
+    class: &str,
+    property: &crate::perspectives::model_query::types::ShapeProperty,
+) -> anyhow::Result<()> {
+    if property.local {
+        anyhow::bail!(
+            "interpretation refuses class `{class}`: its property `{}` is Local, \
+             and interpretation reads and writes shared links only",
+            property.name
+        );
+    }
+    Ok(())
 }
 
 /// Copy of native `graph::read::decode_literal_string`.

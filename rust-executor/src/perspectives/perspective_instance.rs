@@ -9,7 +9,7 @@ use super::shacl_parser::check_consensus_rule_links;
 use super::shacl_parser::is_own_link;
 use super::shacl_parser::property_node_name;
 use super::shacl_parser::ShapeNode;
-use super::sparql_store::EvalStop;
+use super::sparql_store::{EvalStop, SparqlStore};
 use super::update_perspective_with;
 use super::utils::prolog_get_all_string_bindings;
 use crate::agent::{create_signed_expression_anchored, create_signed_link, did_for_context};
@@ -54,6 +54,26 @@ use tokio::join;
 use tokio::sync::{Mutex, Notify, RwLock};
 use urlencoding;
 
+/// Who hears the event of `link`, written through `store`: every recipient of the perspective
+/// for a `Shared` link, only the agent that stores it for a `Local` one (and only while it is a
+/// recipient).
+fn link_audience(
+    store: &SparqlStore,
+    recipients: &[String],
+    link: &DecoratedLinkExpression,
+) -> Vec<String> {
+    if link.status == Some(LinkStatus::Local) {
+        let owner = store.local_owner(&link.author);
+        recipients
+            .iter()
+            .filter(|did| **did == owner)
+            .cloned()
+            .collect()
+    } else {
+        recipients.to_vec()
+    }
+}
+
 /// Tracks which predicates have changed since the last subscription check.
 #[derive(Debug, Clone)]
 enum ChangedPredicates {
@@ -63,6 +83,43 @@ enum ChangedPredicates {
     CheckAll,
     /// Only these links changed
     Specific(subscription_triggers::Writes),
+}
+
+impl ChangedPredicates {
+    /// Fold in the writes of one diff: `None` is a diff with a predicate-less link.
+    fn record(&mut self, writes: Option<subscription_triggers::Writes>) {
+        // If already CheckAll, it's sticky — nothing to do
+        if matches!(self, ChangedPredicates::CheckAll) {
+            return;
+        }
+        let Some(writes) = writes else {
+            *self = ChangedPredicates::CheckAll;
+            return;
+        };
+        match self {
+            ChangedPredicates::NoneRecorded => *self = ChangedPredicates::Specific(writes),
+            ChangedPredicates::Specific(existing) => existing.extend(writes),
+            ChangedPredicates::CheckAll => {}
+        }
+    }
+
+    /// What a subscription of one agent has to react to: the shared writes and the agent's own
+    /// private writes. Another agent's private writes are not in `private`.
+    fn seen_by(&self, private: Option<&ChangedPredicates>) -> ChangedPredicates {
+        match (self, private) {
+            (shared, None) => shared.clone(),
+            (ChangedPredicates::CheckAll, _) | (_, Some(ChangedPredicates::CheckAll)) => {
+                ChangedPredicates::CheckAll
+            }
+            (ChangedPredicates::NoneRecorded, Some(private)) => private.clone(),
+            (shared, Some(ChangedPredicates::NoneRecorded)) => shared.clone(),
+            (ChangedPredicates::Specific(shared), Some(ChangedPredicates::Specific(private))) => {
+                let mut merged = shared.clone();
+                merged.extend(private.clone());
+                ChangedPredicates::Specific(merged)
+            }
+        }
+    }
 }
 use uuid;
 use uuid::Uuid;
@@ -543,12 +600,20 @@ struct SubscribedQuery {
     /// main agent. Its updates go to that agent's sessions only, and only while
     /// it owns the perspective (`send_delta_update`).
     subscriber: Option<String>,
+    /// The agent whose view of the perspective the query runs on: the shared links and the
+    /// agent's own `Local` links. `None` reads the shared links alone.
+    viewer: Option<String>,
 }
 
 impl SubscribedQuery {
     /// A SPARQL subscription of `subscriber` for `connection`, before its
     /// first result.
-    fn new(query: String, connection: String, subscriber: Option<String>) -> Self {
+    fn new(
+        query: String,
+        connection: String,
+        subscriber: Option<String>,
+        viewer: Option<String>,
+    ) -> Self {
         let predicates = extract_predicates_from_sparql(&query);
         SubscribedQuery {
             query,
@@ -558,6 +623,7 @@ impl SubscribedQuery {
             revision: 0,
             connection,
             subscriber,
+            viewer,
         }
     }
 }
@@ -728,6 +794,9 @@ pub struct PerspectiveInstance {
     trigger_subscription_check: Arc<AtomicBool>,
     /// Predicates of links changed since last subscription check.
     changed_predicates: Arc<Mutex<ChangedPredicates>>,
+    /// The same for the `Local` links of each agent, by DID. A `Local` write wakes the
+    /// subscriptions of its author only.
+    changed_private: Arc<Mutex<HashMap<String, ChangedPredicates>>>,
     /// Where the next re-check of `cantCheck` links continues (the reifier of the last link
     /// of the previous page); `None` starts from the first.
     recheck_cursor: Arc<Mutex<Option<String>>>,
@@ -929,6 +998,7 @@ impl PerspectiveInstance {
             trigger_notification_check: Arc::new(AtomicBool::new(false)),
             trigger_subscription_check: Arc::new(AtomicBool::new(false)),
             changed_predicates: Arc::new(Mutex::new(ChangedPredicates::NoneRecorded)),
+            changed_private: Arc::new(Mutex::new(HashMap::new())),
             recheck_cursor: Arc::new(Mutex::new(None)),
             commit_debounce_timer: Arc::new(Mutex::new(None)),
             immediate_commits_remaining: Arc::new(Mutex::new(IMMEDIATE_COMMITS_COUNT)),
@@ -2247,7 +2317,11 @@ impl PerspectiveInstance {
                     perspective_uuid: self.uuid.clone(),
                     link: link.clone(),
                 };
-                super::publish_to_owners(topic, owners.clone(), payload);
+                super::publish_to_owners(
+                    topic,
+                    link_audience(&self.sparql_store, &owners, link),
+                    payload,
+                );
             }
         }
     }
@@ -2271,9 +2345,15 @@ impl PerspectiveInstance {
 
         // One event per update, to all of the owners.
         for (old_link, new_link) in updates {
+            // An update that touches a `Local` link goes to the agent that stores it alone.
+            let audience = if old_link.status == Some(LinkStatus::Local) {
+                link_audience(&self.sparql_store, &owners, old_link)
+            } else {
+                link_audience(&self.sparql_store, &owners, new_link)
+            };
             super::publish_to_owners(
                 Topic::LinkUpdated,
-                owners.clone(),
+                audience,
                 PerspectiveLinkUpdatedEvent {
                     perspective_uuid: self.uuid.clone(),
                     old_link: old_link.clone(),
@@ -2891,7 +2971,7 @@ impl PerspectiveInstance {
             dt.to_rfc3339()
         });
 
-        Ok(self.sparql_store.query_links(
+        self.sparql_store.query_links(
             stop,
             query.source.as_deref(),
             query.predicate.as_deref(),
@@ -2899,7 +2979,7 @@ impl PerspectiveInstance {
             from_date.as_deref(),
             until_date.as_deref(),
             None, // limit is applied after sorting in get_links()
-        )?)
+        )
     }
 
     fn get_links_local(
@@ -2934,8 +3014,42 @@ impl PerspectiveInstance {
             .collect())
     }
 
-    /// Every stored link that matches `q`, whatever its verdict, each with its verdict.
-    /// Readers inside the executor use it and test `proof.valid` where a link must count.
+    /// This perspective as `context` sees it: the shared links together with the `Local` links
+    /// the agent wrote here, and no one else's. Every read of the returned handle (links,
+    /// SPARQL, model queries, subscriptions) runs on that view. The perspective itself, as a
+    /// background pass or the link language holds it, reads the shared links alone.
+    pub fn for_caller(&self, context: &AgentContext) -> PerspectiveInstance {
+        // No agent yet (start-up): the shared view, which is all there is to see.
+        let did = crate::agent::did_for_context(context).ok();
+        self.viewed_as(did.as_deref())
+    }
+
+    /// This perspective as the agent `viewer` sees it; `None` reads the shared links alone.
+    pub(crate) fn viewed_as(&self, viewer: Option<&str>) -> PerspectiveInstance {
+        let mut view = self.clone();
+        view.sparql_store = Arc::new(match viewer {
+            Some(did) => self.sparql_store.view_for(did),
+            None => self.sparql_store.shared_only(),
+        });
+        view
+    }
+
+    /// This perspective with the links that are not admitted (a failed signature, `cantCheck`,
+    /// `flagged`) in its dataset too ([`SparqlStore::with_unadmitted`]): what an export reads.
+    /// No client read runs on it.
+    pub(crate) fn with_unadmitted(&self) -> PerspectiveInstance {
+        let mut view = self.clone();
+        view.sparql_store = Arc::new(self.sparql_store.with_unadmitted());
+        view
+    }
+
+    /// The agent a read of this handle is made for, if any.
+    pub(crate) fn viewer(&self) -> Option<&str> {
+        self.sparql_store.viewer()
+    }
+
+    /// Every link of this handle's dataset that matches `q`, each with its verdict: the
+    /// admitted links, unless the handle is [`Self::with_unadmitted`].
     pub async fn get_links(&self, q: &LinkQuery) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
         self.get_links_stopped(&EvalStop::none(), q).await
     }
@@ -2947,36 +3061,13 @@ impl PerspectiveInstance {
         stop: &EvalStop,
         q: &LinkQuery,
     ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
-        self.links(stop, q, false).await
-    }
-
-    /// The display read behind `perspective.queryLinks` and `perspective.snapshot`: as
-    /// [`Self::get_links`], without the links whose verdict is `invalid` (`cantCheck` and
-    /// `flagged` links are returned, with their verdict). With `q.include_unverified ==
-    /// Some(true)` it returns the invalid links too, as [`Self::get_links`] does.
-    pub async fn get_links_shown(
-        &self,
-        q: &LinkQuery,
-    ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
-        self.get_links_shown_stopped(&EvalStop::none(), q).await
-    }
-
-    /// [`Self::get_links_shown`] under `stop`, as [`Self::get_links_stopped`] is to
-    /// [`Self::get_links`].
-    pub async fn get_links_shown_stopped(
-        &self,
-        stop: &EvalStop,
-        q: &LinkQuery,
-    ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
-        let shown_only = q.include_unverified != Some(true);
-        self.links(stop, q, shown_only).await
+        self.links(stop, q).await
     }
 
     async fn links(
         &self,
         stop: &EvalStop,
         q: &LinkQuery,
-        shown_only: bool,
     ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
         let mut reverse = false;
         let mut query = q.clone();
@@ -3018,14 +3109,7 @@ impl PerspectiveInstance {
                 let dt: chrono::DateTime<chrono::Utc> = d.clone().into();
                 dt.to_rfc3339()
             });
-            use super::sparql_store::SparqlStore;
-            let page = if shown_only {
-                SparqlStore::query_shown_links_top_n_by_timestamp
-            } else {
-                SparqlStore::query_links_top_n_by_timestamp
-            };
-            return page(
-                &self.sparql_store,
+            return self.sparql_store.query_links_top_n_by_timestamp(
                 stop,
                 query.source.as_deref(),
                 query.predicate.as_deref(),
@@ -3048,9 +3132,6 @@ impl PerspectiveInstance {
         // The wind-tunnel S9 query path was the dominant remaining source of
         // RSS growth; this collapses it to a single Vec.
         let mut links = self.get_links_local_decorated(stop, &query)?;
-        if shown_only {
-            links.retain(super::sparql_store::shown);
-        }
 
         links.sort_by(|a, b| {
             let a_time = DateTime::parse_from_rfc3339(&a.timestamp).unwrap_or_default();
@@ -3756,6 +3837,23 @@ impl PerspectiveInstance {
         ))
     }
 
+    /// The target class IRIs of `uri` as it would be with the `pending` triples added to the
+    /// links of this view, most specific first.
+    pub(crate) fn subject_class_iris_with_pending(
+        &self,
+        uri: &str,
+        pending: &[(String, String, String)],
+    ) -> Result<Vec<String>, AnyError> {
+        let mut classes = super::subject_classes_of::subject_class_iris_of_with_pending(
+            &EvalStop::none(),
+            &self.sparql_store,
+            &self.shape_resolver(),
+            &[uri.to_string()],
+            pending,
+        )?;
+        Ok(classes.remove(uri).unwrap_or_default())
+    }
+
     /// Cancellation-aware async variant of [`Self::sparql_query`].
     ///
     /// Runs the evaluation on a blocking thread under `stop`: when its gate
@@ -3978,7 +4076,6 @@ impl PerspectiveInstance {
                 from_date: None,
                 until_date: None,
                 limit: None,
-                include_unverified: None,
             })
             .await?;
         // Entries this batch has already staged count as prior ordering: without
@@ -4623,8 +4720,10 @@ impl PerspectiveInstance {
             if !crate::identity::verdict::replaces(before.verdict.as_ref(), &now.verdict) {
                 continue;
             }
+            // The link may be unadmitted (a `cantCheck` waiting for its re-check).
             let held = self
                 .sparql_store
+                .with_unadmitted()
                 .query_links(
                     &EvalStop::none(),
                     Some(&link.data.source),
@@ -4660,27 +4759,29 @@ impl PerspectiveInstance {
     /// Record the links of a diff into `changed_predicates`. A link without a
     /// predicate makes it `CheckAll` (check everything).
     async fn record_changed_predicates(&self, diff: &DecoratedPerspectiveDiff) {
-        let mut changed = self.changed_predicates.lock().await;
-
-        // If already CheckAll, it's sticky — nothing to do
-        if matches!(*changed, ChangedPredicates::CheckAll) {
+        // A `Local` link is seen only by the subscriptions of the agent that stores it, so its
+        // write is recorded under that agent; every other link wakes every subscription.
+        let is_local = |l: &&DecoratedLinkExpression| l.status == Some(LinkStatus::Local);
+        let links = || diff.additions.iter().chain(diff.removals.iter());
+        let shared = links().filter(|l| !is_local(l)).collect::<Vec<_>>();
+        if !shared.is_empty() || links().next().is_none() {
+            let writes = subscription_triggers::writes_of(shared);
+            self.changed_predicates.lock().await.record(writes);
+        }
+        let mut owned: BTreeMap<String, Vec<&DecoratedLinkExpression>> = BTreeMap::new();
+        for link in links().filter(is_local) {
+            let owner = self.sparql_store.local_owner(&link.author);
+            owned.entry(owner).or_default().push(link);
+        }
+        if owned.is_empty() {
             return;
         }
-
-        // Collect the diff's links; a predicate-less one means check everything.
-        let writes =
-            subscription_triggers::writes_of(diff.additions.iter().chain(diff.removals.iter()));
-
-        let Some(writes) = writes else {
-            *changed = ChangedPredicates::CheckAll;
-            return;
-        };
-        match &mut *changed {
-            ChangedPredicates::NoneRecorded => {
-                *changed = ChangedPredicates::Specific(writes);
-            }
-            ChangedPredicates::Specific(existing) => existing.extend(writes),
-            ChangedPredicates::CheckAll => unreachable!(),
+        let mut private = self.changed_private.lock().await;
+        for (owner, links) in owned {
+            private
+                .entry(owner)
+                .or_insert(ChangedPredicates::NoneRecorded)
+                .record(subscription_triggers::writes_of(links));
         }
     }
 
@@ -5479,7 +5580,6 @@ impl PerspectiveInstance {
                             from_date: None,
                             until_date: None,
                             limit: None,
-                            include_unverified: None,
                         })
                         .await?;
                     // A clear (`*`) read all there was; one named target read only that one.
@@ -5528,7 +5628,6 @@ impl PerspectiveInstance {
                             from_date: None,
                             until_date: None,
                             limit: None,
-                            include_unverified: None,
                         })
                         .await?;
                     self.record_read(&batch_id, &source, &predicate, &link_expressions)
@@ -5579,7 +5678,6 @@ impl PerspectiveInstance {
                             from_date: None,
                             until_date: None,
                             limit: None,
-                            include_unverified: None,
                         })
                         .await?;
                     self.record_read(&batch_id, &source, &predicate, &persisted)
@@ -6564,7 +6662,12 @@ impl PerspectiveInstance {
         if !is_sparql_query(&query) {
             return Err(anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
         }
-        let subscribed_query = SubscribedQuery::new(query.clone(), connection_id, subscriber);
+        let subscribed_query = SubscribedQuery::new(
+            query.clone(),
+            connection_id,
+            subscriber,
+            self.viewer().map(str::to_string),
+        );
         let first_result = async { self.sparql_query_stopped(stop, &query) };
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
@@ -6620,6 +6723,7 @@ impl PerspectiveInstance {
             revision: 0,
             connection: connection_id,
             subscriber,
+            viewer: self.viewer().map(str::to_string),
         };
         let first_result =
             self.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
@@ -6627,7 +6731,19 @@ impl PerspectiveInstance {
             .await
     }
 
+    /// Re-run the subscriptions that `changed_predicates` (links of the shared store) touch.
     async fn check_subscribed_queries(&self, changed_predicates: ChangedPredicates) {
+        self.check_subscribed_queries_with(changed_predicates, HashMap::new())
+            .await;
+    }
+
+    /// [`Self::check_subscribed_queries`] with the writes to each agent's private store too:
+    /// a subscription re-runs on the shared writes and on the private writes of its own agent.
+    async fn check_subscribed_queries_with(
+        &self,
+        shared_changes: ChangedPredicates,
+        private_changes: HashMap<String, ChangedPredicates>,
+    ) {
         // First, so the queries collected below carry the new class lists.
         let reresolved = self.refresh_abstract_subscriptions().await;
 
@@ -6651,19 +6767,53 @@ impl PerspectiveInstance {
                         query.query.clone(),
                         query.predicates.clone(),
                         query.model_query_params.clone(),
+                        query.viewer.clone(),
                     )
                 })
                 .collect::<Vec<_>>()
         };
 
-        // Store reads the model triggers make, shared by every subscription.
-        let mut trigger_lookups = subscription_triggers::StoreLookups::new(&self.sparql_store);
-        // The subscriptions to re-run, grouped by what they evaluate.
-        let mut groups: Vec<(Vec<String>, String, Option<ModelSubscriptionParams>)> = Vec::new();
+        // Store reads the model triggers make, shared by the subscriptions of one view.
+        let views: HashMap<Option<String>, crate::perspectives::sparql_store::SparqlStore> =
+            queries
+                .iter()
+                .map(|q| q.4.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .map(|viewer| {
+                    let store = match &viewer {
+                        Some(did) => self.sparql_store.view_for(did),
+                        None => self.sparql_store.shared_only(),
+                    };
+                    (viewer, store)
+                })
+                .collect();
+        let mut trigger_lookups: HashMap<Option<String>, subscription_triggers::StoreLookups> =
+            views
+                .iter()
+                .map(|(viewer, store)| {
+                    (
+                        viewer.clone(),
+                        subscription_triggers::StoreLookups::new(store),
+                    )
+                })
+                .collect();
+        // The subscriptions to re-run, grouped by what they evaluate: their ids,
+        // the query, the model parameters and the viewer whose dataset it reads.
+        type Group = (
+            Vec<String>,
+            String,
+            Option<ModelSubscriptionParams>,
+            Option<String>,
+        );
+        let mut groups: Vec<Group> = Vec::new();
         let mut evaluations: HashMap<String, usize> = HashMap::new();
 
         // Create futures for each query check
-        for (id, query_string, sub_predicates, model_params) in queries {
+        for (id, query_string, sub_predicates, model_params, viewer) in queries {
+            // The writes this subscription's agent sees: the shared ones and its own private ones.
+            let changed_predicates =
+                shared_changes.seen_by(viewer.as_ref().and_then(|v| private_changes.get(v)));
             if reresolved.contains(&id) {
                 // A subscription over an abstract class resolved again this
                 // pass: what it reads moved, so it runs whatever was written.
@@ -6673,7 +6823,12 @@ impl PerspectiveInstance {
             else if let (Some(params), ChangedPredicates::Specific(ref writes)) =
                 (&model_params, &changed_predicates)
             {
-                if !params.trigger.matches(writes, &mut trigger_lookups) {
+                if !params.trigger.matches(
+                    writes,
+                    trigger_lookups
+                        .get_mut(&viewer)
+                        .expect("a lookup per viewer"),
+                ) {
                     log::debug!(
                         "⏭️ Skipping model subscription {} — no write matches it",
                         id
@@ -6705,24 +6860,28 @@ impl PerspectiveInstance {
             #[cfg(test)]
             subscription_triggers::reruns::note(&id);
 
-            // Identical queries give identical results, whoever subscribed, so
+            // Identical queries on one view give identical results, whoever subscribed, so
             // each one runs once and its result goes to every subscription
             // holding it. A client that retried a slow subscribe and left the
             // earlier ones behind then costs one evaluation, not one per retry.
-            let key = subscriptions::evaluation_key(&query_string, model_params.as_ref());
+            let key = format!(
+                "{}\u{0}{}",
+                viewer.as_deref().unwrap_or(""),
+                subscriptions::evaluation_key(&query_string, model_params.as_ref())
+            );
             match evaluations.get(&key) {
                 Some(&i) => groups[i].0.push(id),
                 None => {
                     evaluations.insert(key, groups.len());
-                    groups.push((vec![id], query_string, model_params));
+                    groups.push((vec![id], query_string, model_params, viewer));
                 }
             }
         }
 
-        for (ids, query_string, model_params) in groups {
+        for (ids, query_string, model_params, viewer) in groups {
             // Each future returns Option<(ids, new_result)> instead of locking individually.
             // This avoids a lock convoy where N futures all contend on subscribed_queries.
-            let self_clone = self.clone();
+            let self_clone = self.viewed_as(viewer.as_deref());
             if let Some(params) = model_params {
                 // Model subscriptions run through the runner, which puts the
                 // run on a blocking slot itself and shares it with identical
@@ -6908,12 +7067,15 @@ impl PerspectiveInstance {
                     ChangedPredicates::NoneRecorded,
                 );
 
+                let changed_private = std::mem::take(&mut *self.changed_private.lock().await);
+
                 log::debug!(
                     "🔔 🔗 subscription check triggered for perspective {} with changed_preds: {:?}",
                     self.uuid,
                     changed_preds
                 );
-                self.check_subscribed_queries(changed_preds).await;
+                self.check_subscribed_queries_with(changed_preds, changed_private)
+                    .await;
             }
 
             // Periodic subscription logging
@@ -7679,7 +7841,8 @@ mod tests {
             .await
             .expect("Failed to initialize prolog engine pool");
 
-        instance
+        // As the main agent's calls hold it: reads see the shared links and its own `Local` ones.
+        instance.for_caller(&AgentContext::main_agent())
     }
 
     // ── Background loops wake on events ──────────────────────────────
@@ -8855,14 +9018,23 @@ mod tests {
             .get_all_links(&EvalStop::none())
             .unwrap();
         assert_eq!(stored[0].verdict, Some(LinkVerdict::CantCheck));
+        assert!(
+            perspective
+                .get_links(&LinkQuery::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a link that cannot be checked is not admitted"
+        );
         assert_eq!(
             perspective
-                .get_links_shown(&LinkQuery::default())
+                .with_unadmitted()
+                .get_links(&LinkQuery::default())
                 .await
                 .unwrap()
                 .len(),
             1,
-            "a display read shows a link that cannot be checked"
+            "a read that includes the unadmitted shows it"
         );
         assert_eq!(
             perspective
@@ -8898,7 +9070,7 @@ mod tests {
             Some(LinkVerdict::Invalid(InvalidReason::Revoked))
         );
         assert!(perspective
-            .get_links_shown(&LinkQuery::default())
+            .get_links(&LinkQuery::default())
             .await
             .unwrap()
             .is_empty());
@@ -8906,13 +9078,13 @@ mod tests {
             limit: Some(10),
             ..Default::default()
         };
-        assert!(perspective
-            .get_links_shown(&limited)
-            .await
-            .unwrap()
-            .is_empty());
         assert_eq!(
-            perspective.get_links(&limited).await.unwrap().len(),
+            perspective
+                .with_unadmitted()
+                .get_links(&limited)
+                .await
+                .unwrap()
+                .len(),
             1,
             "the link stays stored"
         );
@@ -9040,18 +9212,15 @@ mod tests {
                 link.proof.anchor
             );
         }
-        // A logic read counts the first link only; a display read shows all three.
-        let counted = perspective
-            .get_links(&LinkQuery::default())
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|l| l.proof.valid == Some(true))
-            .count();
-        assert_eq!(counted, 1);
+        // The default dataset holds the first link only; the unadmitted join it on the
+        // `with_unadmitted` handle.
+        let admitted = perspective.get_links(&LinkQuery::default()).await.unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].proof.valid, Some(true));
         assert_eq!(
             perspective
-                .get_links_shown(&LinkQuery::default())
+                .with_unadmitted()
+                .get_links(&LinkQuery::default())
                 .await
                 .unwrap()
                 .len(),
@@ -9514,6 +9683,100 @@ mod tests {
         );
         map.forget(&foreign.scid());
         map.forget(&own.scid());
+    }
+
+    /// A `Local` link that another key signed wakes the subscriptions of the agent that stores
+    /// it: that agent's view is the one that changed.
+    #[tokio::test]
+    async fn a_local_link_signed_elsewhere_wakes_the_storing_agents_subscriptions() {
+        let mut perspective = setup().await;
+        let main = crate::agent::did_for_context(&AgentContext::main_agent()).unwrap();
+        let signer = crate::agent::signatures::TestSigner::generate();
+        let signed = signer.sign(
+            Link {
+                source: "ad4m://self".into(),
+                predicate: Some("ad4m://note".into()),
+                target: "literal://string:signed-elsewhere".into(),
+            }
+            .normalize(),
+        );
+        let link = LinkExpression {
+            author: signed.author,
+            timestamp: signed.timestamp,
+            data: signed.data,
+            proof: signed.proof,
+            status: Some(LinkStatus::Local),
+        };
+        perspective
+            .add_link_expression(link, LinkStatus::Local, None)
+            .await
+            .unwrap();
+        // The write is recorded on a spawned task, which raises the flag after it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !perspective
+                .trigger_subscription_check
+                .load(Ordering::Acquire)
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the write is recorded");
+        let woken: Vec<String> = perspective
+            .changed_private
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(woken, vec![main]);
+    }
+
+    /// A write for no caller (a rebuild, a migration, a file import) files a `Local` link under
+    /// its signer when that is an agent of this executor, and under the main agent otherwise.
+    #[tokio::test]
+    async fn a_local_write_for_no_caller_goes_to_a_local_signer_or_the_main_agent() {
+        let perspective = setup().await;
+        let main = crate::agent::did_for_context(&AgentContext::main_agent()).unwrap();
+        let user = crate::agent::signatures::TestSigner::generate();
+        let stranger = crate::agent::signatures::TestSigner::generate();
+        Ad4mDb::with_global_instance(|db| db.add_user("local-owner@test", &user.did, "pw"))
+            .unwrap();
+        let store = perspective.sparql_store.shared_only();
+        for (signer, target) in [
+            (&user, "literal://string:users"),
+            (&stranger, "literal://string:strangers"),
+        ] {
+            let signed = signer.sign(
+                Link {
+                    source: "ad4m://self".into(),
+                    predicate: Some("ad4m://note".into()),
+                    target: target.into(),
+                }
+                .normalize(),
+            );
+            store
+                .add_link_supplied(&LinkExpression {
+                    author: signed.author,
+                    timestamp: signed.timestamp,
+                    data: signed.data,
+                    proof: signed.proof,
+                    status: Some(LinkStatus::Local),
+                })
+                .unwrap();
+        }
+        let targets = |did: &str| -> Vec<String> {
+            store
+                .view_for(did)
+                .get_all_links(&EvalStop::none())
+                .unwrap()
+                .into_iter()
+                .map(|l| l.data.target)
+                .collect()
+        };
+        assert_eq!(targets(&user.did), ["literal://string:users"]);
+        assert_eq!(targets(&main), ["literal://string:strangers"]);
+        assert!(targets(&stranger.did).is_empty());
     }
 
     /// `perspective.addLinkExpression` takes a proof the caller supplied, so what it writes is
@@ -10456,7 +10719,7 @@ mod tests {
         let scanned = marks(
             perspective
                 .sparql_store
-                .query_shown_links_top_n_by_timestamp(
+                .query_links_top_n_by_timestamp(
                     &EvalStop::none(),
                     Some("ad4m://bot-mark"),
                     None,
@@ -10992,10 +11255,10 @@ mod tests {
         crate::identity::cache::global_key_map().forget(&log.scid());
     }
 
-    /// A display read leaves out an invalid link; with `include_unverified` it returns it,
+    /// A read leaves out an invalid link; the `with_unadmitted` handle returns it,
     /// with its verdict, and the owner can remove it.
     #[tokio::test]
-    async fn include_unverified_returns_an_invalid_link_and_the_owner_can_remove_it() {
+    async fn an_invalid_link_is_read_only_with_the_unadmitted_and_the_owner_can_remove_it() {
         use crate::identity::verdict::InvalidReason;
 
         let mut perspective = setup().await;
@@ -11014,29 +11277,21 @@ mod tests {
         forged.data.target = "test://forged".to_string();
         perspective.sparql_store.add_link(&forged).unwrap();
 
-        let forged_query = |include_unverified| LinkQuery {
+        let forged_query = LinkQuery {
             target: Some("test://forged".to_string()),
-            include_unverified,
             ..Default::default()
         };
+        let all = perspective.with_unadmitted();
         for limit in [None, Some(10)] {
-            let shown = LinkQuery {
+            let query = LinkQuery {
                 limit,
-                ..forged_query(None)
+                ..forged_query.clone()
             };
             assert!(
-                perspective
-                    .get_links_shown(&shown)
-                    .await
-                    .unwrap()
-                    .is_empty(),
-                "a display read leaves the invalid link out (limit {limit:?})"
+                perspective.get_links(&query).await.unwrap().is_empty(),
+                "a read leaves the invalid link out (limit {limit:?})"
             );
-            let all = LinkQuery {
-                limit,
-                ..forged_query(Some(true))
-            };
-            let links = perspective.get_links_shown(&all).await.unwrap();
+            let links = all.get_links(&query).await.unwrap();
             assert_eq!(links.len(), 1, "limit {limit:?}");
             assert_eq!(
                 links[0].verdict,
@@ -11044,32 +11299,19 @@ mod tests {
             );
             assert!(!links[0].proof.valid.unwrap_or(true));
         }
-        let everything = perspective
-            .get_links_shown(&LinkQuery {
-                include_unverified: Some(true),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let everything = all.get_links(&LinkQuery::default()).await.unwrap();
         assert_eq!(everything.len(), 2, "the valid link and the invalid one");
 
-        let invalid = perspective
-            .get_links_shown(&forged_query(Some(true)))
-            .await
-            .unwrap();
+        let invalid = all.get_links(&forged_query).await.unwrap();
         let removed = perspective
             .remove_links(invalid.into_iter().map(Into::into).collect(), None)
             .await
             .unwrap();
         assert_eq!(removed.len(), 1, "the owner removes the invalid link");
-        assert!(perspective
-            .get_links(&forged_query(None))
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(all.get_links(&forged_query).await.unwrap().is_empty());
         assert_eq!(
             perspective
-                .get_links_shown(&LinkQuery::default())
+                .get_links(&LinkQuery::default())
                 .await
                 .unwrap()
                 .len(),
@@ -11101,6 +11343,10 @@ mod tests {
             println!("Added link with timestamp: {}, {:?}", link.timestamp, link);
         }
 
+        // The loop moves each link's timestamp after signing, so none is admitted: the test
+        // checks the date filters, not the signatures.
+        let all = perspective.with_unadmitted();
+
         // Query for links with a from_date set to 3 minutes in
         let from_date = (now - chrono::Duration::minutes(5) + chrono::Duration::minutes(3)).into();
         let query_with_from_date = LinkQuery {
@@ -11108,7 +11354,7 @@ mod tests {
             ..Default::default()
         };
         //println!("Query with from_date: {:?}", query_with_from_date);
-        let links_from_date = perspective.get_links(&query_with_from_date).await.unwrap();
+        let links_from_date = all.get_links(&query_with_from_date).await.unwrap();
         //println!("Links from date: {:?}", links_from_date);
         assert_eq!(links_from_date.len(), 2);
 
@@ -11118,7 +11364,7 @@ mod tests {
             until_date: Some(until_date),
             ..Default::default()
         };
-        let links_until_date = perspective.get_links(&query_with_until_date).await.unwrap();
+        let links_until_date = all.get_links(&query_with_until_date).await.unwrap();
         assert_eq!(links_until_date.len(), 4);
 
         // Query for links with both from_date and until_date set to filter a range
@@ -11130,7 +11376,7 @@ mod tests {
             until_date: Some(until_date),
             ..Default::default()
         };
-        let links_date_range = perspective.get_links(&query_with_date_range).await.unwrap();
+        let links_date_range = all.get_links(&query_with_date_range).await.unwrap();
         assert_eq!(links_date_range.len(), 2);
 
         // reverse for descending order
@@ -11143,7 +11389,7 @@ mod tests {
             ..Default::default()
         };
 
-        let links_date_desc = perspective.get_links(&query_with_date_range).await.unwrap();
+        let links_date_desc = all.get_links(&query_with_date_range).await.unwrap();
         assert_eq!(links_date_desc.len(), 5);
         assert_eq!(links_date_desc[0].data.target, all_links[4].data.target);
         assert_eq!(links_date_desc[1].data.target, all_links[3].data.target);
@@ -11162,7 +11408,7 @@ mod tests {
             ..Default::default()
         };
 
-        let links_date_desc = perspective.get_links(&query_with_date_range).await.unwrap();
+        let links_date_desc = all.get_links(&query_with_date_range).await.unwrap();
         assert_eq!(links_date_desc.len(), 3);
         links_date_desc
             .iter()
@@ -11182,7 +11428,7 @@ mod tests {
             ..Default::default()
         };
 
-        let links_date_desc = perspective.get_links(&query_with_date_range).await.unwrap();
+        let links_date_desc = all.get_links(&query_with_date_range).await.unwrap();
         assert_eq!(links_date_desc.len(), 3);
         links_date_desc
             .iter()
@@ -11508,7 +11754,6 @@ mod tests {
             from_date: None,
             until_date: None,
             limit: None,
-            include_unverified: None,
         };
         let links = perspective.get_links(&query).await.unwrap();
         assert_eq!(links.len(), 0);
@@ -13070,7 +13315,7 @@ mod tests {
         let old: LinkExpression = perspective
             .add_link(
                 create_link(),
-                LinkStatus::Local,
+                LinkStatus::Shared,
                 None,
                 &AgentContext::main_agent(),
             )
@@ -13131,8 +13376,8 @@ mod tests {
             let v = &event.payload;
             assert_eq!(v["oldLink"]["data"]["target"], old.data.target.as_str());
             assert_eq!(v["newLink"]["data"]["target"], new_link.target.as_str());
-            assert_eq!(v["oldLink"]["status"], "LOCAL");
-            assert_eq!(v["newLink"]["status"], "LOCAL");
+            assert_eq!(v["oldLink"]["status"], "SHARED");
+            assert_eq!(v["newLink"]["status"], "SHARED");
         }
 
         let stored = perspective
@@ -13143,7 +13388,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].status, Some(LinkStatus::Local));
+        assert_eq!(stored[0].status, Some(LinkStatus::Shared));
         let old_left = perspective
             .get_links(&LinkQuery {
                 source: Some(old.data.source.clone()),
@@ -13222,6 +13467,75 @@ mod tests {
             !got.iter()
                 .any(|e| local_targets.iter().any(|t| &e[1..] == t.as_str())),
             "nothing of the Local update is sent: {got:?}"
+        );
+    }
+
+    /// `removeLinks` of a `Local` link removes it from its author's private store and tells
+    /// the link language nothing of it; a `Shared` link removed in the same call is sent (the
+    /// sentinel that the diff was sent).
+    #[tokio::test]
+    async fn removing_a_local_link_stays_on_this_replica() {
+        let mut perspective = setup().await;
+        let context = AgentContext::main_agent();
+        let local: LinkExpression = perspective
+            .add_link(create_link(), LinkStatus::Local, None, &context)
+            .await
+            .unwrap()
+            .into();
+        let shared: LinkExpression = perspective
+            .add_link(create_link(), LinkStatus::Shared, None, &context)
+            .await
+            .unwrap()
+            .into();
+        assert_eq!(
+            perspective.sparql_store.private_agents(),
+            vec![local.author.clone()]
+        );
+
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        perspective
+            .persisted
+            .update(|h| h.neighbourhood = Some(DecoratedNeighbourhoodExpression::default()))
+            .await;
+        *perspective.link_language.write().await = Some(Language::with_test_commit(
+            "test-link-language".to_string(),
+            Arc::new(move |diff: PerspectiveDiff| {
+                for l in &diff.removals {
+                    let _ = sent_tx.send(format!("-{}", l.data.target));
+                }
+                Ok(None)
+            }),
+        ));
+
+        perspective
+            .remove_links(vec![local.clone(), shared.clone()], None)
+            .await
+            .unwrap();
+
+        let sentinel = format!("-{}", shared.data.target);
+        let mut got = Vec::new();
+        loop {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(10), sent_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("the Shared removal is sent, got {got:?}"))
+                .expect("the link language is alive");
+            let done = next == sentinel;
+            got.push(next);
+            if done {
+                break;
+            }
+        }
+        assert!(
+            !got.contains(&format!("-{}", local.data.target)),
+            "nothing of the Local removal is sent: {got:?}"
+        );
+        let private = perspective
+            .sparql_store
+            .view_private_of(&local.author)
+            .expect("the author's private store");
+        assert!(
+            private.get_all_links(&EvalStop::none()).unwrap().is_empty(),
+            "the Local link is gone from the private store"
         );
     }
 

@@ -305,8 +305,6 @@ async fn members_from_rows(
             shape,
             resolver,
             0,
-            select.link_status.as_ref(),
-            select.include_unverified,
         )
         .await?;
     }
@@ -445,8 +443,7 @@ pub async fn execute_union_query_with_views(
             .map(|class| shape_of(class))
             .collect::<Result<Vec<_>, Error>>()?;
         let roots: Vec<&ModelShape> = shapes.iter().map(Arc::as_ref).collect();
-        let include_unverified = query.include_unverified == Some(true);
-        super::test_helpers::ensure_type_rules(store, &roots, resolver, include_unverified);
+        super::test_helpers::ensure_type_rules(store, &roots, resolver);
     }
 
     let order = effective_order(query);

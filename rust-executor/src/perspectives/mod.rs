@@ -587,6 +587,15 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
             })
             .await;
 
+        // Close the private stores of the agents' Local links before their directories go.
+        if let Err(e) = instance.sparql_store.discard_private_stores() {
+            log::warn!(
+                "Failed to remove the private stores of perspective {}: {}",
+                uuid,
+                e
+            );
+        }
+
         // Clean up the per-perspective SPARQL (Oxigraph/RocksDB) directory
         if let Some(data_path) = get_app_data_path() {
             let db_path = std::path::Path::new(&data_path)
@@ -823,11 +832,41 @@ pub async fn export_perspective(uuid: &str) -> Result<SerializedPerspective, Str
         get_perspective(uuid).ok_or_else(|| format!("Perspective not found: {}", uuid))?;
     let handle = perspective.persisted.snapshot();
 
-    let decorated_links = perspective
-        .get_links(&LinkQuery::default())
-        .await
-        .map_err(|e| e.to_string())?;
-    let links = decorated_links.into_iter().map(|l| l.into()).collect();
+    // The export is the operator's: the shared links and every agent's `Local` ones, each with
+    // its status. The file does not name who stored a `Local` link, so an import files it as a
+    // write for no caller (`SparqlStore::local_owner`). A link that is not admitted yet (it
+    // waits for a re-check) goes too: the import judges it again.
+    let mut viewers: Vec<Option<String>> = vec![None];
+    viewers.extend(
+        perspective
+            .sparql_store
+            .private_agents()
+            .into_iter()
+            .map(Some),
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut links: Vec<crate::types::LinkExpression> = Vec::new();
+    for viewer in viewers {
+        let decorated_links = perspective
+            .viewed_as(viewer.as_deref())
+            .with_unadmitted()
+            .get_links(&LinkQuery::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        for link in decorated_links {
+            let link: crate::types::LinkExpression = link.into();
+            let key = (
+                link.author.clone(),
+                link.timestamp.clone(),
+                link.data.source.clone(),
+                link.data.predicate.clone(),
+                link.data.target.clone(),
+            );
+            if seen.insert(key) {
+                links.push(link);
+            }
+        }
+    }
 
     Ok(SerializedPerspective {
         handle: handle.clone(),
@@ -1044,7 +1083,15 @@ mod tests {
         let imported_perspective =
             get_perspective(&handle.uuid).expect("Failed to get imported perspective");
 
+        // The link is Local, and its author is no agent of this executor: the import files it
+        // under the main agent (under the author while there is none).
+        let owner = crate::agent::did_for_context(&crate::agent::AgentContext::main_agent())
+            .unwrap_or_else(|_| test_link.author.clone());
         let imported_links = imported_perspective
+            .viewed_as(Some(&owner))
+            // The fixture's proof is not a real signature, so the store keeps the link
+            // out of the admitted default graph.
+            .with_unadmitted()
             .get_links(&LinkQuery::default())
             .await
             .expect("Failed to get imported links");
@@ -1086,10 +1133,14 @@ mod tests {
         .await
         .expect("the metadata link is skipped, not a failure");
 
+        // The `Local` links are in the private store of the main agent, their owner.
+        let owner =
+            crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap();
         let links = get_perspective(&handle.uuid)
             .unwrap()
-            .get_links(&LinkQuery::default())
-            .await
+            .sparql_store
+            .view_for(&owner)
+            .get_all_links(&sparql_store::EvalStop::none())
             .unwrap();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].data.predicate.as_deref(), Some("test://predicate"));

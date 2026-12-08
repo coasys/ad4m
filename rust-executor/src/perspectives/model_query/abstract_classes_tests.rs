@@ -510,7 +510,7 @@ async fn a_query_through_the_abstract_class_reads_aliases_as_its_names() {
     );
 
     let resolution = resolved(&store, "TextContent");
-    let all = run(&store, &resolution, r#"{"includeUnverified":true}"#).await;
+    let all = run(&store, &resolution, r#"{}"#).await;
     assert_eq!(
         ids_and_texts(&all),
         vec![
@@ -524,12 +524,7 @@ async fn a_query_through_the_abstract_class_reads_aliases_as_its_names() {
     );
     assert!(all.instances.iter().all(|r| r.get("body").is_none()));
 
-    let filtered = run(
-        &store,
-        &resolution,
-        r#"{"includeUnverified":true,"where":{"text":"hello data"}}"#,
-    )
-    .await;
+    let filtered = run(&store, &resolution, r#"{"where":{"text":"hello data"}}"#).await;
     assert_eq!(
         ids_and_texts(&filtered),
         vec![(
@@ -604,10 +599,9 @@ fn guarded_definition_queries_return_one_row_per_triple() {
     install_class(&store, "TextContent", TEXT_CONTENT);
     install_class(&store, "Message", MESSAGE);
 
-    let guard = crate::perspectives::model_query::sparql_builder::LinkGuard::default();
     let marked: Vec<Value> = serde_json::from_str(
         &store
-            .query(&EvalStop::none(), &AbstractIndex::marked_query(&guard))
+            .query(&EvalStop::none(), &AbstractIndex::marked_query())
             .unwrap(),
     )
     .unwrap();
@@ -615,7 +609,7 @@ fn guarded_definition_queries_return_one_row_per_triple() {
 
     let aliased: Vec<Value> = serde_json::from_str(
         &store
-            .query(&EvalStop::none(), &AbstractIndex::aliased_query(&guard))
+            .query(&EvalStop::none(), &AbstractIndex::aliased_query())
             .unwrap(),
     )
     .unwrap();
@@ -623,8 +617,7 @@ fn guarded_definition_queries_return_one_row_per_triple() {
 
     // `load_shape`'s property read is bound by the shape URI on record.
     let shape_uri = load_shape_from_store(&store, "Message").unwrap().shape_uri;
-    let props =
-        crate::perspectives::model_query::shape::property_rows(&store, &shape_uri, &guard).unwrap();
+    let props = crate::perspectives::model_query::shape::property_rows(&store, &shape_uri).unwrap();
     assert_eq!(
         props.len(),
         3,
@@ -641,14 +634,12 @@ fn guarded_definition_queries_return_one_row_per_triple() {
 #[test]
 fn a_field_two_signers_disagree_on_reads_the_same_whatever_the_insert_order() {
     use crate::perspectives::model_query::shape::property_rows;
-    use crate::perspectives::model_query::sparql_builder::LinkGuard;
     use serde_json::Value;
 
     const OWN: &str = "literal:1^^xsd:integer";
-    let guard = LinkGuard::default();
     let body_row = |store: &SparqlStore| -> Value {
         let shape_uri = load_shape_from_store(store, "Message").unwrap().shape_uri;
-        let rows = property_rows(store, &shape_uri, &guard).unwrap();
+        let rows = property_rows(store, &shape_uri).unwrap();
         let body: Vec<Value> = rows
             .into_iter()
             .filter(|row| row["path"] == "flux://body")

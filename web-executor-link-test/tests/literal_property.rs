@@ -90,9 +90,7 @@ async fn a_literal_resolved_property_stores_a_signed_envelope() {
     // `resolve_property_value` is the one call the writes (`instances::create`,
     // `perspective.mutate`) run for each declared property: it reads the
     // property's `ad4m://resolveLanguage` from the stored shape and selects the
-    // storage mode — "literal" produces the signed envelope. (`create` itself
-    // cannot run on wasm32 yet: it asks `builtin_classes` for the abstract
-    // classes, whose scratch-signed SHACL never counts there.)
+    // storage mode — "literal" produces the signed envelope.
     let resolved = perspective
         .resolve_property_value("t://Doc", "content", &json!("hello literal"), &ctx)
         .await
@@ -118,7 +116,9 @@ async fn a_literal_resolved_property_stores_a_signed_envelope() {
         .await
         .expect("write the content link");
 
+    // A `Local` link is the writer's own: read it as the writer.
     let links = perspective
+        .for_caller(&ctx)
         .get_links(&LinkQuery {
             source: Some("t://doc/1".to_string()),
             predicate: Some("t://doc_content".to_string()),

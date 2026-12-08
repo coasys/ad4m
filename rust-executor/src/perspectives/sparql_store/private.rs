@@ -1,0 +1,273 @@
+//! Private stores: where a `Local` link lives.
+//!
+//! A perspective has one **shared store**, which holds `Shared` links only and is the only store
+//! the link language, a background pass and an executor-level read ever see. Each agent that
+//! stores a `Local` link here gets a **private store** of its own, beside it:
+//!
+//! ```text
+//! {perspective dir}/sparql_store/                     the shared store
+//! {perspective dir}/private/{agent-key}/sparql_store/ one private store per agent
+//! {perspective dir}/private/{agent-key}/agent         the agent's DID
+//! ```
+//!
+//! `agent-key` is a hash of the DID that is safe in a file name. A private store opens on the
+//! agent's first `Local` write, or at start-up when its directory exists. An agent with none
+//! reads the shared store alone.
+//!
+//! **Where a write goes** is decided by the link's status, in one place per write entry point
+//! of [`SparqlStore`]: `Shared` to the shared store, `Local` to the store of the agent that
+//! stores it, whoever signed it (`SparqlStore::local_owner`). A file import loads each store
+//! with a bulk loader of its own ([`PrivateLoads`]).
+//! **A read** of a caller runs on [`overlay::Overlay`](super::overlay::Overlay), the shared
+//! store together with the private store of the caller. No private store is ever in the dataset
+//! of another agent, so no query text, filter or forgotten guard can show a `Local` link to
+//! someone else.
+//!
+//! **Derived graphs.** A private store keeps its own `rdf:type` and current-value graphs
+//! ([`type_index`](super::type_index)): classes for the subjects it holds a flag or
+//! required-property link of, current values also for those it holds a single-valued property
+//! link of. It computes them from its links and the shared links of the same subject, so a
+//! class whose instance has properties in both stores still classifies. A write of the shared store recomputes the
+//! subjects it touched in every private store ([`SparqlStore::refresh_private_derived`]).
+
+use super::SparqlStore;
+use anyhow::{anyhow, Error};
+use oxigraph::model::Quad;
+use sha2::{Digest, Sha256};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::RwLock;
+use std::thread::{Scope, ScopedJoinHandle};
+
+/// The directory of a perspective's private stores, under its data directory.
+pub(super) const PRIVATE_DIR: &str = "private";
+/// The file in an agent's private directory that names its DID.
+const AGENT_FILE: &str = "agent";
+
+/// A file-name-safe key of an agent DID: the first 128 bits of its SHA-256, in hex.
+pub fn agent_key(did: &str) -> String {
+    let digest = Sha256::digest(did.as_bytes());
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Name the agent a private directory belongs to.
+pub(super) fn write_agent_file(agent_dir: &Path, did: &str) -> Result<(), Error> {
+    std::fs::write(agent_dir.join(AGENT_FILE), did)
+        .map_err(|e| anyhow!("Failed to write the agent file in {:?}: {}", agent_dir, e))
+}
+
+/// The private stores of one perspective, by agent DID. Shared by every clone of the shared
+/// store.
+pub(super) struct PrivateStores {
+    /// The perspective's data directory; `None` for an in-memory store.
+    dir: Option<PathBuf>,
+    stores: RwLock<BTreeMap<String, SparqlStore>>,
+}
+
+impl PrivateStores {
+    pub(super) fn new(dir: Option<&Path>) -> Self {
+        PrivateStores {
+            dir: dir.map(Path::to_path_buf),
+            stores: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// The private store of `did`, if it has one open.
+    pub(super) fn get(&self, did: &str) -> Option<SparqlStore> {
+        self.stores
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(did)
+            .cloned()
+    }
+
+    /// Every open private store.
+    pub(super) fn all(&self) -> Vec<SparqlStore> {
+        self.open_stores().into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Every open private store with the DID of its agent.
+    pub(super) fn open_stores(&self) -> Vec<(String, SparqlStore)> {
+        self.stores
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(did, store)| (did.clone(), store.clone()))
+            .collect()
+    }
+
+    /// Every agent that has a private store, open or on disk.
+    pub(super) fn agents(&self) -> Vec<String> {
+        let mut agents: Vec<String> = self.open_stores().into_iter().map(|(d, _)| d).collect();
+        agents.extend(self.on_disk().into_iter().map(|(did, _)| did));
+        agents.sort();
+        agents.dedup();
+        agents
+    }
+
+    /// The private store of `did`, opened by `open` with the directory it belongs in when it is
+    /// not open yet.
+    pub(super) fn get_or_open(
+        &self,
+        did: &str,
+        open: impl FnOnce(Option<&Path>) -> Result<SparqlStore, Error>,
+    ) -> Result<SparqlStore, Error> {
+        if let Some(store) = self.get(did) {
+            return Ok(store);
+        }
+        let mut stores = self.stores.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(store) = stores.get(did) {
+            return Ok(store.clone());
+        }
+        let agent_dir = match &self.dir {
+            Some(dir) => {
+                let agent_dir = dir.join(PRIVATE_DIR).join(agent_key(did));
+                std::fs::create_dir_all(&agent_dir)
+                    .map_err(|e| anyhow!("Failed to create {:?}: {}", agent_dir, e))?;
+                write_agent_file(&agent_dir, did)?;
+                Some(agent_dir)
+            }
+            None => None,
+        };
+        let store = open(agent_dir.as_deref())?;
+        stores.insert(did.to_string(), store.clone());
+        Ok(store)
+    }
+
+    /// The agents that have a private directory on disk, as `(did, directory)`.
+    pub(super) fn on_disk(&self) -> Vec<(String, PathBuf)> {
+        let Some(dir) = &self.dir else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(dir.join(PRIVATE_DIR)) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let did = std::fs::read_to_string(path.join(AGENT_FILE)).ok()?;
+                (agent_key(&did) == path.file_name()?.to_str()?).then_some((did, path))
+            })
+            .collect()
+    }
+
+    /// Put an opened store in the registry (start-up).
+    pub(super) fn insert(&self, did: &str, store: SparqlStore) {
+        self.stores
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(did.to_string(), store);
+    }
+
+    /// Forget the private store of `did` and delete its directory. The store closes when the
+    /// last clone of it drops.
+    pub(super) fn remove(&self, did: &str) -> Result<(), Error> {
+        let removed = self
+            .stores
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(did);
+        drop(removed);
+        if let Some(dir) = &self.dir {
+            let agent_dir = dir.join(PRIVATE_DIR).join(agent_key(did));
+            if agent_dir.exists() {
+                std::fs::remove_dir_all(&agent_dir)
+                    .map_err(|e| anyhow!("Failed to remove {:?}: {}", agent_dir, e))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The bulk loads of a file import into private stores: one for each agent that owns a `Local`
+/// link of the file. Each runs on a thread of its own, because a bulk loader borrows its store
+/// and the import learns the owners only as it reads the file. A load holds its store's writer
+/// lock and writes nothing before [`Self::commit`]; a drop abandons it.
+pub(super) struct PrivateLoads<'scope, 'env> {
+    scope: &'scope Scope<'scope, 'env>,
+    shared: &'env SparqlStore,
+    loads: HashMap<String, PrivateLoad<'scope>>,
+}
+
+struct PrivateLoad<'scope> {
+    steps: SyncSender<LoadStep>,
+    thread: ScopedJoinHandle<'scope, Result<(), Error>>,
+}
+
+enum LoadStep {
+    Quads(Vec<Quad>),
+    Commit,
+}
+
+impl PrivateLoad<'_> {
+    /// End the load and give its result. Without a [`LoadStep::Commit`] before, it writes
+    /// nothing.
+    fn finish(self) -> Result<(), Error> {
+        drop(self.steps);
+        self.thread
+            .join()
+            .map_err(|_| anyhow!("Perspective import: a private store's load panicked"))?
+    }
+}
+
+impl<'scope, 'env> PrivateLoads<'scope, 'env> {
+    pub(super) fn new(scope: &'scope Scope<'scope, 'env>, shared: &'env SparqlStore) -> Self {
+        PrivateLoads {
+            scope,
+            shared,
+            loads: HashMap::new(),
+        }
+    }
+
+    /// Add `quads` to the load of `owner`'s private store, opening the store and its load for
+    /// the first of them.
+    pub(super) fn load(&mut self, owner: String, quads: Vec<Quad>) -> Result<(), Error> {
+        let load = match self.loads.entry(owner) {
+            Entry::Occupied(held) => held.into_mut(),
+            Entry::Vacant(slot) => {
+                let store = self.shared.private_for_write(slot.key())?;
+                let (steps, taken) = sync_channel(4);
+                let thread = self.scope.spawn(move || {
+                    let _writer = store
+                        .writer
+                        .lock()
+                        .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+                    let mut loader = store.store.bulk_loader();
+                    for step in taken {
+                        match step {
+                            LoadStep::Quads(quads) => loader.load_ok_quads::<Error, Error>(
+                                quads.into_iter().map(Ok::<_, Error>),
+                            )?,
+                            LoadStep::Commit => return Ok(loader.commit()?),
+                        }
+                    }
+                    Ok(())
+                });
+                slot.insert(PrivateLoad { steps, thread })
+            }
+        };
+        if load.steps.send(LoadStep::Quads(quads)).is_ok() {
+            return Ok(());
+        }
+        Err(self.failure())
+    }
+
+    /// The error of a load that stopped taking quads.
+    fn failure(&mut self) -> Error {
+        self.loads
+            .drain()
+            .find_map(|(_, load)| load.finish().err())
+            .unwrap_or_else(|| anyhow!("Perspective import: a private store's load stopped"))
+    }
+
+    /// Commit every load.
+    pub(super) fn commit(self) -> Result<(), Error> {
+        for load in self.loads.into_values() {
+            // A load that already failed takes no step; `finish` gives its error.
+            let _ = load.steps.send(LoadStep::Commit);
+            load.finish()?;
+        }
+        Ok(())
+    }
+}

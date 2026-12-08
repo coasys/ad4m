@@ -18,10 +18,7 @@
 //! with two links on one triple from different authors, a removed link, an
 //! unverified link and links of both statuses.
 
-use super::sparql_builder::{
-    build_count_sparql, build_instance_sparql, build_timestamp_probe, proof_is_valid, status_is,
-    LinkGuard,
-};
+use super::sparql_builder::{build_count_sparql, build_instance_sparql, build_timestamp_probe};
 use super::test_helpers::{execute_model_query_from_json, flag, prop, shape};
 use super::types::{InstanceQueryPlan, ModelQueryInput, OrderDirection};
 use crate::agent::signatures::TestSigner;
@@ -40,8 +37,8 @@ fn position(probe: &str, needle: &str) -> usize {
 #[test]
 fn the_flag_probe_binds_the_plain_triple_before_the_reifier() {
     let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
-    for guard in [LinkGuard::ANY, LinkGuard::default()] {
-        let probe = build_timestamp_probe(&s, guard);
+    {
+        let probe = build_timestamp_probe(&s);
         let plain = position(&probe, "?source <pt://type> <pt://Task> .");
         let reifier = position(&probe, RDF_REIFIES);
         assert!(plain < reifier, "the plain triple must come first: {probe}");
@@ -57,8 +54,8 @@ fn the_required_probe_binds_the_plain_triple_before_the_reifier() {
     let mut title = prop("title", "pt://title");
     title.is_required = true;
     let s = shape("Note", vec![title]);
-    for guard in [LinkGuard::ANY, LinkGuard::default()] {
-        let probe = build_timestamp_probe(&s, guard);
+    {
+        let probe = build_timestamp_probe(&s);
         let plain = position(&probe, "?source <pt://title> ?_cf_title .");
         let reifier = position(&probe, RDF_REIFIES);
         assert!(plain < reifier, "the plain triple must come first: {probe}");
@@ -69,25 +66,15 @@ fn the_required_probe_binds_the_plain_triple_before_the_reifier() {
     }
 }
 
-/// The guard's checks stay on the probe's reifier, so a link the guard
-/// withholds still cannot give an instance its timestamp.
+/// The dataset decides which links the probe sees, so the probe's reifier carries no
+/// verdict or status condition.
 #[test]
-fn the_guard_checks_stay_on_the_probe_reifier() {
+fn the_probe_reifier_carries_no_verdict_or_status_condition() {
     let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
-    let shared = LinkStatus::Shared;
-    let guard = LinkGuard {
-        status: Some(&shared),
-        include_unverified: None,
-    };
-    let probe = build_timestamp_probe(&s, guard);
-    assert!(
-        probe.contains(&status_is("?_r", &LinkStatus::Shared)),
-        "status check on the probe reifier: {probe}"
-    );
-    assert!(
-        probe.contains(&proof_is_valid("?_r")),
-        "verdict check on the probe reifier: {probe}"
-    );
+    let probe = build_timestamp_probe(&s);
+    for name in ["proofValid", "linkVerdict", "status"] {
+        assert!(!probe.contains(name), "`{name}` in the probe: {probe}");
+    }
 }
 
 /// The id phase of a page sorted by creation time, limit 1.
@@ -227,8 +214,8 @@ fn forged(
 /// - `p/2`: the same triple from author A at 20 and author B at 5: 5.
 /// - `p/3`: A at 3 and B at 1, then B's link removed: 3. The triple stays.
 /// - `p/4`: one link at 2, removed: not an instance.
-/// - `p/5`: an unverified link at 0 and a verified one at 15: 15, or 0 with
-///   `includeUnverified`.
+/// - `p/5`: an unverified link at 0 and a verified one at 15: 15, or 0 on the
+///   handle that reads the unadmitted links.
 /// - `p/6`: a Local link at 4 and a Shared one at 25: 4, 25 under
 ///   `linkStatus: Shared`, 4 under `linkStatus: Local`.
 fn seed(store: &SparqlStore, predicate: &str, target: &str) {
@@ -309,14 +296,12 @@ fn page(
     limit: Option<usize>,
     offset: Option<usize>,
     direction: OrderDirection,
-    include_unverified: Option<bool>,
     link_status: Option<LinkStatus>,
 ) -> ModelQueryInput {
     ModelQueryInput {
         order: Some(vec![("createdAt".to_string(), direction)]),
         limit,
         offset,
-        include_unverified,
         link_status,
         ..Default::default()
     }
@@ -339,48 +324,30 @@ async fn assert_paged_contract(class: &str, shape_json: &str, predicate: &str, t
 
     // Default guard: verified links of any status.
     let expected = vec![p(3), p(6), p(2), p(1), p(5)];
-    let got = ids(
-        &store,
-        class,
-        shape_json,
-        page(Some(10), None, asc, None, None),
-    )
-    .await;
+    let got = ids(&store, class, shape_json, page(Some(10), None, asc, None)).await;
     assert_eq!(got, expected, "{class}: default guard, ascending");
-    let got = ids(
-        &store,
-        class,
-        shape_json,
-        page(Some(10), None, desc, None, None),
-    )
-    .await;
+    let got = ids(&store, class, shape_json, page(Some(10), None, desc, None)).await;
     let mut reversed = expected.clone();
     reversed.reverse();
     assert_eq!(got, reversed, "{class}: default guard, descending");
-    let got = ids(
-        &store,
-        class,
-        shape_json,
-        page(Some(2), Some(1), asc, None, None),
-    )
-    .await;
+    let got = ids(&store, class, shape_json, page(Some(2), Some(1), asc, None)).await;
     assert_eq!(got, vec![p(6), p(2)], "{class}: limit 2, offset 1");
     // The paged plan selects the same instances as the single plan.
-    let single = ids(&store, class, shape_json, page(None, None, asc, None, None)).await;
+    let single = ids(&store, class, shape_json, page(None, None, asc, None)).await;
     assert_eq!(sorted(single), sorted(expected), "{class}: single plan");
 
-    // An unverified earlier link moves p/5 only when the query opts in.
+    // An unverified earlier link moves p/5 only on the handle that reads it.
     let got = ids(
-        &store,
+        &store.with_unadmitted(),
         class,
         shape_json,
-        page(Some(10), None, asc, Some(true), None),
+        page(Some(10), None, asc, None),
     )
     .await;
     assert_eq!(
         got,
         vec![p(5), p(3), p(6), p(2), p(1)],
-        "{class}: includeUnverified"
+        "{class}: with the unadmitted links"
     );
 
     // Status: the probe reads only links of the asked status.
@@ -388,7 +355,7 @@ async fn assert_paged_contract(class: &str, shape_json: &str, predicate: &str, t
         &store,
         class,
         shape_json,
-        page(Some(10), None, asc, None, Some(LinkStatus::Shared)),
+        page(Some(10), None, asc, Some(LinkStatus::Shared)),
     )
     .await;
     assert_eq!(
@@ -400,7 +367,7 @@ async fn assert_paged_contract(class: &str, shape_json: &str, predicate: &str, t
         &store,
         class,
         shape_json,
-        page(Some(10), None, asc, None, Some(LinkStatus::Local)),
+        page(Some(10), None, asc, Some(LinkStatus::Local)),
     )
     .await;
     assert_eq!(got, vec![p(6)], "{class}: linkStatus Local");

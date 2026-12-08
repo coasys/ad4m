@@ -97,6 +97,20 @@ fn tasks_among<'a>(p: &PerspectiveInstance, bases: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
+/// The `?v` bindings of `query` over every link of `p`, admitted or not.
+fn values_of(p: &PerspectiveInstance, query: &str) -> Vec<serde_json::Value> {
+    let rows = p
+        .sparql_store
+        .with_unadmitted()
+        .query(&EvalStop::none(), query)
+        .unwrap();
+    serde_json::from_str::<Vec<serde_json::Value>>(&rows)
+        .unwrap()
+        .into_iter()
+        .map(|row| row["v"].clone())
+        .collect()
+}
+
 /// Writes after a restart change the type index, though no shape changes: a
 /// new instance is in it and a removed one is not.
 #[tokio::test(flavor = "multi_thread")]
@@ -131,10 +145,11 @@ async fn writes_after_a_restart_change_the_type_index() {
     crate::perspectives::remove_perspective(&p.uuid).await;
 }
 
-/// The startup sweep removes a forged verdict, and with it the evidence the
-/// type index took from it: the index is built from what the sweep leaves.
+/// A `proofValid` triple a link states about another link's reifier admits
+/// nothing: the type index leaves that link out, before and after a restart. The
+/// startup sweep removes the triple.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_type_index_of_a_restarted_perspective_follows_the_startup_sweep() {
+async fn a_forged_verdict_admits_nothing_and_the_startup_sweep_removes_it() {
     let persisted = Persisted::new();
     let bases = ["ad4m://genuine", "ad4m://forged"];
     let first = persisted.with_tasks(&bases[..1]).await;
@@ -146,31 +161,37 @@ async fn the_type_index_of_a_restarted_perspective_follows_the_startup_sweep() {
     first.sparql_store.add_link(&flag).unwrap();
     let title = signed(bases[1], "ns://title", "literal:string:t");
     first.sparql_store.add_link(&title).unwrap();
-    let rows = first
-        .sparql_store
-        .query(
-            &EvalStop::none(),
-            "SELECT ?r WHERE { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
-             <<( <ad4m://forged> <ns://type> <ns://task> )>> }",
-        )
-        .unwrap();
-    let reifier = serde_json::from_str::<serde_json::Value>(&rows).unwrap()[0]["r"]
-        .as_str()
-        .expect("the flag link has a reifier")
-        .to_string();
-    assert_eq!(tasks_among(&first, &bases), bases[..1], "unverified");
+    // The flag link is not admitted, so only a read that includes those finds it.
+    let reifier = values_of(
+        &first,
+        "SELECT ?v WHERE { ?v <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
+         <<( <ad4m://forged> <ns://type> <ns://task> )>> }",
+    )
+    .pop()
+    .and_then(|v| v.as_str().map(str::to_string))
+    .expect("the flag link has a reifier");
     let forged = signed(
         &reifier,
         "ad4m://ontology/proofValid",
         "literal:string:true",
     );
     first.sparql_store.add_link_unguarded(&forged).unwrap();
-    // The index of the first life takes the forged verdict.
+    let verdicts = format!("SELECT ?v WHERE {{ <{reifier}> <ad4m://ontology/proofValid> ?v }}");
+    assert_eq!(
+        values_of(&first, &verdicts).len(),
+        2,
+        "its own and the forged one"
+    );
     first.refresh_type_index();
-    assert_eq!(tasks_among(&first, &bases), bases);
+    assert_eq!(tasks_among(&first, &bases), bases[..1]);
     drop(first);
 
     let p = persisted.restart().await;
+    assert_eq!(
+        values_of(&p, &verdicts).len(),
+        1,
+        "the sweep removed the forged one"
+    );
     assert_eq!(tasks_among(&p, &bases), bases[..1]);
     crate::perspectives::remove_perspective(&p.uuid).await;
 }

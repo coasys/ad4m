@@ -75,8 +75,8 @@ fn ids(v: &Value) -> Vec<String> {
 /// Local, so a Shared-only read must not list the remark, nor hydrate it
 /// through `include`. Both instance-query plans.
 ///
-/// A hand-written getter is the model author's SPARQL and runs as written, the
-/// same as for `includeUnverified`. That direction is pinned too.
+/// A hand-written getter is the model author's SPARQL and runs as written on
+/// the dataset of the query. That direction is pinned too.
 #[tokio::test]
 async fn link_status_applies_to_getter_backed_relations() {
     let store = SparqlStore::new(None).unwrap();
@@ -131,10 +131,14 @@ async fn link_status_applies_to_getter_backed_relations() {
                     }),
                     ..Default::default()
                 };
-                let result =
-                    super::query::execute_model_query(store, shape.as_ref(), &query, &resolver)
-                        .await
-                        .unwrap();
+                let result = super::query::execute_model_query(
+                    &store.as_sole_private_owner(),
+                    shape.as_ref(),
+                    &query,
+                    &resolver,
+                )
+                .await
+                .unwrap();
                 assert_eq!(result.instances.len(), 1, "limit {limit:?}");
                 out.push(ids(&result.instances[0]["comments"]));
             }
@@ -170,8 +174,8 @@ async fn link_status_applies_to_getter_backed_relations() {
     );
     assert_eq!(
         comments(hand_written, Some(LinkStatus::Shared), false).await,
-        vec!["ls://r/1"],
-        "the executor does not rewrite a hand-written getter"
+        Vec::<String>::new(),
+        "a Shared read is a read of the shared store, so a hand-written getter sees no Local link either"
     );
 }
 
@@ -241,10 +245,15 @@ async fn link_status_applies_to_a_reverse_include() {
         let shape = shape.clone();
         let resolver = &resolver;
         async move {
-            let inst = super::query::execute_model_query(store, shape.as_ref(), &query, resolver)
-                .await
-                .unwrap()
-                .instances[0]
+            let inst = super::query::execute_model_query(
+                &store.as_sole_private_owner(),
+                shape.as_ref(),
+                &query,
+                resolver,
+            )
+            .await
+            .unwrap()
+            .instances[0]
                 .clone();
             let marks = &inst["markedBy"];
             assert!(
@@ -311,10 +320,15 @@ async fn link_status_applies_to_a_projection_target() {
         let shape = shape.clone();
         let resolver = &resolver;
         async move {
-            let inst = super::query::execute_model_query(store, shape.as_ref(), &query, resolver)
-                .await
-                .unwrap()
-                .instances[0]
+            let inst = super::query::execute_model_query(
+                &store.as_sole_private_owner(),
+                shape.as_ref(),
+                &query,
+                resolver,
+            )
+            .await
+            .unwrap()
+            .instances[0]
                 .clone();
             let remark = inst["$remark"].clone();
             assert_eq!(remark["id"], json!("ls://r/1"), "hydrated: {inst}");

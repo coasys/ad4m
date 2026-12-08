@@ -1,9 +1,7 @@
-//! #1120 on transitive paths: a property path has no link per hop to check, so
-//! a guarded walk is done one step at a time (`query::guarded_reach`).
+//! Transitive paths read the query's dataset, so a forged link on a path never extends it.
 
-use super::super::sparql_builder::verified_link_exists;
 use super::super::types::ModelQueryResult;
-use super::{add, forged, ids, opted_in, run, signed};
+use super::{add, forged, ids, run, signed};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::SparqlStore;
 use serde_json::{json, Value};
@@ -42,8 +40,12 @@ async fn selection_a_forged_link_in_a_transitive_projection_is_not_counted() {
         got.instances[0]
     );
 
-    let got = run(&store, opted_in(query)).await;
-    assert_eq!(got.instances[0]["$n"], json!(3), "the opt-in walks it");
+    let got = run(&store.with_unadmitted(), query).await;
+    assert_eq!(
+        got.instances[0]["$n"],
+        json!(3),
+        "the unadmitted handle walks it"
+    );
     assert_eq!(
         got.instances[0]["$all"],
         json!(["sg://r/1", "sg://r/2", "sg://r/3"])
@@ -51,8 +53,7 @@ async fn selection_a_forged_link_in_a_transitive_projection_is_not_counted() {
 }
 
 /// A transitive `parent` scope (`Traverse` with `transitive: true`) walks a
-/// property path, which has no link per hop to check. The executor walks it
-/// one guarded step at a time instead, so a forged link in the chain must not
+/// property path over the dataset, so a forged link in the chain must not
 /// bring in what lies behind it, in either direction, as rows or as a count.
 ///
 /// `root -> a` and `b -> c` are genuine, `a -> b` is forged. `c` has an id
@@ -85,7 +86,7 @@ async fn selection_a_forged_link_does_not_extend_a_transitive_scope() {
         v
     };
 
-    for (anchor, direction, expected, expected_opted_in) in [
+    for (anchor, direction, expected, expected_unadmitted) in [
         (
             "sg://root",
             "out",
@@ -104,8 +105,12 @@ async fn selection_a_forged_link_does_not_extend_a_transitive_scope() {
                 expected.len(),
                 "{query}: totalCount"
             );
-            let got = run(&store, opted_in(query.clone())).await;
-            assert_eq!(sorted(&got), expected_opted_in, "{query} with the opt-in");
+            let got = run(&store.with_unadmitted(), query.clone()).await;
+            assert_eq!(
+                sorted(&got),
+                expected_unadmitted,
+                "{query} with the unadmitted handle"
+            );
         }
         let mut count = walk(anchor, direction);
         count["limit"] = json!(0);
@@ -117,19 +122,8 @@ async fn selection_a_forged_link_does_not_extend_a_transitive_scope() {
     }
 }
 
-/// A guarded walk over a cycle stops, and reads what the opt-in reads.
-///
-/// `guarded_reach` expands each node once (its `discovered` set). Without that,
-/// `g/a -> g/b -> g/a` puts the same two nodes back on the frontier forever.
-/// The other cycle fixtures read through the opt-in, which emits a property
-/// path and never reaches the walk, so this one signs every link and reads with
-/// the default. `guarded_reach` is synchronous and would never yield to a tokio
-/// timeout, so the queries run on their own thread and the test waits for them
-/// with a deadline.
-///
-/// Killing mutation: queue every reached node (`if true` for
-/// `if discovered.insert(..)`). The walk then never returns and the deadline
-/// fails the test.
+/// A walk over a cycle stops, and reads what the unadmitted handle reads. The queries run on their own
+/// thread and the test waits for them with a deadline, so a walk that never returns fails.
 #[test]
 fn selection_a_guarded_walk_over_a_signed_cycle_terminates() {
     let store = SparqlStore::new(None).unwrap();
@@ -164,10 +158,10 @@ fn selection_a_guarded_walk_over_a_signed_cycle_terminates() {
             let mut out = Vec::new();
             for q in queries {
                 let default = run(&store, q.clone()).await;
-                let opted = run(&store, opted_in(q.clone())).await;
+                let all = run(&store.with_unadmitted(), q.clone()).await;
                 out.push((
                     json!({ "q": q, "instances": default.instances, "total": default.total_count }),
-                    json!({ "q": q, "instances": opted.instances, "total": opted.total_count }),
+                    json!({ "q": q, "instances": all.instances, "total": all.total_count }),
                 ));
             }
             out
@@ -178,8 +172,11 @@ fn selection_a_guarded_walk_over_a_signed_cycle_terminates() {
         .recv_timeout(std::time::Duration::from_secs(60))
         .expect("the guarded walk over a signed cycle did not terminate within 60 s");
 
-    for (default, opted) in &answers {
-        assert_eq!(default, opted, "the default reads what the opt-in reads");
+    for (default, all) in &answers {
+        assert_eq!(
+            default, all,
+            "the default reads what the unadmitted handle reads"
+        );
     }
     let ids = |v: &Value| -> Vec<String> {
         let mut ids: Vec<String> = v["instances"]
@@ -203,12 +200,9 @@ fn selection_a_guarded_walk_over_a_signed_cycle_terminates() {
     }
 }
 
-/// The cost of the guard on selection. `test_perf_large_dataset_paginated_query`
-/// reads through the opt-in, because its fixtures do not verify, so it never
-/// runs the guard. This is its query over signed links: 3 channels of 1000
-/// messages, one channel's page of 50 by timestamp, a `where` on the channel
-/// and a count. Timed with the default (every selection triple guarded) and
-/// with `includeUnverified` (the pre-#1120 selection SPARQL), on one store.
+/// The cost of selection over signed links: 3 channels of 1000 messages, one channel's page of
+/// 50 by timestamp, a `where` on the channel and a count. Timed with the default dataset (the
+/// admitted links) and with the unadmitted links in it too, on one store.
 #[tokio::test]
 async fn test_perf_guarded_selection_paginated_query() {
     let store = SparqlStore::new(None).unwrap();
@@ -242,14 +236,15 @@ async fn test_perf_guarded_selection_paginated_query() {
     let mut by_name = by_time.clone();
     by_name["order"] = json!({ "name": "ASC" });
     let mut timings = Vec::new();
-    for q in [
-        by_time.clone(),
-        opted_in(by_time),
-        by_name.clone(),
-        opted_in(by_name),
+    let all = store.with_unadmitted();
+    for (dataset, q) in [
+        (&store, by_time.clone()),
+        (&all, by_time),
+        (&store, by_name.clone()),
+        (&all, by_name),
     ] {
         let start = web_time::Instant::now();
-        let got = run(&store, q.clone()).await;
+        let got = run(dataset, q.clone()).await;
         let elapsed = start.elapsed();
         assert_eq!(got.instances.len(), 50, "{q}");
         assert_eq!(got.total_count.unwrap(), 1000, "{q}");
@@ -257,123 +252,9 @@ async fn test_perf_guarded_selection_paginated_query() {
     }
     eprintln!(
         "guarded selection over 3000 signed instances (1000 matching), page of 50: \
-         by timestamp default {:?} / includeUnverified {:?}, by name default {:?} / includeUnverified {:?}",
+         by timestamp default {:?} / unadmitted {:?}, by name default {:?} / unadmitted {:?}",
         timings[0], timings[1], timings[2], timings[3]
     );
     assert!(timings[0].as_secs() < 5, "{:?}", timings[0]);
     assert!(timings[2].as_secs() < 5, "{:?}", timings[2]);
-}
-
-/// The guard hydration reads use (`LinkGuard::exists`) binds the reifier before
-/// it checks it. Its checks used to sit beside the `rdf:reifies` pattern in one
-/// `FILTER EXISTS`, which Oxigraph evaluated as a Cartesian product with every
-/// valid reifier: 1.8 s here for 3000 rows over 9000 signed links, and a full
-/// scan per hydrated relation on staging's 76k-link neighbourhood. Nested, it
-/// is a lookup per row. Same rows as the join form either way.
-///
-/// Holds a time budget, so it runs in the nightly; the rows are checked on PRs by
-/// `exists_guard_drops_a_forged_link_and_keeps_the_join_rows`.
-#[tokio::test]
-async fn test_perf_exists_guard_binds_the_reifier() {
-    let store = SparqlStore::new(None).unwrap();
-    let admin = TestSigner::generate();
-    for i in 0..3000u32 {
-        let msg = format!("sg://m-{i}");
-        let second = (i % 50) + 1;
-        add(
-            &store,
-            [
-                signed(&admin, &msg, "ad4m://type", "sg://Grant", second),
-                signed(&admin, &msg, "sg://member", "sg://channel", second),
-                signed(
-                    &admin,
-                    &msg,
-                    "sg://name",
-                    &format!("literal:string:m{i}"),
-                    second,
-                ),
-            ],
-        );
-    }
-    // One forged link: the guard must still drop it.
-    add(
-        &store,
-        [forged(
-            &admin,
-            "sg://forged",
-            "sg://member",
-            "sg://channel",
-            1,
-        )],
-    );
-    let start = web_time::Instant::now();
-    let got = member_rows(&store, &exists_guarded_members());
-    let elapsed = start.elapsed();
-    eprintln!("exists guard over 3000 rows, 9001 signed links: {elapsed:?}");
-    assert_eq!(got.len(), 3000, "the forged link is dropped");
-    assert_eq!(got, member_rows(&store, JOINED_MEMBERS));
-    assert!(elapsed.as_millis() < 1000, "{elapsed:?}");
-}
-
-/// The `sg://member` subjects whose link passes `LinkGuard::exists`.
-fn exists_guarded_members() -> String {
-    let guard = verified_link_exists("?s", "sg://member", "?o", None, None);
-    format!("SELECT ?s WHERE {{ ?s <sg://member> ?o .{guard} }}")
-}
-
-/// The same subjects by the join form: a valid reifier of the link.
-const JOINED_MEMBERS: &str = "SELECT DISTINCT ?s WHERE { ?s <sg://member> ?o . \
-     ?_r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s <sg://member> ?o )>> . \
-     ?_r <ad4m://ontology/proofValid> true . }";
-
-/// The rows `query` gives on `store`, sorted.
-fn member_rows(store: &SparqlStore, query: &str) -> Vec<String> {
-    let mut rows: Vec<String> = serde_json::from_str::<Vec<Value>>(
-        &store
-            .query_arbitrary(&crate::perspectives::sparql_store::EvalStop::none(), query)
-            .unwrap(),
-    )
-    .unwrap()
-    .iter()
-    .map(|r| r.to_string())
-    .collect();
-    rows.sort();
-    rows
-}
-
-/// The nested guard of `test_perf_exists_guard_binds_the_reifier`, with no time budget:
-/// it drops a forged link, and its rows are the join form's.
-#[tokio::test]
-async fn exists_guard_drops_a_forged_link_and_keeps_the_join_rows() {
-    let store = SparqlStore::new(None).unwrap();
-    let admin = TestSigner::generate();
-    for i in 0..3u32 {
-        add(
-            &store,
-            [signed(
-                &admin,
-                &format!("sg://m-{i}"),
-                "sg://member",
-                "sg://channel",
-                i + 1,
-            )],
-        );
-    }
-    add(
-        &store,
-        [forged(
-            &admin,
-            "sg://forged",
-            "sg://member",
-            "sg://channel",
-            1,
-        )],
-    );
-    let got = member_rows(&store, &exists_guarded_members());
-    assert_eq!(got.len(), 3, "the forged link is dropped: {got:?}");
-    assert!(
-        !got.iter().any(|row| row.contains("sg://forged")),
-        "{got:?}"
-    );
-    assert_eq!(got, member_rows(&store, JOINED_MEMBERS));
 }

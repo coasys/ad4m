@@ -294,14 +294,7 @@ fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput, bool, Valu
             q["linkStatus"] = json!("shared");
             eligible = false;
         }
-        1 => {
-            q["includeUnverified"] = json!(true);
-            eligible = false;
-        }
-        2 => {
-            q["includeUnverified"] = json!(false);
-        }
-        3 => {
+        1..=3 => {
             q["where"] = json!({"body": "literal:string:3"});
             eligible = false;
         }
@@ -698,6 +691,25 @@ fn a_stopped_query_fails_on_the_index_path() {
     )
     .expect_err("a stopped query fails");
     assert!(err.to_string().contains("query cancelled"), "{err}");
+}
+
+/// The index lists the members admitted links make, so a read that includes the
+/// links that are not admitted goes to SPARQL.
+#[test]
+fn a_read_that_includes_unadmitted_links_goes_to_sparql() {
+    let world = small_world(3);
+    let page = |store: &SparqlStore| {
+        index_page(
+            &EvalStop::none(),
+            store,
+            &world.shape,
+            &query(json!({})),
+            &newest_first(0, 2),
+        )
+        .unwrap()
+    };
+    assert!(page(&world.indexed).is_some(), "the index answers");
+    assert_eq!(page(&world.indexed.with_unadmitted()), None);
 }
 
 /// The `Message` shape with another flag's initial value.

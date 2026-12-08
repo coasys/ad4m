@@ -17,7 +17,7 @@ The executor answers four kinds of read over one perspective's Oxigraph store. *
 
 | RPC method | Engine | Code |
 |---|---|---|
-| `perspective.queryLinks` | link pattern on the store | `PerspectiveInstance::get_links_shown` → `SparqlStore` |
+| `perspective.queryLinks` | link pattern on the store | `PerspectiveInstance::get_links` → `SparqlStore` |
 | `perspective.querySparql` | SPARQL (`engine: "sparql"`) | `sparql_query_cancellable` → `query_arbitrary` |
 | `perspective.modelQuery` | model query | `model_query` → `execute_model_query` |
 | `perspective.subjectClassesOf` | type index | `indexed_subject_classes_of` |
@@ -25,8 +25,7 @@ The executor answers four kinds of read over one perspective's Oxigraph store. *
 
 Every method checks the perspective query capability and owner access first (see [Capabilities](../../agents/access/capabilities.md) and [Access checks](../../agents/access/checks.md)).
 
-The reads are layered by [link verdict](../links/verdicts.md). A model query reads only `valid` links (`proof_valid_filter` in [sparql_builder.rs](../../../rust-executor/src/perspectives/model_query/sparql_builder.rs)), unless the query sets `includeUnverified`.
-`perspective.queryLinks` and `perspective.snapshot` leave out `invalid` links (`get_links_shown`); `queryLinks` returns them with `includeUnverified`. SPARQL is the raw read: it returns every link. Each link carries its verdict (`verdict`, or `ad4m://ontology/linkVerdict` in SPARQL).
+Every read runs on a dataset whose default graph holds the admitted links ([link verdict](../links/verdicts.md), [Oxigraph store](../links/oxigraph-store.md)). No method reads the unadmitted links, and no SPARQL query reaches their graph by name. Each link carries its verdict (`verdict`, or `ad4m://ontology/linkVerdict` in SPARQL).
 
 The executor contains a disabled Prolog engine; it is not supported. Queries use SPARQL and model queries.
 

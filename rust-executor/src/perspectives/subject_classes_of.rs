@@ -40,7 +40,6 @@ use anyhow::Error;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-use super::model_query::sparql_builder::LinkGuard;
 use super::model_query::types::{ModelShape, ShapeProperty, ShapeResolver};
 use super::model_query::utils::looks_like_absolute_iri;
 use super::shacl_parser::{class_name_of, ABSTRACT_PREDICATE};
@@ -54,23 +53,16 @@ use super::sparql_store::{EvalStop, SparqlStore};
 /// `<namespace://ClassName> http://www.w3.org/1999/02/22-rdf-syntax-ns#type <ad4m://SubjectClass>`, so the class
 /// names are the local parts of those subjects.
 ///
-/// The registration triple joins a *counting* reifier, as every schema read
-/// does: a link whose stored verdict does not count registers no class.
+/// The registration triple is read from the default graph, which holds admitted
+/// links only, as every schema read does: a link whose stored verdict does not
+/// count registers no class.
 pub fn all_subject_class_names(stop: &EvalStop, store: &SparqlStore) -> Result<Vec<String>, Error> {
-    let query = format!(
-        r#"
-        SELECT ?targetClass WHERE {{
-            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .{type_guard}
-        }}
-    "#,
-        type_guard = LinkGuard::default().join(
-            "?_ga_type",
-            "?targetClass",
-            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
-            "<ad4m://SubjectClass>"
-        ),
-    );
-    let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &query)?)?;
+    let query = r#"
+        SELECT ?targetClass WHERE {
+            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .
+        }
+    "#;
+    let rows: Vec<Value> = serde_json::from_str(&store.query(stop, query)?)?;
 
     let mut names: Vec<String> = rows
         .iter()
@@ -89,44 +81,24 @@ pub fn all_subject_class_names(stop: &EvalStop, store: &SparqlStore) -> Result<V
 /// sorted. Two classes may share a name (`a://Task`, `b://Task`); each is its
 /// own class here.
 ///
-/// Every triple joins a counting reifier, inside the `MINUS` too (the
+/// Every triple is read from the default graph, inside the `MINUS` too (the
 /// abstract index's rule): a marker that does not count makes no class
 /// abstract, and a shape link that does not count marries the class to no
 /// marked shape — neither one hides it from this list.
-///
-/// `MINUS`, not `FILTER NOT EXISTS`: the two agree here (the group shares
-/// `?targetClass` with the outer pattern), but Oxigraph evaluates a reifier
-/// join inside `NOT EXISTS` per class by scanning every reifier in the store
-/// — a second per call in a perspective of a few thousand links, against
-/// tens of milliseconds for `MINUS`.
 pub fn concrete_subject_classes(
     stop: &EvalStop,
     store: &SparqlStore,
 ) -> Result<Vec<String>, Error> {
-    let guard = LinkGuard::default();
     let query = format!(
         r#"
         SELECT ?targetClass WHERE {{
-            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .{type_guard}
+            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .
             MINUS {{
-                ?targetClass <ad4m://shape> ?shape .{shape_guard}
-                ?shape <{ABSTRACT_PREDICATE}> ?marker .{marker_guard}
+                ?targetClass <ad4m://shape> ?shape .
+                ?shape <{ABSTRACT_PREDICATE}> ?marker .
             }}
         }}
-    "#,
-        type_guard = guard.join(
-            "?_gc_type",
-            "?targetClass",
-            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
-            "<ad4m://SubjectClass>"
-        ),
-        shape_guard = guard.join("?_gc_shape", "?targetClass", "<ad4m://shape>", "?shape"),
-        marker_guard = guard.join(
-            "?_gc_marker",
-            "?shape",
-            &format!("<{ABSTRACT_PREDICATE}>"),
-            "?marker"
-        ),
+    "#
     );
     let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &query)?)?;
     let mut classes: Vec<String> = rows
@@ -528,16 +500,13 @@ fn fetch(
         .collect::<Vec<_>>()
         .join(" ");
 
-    let guard = LinkGuard::default();
     let query = if with_object {
         format!(
-            "SELECT DISTINCT ?s ?p ?o WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?o .{guard} }}",
-            guard = guard.join("?_r", "?s", "?p", "?o")
+            "SELECT DISTINCT ?s ?p ?o WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?o . }}"
         )
     } else {
         format!(
-            "SELECT DISTINCT ?s ?p WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?_o .{guard} }}",
-            guard = guard.join("?_r", "?s", "?p", "?_o")
+            "SELECT DISTINCT ?s ?p WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?_o . }}"
         )
     };
 

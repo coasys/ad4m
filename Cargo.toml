@@ -27,6 +27,14 @@ exclude = [
     "ad4m-ldk/rust",
 ]
 
+# The coasys/oxigraph fork (Oxigraph 0.5.13 plus `aux-kv` and a spareval cancel
+# token with a deadline). One tag for every member, so the workspace links one
+# oxigraph, spargebra and spareval.
+[workspace.dependencies]
+oxigraph = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2", default-features = false }
+spargebra = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2" }
+spareval = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2" }
+
 [patch.crates-io]
 # coasys/lair 0.9.0-coasys-rusqlite-0.40 fork: upstream lair 0.9.0 with
 # rusqlite bumped from ^0.37 to ^0.40. Needed because upstream lair 0.9.0's

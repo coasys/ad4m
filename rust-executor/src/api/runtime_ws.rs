@@ -179,16 +179,13 @@ async fn export_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             // perspectives: the rule `Guard::Owns` applies (a "db" export names none).
             let perspective =
                 super::perspectives_ws::get_perspective_with_access(uuid, &ctx).await?;
+            // The export is the caller's backup of the perspective: their own `Local`
+            // links go with it, and the links that wait for a check or failed one,
+            // each with its verdict.
             let links = perspective
-                .get_links(&crate::types::LinkQuery {
-                    source: None,
-                    target: None,
-                    predicate: None,
-                    from_date: None,
-                    until_date: None,
-                    limit: None,
-                    include_unverified: None,
-                })
+                .for_caller(&ctx.acts_as())
+                .with_unadmitted()
+                .get_links(&crate::types::LinkQuery::default())
                 .await
                 .map_err(|e| WsRpcError::internal(e.to_string()))?;
             let snapshot = crate::types::domain::Perspective { links };
