@@ -25,7 +25,7 @@ export interface IceServerSettingLike {
 
 /** What a probe of one URL answered. */
 export interface IceProbeOutcome {
-    /** The endpoint probed. */
+    /** The endpoint probed, as {@link safeIceEndpoint} renders it — never the raw URL. */
     url: string;
     /** `'turn'` for `turn:`/`turns:` (probed with `iceTransportPolicy: "relay"`), `'stun'` otherwise. */
     kind: "turn" | "stun";
@@ -47,6 +47,22 @@ export type PeerConnectionFactory = (config: RTCConfiguration) => RTCPeerConnect
 const SECRET_NOTE =
     "credential minted per call by the executor — this probe ran without one; " +
     "an authentication failure here does not mean calls would fail";
+
+/**
+ * An ICE URL reduced to what is safe to show or log: its scheme, host and
+ * port. Userinfo (`turn:user:pass@host`), the query (`?transport=…`, or a
+ * token someone pasted there) and anything else are dropped; a URL that does
+ * not parse is reported as such, never echoed.
+ */
+export function safeIceEndpoint(url: unknown): string {
+    if (typeof url !== "string") return "(not a URL)";
+    const match = /^(stuns?|turns?):(?:\/\/)?(?:[^@/?#]*@)?([^?#/]*)/i.exec(url.trim());
+    if (!match) return "(unrecognised ICE URL)";
+    const hostPort = match[2];
+    // Hostnames, IPv4, bracketed IPv6, and a port — nothing else gets through.
+    if (!/^(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(:\d{1,5})?$/i.test(hostPort)) return `${match[1].toLowerCase()}:(unparsable host)`;
+    return `${match[1].toLowerCase()}:${hostPort}`;
+}
 
 /** The URLs of an entry, normalized to a list. */
 export function urlsOf(server: unknown): string[] {
@@ -70,11 +86,20 @@ function candidateAddress(candidate: RTCIceCandidate): string {
 }
 
 /** The cause a failure most likely has, from the ICE error's code and text. */
-function errorCause(error: { errorCode?: number; errorText?: string; url?: string }): string {
+/** A server's reason phrase, without anything that looks like a URL or userinfo, and bounded. */
+function safeReason(text: string): string {
+    return text.replace(/\S*[:@/?=]\S*/g, "…").replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
+export function errorCause(error: { errorCode?: number; errorText?: string; url?: string }): string {
     const code = error.errorCode ?? 0;
-    const text = (error.errorText ?? "").trim();
+    const text = safeReason(error.errorText ?? "");
     if (code === 401 || code === 403)
         return `${code} — the server rejected the credential (wrong or expired)`;
+    if (code === 701)
+        return "701 — the STUN/TURN server could not be reached from this browser: check the host name " +
+            "resolves, the port is right, and no firewall blocks it (TURN over UDP is often blocked — " +
+            "try a turn:…?transport=tcp or turns: endpoint)";
     if (code >= 700 && code < 800)
         return `${code} — the server refused the allocation${text ? `: ${text}` : ""}`;
     if (code) return `${code}${text ? ` — ${text}` : ""}`;
@@ -93,6 +118,7 @@ export async function probeIceUrl(
     createPC: PeerConnectionFactory = (config) => new RTCPeerConnection(config),
 ): Promise<IceProbeOutcome> {
     const kind = probeKind(url);
+    const endpoint = safeIceEndpoint(url);
     // A `secret` entry means the executor mints the credential per call — the
     // fixed `credential` beside it is not what calls would use.
     const note = kind === "turn" && server.secret ? SECRET_NOTE : undefined;
@@ -104,7 +130,8 @@ export async function probeIceUrl(
     try {
         pc = createPC({ iceServers: [iceServer], iceTransportPolicy: kind === "turn" ? "relay" : "all" });
     } catch (error) {
-        return { url, kind, note, result: "error", detail: String(error) };
+        // The constructor's message can quote the URL or credential back: not shown.
+        return { url: endpoint, kind, note, result: "error", detail: "the browser rejected this ICE server entry (malformed URL or credential)" };
     }
     try {
         return await new Promise<IceProbeOutcome>((resolve) => {
@@ -113,7 +140,7 @@ export async function probeIceUrl(
             const finish = (outcome: Omit<IceProbeOutcome, "url" | "kind" | "note">) => {
                 if (settled) return;
                 settled = true;
-                resolve({ url, kind, note, ...outcome });
+                resolve({ url: endpoint, kind, note, ...outcome });
             };
             // A data channel is enough to start ICE gathering — no media needed.
             pc.createDataChannel("probe");
@@ -150,7 +177,7 @@ export async function probeIceUrl(
             }, deadlineMs);
             void pc.createOffer()
                 .then((offer) => pc.setLocalDescription(offer))
-                .catch((error) => finish({ result: "error", detail: String(error) }));
+                .catch(() => finish({ result: "error", detail: "starting the ICE gather failed" }));
         });
     } finally {
         try { pc.close(); } catch { /* already closed */ }
@@ -195,15 +222,21 @@ export function maskIceServers(servers: string | unknown[] | null | undefined): 
     if (servers === null || servers === undefined || servers === "") return "";
     let parsed: unknown = servers;
     if (typeof servers === "string") {
-        try { parsed = JSON.parse(servers); } catch { return servers; }
+        // Malformed input may hold a credential: say why it is not shown, never echo it.
+        try { parsed = JSON.parse(servers); } catch { return "(not shown: the setting is not valid JSON)"; }
     }
-    if (!Array.isArray(parsed)) return JSON.stringify(parsed, null, 2);
+    if (!Array.isArray(parsed)) return "(not shown: the setting is not a JSON array)";
     if (!parsed.length) return "";
     const masked = parsed.map((entry) => {
-        if (typeof entry !== "object" || entry === null) return entry;
-        const copy = { ...(entry as Record<string, unknown>) };
-        if (typeof copy.credential === "string" && copy.credential) copy.credential = MASK;
-        if (typeof copy.secret === "string" && copy.secret) copy.secret = MASK;
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return "(not an ICE server entry)";
+        const source = entry as Record<string, unknown>;
+        const copy: Record<string, unknown> = {};
+        // Only known fields, each rendered safely: URLs as endpoints, secrets masked.
+        if (source.urls !== undefined)
+            copy.urls = Array.isArray(source.urls) ? source.urls.map(safeIceEndpoint) : safeIceEndpoint(source.urls);
+        if (source.username !== undefined) copy.username = typeof source.username === "string" ? source.username : MASK;
+        if (source.credential !== undefined && source.credential !== "") copy.credential = MASK;
+        if (source.secret !== undefined && source.secret !== "") copy.secret = MASK;
         return copy;
     });
     return JSON.stringify(masked, null, 2);

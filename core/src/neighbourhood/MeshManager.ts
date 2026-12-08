@@ -69,6 +69,7 @@
 
 import type { PerspectiveExpression, PerspectiveUnsignedInput } from "../perspectives/Perspective"
 import type { SfuDataMessage } from "./SfuTypes"
+import { safeIceEndpoint } from "./iceEndpoint"
 
 // ── Protocol ────────────────────────────────────────────────────────
 
@@ -700,7 +701,7 @@ export class MeshManager {
 
     async join(localStream: MediaStream): Promise<void> {
         this.log("joining; ICE servers:", JSON.stringify((this.configuration.iceServers ?? []).map((s) => ({
-            urls: s.urls,
+            urls: (Array.isArray(s.urls) ? s.urls : [s.urls]).map(safeIceEndpoint),
             username: s.username ? "***" : undefined,
             credential: s.credential ? "***" : undefined,
         }))))
@@ -1171,7 +1172,7 @@ export class MeshManager {
             if (slot.pc !== pc) return
             const { url, errorCode, errorText, hostCandidate } =
                 event as RTCPeerConnectionIceErrorEvent & { hostCandidate?: string }
-            this.log(`ICE error ${errorCode}${errorText ? ` ${errorText}` : ""}${url ? ` via ${url}` : ""}${hostCandidate ? ` (${hostCandidate})` : ""}`)
+            this.log(`ICE error ${errorCode}${errorText ? ` ${String(errorText).replace(/\S*[:@/?=]\S*/g, "…").slice(0, 80)}` : ""}${url ? ` via ${safeIceEndpoint(url)}` : ""}${hostCandidate ? ` (${hostCandidate})` : ""}`)
         }
 
         pc.ontrack = ({ track }) => {

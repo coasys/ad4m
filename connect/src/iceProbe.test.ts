@@ -127,7 +127,7 @@ describe('probeIceUrl', () => {
       throw new ReferenceError('RTCPeerConnection is not defined');
     });
     expect(outcome.result).toBe('error');
-    expect(outcome.detail).toContain('RTCPeerConnection');
+    expect(outcome.detail).toMatch(/rejected this ICE server entry/);
   });
 });
 
@@ -157,10 +157,56 @@ describe('maskIceServers', () => {
     expect(masked[1]).toEqual({ urls: ['stun:b'] });
   });
 
-  it('shows nothing for no or an empty list, and passes broken JSON through', () => {
+  it('shows nothing for no or an empty list, and names broken JSON without echoing it', () => {
     expect(maskIceServers('')).toBe('');
     expect(maskIceServers(null)).toBe('');
     expect(maskIceServers('[]')).toBe('');
-    expect(maskIceServers('not json')).toBe('not json');
+    expect(maskIceServers('not json')).toMatch(/not valid JSON/);
+  });
+});
+
+describe('diagnostics never expose secrets', () => {
+  const USER = 'SENTINEL_USERINFO_pw';
+  const QUERY = 'SENTINEL_QUERY_token';
+  const BAD = 'SENTINEL_MALFORMED_cred';
+
+  it('renders endpoints as scheme, host and port only', async () => {
+    const { safeIceEndpoint } = await import('./iceProbe');
+    expect(safeIceEndpoint(`turn:alice:${USER}@relay.example.org:3478?transport=udp&t=${QUERY}`)).toBe('turn:relay.example.org:3478');
+    expect(safeIceEndpoint('stun:[2001:db8::1]:19302')).toBe('stun:[2001:db8::1]:19302');
+    expect(safeIceEndpoint(`https://x/${QUERY}`)).toBe('(unrecognised ICE URL)');
+  });
+
+  it('masks userinfo and query in the effective-servers view', () => {
+    const out = maskIceServers([{ urls: [`turns:bob:${USER}@relay.example.org:443?key=${QUERY}`], username: 'bob', credential: 'c', secret: { nested: QUERY } }]);
+    expect(out).not.toContain(USER);
+    expect(out).not.toContain(QUERY);
+    expect(out).toContain('turns:relay.example.org:443');
+  });
+
+  it('reports malformed JSON as a reason, not the raw text', () => {
+    const out = maskIceServers(`[{"urls": "turn:x", "credential": "${BAD}"`);
+    expect(out).not.toContain(BAD);
+    expect(out).toMatch(/not valid JSON/);
+  });
+
+  it('probe outcomes carry the safe endpoint and no constructor text', async () => {
+    const throwing = () => { throw new Error(`bad url turn:u:${USER}@h?${QUERY}`); };
+    const [outcome] = await probeIceServers([{ urls: `turn:u:${USER}@h.example:3478?x=${QUERY}` }], 50, throwing as never);
+    expect(JSON.stringify(outcome)).not.toContain(USER);
+    expect(JSON.stringify(outcome)).not.toContain(QUERY);
+    expect(outcome.url).toBe('turn:h.example:3478');
+  });
+});
+
+describe('ICE error 701', () => {
+  it('gives reachability guidance, not an allocation refusal', async () => {
+    const { errorCause } = await import('./iceProbe');
+    const cause = errorCause({ errorCode: 701, errorText: 'STUN host lookup received error.' });
+    expect(cause).toMatch(/could not be reached/);
+    expect(cause).toMatch(/firewall/);
+    expect(cause).toMatch(/UDP/);
+    expect(cause).not.toMatch(/refused the allocation/);
+    expect(errorCause({ errorCode: 401 })).toMatch(/rejected the credential/);
   });
 });
