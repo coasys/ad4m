@@ -420,6 +420,75 @@ describe("mesh path", () => {
         jest.useRealTimers()
     })
 
+    describe("a presence retry pending when the call is left", () => {
+        // The join's announce fails, so the first roster poll retries it; the
+        // test holds the retry's read or write open while the call is left.
+        function retrySession() {
+            const setOnlineStatus = jest.fn()
+                .mockRejectedValueOnce(new Error("has no link language installed"))
+                .mockResolvedValue(true)
+            const ownOnlineStatus = jest.fn().mockResolvedValue({ data: { links: [] } })
+            const session = createSession(baseConfig({
+                topology: "mesh",
+                channel: fakeChannel(),
+                setOnlineStatus,
+                ownOnlineStatus,
+                onlineAgents: jest.fn().mockResolvedValue([]),
+                roomId: "retry-room",
+                agentDid: "did:me",
+            }))
+            return { session, setOnlineStatus, ownOnlineStatus }
+        }
+
+        it("never announces after leave when the retry's read was pending", async () => {
+            const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
+            const { session, setOnlineStatus, ownOnlineStatus } = retrySession()
+            let finishRead: (v: unknown) => void = () => {}
+            // join's announce read, then the poll retry's read is held open.
+            ownOnlineStatus
+                .mockResolvedValueOnce({ data: { links: [] } })
+                .mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve }))
+            await session.join(fakeMediaStream())
+            await new Promise((r) => setTimeout(r, 0))
+            expect(setOnlineStatus).toHaveBeenCalledTimes(1)
+
+            const left = session.leave()
+            finishRead({ data: { links: [] } })
+            await left
+            await new Promise((r) => setTimeout(r, 20))
+
+            // Only the failed join announce: no announce (and nothing to withdraw) after leave.
+            expect(setOnlineStatus).toHaveBeenCalledTimes(1)
+            expect(session.getState()).toBe("idle")
+            consoleWarn.mockRestore()
+        })
+
+        it("withdraws a retry write that was already issued when leave began", async () => {
+            const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
+            const { session, setOnlineStatus } = retrySession()
+            let finishWrite: (v: boolean) => void = () => {}
+            setOnlineStatus.mockReset()
+            setOnlineStatus
+                .mockRejectedValueOnce(new Error("has no link language installed"))
+                .mockImplementationOnce(() => new Promise<boolean>((resolve) => { finishWrite = resolve }))
+                .mockResolvedValue(true)
+            await session.join(fakeMediaStream())
+            await new Promise((r) => setTimeout(r, 0))
+            expect(setOnlineStatus).toHaveBeenCalledTimes(2)
+
+            const left = session.leave()
+            finishWrite(true)
+            await left
+            await new Promise((r) => setTimeout(r, 20))
+
+            // The withdraw ran after the in-flight write landed, and it is the last write.
+            expect(setOnlineStatus).toHaveBeenCalledTimes(3)
+            const last = setOnlineStatus.mock.calls[2][0] as { links: { predicate?: string }[] }
+            expect(last.links.some((l) => l.predicate === "ad4m://session/in-call")).toBe(false)
+            consoleWarn.mockRestore()
+        })
+    })
+
     it("starts roster polling on join and stops on leave", async () => {
         jest.useFakeTimers()
 

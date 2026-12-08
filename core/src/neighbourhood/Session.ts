@@ -310,6 +310,13 @@ export function createSession(config: SessionImplConfig): Session {
     let repairing: Promise<unknown> | null = null
     /** When the last repair started: a failed one is tried again only after {@link PRESENCE_STALE_MS}. */
     let repairedAt = -Infinity
+    /**
+     * Bumped whenever this session stops owning its presence (leave, replace,
+     * destroy): an announce started under an older epoch never issues its write.
+     */
+    let presenceEpoch = 0
+    /** An announce in flight: a withdraw waits for it, so a write it already issued cannot land after the withdraw. */
+    let announcing: Promise<void> | null = null
 
     /**
      * Whether `peer`, carrying the marker, has not beaten for {@link PRESENCE_STALE_MS}.
@@ -357,18 +364,31 @@ export function createSession(config: SessionImplConfig): Session {
      * Add this call's presence link and marker to the agent's online status.
      * Other agents' roster polls pick it up.
      */
-    async function announceCallPresence(): Promise<void> {
-        if (!setOnlineStatus) return
-        try {
-            statusBeforeCall = await ownLinksWithoutCall().catch((err) => {
-                console.warn("session: reading own status failed:", err)
-                return []
-            })
-            await setOnlineStatus({ links: [...statusBeforeCall, ...callLinks()] })
-            announced = true
-        } catch (err) {
-            console.warn("session: call-presence announcement failed:", err)
-        }
+    async function announceCallPresence(owner: MeshManager): Promise<void> {
+        if (!setOnlineStatus || announcing) return
+        const epoch = presenceEpoch
+        // Still the owner: same epoch (no leave/replace since) and same mesh.
+        const owns = () => epoch === presenceEpoch && meshManager === owner && replacedMesh !== owner
+        const run = (async () => {
+            try {
+                const before = await ownLinksWithoutCall().catch((err) => {
+                    console.warn("session: reading own status failed:", err)
+                    return [] as StatusLink[]
+                })
+                // Left or replaced while reading: never write for a call this session no longer owns.
+                if (!owns()) return
+                statusBeforeCall = before
+                await setOnlineStatus({ links: [...before, ...callLinks()] })
+                // A write issued before a leave still landed: mark it so the
+                // withdraw (which awaits this) takes it out. Not after a replace:
+                // the link is the replacement's now.
+                if (replacedMesh !== owner) announced = true
+            } catch (err) {
+                console.warn("session: call-presence announcement failed:", err)
+            }
+        })()
+        announcing = run
+        try { await run } finally { if (announcing === run) announcing = null }
     }
 
     /**
@@ -397,7 +417,10 @@ export function createSession(config: SessionImplConfig): Session {
 
     /** Take this call's presence link and marker out of the agent's status again. */
     async function withdrawCallPresence(): Promise<void> {
-        if (!setOnlineStatus || !announced) return
+        if (!setOnlineStatus) return
+        presenceEpoch++
+        if (announcing) await announcing
+        if (!announced) return
         announced = false
         if (repairing) await repairing
         try {
@@ -438,7 +461,7 @@ export function createSession(config: SessionImplConfig): Session {
             // state): while it stands unannounced the roster never lists this
             // device, and `repairOwnStatus` does not run for it. The poll
             // retries it — one write per interval while it is missing.
-            if (!announced && meshManager === mesh) await announceCallPresence()
+            if (!announced && meshManager === mesh) await announceCallPresence(mesh)
             const agents = await onlineAgents()
             const own = ownOnlineStatus ? await ownOnlineStatus() : null
             // The session left while the poll was in flight.
@@ -551,6 +574,7 @@ export function createSession(config: SessionImplConfig): Session {
             if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
             meshManager = null
             announced = false
+            presenceEpoch++
             void mesh.leave()
             // Idle before listeners hear it: one may join again at once.
             setState("idle")
@@ -658,7 +682,7 @@ export function createSession(config: SessionImplConfig): Session {
                 // Announce this agent's presence in the call, then
                 // start polling so the mesh reconciles connections
                 // against whoever else the roster contains.
-                await announceCallPresence()
+                await announceCallPresence(mesh)
                 // Replaced while announcing, destroyed or not: the link stays,
                 // for the tab that took over.
                 if (replacedMesh === mesh) {
