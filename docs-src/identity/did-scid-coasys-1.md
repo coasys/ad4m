@@ -1232,8 +1232,11 @@ current master key:
   once finds its entry to mark; that write too never replaces an entry that says `true`. A push
   that fails after a rotation marks the device `false`, unless its entry says it holds that
   master or a later one.
-- *Removes the master key from a device* only while another copy of the current master key
-  remains in another vault: another device valid at the head that the log lets keep it, listed
+- *Removes the master key from a device* only while the record lists another copy of the
+  current master key in another vault, signed earlier by that device and the master key. This
+  does not prove that the copy still exists: a lost or wiped device counts until it writes again
+  or is revoked, and a rolled-back store can show a removed copy; the recovery words remain the
+  way back. A listed copy is another device valid at the head that the log lets keep it, listed
   `holdsMaster: true` with `masterIndex` equal to the index of the log's current master and a
   `vault` that is not this device's vault, and its own `holderFact` saying the same, that `vault`
   included. An entry
