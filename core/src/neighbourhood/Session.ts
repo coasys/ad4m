@@ -433,6 +433,12 @@ export function createSession(config: SessionImplConfig): Session {
         if (!mesh || !onlineAgents || polling) return
         polling = true
         try {
+            // The announce at join can lose a transient failure (on the web
+            // executor the link language keeps attaching past the SYNCED
+            // state): while it stands unannounced the roster never lists this
+            // device, and `repairOwnStatus` does not run for it. The poll
+            // retries it — one write per interval while it is missing.
+            if (!announced && meshManager === mesh) await announceCallPresence()
             const agents = await onlineAgents()
             const own = ownOnlineStatus ? await ownOnlineStatus() : null
             // The session left while the poll was in flight.
