@@ -33,6 +33,7 @@ const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const { startTab } = await import(path.join(root, 'web-executor/js/multitab.ts'));
 const { WorkerHost } = await import(path.join(root, 'web-executor/js/WorkerSocket.ts'));
+const { plannedStop } = await import(path.join(root, 'web-executor/js/stop.ts'));
 
 let origin = 0;
 /** A fresh lock + channel name per case, as if each case were its own origin. */
@@ -310,6 +311,138 @@ test('an early op called right after startTab, before the lock grant, is answere
   const flush = await within(500, flushed, 'files.flush from before the lock grant');
   if (flush.call !== 'files.flush') fail(`files.flush answered ${JSON.stringify(flush)}`);
   a.close();
+});
+
+/** A booting fake Worker: early ops answer at once, the rest run (counted) once `storage` resolves, unless terminated. */
+function gatedWorker(storage) {
+  const executed = [];
+  const replies = [];
+  let terminated = false;
+  let host;
+  host = new WorkerHost((message) => queueMicrotask(() => {
+    if (terminated) return;
+    if (message.op === 'send') {
+      storage.then(() => { if (!terminated) executed.push(`frame:${message.text}`); });
+      return;
+    }
+    if (message.op !== 'call') return;
+    const run = () => {
+      if (terminated) return;
+      executed.push(message.call);
+      replies.push(message.id);
+      host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call } });
+    };
+    if (['agent.peek', 'executor.status', 'log.tail'].includes(message.call)) run();
+    else storage.then(run);
+  }));
+  const abort = () => { terminated = true; host.died('aborted'); };
+  return { host, abort, executed, replies, get terminated() { return terminated; } };
+}
+
+test('a mutation queued before the lock grant runs once on promotion, with one reply', async () => {
+  const n = names();
+  let finish;
+  const storage = new Promise((resolve) => { finish = resolve; });
+  let w;
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    w = gatedWorker(storage);
+    attach(w.host, w.abort);
+    await storage;
+    return { host: w.host, stop: () => w.host.shutDown() };
+  } });
+  // No tick: queued on the relay before the grant, then moved to the booting Worker.
+  let settled = 0;
+  const loaded = a.call('language.load', { address: 'x' }).then((r) => { settled++; return r; });
+  await tick(30);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  const reply = await within(500, loaded, 'language.load reply');
+  await tick(30);
+  if (reply.call !== 'language.load') fail(`language.load answered ${JSON.stringify(reply)}`);
+  const runs = w.executed.filter((c) => c === 'language.load').length;
+  if (runs !== 1) fail(`language.load executed ${runs} times, want 1`);
+  if (w.replies.length !== w.executed.length) fail(`${w.replies.length} replies for ${w.executed.length} ops`);
+  if (settled !== 1) fail(`settled ${settled} times`);
+  a.close();
+});
+
+test('close during an attached boot fences it: nothing runs after close, the lock waits for the stop', async () => {
+  const n = names();
+  let finish;
+  const storage = new Promise((resolve) => { finish = resolve; });
+  let w;
+  let stopped = false;
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    w = gatedWorker(storage);
+    attach(w.host, w.abort);
+    await storage;
+    return { host: w.host, stop: () => { stopped = true; w.host.shutDown(); } };
+  } });
+  const early = a.call('language.load', { address: 'early' }).then(() => 'ok', (e) => e.message);
+  await tick(30);
+  if (!w) fail('no boot');
+  const late = a.call('perspective.add', {}).then(() => 'ok', (e) => e.message);
+  const socket = new a.WorkerSocket('ws://x');
+  const closed = closeOf(socket);
+  await within(500, new Promise((resolve) => socket.addEventListener('open', resolve)), 'socket open on the booting Worker');
+  socket.send('frame-before-close');
+  await tick(10);
+  a.close();
+  a.leading.catch(() => {});
+  if (!w.terminated) fail('close did not abort the attached boot');
+  const results = await within(500, Promise.all([early, late]), 'queued ops settled at close');
+  if (results.some((r) => r === 'ok')) fail(`ops answered after close: ${results}`);
+  await within(500, closed, 'socket closed at close');
+  const c = probe(n);
+  await tick(30);
+  if (c.led) fail('another tab led before the closed tab\'s boot settled');
+  finish();
+  await tick(50);
+  if (w.executed.length) fail(`executed after close: ${w.executed}`);
+  await within(2000, c.tab.leading, 'probe leading after the boot settled');
+  c.tab.close();
+});
+
+test('close while only the build probe is out: the ready Worker flushes, then closes, then terminates; the lock waits', async () => {
+  const n = names();
+  const events = [];
+  const pending = [];
+  const persisted = [];
+  let host;
+  host = new WorkerHost((message) => queueMicrotask(() => {
+    if (events.includes('terminate')) return;
+    if (message.op === 'boot') { host.receive({ op: 'ready' }); return; }
+    if (message.op !== 'call') return;
+    events.push(message.call);
+    const reply = (result) => host.receive({ op: 'reply', id: message.id, ok: true, result });
+    switch (message.call) {
+      case 'executor.status': return; // never answers: the probe stays out (no storage gate)
+      case 'perspective.add': pending.push('p1'); return reply({ ok: true });
+      case 'files.flush': persisted.push(...pending.splice(0)); return reply(null);
+      case 'worker.close': return reply('closed');
+      default: return reply(null);
+    }
+  }));
+  let terminated;
+  const terminatedP = new Promise((resolve) => { terminated = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    attach(host, () => { events.push('abort'); host.died('aborted'); });
+    host.boot();
+    await host.ready;
+    return { host, stop: () => plannedStop(host, () => { events.push('terminate'); terminated(); }) };
+  } });
+  await untilTrue(() => events.includes('executor.status'), 1000, 'build probe sent');
+  // A mutation completes on the ready Worker while the probe is still out.
+  await within(500, a.call('perspective.add', {}), 'mutation reply');
+  const c = probe(n);
+  a.close();
+  a.leading.catch(() => {});
+  await within(1000, terminatedP, 'Worker terminated');
+  const order = events.filter((e) => ['files.flush', 'worker.close', 'terminate', 'abort'].includes(e)).join(',');
+  if (order !== 'files.flush,worker.close,terminate') fail(`stop order ${order}`);
+  if (persisted.join() !== 'p1') fail(`write not persisted before terminate: ${persisted}`);
+  await within(2000, c.tab.leading, 'probe leading after the stop');
+  c.tab.close();
 });
 
 test('a socket opened right after startTab moves to the booting Worker, unclosed, with its frames', async () => {
@@ -920,6 +1053,50 @@ test("the Worker's progress posts reach tab.onProgress from the first one", asyn
   if (JSON.stringify(seen) !== JSON.stringify(['wasm', 'ready'])) fail(`progress ${JSON.stringify(seen)}`);
   if (a.progress?.phase !== 'ready') fail(`tab.progress ${JSON.stringify(a.progress)}`);
   a.close();
+});
+
+// Last: it swaps globals and leaves a pending persist() behind.
+test('close with persist() pending forever: one flush, then the ordinary successor gets the lock', async () => {
+  const log = [];
+  const savedWorker = globalThis.Worker;
+  const savedStorage = Object.getOwnPropertyDescriptor(globalThis.navigator, 'storage');
+  Object.defineProperty(globalThis.navigator, 'storage', {
+    configurable: true,
+    value: { persisted: () => new Promise(() => {}), persist: () => new Promise(() => {}) },
+  });
+  globalThis.Worker = class {
+    #listeners = [];
+    addEventListener(type, fn) { if (type === 'message') this.#listeners.push(fn); }
+    #send(data) { queueMicrotask(() => { for (const fn of this.#listeners) fn({ data }); }); }
+    postMessage(m) {
+      if (m.op === 'boot') return this.#send({ op: 'ready' });
+      if (m.op !== 'call') return;
+      log.push(m.call);
+      if (m.call === 'storage.status') return; // never answers either: the abort must not wait on it
+      this.#send({ op: 'reply', id: m.id, ok: true, result: m.call === 'worker.close' ? { closed: true } : null });
+    }
+    terminate() { log.push('terminate'); }
+  };
+  try {
+    const { startTabExecutor } = await import(path.join(root, 'web-executor/js/browser.ts'));
+    const { executorNames } = await import(path.join(root, 'web-executor/js/identity.ts'));
+    const name = 'persist-pending-test';
+    const a = startTabExecutor({ name });
+    await tick(150); // the Worker is ready; the persist() await is now the only thing pending
+    const names = executorNames(name);
+    const successor = startTab({ lockName: names.lock, channelName: names.channel, startLeader: echoLeader });
+    a.close();
+    a.leading.catch(() => {});
+    await within(2000, successor.leading, 'successor leading while persist() is still pending');
+    const flushes = log.filter((e) => e === 'files.flush').length;
+    if (flushes !== 1) fail(`flush count ${flushes}: ${log}`);
+    if (log.filter((e) => e === 'terminate').length !== 1) fail(`terminate: ${log}`);
+    successor.close();
+  } finally {
+    globalThis.Worker = savedWorker;
+    if (savedStorage) Object.defineProperty(globalThis.navigator, 'storage', savedStorage);
+    else delete globalThis.navigator.storage;
+  }
 });
 
 let failed = 0;
