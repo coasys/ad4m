@@ -24,7 +24,7 @@ Only local link writes (`add_link`, `add_links`, `link_mutations`, `update_link`
 Top-up:
 
 1. Unyt signals from the alliance cell go to `unyt_service::handle_signal`.
-2. That handler credits tracked payments and keeps a process-local queue of ad-hoc payments until processing reaches a definite outcome. The 30 s poll `check_pending_payments` retries that queue and the tracked `payment_requests` rows; queued transactions are deduplicated by proposal or transaction id.
+2. That handler records every Accept/Receipt — tracked or ad-hoc — as a pending settlement row in `unyt_settlements` before any conductor call, and processes it under a per-row claim no other payment waits on. The 30 s poll `check_pending_payments` retries due settlement rows in bounded batches (oldest first, with exponential backoff) and then checks the tracked `payment_requests` rows. Crediting a user, marking the settlement settled and completing a tracked request happen in one database transaction, so a restart or a redelivered signal pays at most once; the row's id — the proposal or transaction id, namespaced by the network the payment arrived on — is the dedup key.
 3. The transaction's counterparty is the payer's wallet address (its agent key). `get_user_by_hot_wallet_address` finds the `users` row with that address; a payment from an unknown address credits nobody.
 
 Network and settlement:
@@ -32,6 +32,7 @@ Network and settlement:
 - **MainNet is the default.** With nothing stored, the alliance DNA v1.0.1 joins MainNet (`JoiningConfig::mainnet()`, the values `GET https://1-0-0-joining.unyt.co/v1/info` publishes). The DNA file is pinned to a sha256 in `build.rs`.
 - **The joining data is persisted config.** Network seed, progenitor and joining-server keys, and the bootstrap, relay and auth URLs come from a joining-service response (`roles.alliance.dna_modifiers` + `network_config`). `set_joining_response` stores them in the `unyt_joining_config` setting. The hApp manifest, the space override and hc-auth `/now` read that config; no network constants remain in code.
 - **Settlement is HF-only.** The unit index comes from `get_global_units_details` for symbol `HF`, cached per network seed (`unyt_hf_unit_index:{seed}`). Proposals write it and settlement reads only it. There is no `HOT` key and no first-value fallback; a missing HF symbol fails loudly.
+- **A settlement belongs to the network it arrived on.** Its row records that network, and a retry under a different network never reinterprets the amount under that network's HF unit index: the row stays pending and settles only when its own network is current again.
 
 Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled` (the operator, or a grant on the main agent that holds `*`), `hosting.wallet` (refuses user sessions). A user sets its own hot-wallet address with `hosting.setHotWallet` and reads its own hosting info with `hosting.info`.
 
@@ -46,5 +47,6 @@ Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled
 - [rust-executor/src/api/runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs): free hosting and host-rate RPC.
 - [rust-executor/src/perspectives/perspective_instance.rs](../../../../rust-executor/src/perspectives/perspective_instance.rs): billing on link writes.
 - [rust-executor/src/db.rs](../../../../rust-executor/src/db.rs): `host_rates`, `compute_log`, `payment_requests`, credits on `users`.
+- [rust-executor/src/db/unyt_settlements.rs](../../../../rust-executor/src/db/unyt_settlements.rs): the `unyt_settlements` table — pending, settled and ignored mHOT payments, the atomic credit-and-complete settle.
 
 </details>
