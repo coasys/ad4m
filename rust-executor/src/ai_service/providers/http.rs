@@ -301,8 +301,28 @@ pub(crate) async fn read_error_text(response: reqwest::Response) -> String {
 /// the upstream's reason ([`UpstreamStatus`] for an error status), never `api_key`.
 ///
 /// `timeout` is what the caller's `credentialed_http` client carries on native; wasm32's
-/// fetch backend has none, so there the send itself is wrapped in it ([`send_within`]).
+/// fetch backend has none, so there one deadline covers the send and the body read.
 pub(crate) async fn fetch_json(
+    request: reqwest::RequestBuilder,
+    url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> anyhow::Result<serde_json::Value> {
+    // One deadline over the send and the body: fetch resolves the send at the headers, so a
+    // server that sends them and stalls would otherwise hold the body read for ever.
+    match crate::rt::time::timeout(timeout, fetch_json_inner(request, url, api_key, timeout)).await
+    {
+        Ok(answer) => answer,
+        Err(_) => Err(UpstreamUnreachable {
+            url: url.to_string(),
+            timed_out: true,
+            detail: format!("no complete answer in {timeout:?}"),
+        }
+        .into()),
+    }
+}
+
+async fn fetch_json_inner(
     request: reqwest::RequestBuilder,
     url: &str,
     api_key: &str,

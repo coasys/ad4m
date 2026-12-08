@@ -40,6 +40,34 @@ async fn a_listening_server_probes_answered_and_is_classified() {
     assert_eq!(scan.endpoints[0].kind, EndpointKind::Ollama);
 }
 
+#[wasm_bindgen_test]
+async fn a_server_that_sends_headers_and_stalls_the_body_does_not_hold_the_scan() {
+    let (server, port, _handler) = node_http_server_with(|res| {
+        call(&res, "writeHead", &[200.into()]);
+        // Headers out, body started, never finished.
+        call(&res, "write", &[r#"{"vers"#.into()]);
+    })
+    .await;
+    let scan = rust_executor_timeout(
+        std::time::Duration::from_secs(5),
+        detect_on(vec![
+            Url::parse(&format!("http://127.0.0.1:{port}")).unwrap()
+        ]),
+    )
+    .await;
+    let _ = call(&server, "closeAllConnections", &[]);
+    let _ = call(&server, "close", &[]);
+    let scan = scan.expect("the scan finishes though the body never does");
+    assert!(scan.endpoints.is_empty());
+}
+
+async fn rust_executor_timeout<F: std::future::Future>(
+    d: std::time::Duration,
+    f: F,
+) -> Option<F::Output> {
+    rust_executor::rt::time::timeout(d, f).await.ok()
+}
+
 /// `import(specifier)`: a `Function` built at run time may call it, so a test reaches
 /// Node's modules without `web_sys`.
 async fn import_module(specifier: &str) -> JsValue {
@@ -71,9 +99,22 @@ async fn node_http_server() -> (
     u16,
     wasm_bindgen::closure::Closure<dyn FnMut(JsValue, JsValue)>,
 ) {
-    let http = import_module("node:http").await;
-    let handler = wasm_bindgen::closure::Closure::wrap(Box::new(|_: JsValue, res: JsValue| {
+    node_http_server_with(|res| {
         call(&res, "end", &[r#"{"version":"9.9.9"}"#.into()]);
+    })
+    .await
+}
+
+async fn node_http_server_with(
+    on_request: impl Fn(JsValue) + 'static,
+) -> (
+    JsValue,
+    u16,
+    wasm_bindgen::closure::Closure<dyn FnMut(JsValue, JsValue)>,
+) {
+    let http = import_module("node:http").await;
+    let handler = wasm_bindgen::closure::Closure::wrap(Box::new(move |_: JsValue, res: JsValue| {
+        on_request(res);
     }) as Box<dyn FnMut(JsValue, JsValue)>);
     let server = call(
         &http,

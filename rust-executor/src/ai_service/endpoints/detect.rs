@@ -205,19 +205,25 @@ async fn opaque_probe(base_url: &Url) -> Listen {
 }
 
 async fn get_json(http: &reqwest::Client, url: String) -> (Option<Value>, Reach) {
-    // wasm32's fetch backend has no request timeout: a port that accepts and never
-    // answers would hold the scan, so the send is bounded the same way on it.
-    let response = match crate::rt::time::timeout(PROBE_TIMEOUT, http.get(url).send()).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) => return (None, reach_of(&error)),
-        Err(_) => return (None, Reach::Silent),
+    // wasm32's fetch backend has no request timeout, and resolves the send at the headers:
+    // one deadline covers the send and the body, or a port that sends headers and stalls
+    // would hold the scan.
+    let probe = async {
+        let response = match http.get(url).send().await {
+            Ok(response) => response,
+            Err(error) => return (None, reach_of(&error)),
+        };
+        if !response.status().is_success() {
+            return (None, Reach::Http);
+        }
+        match super::super::providers::http::read_json(response).await {
+            Ok(value) => (Some(value), Reach::Http),
+            Err(_) => (None, Reach::Http),
+        }
     };
-    if !response.status().is_success() {
-        return (None, Reach::Http);
-    }
-    match super::super::providers::http::read_json(response).await {
-        Ok(value) => (Some(value), Reach::Http),
-        Err(_) => (None, Reach::Http),
+    match crate::rt::time::timeout(PROBE_TIMEOUT, probe).await {
+        Ok(answer) => answer,
+        Err(_) => (None, Reach::Silent),
     }
 }
 
