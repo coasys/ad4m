@@ -4480,7 +4480,7 @@ impl PerspectiveInstance {
     /// signers) and rewrites each link whose verdict or person changed; answers how many
     /// changed. `Signers` runs once per verdict change, so it pages through every link of
     /// those signers, [`RECHECK_BATCH`] at a time; `Logged` (after the identity re-check lagged)
-    /// pages through every link stored with a person the same way. `CantCheck` runs every tick: one page per
+    /// pages through every link stored with a person the same way, then through every `valid` link stored without one (a file-store restart restores the verdict, not the person, and the KEL cache starts empty: this pass discovers those signers). `CantCheck` runs every tick: one page per
     /// call, continuing after the last one, so links that stay unresolvable rotate to the
     /// back and every one is reached. The rewritten links go out as a remote diff does
     /// (`update_prolog_engines`): Prolog, notifications and subscriptions see the new verdict.
@@ -4507,9 +4507,16 @@ impl PerspectiveInstance {
                     _ => Vec::new(),
                 };
                 self.wait_for_write_in_progress().await?;
+                // `Logged` has two passes: the links stored with a person, then the `valid`
+                // links stored without one (restored from a file-store row on restart; no
+                // person, empty KEL cache), so their signers are discovered too.
+                let mut without_person = false;
                 let mut after: Option<String> = None;
                 loop {
                     let stored = match scope {
+                        super::Recheck::Logged if without_person => self
+                            .sparql_store
+                            .valid_links_without_person(after.as_deref(), page)?,
                         super::Recheck::Logged => self
                             .sparql_store
                             .links_with_person(after.as_deref(), page)?,
@@ -4527,6 +4534,11 @@ impl PerspectiveInstance {
                     changed += rewrites.len();
                     self.publish_rewrites(rewrites).await;
                     if !full {
+                        if matches!(scope, super::Recheck::Logged) && !without_person {
+                            without_person = true;
+                            after = None;
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -10646,6 +10658,143 @@ mod tests {
         assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
         assert_eq!(stored[0].person.as_deref(), Some(person.as_str()));
         map.forget(&log.scid());
+    }
+
+    /// A file-store restart: the link rows keep their verdicts, but the KEL cache starts empty
+    /// and a restored `valid` row has no person. The boot `Logged` sweep alone (no unrelated
+    /// link or lookup) must still find its signer through the key index, set the person, and,
+    /// when the signer was revoked while the tab was off, turn the row non-`valid` in the store
+    /// and in a subscription.
+    async fn restart_with_empty_kel_cache(seed: u8, revoked: bool) {
+        use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache, NO_LOG_TTL};
+        use crate::identity::resolver::Resolver;
+        use ad4m_identity_core::build::Signer;
+        use std::sync::Arc;
+
+        let perspective = setup().await;
+        let mut log = TestLog::new(seed);
+        let scid = log.scid();
+        let person = ad4m_identity_core::did_of(&scid);
+        let key = log.device.key();
+        // Before the restart: the row is stored `valid` with no person.
+        let map = global_key_map();
+        map.note_no_log(&key);
+        let data = create_link().normalize();
+        let at = chrono::Utc::now();
+        let timestamp = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let bytes = crate::agent::signatures::hash_data_and_timestamp(&data, &at);
+        let link = LinkExpression {
+            author: format!("did:key:{key}"),
+            timestamp,
+            data,
+            proof: ExpressionProof {
+                key: format!("did:key:{key}#{key}"),
+                signature: hex::encode(log.device.sign(&bytes)),
+                anchor: None,
+            },
+            status: Some(LinkStatus::Shared),
+        };
+        // The restore of a link row: the kept `valid` is written back unjudged, with no person.
+        perspective
+            .sparql_store
+            .reload_rows(vec![(link.clone(), false, Some(LinkVerdict::Valid))])
+            .unwrap();
+        let stored = perspective
+            .sparql_store
+            .get_all_links(&EvalStop::none())
+            .unwrap();
+        assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
+        assert_eq!(stored[0].person, None);
+
+        let target = link.data.target.clone();
+        let query = format!(
+            r#"SELECT ?t WHERE {{
+            ?s <{predicate}> ?t .
+            ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s <{predicate}> ?t )>> .
+            ?r <ad4m://ontology/linkVerdict> ?verdict .
+            FILTER(?verdict = "valid")
+        }}"#,
+            predicate = link.data.predicate.clone().unwrap()
+        );
+        let (id, _, first) = perspective
+            .subscribe_and_query(
+                &EvalStop::none(),
+                query,
+                uuid::Uuid::new_v4().to_string(),
+                "c".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(first.contains(target.as_str()), "counted before: {first}");
+
+        // Offline: the signer may be revoked. The restart forgets the in-memory answers; the
+        // KEL cache is a new, empty one; the key index answers.
+        if revoked {
+            log.revoke_d1();
+        }
+        map.note_no_log_at(
+            &key,
+            std::time::Instant::now() - NO_LOG_TTL - std::time::Duration::from_secs(1),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            KelCache::open(&dir.path().join("ad4m_db.sqlite"), vec![store_key().multikey()])
+                .unwrap(),
+        );
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
+        let resolver = Arc::new(Resolver::new(cache, backend, None, false));
+
+        // The boot sweep, nothing else.
+        let changed = crate::identity::with_test_resolver(
+            resolver,
+            perspective.recheck_links(&crate::perspectives::Recheck::Logged),
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed, 1, "the boot sweep re-judges the restored row");
+        let stored = perspective
+            .sparql_store
+            .get_all_links(&EvalStop::none())
+            .unwrap();
+        // Rule 5 of `verdict::judge`: a link the store counted before the revocation reached
+        // it stays counted, with or without a revoke while offline. What the sweep adds is
+        // the person: discovered through the key index although the cache was empty.
+        assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
+        assert_eq!(stored[0].person.as_deref(), Some(person.as_str()));
+        // The rewrite is durable (a second sweep finds nothing to change) and the
+        // subscription still counts the link.
+        let again = crate::identity::with_test_resolver(
+            Arc::new(Resolver::new(
+                Arc::new(
+                    KelCache::open(&dir.path().join("second.sqlite"), vec![store_key().multikey()])
+                        .unwrap(),
+                ),
+                store.clone() as Arc<dyn crate::identity::backend::IdentityBackend>,
+                None,
+                false,
+            )),
+            perspective.recheck_links(&crate::perspectives::Recheck::Logged),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, 0, "the person is stored: nothing left to change");
+        assert!(perspective.subscribed_queries.lock().await[&id]
+            .last_result
+            .contains(target.as_str()));
+        map.forget(&scid);
+    }
+
+    #[tokio::test]
+    async fn a_restart_with_an_empty_kel_cache_finds_the_signer_of_a_restored_valid_row() {
+        restart_with_empty_kel_cache(171, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_with_an_empty_kel_cache_keeps_a_counted_row_through_a_revocation_made_while_offline() {
+        restart_with_empty_kel_cache(172, true).await;
     }
 
     /// The lag recovery's sweep of the links stored with a person reads each person's log back

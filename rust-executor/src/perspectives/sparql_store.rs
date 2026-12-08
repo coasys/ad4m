@@ -3043,6 +3043,28 @@ impl SparqlStore {
         self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
     }
 
+    /// The `valid` links stored without a person: a page of at most `limit`, in reifier order,
+    /// after the reifier `after`. After a file-store restart the cached verdict is restored but
+    /// the person is not, and the KEL cache is empty, so these rows are the ones whose signer
+    /// the boot sweep has to discover.
+    pub fn valid_links_without_person(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DecoratedLinkExpression>, Error> {
+        let query = decorated_links_query(
+            "",
+            &after_reifier(
+                &format!(
+                    "?linkVerdict = {} && !BOUND(?person)",
+                    sparql_string(&LinkVerdict::Valid.stored())
+                ),
+                after,
+            ),
+        );
+        self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
+    }
+
     /// Gives every link stored before verdicts (a `proofValid` annotation and no
     /// `linkVerdict`) the verdict it had: `valid` for `proofValid "true"`, else
     /// `invalid:badSignature`. Idempotent; answers how many links it changed.
