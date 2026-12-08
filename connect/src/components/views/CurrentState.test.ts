@@ -204,6 +204,44 @@ describe('<current-state> Calls', () => {
     expect(saved).toEqual([[{ urls: ['turn:turn.example'] }]]);
     expect(query(element, '[data-testid="ice-servers-error"]')).toBeNull();
   });
+
+  it('shows the effective ICE servers — the app default — with credentials masked', async () => {
+    const iceServers = JSON.stringify([
+      { urls: ['stun:stun.example:3478', 'turn:turn.example:3478'], username: 'u', credential: 'topsecret' },
+    ]);
+    element = await mount({ inBrowser: true, authState: 'authenticated', iceServers, iceServersSource: 'default' });
+    tab(element, 'calls').click();
+    await element.updateComplete;
+
+    expect(query(element, '[data-testid="ice-source"]')?.textContent).toContain("app's configured list");
+    const shown = query(element, '[data-testid="ice-effective"]')?.textContent ?? '';
+    expect(shown).toContain('turn:turn.example:3478');
+    expect(shown).toContain('"credential": "***"');
+    expect(shown).not.toContain('topsecret');
+    // With servers configured the probe is offered.
+    expect((query(element, '[data-testid="ice-probe"]') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('names the browser setting the list in effect when it overrides the default', async () => {
+    element = await mount({
+      inBrowser: true, authState: 'authenticated',
+      iceServers: '[{"urls": ["stun:mine:3478"]}]', iceServersSource: 'override',
+    });
+    tab(element, 'calls').click();
+    await element.updateComplete;
+
+    expect(query(element, '[data-testid="ice-source"]')?.textContent).toContain("browser's setting");
+  });
+
+  it('says when nothing is configured and cannot probe then', async () => {
+    element = await mount({ inBrowser: true, authState: 'authenticated', iceServers: '', iceServersSource: 'none' });
+    tab(element, 'calls').click();
+    await element.updateComplete;
+
+    expect(query(element, '[data-testid="ice-source"]')?.textContent?.trim()).toBe('none');
+    expect(query(element, '[data-testid="ice-empty"]')).toBeTruthy();
+    expect((query(element, '[data-testid="ice-probe"]') as HTMLButtonElement).disabled).toBe(true);
+  });
 });
 
 describe('<current-state> Advanced', () => {

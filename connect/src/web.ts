@@ -684,11 +684,22 @@ export class Ad4mConnectElement extends LitElement {
   private get iceServersJson(): string {
     const stored = readIceServers();
     if (stored !== null) return JSON.stringify(stored, null, 2);
+    return this.configuredIceServers?.length ? JSON.stringify(this.configuredIceServers, null, 2) : "";
+  }
+
+  /** The app's `webExecutor.config.iceServers`, when it sets any. */
+  private get configuredIceServers(): unknown[] | undefined {
     const webExecutor = this.core.options.webExecutor;
     const configured = webExecutor
       ? (webExecutor.config as { iceServers?: unknown[] } | undefined)?.iceServers
       : undefined;
-    return configured?.length ? JSON.stringify(configured, null, 2) : "";
+    return configured?.length ? configured : undefined;
+  }
+
+  /** Which list `iceServersJson` is: the browser's own "Calls" setting, the app's configured list, or nothing. */
+  private get iceServersSource(): "override" | "default" | "none" {
+    if (readIceServers() !== null) return "override";
+    return this.configuredIceServers ? "default" : "none";
   }
 
   private saveIceServers(event: CustomEvent) {
@@ -871,6 +882,7 @@ export class Ad4mConnectElement extends LitElement {
           .did=${this.core.browserAgent?.did ?? ''}
           .saveError=${this.core.browserSaveError ?? ''}
           .iceServers=${this.iceServersJson}
+          .iceServersSource=${this.iceServersSource}
           .adamStatus=${this.adamStatus}
           .adamRefreshing=${this.adamStatusRefreshing}
           .adamCopyState=${this.adamCopyState}
