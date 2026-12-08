@@ -161,6 +161,13 @@ macro_rules! ad4m_db_methods {
                 amount: f64,
                 request_hash: Option<&str>
             ) -> Ad4mDbResult<bool>;
+            fn settle_incoming_payment_for_did(
+                &self,
+                id: &str,
+                did: &str,
+                amount: f64,
+                request_hash: Option<&str>
+            ) -> Ad4mDbResult<Option<String>>;
             fn mark_unyt_settlement_settled(&self, id: &str) -> Ad4mDbResult<()>;
             fn ignore_unyt_settlement(&self, id: &str) -> Ad4mDbResult<()>;
             fn note_unyt_settlement_attempt(&self, id: &str) -> Ad4mDbResult<()>;

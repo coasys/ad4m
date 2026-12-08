@@ -3107,6 +3107,20 @@ impl Ad4mDb {
         //     }
         // }
 
+        // Billing restore policy: the users' balances and the `unyt_settlements` dedup
+        // ledger come from the same snapshot, in one transaction. A snapshot that carries
+        // either replaces both: every existing settlement row is deleted and the
+        // snapshot's rows (none for an export without the table) are inserted. Mixing a
+        // restored balance with the target's own ledger loses or doubles credits: a local
+        // `settled` row over an older balance blocks the missing credit, and a local
+        // `pending` row under a balance that already includes the payment credits it twice.
+        let restores_billing = data.contains_key("users") || data.contains_key("unyt_settlements");
+        let billing_tx = if restores_billing {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+
         // Import users
         if let Some(users) = data.get("users") {
             match serde_json::from_value::<Vec<serde_json::Value>>(users.clone()) {
@@ -3149,6 +3163,11 @@ impl Ad4mDb {
                     log::warn!("Failed to parse users: {}", e)
                 }
             }
+        }
+
+        if let Some(tx) = billing_tx {
+            self.replace_unyt_settlements(data.get("unyt_settlements"))?;
+            tx.commit()?;
         }
 
         // Import notifications (after users: older exports name their owner by email)
@@ -3395,21 +3414,6 @@ impl Ad4mDb {
                         ],
                     ) {
                         log::warn!("Failed to import pending_send: {}", e);
-                    }
-                }
-            }
-        }
-
-        // Import unyt_settlements: the dedup guard moves with the data, so a payment
-        // settled on the old executor cannot be settled twice on the new one.
-        if let Some(unyt_settlements) = data.get("unyt_settlements") {
-            if let Ok(rows) =
-                serde_json::from_value::<Vec<serde_json::Value>>(unyt_settlements.clone())
-            {
-                log::debug!("Importing {} unyt_settlements", rows.len());
-                for row in rows {
-                    if let Err(e) = self.import_unyt_settlement(&row) {
-                        log::warn!("Failed to import unyt_settlement: {}", e);
                     }
                 }
             }

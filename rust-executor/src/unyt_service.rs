@@ -222,6 +222,10 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
 
     // Check if already installed with correct version
     if let Ok(Some(app_info)) = hc.get_app_info(UNYT_APP_ID.to_string()).await {
+        // An app installed before `unyt_installed_network_seed` existed (v0.61.0 and
+        // older, the test network) keeps its own cell across this upgrade: record the seed
+        // that cell actually runs on, never the joining config's MainNet seed.
+        backfill_installed_network_seed(provisioned_network_seed(&app_info));
         let installed_version = crate::db_backend::db_backend()
             .get_setting("unyt_dna_version")
             .unwrap_or(None);
@@ -702,6 +706,48 @@ pub fn installed_network_seed() -> String {
         .flatten()
         .filter(|seed| !seed.is_empty())
         .unwrap_or_else(|| joining_config().network_seed)
+}
+
+/// The network seed of the alliance cell an installed app actually runs: its provisioned
+/// cell's DNA modifiers.
+fn provisioned_network_seed(app_info: &holochain::conductor::api::AppInfo) -> Option<String> {
+    app_info
+        .cell_info
+        .get(UNYT_CELL_NAME)
+        .into_iter()
+        .flatten()
+        .find_map(|cell| match cell {
+            holochain::conductor::api::CellInfo::Provisioned(cell) => {
+                Some(cell.dna_modifiers.network_seed.clone())
+            }
+            _ => None,
+        })
+}
+
+/// Records the installed cell's network seed when no install stored one. A stored seed is
+/// never overwritten: the install that created the cell wrote it.
+fn backfill_installed_network_seed(seed: Option<String>) {
+    let db = crate::db_backend::db_backend();
+    let stored = db
+        .get_setting(INSTALLED_NETWORK_SEED_KEY)
+        .ok()
+        .flatten()
+        .filter(|seed| !seed.is_empty());
+    if stored.is_some() {
+        return;
+    }
+    match seed.filter(|seed| !seed.is_empty()) {
+        Some(seed) => {
+            info!("Recording the installed Unyt cell's network seed {:?}", seed);
+            if let Err(e) = db.set_setting(INSTALLED_NETWORK_SEED_KEY, &seed) {
+                warn!("Failed to store the installed Unyt network seed: {}", e);
+            }
+        }
+        None => warn!(
+            "The installed Unyt app has no provisioned {} cell; its network seed is unknown",
+            UNYT_CELL_NAME
+        ),
+    }
 }
 
 /// The stored joining config, or MainNet when none is stored. It names the network of the
@@ -1318,21 +1364,6 @@ fn credit_and_complete(request: &crate::db::PaymentRequest, status: &JsonValue) 
     let Some(ref action_hash) = request.proposal_action_hash else {
         return;
     };
-    let email = match crate::db_backend::db_backend().get_username_by_did(&request.agent_did) {
-        Ok(Some(email)) => email,
-        Ok(None) => {
-            error!("No user row for agent {}", request.agent_did);
-            return;
-        }
-        Err(e) => {
-            error!(
-                "Failed to look up the user of agent {}: {}",
-                request.agent_did, e
-            );
-            return;
-        }
-    };
-
     let network_id = installed_network_seed();
     let id = namespaced_settlement_id(&network_id, action_hash);
     if let Err(e) = crate::db_backend::db_backend().record_unyt_settlement(
@@ -1343,20 +1374,22 @@ fn credit_and_complete(request: &crate::db::PaymentRequest, status: &JsonValue) 
         error!("Failed to record Unyt settlement {}: {}", id, e);
         return;
     }
-    match crate::db_backend::db_backend().settle_incoming_payment(
+    // The payer is resolved by DID inside the settle transaction, never by a username
+    // looked up before it: an import in between cannot redirect the credit.
+    match crate::db_backend::db_backend().settle_incoming_payment_for_did(
         &id,
-        &email,
+        &request.agent_did,
         amount,
         Some(action_hash),
     ) {
-        Ok(true) => {
+        Ok(Some(email)) => {
             mark_credits_dirty(&email);
             info!("Credited user {} with {} HOT", email, amount);
         }
-        Ok(false) => info!("Unyt settlement {} was settled already", id),
+        Ok(None) => info!("Unyt settlement {} was settled already", id),
         Err(e) => error!(
-            "Failed to settle the payment of {} HOT to user {}: {}",
-            amount, email, e
+            "Failed to settle the payment of {} HOT to agent {}: {}",
+            amount, request.agent_did, e
         ),
     }
 }
@@ -1552,9 +1585,14 @@ pub async fn handle_signal(payload_json: &JsonValue) {
     ) {
         Ok(recorded) => recorded,
         Err(e) => {
-            // Without the row there is no exactly-once guard: drop the signal rather
-            // than risk a second credit. A tracked payment still has its request row.
-            error!("Unyt signal: could not record settlement {}: {}", id, e);
+            // Without the row there is no exactly-once guard, so nothing is credited now.
+            // The signal is one-shot: keep it in memory until the next poll can record
+            // the row, which that poll then settles.
+            error!(
+                "Unyt signal: could not record settlement {}: {}; retrying on the next poll",
+                id, e
+            );
+            buffer_unrecorded_settlement(id, network_id, tx.to_string());
             return;
         }
     };
@@ -1608,6 +1646,59 @@ lazy_static! {
     /// processing holds across a conductor call.
     static ref SETTLEMENT_CLAIMS: std::sync::Mutex<HashSet<String>> =
         std::sync::Mutex::new(HashSet::new());
+}
+
+/// The most signals [`UNRECORDED_SETTLEMENTS`] holds. A database that rejects this many
+/// writes is down; the log names every signal dropped beyond the bound.
+const UNRECORDED_SETTLEMENTS_CAP: usize = 10_000;
+
+/// One signal whose settlement row could not be written: `(id, network_id, tx_json)`.
+type UnrecordedSettlement = (String, String, String);
+
+lazy_static! {
+    /// Signals whose first durable write failed. A one-shot signal is not sent again and an
+    /// ad-hoc payment has no request row, so this buffer keeps it in memory until the next
+    /// poll can record it ([`record_unrecorded_settlements`]). Nothing is credited from
+    /// here: only a recorded row is ever settled.
+    static ref UNRECORDED_SETTLEMENTS: std::sync::Mutex<std::collections::VecDeque<UnrecordedSettlement>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+}
+
+fn buffer_unrecorded_settlement(id: String, network_id: String, tx_json: String) {
+    let mut buffer = UNRECORDED_SETTLEMENTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if buffer.iter().any(|(buffered, _, _)| buffered == &id) {
+        return;
+    }
+    if buffer.len() >= UNRECORDED_SETTLEMENTS_CAP {
+        error!(
+            "Unyt signal: retry buffer full, dropping settlement {} (tx {})",
+            id, tx_json
+        );
+        return;
+    }
+    buffer.push_back((id, network_id, tx_json));
+}
+
+/// Writes the buffered signals' settlement rows. A row written now is due at once, so the
+/// retry of due settlements that follows settles it; a write that fails again stays
+/// buffered. A row that exists already (a redelivery recorded it) needs nothing more.
+fn record_unrecorded_settlements() {
+    let drained: Vec<UnrecordedSettlement> = UNRECORDED_SETTLEMENTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .drain(..)
+        .collect();
+    for (id, network_id, tx_json) in drained {
+        match crate::db_backend::db_backend().record_unyt_settlement(&id, &network_id, &tx_json) {
+            Ok(_) => info!("Unyt settlement {} recorded on retry", id),
+            Err(e) => {
+                warn!("Unyt settlement {} still cannot be recorded: {}", id, e);
+                buffer_unrecorded_settlement(id, network_id, tx_json);
+            }
+        }
+    }
 }
 
 /// A held settlement claim ([`SETTLEMENT_CLAIMS`]). Dropping it releases the claim.
@@ -1894,6 +1985,8 @@ pub async fn check_pending_payments() {
     // Ad-hoc payments have no row in `payment_requests`; retry their settlements even
     // when that list is empty (or cannot be read), since a one-shot signal is not sent
     // twice. A bounded batch keeps a failing backlog from starving the checks below.
+    // Signals whose first write failed are recorded first, so this retry settles them.
+    record_unrecorded_settlements();
     retry_due_settlements().await;
 
     let pending = match crate::db_backend::db_backend().get_pending_payment_requests() {
@@ -3195,4 +3288,63 @@ mod tests {
         assert_eq!(db.get_user_credits(&email).unwrap(), 8.0);
         assert_eq!(*calls.lock().unwrap(), 0);
     }
+
+    /// A signal whose first settlement write failed is kept, recorded by the next poll as
+    /// a due pending row, and credited from that row only; a buffered duplicate is kept once.
+    #[test]
+    fn a_signal_whose_first_write_failed_is_recorded_on_the_next_poll() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let id = format!("net-{tag}:proposal-{tag}");
+        buffer_unrecorded_settlement(id.clone(), format!("net-{tag}"), "{}".into());
+        buffer_unrecorded_settlement(id.clone(), format!("net-{tag}"), "{}".into());
+        let db = crate::db_backend::db_backend();
+        assert!(db.get_unyt_settlement(&id).unwrap().is_none());
+
+        record_unrecorded_settlements();
+        let row = db.get_unyt_settlement(&id).unwrap().expect("recorded");
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.attempts, 0);
+        assert!(db
+            .due_unyt_settlements(&format!("net-{tag}"), 10)
+            .unwrap()
+            .iter()
+            .any(|due| due.id == id));
+        assert!(!UNRECORDED_SETTLEMENTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(buffered, _, _)| buffered == &id));
+    }
+
+    /// An app installed before the installed seed was stored is labelled with the seed of
+    /// its own cell, not MainNet; a stored seed is never overwritten.
+    #[test]
+    fn a_legacy_install_records_its_own_cells_network() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let db = crate::db_backend::db_backend();
+        assert_eq!(installed_network_seed(), JoiningConfig::mainnet().network_seed);
+
+        backfill_installed_network_seed(None);
+        assert!(db.get_setting(INSTALLED_NETWORK_SEED_KEY).unwrap().is_none());
+
+        backfill_installed_network_seed(Some("unyt-test-net-0-61".into()));
+        assert_eq!(installed_network_seed(), "unyt-test-net-0-61");
+
+        backfill_installed_network_seed(Some("prod-1-0-0".into()));
+        assert_eq!(installed_network_seed(), "unyt-test-net-0-61");
+    }
+
 }
