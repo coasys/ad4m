@@ -4613,12 +4613,9 @@ impl PerspectiveInstance {
 
     /// After a complete, successful scan of `signers`: forgets each that has no stored link
     /// left (its links were deleted, so no re-check can settle it and it would be picked
-    /// every tick, starving later signers). Skipped when any write landed since `generation`
-    /// was read: the signer is then kept and judged on a later tick.
+    /// every tick, starving later signers). When any write landed since `generation` was read,
+    /// the signer is uncertain: it is kept and rescheduled, and judged on a later tick.
     fn retire_empty_signers(&self, signers: &[String], generation: u64) {
-        if self.sparql_store.write_generation() != generation {
-            return;
-        }
         let mut empty = Vec::new();
         for signer in signers {
             match self
@@ -4629,13 +4626,22 @@ impl PerspectiveInstance {
                 _ => {}
             }
         }
-        if empty.is_empty() || self.sparql_store.write_generation() != generation {
+        if empty.is_empty() {
             return;
         }
         let mut undiscovered = self
             .undiscovered
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.sparql_store.write_generation() != generation {
+            // Uncertain: a write may have just given the author a link. Keep it, but push its
+            // deadline back (the usual backoff) so it does not hold the batch ahead of later
+            // signers on every tick while unrelated writes keep moving the generation.
+            for signer in empty {
+                undiscovered.defer(signer);
+            }
+            return;
+        }
         for signer in empty {
             undiscovered.settle(signer);
         }
@@ -11138,6 +11144,56 @@ mod tests {
         assert_eq!(stored[0].person.as_deref(), Some(person.as_str()));
         assert_eq!(perspective.undiscovered.lock().unwrap().len(), 0);
         global_key_map().forget(&log.scid());
+    }
+
+    /// Unrelated writes move the generation during every scan: 64 empty authors are never
+    /// retired, but they are rescheduled, so signer 65 is still reached; a quiet tick retires them.
+    #[tokio::test]
+    async fn busy_generation_does_not_starve_a_signer_behind_empty_authors() {
+        use crate::identity::cache::tests::TestLog;
+        let perspective = setup().await;
+        let empties: Vec<String> = (0..crate::perspectives::undiscovered::TAKE_PER_TICK)
+            .map(|i| format!("did:key:zGone{i:03}"))
+            .collect();
+        for e in &empties {
+            perspective.undiscovered.lock().unwrap().defer(e);
+        }
+        let log = TestLog::new(192);
+        let link = restored_valid_row(&log.device, "ad4m://kept");
+        let retained = link.author.clone();
+        perspective.sparql_store.add_link(&link).unwrap();
+        perspective.undiscovered.lock().unwrap().defer(&retained);
+        let mut reached = None;
+        for tick in 0..6 {
+            let batch = perspective.undiscovered.lock().unwrap().due();
+            if batch.contains(&retained) {
+                reached = Some(tick);
+                break;
+            }
+            let generation = perspective.sparql_store.write_generation();
+            perspective
+                .sparql_store
+                .add_link(&restored_valid_row(
+                    &TestLog::new(193).device,
+                    &format!("ad4m://noise{tick}"),
+                ))
+                .unwrap();
+            perspective.retire_empty_signers(&batch, generation);
+            assert_eq!(
+                perspective.undiscovered.lock().unwrap().len(),
+                empties.len() + 1
+            );
+        }
+        assert!(
+            reached.is_some(),
+            "the signer behind the empty authors was never selected"
+        );
+        perspective.retire_empty_signers(&empties, perspective.sparql_store.write_generation());
+        let left = perspective.undiscovered.lock().unwrap().len();
+        assert!(
+            left <= 1,
+            "quiet tick must retire the empty authors, {left} left"
+        );
     }
 
     /// A write landing during the scan keeps the author: it may have just written a link.
