@@ -912,10 +912,16 @@ shared vault without a receipt of this device can be another device's. A device 
 own entry only from its note: when the note is a `MarkOwed`, a later check of its custody
 first takes a master key still waiting in its inbox; else, when the note stands on a receipt
 for the index the vault keeps, it writes the mark (re-attesting a stale recovery pair with the
-master first); while a removal of the vault is pending, it leaves the note and writes nothing. A note with open intents only (a crash before the receipt) it clears, and it
-writes nothing. When the note stands released it never writes `true`; with no note it repairs
+master first) and clears the note. While a removal of the vault is pending, it leaves such a
+note and writes nothing. A note with open intents only (a crash before the receipt), or one that
+stands on a receipt for another index, it clears, a removal pending or not, and it writes
+nothing. When the note stands released it never writes `true`; with no note it repairs
 nothing, apart from a device the record already lists as holding the key on this vault (its
-entry names this vault's id), which re-attests a stale pair and keeps its mark. A device the record does not list, or one whose note stands
+entry names this vault's id) and whose own `holderFact` says that it keeps a key in this vault
+(of the index the vault keeps or an earlier one). Such a device re-attests a stale pair and
+carries its mark to the index the vault keeps. The entry's `holdsMaster`, `vault` and
+`masterIndex` alone start no repair, because any linked device can write them. A device the
+record does not list, one without that fact and without a note, or one whose note stands
 released, is never asked to unlock its master for a repair. Every write of the device's
 `holdsMaster`, a rotation's hand-over included, reads the custody epoch, then the note and the
 vault's note, and re-reads them inside the record's version check. The record's versions order the writes: a
@@ -1267,10 +1273,15 @@ current master key:
   the vault again, as after any failed step. When the vault keeps no key, the app writes `false`
   on the entries that still name this vault.
   Those other devices asked for no removal, so before its record write the removal puts a
-  receipt on the custody note of each, for the index the vault keeps: below that note's open
-  intents and never over a release. It takes the receipt out once the entry says `true` again.
-  When that write fails too, or the app stops, the receipt stays, and that device's next check
-  of its custody writes the mark. A removal that forgot the key takes out these receipts, its
+  receipt on the custody note of each whose own `holderFact` says that it keeps a key in this
+  vault (of the index the vault keeps or an earlier one), for the index the vault keeps: below
+  that note's open intents and never over a release. The entry's `holdsMaster` and `vault` alone
+  earn no receipt, because any linked device can write them. It takes the receipt out once the
+  entry says `true` again. When that write fails too, or the app stops, the receipt stays, and
+  that device's next check of its custody writes the mark. A device with such a receipt writes
+  its mark even when its entry says `true` already, because the removal's record write can still
+  be on its way: a store after the removal read the epoch ends its release. The new record
+  version makes that write stale. A removal that forgot the key takes out these receipts, its
   own and those of earlier attempts. The receipt is for one index: after a rotation it writes
   nothing and the entry stays `false`. After a removal that was cut off, no mark says `true`
   until the custody epoch moves.

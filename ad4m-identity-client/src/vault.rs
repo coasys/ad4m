@@ -491,9 +491,9 @@ pub trait Vault: Send + Sync {
 /// ([`CustodyNote::standing`]).
 ///
 /// A removal is the one operation that writes receipts it did not acquire: on the notes of the
-/// other devices whose entries it clears, so their refresh can mark them again. A removal that
-/// forgot the key takes out such receipts, those of earlier removals too
-/// ([`crate::flows::master`]).
+/// other devices whose entries it clears and whose own holder fact says that they keep a key in
+/// this vault, so their refresh can mark them again. A removal that forgot the key takes out
+/// such receipts, those of earlier removals too ([`crate::flows::master`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum CustodyNote {

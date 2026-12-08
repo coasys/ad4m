@@ -16701,6 +16701,329 @@ async fn a_sibling_refresh_before_the_clearing_write_keeps_what_is_owed() {
     pair.sibling_repairs().await;
 }
 
+/// Between a removal's custody check and its clearing write: the other app on the vault stores
+/// the key again (`again`; without it, its refresh takes a waiting delivery and stores it
+/// itself) and refreshes. Then the removal stops for good after the first write the store takes.
+struct StoredBeforeClearing<'a> {
+    inner: &'a Adapted,
+    pair: &'a SharedPair,
+    again: Option<[u8; 32]>,
+    fired: Cell<bool>,
+    cut: Cell<bool>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for StoredBeforeClearing<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let put = method == "identity.recordPut";
+        if put && !self.fired.replace(true) {
+            if let Some(secret) = self.again {
+                self.pair
+                    .shared
+                    .store_master(
+                        &self.pair.scid,
+                        0,
+                        ad4m_identity_client::Secret::new(secret),
+                    )
+                    .unwrap();
+            }
+            self.pair.refresh(&self.pair.b).await;
+        }
+        let answer = self.inner.call(method, params).await;
+        if put && answer.is_ok() {
+            self.cut.set(true);
+            std::future::pending::<()>().await;
+        }
+        answer
+    }
+}
+
+/// A store between a removal's custody check and its clearing write ends the removal's release
+/// on the vault, so the other app's refresh runs as usual while its entry still says `true`. It
+/// must not drop what the removal owes it without a record write of its own: the clearing write
+/// would then commit, and a removal that stops there leaves the entry `false` for good. Both
+/// ways: a repair that finds the entry met already, and a take of a waiting delivery that does.
+#[tokio::test]
+async fn a_store_before_the_clearing_write_does_not_lose_what_a_sibling_is_owed() {
+    for (entropy, waiting) in [(214u8, false), (215u8, true)] {
+        let pair = SharedPair::new(entropy).await;
+        let again = if waiting {
+            let asked = ask_for_master(&pair.b, None).await.unwrap();
+            let listed = pair.a.requests(0).await.unwrap();
+            let request = listed.iter().find(|r| r.id == asked).unwrap();
+            answer(
+                &pair.a,
+                &*pair.shared,
+                &pair.did,
+                request,
+                &SystemClock,
+                &OsRandom,
+            )
+            .await
+            .unwrap();
+            None
+        } else {
+            let seed = words::seed(&words::from_entropy(&[entropy; 16]));
+            Some(words::master_key(&seed, 0).unwrap().to_bytes())
+        };
+        let cut = ViaExecutor::new(StoredBeforeClearing {
+            inner: pair.a.rpc(),
+            pair: &pair,
+            again,
+            fired: Cell::new(false),
+            cut: Cell::new(false),
+        });
+        tokio::select! {
+            removed = remove_master(&cut, &*pair.shared, &pair.did, &OsRandom) => {
+                panic!("the removal was not cut off: {removed:?}")
+            }
+            () = async {
+                while !cut.rpc().cut.get() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        // The next custody change ends the cut-off removal's release.
+        pair.shared.reserve_removal(&pair.scid).unwrap();
+        pair.refresh(&pair.b).await;
+        assert_eq!(
+            pair.holding(&pair.d2).await,
+            HoldsMaster::Yes,
+            "waiting delivery: {waiting}"
+        );
+        assert_eq!(
+            proven_index(&pair.b, &*pair.shared, &pair.did, &pair.d2).await,
+            Some(0)
+        );
+    }
+}
+
+/// What a removal owes another app needs that app's own signed word that it keeps the key in
+/// this vault. Any linked device can write the entry's `holdsMaster` and `vault`, so an app that
+/// never took the key, or took it into another vault, gets nothing from an edited entry: its
+/// refresh proves no holding. An app that did take it into this vault is owed its mark.
+#[tokio::test]
+async fn a_removal_owes_only_a_sibling_whose_own_fact_names_this_vault() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Took {
+        Nothing,
+        Elsewhere,
+        Here,
+    }
+    for (entropy, took) in [
+        (216u8, Took::Nothing),
+        (217, Took::Elsewhere),
+        (218, Took::Here),
+    ] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let b = custody(&store, 2);
+        let c = custody(&store, 3);
+        let shared = Arc::new(MemoryVault::new());
+        let b_vault = MemoryVault::new();
+        let c_vault = MemoryVault::new();
+        let did = create(&a, &shared, entropy).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        let other = entry("Other app", DeviceKind::DesktopApp);
+        let d2 = match took {
+            Took::Nothing => link_app(&a, &shared, &did, &b, other.clone(), true).await,
+            Took::Elsewhere => holding_app(&a, &shared, &did, &b, &b_vault, other.clone()).await,
+            Took::Here => holding_app(&a, &shared, &did, &b, &shared, other.clone()).await,
+        };
+        // The other copy that lets the removal pass its check.
+        holding_app(
+            &a,
+            &shared,
+            &did,
+            &c,
+            &c_vault,
+            entry("Desk", DeviceKind::DesktopApp),
+        )
+        .await;
+        let mut edited = other;
+        (edited.holds_master, edited.master_index, edited.vault) =
+            (HoldsMaster::Yes, Some(0), Some(vault_of(&*shared, &did)));
+        record::write(
+            &c,
+            &c_vault,
+            &did,
+            &[Change::Device {
+                key_id: d2.clone(),
+                entry: edited,
+            }],
+            &OsRandom,
+        )
+        .await
+        .unwrap();
+
+        let down = ViaExecutor::new(DownAfterClearing::new(a.rpc(), true));
+        remove_master(&down, &*shared, &did, &OsRandom)
+            .await
+            .unwrap_err();
+        assert_eq!(mark_of(&c, &c_vault, &did, &d2).await.0, HoldsMaster::No);
+        let owed = note_of(&*shared, &scid, &d2);
+        assert_eq!(owed.is_some(), took == Took::Here, "{took:?}: {owed:?}");
+        refresh_master(&b, &*shared, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        let (holds, proven) = match took {
+            Took::Here => (HoldsMaster::Yes, true),
+            _ => (HoldsMaster::No, false),
+        };
+        assert_eq!(mark_of(&c, &c_vault, &did, &d2).await.0, holds, "{took:?}");
+        let proof = proven_index(&c, &c_vault, &did, &d2).await;
+        let opened = record::read(&c, &c_vault, &did).await.unwrap().unwrap();
+        let named = opened.record.devices[&d2]
+            .holder_fact
+            .as_ref()
+            .and_then(|fact| fact.vault);
+        assert_eq!(
+            proof.is_some() && named == Some(vault_of(&*shared, &did)),
+            proven,
+            "{took:?}: {proof:?} {named:?}"
+        );
+    }
+}
+
+/// Without a note, a listed `true` is written again only on the device's own signed word that it
+/// keeps a key in this vault. Any linked device can write the entry's `holdsMaster`, `vault` and
+/// `masterIndex`, so an app on the vault that never took the key, or took it into another vault,
+/// proves no holding from an edited entry. An app that did take it into this vault is carried to
+/// the index the vault keeps.
+#[tokio::test]
+async fn a_listed_true_without_a_note_needs_the_devices_own_fact() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Took {
+        Nothing,
+        Elsewhere,
+        Here,
+    }
+    for (entropy, took, index) in [
+        (219u8, Took::Nothing, None),
+        (220, Took::Nothing, Some(7)),
+        (221, Took::Elsewhere, None),
+        (222, Took::Here, None),
+    ] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let b = custody(&store, 2);
+        let shared = Arc::new(MemoryVault::new());
+        let b_vault = MemoryVault::new();
+        let did = create(&a, &shared, entropy).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        let other = entry("Other app", DeviceKind::DesktopApp);
+        let d2 = match took {
+            Took::Nothing => link_app(&a, &shared, &did, &b, other.clone(), true).await,
+            Took::Elsewhere => holding_app(&a, &shared, &did, &b, &b_vault, other.clone()).await,
+            Took::Here => holding_app(&a, &shared, &did, &b, &shared, other.clone()).await,
+        };
+        let here = Some(vault_of(&*shared, &did));
+        let mut edited = other;
+        (edited.holds_master, edited.master_index, edited.vault) = (HoldsMaster::Yes, index, here);
+        record::write(
+            &a,
+            &*shared,
+            &did,
+            &[Change::Device {
+                key_id: d2.clone(),
+                entry: edited,
+            }],
+            &OsRandom,
+        )
+        .await
+        .unwrap();
+        assert_eq!(note_of(&*shared, &scid, &d2), None);
+        let before = record::read(&a, &*shared, &did).await.unwrap().unwrap();
+
+        let refreshed = refresh_master(&b, &*shared, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        let after = record::read(&a, &*shared, &did).await.unwrap().unwrap();
+        let case = format!("{took:?} {index:?}: {refreshed:?}");
+        if took == Took::Here {
+            assert!(
+                matches!(refreshed, Refreshed::Repaired { record: Ok(_), .. }),
+                "{case}"
+            );
+            assert_eq!(
+                holding_of(&a, &*shared, &did, &d2).await,
+                (HoldsMaster::Yes, Some(0), here),
+                "{case}"
+            );
+            assert_eq!(
+                proven_index(&a, &*shared, &did, &d2).await,
+                Some(0),
+                "{case}"
+            );
+        } else {
+            assert!(matches!(refreshed, Refreshed::Current), "{case}");
+            assert_eq!(after.version, before.version, "{case}");
+            assert_eq!(
+                after.record.devices[&d2], before.record.devices[&d2],
+                "{case}"
+            );
+        }
+    }
+}
+
+/// The legitimate no-note repair on a stale recovery pair. Apps A and B share a vault and both
+/// hold #0. A rotates and its record write fails: the vault keeps #1, the pair is stale and B's
+/// entry still says #0, with B's own fact for #0 on this vault. B has no note. Its refresh
+/// re-attests the pair, carries its entry to #1 and proves it.
+#[tokio::test]
+async fn a_listed_holder_without_a_note_reattests_a_stale_pair() {
+    let pair = SharedPair::new(223).await;
+    let words = words::from_entropy(&[223; 16]);
+    pair.a.fake().refuse_record_puts.set(1);
+    let rotated = rotate(
+        &pair.a,
+        &*pair.shared,
+        &pair.did,
+        &words,
+        &[],
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    assert!(rotated.record.is_err(), "{:?}", rotated.record);
+    assert_eq!(note_of(&*pair.shared, &pair.scid, &pair.d2), None);
+    let opened = record::read(&pair.b, &*pair.shared, &pair.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(opened.recovery.is_none() && opened.recovery_key.is_some());
+
+    let refreshed = pair.refresh(&pair.b).await;
+    assert!(
+        matches!(
+            refreshed,
+            Refreshed::Repaired {
+                index: 1,
+                record: Ok(_)
+            }
+        ),
+        "{refreshed:?}"
+    );
+    let opened = record::read(&pair.b, &*pair.shared, &pair.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(opened.recovery.is_some(), "the pair is attested by #1");
+    assert_eq!(
+        mark_of(&pair.b, &*pair.shared, &pair.did, &pair.d2).await,
+        (HoldsMaster::Yes, Some(1))
+    );
+    assert_eq!(
+        proven_index(&pair.b, &*pair.shared, &pair.did, &pair.d2).await,
+        Some(1)
+    );
+}
+
 /// A removal cut off right after its clearing write. Its release on the vault keeps every mark
 /// from `true` until the custody epoch moves (here a later removal's reservation); then the
 /// other app's refresh makes the mark the removal left it.

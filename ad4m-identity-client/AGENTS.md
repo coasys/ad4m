@@ -84,12 +84,18 @@ master key for the person.
     take it out: it cannot tell a cut-off removal from one still in flight in another flow of
     the same app.
   - what a removal owes the other apps (`owe_restore`): before its `VaultEmptied` write it puts
-    a receipt on the note of each other device key whose entry the write clears (under that
-    note's open intents, above the receipt in effect, never over a release). Its token starts
-    with `RESTORE`. `mark_cleared_again` moves it to the kept index and pops it once the entry
-    says `true`; when that write fails or the app stops, it stays and that app's `refresh_master`
-    makes the mark. `repair_mark` neither marks nor clears a note while `vault_emptying`, so a
-    refresh between the push and the write keeps it. A removal that forgot the key takes every
+    a receipt on the note of each other device key whose entry the write clears and whose own
+    holder fact says it keeps, in this vault, the kept index or an earlier one (`keeps_here`;
+    the entry's `holdsMaster` and `vault` are any record writer's word and earn none). It goes
+    under that note's open intents, above the receipt in effect, never over a release. Its token
+    starts with `RESTORE`. `mark_cleared_again` marks every cleared entry again, moves each
+    receipt to the kept index and pops it once the entry says `true`; when that write fails or
+    the app stops, it stays and that app's `refresh_master` makes the mark. `repair_mark` leaves
+    a landed note while `vault_emptying`. A store between the removal's epoch check and its
+    write ends `vault_emptying` while the write is still on its way, so a note with a `RESTORE`
+    layer is never cleared on the record saying `true` already (`owes_restore`, in
+    `repair_mark` and `marked_already`): the mark is written, which makes the removal's write
+    stale, and its retry sees the epoch moved. A removal that forgot the key takes every
     `RESTORE` layer of its epoch or earlier off the listed devices' notes (`retire_forgotten`);
     receipts of acquisitions stay. Not covered: a rotation before that refresh (the receipt is
     for one index, and goes as stale); a cut-off removal until the epoch moves; a stop between
@@ -110,7 +116,12 @@ master key for the person.
   it (its own `false` write comes later on the record). `refresh_master` repairs a mark only
   from a landed note (`CustodyNote::landed`: a receipt for the kept index); a note with open
   intents only is cleared and marks nothing (an under-claim after a crash between the store
-  and the receipt); a listed holder with no note re-attests a stale pair and keeps its mark.
+  and the receipt). With no note, a listed holder re-attests a stale pair or carries its mark to
+  the kept index only when its own holder fact says that it keeps a key in this vault
+  (`keeps_here`): the entry's `holdsMaster`, `vault` and `masterIndex` are any record writer's
+  word and prove no custody. `signed_copy` is the one reading of what a device signed; the
+  removal's receipts (`keeps_here`), `another_copy` and `marked_already` use it too, the last
+  two for an exact index.
   A vault outside this crate (WE desktop, phone) must implement both methods with a
   compare-and-swap on the whole note (all nested layers) and persist it as opaque serde JSON.
 - **One unlock per flow** (`Vault::unlock`): linking signs the offer, the list requests, the
