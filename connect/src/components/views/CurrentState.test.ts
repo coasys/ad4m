@@ -198,6 +198,16 @@ describe('<current-state> Calls', () => {
     expect(query(element, '[data-testid="ice-servers-error"]')?.textContent).toMatch(/Invalid JSON/);
     expect(saved).toEqual([]);
 
+    // A malformed entry holding a credential: the parser's own message may quote it back.
+    field.value = '[{"urls": ["turn:t.example"], "credential": "sentinel-secret-9", ]';
+    (query(element, '[data-testid="calls"] button') as HTMLButtonElement).click();
+    await element.updateComplete;
+    const shown = query(element, '[data-testid="ice-servers-error"]')?.textContent ?? '';
+    expect(shown).toMatch(/Invalid JSON/);
+    expect(shown).not.toContain('sentinel-secret-9');
+    expect(shown).not.toContain('credential');
+    expect(saved).toEqual([]);
+
     field.value = '[{"urls": ["turn:turn.example"]}]';
     (query(element, '[data-testid="calls"] button') as HTMLButtonElement).click();
     await element.updateComplete;

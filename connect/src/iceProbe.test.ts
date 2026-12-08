@@ -75,9 +75,25 @@ describe('probeIceUrl', () => {
     expect(outcome.result).toBe('relay');
     expect(outcome.detail).toBe('10.0.0.9:60000');
     expect(configs[0].iceTransportPolicy).toBe('relay');
-    // Only this URL and its usable credentials go in — the executor's secret never does.
-    expect(configs[0].iceServers).toEqual([{ urls: ['turn:relay.example:3478'], username: 'u', credential: 'c' }]);
+    // A secret entry: the executor mints the call's credential and ignores the fixed pair,
+    // so the probe sends neither the pair nor the secret — only the URL.
+    expect(configs[0].iceServers).toEqual([{ urls: ['turn:relay.example:3478'] }]);
     expect(outcome.note).toContain('executor');
+  });
+
+  it('in a mixed list, sends the fixed pair of a fixed entry and nothing of a secret entry', async () => {
+    const { factory, configs } = fakeFactory((pc) => {
+      pc.onicecandidate?.({ candidate: candidate('relay') });
+    });
+
+    await probeIceServers([
+      { urls: ['turn:fixed.example:3478'], username: 'u', credential: 'c' },
+      { urls: ['turn:rest.example:3478'], username: 'ignored', credential: 'ignored', secret: 'shh' },
+    ], 5000, factory);
+
+    const byUrl = (url: string) => configs.find((c) => (c.iceServers?.[0].urls as string[])[0] === url)!.iceServers;
+    expect(byUrl('turn:fixed.example:3478')).toEqual([{ urls: ['turn:fixed.example:3478'], username: 'u', credential: 'c' }]);
+    expect(byUrl('turn:rest.example:3478')).toEqual([{ urls: ['turn:rest.example:3478'] }]);
   });
 
   it('reports srflx when a STUN URL maps the browser, probing with iceTransportPolicy all', async () => {

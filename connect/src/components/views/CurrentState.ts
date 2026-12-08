@@ -477,8 +477,10 @@ export class CurrentState extends LitElement {
     let servers: unknown;
     try {
       servers = JSON.parse(text || "[]");
-    } catch (e) {
-      this.iceServersError = `Invalid JSON: ${e instanceof Error ? e.message : e}`;
+    } catch {
+      // The engine's message may quote the input, which can hold a credential: say only
+      // that it does not parse.
+      this.iceServersError = "Invalid JSON: the text is not valid JSON (check brackets, quotes and commas).";
       return;
     }
     const v = validateIceServers(servers);

@@ -123,8 +123,12 @@ export async function probeIceUrl(
     // fixed `credential` beside it is not what calls would use.
     const note = kind === "turn" && server.secret ? SECRET_NOTE : undefined;
     const iceServer: RTCIceServer = { urls: [url] };
-    if (typeof server.username === "string") iceServer.username = server.username;
-    if (typeof server.credential === "string") iceServer.credential = server.credential;
+    // A `secret` entry's executor ignores any fixed pair beside it (it mints one), so the
+    // probe sends neither: it must not test an authentication the call never uses.
+    if (!server.secret) {
+        if (typeof server.username === "string") iceServer.username = server.username;
+        if (typeof server.credential === "string") iceServer.credential = server.credential;
+    }
 
     let pc: RTCPeerConnection;
     try {
