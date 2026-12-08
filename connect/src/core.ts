@@ -511,8 +511,12 @@ export default class Ad4mConnect extends EventTarget {
     // state still lands. A Worker that fails to boot never answers: fail on its error.
     const peeked = (this.browserTab!.call('agent.peek') as Promise<AgentPeek>).then(
       peekToStatus,
-      // An executor without the op: `agent.status` (or the boot failure) decides, as before.
-      () => new Promise<never>(() => {}),
+      // A failed peek (a leader change, an executor without the op) still settles: it retries
+      // once on the tab as it is now, then waits on `agent.status` (or the boot failure).
+      () => (this.browserTab!.call('agent.peek') as Promise<AgentPeek>).then(
+        peekToStatus,
+        () => this.ad4mClient!.agent.status(),
+      ),
     );
     const status = await Promise.race([this.ad4mClient!.agent.status(), peeked, this.browserBootFailed!]);
     this.applyBrowserStatus(status);
@@ -661,7 +665,8 @@ export default class Ad4mConnect extends EventTarget {
         : null,
       executor: await executorPromise,
       perspectives,
-      storage: await this.browserStorage().catch(() => null),
+      // `storage.status` needs the booted core: before that it would wait out the boot.
+      storage: agent?.booted ? await this.browserStorage().catch(() => null) : null,
       storageUsage,
     };
   }

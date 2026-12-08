@@ -973,6 +973,23 @@ describe('Run ADAM in this browser', () => {
       expect(core.authState).toBe('locked');
     });
 
+    it('a peek rejected by a leader change retries once and still answers the prompt', async () => {
+      // The first peek went to the relay and failed when this tab took the lock; the boot still
+      // queues `agent.status`, so only the retry can settle the start.
+      agent.status.mockReturnValue(new Promise(() => {}));
+      let peeks = 0;
+      tab.call.mockImplementation(async (name: string) => {
+        if (name !== 'agent.peek') return undefined;
+        if (++peeks === 1) throw new Error('this tab now leads the web executor');
+        return { initialized: true, did: 'did:key:z2' };
+      });
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      expect(peeks).toBe(2);
+      expect(core.authState).toBe('locked');
+      expect(core.browserAgent).toEqual({ initialized: true, did: 'did:key:z2' });
+    });
+
     it('the real status still wins when the executor is already booted', async () => {
       agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
       tab.call.mockImplementation(async (name: string) =>

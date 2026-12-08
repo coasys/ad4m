@@ -221,6 +221,158 @@ test('a close during boot keeps the lock until the booting Worker stopped', asyn
   c.tab.close();
 });
 
+test('boot progress reaches the leading tab while its Worker still boots', async () => {
+  const n = names();
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    // Answers worker ops (the leader's executor.status probe before it announces).
+    let host;
+    host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op === 'call') host.receive({ op: 'reply', id: message.id, ok: true, result: {} });
+    }));
+    attach(host);
+    host.receive({ op: 'progress', progress: { phase: 'wasm' } });
+    await gate;
+    host.receive({ op: 'progress', progress: { phase: 'storage' } });
+    return { host, stop: () => host.shutDown() };
+  } });
+  const seen = [];
+  a.onProgress = (update) => seen.push(update.phase);
+  await tick(30);
+  if (a.role !== 'follower') fail(`A is ${a.role} before its boot finished`);
+  if (a.progress?.phase !== 'wasm') fail(`progress during boot is ${JSON.stringify(a.progress)}`);
+  if (seen.join() !== 'wasm') fail(`listener saw ${seen.join()} during boot, want wasm`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  if (seen.join() !== 'wasm,storage') fail(`listener saw ${seen.join()}`);
+  a.close();
+});
+
+test("the early ops reach this tab's booting Worker before it leads; others wait there for ready", async () => {
+  const n = names();
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const calls = [];
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    let host;
+    host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op !== 'call') return;
+      calls.push(message.call);
+      // As worker.ts: only the early ops answer before ready.
+      const reply = () => host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call } });
+      if (['agent.peek', 'executor.status', 'log.tail'].includes(message.call)) reply();
+      else gate.then(reply);
+    }));
+    attach(host);
+    await gate;
+    return { host, stop: () => host.shutDown() };
+  } });
+  await tick(30);
+  for (const op of ['agent.peek', 'executor.status', 'log.tail']) {
+    const reply = await within(500, a.call(op), `${op} while booting`);
+    if (reply.call !== op) fail(`${op} answered ${JSON.stringify(reply)}`);
+  }
+  let storage = false;
+  void a.call('storage.status').then(() => { storage = true; }, () => {});
+  await tick(30);
+  if (storage) fail('storage.status skipped the boot');
+  if (!calls.includes('storage.status')) fail('storage.status did not reach this tab\'s own Worker');
+  if (a.role !== 'follower') fail(`A is ${a.role}`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  await tick(10);
+  if (!storage) fail('storage.status was not answered after the boot');
+  a.close();
+});
+
+test('an early op called right after startTab, before the lock grant, is answered by the booting Worker', async () => {
+  const n = names();
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    let host;
+    host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op === 'call') host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call } });
+    }));
+    attach(host);
+    await gate;
+    return { host, stop: () => host.shutDown() };
+  } });
+  // No tick: the grant has not landed, so nothing boots and no leader announced yet.
+  const flushed = a.call('files.flush');
+  const reply = await within(500, a.call('agent.peek'), 'agent.peek before the lock grant');
+  if (reply.call !== 'agent.peek') fail(`agent.peek answered ${JSON.stringify(reply)}`);
+  if (a.role !== 'follower') fail(`A is ${a.role}: the peek waited for boot`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  // A non-early op from before the grant ran on this tab's Worker, not rejected at the lead.
+  const flush = await within(500, flushed, 'files.flush from before the lock grant');
+  if (flush.call !== 'files.flush') fail(`files.flush answered ${JSON.stringify(flush)}`);
+  a.close();
+});
+
+test('a socket opened right after startTab moves to the booting Worker, unclosed, with its frames', async () => {
+  const n = names();
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    let host;
+    host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op === 'boot') gate.then(() => host.receive({ op: 'ready' }));
+      if (message.op === 'send') host.receive({ op: 'frame', cid: message.cid, text: `own:${message.text}` });
+      if (message.op === 'call') host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call } });
+    }));
+    attach(host);
+    host.boot();
+    await host.ready;
+    return { host, stop: () => host.shutDown() };
+  } });
+  // No tick: the socket opens on the relay, before the lock grant.
+  const socket = new a.WorkerSocket('ws://ad4m');
+  const frames = [];
+  let closed = null;
+  socket.addEventListener('message', (e) => frames.push(e.data));
+  socket.addEventListener('close', (e) => { closed = e.code; });
+  socket.addEventListener('open', () => socket.send('early'));
+  await tick(30);
+  if (a.role !== 'follower') fail(`A is ${a.role} before its boot finished`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  await tick(30);
+  if (closed !== null) fail(`the early socket closed ${closed}`);
+  if (frames.join() !== 'own:early') fail(`frames ${frames.join()}`);
+  a.close();
+});
+
+test('a tab that opens mid-boot gets the latest progress and then live updates', async () => {
+  const n = names();
+  let finish, host;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op === 'call') host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call } });
+    }));
+    attach(host);
+    host.receive({ op: 'progress', progress: { phase: 'wasm' } });
+    await gate;
+    return { host, stop: () => host.shutDown() };
+  } });
+  await tick(30);
+  const b = startTab({ ...n, startLeader: echoLeader });
+  const seen = [];
+  b.onProgress = (update) => seen.push(update.phase);
+  await tick(30);
+  if (seen.join() !== 'wasm') fail(`B saw ${seen.join()} on open, want wasm`);
+  host.receive({ op: 'progress', progress: { phase: 'storage' } });
+  await tick(30);
+  if (seen.join() !== 'wasm,storage') fail(`B saw ${seen.join()} during boot, want wasm,storage`);
+  if (b.progress?.phase !== 'storage') fail(`B progress is ${JSON.stringify(b.progress)}`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  a.close(); b.close();
+});
+
 test('close() inside onRoleChange releases the lock', async () => {
   const n = names();
   const a = startTab({ ...n, startLeader: echoLeader });
@@ -270,7 +422,7 @@ function fakeLocks() {
   const waits = new Map();  // name -> [{ clientId, signal, callback, resolve, reject }]
   let seq = 0;
   const grant = (name, clientId, callback, resolve, reject) => {
-    held.set(name, { clientId });
+    held.set(name, { clientId, reject });
     const release = () => {
       if (held.get(name)?.clientId !== clientId) return;  // a steal already took it over
       held.delete(name);
@@ -303,7 +455,10 @@ function fakeLocks() {
           return reject(new DOMException("The 'signal' and 'steal' options cannot be used together.", 'NotSupportedError'));
         }
         if (options?.steal) {
-          held.delete(name);  // the holder finds out through `query` (or its release), not here
+          // The holder's request rejects with AbortError (Chromium); its callback runs on.
+          const stolen = held.get(name);
+          held.delete(name);
+          stolen?.reject(new DOMException('The lock was stolen.', 'AbortError'));
           grant(name, clientId, callback, resolve, reject);
           return;
         }
@@ -373,10 +528,10 @@ test('frozen leader: flagged unresponsive, lock stolen, leader demotes as it dra
   await within(4000, b.leading, 'B leading after the takeover');
   if (b.role !== 'leader') fail(`B is ${b.role}`);
   if (boots !== before + 1) fail('B did not boot its own Worker');
-  // The frozen page still believes it leads — it cannot have processed the stepdown yet.
-  if (a.role !== 'leader') fail(`frozen A is ${a.role}`);
-  // A thaws: the queued 'stepdown' and B's announce drain; the lock table says A lost, so A
-  // stops its Worker and follows B.
+  // A learns it lost either from its stolen lock request (the fake rejects it at once; a
+  // really frozen page runs that rejection on thaw) or, on thaw, from the queued 'stepdown'
+  // and B's announce checked against the lock table. Either way it stops its Worker and
+  // follows B.
   hub.unmute(hub.channels[0]);
   await untilTrue(() => a.role === 'follower', 3000, 'A demoted after the drain');
   await untilTrue(() => a.leader?.id !== null && a.leader.unresponsive === false, 2000, 'A following B');
@@ -448,10 +603,45 @@ test("a stale 'leader' announce does not depose the lock holder", async () => {
   a.close(); b.close();
 });
 
-// The Worker's own stop (worker.ts `served.stop`): the stepdown path's other half. It flushes
-// the database, closes every connection, posts `dead` and calls the entry's `closed` (which
-// ends the Worker — the storage lock and OPFS handles go with it).
-test("the Worker's stop: flush, connections closed, 'dead' then the close callback", async () => {
+// A tab whose lock is stolen while its Worker boots goes no further: the boot is aborted, it
+// never announces, and the thief leads alone.
+test('a lock stolen mid-boot aborts that boot; the stolen tab never announces', async () => {
+  const n = names();
+  const locks = fakeLocks();
+  const hub = fakeChannelHub();
+  let finishA;
+  const gateA = new Promise((resolve) => { finishA = resolve; });
+  let abortedA = false;
+  const announces = [];
+  const spy = hub.makeChannel();
+  spy.onmessage = (e) => { if (e.data?.t === 'leader') announces.push(e.data.from); };
+  const a = startTab({ ...n, locks, makeChannel: hub.makeChannel, autoTakeover: false, startLeader: async (attach) => {
+    const host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op === 'call') host.receive({ op: 'reply', id: message.id, ok: true, result: {} });
+    }));
+    attach(host, () => { abortedA = true; });
+    await gateA;
+    return { host, stop: () => host.shutDown() };
+  } });
+  await tick(30);
+  if (a.role !== 'follower') fail(`A is ${a.role} while booting`);
+  const b = startTab({ ...n, locks, makeChannel: hub.makeChannel, autoTakeover: false, startLeader: echoLeader });
+  b.takeover();
+  await within(2000, b.leading, 'leader B');
+  if (!abortedA) fail("A's booting Worker was not aborted when its lock went");
+  finishA();
+  await tick(50);
+  if (a.role !== 'follower') fail(`A is ${a.role} after its boot ended`);
+  if (b.role !== 'leader') fail(`B is ${b.role}`);
+  if (announces.length === 0) fail('B never announced');
+  if (new Set(announces).size !== 1) fail(`two tabs announced: ${JSON.stringify(announces)}`);
+  a.close(); b.close();
+});
+
+// The Worker's own stop (worker.ts `served.stop`): the stepdown path's other half. It closes
+// every connection, waits for them to end, flushes the database, posts `dead` and calls the
+// entry's `closed` (which ends the Worker — the storage lock and OPFS handles go with it).
+test("the Worker's stop: connections closed, flush, 'dead' then the close callback", async () => {
   const { serveCore } = await import(path.join(root, 'web-executor/js/worker.ts'));
   const events = [];
   const closedConns = [];
@@ -481,12 +671,146 @@ test("the Worker's stop: flush, connections closed, 'dead' then the close callba
   await served.stop('the leader tab was taken over');
   if (closedConns.length !== 1) fail(`connections closed: ${closedConns.length}`);
   const order = events.join(',');
-  if (!/ready.*flush.*closed.*dead/.test(order)) fail(`event order ${order}`);
+  if (!/ready.*closed.*flush.*dead/.test(order)) fail(`event order ${order}`);
   await within(2000, closed, 'the entry close callback');
   // A connection after the stop closes at once with the stop's reason.
   handler({ op: 'connect', cid: 8 });
   const dead = events.lastIndexOf('dead');
   if (!events.slice(dead).includes('closed')) fail('a late connect was not refused');
+});
+
+// The stepdown's flush comes after the writers stopped: a frame whose call is still running
+// when the stop begins commits before the flush; a frame or a worker op after it is refused.
+test("the Worker's stop quiesces writers, then flushes", async () => {
+  const { serveCore } = await import(path.join(root, 'web-executor/js/worker.ts'));
+  const events = [];
+  let committed = 0;
+  let flushedAt = -1;
+  const replies = [];
+  const core = {
+    on_panic: () => {},
+    boot: () => {},
+    flush_database: async () => { flushedAt = committed; events.push('flush'); },
+    connect: (onFrame, onClosed) => {
+      let running = Promise.resolve();
+      return {
+        // Each frame is a write that commits 50 ms later; on_closed waits for it, as the core's
+        // loop answers its in-flight calls before it ends.
+        send: () => { running = running.then(() => tick(50)).then(() => { committed++; }); return true; },
+        close: () => { void running.then(() => onClosed()); },
+      };
+    },
+    register_language_host: () => {},
+    register_language_loader: () => {},
+    register_boot_progress: () => {},
+  };
+  let handler;
+  const served = serveCore(core, {
+    post: (message) => { events.push(message.op); if (message.op === 'reply') replies.push(message); },
+    listen: (h) => { handler = h; },
+  }, undefined, () => {});
+  handler({ op: 'boot', config: '{}' });
+  await untilTrue(() => events.includes('ready'), 2000, 'boot');
+  handler({ op: 'connect', cid: 1 });
+  handler({ op: 'send', cid: 1, text: '{"id":"w1"}' });
+  const stopping = served.stop('the leader tab was taken over');
+  // After the stop began: no new frame, no new op; a flush joins the stop's own.
+  handler({ op: 'send', cid: 1, text: '{"id":"w2"}' });
+  handler({ op: 'call', id: 9, call: 'files.flush', args: {} });
+  handler({ op: 'call', id: 10, call: 'storage.status', args: {} });
+  await within(3000, stopping, 'the stop');
+  if (flushedAt !== 1) fail(`flush saw ${flushedAt} commits, want 1 (the in-flight write, not the late one)`);
+  if (committed !== 1) fail(`${committed} commits: a frame after the stop ran`);
+  if (events.filter((e) => e === 'flush').length !== 1) fail(`${events.filter((e) => e === 'flush').length} flushes, want the one shared`);
+  const joined = replies.find((r) => r.id === 9);
+  if (!joined?.ok) fail(`files.flush during the stop: ${JSON.stringify(joined)}`);
+  const refused = replies.find((r) => r.id === 10);
+  if (!refused || refused.ok) fail(`a worker op after the stop: ${JSON.stringify(refused)}`);
+});
+
+// A takeover's stepdown (the Worker's own stop) and the demoted page's planned stop run at
+// once: the page's `files.flush` and `worker.close` join the one stop, so the page terminates
+// the Worker only after the drain and the final flush, never in the middle.
+test('a stepdown stop and the page\'s planned stop share one stop; terminate waits for the flush', async () => {
+  const { serveCore } = await import(path.join(root, 'web-executor/js/worker.ts'));
+  const { plannedStop } = await import(path.join(root, 'web-executor/js/stop.ts'));
+  const log = [];
+  const core = {
+    on_panic: () => {},
+    boot: () => {},
+    flush_database: async () => { log.push('flush:start'); await tick(100); log.push('flush:end'); },
+    connect: (onFrame, onClosed) => ({
+      send: () => true,
+      // The connection's in-flight call answers 100 ms after the close: the drain takes time.
+      close: () => { setTimeout(() => { log.push('drained'); onClosed(); }, 100); },
+    }),
+    register_language_host: () => {},
+    register_language_loader: () => {},
+    register_boot_progress: () => {},
+  };
+  let handler;
+  let host;
+  host = new WorkerHost((message) => queueMicrotask(() => handler(message)));
+  const served = serveCore(core, {
+    post: (message) => queueMicrotask(() => host.receive(message)),
+    listen: (h) => { handler = h; },
+  }, undefined, () => {});
+  host.boot();
+  await within(2000, host.ready, 'boot');
+  host._open({ deliver: () => {}, ended: () => {} });
+  await tick(10);
+  const stepdown = served.stop('the leader tab was taken over');
+  await tick(0);
+  const page = plannedStop(host, () => { log.push('terminate'); });
+  await within(3000, Promise.all([stepdown, page.catch((e) => log.push(`page:${e.message}`))]), 'both stops');
+  const order = log.join(',');
+  if (order.indexOf('terminate') < order.indexOf('flush:end')) fail(`terminated before the flush ended: ${order}`);
+  if (log.filter((e) => e === 'flush:start').length !== 1) fail(`more than one final flush: ${order}`);
+  if (log.some((e) => e.startsWith('page:'))) fail(`the page's stop failed: ${order}`);
+});
+
+// A writer still running past QUIESCE_MS: the flush goes ahead, but that writer never reports
+// success (it may commit after the snapshot): its op replies an error, its frames are dropped
+// and its connection closes.
+test('a quiesce timeout fences the writers still running: no success reported after the flush', async () => {
+  const { serveCore, QUIESCE_MS } = await import(path.join(root, 'web-executor/js/worker.ts'));
+  const posted = [];
+  let release;
+  const stuck = new Promise((resolve) => { release = resolve; });
+  let onFrameOf;
+  const core = {
+    on_panic: () => {},
+    boot: () => {},
+    flush_database: async () => { posted.push({ op: 'flush' }); },
+    connect: (onFrame) => { onFrameOf = onFrame; return { send: () => true, close: () => {} }; },
+    // A worker op that waits on a language callback past the stop.
+    attach_link_language: () => stuck,
+    register_language_host: () => {},
+    register_language_loader: () => {},
+    register_boot_progress: () => {},
+  };
+  let handler;
+  const served = serveCore(core, {
+    post: (message) => posted.push(message),
+    listen: (h) => { handler = h; },
+  }, undefined, () => {});
+  handler({ op: 'boot', config: '{}' });
+  await untilTrue(() => posted.some((m) => m.op === 'ready'), 2000, 'boot');
+  // A worker op stuck on a language callback, and a connection whose call never answers.
+  handler({ op: 'connect', cid: 3 });
+  handler({ op: 'call', id: 21, call: 'linkLanguage.attach', args: { perspectiveUuid: 'p', languageAddress: 'l' } });
+  await tick(10);
+  const stopping = served.stop('stop');
+  await within(QUIESCE_MS + 2000, stopping, 'the stop');
+  const flushAt = posted.findIndex((m) => m.op === 'flush');
+  if (flushAt < 0) fail('no flush after the timeout');
+  if (!posted.some((m) => m.op === 'closed' && m.cid === 3)) fail('the stuck connection was not closed');
+  onFrameOf('{"id":"late","result":"ok"}');
+  release();
+  await tick(20);
+  if (posted.slice(flushAt).some((m) => m.op === 'frame')) fail('a frame after the fence went out');
+  const late = posted.find((m) => m.op === 'reply' && m.id === 21);
+  if (late?.ok) fail(`the fenced op reported success: ${JSON.stringify(late)}`);
 });
 
 // The browser entry's stop (browser.ts), on a fake `Worker` global: a planned stop flushes the

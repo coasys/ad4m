@@ -39,6 +39,12 @@ export interface WebExecutorOptions {
    */
   assets?: Record<string, string>
   /**
+   * Gets the Worker's host right after it is created, before the boot finishes: boot progress
+   * and the early ops reach the caller from there. `startTabExecutor` uses it. The `abort`
+   * stops the Worker before its `ready` (this tab lost the leader lock mid-boot).
+   */
+  onHost?: (host: WorkerHost, abort: () => void) => void
+  /**
    * Called for every `{op:'progress'}` the Worker posts, from the first ('wasm'): wired
    * before `boot` so the early phases reach it — assigning `host.onProgress` after
    * `startWebExecutor` resolves would miss everything up to 'ready'.
@@ -89,6 +95,7 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   const worker = new Worker(url, { type: 'module', name: JSON.stringify({ name, persist, assets: options.assets }) })
   const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
+  options.onHost?.(host, () => { worker.terminate(); host.died('the web executor boot was aborted: this tab lost the leader lock') })
   worker.addEventListener('message', (event) => host.receive(event.data))
   // A script that does not load (404, CSP, cross-origin) fires `error` with no message.
   worker.addEventListener('error', (event) =>
@@ -96,10 +103,12 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   worker.addEventListener('messageerror', () => host.died('web executor Worker sent a message that could not be read'))
   // The Worker's first progress post ends the worker-start measurement: script fetched and
   // evaluated (its own phases — 'wasm' on — follow). This watches once, hands the post on,
-  // and leaves `onProgress` to the caller's.
+  // and leaves the caller's sink after it — `onHost`'s handler (a tab routes its own
+  // progress through there), else `onProgress`.
+  const attached = host.onProgress
   host.onProgress = (update) => {
     console.log(`[ad4m boot] phase worker-start took ${Math.round(performance.now() - workerAt)} ms`)
-    host.onProgress = options.onProgress ?? null
+    host.onProgress = attached ?? options.onProgress ?? null
     try { host.onProgress?.(update) } catch {}
   }
   host.boot(options.config ?? {}, options.logLevel)
@@ -157,8 +166,8 @@ export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
     silentMs: options.silentMs,
     takeoverMs: options.takeoverMs,
     autoTakeover: options.autoTakeover,
-    startLeader: async (onProgress) => {
-      const executor = await startWebExecutor({ ...options, name, onProgress })
+    startLeader: async (attach) => {
+      const executor = await startWebExecutor({ ...options, name, onHost: attach })
       return { host: executor.host, stop: () => executor.terminate() }
     },
   })
