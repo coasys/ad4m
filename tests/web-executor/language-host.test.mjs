@@ -231,6 +231,31 @@ export async function teardown() {}`, '{}');
     if (g.dom !== true) throw new Error('the DOM stubs are incomplete');
     return 'HTMLElement-extending and Buffer-using bundle loaded';
   }],
+  ['a language gets a logical storage directory, Holochain stays unavailable', async () => {
+    // p-diff-sync's init touches languageStorageDirectory() before any
+    // Holochain call; the notAvailable stub failed every install of it.
+    // The host contract allows a logical per-language path (§7.3).
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    await loadFetchedLanguage(core, languageHost, 'QmStorageDirProbe',
+      `import { languageStorageDirectory, holochainCall } from "ad4m:host";
+export const name = "storage-dir-probe";
+export async function init() {
+  const g = globalThis.__storageDirProbe = {};
+  try { g.dir = languageStorageDirectory(); } catch (e) { g.dir = 'err:' + e.message; }
+  try { holochainCall(); g.holochain = 'answered'; } catch (e) { g.holochain = 'err:' + e.message; }
+}
+export async function teardown() {}`, '{}');
+    const g = globalThis.__storageDirProbe;
+    if (g?.dir !== '/lang-storage/QmStorageDirProbe') {
+      throw new Error(`languageStorageDirectory: ${g?.dir}`);
+    }
+    if (!/^err:.*not available/.test(g.holochain)) {
+      throw new Error(`holochainCall did not refuse: ${g.holochain}`);
+    }
+    return 'the directory is /lang-storage/<address>, Holochain still refuses';
+  }],
   ['agentSign reaches the core through the shipped host', async () => {
     // The agent languages sign their expression proofs with agentSign — a
     // raw-payload signature, `agent_sign` on native. The shim delegates it to
