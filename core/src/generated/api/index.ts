@@ -113,7 +113,6 @@ export type { ModelType } from "./ModelType";
 // The identity calls (identity.*) and agent.get's answer.
 export type { AcceptJoinParams } from "./AcceptJoinParams";
 export type { AgentWithIdentity } from "./AgentWithIdentity";
-export type { BotView } from "./BotView";
 export type { CancelJoinParams } from "./CancelJoinParams";
 export type { ClaimOfferParams } from "./ClaimOfferParams";
 export type { ClaimOfferResult } from "./ClaimOfferResult";
@@ -121,7 +120,6 @@ export type { ClaimView } from "./ClaimView";
 export type { CosignInceptParams } from "./CosignInceptParams";
 export type { DeviceKeys } from "./DeviceKeys";
 export type { DeviceView } from "./DeviceView";
-export type { DidBotScope } from "./DidBotScope";
 export type { DidDocument } from "./DidDocument";
 export type { DidDocumentMetadata } from "./DidDocumentMetadata";
 export type { DidResolutionMetadata } from "./DidResolutionMetadata";
