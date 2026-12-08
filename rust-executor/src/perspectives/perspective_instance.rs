@@ -1310,19 +1310,95 @@ impl PerspectiveInstance {
         Ok(())
     }
 
+    /// The `neighbourhood` field of a neighbourhood handle that restored
+    /// without one (a NULL or unparseable column, a synthetic handle): the
+    /// handle's `shared_url` still names it — a join's `neighbourhood://<expr>`
+    /// refetches the expression through the neighbourhood language and the
+    /// handle writes it back, waking this loop to attach. Answers whether the
+    /// handle holds a neighbourhood after the call; a fetch that fails or finds
+    /// none logs at warn so the caller retries on its backoff.
+    async fn recover_neighbourhood(&self) -> bool {
+        let Some(url) = self.persisted.load().shared_url.clone() else {
+            return false;
+        };
+        let Some(address) = url.strip_prefix("neighbourhood://") else {
+            return false;
+        };
+        let neighbourhood = match LanguageController::get_neighbourhood(address.to_string()).await {
+            Ok(Some(neighbourhood)) => neighbourhood,
+            Ok(None) => {
+                log::warn!(
+                    "ensure_link_language: neighbourhood {} of perspective {} is not fetchable; the link language stays unattached",
+                    url,
+                    self.uuid
+                );
+                return false;
+            }
+            Err(e) => {
+                log::warn!(
+                    "ensure_link_language: neighbourhood fetch {} for perspective {} failed: {}",
+                    url,
+                    self.uuid,
+                    e
+                );
+                return false;
+            }
+        };
+        match update_perspective_with(&self.uuid, |h| {
+            if h.neighbourhood.is_none() {
+                h.neighbourhood = Some(neighbourhood.clone());
+            }
+        })
+        .await
+        {
+            Ok(_) => {
+                log::info!(
+                    "ensure_link_language: recovered neighbourhood {} of perspective {}",
+                    url,
+                    self.uuid
+                );
+                true
+            }
+            Err(e) => {
+                log::warn!(
+                    "ensure_link_language: neighbourhood write-back for perspective {} failed: {}",
+                    self.uuid,
+                    e
+                );
+                false
+            }
+        }
+    }
+
     /// Attach this neighbourhood's link language as soon as it can be: at
     /// once for a perspective that is one, the moment a publish makes it one
     /// (`update_perspective_with` wakes this loop), and with backoff while the
-    /// install fails. A private perspective waits without a timer.
+    /// install fails. A private perspective waits without a timer; a
+    /// neighbourhood handle that restored without its `neighbourhood` recovers
+    /// it from `shared_url` (`recover_neighbourhood`) instead of waiting on a
+    /// wake that never comes.
     async fn ensure_link_language(&self) {
         let mut retry = LINK_LANGUAGE_RETRY_MIN;
         // One immediate check after an install that worked, rather than a wait.
         let mut just_installed = false;
         while !self.is_teardown.load(Ordering::Acquire) {
-            let Some(nh) = self.persisted.load().neighbourhood.clone() else {
-                self.wakes.link_language.notified().await;
+            if self.persisted.load().neighbourhood.is_none() {
+                if !self.recover_neighbourhood().await {
+                    // A private perspective (no shared_url) waits without a
+                    // timer; a neighbourhood whose recovery failed retries on
+                    // the same backoff as installs.
+                    if self.persisted.load().shared_url.is_some() {
+                        tokio::select! {
+                            _ = sleep(retry) => retry = std::cmp::min(retry * 2, LINK_LANGUAGE_RETRY_MAX),
+                            _ = self.wakes.link_language.notified() => retry = LINK_LANGUAGE_RETRY_MIN,
+                        }
+                    } else {
+                        self.wakes.link_language.notified().await;
+                    }
+                }
                 continue;
-            };
+            }
+            let nh = self.persisted.load().neighbourhood.clone().unwrap();
             log::debug!(
                 "ensure_link_language: checking language {} for perspective",
                 nh.data.link_language
@@ -1349,7 +1425,7 @@ impl PerspectiveInstance {
                             continue;
                         }
                         Err(e) => {
-                            log::debug!(
+                            log::warn!(
                                 "ensure_link_language: install_language({}) failed, retrying in {:?}: {}",
                                 nh.data.link_language, retry, e
                             );
@@ -10740,8 +10816,11 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(
-            KelCache::open(&dir.path().join("ad4m_db.sqlite"), vec![store_key().multikey()])
-                .unwrap(),
+            KelCache::open(
+                &dir.path().join("ad4m_db.sqlite"),
+                vec![store_key().multikey()],
+            )
+            .unwrap(),
         );
         let store = Arc::new(FakeStore::new(log.events.clone()));
         let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
@@ -10769,8 +10848,11 @@ mod tests {
         let again = crate::identity::with_test_resolver(
             Arc::new(Resolver::new(
                 Arc::new(
-                    KelCache::open(&dir.path().join("second.sqlite"), vec![store_key().multikey()])
-                        .unwrap(),
+                    KelCache::open(
+                        &dir.path().join("second.sqlite"),
+                        vec![store_key().multikey()],
+                    )
+                    .unwrap(),
                 ),
                 store.clone() as Arc<dyn crate::identity::backend::IdentityBackend>,
                 None,
@@ -10793,7 +10875,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restart_with_an_empty_kel_cache_keeps_a_counted_row_through_a_revocation_made_while_offline() {
+    async fn a_restart_with_an_empty_kel_cache_keeps_a_counted_row_through_a_revocation_made_while_offline(
+    ) {
         restart_with_empty_kel_cache(172, true).await;
     }
 

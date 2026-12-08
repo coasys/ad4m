@@ -1370,12 +1370,23 @@ impl Ad4mDb {
                 let owners_json: Option<String> = row.get(5)?;
                 let owners = owners_json.and_then(|json| serde_json::from_str(&json).ok());
 
+                let uuid: String = row.get(1)?;
+                let neighbourhood = row
+                    .get::<usize, Option<String>>(2)?
+                    .and_then(|json| match serde_json::from_str(&json) {
+                        Ok(nh) => Some(nh),
+                        Err(e) => {
+                            log::warn!(
+                                "Stored neighbourhood of perspective {uuid} failed to deserialize ({e}); the handle reads it as absent"
+                            );
+                            None
+                        }
+                    });
+
                 Ok(PerspectiveHandle {
                     name: row.get(0)?,
-                    uuid: row.get(1)?,
-                    neighbourhood: row
-                        .get::<usize, Option<String>>(2)?
-                        .and_then(|n| serde_json::from_str(&n).ok()),
+                    uuid,
+                    neighbourhood,
                     shared_url: row.get(3)?,
                     state: serde_json::from_str(row.get::<usize, String>(4)?.as_str())
                         .expect("Could not deserialize perspective state from DB"),
@@ -1398,12 +1409,23 @@ impl Ad4mDb {
             let owners_json: Option<String> = row.get(5)?;
             let owners = owners_json.and_then(|json| serde_json::from_str(&json).ok());
 
+            let uuid: String = row.get(1)?;
+            let neighbourhood = row
+                .get::<usize, Option<String>>(2)?
+                .and_then(|json| match serde_json::from_str(&json) {
+                    Ok(nh) => Some(nh),
+                    Err(e) => {
+                        log::warn!(
+                            "Stored neighbourhood of perspective {uuid} failed to deserialize ({e}); the handle reads it as absent"
+                        );
+                        None
+                    }
+                });
+
             Ok(PerspectiveHandle {
                 name: row.get(0)?,
-                uuid: row.get(1)?,
-                neighbourhood: row
-                    .get::<usize, Option<String>>(2)?
-                    .and_then(|n| serde_json::from_str(&n).ok()),
+                uuid,
+                neighbourhood,
                 shared_url: row.get(3)?,
                 state: serde_json::from_str(row.get::<usize, String>(4)?.as_str())
                     .expect("Could not deserialize perspective state from DB"),
