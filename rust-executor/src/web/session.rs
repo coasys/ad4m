@@ -3,8 +3,8 @@
 //!
 //! The loop is native's own (`api::rpc_session`: `Connection` + `serve`), so `ping`,
 //! `request.cancel`, the `events.watch` filter, the live queries bound to the connection and
-//! its query slots behave as on the axum socket. Events come from `build_event_stream`, per
-//! connection, as `ws_rpc.rs` builds them.
+//! its query slots behave as on the axum socket. `serve` builds the connection's events from
+//! its context, as for the axum socket: this side supplies only frames in and frames out.
 //!
 //! Each connection is the operator, with no token (decision 6): `RequestContext::open("",
 //! &None, Loopback)`, as `boot` opens it, with a fresh `connection_id`.
@@ -16,8 +16,7 @@ use std::sync::Arc;
 use futures::channel::mpsc as futures_mpsc;
 
 use crate::agent::capabilities::ListenerReach;
-use crate::api::events_ws::build_event_stream;
-use crate::api::rpc_session::{serve, Connection, EventStream, PONG};
+use crate::api::rpc_session::{serve, Connection, PONG};
 use crate::types::RequestContext;
 
 /// The page's end of one connection: frames in with [`send`](Self::send), and
@@ -87,19 +86,7 @@ pub fn connect(
         }
         on_closed();
     });
-    crate::rt::spawn(async move {
-        let events: EventStream = if ctx.session.is_authenticated() {
-            build_event_stream(
-                ctx.session.clone(),
-                conn.interest(),
-                ctx.connection_id.clone(),
-            )
-            .await
-        } else {
-            Box::pin(futures::stream::pending())
-        };
-        serve(conn, incoming, events).await;
-    });
+    crate::rt::spawn(serve(conn, incoming));
     Ok(Socket {
         input,
         connection_id,

@@ -13,7 +13,7 @@ use crate::agent::capabilities::{get_user_default_capabilities, ALL_CAPABILITY};
 use crate::agent::session::{Principal, Session};
 use crate::agent::AgentContext;
 use crate::api::events_ws::build_event_stream;
-use crate::api::rpc_session::{serve, Connection};
+use crate::api::rpc_session::{serve_with_events, Connection};
 use crate::api::tests::support::{admin_ctx, registered_perspective};
 use crate::api::ws_handler::{build_handler_map, HandlerMap};
 use crate::events::{Audience, Event, Topic};
@@ -68,7 +68,7 @@ impl Socket {
         let conn = Connection::new(Arc::new(handlers), ctx, tx);
         let connection = Some(connection_id.clone());
         let events = build_event_stream(listener(did), conn.interest(), connection).await;
-        let served = tokio::spawn(serve(conn, UnboundedReceiverStream::new(incoming), events));
+        let served = tokio::spawn(serve_with_events(conn, UnboundedReceiverStream::new(incoming), events));
         Self {
             connection_id,
             input: Some(input),
@@ -545,7 +545,7 @@ async fn an_event_stream_that_ends_ends_the_session() {
     let conn = Connection::new(Arc::new(build_handler_map()), admin_ctx(), tx);
     tokio::time::timeout(
         Duration::from_secs(5),
-        serve(
+        serve_with_events(
             conn,
             UnboundedReceiverStream::new(incoming),
             Box::pin(futures::stream::empty()),
@@ -582,7 +582,7 @@ async fn a_revocation_cancels_the_calls_in_flight() {
         Arc::new(RequestContext::for_session(session)),
         tx,
     );
-    let served = tokio::spawn(serve(
+    let served = tokio::spawn(serve_with_events(
         conn,
         UnboundedReceiverStream::new(incoming),
         Box::pin(futures::stream::pending()),

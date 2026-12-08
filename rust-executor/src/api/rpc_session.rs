@@ -527,14 +527,38 @@ fn outcome(response: &str) -> String {
         .map_or("ok".to_string(), |code| format!("error:{code}"))
 }
 
-/// Serve one connection until `incoming` ends or the token stops working:
-/// answer each client message and forward `events`, a stream built with the
-/// connection's [`Connection::interest`] and its `connection_id`. When the
+/// Serve one connection until `incoming` ends or the token stops working. A transport
+/// supplies only frames in (`incoming`) and frames out (the connection's `tx`): the event
+/// stream comes from the connection's own context. An authenticated session gets
+/// `build_event_stream` with the connection's [`Connection::interest`] and its
+/// `connection_id`; an anonymous one (no token, for example on an executor that has an admin
+/// credential) gets a stream that never yields. The stream carries the updates of the live
+/// queries this connection opens, watched or not.
+pub(crate) async fn serve<S>(conn: Connection, incoming: S)
+where
+    S: futures::Stream<Item = String>,
+{
+    let events: EventStream = if conn.ctx.session.is_authenticated() {
+        super::events_ws::build_event_stream(
+            conn.ctx.session.clone(),
+            conn.interest(),
+            conn.ctx.connection_id.clone(),
+        )
+        .await
+    } else {
+        Box::pin(futures::stream::pending())
+    };
+    serve_with_events(conn, incoming, events).await;
+}
+
+/// [`serve`] with a given event stream: answer each client message and forward `events`, a
+/// stream built with the connection's [`Connection::interest`] and its `connection_id`. Tests
+/// use it to supply a stream for a listener of their choice. When the
 /// client is gone the event task stops, the connection's subscriptions end,
 /// and calls still in flight finish and reply to `tx`. `events` ends when the
 /// token stops working (see `build_event_stream`), and that ends the session
 /// too.
-pub(crate) async fn serve<S>(conn: Connection, incoming: S, mut events: EventStream)
+pub(crate) async fn serve_with_events<S>(conn: Connection, incoming: S, mut events: EventStream)
 where
     S: futures::Stream<Item = String>,
 {
