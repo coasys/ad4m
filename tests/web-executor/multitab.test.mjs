@@ -312,6 +312,96 @@ test('an early op called right after startTab, before the lock grant, is answere
   a.close();
 });
 
+/** A booting fake Worker: early ops answer at once, the rest run (counted) once `storage` resolves, unless terminated. */
+function gatedWorker(storage) {
+  const executed = [];
+  const replies = [];
+  let terminated = false;
+  let host;
+  host = new WorkerHost((message) => queueMicrotask(() => {
+    if (terminated) return;
+    if (message.op === 'send') {
+      storage.then(() => { if (!terminated) executed.push(`frame:${message.text}`); });
+      return;
+    }
+    if (message.op !== 'call') return;
+    const run = () => {
+      if (terminated) return;
+      executed.push(message.call);
+      replies.push(message.id);
+      host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call } });
+    };
+    if (['agent.peek', 'executor.status', 'log.tail'].includes(message.call)) run();
+    else storage.then(run);
+  }));
+  const abort = () => { terminated = true; host.died('aborted'); };
+  return { host, abort, executed, replies, get terminated() { return terminated; } };
+}
+
+test('a mutation queued before the lock grant runs once on promotion, with one reply', async () => {
+  const n = names();
+  let finish;
+  const storage = new Promise((resolve) => { finish = resolve; });
+  let w;
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    w = gatedWorker(storage);
+    attach(w.host, w.abort);
+    await storage;
+    return { host: w.host, stop: () => w.host.shutDown() };
+  } });
+  // No tick: queued on the relay before the grant, then moved to the booting Worker.
+  let settled = 0;
+  const loaded = a.call('language.load', { address: 'x' }).then((r) => { settled++; return r; });
+  await tick(30);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  const reply = await within(500, loaded, 'language.load reply');
+  await tick(30);
+  if (reply.call !== 'language.load') fail(`language.load answered ${JSON.stringify(reply)}`);
+  const runs = w.executed.filter((c) => c === 'language.load').length;
+  if (runs !== 1) fail(`language.load executed ${runs} times, want 1`);
+  if (w.replies.length !== w.executed.length) fail(`${w.replies.length} replies for ${w.executed.length} ops`);
+  if (settled !== 1) fail(`settled ${settled} times`);
+  a.close();
+});
+
+test('close during an attached boot fences it: nothing runs after close, the lock waits for the stop', async () => {
+  const n = names();
+  let finish;
+  const storage = new Promise((resolve) => { finish = resolve; });
+  let w;
+  let stopped = false;
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    w = gatedWorker(storage);
+    attach(w.host, w.abort);
+    await storage;
+    return { host: w.host, stop: () => { stopped = true; w.host.shutDown(); } };
+  } });
+  const early = a.call('language.load', { address: 'early' }).then(() => 'ok', (e) => e.message);
+  await tick(30);
+  if (!w) fail('no boot');
+  const late = a.call('perspective.add', {}).then(() => 'ok', (e) => e.message);
+  const socket = new a.WorkerSocket('ws://x');
+  const closed = closeOf(socket);
+  await within(500, new Promise((resolve) => socket.addEventListener('open', resolve)), 'socket open on the booting Worker');
+  socket.send('frame-before-close');
+  await tick(10);
+  a.close();
+  a.leading.catch(() => {});
+  if (!w.terminated) fail('close did not abort the attached boot');
+  const results = await within(500, Promise.all([early, late]), 'queued ops settled at close');
+  if (results.some((r) => r === 'ok')) fail(`ops answered after close: ${results}`);
+  await within(500, closed, 'socket closed at close');
+  const c = probe(n);
+  await tick(30);
+  if (c.led) fail('another tab led before the closed tab\'s boot settled');
+  finish();
+  await tick(50);
+  if (w.executed.length) fail(`executed after close: ${w.executed}`);
+  await within(2000, c.tab.leading, 'probe leading after the boot settled');
+  c.tab.close();
+});
+
 test('a socket opened right after startTab moves to the booting Worker, unclosed, with its frames', async () => {
   const n = names();
   let finish;
