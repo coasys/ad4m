@@ -121,14 +121,27 @@ for (const [type, params, check] of steps) {
 // observing the survivor's next delta catches accidentally sweeping both loops.
 const within = (p, what) => Promise.race([p, new Promise((_, reject) =>
   realSetTimeout(() => reject(new Error('missing ' + what)), 5000))]);
+// An update for unordered rows carries either a full `result` or a delta `added`,
+// depending on insertion order; accept both, still only for the survivor's id.
+function survivorSaw(frame) {
+  if (frame.type !== 'query-subscription-update' || frame.subscriptionId !== 'survivor') return false;
+  return JSON.stringify(frame.result ?? frame.added ?? []).includes('test://smoke/live-target');
+}
+for (const [shape, frame] of [
+  ['result', { type: 'query-subscription-update', subscriptionId: 'survivor', result: [{ o: 'test://smoke/live-target' }] }],
+  ['added', { type: 'query-subscription-update', subscriptionId: 'survivor', added: [{ o: 'test://smoke/live-target' }] }],
+]) if (!survivorSaw(frame)) throw new Error('survivor check misses a ' + shape + ' update');
+if (survivorSaw({ type: 'query-subscription-update', subscriptionId: 'closed', result: [{ o: 'test://smoke/live-target' }] }))
+  throw new Error('survivor check accepts another subscription');
+if (survivorSaw({ type: 'query-subscription-update', subscriptionId: 'survivor', result: [{ o: 'test://smoke/other' }] }))
+  throw new Error('survivor check accepts another target');
 function queryConnection() {
   const closed = Promise.withResolvers(), changed = Promise.withResolvers();
   const replies = new Map();
   const conn = core.connect((text) => {
     const frame = JSON.parse(text);
     replies.get(frame.id)?.resolve(frame);
-    if (frame.type === 'query-subscription-update' && frame.subscriptionId === 'survivor' &&
-        JSON.stringify(frame.result ?? []).includes('test://smoke/live-target')) changed.resolve();
+    if (survivorSaw(frame)) changed.resolve();
   }, closed.resolve);
   return {
     async subscribe(subscriptionId) {
