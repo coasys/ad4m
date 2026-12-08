@@ -5,7 +5,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use js_sys::{Function, Object, Promise, Reflect};
-use rust_executor::ai_service::providers::http::credentialed_http;
+use rust_executor::ai_service::providers::http::{credentialed_http, redirect_guard};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -81,6 +81,131 @@ async fn a_credentialed_request_that_is_not_redirected_still_goes_through() {
         .expect("answered");
     let _ = call(&server, "close", &[]);
     assert_eq!(answer.text().await.unwrap(), "ok");
+}
+
+/// A fake global whose `fetch` counts its calls, with `Request` given by `request_src`.
+fn fake_global(request_src: &str) -> (JsValue, Function) {
+    let make = Function::new_with_args(
+        "",
+        &format!(
+            "const g = {{ calls: 0, Request: {request_src} }};
+             g.fetch = (x) => {{ g.calls++; return Promise.resolve('sent'); }};
+             return g;"
+        ),
+    );
+    let global = make.call0(&JsValue::UNDEFINED).unwrap();
+    let read = Function::new_with_args("g", "return g.calls");
+    (global, read)
+}
+
+fn calls(global: &JsValue, read: &Function) -> f64 {
+    read.call1(&JsValue::UNDEFINED, global)
+        .unwrap()
+        .as_f64()
+        .unwrap()
+}
+
+fn credentialed_request() -> JsValue {
+    Function::new_no_args("return {headers: new Headers({'x-api-key': 'k'})}")
+        .call0(&JsValue::UNDEFINED)
+        .unwrap()
+}
+
+#[wasm_bindgen_test]
+async fn a_guard_that_cannot_be_installed_is_an_error_and_sends_nothing() {
+    let (global, read) = fake_global("function(){}");
+    Function::new_with_args("g", "Object.freeze(g)")
+        .call1(&JsValue::UNDEFINED, &global)
+        .unwrap();
+    assert!(redirect_guard::wrap(&global).is_err());
+    assert_eq!(calls(&global, &read), 0.0);
+}
+
+#[wasm_bindgen_test]
+async fn a_credentialed_request_that_cannot_be_protected_is_rejected_unsent() {
+    let (global, read) = fake_global("function(){ throw new Error('no Request') }");
+    redirect_guard::wrap(&global).expect("installs");
+    let fetch: Function = Reflect::get(&global, &"fetch".into())
+        .unwrap()
+        .unchecked_into();
+    let sent: Promise = fetch
+        .call1(&global, &credentialed_request())
+        .unwrap()
+        .unchecked_into();
+    assert!(
+        JsFuture::from(sent).await.is_err(),
+        "construction failure rejects"
+    );
+    assert_eq!(
+        calls(&global, &read),
+        0.0,
+        "the original request was not sent"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn a_json_post_keeps_its_body_under_the_guard_and_a_302_does_not_forward_the_key() {
+    let bodies: Rc<RefCell<Vec<String>>> = Rc::default();
+    let seen: Rc<RefCell<Vec<Option<String>>>> = Rc::default();
+    let (b, k) = (bodies.clone(), seen.clone());
+    let (target, target_port, _h1) = server(move |req, res| {
+        let headers = Reflect::get(&req, &"headers".into()).unwrap();
+        k.borrow_mut().push(
+            Reflect::get(&headers, &"x-api-key".into())
+                .unwrap()
+                .as_string(),
+        );
+        call(&res, "end", &["{}".into()]);
+    })
+    .await;
+    let location = format!("http://127.0.0.1:{target_port}/stolen");
+    let (origin, origin_port, _h2) = server(move |req, res| {
+        let method = Reflect::get(&req, &"url".into())
+            .unwrap()
+            .as_string()
+            .unwrap();
+        if method.ends_with("/echo") {
+            let b = b.clone();
+            let res2 = res.clone();
+            let on_data: Closure<dyn FnMut(JsValue)> = Closure::new(move |chunk: JsValue| {
+                b.borrow_mut().push(chunk.as_string().unwrap_or_default());
+                call(&res2, "end", &["ok".into()]);
+            });
+            call(&req, "setEncoding", &["utf8".into()]);
+            call(&req, "once", &["data".into(), on_data.as_ref().clone()]);
+            on_data.forget();
+        } else {
+            let headers = Object::new();
+            Reflect::set(&headers, &"location".into(), &location.clone().into()).unwrap();
+            call(&res, "writeHead", &[302.into(), headers.into()]);
+            call(&res, "end", &[]);
+        }
+    })
+    .await;
+    let client = credentialed_http(Duration::from_secs(5)).build().unwrap();
+    let echoed = client
+        .post(format!("http://127.0.0.1:{origin_port}/echo"))
+        .header("x-api-key", "sk-secret-123")
+        .json(&serde_json::json!({"model": "m"}))
+        .send()
+        .await
+        .expect("answered");
+    let redirected = client
+        .post(format!("http://127.0.0.1:{origin_port}/v1/chat"))
+        .header("x-api-key", "sk-secret-123")
+        .json(&serde_json::json!({"model": "m"}))
+        .send()
+        .await;
+    let _ = call(&origin, "close", &[]);
+    let _ = call(&target, "close", &[]);
+    assert_eq!(echoed.text().await.unwrap(), "ok");
+    assert_eq!(bodies.borrow().as_slice(), [r#"{"model":"m"}"#]);
+    assert!(redirected.is_err());
+    assert!(
+        seen.borrow().is_empty(),
+        "key forwarded: {:?}",
+        seen.borrow()
+    );
 }
 
 async fn import_module(specifier: &str) -> JsValue {
