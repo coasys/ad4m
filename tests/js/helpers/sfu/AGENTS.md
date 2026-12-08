@@ -378,8 +378,8 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   from the selector or a gap. A receiver's own PLI is not limited.
 - F: per audio track the larger of `AUDIO_RESERVE_BPS` 64 kbit/s and its
   measured rate, plus each video without simulcast; it is never touched.
-- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 2 s, `STEP_DOWN_IMMEDIATE`
-  0.50, `STEP_DOWN_CONFIRM` 4 s (`2 * RATE_WINDOW`). A shortfall is an
+- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 2 s, `ESTIMATE_SETTLED` 10 s,
+  `STEP_DOWN_IMMEDIATE` 0.50, `STEP_DOWN_CONFIRM` 4 s (`2 * RATE_WINDOW`). A shortfall is an
   estimate strictly under the traffic (E < C + F). At the traffic a link
   with no bottleneck settles, and that is not a cap. At or under 0.50 of
   the traffic the step is immediate and backdated by `STEP_DOWN_CONFIRM`,
@@ -388,7 +388,8 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   have both shown the shortfall. Downlink NACKs are not a separate signal:
   str0m emits `MediaEgressStats` on this same 30 s stats timer, and a NACK
   in that interval can predate the shortfall. An upgrade hold starts at
-  E >= H * (C + F + step), and the step is granted at its end only if the
+  E >= H * (C + F + step), or at E >= C + F + step once no report has replaced
+  E for `ESTIMATE_SETTLED`, and the step is granted at its end only if the
   latest estimate is at E >= C + F + step, so an earlier reading alone never
   buys a layer. With no bottleneck, str0m's estimate settles near the traffic it carries
   (about 1.5 times at full state). An overuse sets the estimate to 0.85 of
@@ -400,14 +401,20 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   or at the traffic itself, undid that grant and the climb back outlasted
   the e2e waits. A shaped downlink still forwarding layers the cap cannot
   carry is far below the immediate line (700 kbit/s against two high layers
-  is about 0.2).
+  is about 0.2). A burst of loss on a loaded host can leave a receiver's
+  estimate standing for the rest of a call, at 1.0 to 1.15 times the traffic
+  with its last step: str0m stops probing a loss-limited estimate, and
+  nothing tells the SFU. H alone kept such a receiver on a low layer, hence
+  `ESTIMATE_SETTLED`, two of str0m's 5 s probe intervals.
 
 Rules, per receiver, run on an estimate event, a track-set or ceiling change,
 a committed switch, a change in a track's set of live layers (a layer starts,
 or stops after `LAYER_TIMEOUT`), a layer or video that resumes after
 `LAYER_TIMEOUT`, or a deadline. There is no periodic tick: the earliest
-deadline (the hold's end, the step-down confirmation's next rate window, or
-the moment a live layer's rate is first measured) lowers the loop's timeout.
+deadline (the hold's end, the step-down confirmation's next rate window, the
+moment a live layer's rate is first measured, or, with a step up left and no
+hold, the moment the estimate settles, then every `RATE_WINDOW`) lowers the
+loop's timeout.
 
 - When E <= 0.50 * (C + F) (`STEP_DOWN_IMMEDIATE`), one video track drops
   one live layer at once (largest saving first, ties by stable id), one per
@@ -424,7 +431,8 @@ the moment a live layer's rate is first measured) lowers the loop's timeout.
   the timers and never steps.
 - Upgrades: the receiver has one hold (`hold_since`), and one hold grants one
   step. It starts when the estimate fits the cheapest step,
-  E >= H * (C + F + step), and lasts `UPGRADE_HOLD`. A dip does not end it,
+  E >= H * (C + F + step), without H when E is `ESTIMATE_SETTLED` old, and
+  lasts `UPGRADE_HOLD`. A dip does not end it,
   because a loaded host's estimate is a sawtooth: a probe reads far above the
   line and overuse drops it within a second or two. At its end only the
   cheapest step is granted, and only if the latest estimate covers
@@ -458,6 +466,9 @@ the moment a live layer's rate is first measured) lowers the loop's timeout.
   as a middle layer can measure above the top one).
 - A cap change is logged at `debug` (`rust_executor::sfu::simulcast`:
   receiver, track, old and new layer, estimate, fixed, spent, layer rates).
+  At `trace`, each allocation run with an estimate logs what it judged
+  (`SFU budget`: estimate and its age, traffic, hold, layers and their rates),
+  also when it changes nothing.
 
 The e2e video source (`videoSource`, `tests/js/helpers/sfu/e2e/media.ts`) is
 a drifting gradient with soft moving discs and light noise: it compresses like
