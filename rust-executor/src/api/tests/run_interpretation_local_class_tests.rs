@@ -10,10 +10,9 @@ use crate::perspectives::interpretation_test_support::{llama_model, task_reply, 
 /// `scratch` is a Local property.
 const PRIVATE_NOTE_SDNA: &str = r#"{
   "target_class":"ns://PrivateNote",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://private_note"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://private_note","min_count":1,"max_count":1},
-    {"path":"ns://scratch","name":"scratch","local":true,"min_count":0,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://scratch","target":"value"}]}
+    {"path":"ns://scratch","name":"scratch","local":true,"min_count":0,"max_count":1,"resolve_language":"literal"}
   ]
 }"#;
 

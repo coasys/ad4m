@@ -470,6 +470,7 @@ impl Ad4mMcpHandler {
             .with_route((Self::get_flows_tool_attr(), Self::get_flows))
             .with_route((Self::flow_state_tool_attr(), Self::flow_state))
             .with_route((Self::flow_actions_tool_attr(), Self::flow_actions))
+            .with_route((Self::flow_propose_tool_attr(), Self::flow_propose))
             .with_route((
                 Self::flow_proposal_accept_tool_attr(),
                 Self::flow_proposal_accept,
@@ -920,30 +921,18 @@ pub(crate) mod test_support {
     pub(crate) fn class_shape(class: &str) -> String {
         json!({
             "target_class": format!("attack://{class}"),
-            "constructor_actions": [{
-                "action": "addLink", "source": "this",
-                "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": format!("attack://{class}"),
-            }],
             "properties": [
+                {
+                    "path": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "name": "rdfType",
+                    "default_value": format!("attack://{class}"), "max_count": 1, "writable": false,
+                },
                 {
                     "path": "attack://body", "name": "body", "datatype": "xsd:string",
                     "min_count": 1, "max_count": 1, "writable": true,
-                    "setter": [{
-                        "action": "setSingleTarget", "source": "this",
-                        "predicate": "attack://body", "target": "value",
-                    }],
                 },
                 {
                     "path": "ad4m://has_child", "name": "items", "collection": true,
                     "writable": true,
-                    "adder": [{
-                        "action": "addLink", "source": "this",
-                        "predicate": "ad4m://has_child", "target": "value",
-                    }],
-                    "remover": [{
-                        "action": "removeLink", "source": "this",
-                        "predicate": "ad4m://has_child", "target": "value",
-                    }],
                 },
             ],
         })

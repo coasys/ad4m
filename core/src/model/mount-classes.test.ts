@@ -145,96 +145,56 @@ describe("call action options", () => {
     });
 });
 
-describe("non-mount classes are unchanged", () => {
+describe("a shape holds no write programs", () => {
     @Model({ name: "Plain" })
     class Plain {
         @Property({ through: "plain://title", required: true, initial: "x" })
         title!: string;
 
+        @Property({ through: "plain://note", required: true })
+        note!: string;
+
         @HasMany({ through: "plain://item" })
         items!: string[];
     }
 
-    it("keeps link actions: setSingleTarget setter, addLink/remover, constructor addLink", () => {
+    it("declares defaults and cardinality, from which the executor derives the writes", () => {
         const json = (Plain as any).generateSHACL().shape.toJSON();
         const props = Object.fromEntries(json.properties.map((p: any) => [p.name, p]));
 
-        expect(props.title.setter).toEqual([
-            { action: "setSingleTarget", source: "this", predicate: "plain://title", target: "value" },
-        ]);
-        expect(props.items.adder).toEqual([
-            { action: "addLink", source: "this", predicate: "plain://item", target: "value" },
-        ]);
-        expect(props.items.remover).toEqual([
-            { action: "removeLink", source: "this", predicate: "plain://item", target: "value" },
-        ]);
-        expect(json.constructor_actions).toEqual([
-            { action: "addLink", source: "this", predicate: "plain://title", target: "x" },
-        ]);
-        expect(json.destructor_actions).toEqual([
-            { action: "removeLink", source: "this", predicate: "plain://title", target: "*" },
-        ]);
-        // Read-only still declares writable: false outside mount mode.
-        expect(props.items.writable).toBeUndefined();
+        expect(json.constructor_actions).toBeUndefined();
+        expect(json.destructor_actions).toBeUndefined();
+        for (const property of json.properties) {
+            expect(property.setter).toBeUndefined();
+            expect(property.adder).toBeUndefined();
+            expect(property.remover).toBeUndefined();
+        }
+        expect(props.title.default_value).toBe("x");
+        // A required property without `initial` starts with the placeholder.
+        expect(props.note.default_value).toBe("literal:string:uninitialized");
+        expect(props.items.default_value).toBeUndefined();
+    });
+
+    it("keeps the default through the stored links", () => {
+        const shape = (Plain as any).generateSHACL().shape as SHACLShape;
+        const read = SHACLShape.fromLinks(shape.toLinks(), shape.nodeShapeUri);
+        expect(read.properties.find((p) => p.name === "note")?.defaultValue).toBe("literal:string:uninitialized");
+        expect(read.constructor_actions).toBeUndefined();
     });
 });
 
-describe("declared call actions replace link actions per list", () => {
-    @Model({ name: "Mixed", constructorActions: { interaction: "create", source: "lang://class/Mixed" } })
-    class Mixed {
-        @Property({ through: "mix://title", required: true, initial: "x" })
+describe("declared call actions", () => {
+    @Model({ name: "Called", constructorActions: { interaction: "create", source: "lang://class/Called" } })
+    class Called {
+        @Property({ through: "called://title", required: true, initial: "x" })
         title!: string;
     }
 
-    it("declared constructor suppresses only the constructor list's link actions", () => {
-        const json = (Mixed as any).generateSHACL().shape.toJSON();
+    it("emits the declared list and nothing for the other", () => {
+        const json = (Called as any).generateSHACL().shape.toJSON();
         expect(json.constructor_actions).toEqual([
-            { action: "call", source: "lang://class/Mixed", predicate: "create", target: "{}" },
+            { action: "call", source: "lang://class/Called", predicate: "create", target: "{}" },
         ]);
-        // The destructor keeps its generated link writes — a call list
-        // must stay homogeneous, and this one is all-link.
-        expect(json.destructor_actions).toEqual([
-            { action: "removeLink", source: "this", predicate: "mix://title", target: "*" },
-        ]);
-    });
-});
-
-describe("subjectConstructor stays a link list of its own", () => {
-    const linkCtor = [
-        { action: "addLink", source: "this", predicate: "leg://title", target: "x" },
-    ];
-
-    it("throws when a class sets both subjectConstructor and constructorActions", () => {
-        @Model({
-            name: "BothCtors",
-            constructorActions: { interaction: "create", source: "lang://class/BothCtors" },
-        })
-        class BothCtors {
-            @Property({ through: "both://title" })
-            title!: string;
-        }
-        (BothCtors as any).prototype.subjectConstructor = linkCtor;
-        expect(() => (BothCtors as any).generateSHACL()).toThrow(/subjectConstructor/);
-    });
-
-    it("throws when a mounted class sets subjectConstructor", () => {
-        @Model({ name: "MountedCtor", mount: true, namespace: "mnt://" })
-        class MountedCtor {
-            @Property({ through: "mnt://title" })
-            title!: string;
-        }
-        (MountedCtor as any).prototype.subjectConstructor = linkCtor;
-        expect(() => (MountedCtor as any).generateSHACL()).toThrow(/subjectConstructor/);
-    });
-
-    it("still emits a lone subjectConstructor as the constructor list", () => {
-        @Model({ name: "LegacyCtor", namespace: "leg://" })
-        class LegacyCtor {
-            @Property({ through: "leg://title" })
-            title!: string;
-        }
-        (LegacyCtor as any).prototype.subjectConstructor = linkCtor;
-        const json = (LegacyCtor as any).generateSHACL().shape.toJSON();
-        expect(json.constructor_actions).toEqual(linkCtor);
+        expect(json.destructor_actions).toBeUndefined();
     });
 });

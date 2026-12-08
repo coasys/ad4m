@@ -97,27 +97,6 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'perspective.queryLinks': [
         { author: 'did:test:123', timestamp: '2024-01-01', data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true } },
     ],
-    'perspective.addLink': {
-        author: 'did:test:123', timestamp: '2024-01-01',
-        data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true },
-    },
-    'perspective.addLinkExpression': {
-        author: 'did:test:123', timestamp: '2024-01-01',
-        data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true },
-    },
-    'perspective.addLinks': [
-        { author: 'did:test:123', timestamp: '2024-01-01', data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true } },
-    ],
-    'perspective.removeLinks': [],
-    'perspective.linkMutations': {
-        additions: [{ author: 'did:test:123', timestamp: '2024-01-01', data: { source: 'a', predicate: 'p', target: 't' }, proof: { valid: true } }],
-        removals: [],
-    },
-    'perspective.updateLink': {
-        author: 'did:test:123', timestamp: '2024-01-01',
-        data: { source: 'new-s', predicate: 'p', target: 't' }, proof: { valid: true },
-    },
-    'perspective.removeLink': true,
     'perspective.querySparql': JSON.stringify([{ id: '1' }]),
     'perspective.registerShapes': { unchanged: [], written: ['test://TestClass'], generation: 1 },
     // A `colour` property is refused as the executor refuses an unknown property: 422 with the
@@ -132,7 +111,14 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
                     expectedType: null, cardinality: null, allowedValues: null, received: 'red', item: null,
                 }] },
             } }
-            : { ids: (p.ops as { id?: string }[]).map(o => o.id ?? 'ad4m://obj/new') },
+            : {
+                ids: (p.ops as { id?: string }[]).map(o => o.id ?? 'ad4m://obj/new'),
+                // What a link op wrote: the new link of an update, else the link it names.
+                links: (p.ops as any[]).map(o => ({
+                    author: 'did:test:123', timestamp: '2024-01-01',
+                    data: o.newLink ?? o.link?.data ?? o.link, proof: { valid: true },
+                })),
+            },
     // A move to `nowhere` is refused as the executor refuses it: 409 with the FlowRefusal as data.
     'perspective.proposeFlowTransition': () => ({ [RPC_ERROR]: {
         code: 409,
@@ -658,7 +644,9 @@ describe('PerspectiveClient', () => {
     test('addLink() adds a link', async () => {
         const link = await ad4m.perspective.addLink('uuid-1', { source: 's', predicate: 'p', target: 't' });
         expect(link.data.source).toBe('s');
-        expect(lastRpcCall!.params.link).toEqual({ source: 's', predicate: 'p', target: 't' });
+        expect(lastRpcCall!.params.ops).toEqual([
+            { op: 'addLink', link: { source: 's', predicate: 'p', target: 't' }, status: 'SHARED' },
+        ]);
     });
 
     test('addLinks() adds multiple links', async () => {
@@ -666,20 +654,20 @@ describe('PerspectiveClient', () => {
             { source: 's1', predicate: 'p', target: 't1' },
             { source: 's2', predicate: 'p', target: 't2' },
         ]);
-        expect(links).toHaveLength(1);
-        expect(lastRpcCall!.params.links).toHaveLength(2);
+        expect(links.map(l => l.data.source)).toEqual(['s1', 's2']);
+        expect(lastRpcCall!.params.ops).toHaveLength(2);
     });
 
-    test('removeLinks() forwards batchId in the bulk remove request', async () => {
+    test('removeLinks() stages one remove op per link in the batch', async () => {
         const removed = await ad4m.perspective.removeLinks('uuid-1', [{
             author: 'a', timestamp: 't',
             data: { source: 's', predicate: 'p', target: 't' },
             proof: { valid: true },
         }] as any, 'batch-id-1');
-        expect(removed).toHaveLength(0);
-        expect(lastRpcCall!.type).toBe('perspective.removeLinks');
-        expect(lastRpcCall!.params.links).toHaveLength(1);
-        expect(lastRpcCall!.params.batchId).toBe('batch-id-1');
+        expect(removed).toHaveLength(1);
+        expect(lastRpcCall!.type).toBe('perspective.mutate');
+        expect((lastRpcCall!.params.ops as any[]).map(o => o.op)).toEqual(['removeLink']);
+        expect(lastRpcCall!.params.batch).toBe('batch-id-1');
     });
 
     test('mutate() sends the ops and options next to uuid and returns the ids', async () => {

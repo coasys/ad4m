@@ -185,7 +185,10 @@ impl PerspectiveInstance {
 
         // Take the batch out of the store without holding the lock for the commit
         let TimestampedBatch {
-            mut diff, updates, ..
+            mut diff,
+            updates,
+            mut supplied,
+            ..
         } = {
             let mut batch_store = self.batch_store.write().await;
 
@@ -232,13 +235,25 @@ impl PerspectiveInstance {
         };
 
         let anchor = crate::identity::anchor_for(&did_for_context(context)?);
+        // The additions that keep the proof they arrived with.
+        let mut supplied_diff = PerspectiveDiff::empty();
         for link in diff.additions {
-            let status = link.status.unwrap_or(LinkStatus::Shared);
-            let signed_expr =
-                create_signed_expression_anchored(link.data.normalize(), context, anchor)?;
-            let mut stored = LinkExpression::from(signed_expr);
+            let status = link.status.clone().unwrap_or(LinkStatus::Shared);
+            let as_supplied = supplied.iter().position(|s| *s == link);
+            let mut stored = match as_supplied {
+                Some(at) => supplied.remove(at),
+                None => LinkExpression::from(create_signed_expression_anchored(
+                    link.data.normalize(),
+                    context,
+                    anchor,
+                )?),
+            };
             stored.status = Some(status.clone());
-            persist_diff.additions.push(stored.clone());
+            if as_supplied.is_some() {
+                supplied_diff.additions.push(stored.clone());
+            } else {
+                persist_diff.additions.push(stored.clone());
+            }
             if status == LinkStatus::Shared {
                 shared_diff.additions.push(stored.clone());
             }
@@ -287,7 +302,13 @@ impl PerspectiveInstance {
         let changed = !combined_diff.additions.is_empty() || !combined_diff.removals.is_empty();
         // The store judges each link from the key map without I/O: fill it for the
         // signers first, before taking `persist_lock`.
-        let _signers = crate::identity::prepare_link_signers(&persist_diff.additions).await;
+        let signed: Vec<LinkExpression> = persist_diff
+            .additions
+            .iter()
+            .chain(&supplied_diff.additions)
+            .cloned()
+            .collect();
+        let _signers = crate::identity::prepare_link_signers(&signed).await;
 
         {
             let _persisting = self
@@ -305,6 +326,11 @@ impl PerspectiveInstance {
                 let effects = self.write_link_diff(&persist_diff, true)?;
                 effects.fold_into(&mut combined_diff);
                 effects.fold_into(&mut published);
+                if !supplied_diff.additions.is_empty() {
+                    let effects = self.write_link_diff(&supplied_diff, false)?;
+                    effects.fold_into(&mut combined_diff);
+                    effects.fold_into(&mut published);
+                }
                 // The reply and the link-added event carry the judgement the
                 // store wrote; `prepare_link_signers` ran above.
                 combined_diff.additions =

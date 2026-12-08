@@ -16,7 +16,7 @@ use anyhow::Error as AnyError;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{Action, Command, Parameter, PerspectiveInstance};
+use super::{derived_writes, Action, Command, Parameter, PerspectiveInstance};
 use crate::agent::AgentContext;
 use crate::perspectives::model_query::abstract_classes::{self, AbstractIndex, Resolution};
 use crate::perspectives::model_query::builtin_classes::{
@@ -426,48 +426,37 @@ impl PerspectiveInstance {
                 true => Op::of(value),
                 false => (Op::Set, value),
             };
-            let mut written: Vec<(Action, Option<String>, Option<String>)> = Vec::new();
+            let mut written: Vec<(Action, Option<String>)> = Vec::new();
             let mut has_action = false;
             for class in &targets {
                 let own_shape = self.get_shape(class)?;
                 let Some(own) = index.own_name(class, &own_shape, name, &alias_key) else {
                     continue;
                 };
-                let Some(actions) = self.actions_for(class, own, op, membership).await? else {
+                let Some(action) = derived_writes::write_command(&own_shape, own, op) else {
                     continue;
                 };
                 has_action = true;
-                let actions: Vec<Command> = actions
-                    .into_iter()
-                    .filter(|c| {
-                        let key = (c.action.clone(), c.source.clone(), c.predicate.clone());
-                        !written.contains(&key) && {
-                            written.push(key);
-                            true
-                        }
-                    })
-                    .collect();
-                if op != Op::Set {
-                    for member in self.members(class, own, value, context).await? {
-                        commands.extend(actions.iter().map(|c| Command {
-                            target: Some(member.clone()),
-                            ..c.clone()
-                        }));
-                    }
+                let key = (action.action.clone(), action.predicate.clone());
+                if written.contains(&key) {
                     continue;
                 }
-                let (collection, setter): (Vec<_>, Vec<_>) = actions
-                    .into_iter()
-                    .partition(|c| c.action == Action::CollectionSetter);
-                if !setter.is_empty() {
-                    commands.extend(
-                        self.setter_commands(class, own, &setter, value, context)
+                written.push(key);
+                if op != Op::Set {
+                    for member in self.members(class, own, value, context).await? {
+                        commands.push(Command {
+                            target: Some(member),
+                            ..action.clone()
+                        });
+                    }
+                } else if action.action == Action::CollectionSetter {
+                    runs.extend(
+                        self.collection_setter_runs(class, own, vec![action], value, context)
                             .await?,
                     );
-                }
-                if !collection.is_empty() {
-                    runs.extend(
-                        self.collection_setter_runs(class, own, collection, value, context)
+                } else {
+                    commands.push(
+                        self.setter_command(class, own, action, value, context)
                             .await?,
                     );
                 }
@@ -496,42 +485,6 @@ impl PerspectiveInstance {
             );
         }
         Ok(runs)
-    }
-
-    /// The actions of `class` that do `op` to its property `own`. Setting a
-    /// relation or collection (`membership`) with no setter falls back to
-    /// a `collectionSetter` on each predicate its adder appends to.
-    pub(super) async fn actions_for(
-        &self,
-        class: &str,
-        own: &str,
-        op: Op,
-        membership: bool,
-    ) -> Result<Option<Vec<Command>>, AnyError> {
-        let predicate = match op {
-            Op::Set => "ad4m://setter",
-            Op::Add => "ad4m://adder",
-            Op::Remove => "ad4m://remover",
-        };
-        let actions = self
-            .get_property_actions_from_shacl(class, own, predicate)
-            .await?;
-        if actions.is_some() || op != Op::Set || !membership {
-            return Ok(actions);
-        }
-        let adder = self
-            .get_property_actions_from_shacl(class, own, "ad4m://adder")
-            .await?
-            .filter(|a| !a.is_empty() && a.iter().all(|c| c.action == Action::AddLink));
-        Ok(adder.map(|adder| {
-            adder
-                .into_iter()
-                .map(|c| Command {
-                    action: Action::CollectionSetter,
-                    ..c
-                })
-                .collect()
-        }))
     }
 
     /// The members `value` names for `own` of `class`, each encoded as that
@@ -642,11 +595,10 @@ impl PerspectiveInstance {
         Ok(())
     }
 
-    /// The class-side half of a delete, behind `instances::remove`: run the destructor of
-    /// `subject_class` at `base`. A class with no destructor loses the links of its own
-    /// declared predicates, and the links its constructor writes, instead. Through an abstract class, each target class does the same,
-    /// each command once; the record's other classes are left as they are. Links that point at
-    /// the instance are not touched here.
+    /// The class-side half of a delete, behind `instances::remove`: remove the links at `base`
+    /// on every predicate `subject_class` declares. Through an abstract class, each target
+    /// class does the same, each command once; the record's other classes are left as they are.
+    /// Links that point at the instance are not touched here.
     pub(crate) async fn remove_subject_raw(
         &mut self,
         subject_class: SubjectClassOption,
@@ -679,7 +631,7 @@ impl PerspectiveInstance {
         self.remove_classes(classes, base, batch_id, context).await
     }
 
-    /// Run the destructor of each of `classes` at `base`, each command once.
+    /// Remove the declared links of each of `classes` at `base`, each command once.
     async fn remove_classes(
         &mut self,
         classes: Vec<String>,
@@ -689,46 +641,8 @@ impl PerspectiveInstance {
     ) -> Result<(), AnyError> {
         let mut commands: Vec<Command> = Vec::new();
         for class in &classes {
-            let destructor = match self
-                .get_shape_actions_from_shacl(class, "ad4m://destructor")
-                .await?
-            {
-                Some(destructor) if !destructor.is_empty() => destructor,
-                _ => {
-                    // The links the class's constructor writes (its flags) go too: they are
-                    // what makes the record an instance.
-                    let constructor = self
-                        .get_shape_actions_from_shacl(class, "ad4m://constructor")
-                        .await?
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|command| {
-                            matches!(command.action, Action::AddLink | Action::SetSingleTarget)
-                        })
-                        .map(|command| Command {
-                            action: Action::RemoveLink,
-                            ..command
-                        });
-                    let declared = self
-                        .get_shape(class)?
-                        .properties
-                        .iter()
-                        // A reverse property is stored on the other node: its predicate here
-                        // may be another class's outgoing link, and the incoming cascade
-                        // removes the links that point at this node.
-                        .filter(|property| property.direction.as_deref() != Some("reverse"))
-                        .map(|property| Command {
-                            source: Some("this".to_string()),
-                            predicate: Some(property.predicate.clone()),
-                            target: Some("*".to_string()),
-                            local: None,
-                            action: Action::RemoveLink,
-                        })
-                        .collect::<Vec<_>>();
-                    constructor.chain(declared).collect()
-                }
-            };
-            for command in destructor {
+            self.refuse_language_write(class, "ad4m://destructor")?;
+            for command in derived_writes::destructor_commands(&*self.get_shape(class)?) {
                 if !commands.contains(&command) {
                     commands.push(command);
                 }
@@ -803,7 +717,7 @@ impl PerspectiveInstance {
             let Some(own_name) = index.own_name(class, &shape, "children", alias_key) else {
                 continue;
             };
-            if self.actions_for(class, own_name, op, true).await?.is_some() {
+            if derived_writes::write_command(&shape, own_name, op).is_some() {
                 if op == Op::Add {
                     return Ok(None);
                 }

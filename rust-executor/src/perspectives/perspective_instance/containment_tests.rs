@@ -16,28 +16,22 @@ use serde_json::{json, Value};
 
 pub(super) const BLOCK_SDNA: &str = r#"{
   "target_class":"ns://Block",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://block"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://block","min_count":1,"max_count":1},
-    {"path":"we://child","name":"blocks","node_kind":"IRI","relation_kind":"hasMany","collection":true,"alias":{"Container":"children"},
-     "adder":[{"action":"addLink","source":"this","predicate":"we://child","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"we://child","target":"value"}]}
+    {"path":"we://child","name":"blocks","node_kind":"IRI","relation_kind":"hasMany","collection":true,"alias":{"Container":"children"}}
   ]
 }"#;
 
 pub(super) const CHANNEL_SDNA: &str = r#"{
   "target_class":"ns://Channel",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://channel"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://channel","min_count":1,"max_count":1},
-    {"path":"ad4m://has_child","name":"children","node_kind":"IRI","relation_kind":"hasMany","collection":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ad4m://has_child","target":"value"}]}
+    {"path":"ad4m://has_child","name":"children","node_kind":"IRI","relation_kind":"hasMany","collection":true}
   ]
 }"#;
 
 pub(super) const FLUX_CHANNEL_SDNA: &str = r#"{
   "target_class":"ns://FluxChannel",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://flux_channel"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://flux_channel","min_count":1,"max_count":1},
     {"path":"ad4m://has_child","name":"messages","node_kind":"IRI","relation_kind":"hasMany","collection":true},
@@ -47,10 +41,9 @@ pub(super) const FLUX_CHANNEL_SDNA: &str = r#"{
 
 pub(super) const MESSAGE_SDNA: &str = r#"{
   "target_class":"ns://Message",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://message"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://message","min_count":1,"max_count":1},
-    {"path":"ns://body","name":"body","max_count":1,"setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://body","target":"value"}]}
+    {"path":"ns://body","name":"body","max_count":1}
   ]
 }"#;
 
@@ -965,7 +958,6 @@ async fn a_container_children_filter_refuses_what_it_cannot_answer() {
 
 pub(super) const REVIEWABLE_SDNA: &str = r#"{
   "target_class":"ns://Reviewable",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"review://kind","target":"review://item"}],
   "properties":[
     {"path":"review://kind","name":"kind","has_value":"review://item","min_count":1,"max_count":1}
   ]

@@ -28,6 +28,7 @@ pub mod method_matrix_mcp_tests;
 pub mod method_matrix_tests;
 #[cfg(test)]
 pub(crate) mod multi_user;
+pub mod mutate_link_ops_tests;
 #[cfg(test)]
 pub mod neighbourhood_access_tests;
 #[cfg(test)]

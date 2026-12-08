@@ -522,13 +522,12 @@ pub fn check_signed_import<T: serde::Serialize>(
 }
 
 /// [`check_signed_entered`] for a link this executor signs during the call that writes it —
-/// the paths that create the proof (`perspective.addLink`, `perspective.addLinks`,
-/// `perspective.linkMutations`, `perspective.updateLink`, a `commitBatch`, and every write
-/// through them). A link one of this executor's own agents signed ([`is_local_agent`]) needs
-/// no head the store confirmed within the window, since no revocation this executor has not
-/// seen can be at stake for a link it signs now. A link a caller hands in already signed
-/// (`perspective.addLinkExpression`, `import_perspective`, a store rebuild) is checked as one
-/// from a peer, whichever key signed it — the exemption is the write's, not the key's: the
+/// the paths that create the proof (the `addLink`, `updateLink` and instance ops of
+/// `perspective.mutate`, a `commitBatch`, and every write through them). A link one of this
+/// executor's own agents signed ([`is_local_agent`]) needs no head the store confirmed within
+/// the window, since no revocation this executor has not seen can be at stake for a link it
+/// signs now. A link a caller hands in already signed (an `addLinkExpression` op,
+/// `import_perspective`, a store rebuild) is checked as one from a peer, whichever key signed it — the exemption is the write's, not the key's: the
 /// same key, copied and revoked, may have signed it elsewhere.
 pub fn check_signed_own<T: serde::Serialize>(
     expr: &Expression<T>,

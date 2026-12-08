@@ -36,15 +36,15 @@ ordering?: string, datatype?: string, min_count?: number, max_count?: number, wr
  */
 resolve_language?: string, node_kind?: string, collection?: boolean, 
 /**
- * Setter action for single-valued properties
+ * The `call` a mounted class's language makes to set the property.
  */
 setter?: Array<ShapeAction>, 
 /**
- * Adder action for collection properties
+ * The `call` a mounted class's language makes to add a member.
  */
 adder?: Array<ShapeAction>, 
 /**
- * Remover action for collection properties
+ * The `call` a mounted class's language makes to remove a member.
  */
 remover?: Array<ShapeAction>, 
 /**
@@ -97,6 +97,11 @@ filter?: boolean,
  * the instance as belonging to the class.
  */
 has_value?: string, 
+/**
+ * `sh:defaultValue`: the link target a new instance gets for this property when the
+ * create names none.
+ */
+default_value?: string, 
 /**
  * Transform expression (SHACL-AF Node Expression).
  * Serialized as JSON and stored as a `literal:string:` link.

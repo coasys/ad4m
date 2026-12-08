@@ -1411,7 +1411,7 @@ fn explicit_status(link: &LinkExpression) -> Result<&LinkStatus, Error> {
 /// `own`: this executor created the link's proof during the call that writes it, so its
 /// verdict needs no head the store confirmed within the window
 /// ([`crate::identity::check_signed_own`]). A link that arrives already signed — a peer's,
-/// one a caller hands in (`perspective.addLinkExpression`, an import), or a stored link
+/// one a caller hands in (an `addLinkExpression` op, an import), or a stored link
 /// judged again — is not `own`, whichever key signed them.
 fn write_link_quads(
     tx: &mut Transaction<'_>,
@@ -3317,7 +3317,7 @@ impl SparqlStore {
     }
 
     /// [`Self::add_link`] for a link that arrives already signed
-    /// (`perspective.addLinkExpression`, `import_perspective`, a store rebuild
+    /// (an `addLinkExpression` op, `import_perspective`, a store rebuild
     /// or migration): the proof is the caller's, not one this executor created
     /// now, so the link is judged as a peer's is — no fresh-head exemption,
     /// whichever key signed it.

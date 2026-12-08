@@ -13,18 +13,11 @@ use serde_json::{json, Map};
 /// A required title (an instance is found by it), a boolean and an integer collection, stored as plain typed literals.
 const COUNTED_SDNA: &str = r#"{
   "target_class": "ns://Counted",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Counted"}
-  ],
   "properties": [
-    {"path":"ns://counted_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://counted_title","target":"value"}]},
-    {"path":"ns://flag","name":"flags","datatype":"xsd:boolean","collection":true,"writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://flag","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://flag","target":"value"}]},
-    {"path":"ns://count","name":"counts","datatype":"xsd:integer","collection":true,"writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://count","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://count","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Counted","max_count":1,"writable":false},
+    {"path":"ns://counted_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
+    {"path":"ns://flag","name":"flags","datatype":"xsd:boolean","collection":true,"writable":true},
+    {"path":"ns://count","name":"counts","datatype":"xsd:integer","collection":true,"writable":true}
   ]
 }"#;
 
@@ -153,68 +146,43 @@ async fn the_first_create_of_a_hard_wired_class_registers_it() {
     );
 }
 
-/// A class with a destructor (it removes the type link only), an ordered relation and a plain
-/// one.
+/// An ordered relation and a plain one.
 const NOTE_SDNA: &str = r#"{
   "target_class": "ns://Note",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Note"}
-  ],
-  "destructor_actions": [
-    {"action":"removeLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Note"}
-  ],
   "properties": [
-    {"path":"ns://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://note_title","target":"value"}]},
-    {"path":"ns://note_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://note_body","target":"value"}]},
-    {"path":"ns://note_tag","name":"tags","collection":true,"writable":true,
-     "setter":[{"action":"collectionSetter","source":"this","predicate":"ns://note_tag","target":"value"}],
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://note_tag","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://note_tag","target":"value"}]},
-    {"path":"ns://note_child","name":"children","collection":true,"writable":true,"ordering":"linkedList",
-     "setter":[{"action":"collectionSetter","source":"this","predicate":"ns://note_child","target":"value"}],
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://note_child","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://note_child","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Note","max_count":1,"writable":false},
+    {"path":"ns://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
+    {"path":"ns://note_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true},
+    {"path":"ns://note_tag","name":"tags","collection":true,"writable":true},
+    {"path":"ns://note_child","name":"children","collection":true,"writable":true,"ordering":"linkedList"}
   ]
 }"#;
 
-/// No destructor: a delete removes the links of the declared predicates.
+/// A type link and a required title.
 const MEMO_SDNA: &str = r#"{
   "target_class": "ns://Memo",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Memo"}
-  ],
   "properties": [
-    {"path":"ns://memo_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://memo_title","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Memo","max_count":1,"writable":false},
+    {"path":"ns://memo_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
 /// A required collection.
 const LABELLED_SDNA: &str = r#"{
   "target_class": "ns://Labelled",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Labelled"}
-  ],
   "properties": [
-    {"path":"ns://label","name":"labels","collection":true,"min_count":1,"writable":true,
-     "setter":[{"action":"collectionSetter","source":"this","predicate":"ns://label","target":"value"}],
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://label","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://label","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Labelled","max_count":1,"writable":false},
+    {"path":"ns://label","name":"labels","collection":true,"min_count":1,"writable":true}
   ]
 }"#;
 
 /// A single-valued relation (what `@HasOne` registers): one target, no datatype.
 const OWNED_SDNA: &str = r#"{
   "target_class": "ns://Owned",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Owned"}
-  ],
   "properties": [
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Owned","max_count":1,"writable":false},
     {"path":"ns://owner","name":"owner","node_kind":"IRI","relation_kind":"hasOne","max_count":1,
-     "target_class_name":"Owned","writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://owner","target":"value"}]}
+     "target_class_name":"Owned","writable":true}
   ]
 }"#;
 
@@ -222,29 +190,11 @@ const OWNED_SDNA: &str = r#"{
 /// relation empty.
 const OWNED_TITLED_SDNA: &str = r#"{
   "target_class": "ns://OwnedTitled",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://OwnedTitled"}
-  ],
   "properties": [
-    {"path":"ns://ot_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://ot_title","target":"value"}]},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://OwnedTitled","max_count":1,"writable":false},
+    {"path":"ns://ot_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
     {"path":"ns://ot_owner","name":"owner","node_kind":"IRI","relation_kind":"hasOne","max_count":1,
-     "target_class_name":"OwnedTitled","writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://ot_owner","target":"value"}]}
-  ]
-}"#;
-
-/// A `@HasOne` as the SDK registers it: an adder and a remover, no setter.
-const OWNED_ADDER_SDNA: &str = r#"{
-  "target_class": "ns://OwnedByAdder",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://OwnedByAdder"}
-  ],
-  "properties": [
-    {"path":"ns://owner","name":"owner","node_kind":"IRI","relation_kind":"hasOne","max_count":1,
-     "target_class_name":"OwnedByAdder","writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://owner","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://owner","target":"value"}]}
+     "target_class_name":"OwnedTitled","writable":true}
   ]
 }"#;
 
@@ -586,41 +536,6 @@ mod mutate_rules {
         assert!(stored_targets(&p, "ns://o1", "ns://owner").await.is_empty());
     }
 
-    /// The same writes on a `@HasOne` that has an adder and no setter: `set` with one id replaces
-    /// it and `set` with `null` clears it (the SDK's `relationWrite`), as `null` on a derived
-    /// collection setter would be refused.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_hasone_without_a_setter_is_replaced_and_cleared_by_set() {
-        let (mut p, _s, ctx) =
-            setup_perspective_no_llm(&[("OwnedByAdder", OWNED_ADDER_SDNA)]).await;
-        run(
-            &mut p,
-            &ctx,
-            json!([{"op":"create","class":"OwnedByAdder","id":"ns://o1","values":{"owner":"ns://a"}}]),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{:?}", e.error));
-        run(
-            &mut p,
-            &ctx,
-            json!([{"op":"update","class":"OwnedByAdder","id":"ns://o1","set":{"owner":"ns://b"}}]),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{:?}", e.error));
-        assert_eq!(
-            stored_targets(&p, "ns://o1", "ns://owner").await,
-            vec!["ns://b"]
-        );
-        run(
-            &mut p,
-            &ctx,
-            json!([{"op":"update","class":"OwnedByAdder","id":"ns://o1","set":{"owner":null}}]),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{:?}", e.error));
-        assert!(stored_targets(&p, "ns://o1", "ns://owner").await.is_empty());
-    }
-
     /// A required collection is not emptied on update, whichever way the empty set is spelled;
     /// a non-empty set is taken.
     #[tokio::test(flavor = "multi_thread")]
@@ -789,41 +704,10 @@ mod mutate_rules {
         );
     }
 
-    /// A delete runs the class's destructor (here it removes the type link only: the title
-    /// stays) and removes the links that point at the instance.
+    /// A delete removes the links of the declared predicates; a link of no declared predicate
+    /// stays. What points at the instance goes.
     #[tokio::test(flavor = "multi_thread")]
-    async fn delete_runs_the_destructor_and_removes_incoming_links() {
-        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Note", NOTE_SDNA)]).await;
-        note(&mut p, &ctx, "ns://n1", json!({"title":"t"})).await;
-        link(&mut p, &ctx, "ns://other", "ns://points_at", "ns://n1").await;
-
-        run(
-            &mut p,
-            &ctx,
-            json!([{"op":"delete","class":"Note","id":"ns://n1"}]),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{:?}", e.error));
-        assert!(stored_targets(
-            &p,
-            "ns://n1",
-            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
-        )
-        .await
-        .is_empty());
-        assert_eq!(
-            stored_targets(&p, "ns://n1", "ns://note_title").await.len(),
-            1
-        );
-        assert!(stored_targets(&p, "ns://other", "ns://points_at")
-            .await
-            .is_empty());
-    }
-
-    /// Without a destructor a delete removes the links of the declared predicates; a link of
-    /// no declared predicate stays. What points at the instance goes.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn delete_without_a_destructor_removes_the_declared_predicates() {
+    async fn delete_removes_the_declared_predicates_and_incoming_links() {
         let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Memo", MEMO_SDNA)]).await;
         run(
             &mut p,
@@ -854,39 +738,10 @@ mod mutate_rules {
             .is_empty());
     }
 
-    /// What the SDK's relation decorators register: an adder and a remover, no setter. An
-    /// array on such a relation sets its members on create and on update, as on one with a
-    /// `collectionSetter`.
+    /// Setting a collection replaces its members: an update removes those not named, in the
+    /// batch's effective graph too.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_relation_with_an_adder_and_no_setter_is_writable() {
-        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Counted", COUNTED_SDNA)]).await;
-        run(
-            &mut p,
-            &ctx,
-            json!([{"op":"create","class":"Counted","id":"ns://c1",
-                    "values":{"title":"t","counts":[1,2]}}]),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("create: {:?}", e.error));
-        assert_eq!(stored_targets(&p, "ns://c1", "ns://count").await.len(), 2);
-
-        run(
-            &mut p,
-            &ctx,
-            json!([{"op":"update","class":"Counted","id":"ns://c1","set":{"counts":[2,3]}}]),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("update: {:?}", e.error));
-        assert_eq!(
-            stored_targets(&p, "ns://c1", "ns://count").await,
-            vec!["literal:number:2", "literal:number:3"]
-        );
-    }
-
-    /// A collection whose own setter is only addLink actions: setting it replaces the members,
-    /// so an update removes those not named, in the batch's effective graph too.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_collection_setter_made_of_add_links_replaces_the_members() {
+    async fn setting_a_collection_replaces_its_members() {
         let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Listed", LISTED_SDNA)]).await;
         run(
             &mut p,
@@ -952,8 +807,8 @@ mod mutate_rules {
         );
     }
 
-    /// A required property the class constructor writes an initial value for is held on a
-    /// create that gives none; one without an initial value is still missing.
+    /// A required property with a default is held on a create that gives none; one without a
+    /// default is still missing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_required_property_with_an_initial_value_needs_no_value_on_create() {
         let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Initial", INITIAL_SDNA)]).await;
@@ -1086,50 +941,34 @@ mod mutate_rules {
     }
 }
 
-/// A collection with a setter of its own that only appends links.
+/// A flag and an integer collection.
 const LISTED_SDNA: &str = r#"{
   "target_class": "ns://Listed",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Listed"}
-  ],
   "properties": [
-    {"path":"ns://item","name":"items","datatype":"xsd:integer","collection":true,"writable":true,
-     "setter":[{"action":"addLink","source":"this","predicate":"ns://item","target":"value"}],
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://item","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://item","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","has_value":"ns://Listed","min_count":1,"max_count":1,"writable":false},
+    {"path":"ns://item","name":"items","datatype":"xsd:integer","collection":true,"writable":true}
   ]
 }"#;
 
-/// A required property the constructor gives an initial value, and one it does not.
+/// A required property with a default, and one without.
 const INITIAL_SDNA: &str = r#"{
   "target_class": "ns://Initial",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Initial"},
-    {"action":"addLink","source":"this","predicate":"ns://initial_note","target":"literal:string:none"}
-  ],
   "properties": [
-    {"path":"ns://initial_note","name":"note","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://initial_note","target":"value"}]},
-    {"path":"ns://initial_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://initial_name","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Initial","max_count":1,"writable":false},
+    {"path":"ns://initial_note","name":"note","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,"default_value":"literal:string:none"},
+    {"path":"ns://initial_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
 /// A string property, a literal-language property and a number.
 const DOC_SDNA: &str = r#"{
   "target_class": "ns://Doc",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Doc"}
-  ],
   "properties": [
-    {"path":"ns://doc_meta","name":"meta","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://doc_meta","target":"value"}]},
-    {"path":"ns://doc_content","name":"content","datatype":"xsd:string","resolve_language":"literal","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://doc_content","target":"value"}]},
-    {"path":"ns://doc_list","name":"list","datatype":"xsd:string","resolve_language":"literal","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://doc_list","target":"value"}]},
-    {"path":"ns://doc_size","name":"size","datatype":"xsd:decimal","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://doc_size","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Doc","max_count":1,"writable":false},
+    {"path":"ns://doc_meta","name":"meta","datatype":"xsd:string","max_count":1,"writable":true},
+    {"path":"ns://doc_content","name":"content","datatype":"xsd:string","resolve_language":"literal","max_count":1,"writable":true},
+    {"path":"ns://doc_list","name":"list","datatype":"xsd:string","resolve_language":"literal","max_count":1,"writable":true},
+    {"path":"ns://doc_size","name":"size","datatype":"xsd:decimal","max_count":1,"writable":true}
   ]
 }"#;
 
@@ -1143,23 +982,17 @@ mod resolve_class {
     /// Two classes of one name, `title` required on each.
     const TASK_A_SDNA: &str = r#"{
   "target_class": "a://Task",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"a://Task"}
-  ],
   "properties": [
-    {"path":"a://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"a://task_title","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"a://Task","max_count":1,"writable":false},
+    {"path":"a://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
     const TASK_B_SDNA: &str = r#"{
   "target_class": "b://Task",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"b://Task"}
-  ],
   "properties": [
-    {"path":"b://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"b://task_title","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"b://Task","max_count":1,"writable":false},
+    {"path":"b://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
@@ -1177,12 +1010,9 @@ mod resolve_class {
         format!(
             r#"{{
   "target_class": "{target_class}",
-  "constructor_actions": [
-    {{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"{target_class}"}}
-  ],
   "properties": [
-    {{"path":"{target_class}.title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{{"action":"setSingleTarget","source":"this","predicate":"{target_class}.title","target":"value"}}]}}
+    {{"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"{target_class}","max_count":1,"writable":false}},
+    {{"path":"{target_class}.title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}}
   ]
 }}"#
         )
@@ -1841,71 +1671,37 @@ mod caller_batch {
 /// A second class with a `children` relation, on its own predicate.
 const BOARD_SDNA: &str = r#"{
   "target_class": "ns://Board",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Board"}
-  ],
   "properties": [
-    {"path":"ns://board_child","name":"children","collection":true,"writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://board_child","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://board_child","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Board","max_count":1,"writable":false},
+    {"path":"ns://board_child","name":"children","collection":true,"writable":true}
   ]
 }"#;
 
-/// A single-valued literal property whose setter only appends a link.
+/// A single-valued literal property.
 const SLOT_SDNA: &str = r#"{
   "target_class": "ns://Slot",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Slot"}
-  ],
   "properties": [
-    {"path":"ns://slot_value","name":"value","resolve_language":"literal","max_count":1,"writable":true,
-     "setter":[{"action":"addLink","source":"this","predicate":"ns://slot_value","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Slot","max_count":1,"writable":false},
+    {"path":"ns://slot_value","name":"value","resolve_language":"literal","max_count":1,"writable":true}
   ]
 }"#;
 
-/// A collection whose setter writes the same predicate at two sources.
-const MIRRORED_SDNA: &str = r#"{
-  "target_class": "ns://Mirrored",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Mirrored"}
-  ],
-  "properties": [
-    {"path":"ns://mirror_tag","name":"tags","collection":true,"resolve_language":"literal","writable":true,
-     "setter":[{"action":"addLink","source":"this","predicate":"ns://mirror_tag","target":"value"},
-               {"action":"addLink","source":"ns://mirror","predicate":"ns://mirror_tag","target":"value"}]}
-  ]
-}"#;
-
-/// No destructor; its constructor sets its marker with `setSingleTarget`.
-const SET_FLAG_SDNA: &str = r#"{
-  "target_class": "ns://SetFlag",
-  "constructor_actions": [
-    {"action":"setSingleTarget","source":"this","predicate":"ns://flag_marker","target":"ns://SetFlag"}
-  ],
-  "properties": []
-}"#;
-
-/// No destructor; reads `ns://shared` from another node (a `belongsToOne`).
+/// Reads `ns://shared` from another node (a `belongsToOne`).
 const REVERSED_SDNA: &str = r#"{
   "target_class": "ns://Reversed",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Reversed"}
-  ],
   "properties": [
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Reversed","max_count":1,"writable":false},
     {"path":"ns://shared","name":"parent","node_kind":"IRI","relation_kind":"belongsToOne","max_count":1,
      "target_class_name":"Reversed"}
   ]
 }"#;
 
-/// No destructor; writes `ns://shared` from its own node.
+/// Writes `ns://shared` from its own node.
 const FORWARD_SDNA: &str = r#"{
   "target_class": "ns://Forward",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Forward"}
-  ],
   "properties": [
-    {"path":"ns://shared","name":"link","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://shared","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Forward","max_count":1,"writable":false},
+    {"path":"ns://shared","name":"link","max_count":1,"writable":true}
   ]
 }"#;
 
@@ -1913,63 +1709,44 @@ const FORWARD_SDNA: &str = r#"{
 const TAGGED_ABSTRACT_SDNA: &str = r#"{
   "target_class":"ns://Tagged",
   "abstract":true,
-  "properties":[{"path":"ns://tags","name":"tags","collection":true,"resolve_language":"literal",
-    "adder":[{"action":"addLink","source":"this","predicate":"ns://tags","target":"value"}]}]
+  "properties":[{"path":"ns://tags","name":"tags","collection":true,"resolve_language":"literal"}]
 }"#;
 
 /// A class whose own `held` relation answers to `Container`'s `children`.
 const HOLDER_SDNA: &str = r#"{
   "target_class": "ns://Holder",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Holder"}
-  ],
   "properties": [
-    {"path":"ns://held","name":"held","node_kind":"IRI","relation_kind":"hasMany","collection":true,"writable":true,"alias":{"Container":"children"},
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://held","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://held","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Holder","max_count":1,"writable":false},
+    {"path":"ns://held","name":"held","node_kind":"IRI","relation_kind":"hasMany","collection":true,"writable":true,"alias":{"Container":"children"}}
   ]
 }"#;
 
 /// A concrete class the abstract `Tagged` reads, with its own predicate for `tags`.
 const TAGGY_SDNA: &str = r#"{
   "target_class": "ns://Taggy",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Taggy"}
-  ],
   "properties": [
-    {"path":"ns://taggy_tag","name":"tags","collection":true,"resolve_language":"literal","writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://taggy_tag","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://taggy_tag","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Taggy","max_count":1,"writable":false},
+    {"path":"ns://taggy_tag","name":"tags","collection":true,"resolve_language":"literal","writable":true}
   ]
 }"#;
 
 /// `Taggy` with a required title, so the store finds a committed instance of it.
 const TAGGR_SDNA: &str = r#"{
   "target_class": "ns://Taggr",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Taggr"}
-  ],
   "properties": [
-    {"path":"ns://taggr_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://taggr_title","target":"value"}]},
-    {"path":"ns://taggr_tag","name":"tags","collection":true,"resolve_language":"literal","writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://taggr_tag","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://taggr_tag","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Taggr","max_count":1,"writable":false},
+    {"path":"ns://taggr_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
+    {"path":"ns://taggr_tag","name":"tags","collection":true,"resolve_language":"literal","writable":true}
   ]
 }"#;
 
 /// `Holder` with a required title, so the store finds a committed instance of it.
 const HOLDR_SDNA: &str = r#"{
   "target_class": "ns://Holdr",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Holdr"}
-  ],
   "properties": [
-    {"path":"ns://holdr_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://holdr_title","target":"value"}]},
-    {"path":"ns://held","name":"held","node_kind":"IRI","relation_kind":"hasMany","collection":true,"writable":true,"alias":{"Container":"children"},
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://held","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://held","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Holdr","max_count":1,"writable":false},
+    {"path":"ns://holdr_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
+    {"path":"ns://held","name":"held","node_kind":"IRI","relation_kind":"hasMany","collection":true,"writable":true,"alias":{"Container":"children"}}
   ]
 }"#;
 
@@ -2250,7 +2027,7 @@ mod review_round_4 {
     }
 
     /// An array on a single-valued property is one value, on create and on update; an update
-    /// replaces the value even when the setter only appends a link, so `maxCount: 1` holds.
+    /// replaces the value, so `maxCount: 1` holds.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_array_on_a_single_valued_property_is_not_expanded() {
         let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Slot", SLOT_SDNA)]).await;
@@ -2285,65 +2062,6 @@ mod review_round_4 {
             targets[0].contains("%5B%22x%22%2C%22y%22%5D"),
             "{targets:?}"
         );
-    }
-
-    /// A setter that writes one predicate at two sources clears both when it replaces.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_setter_replaces_at_every_source_it_writes() {
-        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Mirrored", MIRRORED_SDNA)]).await;
-        ok(
-            &mut p,
-            &ctx,
-            json!([{"op":"create","class":"Mirrored","id":"ns://m","values":{"tags":["A"]}}]),
-        )
-        .await;
-        ok(
-            &mut p,
-            &ctx,
-            json!([{"op":"update","class":"Mirrored","id":"ns://m","set":{"tags":["B"]}}]),
-        )
-        .await;
-        for source in ["ns://m", "ns://mirror"] {
-            assert_eq!(
-                stored_targets(&p, source, "ns://mirror_tag").await.len(),
-                1,
-                "{source} holds one tag"
-            );
-        }
-        ok(
-            &mut p,
-            &ctx,
-            json!([{"op":"update","class":"Mirrored","id":"ns://m","set":{"tags":null}}]),
-        )
-        .await;
-        assert!(stored_targets(&p, "ns://mirror", "ns://mirror_tag")
-            .await
-            .is_empty());
-    }
-
-    /// A class with no destructor loses the constructor's `setSingleTarget` link too.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_delete_removes_a_set_single_target_constructor_link() {
-        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("SetFlag", SET_FLAG_SDNA)]).await;
-        ok(
-            &mut p,
-            &ctx,
-            json!([{"op":"create","class":"SetFlag","id":"ns://f","values":{}}]),
-        )
-        .await;
-        assert_eq!(
-            stored_targets(&p, "ns://f", "ns://flag_marker").await.len(),
-            1
-        );
-        ok(
-            &mut p,
-            &ctx,
-            json!([{"op":"delete","class":"SetFlag","id":"ns://f"}]),
-        )
-        .await;
-        assert!(stored_targets(&p, "ns://f", "ns://flag_marker")
-            .await
-            .is_empty());
     }
 
     /// Deleting a class with a reverse property leaves another class's outgoing link on that
@@ -2753,9 +2471,6 @@ mod review_round_4 {
     async fn two_standalone_creates_of_one_id_do_not_both_commit() {
         const KINDED_SDNA: &str = r#"{
   "target_class": "ns://Kinded",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"ns://kind","target":"ns://thing"}
-  ],
   "properties": [
     {"path":"ns://kind","name":"kind","has_value":"ns://thing","min_count":1,"max_count":1}
   ]
@@ -2793,9 +2508,6 @@ mod review_round_4 {
     async fn a_create_that_lands_between_the_existence_reads_and_the_check_is_seen() {
         const KINDED_SDNA: &str = r#"{
   "target_class": "ns://Kinded",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"ns://kind","target":"ns://thing"}
-  ],
   "properties": [
     {"path":"ns://kind","name":"kind","has_value":"ns://thing","min_count":1,"max_count":1}
   ]
@@ -2836,10 +2548,8 @@ mod review_round_4 {
         const OPTIONAL_SDNA: &str = r#"{
   "target_class": "ns://Optional",
   "properties": [
-    {"path":"ns://opt_a","name":"a","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://opt_a","target":"value"}]},
-    {"path":"ns://opt_b","name":"b","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://opt_b","target":"value"}]}
+    {"path":"ns://opt_a","name":"a","datatype":"xsd:string","max_count":1,"writable":true},
+    {"path":"ns://opt_b","name":"b","datatype":"xsd:string","max_count":1,"writable":true}
   ]
 }"#;
         let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Optional", OPTIONAL_SDNA)]).await;

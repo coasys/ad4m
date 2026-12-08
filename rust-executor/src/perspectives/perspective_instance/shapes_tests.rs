@@ -17,14 +17,10 @@ const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const NOTE: &str = r#"{
   "target_class":"ns://Note",
   "interpretation_hint":"A short note",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://kind","target":"ns://note"}],
-  "destructor_actions":[{"action":"removeLink","source":"this","predicate":"ns://kind","target":"*"}],
   "properties":[
     {"path":"ns://kind","name":"kind","has_value":"ns://note","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
-    {"path":"ns://body","name":"body","datatype":"xsd:string","max_count":1,"resolve_language":"literal",
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://body","target":"value"}]}
+    {"path":"ns://title","name":"title","datatype":"xsd:string","max_count":1,"writable":true},
+    {"path":"ns://body","name":"body","datatype":"xsd:string","max_count":1,"resolve_language":"literal"}
   ]
 }"#;
 
@@ -324,11 +320,6 @@ async fn shapes_equals_the_stored_shape() {
         summary.shape.interpretation_hint.as_deref(),
         Some("A short note")
     );
-    assert_eq!(
-        summary.shape.constructor_actions,
-        note().constructor_actions
-    );
-    assert_eq!(summary.shape.destructor_actions, note().destructor_actions);
     let names: Vec<_> = summary
         .shape
         .properties
@@ -734,7 +725,7 @@ fn stored_link(
     stored[0].clone()
 }
 
-/// A class's `ad4m://constructor` is one of its own links (on the shape
+/// A class's `ad4m://interpretation_hint` is one of its own links (on the shape
 /// node, `is_own_link`). Removed locally, the cached own-link sets must
 /// be dropped: the next registration rewrites it rather than answering
 /// `unchanged` from the stale cache.
@@ -752,17 +743,17 @@ async fn a_removed_shape_own_link_is_rewritten_not_read_as_unchanged() {
         .unwrap();
     assert_eq!(repeat.unchanged, vec!["ns://Note".to_string()]);
 
-    let constructor = stored_link(&perspective, "ns://NoteShape", "ad4m://constructor");
+    let hint = stored_link(&perspective, "ns://NoteShape", "ad4m://interpretation_hint");
     perspective
-        .remove_link(constructor.clone().into(), None)
+        .remove_link(hint.clone().into(), None)
         .await
         .unwrap();
     assert_eq!(
         count(
             &perspective,
             "ns://NoteShape",
-            "ad4m://constructor",
-            &constructor.data.target
+            "ad4m://interpretation_hint",
+            &hint.data.target
         ),
         0
     );
@@ -778,16 +769,16 @@ async fn a_removed_shape_own_link_is_rewritten_not_read_as_unchanged() {
         count(
             &perspective,
             "ns://NoteShape",
-            "ad4m://constructor",
-            &constructor.data.target
+            "ad4m://interpretation_hint",
+            &hint.data.target
         ),
         1,
-        "the constructor link is back"
+        "the hint link is back"
     );
 }
 
 /// `update_link` writes through `persist_link_diff`, which drops the
-/// own-link cache: an edited constructor link is rewritten by the next
+/// own-link cache: an edited hint link is rewritten by the next
 /// registration.
 #[tokio::test]
 async fn an_updated_shape_own_link_is_rewritten_not_read_as_unchanged() {
@@ -802,13 +793,13 @@ async fn an_updated_shape_own_link_is_rewritten_not_read_as_unchanged() {
         .unwrap();
     assert_eq!(repeat.unchanged, vec!["ns://Note".to_string()]);
 
-    let constructor = stored_link(&perspective, "ns://NoteShape", "ad4m://constructor");
+    let hint = stored_link(&perspective, "ns://NoteShape", "ad4m://interpretation_hint");
     perspective
         .update_link(
-            constructor.clone().into(),
+            hint.clone().into(),
             crate::types::Link {
                 source: "ns://NoteShape".into(),
-                predicate: Some("ad4m://constructor".into()),
+                predicate: Some("ad4m://interpretation_hint".into()),
                 target: "literal://string:edited".into(),
             },
             None,
@@ -828,11 +819,11 @@ async fn an_updated_shape_own_link_is_rewritten_not_read_as_unchanged() {
         count(
             &perspective,
             "ns://NoteShape",
-            "ad4m://constructor",
-            &constructor.data.target
+            "ad4m://interpretation_hint",
+            &hint.data.target
         ),
         1,
-        "the registered constructor link is back"
+        "the registered hint link is back"
     );
 }
 
@@ -860,7 +851,7 @@ async fn an_imported_extra_own_link_is_removed_not_read_as_unchanged() {
         handle,
         links: vec![peer_copy(&Link {
             source: "ns://NoteShape".into(),
-            predicate: Some("ad4m://constructor".into()),
+            predicate: Some("ad4m://interpretation_hint".into()),
             target: extra.into(),
         })],
     };
@@ -868,7 +859,12 @@ async fn an_imported_extra_own_link_is_removed_not_read_as_unchanged() {
         .await
         .unwrap();
     assert_eq!(
-        count(&perspective, "ns://NoteShape", "ad4m://constructor", extra),
+        count(
+            &perspective,
+            "ns://NoteShape",
+            "ad4m://interpretation_hint",
+            extra
+        ),
         1,
         "the import stored the extra link"
     );
@@ -882,7 +878,12 @@ async fn an_imported_extra_own_link_is_removed_not_read_as_unchanged() {
     assert!(result.unchanged.is_empty());
     assert_eq!(result.written, vec!["ns://Note".to_string()]);
     assert_eq!(
-        count(&perspective, "ns://NoteShape", "ad4m://constructor", extra),
+        count(
+            &perspective,
+            "ns://NoteShape",
+            "ad4m://interpretation_hint",
+            extra
+        ),
         0,
         "the extra own link is gone"
     );
@@ -909,7 +910,7 @@ async fn a_persisted_own_link_drops_the_cache_before_the_write_returns() {
         .persist_link_diff(
             &PerspectiveDiff::from_additions(vec![peer_copy(&Link {
                 source: "ns://NoteShape".into(),
-                predicate: Some("ad4m://constructor".into()),
+                predicate: Some("ad4m://interpretation_hint".into()),
                 target: extra.into(),
             })]),
             false,
@@ -924,16 +925,21 @@ async fn a_persisted_own_link_drops_the_cache_before_the_write_returns() {
     assert!(result.unchanged.is_empty(), "answered a stale unchanged");
     assert_eq!(result.written, vec!["ns://Note".to_string()]);
     assert_eq!(
-        count(&perspective, "ns://NoteShape", "ad4m://constructor", extra),
+        count(
+            &perspective,
+            "ns://NoteShape",
+            "ad4m://interpretation_hint",
+            extra
+        ),
         0,
         "the extra own link is gone"
     );
 }
 
-/// A property's `ad4m://setter` is a class's own link on the property
+/// A property's `ad4m://writable` is a class's own link on the property
 /// node: a local removal drops the cache as the shape node's links do.
 #[tokio::test]
-async fn a_removed_property_setter_is_rewritten_not_read_as_unchanged() {
+async fn a_removed_property_link_is_rewritten_not_read_as_unchanged() {
     let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
     perspective
         .register_shapes(vec![note()], &ctx)
@@ -945,9 +951,9 @@ async fn a_removed_property_setter_is_rewritten_not_read_as_unchanged() {
         .unwrap();
     assert_eq!(repeat.unchanged, vec!["ns://Note".to_string()]);
 
-    let setter = stored_link(&perspective, &property_node("title"), "ad4m://setter");
+    let writable = stored_link(&perspective, &property_node("title"), "ad4m://writable");
     perspective
-        .remove_link(setter.clone().into(), None)
+        .remove_link(writable.clone().into(), None)
         .await
         .unwrap();
 
@@ -962,11 +968,11 @@ async fn a_removed_property_setter_is_rewritten_not_read_as_unchanged() {
         count(
             &perspective,
             &property_node("title"),
-            "ad4m://setter",
-            &setter.data.target
+            "ad4m://writable",
+            &writable.data.target
         ),
         1,
-        "the setter link is back"
+        "the writable link is back"
     );
 }
 
@@ -989,11 +995,11 @@ async fn a_synced_own_link_removal_is_rewritten_not_read_as_unchanged() {
     // A removal names the link by its reifier (author, triple, timestamp),
     // so it is the stored expression itself that the diff carries — as a
     // peer removes the copy it authored.
-    let constructor = stored_link(&perspective, "ns://NoteShape", "ad4m://constructor");
+    let hint = stored_link(&perspective, "ns://NoteShape", "ad4m://interpretation_hint");
     perspective
         .diff_from_link_language(crate::types::PerspectiveDiff {
             additions: vec![],
-            removals: vec![constructor.clone().into()],
+            removals: vec![hint.clone().into()],
         })
         .await
         .unwrap();
@@ -1001,8 +1007,8 @@ async fn a_synced_own_link_removal_is_rewritten_not_read_as_unchanged() {
         count(
             &perspective,
             "ns://NoteShape",
-            "ad4m://constructor",
-            &constructor.data.target
+            "ad4m://interpretation_hint",
+            &hint.data.target
         ),
         0
     );
@@ -1018,11 +1024,11 @@ async fn a_synced_own_link_removal_is_rewritten_not_read_as_unchanged() {
         count(
             &perspective,
             "ns://NoteShape",
-            "ad4m://constructor",
-            &constructor.data.target
+            "ad4m://interpretation_hint",
+            &hint.data.target
         ),
         1,
-        "the constructor link is back"
+        "the hint link is back"
     );
 }
 
@@ -1101,20 +1107,15 @@ async fn one_call_refuses_a_class_twice_and_a_shared_shape_uri() {
 }
 
 /// A task class in `ns`, with a title and a done flag, made by a
-/// constructor that marks it with `{ns}kind`.
+/// flag that marks it with `{ns}kind`.
 fn task(ns: &str) -> SHACLShape {
     serde_json::from_value(serde_json::json!({
         "target_class": format!("{ns}Task"),
-        "constructor_actions": [
-            {"action": "addLink", "source": "this", "predicate": format!("{ns}kind"), "target": format!("{ns}task")}
-        ],
         "properties": [
             {"path": format!("{ns}kind"), "name": "kind", "has_value": format!("{ns}task"),
              "min_count": 1, "max_count": 1},
             {"path": format!("{ns}title"), "name": "title", "datatype": "xsd:string",
-             "max_count": 1, "writable": true,
-             "setter": [{"action": "setSingleTarget", "source": "this",
-                         "predicate": format!("{ns}title"), "target": "value"}]}
+             "max_count": 1, "writable": true}
         ]
     }))
     .unwrap()
@@ -1178,9 +1179,6 @@ async fn two_classes_of_one_name_coexist_by_iri() {
     let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
     let project: SHACLShape = serde_json::from_value(serde_json::json!({
         "target_class": "p://Project",
-        "constructor_actions": [
-            {"action": "addLink", "source": "this", "predicate": "p://kind", "target": "p://project"}
-        ],
         "properties": [
             {"path": "p://kind", "name": "kind", "has_value": "p://project",
              "min_count": 1, "max_count": 1},
@@ -1208,7 +1206,7 @@ async fn two_classes_of_one_name_coexist_by_iri() {
     assert_eq!(by_iri.len(), 1);
     assert_eq!(by_iri[0].shape.target_class, "b://Task");
 
-    // A create through each IRI runs that class's constructor and setter.
+    // A create through each IRI writes what that class declares.
     create_task(&mut perspective, "a://Task", "expr://a1", "A", &ctx).await;
     create_task(&mut perspective, "b://Task", "expr://b1", "B", &ctx).await;
     assert_eq!(
@@ -1339,11 +1337,11 @@ async fn two_classes_of_one_name_coexist_by_iri() {
 async fn a_query_and_a_create_by_name_use_the_registered_class() {
     let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
     // `MyTask`'s shape `a://MyTaskShape` and its `a://MyTask.title` end
-    // like `Task`'s: a lookup by URI suffix could take its actions.
+    // like `Task`'s: a lookup by URI suffix could take its properties.
     let mut my_task = task("a://");
     my_task.target_class = "a://MyTask".into();
-    my_task.constructor_actions[0].predicate = "a://mykind".into();
-    my_task.properties[1].setter[0].predicate = "a://mytitle".into();
+    my_task.properties[0].path = "a://mykind".into();
+    my_task.properties[1].path = "a://mytitle".into();
     perspective
         .register_shapes(vec![my_task], &ctx)
         .await
@@ -1372,7 +1370,7 @@ async fn a_query_and_a_create_by_name_use_the_registered_class() {
         .await
         .unwrap();
 
-    // The create ran `a://Task`'s constructor and setter, nothing of `b://`.
+    // The create wrote what `a://Task` declares, nothing of `b://`.
     assert_eq!(count(&perspective, "expr://t1", "a://kind", "a://task"), 1);
     let titles: Vec<_> = perspective
         .sparql_store
@@ -1422,11 +1420,7 @@ async fn a_name_finds_only_the_class_of_exactly_that_name() {
     let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
     let chat_message: SHACLShape = serde_json::from_value(serde_json::json!({
         "target_class": "chat://ChatMessage",
-        "constructor_actions": [{"action": "addLink", "source": "this",
-                                 "predicate": "chat://kind", "target": "chat://message"}],
-        "properties": [{"path": "chat://body", "name": "body", "max_count": 1,
-            "setter": [{"action": "setSingleTarget", "source": "this",
-                        "predicate": "chat://body", "target": "value"}]}]
+        "properties": [{"path": "chat://body", "name": "body", "max_count": 1}]
     }))
     .unwrap();
     perspective
@@ -1463,11 +1457,9 @@ async fn a_name_finds_only_the_class_of_exactly_that_name() {
 /// A task in `old://`, as an app registered it before this revision.
 const OLD_TASK: &str = r#"{
   "target_class":"old://Task",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"old://kind","target":"old://task"}],
   "properties":[
     {"path":"old://title","name":"title","datatype":"xsd:string","max_count":1,
-     "where_predicates":{"title":"old://title","done":"old://done"},
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"old://title","target":"value"}]}
+     "where_predicates":{"title":"old://title","done":"old://done"}}
   ]
 }"#;
 
@@ -1596,9 +1588,10 @@ async fn classes_the_previous_writer_stored_are_read_and_rewritten_once() {
         Some(vec![("done", "old://done"), ("title", "old://title")])
     );
 
-    // The previous writer wrote action lists in struct field order and maps
-    // in its map's key order, the current one in canonical JSON: the first
-    // registration rewrites those three literals, and only them.
+    // The previous writer stored write programs, which the current one does
+    // not write, and maps in its map's key order rather than canonical JSON:
+    // the first registration removes the programs, rewrites the map and
+    // changes nothing else.
     let before = all_links(&perspective);
     let result = perspective
         .register_shapes(vec![old_task.clone()], &ctx)
@@ -1611,16 +1604,24 @@ async fn classes_the_previous_writer_stored_are_read_and_rewritten_once() {
             .map(|l: &(String, String, String, String, String)| (l.0.clone(), l.1.clone()))
             .collect()
     };
-    let rewritten: BTreeSet<(String, String)> = [
-        ("old://TaskShape", "ad4m://constructor"),
-        ("old://Task.title", "ad4m://setter"),
-        ("old://Task.title", "ad4m://wherePredicates"),
-    ]
-    .into_iter()
-    .map(|(s, p)| (s.to_string(), p.to_string()))
-    .collect();
-    assert_eq!(changed(&before, &after), rewritten, "removed");
-    assert_eq!(changed(&after, &before), rewritten, "added");
+    let keys = |links: &[(&str, &str)]| -> BTreeSet<(String, String)> {
+        links
+            .iter()
+            .map(|(s, p)| (s.to_string(), p.to_string()))
+            .collect()
+    };
+    let map = ("old://Task.title", "ad4m://wherePredicates");
+    assert_eq!(
+        changed(&before, &after),
+        keys(&[
+            ("old://TaskShape", "ad4m://constructor"),
+            ("old://TaskShape", "ad4m://destructor"),
+            ("old://Task.title", "ad4m://setter"),
+            map,
+        ]),
+        "removed"
+    );
+    assert_eq!(changed(&after, &before), keys(&[map]), "added");
     // The old name-index links are not the class's own: they stay.
     for (source, predicate, target) in &OLD_WRITER_LINKS[..4] {
         assert_eq!(count(&perspective, source, predicate, target), 1);
@@ -1827,17 +1828,13 @@ fn bench_class(i: usize) -> SHACLShape {
     let ns = format!("bench{i}://");
     serde_json::from_value(serde_json::json!({
         "target_class": format!("{ns}Class{i}"),
-        "constructor_actions": [{"action": "addLink", "source": "this",
-                                 "predicate": format!("{ns}kind"), "target": format!("{ns}class")}],
         "properties": (0..5)
             .map(|p| serde_json::json!({
                 "path": format!("{ns}prop{p}"),
                 "name": format!("prop{p}"),
                 "datatype": "xsd:string",
                 "max_count": 1,
-                "writable": true,
-                "setter": [{"action": "setSingleTarget", "source": "this",
-                            "predicate": format!("{ns}prop{p}"), "target": "value"}]
+                "writable": true
             }))
             .collect::<Vec<_>>()
     }))

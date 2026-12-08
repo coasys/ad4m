@@ -143,19 +143,29 @@ describe('PerspectiveProxy resolves a template object to a registered class', ()
   });
 });
 
-describe('PerspectiveProxy.getAllSubjectInstances', () => {
-  it('reads each base from the value of its SPARQL term', async () => {
-    const client: any = {
-      shapes: jest.fn().mockResolvedValue([
-        { name: 'Post', hash: 'h', shape: { target_class: 'app://Post', properties: [], constructor_actions: [{ predicate: 'app://type', target: 'app://Post' }] } },
-      ]),
-      querySparql: jest.fn().mockResolvedValue([{ base: { type: 'uri', value: 'app://post/1' } }]),
-      getSubjectData: jest.fn().mockResolvedValue('{"title":"a"}'),
-    };
+describe('PerspectiveProxy asks the executor which expressions are instances', () => {
+  const client = (rows: Array<{ id: string }>): any => ({
+    shapes: jest.fn().mockResolvedValue([
+      { name: 'Post', hash: 'h', shape: { target_class: 'app://Post', properties: [] } },
+    ]),
+    modelQuery: jest.fn().mockResolvedValue({ instances: rows }),
+    get: jest.fn().mockResolvedValue([{ data: { source: 'app://not-a-post' } }]),
+    getSubjectData: jest.fn().mockResolvedValue('{"title":"a"}'),
+  });
 
-    const instances = await createProxy(client).getAllSubjectInstances('Post' as any);
+  it('lists the ids a model query of the class returns', async () => {
+    const instances = await createProxy(client([{ id: 'app://post/1' }])).getAllSubjectInstances('Post' as any);
 
     expect(instances).toEqual([{ id: 'app://post/1', title: 'a' }]);
+  });
+
+  it('asks about one expression by its id', async () => {
+    const empty = client([]);
+
+    await expect(createProxy(empty).isSubjectInstance('app://not-a-post', 'Post')).resolves.toBe(false);
+
+    expect(empty.modelQuery).toHaveBeenCalledWith(
+      'test-uuid', 'Post', { properties: [], where: { id: 'app://not-a-post' } }, undefined);
   });
 });
 

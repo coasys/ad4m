@@ -408,10 +408,9 @@ describe("Ad4mModel.fromJSONSchema() with getModelMetadata()", () => {
     // models with all-optional properties use open-world structural matching.
     expect(metadata.properties.__ad4m_type).toBeUndefined();
 
-    // SHACL shape should still be valid with empty constructor/destructor
+    // The SHACL shape should still be valid, with nothing to construct
     const { shape } = (EmptyModelClass as any).generateSHACL();
-    expect(shape.constructor_actions).toEqual([]);
-    expect(shape.destructor_actions).toEqual([]);
+    expect(shape.properties).toEqual([]);
   });
 });
 
@@ -1390,21 +1389,6 @@ describe("Ad4mModel.fromSHACL()", () => {
     expect(meta.properties["type"].required).toBe(true);
     expect(meta.properties["type"].initial).toBe("flux://message");
     expect(meta.properties["body"]).toBeDefined();
-  });
-
-  it("recovers flag value from constructor_actions (backward-compat for old shapes)", () => {
-    const shape = new SHACLShape("flux://Channel");
-    // An old shape: property has NO hasValue, but constructor_actions carries it
-    shape.addProperty({ name: "type", path: "flux://entry_type", maxCount: 1 });
-    shape.addProperty({ name: "name", path: "flux://name", maxCount: 1 });
-    shape.constructor_actions = [
-      { action: "addLink", source: "this", predicate: "flux://entry_type", target: "flux://channel" },
-    ];
-    const Cls = Ad4mModel.fromSHACL(shape, "Channel");
-    const meta = Cls.getModelMetadata();
-    expect(meta.properties["type"]).toBeDefined();
-    expect(meta.properties["type"].flag).toBe(true);
-    expect(meta.properties["type"].initial).toBe("flux://channel");
   });
 
   it("skips properties without a name field", () => {

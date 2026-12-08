@@ -54,11 +54,8 @@ export const MESSAGE_SHACL = JSON.stringify({
       writable: true,
       resolve_language: "literal",
       alias: { TextContent: "text" },
-      setter: [{ action: "setSingleTarget", source: "this", predicate: "ad4m://message_body", target: "value", local: false }],
     },
   ],
-  constructor_actions: [],
-  destructor_actions: [],
 });
 
 /** Register the Message class, so the mention waker reads a message's body as text. */

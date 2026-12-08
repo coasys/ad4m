@@ -15,7 +15,7 @@
 //! [`PerspectiveInstance::cancel_batch_addition`] is the way — the same pruning
 //! `execute_commands` does for `RemoveLink` and `SetSingleTarget` in `perspective_instance.rs`.
 //! The same signed expression can sit in both places at once, though:
-//! `perspective.addLinkExpression` stages the caller's expression verbatim, including one the
+//! An `addLinkExpression` op stages the caller's expression verbatim, including one the
 //! store already holds, or one it already staged. Cancelling the staged copies then does not
 //! remove the link — the committed one still needs its removal staged — and two staged
 //! copies are still one link. [`EffectiveLink`] folds one identity to one entry and keeps
@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 /// A link on a batch's effective graph — one entry per [`link_identity`], however many
 /// copies of it were staged. `committed` and `staged` are not exclusive:
-/// `perspective.addLinkExpression` can stage the exact signed expression the store holds,
+/// An `addLinkExpression` op can stage the exact signed expression the store holds,
 /// so removing the link can mean dropping staged copies AND staging the committed one's
 /// removal.
 pub(crate) struct EffectiveLink {
@@ -178,6 +178,7 @@ impl PerspectiveInstance {
         let fork = TimestampedBatch {
             diff: base.diff.clone(),
             updates: base.updates.clone(),
+            supplied: source.supplied.clone(),
             reads: Vec::new(),
             created_at: source.created_at,
         };
@@ -221,6 +222,7 @@ impl PerspectiveInstance {
         // The target is `base`: the fork's staged work replaces it.
         target.diff = fork.diff;
         target.updates = fork.updates;
+        target.supplied = fork.supplied;
         MergeOutcome::Merged
     }
 
@@ -230,7 +232,7 @@ impl PerspectiveInstance {
     ///
     /// This only ever touches the batch's staged copies — a committed link with the same
     /// identity is the store's business: when the caller restaged a stored expression
-    /// (`perspective.addLinkExpression` takes it verbatim), the committed copy still needs
+    /// (an `addLinkExpression` op takes it verbatim), the committed copy still needs
     /// `remove_link`, and that is the caller's check, not this one's.
     pub(crate) async fn cancel_batch_addition(
         &self,

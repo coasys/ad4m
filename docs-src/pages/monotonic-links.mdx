@@ -10,7 +10,7 @@ For a Shared link under a monotonic predicate:
 
 - **Removals from peers are dropped.** A removal of such a link arriving through the link language is ignored, with a warning in the executor log.
 - **Local removals are refused.** `removeLink`, `removeLinks`, `updateLink` (its old link is a removal), `linkMutations` and a batch commit fail with `<predicate> is monotonic; …` before anything is written or sent. The rest of the message says how such a link ends instead. This includes your own links, and deleting a model instance that carries such links.
-- **Local links are not affected.** A `Local` link under these predicates is removed as before, and its removal is never sent to peers. The executor goes by the status the link is stored with, not the one a call names: `linkMutations` with its default `shared` status still removes a Local link, a `local`-labelled removal of a Shared one is still refused, and a Shared-labelled removal of a link the executor does not hold is refused.
+- **Local links are not affected.** A `Local` link under these predicates is removed as before, and its removal is never sent to peers. A removal names no status: the executor goes by the status the link is stored with, and the `status` of `linkMutations` applies to its additions only. A removal of a link the executor does not hold is refused.
 
 Readers see an ended link gone, exactly as after a removal: `model_query`, raw SPARQL and the flow derivation all read the links present now.
 

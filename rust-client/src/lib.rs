@@ -30,6 +30,7 @@ pub mod perspective_proxy;
 pub mod perspectives;
 pub mod query_subscription;
 pub mod runtime;
+pub mod seed;
 pub mod subject_proxy;
 pub mod subscription;
 pub mod types;

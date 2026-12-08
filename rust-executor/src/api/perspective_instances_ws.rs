@@ -1,9 +1,10 @@
-//! `perspective.mutate`: validated model writes over the WS RPC. One call takes an ordered list
-//! of typed ops (`create`, `update`, `delete`) and writes them in one batch with one commit.
+//! `perspective.mutate`: every write of links over the WS RPC. One call takes an ordered list
+//! of typed ops and writes them in one batch with one commit: `create`, `update` and `delete` of
+//! instances, and `addLink`, `addLinkExpression`, `removeLink` and `updateLink` of raw links.
 //!
-//! The ops run through [`crate::perspectives::instances`], the same functions as the MCP
-//! `instance_*` tools: each op's write is checked against the class's SHACL shape before it is
-//! written (each property's type, which are required, which take a single value, and `sh:in`; not
+//! The instance ops run through [`crate::perspectives::instances`], the same functions as the
+//! MCP `instance_*` tools: each op's write is checked against the class's SHACL shape before it
+//! is written (each property's type, which are required, which take a single value, and `sh:in`; not
 //! arbitrary `minCount`/`maxCount` bounds). Guard: `perspective:UPDATE` on the perspective, which
 //! the caller's agent must own (`Guard::perspective`). The agent that writes is `ctx.acts_as()`.
 //! A managed agent without credits is refused before anything is written; each op that lands
@@ -71,7 +72,7 @@ pub struct PerspectiveMutateParams {
 ///   `emptyProperties`, `storedAsExpressions`
 /// - 404: `notFound` (no instance of the class at the URI), `batchNotFound`
 /// - 409: `alreadyExists`
-/// - 500: `failed`, `partiallyRemoved` (the store failed)
+/// - 500: `failed`, `partiallyRemoved` (the store failed), `link` (a link op)
 pub(crate) fn instance_error(error: InstanceError) -> WsRpcError {
     let (code, message) = match &error {
         InstanceError::Validation { class_name, errors } => {
@@ -168,6 +169,7 @@ pub(crate) fn instance_error(error: InstanceError) -> WsRpcError {
             409,
             format!("A {class_name} instance already exists at '{base_uri}'"),
         ),
+        InstanceError::Link { error } => (500, error.clone()),
         InstanceError::Failed {
             class_name, error, ..
         } => (
@@ -253,7 +255,7 @@ async fn mutate(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
         Some(properties) => {
             let mut out = Vec::with_capacity(done.len());
             for op in &done {
-                if op.deleted {
+                if op.deleted || op.link.is_some() {
                     out.push(None);
                     continue;
                 }
@@ -276,7 +278,15 @@ async fn mutate(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
             Some(out)
         }
     };
-    Ok(serde_json::to_value(PerspectiveMutateResult { ids, rows })?)
+    let links = done
+        .iter()
+        .any(|op| op.link.is_some())
+        .then(|| done.into_iter().map(|op| op.link).collect());
+    Ok(serde_json::to_value(PerspectiveMutateResult {
+        ids,
+        rows,
+        links,
+    })?)
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {

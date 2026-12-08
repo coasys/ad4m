@@ -1,10 +1,11 @@
-//! Validated instance writes: `perspective.mutate`.
+//! Every write: `perspective.mutate`.
 //!
-//! One call takes an ordered list of [`MutateOp`]s (`create`, `update`, `delete`) and writes them
-//! in one batch with one commit. The executor checks each op against the class's SHACL shape
-//! (each property's type, which are required, which take a single value, `sh:in`) before writing
-//! anything, and a later op sees the earlier ones: a create followed by an update, an add to a
-//! collection or a delete of the new instance works in one call.
+//! One call takes an ordered list of [`MutateOp`]s and writes them in one batch with one commit.
+//! The executor checks each instance op (`create`, `update`, `delete`) against the class's SHACL
+//! shape (each property's type, which are required, which take a single value, `sh:in`) before
+//! writing anything, and a later one sees the earlier ones: a create followed by an update, an add
+//! to a collection or a delete of the new instance works in one call. The link ops write one link
+//! each, without a shape.
 //!
 //! The call applies all its ops or none. A refused op fails the call with an [`RpcCallError`]
 //! whose `data` is the executor's `InstanceError` plus `opIndex`, the op that failed
@@ -18,6 +19,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 use crate::perspectives::PerspectivesClient;
+use crate::types::{LinkExpression, LinkExpressionInput, LinkInput};
 use crate::ws_rpc::{RpcCallError, WsRpcClient};
 
 /// One write of a [`mutate`] call.
@@ -52,6 +54,26 @@ pub enum MutateOp {
     },
     /// Remove an instance and every link from and to it.
     Delete { class: String, id: String },
+    /// Add one link, signed by the caller. `status` is `shared` (default) or `local`.
+    AddLink {
+        link: LinkInput,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+    },
+    /// Store a link as it was signed elsewhere.
+    AddLinkExpression {
+        link: LinkExpression,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+    },
+    /// Remove a stored link; the call fails when it is not there.
+    RemoveLink { link: LinkExpressionInput },
+    /// Replace a stored link by one the caller signs.
+    #[serde(rename_all = "camelCase")]
+    UpdateLink {
+        old_link: LinkExpressionInput,
+        new_link: LinkInput,
+    },
 }
 
 /// Where a created instance goes.
@@ -89,11 +111,16 @@ pub enum Returns {
 /// What a [`mutate`] call did.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MutateResult {
-    /// One id per op, in order: the new instance's id for a create, the id the op named else.
+    /// One id per op, in order: the new instance's id for a create, the link's source for a
+    /// link op, the id the op named else.
     pub ids: Vec<String>,
-    /// With [`Returns::Rows`]: one entry per op, `None` for a delete.
+    /// With [`Returns::Rows`]: one entry per op, `None` for a delete or a link op.
     #[serde(default)]
     pub rows: Option<Vec<Option<Value>>>,
+    /// When the call has a link op: one entry per op, the link as stored (as removed for
+    /// `removeLink`), `None` for an instance op.
+    #[serde(default)]
+    pub links: Option<Vec<Option<LinkExpression>>>,
 }
 
 /// What is wrong with a property: `kind` (`unknownProperty`, `wrongType`, `notAllowed`,
@@ -158,6 +185,20 @@ pub(crate) async fn mutate(
         params["returns"] = serde_json::to_value(returns)?;
     }
     ws.call("perspective.mutate", params).await
+}
+
+/// One `addLink` op, outside a batch: the link as stored.
+pub(crate) async fn add_link(
+    ws: &WsRpcClient,
+    uuid: &str,
+    link: LinkInput,
+    status: Option<String>,
+) -> Result<LinkExpression> {
+    let op = MutateOp::AddLink { link, status };
+    let links = mutate(ws, uuid, vec![op], None, None).await?.links;
+    links
+        .and_then(|links| links.into_iter().next().flatten())
+        .ok_or_else(|| anyhow::anyhow!("perspective.mutate answered no link for addLink"))
 }
 
 impl PerspectivesClient {

@@ -7,7 +7,9 @@ use ts_rs::TS;
 
 mod role_gate_keys;
 
-/// AD4M Action - represents a link operation (e.g., addLink, removeLink, setSingleTarget)
+/// One action of a flow (`addLink`, `removeLink`, `setSingleTarget`). A shape declares only
+/// `call`, a write its language makes itself: the executor derives every link write of a class
+/// from the shape.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, TS)]
 #[ts(export, rename = "ShapeAction", optional_fields)]
 pub struct AD4MAction {
@@ -35,11 +37,11 @@ pub struct SHACLShape {
     /// Emitted as an `ad4m://interpretation_hint` link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interpretation_hint: Option<String>,
-    /// Constructor actions for creating instances
+    /// The `call` a mounted class's language makes to create an instance.
     #[serde(default)]
     #[ts(as = "Option<Vec<AD4MAction>>")]
     pub constructor_actions: Vec<AD4MAction>,
-    /// Destructor actions for removing instances
+    /// The `call` a mounted class's language makes to remove an instance.
     #[serde(default)]
     #[ts(as = "Option<Vec<AD4MAction>>")]
     pub destructor_actions: Vec<AD4MAction>,
@@ -129,15 +131,15 @@ pub struct PropertyShape {
     pub node_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection: Option<bool>,
-    /// Setter action for single-valued properties
+    /// The `call` a mounted class's language makes to set the property.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<AD4MAction>>")]
     pub setter: Vec<AD4MAction>,
-    /// Adder action for collection properties
+    /// The `call` a mounted class's language makes to add a member.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<AD4MAction>>")]
     pub adder: Vec<AD4MAction>,
-    /// Remover action for collection properties
+    /// The `call` a mounted class's language makes to remove a member.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<AD4MAction>>")]
     pub remover: Vec<AD4MAction>,
@@ -182,6 +184,10 @@ pub struct PropertyShape {
     /// the instance as belonging to the class.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_value: Option<String>,
+    /// `sh:defaultValue`: the link target a new instance gets for this property when the
+    /// create names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
     /// Transform expression (SHACL-AF Node Expression).
     /// Serialized as JSON and stored as a `literal:string:` link.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1550,74 +1556,6 @@ const RESERVED_PROPERTY_NAMES: [&str; 7] = [
     "__links",
 ];
 
-/// Make the property-shape-level `local: true` authoritative by pushing it
-/// down into every action that writes that property.
-///
-/// Write status is decided in `execute_commands` from the *action's* `local`
-/// field alone — the executor synthesises no default actions, so a
-/// property-shape `local: true` on its own had no effect whatsoever. A class
-/// registered through `add_model` with `"local": true` on a property (and no
-/// hand-copied `"local": true` inside each setter/adder/remover) produced
-/// Shared links, silently. Decorator-generated SHACL only worked because
-/// `shacl-gen.ts` copies the flag into the setter/adder/remover actions — and
-/// even there it omits it from the *constructor* entries, so a `local`
-/// property that is `required` or carries an `initial` value was written
-/// Shared at creation and Local on every later setter write: one property,
-/// two statuses, depending on when it was written.
-///
-/// Doing the propagation once here, at the single ingestion point for SHACL
-/// JSON, means both mechanisms converge before anything is persisted:
-/// `execute_commands` stays untouched, and the link-level SDNA that
-/// `get_shape_actions_from_shacl` reads back already carries the flag.
-///
-/// An action that states `local` explicitly is left alone — an explicit
-/// action-level flag stays the more specific declaration.
-fn propagate_property_local(shape: &mut SHACLShape) {
-    let local_predicates: std::collections::HashSet<String> = shape
-        .properties
-        .iter()
-        .filter(|prop| prop.local == Some(true))
-        .map(|prop| prop.path.clone())
-        .collect();
-
-    if local_predicates.is_empty() {
-        return;
-    }
-
-    // Property-level actions: every action of a `local` property, regardless
-    // of predicate. A collection setter also writes companion entries (e.g.
-    // `ad4m://collection_order`); leaving those Shared would publish the
-    // ordering of a collection whose members stay executor-private.
-    for prop in shape.properties.iter_mut() {
-        if prop.local != Some(true) {
-            continue;
-        }
-        for action in prop
-            .setter
-            .iter_mut()
-            .chain(prop.adder.iter_mut())
-            .chain(prop.remover.iter_mut())
-        {
-            if action.local.is_none() {
-                action.local = Some(true);
-            }
-        }
-    }
-
-    // Class-level actions are shared by all properties, so they are matched by
-    // predicate: only the constructor/destructor entries that actually touch a
-    // `local` property's predicate become local.
-    for action in shape
-        .constructor_actions
-        .iter_mut()
-        .chain(shape.destructor_actions.iter_mut())
-    {
-        if action.local.is_none() && local_predicates.contains(&action.predicate) {
-            action.local = Some(true);
-        }
-    }
-}
-
 /// The name a property is stored under: its `name`, or its path's local part.
 fn property_name(prop: &PropertyShape) -> String {
     prop.name
@@ -1679,6 +1617,31 @@ fn refuse_abstract_misuse(shape: &SHACLShape, class_name: &str) -> Result<(), Er
     Ok(())
 }
 
+/// A shape holds no write programs: the executor derives every link write from what the shape
+/// declares about each property. The one action a shape may declare is `call`, a write its
+/// language makes itself.
+fn refuse_write_programs(shape: &SHACLShape, class_name: &str) -> Result<(), Error> {
+    let mut actions = shape
+        .constructor_actions
+        .iter()
+        .chain(&shape.destructor_actions)
+        .chain(
+            shape
+                .properties
+                .iter()
+                .flat_map(|p| p.setter.iter().chain(&p.adder).chain(&p.remover)),
+        );
+    match actions.find(|a| a.action != "call") {
+        Some(program) => Err(anyhow::anyhow!(
+            "Class '{class_name}' declares a `{}` action. The executor derives every link write \
+             from the shape: declare `default_value`, `has_value`, `writable`, `collection` and \
+             `local` on the properties instead.",
+            program.action
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Parse SHACL JSON to RDF links (Option 3: Named Property Shapes)
 pub fn parse_shacl_to_links(shacl_json: &str, class_name: &str) -> Result<Vec<Link>, Error> {
     let shape: SHACLShape = serde_json::from_str(shacl_json)
@@ -1691,12 +1654,6 @@ pub fn parse_shacl_to_links(shacl_json: &str, class_name: &str) -> Result<Vec<Li
 /// the shape node and one node per property. Every JSON value is written as
 /// [`canonical_json`], so one shape always gives the same links.
 pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>, Error> {
-    // Before a single link is generated: a property-shape `local: true` is a
-    // declaration about the property, not about whichever actions happen to
-    // have been authored with the flag copied in. Push it into the actions so
-    // that the declaration is what the write path honours.
-    propagate_property_local(&mut shape);
-
     // Reject reserved names before generating a single link: a class that
     // registers cleanly but silently shadows one of its own properties on
     // every read is a much worse failure than a rejection naming the fix.
@@ -1750,6 +1707,7 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
     }
 
     refuse_abstract_misuse(&shape, class_name)?;
+    refuse_write_programs(&shape, class_name)?;
 
     // Each property is stored on its own node, `{namespace}{class}.{name}`:
     // two properties with one name would write onto one node.
@@ -1835,13 +1793,14 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         });
     }
 
-    // Constructor and destructor actions (JSON in a literal). Written even
-    // when empty: `create_subject` needs the constructor link to know the
-    // class exists, and an empty list is a valid no-op.
+    // The creates and removes a language makes itself (JSON in a literal).
     for (predicate, actions) in [
         ("ad4m://constructor", &shape.constructor_actions),
         ("ad4m://destructor", &shape.destructor_actions),
     ] {
+        if actions.is_empty() {
+            continue;
+        }
         links.push(Link {
             source: shape_uri.clone(),
             predicate: Some(predicate.to_string()),
@@ -2097,6 +2056,15 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
             });
         }
 
+        // sh:defaultValue: the value a new instance gets when the create names none.
+        if let Some(default) = &prop.default_value {
+            links.push(Link {
+                source: prop_shape_uri.clone(),
+                predicate: Some("http://www.w3.org/ns/shacl#defaultValue".to_string()),
+                target: format!("literal:string:{}", urlencoding::encode(default)),
+            });
+        }
+
         if let Some(transform) = &prop.transform {
             links.push(Link {
                 source: prop_shape_uri.clone(),
@@ -2284,7 +2252,8 @@ const SHAPE_NODE_PREDICATES: [&str; 7] = [
     "ad4m://destructor",
 ];
 
-const PROPERTY_NODE_PREDICATES: [&str; 30] = [
+const PROPERTY_NODE_PREDICATES: [&str; 31] = [
+    "http://www.w3.org/ns/shacl#defaultValue",
     "http://www.w3.org/ns/shacl#path",
     "ad4m://interpretation_hint",
     ALIAS_PREDICATE,
@@ -2422,6 +2391,13 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
         raw.and_then(|raw| serde_json::from_str(&raw).ok())
     }
 
+    // A stored link write program writes nothing, so a read shape holds `call` actions only.
+    let calls = |source: &str, predicate: &str| -> Vec<AD4MAction> {
+        let mut actions: Vec<AD4MAction> = json(text(source, predicate)).unwrap_or_default();
+        actions.retain(|a| a.action == "call");
+        actions
+    };
+
     let shape_uri = current_shape_uri(
         values
             .get(&(target_class, SHAPE_PREDICATE))
@@ -2466,9 +2442,9 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
                     .iter()
                     .any(|t| t == "ad4m://CollectionShape")
                     .then_some(true),
-                setter: json(text(&node, "ad4m://setter")).unwrap_or_default(),
-                adder: json(text(&node, "ad4m://adder")).unwrap_or_default(),
-                remover: json(text(&node, "ad4m://remover")).unwrap_or_default(),
+                setter: calls(&node, "ad4m://setter"),
+                adder: calls(&node, "ad4m://adder"),
+                remover: calls(&node, "ad4m://remover"),
                 getter: text(&node, "ad4m://getter"),
                 conformance_conditions: json(text(&node, "ad4m://conformanceConditions"))
                     .unwrap_or_default(),
@@ -2480,6 +2456,7 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
                 where_predicates: json(text(&node, "ad4m://wherePredicates")),
                 filter: flag(&node, "ad4m://filter"),
                 has_value,
+                default_value: text(&node, "http://www.w3.org/ns/shacl#defaultValue"),
                 transform: json(text(&node, "ad4m://transform")),
                 in_values: json(text(&node, "http://www.w3.org/ns/shacl#in")),
                 pattern: text(&node, "http://www.w3.org/ns/shacl#pattern"),
@@ -2497,8 +2474,8 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
         target_class: target_class.to_string(),
         properties,
         interpretation_hint: text(&shape_uri, "ad4m://interpretation_hint"),
-        constructor_actions: json(text(&shape_uri, "ad4m://constructor")).unwrap_or_default(),
-        destructor_actions: json(text(&shape_uri, "ad4m://destructor")).unwrap_or_default(),
+        constructor_actions: calls(&shape_uri, "ad4m://constructor"),
+        destructor_actions: calls(&shape_uri, "ad4m://destructor"),
         parent_shapes: all(&shape_uri, "http://www.w3.org/ns/shacl#node"),
         is_abstract: flag(&shape_uri, ABSTRACT_PREDICATE).unwrap_or(false),
         node_shape_uri: Some(shape_uri),
@@ -2561,169 +2538,6 @@ mod tests {
         // that's the actual claim this error makes and the one worth keeping
         // stable, not the exact phrasing around it.
         assert!(message.contains("overwrit"), "{message}");
-    }
-
-    /// SHACL with `local: true` declared ONLY on the property shape — no
-    /// action carries the flag, which is exactly what an agent registering a
-    /// class through `add_model` writes. Every action that touches the
-    /// property must come out of the parser carrying `local`, because the
-    /// action's flag is the only thing `execute_commands` reads.
-    #[test]
-    fn property_level_local_propagates_into_every_action() {
-        let shacl_json = r#"{
-            "target_class": "cache://Cache",
-            "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "cache://Cache"},
-                {"action": "addLink", "source": "this", "predicate": "cache://state", "target": "literal:string:init"}
-            ],
-            "destructor_actions": [
-                {"action": "removeLink", "source": "this", "predicate": "cache://state", "target": "*"},
-                {"action": "removeLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "*"}
-            ],
-            "properties": [
-                {
-                    "path": "cache://state", "name": "state", "datatype": "http://www.w3.org/2001/XMLSchema#string",
-                    "min_count": 1, "max_count": 1, "writable": true, "local": true,
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "cache://state", "target": "value"}]
-                },
-                {
-                    "path": "cache://mark", "name": "marks", "collection": true,
-                    "writable": true, "local": true,
-                    "adder": [{"action": "addLink", "source": "this", "predicate": "cache://mark", "target": "value"}],
-                    "remover": [{"action": "removeLink", "source": "this", "predicate": "cache://mark", "target": "value"}]
-                },
-                {
-                    "path": "cache://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string",
-                    "max_count": 1, "writable": true,
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "cache://title", "target": "value"}]
-                }
-            ]
-        }"#;
-
-        let links = parse_shacl_to_links(shacl_json, "Cache").expect("parse SHACL");
-
-        // Helper: the JSON literal stored under `predicate` on the node whose
-        // URI ends in `source_suffix` — the same lookup
-        // `get_shape_actions_from_shacl` does at write time.
-        let actions = |source_suffix: &str, predicate: &str| -> Vec<AD4MAction> {
-            let link = links
-                .iter()
-                .find(|l| {
-                    l.source.ends_with(source_suffix) && l.predicate.as_deref() == Some(predicate)
-                })
-                .unwrap_or_else(|| panic!("no {predicate} link on ...{source_suffix}"));
-            let json = link
-                .target
-                .strip_prefix("literal:string:")
-                .expect("action literal");
-            serde_json::from_str(json).expect("action JSON")
-        };
-
-        let setter = actions("Cache.state", "ad4m://setter");
-        assert_eq!(setter[0].local, Some(true), "setter of a local property");
-
-        let adder = actions("Cache.marks", "ad4m://adder");
-        assert_eq!(adder[0].local, Some(true), "adder of a local property");
-
-        let remover = actions("Cache.marks", "ad4m://remover");
-        assert_eq!(remover[0].local, Some(true), "remover of a local property");
-
-        // Constructor/destructor are class-level: only the entries on a local
-        // property's predicate flip, the rest stay shared.
-        let constructor = actions("CacheShape", "ad4m://constructor");
-        let state_entry = constructor
-            .iter()
-            .find(|a| a.predicate == "cache://state")
-            .expect("constructor entry for cache://state");
-        assert_eq!(
-            state_entry.local,
-            Some(true),
-            "the initial value of a local property must be written local too, \
-             otherwise creation writes Shared and every later setter writes Local"
-        );
-        let type_entry = constructor
-            .iter()
-            .find(|a| a.predicate == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
-            .expect("constructor entry for http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
-        assert_eq!(
-            type_entry.local, None,
-            "a predicate no local property declares must stay shared"
-        );
-
-        let destructor = actions("CacheShape", "ad4m://destructor");
-        assert_eq!(
-            destructor
-                .iter()
-                .find(|a| a.predicate == "cache://state")
-                .expect("destructor entry for cache://state")
-                .local,
-            Some(true),
-        );
-
-        // The non-local property is untouched.
-        let title_setter = actions("Cache.title", "ad4m://setter");
-        assert_eq!(title_setter[0].local, None, "shared property stays shared");
-
-        // And the declaration itself is still emitted as a link, which is what
-        // `load_shape` / `describe_perspective` read back.
-        assert!(links.iter().any(|l| l.source.ends_with("Cache.state")
-            && l.predicate.as_deref() == Some("ad4m://local")
-            && l.target == "literal:true"));
-    }
-
-    /// An action stating `local` explicitly is the more specific declaration
-    /// and is left exactly as authored — including `local: false`, which is how
-    /// a single action opts out of a property-level flag.
-    #[test]
-    fn explicit_action_level_local_survives_propagation() {
-        let shacl_json = r#"{
-            "target_class": "cache://Cache",
-            "properties": [
-                {
-                    "path": "cache://state", "name": "state", "writable": true, "local": true,
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "cache://state", "target": "value", "local": false}]
-                }
-            ]
-        }"#;
-
-        let links = parse_shacl_to_links(shacl_json, "Cache").expect("parse SHACL");
-        let setter_json = links
-            .iter()
-            .find(|l| {
-                l.source.ends_with("Cache.state") && l.predicate.as_deref() == Some("ad4m://setter")
-            })
-            .expect("setter link")
-            .target
-            .strip_prefix("literal:string:")
-            .expect("action literal")
-            .to_string();
-        let setter: Vec<AD4MAction> = serde_json::from_str(&setter_json).expect("action JSON");
-        assert_eq!(setter[0].local, Some(false));
-    }
-
-    /// A class with no local property must serialise byte-for-byte as before
-    /// — the propagation is a no-op that returns early.
-    #[test]
-    fn shared_class_is_untouched_by_propagation() {
-        let shacl_json = r#"{
-            "target_class": "cache://Cache",
-            "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "cache://Cache"}
-            ],
-            "properties": [
-                {
-                    "path": "cache://title", "name": "title", "writable": true,
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "cache://title", "target": "value"}]
-                }
-            ]
-        }"#;
-
-        let links = parse_shacl_to_links(shacl_json, "Cache").expect("parse SHACL");
-        assert!(
-            !links.iter().any(|l| l.target.contains("\"local\"")
-                || l.predicate.as_deref() == Some("ad4m://local")),
-            "no local flag anywhere in a class that never declared one"
-        );
     }
 
     /// Every synthetic key `hydrate_one` writes, checked one at a time so a
@@ -2914,18 +2728,18 @@ mod tests {
               "target_class": "ns://Thing",
               "interpretation_hint": "a thing",
               "parent_shapes": ["ns://BaseShape"],
-              "constructor_actions": [{{"action":"addLink","source":"this","predicate":"ns://kind","target":"ns://thing","local":true}}],
-              "destructor_actions": [{{"action":"removeLink","source":"this","predicate":"ns://kind","target":"*"}}],
+              "constructor_actions": [{{"action":"call","source":"this","predicate":"ns://kind","target":"ns://thing","local":true}}],
+              "destructor_actions": [{{"action":"call","source":"this","predicate":"ns://kind","target":"*"}}],
               "properties": [
                 {{"path":"ns://kind","name":"kind","has_value":"ns://thing","min_count":1,"max_count":1}},
                 {{"path":"ns://title","name":"title","datatype":"xsd:string","max_count":1,"writable":true,
                   "identity":true,"interpretation_hint":"the title","pattern":"^.+$","in":[{label}],"alias":{alias},
-                  "setter":[{{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}}]}},
+                  "setter":[{{"action":"call","source":"this","predicate":"ns://title","target":"value"}}]}},
                 {{"path":"ns://tags","name":"tags","collection":true,"relation_kind":"hasMany",
                   "target_class_name":"Tag","class":"ns://TagShape","ordering":"lww",
                   "where_filter":{filter},"where_predicates":{predicates},"transform":{transform},
-                  "adder":[{{"action":"addLink","source":"this","predicate":"ns://tags","target":"value"}}],
-                  "remover":[{{"action":"removeLink","source":"this","predicate":"ns://tags","target":"value"}}]}}
+                  "adder":[{{"action":"call","source":"this","predicate":"ns://tags","target":"value"}}],
+                  "remover":[{{"action":"call","source":"this","predicate":"ns://tags","target":"value"}}]}}
               ]
             }}"#
         );
@@ -3154,10 +2968,10 @@ mod tests {
         let shacl_json = r#"{
             "target_class": "recipe://Recipe",
             "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "recipe://name", "target": "literal:string:uninitialized"}
+                {"action": "call", "source": "this", "predicate": "recipe://name", "target": "literal:string:uninitialized"}
             ],
             "destructor_actions": [
-                {"action": "removeLink", "source": "this", "predicate": "recipe://name", "target": "*"}
+                {"action": "call", "source": "this", "predicate": "recipe://name", "target": "*"}
             ],
             "properties": [
                 {
@@ -3167,14 +2981,14 @@ mod tests {
                     "min_count": 1,
                     "max_count": 1,
                     "writable": true,
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "recipe://name", "target": "value"}]
+                    "setter": [{"action": "call", "source": "this", "predicate": "recipe://name", "target": "value"}]
                 },
                 {
                     "path": "recipe://ingredient",
                     "name": "ingredients",
                     "node_kind": "IRI",
-                    "adder": [{"action": "addLink", "source": "this", "predicate": "recipe://ingredient", "target": "value"}],
-                    "remover": [{"action": "removeLink", "source": "this", "predicate": "recipe://ingredient", "target": "value"}]
+                    "adder": [{"action": "call", "source": "this", "predicate": "recipe://ingredient", "target": "value"}],
+                    "remover": [{"action": "call", "source": "this", "predicate": "recipe://ingredient", "target": "value"}]
                 }
             ]
         }"#;

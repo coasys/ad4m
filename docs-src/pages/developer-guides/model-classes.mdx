@@ -97,13 +97,21 @@ A minimal shape's JSON form looks like this:
     {
       "path": "recipe://ingredient",
       "name": "ingredients"
+    },
+    {
+      "path": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+      "name": "rdfType",
+      "has_value": "recipe://Recipe",
+      "min_count": 1,
+      "max_count": 1
     }
-  ],
-  "constructor_actions": [
-    { "action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "recipe://Recipe" }
   ]
 }
 ```
+
+A shape declares data only. The executor derives the writes of a create, a property write and a
+delete from it, and `perspective.registerShapes` refuses a shape that carries write actions (a
+`call` to a Language method is the exception).
 
 The same shape in Turtle:
 

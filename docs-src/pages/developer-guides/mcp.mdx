@@ -189,7 +189,7 @@ This is useful for a *fixed, known* DNA where per-property tool parameters give 
 - **Collections** (`collection: true`, or no `max_count`) → `{class}_get_{collection}`, `{class}_add_{collection}`, `{class}_remove_{collection}`
 - `{class}_create` takes **every** non-collection property as a parameter, required or not; `min_count` only decides whether the description marks it with `*`, and `perspective_id` is the only entry in the schema's `required` list
 - Every instance-scoped tool identifies the instance by an **`expression_address`** parameter
-- SHACL Flow *actions* do **not** generate tools — flows are read and driven through the static `add_flow` / `get_flows` / `flow_state` / `flow_actions` tools
+- SHACL Flow *actions* do **not** generate tools — flows are read and driven through the static `add_flow` / `get_flows` / `flow_state` / `flow_actions` / `flow_propose` tools
 
 **Example:** A `Channel` SDNA added via `add_model(class_name: "Channel", shacl_json: ...)`:
 ```json
@@ -222,14 +222,22 @@ This is useful for a *fixed, known* DNA where per-property tool parameters give 
       "path": "app://has_message",
       "name": "messages",
       "node_kind": "sh:IRI"
+    },
+    {
+      "path": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+      "name": "rdfType",
+      "has_value": "app://Channel",
+      "min_count": 1,
+      "max_count": 1
     }
-  ],
-  "constructor": [
-    { "action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "app://Channel" },
-    { "action": "setSingleTarget", "source": "this", "predicate": "app://has_name", "target": "name" }
   ]
 }
 ```
+
+The shape holds no write programs. The executor derives each write from it: a create writes every
+`has_value` property with `min_count` 1 and every `default_value`, a setter replaces the values of
+its property's `path`, and a delete removes the links of the class's own predicates. A property with
+`"writable": false` gets no setter.
 
 Generates these MCP tools:
 - `channel_create(perspective_id, expression_address?, parent?, name, description)` — `name` is marked `*` in the description; only `perspective_id` is schema-required, and `expression_address` is generated when omitted

@@ -285,6 +285,12 @@ bobPress.proposalUri === alicePress.proposalUri; // true
 
 A vote on a listed proposal is also available directly: `instance.acceptProposal(proposalUri)` adds this DID's signature and re-derives. On the wire these calls are `perspective.proposeFlowTransition`, `perspective.acceptFlowProposal` and `perspective.rejectFlowProposal`, and over MCP the `flow_proposal_accept` / `flow_proposal_reject` tools.
 
+### What you may do now
+
+`perspective.flowActions { uuid, base? }` lists every transition out of the current state of each flow instance about `base` (of every instance without `base`), judged for the calling agent. It writes nothing. Each `FlowAction` holds `instance`, `flow`, `subject`, `action` (the transition's name), `fromState`, `toState`, `terminal` and `refusal`.
+
+`refusal: null` means `proposeFlowTransition` takes the move on the same data. Otherwise it is the `FlowRefusal` the move would get. A move that is not listed is refused as `not-reachable`, and a refused move changes nothing. Over MCP the tools are `flow_actions` and `flow_propose`; the Rust client has `flow_actions`.
+
 ### Refusals
 
 The executor refuses a flow move on purpose when your input or the flow's state forbids it. A refusal is not a fault. The reply has status 409, and `error.data` is a `FlowRefusal`: a `kind` and the facts behind it. Branch on `kind`. Do not parse the English `message`. In the SDK, the call rejects with an `RpcError` whose `status` is 409 and whose `data` is the `FlowRefusal` type (exported from `@coasys/ad4m`):
@@ -302,7 +308,7 @@ try {
 }
 ```
 
-A real failure (a store, signing or serialisation error) stays status 500 and carries no `data`. Over MCP, the text of a refused `flow_proposal_accept` or `flow_proposal_reject` call names the `kind` in parentheses.
+A real failure (a store, signing or serialisation error) stays status 500 and carries no `data`. Over MCP, the text of a refused `flow_propose`, `flow_proposal_accept` or `flow_proposal_reject` call names the `kind` in parentheses.
 
 | `kind` | When | Fields |
 | --- | --- | --- |

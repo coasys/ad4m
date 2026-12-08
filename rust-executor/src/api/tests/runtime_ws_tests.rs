@@ -378,11 +378,14 @@ async fn a_perspective_export_carries_the_callers_local_links() {
     let into = registered_perspective(&[]).await;
     for (target, status) in [("ad4m://t/shared", "shared"), ("ad4m://t/local", "local")] {
         call(
-            "perspective.addLink",
+            "perspective.mutate",
             json!({
                 "uuid": from.0,
-                "link": { "source": "ad4m://s", "predicate": "ad4m://p", "target": target },
-                "status": status,
+                "ops": [{
+                    "op": "addLink",
+                    "link": { "source": "ad4m://s", "predicate": "ad4m://p", "target": target },
+                    "status": status,
+                }],
             }),
         )
         .await;

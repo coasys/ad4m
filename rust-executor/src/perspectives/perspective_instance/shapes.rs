@@ -23,12 +23,13 @@ use ts_rs::TS;
 
 use super::PerspectiveInstance;
 use crate::agent::AgentContext;
+use crate::perspectives::model_query::is_safe_iri_target;
 use crate::perspectives::shacl_parser::{
     canonical_json, class_name_of, is_own_link, shape_from_links, shape_links, SHACLShape,
     ShapeNode, SHAPE_PREDICATE, SUBJECT_CLASS,
 };
-use crate::perspectives::sparql_store::canonical_target;
-use crate::perspectives::sparql_store::EvalStop;
+use crate::perspectives::sparql_store::terms::{SparqlTerm, SparqlTriple};
+use crate::perspectives::sparql_store::{canonical_target, EvalStop};
 use crate::types::{DecoratedLinkExpression, Link, LinkMutations, LinkStatus};
 
 /// What `register_shapes` did, by target class IRI (two classes may share a
@@ -56,6 +57,42 @@ pub struct ShapeSummary {
     pub name: String,
     pub shape: SHACLShape,
     pub hash: String,
+}
+
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const SHACL: &str = "http://www.w3.org/ns/shacl#";
+/// The vocabulary of lenses.
+const VIEW: &str = "https://hexafield.github.io/ns/view#";
+
+/// The types of the nodes `shacl_graph` starts from: node shapes, registered
+/// classes, flows and lenses.
+fn shacl_roots() -> [String; 4] {
+    [
+        format!("{SHACL}NodeShape"),
+        SUBJECT_CLASS.to_string(),
+        "ad4m://Flow".to_string(),
+        format!("{VIEW}Lens"),
+    ]
+}
+
+/// Whether the object of `predicate` is a part of its subject's definition,
+/// so `shacl_graph` reads that node too. Any other object (a datatype, a
+/// value, an instance a shape names) is only named.
+fn is_part(predicate: &str) -> bool {
+    if let Some(term) = predicate.strip_prefix(SHACL) {
+        return matches!(
+            term,
+            "property" | "node" | "and" | "or" | "xone" | "not" | "qualifiedValueShape"
+        );
+    }
+    if let Some(term) = predicate.strip_prefix(RDF) {
+        return matches!(term, "first" | "rest");
+    }
+    predicate.starts_with(VIEW)
+        || matches!(
+            predicate,
+            SHAPE_PREDICATE | "ad4m://hasState" | "ad4m://hasTransition"
+        )
 }
 
 /// The identity of a stored triple: the target as the store reads it back,
@@ -121,6 +158,46 @@ impl PerspectiveInstance {
             own.extend(shape_links);
         }
         Ok(own)
+    }
+
+    /// The shapes, flows and lenses of the perspective as RDF
+    /// (`perspective.getShacl`): every triple of each root node and of each
+    /// node that is a part of one, read from the caller's dataset as
+    /// `querySparql` reads it.
+    pub fn shacl_graph(&self, stop: &EvalStop) -> Result<Vec<SparqlTriple>, AnyError> {
+        let roots = shacl_roots().map(|t| format!("<{t}>")).join(" ");
+        let mut pattern = format!("VALUES ?t {{ {roots} }} ?s <{RDF}type> ?t . ?s ?p ?o");
+        let mut seen = HashSet::new();
+        let mut graph = BTreeMap::new();
+        loop {
+            let query = format!("CONSTRUCT {{ ?s ?p ?o }} WHERE {{ {pattern} }}");
+            let triples: Vec<SparqlTriple> =
+                serde_json::from_str(&self.sparql_query_stopped(stop, &query)?)?;
+            seen.extend(triples.iter().filter_map(|t| match &t.subject {
+                SparqlTerm::Uri { value } => Some(value.clone()),
+                _ => None,
+            }));
+            let mut next = BTreeSet::new();
+            for triple in triples {
+                if let (SparqlTerm::Uri { value: p }, SparqlTerm::Uri { value: o }) =
+                    (&triple.predicate, &triple.object)
+                {
+                    // The node goes into the next query as `<…>`, and any
+                    // writer chooses a link's target.
+                    if is_part(p) && is_safe_iri_target(o) && !seen.contains(o) {
+                        next.insert(o.clone());
+                    }
+                }
+                graph.insert(serde_json::to_string(&triple)?, triple);
+            }
+            if next.is_empty() {
+                return Ok(graph.into_values().collect());
+            }
+            // A part with no triples of its own is asked once.
+            seen.extend(next.iter().cloned());
+            let nodes: Vec<String> = next.iter().map(|n| format!("<{n}>")).collect();
+            pattern = format!("VALUES ?s {{ {} }} ?s ?p ?o", nodes.join(" "));
+        }
     }
 
     /// Every registered class with a readable shape, sorted by name, then by

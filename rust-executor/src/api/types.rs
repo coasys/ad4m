@@ -2,8 +2,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::types::{
-    AuthInfoInput, InteractionCall, LanguageMetaInput, LinkExpression, LinkExpressionInput,
-    LinkInput, LinkMutations, ModelType,
+    AuthInfoInput, InteractionCall, LanguageMetaInput, LinkExpressionInput, LinkInput, ModelType,
 };
 
 // ── Agent ──
@@ -157,27 +156,6 @@ pub struct CreatePerspectiveRequest {
 #[ts(export)]
 pub struct UpdatePerspectiveRequest {
     pub name: String,
-}
-
-/// Unified link mutation request (harmonised endpoint).
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct LinkMutationRequest {
-    pub additions: Option<Vec<LinkInput>>,
-    pub removals: Option<Vec<LinkInput>>,
-    pub updates: Option<Vec<LinkUpdateInput>>,
-    pub status: Option<String>,
-    pub batch_id: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct LinkUpdateInput {
-    pub old_link: LinkInput,
-    pub new_link: LinkInput,
 }
 
 /// Unified query request (harmonised: engine + query in one).
@@ -497,35 +475,6 @@ pub struct VerifySignatureRequest {
 
 // ── Additional Perspective Types ──
 
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct AddLinkRequest {
-    pub link: LinkInput,
-    pub status: Option<String>,
-    pub batch_id: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct AddLinksBulkRequest {
-    pub links: Vec<LinkInput>,
-    pub status: Option<String>,
-    pub batch_id: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct RemoveLinksBulkRequest {
-    pub links: Vec<LinkExpressionInput>,
-    pub batch_id: Option<String>,
-}
-
 // ── Generic LLM interpretation (perspective.runInterpretation) ──
 
 /// One conversation turn fed to the extractor.
@@ -648,44 +597,6 @@ pub struct RunInterpretationWithHarnessRequest {
     #[serde(default)]
     #[ts(optional)]
     pub emit_debug_events: Option<bool>,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct LinkMutationsRequest {
-    pub mutations: LinkMutations,
-    pub status: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct AddLinkExpressionRequest {
-    pub link: LinkExpression,
-    pub status: Option<String>,
-    pub batch_id: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct UpdateLinkRequest {
-    pub old_link: LinkExpressionInput,
-    pub new_link: LinkInput,
-    pub batch_id: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct RemoveLinkRequest {
-    pub link: LinkExpressionInput,
-    pub batch_id: Option<String>,
 }
 
 #[derive(Deserialize, TS)]
@@ -858,12 +769,6 @@ mod tests {
             decl
         );
 
-        let decl = AddLinkRequest::decl(&cfg);
-        assert!(decl.contains("link"), "AddLinkRequest: {}", decl);
-
-        let decl = LinkMutationRequest::decl(&cfg);
-        assert!(decl.contains("additions"), "LinkMutationRequest: {}", decl);
-
         let decl = CreateExpressionRequest::decl(&cfg);
         assert!(
             decl.contains("content"),
@@ -876,8 +781,6 @@ mod tests {
         println!("{}", GenerateAgentRequest::decl(&cfg));
         println!("{}", UpdateProfileRequest::decl(&cfg));
         println!("{}", PublicPerspectiveInput::decl(&cfg));
-        println!("{}", AddLinkRequest::decl(&cfg));
-        println!("{}", LinkMutationRequest::decl(&cfg));
         println!("{}", CreateExpressionRequest::decl(&cfg));
         println!("=================================\n");
     }

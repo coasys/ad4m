@@ -22,27 +22,27 @@ client's delayed ACK (about 40 ms on Linux). A new listener must set it too.
 `languages`, `neighbourhoods`, `perspectives` (largest; also SHACL + interpretation
 handlers), `runtime`, `config` (`runtime.config`, `runtime.setConfig`), `users`, `identity`,
 `key_login` (login with a device key and the calls of key sessions; the work is in
-`identity::key_login`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`:
-an ordered list of validated instance writes over `perspectives/instances/`, the same
-functions as the MCP `instance_*` tools; a refused write is a `WsRpcError` with the
+`identity::key_login`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`,
+the only method that writes links: an ordered list of ops over `perspectives/instances/`, either
+validated instance writes (the same functions as the MCP `instance_*` tools) or raw link ops
+(`addLink`, `addLinkExpression`, `removeLink`, `updateLink`); a refused write is a `WsRpcError` with the
 `InstanceError` plus the failing op's `opIndex` as `data`: 422 for a shape violation, see the
 module doc; the guard is `perspective:UPDATE`, and a call with `returns: { kind: "rows" }` also needs
 `perspective:READ`, so a write-only caller is refused before anything is written).
 Each exposes `register_ws_handlers(&mut HandlerMap)`
 called from `ws_handler::build_handler_map`.
 
-Handler shape (`perspectives_ws.rs::add_link` is representative):
+Handler shape (`perspectives_ws.rs::query_prolog` is representative):
 
 ```rust
-async fn add_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: AddLinkRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    let mut perspective = guarded_perspective(&params).await?;     // the guard checked access
+async fn query_prolog(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let query = params.require_str("query")?;
+    let perspective = guarded_perspective_as(&params, &ctx).await?; // the guard checked access
     let agent_context = ctx.acts_as();                              // the grant's agent, or the main agent
     ...
     Ok(serde_json::to_value(result)?)
 }
-// registered with .guard(Guard::perspective(perspective_update_capability))
+// registered with .guard(Guard::perspective(perspective_query_capability))
 ```
 
 A guard (next section) checks the capability and the access, so the handler does neither: a
@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-250 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 63, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
+245 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 58, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -340,22 +340,20 @@ the guard checked:
 | `perspective.acceptFlowProposal` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.acceptInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.addAutoProcessor` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.addLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.addLinkExpression` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.addLinks` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.all` | `CapAnyPointer(perspective:READ)` |
 | `perspective.commitBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.create` | `Cap(perspective:CREATE)` |
 | `perspective.createBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.discardBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.disposeQuery` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.flowActions` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowFired` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
+| `perspective.getShacl` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.mutate` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -369,8 +367,6 @@ the guard checked:
 | `perspective.rejectInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.remove` | `Owns(Perspective uuid, perspective:DELETE)` |
 | `perspective.removeAutoProcessor` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.removeLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.removeLinks` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.resyncSubscription` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.runAgent` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.runInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -380,7 +376,6 @@ the guard checked:
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.updateLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.verifyFlowReceipt` | `Owns(Perspective uuid, perspective:READ)` |
 | `runtime.addFriends` | `Executor(runtime.friends:CREATE)` |
 | `runtime.addHcAgentInfos` | `Executor(runtime.hc_agent_info:CREATE)` |

@@ -1,6 +1,7 @@
-//! `mutate`: an ordered list of typed ops (create, update, delete) written in one batch and
-//! committed once. The planner over [`super::write`]: each op runs the validated write of its
-//! kind, so the shape checks of a single write run once per op and nothing is planned twice.
+//! `mutate`: the one way a client writes links. An ordered list of typed ops written in one
+//! batch and committed once: instance ops (create, update, delete), the planner over
+//! [`super::write`] where each op runs the validated write of its kind, and raw link ops
+//! (addLink, addLinkExpression, removeLink, updateLink), which no shape checks.
 //!
 //! - A later op sees the earlier ones: an instance an earlier op created is found, one it
 //!   removed is not (see [`Pending`]), and the link reads of the writes see the batch's staged
@@ -12,7 +13,11 @@
 //!   gone by the merge (committed or discarded meanwhile) fails the call, and so does one that
 //!   changed since the copy (a raw add, a raw update, another call's merge): the copy's result
 //!   may no longer follow from it, so nothing is merged (`BatchConflict`, retryable).
+//! - A call that only adds links of one status is written as one signed diff, with no batch
+//!   of its own.
 //! - An update op writes its `set` properties, then its `remove` items, then its `add` items.
+//! - `removeLink` and `updateLink` name a link the store holds, not one an earlier op of the
+//!   call adds.
 
 use super::write::{
     add_to_collection_with, create_with, remove_from_collection_with, remove_with,
@@ -25,10 +30,14 @@ use super::{
 };
 use crate::agent::AgentContext;
 use crate::perspectives::perspective_instance::{LinksChanged, MergeOutcome, PerspectiveInstance};
-use crate::types::{Link, LinkStatus};
+use crate::perspectives::shacl_parser::check_consensus_rule_links;
+use crate::types::prefixes;
+use crate::types::{
+    DecoratedLinkExpression, Link, LinkExpression, LinkExpressionInput, LinkInput, LinkStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use ts_rs::TS;
 
 /// One write of a `mutate` call.
@@ -72,9 +81,31 @@ pub enum MutateOp {
         #[ts(optional, type = "Record<string, string[]>")]
         remove: BTreeMap<String, Vec<String>>,
     },
-    /// Remove an instance: run its class's destructor, else remove its declared predicates,
-    /// then every link that points at it.
+    /// Remove an instance: the links on every predicate its class declares (or the class's
+    /// Language call), then every link that points at it.
     Delete { class: String, id: String },
+    /// Sign a link as the caller and add it. `status` is `shared` when absent.
+    AddLink {
+        link: LinkInput,
+        #[serde(default)]
+        #[ts(optional)]
+        status: Option<LinkStatus>,
+    },
+    /// Add a link signed elsewhere: it keeps its author and proof and is judged as a peer's.
+    AddLinkExpression {
+        link: LinkExpression,
+        #[serde(default)]
+        #[ts(optional)]
+        status: Option<LinkStatus>,
+    },
+    /// Remove the stored link with this source, predicate, target, author and timestamp.
+    RemoveLink { link: LinkExpressionInput },
+    /// Replace a stored link with one the caller signs; the status stays.
+    #[serde(rename_all = "camelCase")]
+    UpdateLink {
+        old_link: LinkExpressionInput,
+        new_link: LinkInput,
+    },
 }
 
 /// Where a created instance goes.
@@ -119,15 +150,22 @@ pub enum Returns {
 }
 
 /// What a `mutate` call did.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct PerspectiveMutateResult {
-    /// One id per op, in order: the new instance's id for a create, the id the op named else.
+    /// One id per op, in order: the new instance's id for a create, the link's source for a
+    /// link op, the id the op named else.
     pub ids: Vec<String>,
-    /// With `returns: rows`: one entry per op, `null` for a delete.
+    /// With `returns: rows`: one entry per op, `null` for a delete or a link op.
     #[ts(optional, type = "Array<Record<string, unknown> | null>")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<Option<Value>>>,
+    /// When the call has link ops: one entry per op, the link it added or removed (the new
+    /// one for an update), `null` for an instance op. In a caller's batch, an added link is
+    /// signed again by the commit.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<Option<DecoratedLinkExpression>>>,
 }
 
 /// An op of a `mutate` call that was refused or failed. Nothing of the call was kept.
@@ -140,9 +178,32 @@ pub struct MutateError {
 
 /// What one op wrote.
 pub(crate) struct Mutated {
+    /// Empty for a link op.
     pub class_name: String,
     pub id: String,
     pub deleted: bool,
+    /// What a link op added or removed.
+    pub link: Option<DecoratedLinkExpression>,
+}
+
+impl Mutated {
+    fn instance(class_name: String, id: String) -> Self {
+        Mutated {
+            class_name,
+            id,
+            deleted: false,
+            link: None,
+        }
+    }
+
+    fn link(link: DecoratedLinkExpression) -> Self {
+        Mutated {
+            class_name: String::new(),
+            id: link.data.source.clone(),
+            deleted: false,
+            link: Some(link),
+        }
+    }
 }
 
 fn call_error(error: InstanceError) -> MutateError {
@@ -161,6 +222,9 @@ pub(crate) async fn mutate(
 ) -> Result<Vec<Mutated>, MutateError> {
     if ops.is_empty() {
         return Ok(Vec::new());
+    }
+    if let Some((links, status)) = plain_additions(&ops) {
+        return add_all(perspective, agent, links, status, batch).await;
     }
     match batch {
         Some(batch_id) => {
@@ -198,15 +262,21 @@ pub(crate) async fn mutate(
             let batch_id = perspective.create_batch().await;
             let guard = DropDiscard::new(perspective, &batch_id);
             match run_ops(perspective, agent, ops, &batch_id).await {
-                Ok(done) => {
+                Ok(mut done) => {
                     let class_name = done.first().map(|m| m.class_name.clone());
                     // Disarmed once the commit has returned, whatever it answered: a
                     // cancel while it waits for the batch store still discards the batch.
                     // What the ops replaced must still be what they read (an empty property
                     // included), or two calls setting one single-valued property would both
                     // commit and leave two values: the commit checks it under the store's
-                    // write lock.
-                    let committed = match perspective.expected_by_batch(&batch_id).await {
+                    // write lock. Link ops replace nothing they read, so a call of them alone
+                    // expects nothing: writers of different links never refuse each other.
+                    let expected = if done.iter().all(|m| m.link.is_some()) {
+                        Ok(Some(Vec::new()))
+                    } else {
+                        perspective.expected_by_batch(&batch_id).await
+                    };
+                    let committed = match expected {
                         Ok(Some(expected)) => {
                             perspective
                                 .commit_batch_if(batch_id.clone(), agent, &expected)
@@ -219,7 +289,7 @@ pub(crate) async fn mutate(
                         }
                     };
                     guard.disarm();
-                    committed.map_err(|error| {
+                    let committed = committed.map_err(|error| {
                         if error.is::<LinksChanged>() {
                             return call_error(InstanceError::ConcurrentWrite);
                         }
@@ -229,6 +299,7 @@ pub(crate) async fn mutate(
                             error,
                         })
                     })?;
+                    as_committed(&mut done, committed.additions);
                     Ok(done)
                 }
                 Err(error) => {
@@ -237,6 +308,79 @@ pub(crate) async fn mutate(
                     Err(error)
                 }
             }
+        }
+    }
+}
+
+/// The links and status of a call that only adds links of one status, else `None`.
+fn plain_additions(ops: &[MutateOp]) -> Option<(Vec<Link>, LinkStatus)> {
+    let mut links = Vec::with_capacity(ops.len());
+    let mut common = None;
+    for op in ops {
+        let MutateOp::AddLink { link, status } = op else {
+            return None;
+        };
+        let status = status.clone().unwrap_or_default();
+        if *common.get_or_insert_with(|| status.clone()) != status {
+            return None;
+        }
+        links.push(Link::from(link.clone()));
+    }
+    common.map(|status| (links, status))
+}
+
+/// [`mutate`] for [`plain_additions`]: one signed diff, with nothing to stage first.
+/// Staging them link by link signs each twice and accounts for each on its own.
+async fn add_all(
+    perspective: &mut PerspectiveInstance,
+    agent: &AgentContext,
+    links: Vec<Link>,
+    status: LinkStatus,
+    batch: Option<String>,
+) -> Result<Vec<Mutated>, MutateError> {
+    // Checked one by one, so a refusal names its op.
+    for (index, link) in links.iter().enumerate() {
+        let link = prefixes::expand_link(link.clone());
+        link.validate()
+            .and_then(|()| check_consensus_rule_links([&link]))
+            .map_err(|error| MutateError {
+                op_index: Some(index),
+                error: link_error(error),
+            })?;
+    }
+    if let Some(batch_id) = &batch {
+        if !perspective.has_batch(batch_id).await {
+            return Err(call_error(InstanceError::BatchNotFound {
+                batch_id: batch_id.clone(),
+            }));
+        }
+    }
+    let added = perspective
+        .add_links(links, status, batch, agent)
+        .await
+        .map_err(|error| call_error(link_error(error)))?;
+    Ok(added.into_iter().map(Mutated::link).collect())
+}
+
+/// The commit signs each link the call added: report each as it was stored.
+fn as_committed(done: &mut [Mutated], added: Vec<DecoratedLinkExpression>) {
+    let key = |link: &Link| {
+        (
+            link.source.clone(),
+            link.predicate.clone(),
+            link.target.clone(),
+        )
+    };
+    let mut stored: HashMap<_, VecDeque<_>> = HashMap::new();
+    for link in added {
+        stored.entry(key(&link.data)).or_default().push_back(link);
+    }
+    for link in done.iter_mut().filter_map(|m| m.link.as_mut()) {
+        if let Some(committed) = stored
+            .get_mut(&key(&link.data))
+            .and_then(VecDeque::pop_front)
+        {
+            *link = committed;
         }
     }
 }
@@ -425,6 +569,12 @@ fn collection_targets(
     Ok(targets)
 }
 
+fn link_error(error: anyhow::Error) -> InstanceError {
+    InstanceError::Link {
+        error: format!("{error:#}"),
+    }
+}
+
 async fn run_op(
     perspective: &mut PerspectiveInstance,
     agent: &AgentContext,
@@ -524,11 +674,7 @@ async fn run_op(
                 }
                 Some(ParentRef::Contained { .. }) | None => {}
             }
-            Ok(Mutated {
-                class_name: created.class_name,
-                id: created.base_uri,
-                deleted: false,
-            })
+            Ok(Mutated::instance(created.class_name, created.base_uri))
         }
         MutateOp::Update {
             class,
@@ -627,11 +773,7 @@ async fn run_op(
                 )
                 .await?;
             }
-            Ok(Mutated {
-                class_name,
-                id: base_uri,
-                deleted: false,
-            })
+            Ok(Mutated::instance(class_name, base_uri))
         }
         MutateOp::Delete { class, id } => {
             let removed = remove_with(
@@ -646,10 +788,34 @@ async fn run_op(
             )
             .await?;
             Ok(Mutated {
-                class_name: removed.class_name,
-                id: removed.base_uri,
                 deleted: true,
+                ..Mutated::instance(removed.class_name, removed.base_uri)
             })
         }
+        MutateOp::AddLink { link, status } => perspective
+            .add_link(link.into(), status.unwrap_or_default(), batch, agent)
+            .await
+            .map(Mutated::link)
+            .map_err(link_error),
+        MutateOp::AddLinkExpression { link, status } => perspective
+            .add_link_expression(link, status.unwrap_or_default(), batch)
+            .await
+            .map(Mutated::link)
+            .map_err(link_error),
+        MutateOp::RemoveLink { link } => perspective
+            .remove_link(LinkExpression::from_input_without_proof(link), batch)
+            .await
+            .map(Mutated::link)
+            .map_err(link_error),
+        MutateOp::UpdateLink { old_link, new_link } => perspective
+            .update_link(
+                LinkExpression::from_input_without_proof(old_link),
+                Link::from(new_link),
+                batch,
+                agent,
+            )
+            .await
+            .map(Mutated::link)
+            .map_err(link_error),
     }
 }

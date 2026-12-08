@@ -25,7 +25,9 @@ fold(read set) → DerivedState { state, settled, contested }   (every replica, 
 FlowReplicaState (SQLite, per agent)    ── cached state + fired marks, `flow-state-changed` event
 ```
 
-RPC: `perspective.proposeFlowTransition`, `acceptFlowProposal`, `rejectFlowProposal`, `flowStates`, `flowFired`, `flowValidOutputs`, `mintFlowReceipt`, `verifyFlowReceipt`. Minting an instance or a proposal registers the hard-wired `FlowInstance` and `FlowTransitionProposal` classes first (`ensure_flow_model_classes`).
+`perspective.flowActions` lists the transitions out of the current state of each flow instance (or of those about one base), judged for the caller: each entry carries the `FlowRefusal` a proposal of that move would get now, or none. It writes nothing, and the MCP tool `flow_actions` answers with the same list. A move that is not listed is refused as `not-reachable`.
+
+RPC: `perspective.flowActions`, `proposeFlowTransition`, `acceptFlowProposal`, `rejectFlowProposal`, `flowStates`, `flowFired`, `flowValidOutputs`, `mintFlowReceipt`, `verifyFlowReceipt`. Minting an instance or a proposal registers the hard-wired `FlowInstance` and `FlowTransitionProposal` classes first (`ensure_flow_model_classes`).
 
 Flow links are **monotonic**: a `Shared` link whose predicate starts with `ad4m://flow/`, or is `ad4m://acceptedBy`, is never removed by a diff. A peer's removal is dropped, and a local removal fails ([Link write path](../../links/write-path.md)). The link ends only by its author's signed tombstone, `<source> ad4m://retracted literal:string:<signature>`, which every executor applies in its own store. Role revocations (`ad4m://flow/role_grant_revoked`) and tombstones never end. The table of predicates is `MONOTONIC_PREDICATES`.
 
@@ -37,7 +39,7 @@ The derived state and fired marks are kept per agent in SQLite (`flow_replica_st
 
 - [perspectives/shacl_parser.rs](../../../../rust-executor/src/perspectives/shacl_parser.rs): `SHACLFlow`, `FlowState`, `FlowTransition`, `ConsensusRule`, `parse_flow_to_links`, `parse_flow_from_links`, `check_consensus_rule_links`.
 - [perspectives/flow_classes.rs](../../../../rust-executor/src/perspectives/flow_classes.rs): hard-wired `FlowInstance` / `FlowTransitionProposal`, `mint_flow_instance`, `ensure_flow_model_classes`.
-- [perspectives/flow_instance/](../../../../rust-executor/src/perspectives/flow_instance): the consensus engine; read its [mod.rs](../../../../rust-executor/src/perspectives/flow_instance/mod.rs) first.
+- [perspectives/flow_instance/](../../../../rust-executor/src/perspectives/flow_instance): the consensus engine; read its [mod.rs](../../../../rust-executor/src/perspectives/flow_instance/mod.rs) first. [actions.rs](../../../../rust-executor/src/perspectives/flow_instance/actions.rs): `flow_actions`.
 - [perspectives/monotonic.rs](../../../../rust-executor/src/perspectives/monotonic.rs): `MONOTONIC_PREDICATES`, `retraction_for`, `retraction_effects`.
 - [api/perspectives_ws.rs](../../../../rust-executor/src/api/perspectives_ws.rs): flow RPC handlers. MCP: [mcp/tools/flows.rs](../../../../rust-executor/src/mcp/tools/flows.rs).
 - SDK: [core/src/shacl/SHACLFlow.ts](../../../../core/src/shacl/SHACLFlow.ts), [core/src/perspectives/FlowInstance.ts](../../../../core/src/perspectives/FlowInstance.ts), [core/src/perspectives/FlowModels.ts](../../../../core/src/perspectives/FlowModels.ts).

@@ -19,6 +19,7 @@ use crate::perspectives::{
     perspective_instance::{PerspectiveInstance, RegisterResult, ShapeSummary},
     remove_perspective,
     shacl_parser::SHACLShape,
+    sparql_store::terms::SparqlTriple,
     update_perspective_with,
     utils::prolog_resolution_to_string,
 };
@@ -227,20 +228,6 @@ impl crate::ai_service::harness::CreditGate for WsHarnessCreditGate {
     }
 }
 
-/// The `status` of a link write: `shared` or `local` in any casing, `Shared` when absent.
-/// Any other value is refused (400) rather than read as Local: a mistyped status would keep
-/// a link meant for the neighbourhood on this executor, with no error.
-pub(crate) fn parse_link_status(s: Option<&str>) -> Result<LinkStatus, WsRpcError> {
-    match s {
-        None => Ok(LinkStatus::Shared),
-        Some(v) if v.eq_ignore_ascii_case("shared") => Ok(LinkStatus::Shared),
-        Some(v) if v.eq_ignore_ascii_case("local") => Ok(LinkStatus::Local),
-        Some(v) => Err(WsRpcError::bad_request(format!(
-            "Unknown link status {v:?}: expected \"shared\" or \"local\" (any casing)"
-        ))),
-    }
-}
-
 // ── Handlers ──
 
 async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -424,198 +411,6 @@ async fn delete_perspective(params: Value, _ctx: Arc<RequestContext>) -> Result<
     Ok(Value::Bool(true))
 }
 
-async fn add_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_credits(ctx.user_did())?;
-
-    let body: AddLinkRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
-    let agent_context = ctx.acts_as();
-
-    let status = parse_link_status(body.status.as_deref())?;
-
-    let result = perspective
-        .add_link(Link::from(body.link), status, body.batch_id, &agent_context)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    if let Err(e) = reserve_credits(ctx.user_did(), DEFAULT_LINK_WRITE) {
-        // KEEP AT warn (Nico + CodeRabbit, PR #942 round 2): money-losing
-        // credit-ledger failures at debug hide ledger inconsistency. The
-        // link write already committed, so this is not fatal to the
-        // request — but the missed deduction is a real accounting drift
-        // that ops needs to see. Do not downgrade in future cleanups.
-        // See rust-executor/LOGGING.md.
-        log::warn!(
-            "⚠️ 💳 credit deduction failed (link write already committed): {}",
-            e
-        );
-    }
-    Ok(serde_json::to_value(result)?)
-}
-
-async fn add_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_credits(ctx.user_did())?;
-
-    let body: AddLinksBulkRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
-    let agent_context = ctx.acts_as();
-
-    let status = parse_link_status(body.status.as_deref())?;
-
-    let mutations = LinkMutations {
-        additions: body.links,
-        removals: vec![],
-    };
-
-    let diff = perspective
-        .link_mutations(mutations, status, &agent_context)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let count = diff.additions.len();
-    if count > 0 {
-        if let Err(e) = reserve_credits(ctx.user_did(), count as f64 * DEFAULT_LINK_WRITE) {
-            log::warn!(
-                "Credit deduction failed for bulk add (operation already committed): {}",
-                e
-            );
-        }
-    }
-
-    Ok(serde_json::to_value(diff.additions)?)
-}
-
-async fn remove_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: RemoveLinksBulkRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
-    let agent_context = ctx.acts_as();
-
-    if let Some(batch_id) = body.batch_id {
-        let mut removals = Vec::with_capacity(body.links.len());
-        for link in body.links {
-            let removed = perspective
-                .remove_link(
-                    LinkExpression::from_input_without_proof(link),
-                    Some(batch_id.clone()),
-                )
-                .await
-                .map_err(|e| WsRpcError::internal(e.to_string()))?;
-            removals.push(removed);
-        }
-        return Ok(serde_json::to_value(removals)?);
-    }
-
-    let mutations = LinkMutations {
-        additions: vec![],
-        removals: body.links,
-    };
-
-    let diff = perspective
-        .link_mutations(mutations, LinkStatus::Shared, &agent_context)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(serde_json::to_value(diff.removals)?)
-}
-
-async fn link_mutations(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_credits(ctx.user_did())?;
-
-    let body: LinkMutationsRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
-    let agent_context = ctx.acts_as();
-
-    let status = parse_link_status(body.status.as_deref())?;
-
-    let diff = perspective
-        .link_mutations(body.mutations, status, &agent_context)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let total = diff.additions.len() + diff.removals.len();
-    if total > 0 {
-        if let Err(e) = reserve_credits(ctx.user_did(), total as f64 * DEFAULT_LINK_WRITE) {
-            log::warn!(
-                "Credit deduction failed for mutations (operation already committed): {}",
-                e
-            );
-        }
-    }
-
-    Ok(serde_json::to_value(PerspectiveLinkDiff {
-        additions: diff.additions,
-        removals: diff.removals,
-        updates: vec![],
-    })?)
-}
-
-async fn add_link_expression(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_credits(ctx.user_did())?;
-
-    let body: AddLinkExpressionRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
-
-    let status = parse_link_status(body.status.as_deref())?;
-
-    let result = perspective
-        .add_link_expression(body.link, status, body.batch_id)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    if let Err(e) = reserve_credits(ctx.user_did(), DEFAULT_LINK_WRITE) {
-        log::warn!(
-            "Credit deduction failed (operation already committed): {}",
-            e
-        );
-    }
-    Ok(serde_json::to_value(result)?)
-}
-
-async fn update_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: UpdateLinkRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
-    let agent_context = ctx.acts_as();
-
-    let result = perspective
-        .update_link(
-            LinkExpression::from_input_without_proof(body.old_link),
-            Link::from(body.new_link),
-            body.batch_id,
-            &agent_context,
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(serde_json::to_value(result)?)
-}
-
-async fn remove_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: RemoveLinkRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
-
-    let link_expr = LinkExpression::from_input_without_proof(body.link);
-    perspective
-        .remove_link(link_expr, body.batch_id)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(Value::Bool(true))
-}
-
 async fn query_prolog(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let query = params.require_str("query")?;
     let perspective = guarded_perspective_as(&params, &ctx).await?;
@@ -716,6 +511,15 @@ async fn shapes(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpc
         .shapes(body.names)
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
     Ok(serde_json::to_value(shapes)?)
+}
+
+async fn get_shacl(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let perspective = guarded_perspective_as(&params, &ctx).await?;
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+    let graph = perspective
+        .shacl_graph(&gate.stop())
+        .map_err(query_eval_error_ws)?;
+    Ok(serde_json::to_value(graph)?)
 }
 
 async fn create_batch(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -1801,6 +1605,22 @@ async fn propose_flow_transition_handler(
     Ok(serde_json::to_value(outcome)?)
 }
 
+async fn flow_actions_handler(
+    params: Value,
+    ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let perspective = guarded_perspective(&params).await?;
+    let base = params.get("base").and_then(Value::as_str);
+    let actions = crate::perspectives::flow_instance::actions::flow_actions(
+        &perspective,
+        base,
+        &ctx.acts_as(),
+    )
+    .await
+    .map_err(|e| WsRpcError::internal(format!("{e:#}")))?;
+    Ok(serde_json::to_value(actions)?)
+}
+
 async fn verify_flow_receipt_handler(
     params: Value,
     _ctx: Arc<RequestContext>,
@@ -1934,6 +1754,7 @@ async fn mint_flow_receipt_handler(
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     use crate::perspectives::flow_instance::{
+        actions::FlowAction,
         pass::FireOutcome,
         produced::ValidOutput,
         propose::ProposeOutcome,
@@ -1986,38 +1807,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .read()
     .guard(query());
-    map.method::<PerspectiveAddLinkParams, DecoratedLinkExpression>(
-        "perspective.addLink",
-        add_link,
-    )
-    .guard(update());
-    map.method::<PerspectiveAddLinkExpressionParams, DecoratedLinkExpression>(
-        "perspective.addLinkExpression",
-        add_link_expression,
-    )
-    .guard(update());
-    map.method::<PerspectiveAddLinksParams, Vec<DecoratedLinkExpression>>(
-        "perspective.addLinks",
-        add_links_bulk,
-    )
-    .guard(update());
-    map.method::<PerspectiveUpdateLinkParams, DecoratedLinkExpression>(
-        "perspective.updateLink",
-        update_link,
-    )
-    .guard(update());
-    map.method::<PerspectiveRemoveLinkParams, bool>("perspective.removeLink", remove_link)
-        .guard(update());
-    map.method::<PerspectiveRemoveLinksParams, Vec<DecoratedLinkExpression>>(
-        "perspective.removeLinks",
-        remove_links_bulk,
-    )
-    .guard(update());
-    map.method::<PerspectiveLinkMutationsParams, PerspectiveLinkDiff>(
-        "perspective.linkMutations",
-        link_mutations,
-    )
-    .guard(update());
     map.method::<PerspectiveQueryParams, String>("perspective.queryProlog", query_prolog)
         .read()
         .guard(query());
@@ -2142,6 +1931,15 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         mint_flow_receipt_handler,
     )
     .guard(update());
+    map.method::<PerspectiveGetShaclParams, Vec<SparqlTriple>>("perspective.getShacl", get_shacl)
+        .read()
+        .guard(query());
+    map.method::<PerspectiveFlowActionsParams, Vec<FlowAction>>(
+        "perspective.flowActions",
+        flow_actions_handler,
+    )
+    .read()
+    .guard(query());
     map.method::<PerspectiveFlowStatesParams, Vec<FlowStateEntry>>(
         "perspective.flowStates",
         flow_states_handler,
@@ -2191,62 +1989,6 @@ pub struct PerspectiveQueryLinksParams {
     pub until_date: Option<String>,
     #[ts(optional, type = "number")]
     pub limit: Option<i64>,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveAddLinkParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: AddLinkRequest,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveAddLinkExpressionParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: AddLinkExpressionRequest,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveAddLinksParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: AddLinksBulkRequest,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveUpdateLinkParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: UpdateLinkRequest,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveRemoveLinkParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: RemoveLinkRequest,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveRemoveLinksParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: RemoveLinksBulkRequest,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveLinkMutationsParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: LinkMutationsRequest,
 }
 
 /// Links a mutation or batch commit added and removed. `updates` stays empty.
@@ -2599,6 +2341,27 @@ pub struct PerspectiveFlowReceiptVerdict {
     pub outputs: Option<Vec<crate::perspectives::flow_instance::atom::OutputRef>>,
     #[ts(optional)]
     pub voters: Option<Vec<String>>,
+}
+
+/// `perspective.getShacl`: the perspective's shapes, flows and lenses as RDF
+/// triples.
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct PerspectiveGetShaclParams {
+    pub uuid: String,
+}
+
+/// `perspective.flowActions`: the transitions out of the current state of each
+/// flow instance about `base`, judged for the calling agent.
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct PerspectiveFlowActionsParams {
+    pub uuid: String,
+    /// The expression the instances run about; every instance if absent.
+    #[ts(optional)]
+    pub base: Option<String>,
 }
 
 /// `perspective.flowStates`: the calling agent's recorded state of each flow

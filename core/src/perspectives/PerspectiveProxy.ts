@@ -613,7 +613,8 @@ export class PerspectiveProxy {
     }
 
     /**
-     * Removes multiple links from the perspective.
+     * Removes multiple links from the perspective. All or none: rejects when one of
+     * them is not in the perspective.
      * 
      * @param links - Array of links to remove
      * @param batchId - Optional batch ID to group this operation with others
@@ -1115,64 +1116,24 @@ export class PerspectiveProxy {
     */
     async isSubjectInstance<T>(expression: string, subjectClass: T): Promise<boolean> {
         const className = await this.#classNameOf(subjectClass);
-        const requiredTriples = className ? await this.#requiredTriples(className) : null;
-        if (!requiredTriples) {
+        const ids = className ? await this.#instanceIds(className, expression) : null;
+        if (!ids) {
             console.warn(`isSubjectInstance: no registered class ${className}`);
             return false;
         }
-
-        // If no required triples, any expression with links is an instance
-        if (requiredTriples.length === 0) {
-            const links = await this.get(new LinkQuery({ source: expression }));
-            return links.length > 0;
-        }
-
-        // Build a single SPARQL ASK query with all required triple patterns
-        const patterns = requiredTriples.map((t, i) => {
-            const target = t.target ? `<${t.target}>` : `?t${i}`;
-            return `<${expression}> <${t.predicate}> ${target} .`;
-        }).join('\n    ');
-
-        const result = await this.querySparql(`ASK WHERE {\n    ${patterns}\n}`);
-        return result === true;
+        return ids.length > 0;
     }
 
 
     /**
-     * The triples every instance of `className` has: those its constructor
-     * adds, with the target only where it is fixed (not a value, not a
-     * writable property). `null` when no such class is registered.
+     * The ids of the instances of `className`, or of `id` alone when given, as
+     * the executor's model query decides membership. `null` when no such class
+     * is registered.
      */
-    async #requiredTriples(className: string): Promise<Array<{predicate: string, target?: string}> | null> {
-        const [registered] = await this.shapes([className]);
-        if (!registered) return null;
-        const { shape } = registered;
-        const writablePredicates = new Set(shape.properties.filter(p => p.writable).map(p => p.path));
-        return (shape.constructor_actions ?? [])
-            .filter(action => action.predicate)
-            .map(action => action.target && action.target !== 'value' && !writablePredicates.has(action.predicate!)
-                ? { predicate: action.predicate!, target: action.target }
-                : { predicate: action.predicate! });
-    }
-
-    /** The bases that have every one of `requiredTriples`; with none, every
-     *  source of a link. */
-    async #findInstances(requiredTriples: Array<{predicate: string, target?: string}>): Promise<string[]> {
-        if (requiredTriples.length === 0) {
-            const allLinks = await this.get(new LinkQuery({}));
-            return [...new Set(allLinks.map(l => l.data.source))];
-        }
-
-        // Build a single SPARQL SELECT with all required triple patterns joined
-        const patterns = requiredTriples.map((t, i) => {
-            const target = t.target ? `<${t.target}>` : `?t${i}`;
-            return `?base <${t.predicate}> ${target} .`;
-        }).join('\n    ');
-
-        const results = await this.querySparql<SparqlRows>(
-            `SELECT DISTINCT ?base WHERE {\n    ${patterns}\n}`
-        );
-        return results.map(row => row.base.value as string);
+    async #instanceIds(className: string, id?: string): Promise<string[] | null> {
+        if ((await this.shapes([className])).length === 0) return null;
+        const { instances } = await this.modelQuery(className, { properties: [], ...(id !== undefined && { where: { id } }) });
+        return instances.map(row => row.id);
     }
 
     /** Returns all subject instances of the given subject class.
@@ -1182,11 +1143,11 @@ export class PerspectiveProxy {
      */
     async getAllSubjectInstances<T>(subjectClass: T): Promise<T[]> {
         const className = await this.#classNameOf(subjectClass)
-        const requiredTriples = className ? await this.#requiredTriples(className) : null
-        if (!requiredTriples) return []
+        const ids = className ? await this.#instanceIds(className) : null
+        if (!ids) return []
 
         const instances: T[] = []
-        for (const base of await this.#findInstances(requiredTriples)) {
+        for (const base of ids) {
             try {
                 if (typeof subjectClass === "function") {
                     const instance = new (subjectClass as any)(this, base);
@@ -1197,7 +1158,7 @@ export class PerspectiveProxy {
                     instances.push({ id: base, ...data } as unknown as T);
                 }
             } catch (e) {
-                // A base the class's triples match but that does not load is skipped.
+                // An instance that does not load is skipped.
             }
         }
         return instances

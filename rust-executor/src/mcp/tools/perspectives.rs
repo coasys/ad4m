@@ -1,11 +1,12 @@
 //! Perspective and link operation tools
 //!
 //! Tools for managing perspectives (knowledge graphs) and raw links. Each tool calls the RPC
-//! method that does its job (`perspective.all`, `.create`, `.addLink`, `.queryLinks`,
+//! method that does its job (`perspective.all`, `.create`, `.mutate`, `.queryLinks`,
 //! `.registerShapes`) through the handler map, so the method's guard decides who may call it.
 
 use super::instances::{normalize_legacy_literal, other_literal_spelling};
 use super::{labelled, method_error, Ad4mMcpHandler};
+use crate::perspectives::instances::PerspectiveMutateResult;
 use crate::perspectives::perspective_instance::RegisterResult;
 use crate::types::{DecoratedLinkExpression, PerspectiveHandle};
 use rmcp::{handler::server::wrapper::Parameters, tool};
@@ -215,14 +216,21 @@ impl Ad4mMcpHandler {
             "predicate": p.predicate,
             "target": normalize_legacy_literal(&p.target),
         });
-        let params = json!({ "uuid": p.perspective_id, "link": link, "status": "shared" });
+        let params = json!({
+            "uuid": p.perspective_id,
+            "ops": [{ "op": "addLink", "link": link }],
+        });
         let added = self
-            .call::<DecoratedLinkExpression>(
-                "perspective.addLink",
+            .call::<PerspectiveMutateResult>(
+                "perspective.mutate",
                 params,
                 labelled("Error adding link"),
             )
-            .await;
+            .await
+            .and_then(|done| {
+                let link = done.links.into_iter().flatten().flatten().next();
+                link.ok_or_else(|| "Error adding link: the reply names no link".to_string())
+            });
         match added {
             Ok(decorated) => {
                 let result = json!({

@@ -2046,16 +2046,6 @@ export class Ad4mModel {
    * registered as hidden flag entries so that the SPARQL query builder emits
    * the fixed triple `?source <predicate> <value>` needed for type discrimination.
    * Properties without a `name` field are skipped.
-   *
-   * **Backward-compat:** Old Flux SHACL shapes (created before `sh:hasValue`
-   * was persisted on property shapes) carry the flag value only in
-   * `shape.constructor_actions` as the `target` of an `addLink` action.
-   * This method recovers those values so that old perspectives are queried
-   * with the correct type-discriminator triple.
-   *
-   * @param shape - SHACL node shape (as returned by `PerspectiveProxy.shapes()`)
-   * @param name  - Class name to assign (e.g. "Channel")
-   * @returns Generated Ad4mModel subclass, ready for querying
    */
   /**
    * Synthesise an `Ad4mModel` subclass from a SHACL shape.
@@ -2079,33 +2069,13 @@ export class Ad4mModel {
     (DynamicModelClass as any).className = name;
     (DynamicModelClass.prototype as any).className = name;
 
-    // Build a backward-compat fallback map: predicate → fixed-IRI-value from
-    // constructor actions. Old SHACL stores (created before sh:hasValue was
-    // persisted on the property shape) don't carry sh:hasValue on properties,
-    // but the shape-level constructor_actions always contain an addLink action
-    // with the fixed flag value as the target.
-    const flagValueFromConstructor = new Map<string, string>();
-    for (const action of shape.constructor_actions ?? []) {
-      if (
-        action.action === 'addLink' &&
-        typeof action.predicate === 'string' &&
-        typeof action.target === 'string' &&
-        action.target !== 'value' &&
-        !action.target.startsWith('literal:')
-      ) {
-        flagValueFromConstructor.set(action.predicate, action.target);
-      }
-    }
-
     for (const prop of shape.properties) {
-      const resolvedHasValue = prop.hasValue ?? flagValueFromConstructor.get(prop.path);
-
-      if (resolvedHasValue !== undefined) {
+      if (prop.hasValue !== undefined) {
         const flagKey = prop.name ?? `_flag_${prop.path.replace(/[^a-zA-Z0-9_]/g, '_')}`;
         setPropertyRegistryEntry(DynamicModelClass, flagKey, {
           through: prop.path,
           required: true,
-          initial: resolvedHasValue,
+          initial: prop.hasValue,
           flag: true,
           writable: false,
           readOnly: true,
