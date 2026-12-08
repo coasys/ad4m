@@ -1317,23 +1317,11 @@ impl PerspectiveInstance {
         let mut retry = LINK_LANGUAGE_RETRY_MIN;
         // One immediate check after an install that worked, rather than a wait.
         let mut just_installed = false;
-        // Whether this perspective was just published here, so the attach
-        // owes the room the creator's links. This records what this loop
-        // iteration observes: a Synced callback from the language can arrive
-        // before the first read and overwrite the state, so the flag is not
-        // a guaranteed pre-empt. The flag is memory-only and is lost if the
-        // executor restarts between publish and attach. A failed install
-        // below, or the language's own early `Synced` emit, overwrites
-        // `NeighbourhoodCreationInitiated`; the flag accumulates across
-        // retries so attach does not read the state directly.
-        let mut owes_publish_push = false;
         while !self.is_teardown.load(Ordering::Acquire) {
             let Some(nh) = self.persisted.load().neighbourhood.clone() else {
                 self.wakes.link_language.notified().await;
                 continue;
             };
-            owes_publish_push |=
-                self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated;
             log::debug!(
                 "ensure_link_language: checking language {} for perspective",
                 nh.data.link_language
@@ -1341,8 +1329,7 @@ impl PerspectiveInstance {
 
             match LanguageController::language_by_address(nh.data.link_language.clone()).await {
                 Ok(Some(language)) => {
-                    self.attach_link_language(&nh, language, owes_publish_push)
-                        .await;
+                    self.attach_link_language(&nh, language).await;
                     return;
                 }
                 Ok(None) if !just_installed => {
@@ -1394,17 +1381,45 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Make `language` this perspective's link language, then let the sync
-    /// loop run its first sync at once. `owes_publish_push`: this executor
-    /// published the neighbourhood, so push the links made before the attach
-    /// (`share_links_after_publish`). The caller decides it, as the state may
-    /// no longer say `NeighbourhoodCreationInitiated` by now.
+    /// Make `language` this perspective's link language, queue the shared
+    /// links after a publish, then let the sync loop run its first sync at
+    /// once. After a publish the state is `NeighbourhoodCreationInitiated`,
+    /// and only this leaves it, once the links are queued
+    /// (`update_perspective_state` holds back every other writer), so a
+    /// restart before that finds it again. While the shared links cannot be
+    /// queued, it retries with the backoff of `ensure_link_language`; it
+    /// stops at teardown.
     async fn attach_link_language(
         &self,
         nh: &crate::types::DecoratedNeighbourhoodExpression,
         mut language: Language,
-        owes_publish_push: bool,
     ) {
+        // After a publish: the links made before the neighbourhood existed
+        // were never sent. They are queued before the language is set, so
+        // neither the pending-diffs loop nor a fallback pass (both need the
+        // language) sends a row while a retry waits: the retry would queue
+        // the sent links again. The pending-diffs loop polls the queue every
+        // tick, so it needs no wake. The state moves on only after they are
+        // queued: after that, a fallback pass refuses to send most of the
+        // shared set (`fallback_push_refused`), and a restart queues them
+        // again only when it finds `NeighbourhoodCreationInitiated`.
+        if self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated {
+            let mut retry = LINK_LANGUAGE_RETRY_MIN;
+            while !self.queue_unsent_shared_links().await {
+                if self.is_teardown.load(Ordering::Acquire) {
+                    return;
+                }
+                log::error!(
+                    "attach_link_language: could not queue the shared links of perspective {}, retrying in {:?}",
+                    self.uuid, retry
+                );
+                tokio::select! {
+                    _ = sleep(retry) => retry = std::cmp::min(retry * 2, LINK_LANGUAGE_RETRY_MAX),
+                    // Teardown wakes this loop.
+                    _ = self.wakes.link_language.notified() => {}
+                }
+            }
+        }
         let registered = self.register_local_agents(&mut language, None).await;
 
         *self.link_language.write().await = Some(language.clone());
@@ -1423,13 +1438,16 @@ impl PerspectiveInstance {
                 );
             })
             .await;
-        if owes_publish_push {
-            self.share_links_after_publish().await;
+        // Callers read this state as "the language is usable", so it follows
+        // the language. The sync loop waits for it (it skips its turns in
+        // `NeighbourhoodCreationInitiated`), and this wake runs its first
+        // sync.
+        if let Err(e) = self
+            .write_perspective_state(PerspectiveState::LinkLanguageInstalledButNotSynced)
+            .await
+        {
+            log::error!("Error updating perspective state: {:?}", e);
         }
-        self.update_perspective_state_log_error(
-            PerspectiveState::LinkLanguageInstalledButNotSynced,
-        )
-        .await;
         self.wakes.sync.notify_one();
     }
 
@@ -1455,29 +1473,37 @@ impl PerspectiveInstance {
                 // perspective-sync capability, the sync loop has nothing
                 // to do — mark the perspective synced and stop polling
                 // so we don't burn a task slot on a no-op tick forever.
+                // In `NeighbourhoodCreationInitiated` that one write would be
+                // held back and lost: the attach sets the language before it
+                // leaves that state, so wait for its wake.
                 if !link_language.has(crate::languages::capability::Capability::PerspectiveSync) {
-                    let _ = self
-                        .update_perspective_state(PerspectiveState::Synced)
-                        .await;
-                    return;
-                }
-                match link_language.sync().await {
-                    Ok(_) => {
-                        current_interval = BASE_INTERVAL;
-                        // Transition to Synced state on successful sync
+                    if self.persisted.load().state
+                        != PerspectiveState::NeighbourhoodCreationInitiated
+                    {
                         let _ = self
                             .update_perspective_state(PerspectiveState::Synced)
                             .await;
+                        return;
                     }
-                    Err(e) => {
-                        log::error!("Error calling sync on link language: {:?}", e);
-                        current_interval =
-                            std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL);
-                        let _ = self
-                            .update_perspective_state(
-                                PerspectiveState::LinkLanguageInstalledButNotSynced,
-                            )
-                            .await;
+                } else {
+                    match link_language.sync().await {
+                        Ok(_) => {
+                            current_interval = BASE_INTERVAL;
+                            // Transition to Synced state on successful sync
+                            let _ = self
+                                .update_perspective_state(PerspectiveState::Synced)
+                                .await;
+                        }
+                        Err(e) => {
+                            log::error!("Error calling sync on link language: {:?}", e);
+                            current_interval =
+                                std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL);
+                            let _ = self
+                                .update_perspective_state(
+                                    PerspectiveState::LinkLanguageInstalledButNotSynced,
+                                )
+                                .await;
+                        }
                     }
                 }
             }
@@ -1738,7 +1764,26 @@ impl PerspectiveInstance {
         }
     }
 
+    /// Sets and announces the state, except out of
+    /// `NeighbourhoodCreationInitiated`: that state records that a published
+    /// perspective's shared links are not queued yet, and only
+    /// `attach_link_language` leaves it.
     pub async fn update_perspective_state(&self, state: PerspectiveState) -> Result<(), AnyError> {
+        let creating = PerspectiveState::NeighbourhoodCreationInitiated;
+        if self.persisted.load().state == creating && state != creating {
+            log::debug!(
+                "Perspective {} stays {:?} until its shared links are queued; held back {:?}",
+                self.uuid,
+                creating,
+                state
+            );
+            return Ok(());
+        }
+        self.write_perspective_state(state).await
+    }
+
+    /// `update_perspective_state` without its hold on the creation state.
+    async fn write_perspective_state(&self, state: PerspectiveState) -> Result<(), AnyError> {
         if self.persisted.load().state != state {
             let handle = update_perspective_with(&self.uuid, |h| h.state = state.clone())
                 .await
@@ -7625,9 +7670,10 @@ mod tests {
         instance
     }
 
-    /// What `neighbourhood_publish_from_perspective` writes: a neighbourhood
-    /// on a link language this executor has never loaded.
-    async fn publish(instance: &PerspectiveInstance) {
+    /// A neighbourhood on a link language this executor has never loaded, in
+    /// `state`: `NeighbourhoodCreationInitiated` as a publish writes it,
+    /// `NeighbourhoodJoinInitiated` as a join does.
+    async fn set_neighbourhood(instance: &PerspectiveInstance, state: PerspectiveState) {
         update_perspective_with(&instance.uuid, |h| {
             h.shared_url = Some(format!("neighbourhood://{}", Uuid::new_v4()));
             h.neighbourhood = Some(crate::types::DecoratedNeighbourhoodExpression {
@@ -7637,7 +7683,7 @@ mod tests {
                 },
                 ..Default::default()
             });
-            h.state = PerspectiveState::NeighbourhoodCreationInitiated;
+            h.state = state;
         })
         .await
         .unwrap();
@@ -7648,7 +7694,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_publish_wakes_the_link_language_loop_at_once() {
+    async fn a_new_neighbourhood_wakes_the_link_language_loop_at_once() {
         let instance = private_perspective();
         let looping = instance.clone();
         let task = tokio::spawn(async move { looping.ensure_link_language().await });
@@ -7659,8 +7705,9 @@ mod tests {
         assert_eq!(state_of(&instance).await, PerspectiveState::Private);
 
         // The install fails (nothing serves the language), and says so at
-        // once rather than on the next tick.
-        publish(&instance).await;
+        // once rather than on the next tick. As a join: a publish keeps its
+        // state through a failed install.
+        set_neighbourhood(&instance, PerspectiveState::NeighbourhoodJoinInitiated).await;
         tokio::time::timeout(Duration::from_millis(200), async {
             while state_of(&instance).await != PerspectiveState::LinkLanguageFailedToInstall {
                 // A timer, so the paused clock advances while this waits.
@@ -7668,7 +7715,7 @@ mod tests {
             }
         })
         .await
-        .expect("the publish did not wake the link language loop");
+        .expect("the new neighbourhood did not wake the link language loop");
 
         instance.teardown_background_tasks().await;
         task.await.unwrap();
@@ -7677,12 +7724,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_failing_install_retries_with_backoff() {
-        // As `add_perspective` does: the loop runs before the publish.
+        // As `add_perspective` does: the loop runs before the neighbourhood.
         let instance = private_perspective();
         let looping = instance.clone();
         let task = tokio::spawn(async move { looping.ensure_link_language().await });
         sleep(Duration::from_secs(1)).await;
-        publish(&instance).await;
+        set_neighbourhood(&instance, PerspectiveState::NeighbourhoodJoinInitiated).await;
 
         // Each retry sets the failed state again; clear it to count attempts.
         let attempts_within = |window: Duration| {
@@ -7695,7 +7742,7 @@ mod tests {
                         attempts += 1;
                         instance
                             .persisted
-                            .update(|h| h.state = PerspectiveState::NeighbourhoodCreationInitiated)
+                            .update(|h| h.state = PerspectiveState::NeighbourhoodJoinInitiated)
                             .await;
                     }
                     sleep(Duration::from_millis(10)).await;
@@ -7708,7 +7755,7 @@ mod tests {
         // Then 7.5, 15.5, 31.5 s, and every 30 s (the cap) to 301.5 s.
         assert_eq!(attempts_within(Duration::from_secs(300)).await, 12);
         // A new link language starts the backoff afresh, not 30 s on.
-        publish(&instance).await;
+        set_neighbourhood(&instance, PerspectiveState::NeighbourhoodJoinInitiated).await;
         assert_eq!(attempts_within(Duration::from_millis(4_000)).await, 4);
 
         instance.teardown_background_tasks().await;
@@ -7716,15 +7763,16 @@ mod tests {
         crate::perspectives::unregister_perspective(&instance.uuid);
     }
 
-    /// S13 (#2090): links the creator wrote before the link language
-    /// attached must still be pushed when the install failed first. The
-    /// failed install overwrites `NeighbourhoodCreationInitiated` with
-    /// `LinkLanguageFailedToInstall` (the language's own early "Synced" state
-    /// does the same), so attach cannot read the debt off the state; the push
-    /// was skipped and the links only left by a much later fallback sync.
+    /// Links the creator wrote before the link language attached are queued
+    /// even when the first install fails and the executor restarts before the
+    /// attach: the failed install leaves the state at
+    /// `NeighbourhoodCreationInitiated`, and the instance loaded from the
+    /// database reads it there.
     #[tokio::test(start_paused = true)]
-    async fn the_publish_push_survives_a_failed_first_install() {
+    async fn the_publish_push_survives_a_failed_first_install_and_a_restart() {
         let mut instance = private_perspective();
+        let db = crate::db_backend::db_backend();
+        db.add_perspective(&instance.persisted.snapshot()).unwrap();
         let link = instance
             .add_link(
                 create_link(),
@@ -7736,7 +7784,7 @@ mod tests {
             .unwrap();
         let looping = instance.clone();
         let task = tokio::spawn(async move { looping.ensure_link_language().await });
-        publish(&instance).await;
+        set_neighbourhood(&instance, PerspectiveState::NeighbourhoodCreationInitiated).await;
         let address = instance
             .persisted
             .load()
@@ -7746,32 +7794,38 @@ mod tests {
             .data
             .link_language;
 
-        // The first install fails: nothing serves the language yet.
-        tokio::time::timeout(Duration::from_millis(200), async {
-            while state_of(&instance).await != PerspectiveState::LinkLanguageFailedToInstall {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the first install did not fail");
+        // The first install fails: nothing serves the language yet. The paused
+        // clock moves only when the loop is idle, in its retry wait.
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            state_of(&instance).await,
+            PerspectiveState::NeighbourhoodCreationInitiated,
+            "the failed install moved the state"
+        );
+        instance.teardown_background_tasks().await;
+        task.await.unwrap();
+        crate::perspectives::unregister_perspective(&instance.uuid);
 
         // The commit of the link, with no link language yet, queued it.
-        // Clear that, simulating S13's observation (queue empty, link
-        // unsent). In production the pending-diffs loop normally delivers
-        // the link before or alongside the publish push (a commit that
-        // finds no language queues the link immediately). Clearing it here
-        // skips the production publish-push path and isolates
-        // share_links_after_publish as the sole recovery, which shows it
-        // works alone. This also changes the #2090 diagnosis: in production
-        // the pending queue may already deliver the link;
-        // share_links_after_publish is belt-and-suspenders, not the sole fix.
-        let db = crate::db_backend::db_backend();
+        // Clear that, so only the attach's queueing of the shared links can
+        // put it back.
         let (_, ids) = db.get_pending_diffs(&instance.uuid, None).unwrap();
         db.clear_pending_diffs(&instance.uuid, ids).unwrap();
 
-        // Now the language is up; the retry attaches it. A language without
-        // capabilities cannot render, so the push lands in the pending-diff
-        // queue, where the commit loop sends it.
+        // The restart: a new instance over the stored handle. The links are
+        // on disk in an executor, in memory here, so the store is handed over.
+        let handle = db
+            .get_all_perspectives()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.uuid == instance.uuid)
+            .unwrap();
+        let mut restarted = PerspectiveInstance::new(handle, None);
+        restarted.sparql_store = instance.sparql_store.clone();
+        crate::perspectives::register_perspective(restarted.uuid.clone(), restarted.clone());
+
+        // Now the language is up; the attach queues the shared links, where
+        // the pending-diffs loop sends them.
         let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
         LanguageController::global_instance()
             .set_runtime_for_test(
@@ -7789,10 +7843,9 @@ mod tests {
                 let _ = request.response_tx.send(Ok("null".to_string()));
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(5), restarted.ensure_link_language())
             .await
-            .expect("the link language did not attach")
-            .unwrap();
+            .expect("the link language did not attach");
 
         let (queued, _) = crate::db_backend::db_backend()
             .get_pending_diffs(&instance.uuid, None)
@@ -7802,12 +7855,17 @@ mod tests {
             "the creator's pre-attach link was not pushed"
         );
 
+        assert_eq!(
+            state_of(&restarted).await,
+            PerspectiveState::LinkLanguageInstalledButNotSynced
+        );
+
         LanguageController::global_instance()
             .set_runtime_for_test(&address, None)
             .await;
         answering.abort();
-        instance.teardown_background_tasks().await;
-        crate::perspectives::unregister_perspective(&instance.uuid);
+        restarted.teardown_background_tasks().await;
+        crate::perspectives::unregister_perspective(&restarted.uuid);
     }
 
     #[tokio::test(start_paused = true)]
