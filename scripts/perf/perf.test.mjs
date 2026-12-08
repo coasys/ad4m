@@ -357,6 +357,44 @@ describe("check", () => {
     assert.equal(check(h, null, ["--accept", "nope"]).code, 2);
   });
 
+  test("--accept RUN --metric PREFIX resets only the series starting with PREFIX", () => {
+    const h = history();
+    const rec = (id, day, a, b) => {
+      const f = writeResults(tmp(), "r.json", [
+        { metric: "sfu.t6.bytes", value: a, unit: "B", better: "higher" },
+        { metric: "sfu.t7.bytes", value: b, unit: "ms", better: "lower" },
+      ]);
+      const r = perf(["record", "--job", "j", "--ad4m-sha", SHA, "--run-id", id, "--run-at", `2026-11-${String(day).padStart(2, "0")}T02:00:00Z`, f], h.env);
+      assert.equal(r.code, 0, r.err);
+    };
+    for (let d = 1; d <= 7; d++) rec(`old-${d}`, d, 1000, 100);
+    rec("step-8", 8, 500, 100);
+    assert.equal(check(h, "step-8").code, 1, "t6 stepped down 2x: a regression (below the median / factor)");
+    assert.equal(check(h, null, ["--accept", "step-8", "--metric", "nope."]).code, 2, "a prefix the run lacks is refused");
+    assert.equal(check(h, null, ["--metric", "sfu.t6."]).code, 2, "--metric needs --accept");
+    const r = check(h, null, ["--accept", "step-8", "--metric", "sfu.t6."]);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(h.checks().at(-1).metric, "sfu.t6.");
+    assert.equal(verdicts(h.checks()).get("step-8"), "regressed", "the run itself is not accepted as a whole");
+    rec("r9", 9, 500, 100);
+    assert.equal(check(h, "r9").code, 0, "t6 compares with step-8 only (report-only), t7 is unchanged");
+    rec("r10", 10, 500, 300);
+    assert.equal(check(h, "r10").code, 1, "t7 keeps its old baseline and still regresses");
+  });
+
+  test("a rule with params applies only to records with those params", () => {
+    const rules = [
+      { job: "j", metric: "m", factor: 1.2, jobRe: /^j$/, metricRe: /^m$/ },
+      { job: "j", metric: "m", params: { participants: 3 }, factor: 1.6, jobRe: /^j$/, metricRe: /^m$/ },
+    ];
+    assert.equal(limitsFor({ job: "j", metric: "m", params: { participants: 3, video: "320x240" } }, rules).factor, 1.6);
+    assert.equal(limitsFor({ job: "j", metric: "m", params: { participants: 8 } }, rules).factor, 1.2);
+    assert.equal(limitsFor({ job: "j", metric: "m" }, rules).factor, 1.2);
+    const real = loadThresholds();
+    const f = (participants) => limitsFor({ job: "integration-tests-sfu-capacity", metric: "sfu_capacity.cpu_ms_per_kdatagram", params: { participants, video: "320x240" } }, real).factor;
+    assert.deepEqual([f(3), f(8), f(16)], [1.6, 1.2, 1.2]);
+  });
+
   test("--accept resets the baseline (default window 7, min 3 runs): after a step change the next run is report-only, not a regression, then compares with the new level", () => {
     const h = history();
     for (let d = 1; d <= 7; d++) recordValue(h, `old-${d}`, d, 100);

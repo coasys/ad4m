@@ -100,6 +100,14 @@ export interface T21Config {
   mixed: { neighbourhoodUrl: string; users: CallUser[] };
 }
 
+/**
+ * The t21 executors log the SFU and the link-language broadcast queue at debug (the
+ * "broadcast queue is full" lines), the rest at info. Other scenarios keep their level.
+ */
+export const T21_EXECUTOR_ENV: Record<string, string> = {
+  RUST_LOG: "info,rust_executor::sfu=debug,rust_executor::perspectives::perspective_instance::language_broadcasts=debug",
+};
+
 export const t21ColocatedCall: Scenario = {
   id: "t21",
   name: "Co-located users in a call",
@@ -214,7 +222,7 @@ async function startEnvironment(diffSyncHash: string, runDir: string): Promise<{
         false,              // dynamicClassTools
         true,               // runHolochain
         true,               // sharedStores
-        {},                 // env
+        T21_EXECUTOR_ENV,   // env
         [],                 // initArgs
         undefined,          // stdinFirstLine
         t21ExecutorLogPath(runDir, n),

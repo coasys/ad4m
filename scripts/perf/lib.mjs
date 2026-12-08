@@ -148,11 +148,14 @@ export function loadThresholds(file = path.join(HERE, "thresholds.json")) {
   return JSON.parse(fs.readFileSync(file, "utf8")).rules.map((r) => ({ ...r, jobRe: globRe(r.job ?? "*"), metricRe: globRe(r.metric ?? "*") }));
 }
 
+/** A rule's optional `params` (an object) must be equal to the same keys of the record's params. */
+const paramsMatch = (want, have) => !want || Object.entries(want).every(([k, v]) => have?.[k] === v);
+
 /** The limits of a record: the defaults, then every matching rule in order (later rules win). */
 export function limitsFor(rec, rules) {
   const limits = { factor: DEFAULT_FACTOR, min_delta: 0 };
   for (const r of rules) {
-    if (r.jobRe.test(rec.job) && r.metricRe.test(rec.metric)) for (const k of LIMIT_KEYS) if (r[k] !== undefined) limits[k] = r[k];
+    if (r.jobRe.test(rec.job) && r.metricRe.test(rec.metric) && paramsMatch(r.params, rec.params)) for (const k of LIMIT_KEYS) if (r[k] !== undefined) limits[k] = r[k];
   }
   return limits;
 }
@@ -177,7 +180,17 @@ export function fmt(n) {
 /** run_id → its last verdict (`ok`, `regressed`, `report-only`, `accepted`). An accept is final. */
 export function verdicts(checkLines) {
   const out = new Map();
-  for (const c of checkLines) if (c.run_id && out.get(c.run_id) !== "accepted") out.set(c.run_id, c.verdict);
+  for (const c of checkLines) if (c.run_id && c.metric === undefined && out.get(c.run_id) !== "accepted") out.set(c.run_id, c.verdict);
+  return out;
+}
+
+/**
+ * run_id → the metric prefixes of that run accepted one by one (`check --accept RUN --metric P`).
+ * A line with a `metric` is such an accept; it never accepts the whole run.
+ */
+export function acceptedPrefixes(checkLines) {
+  const out = [];
+  for (const c of checkLines) if (c.run_id && c.metric !== undefined && c.verdict === "accepted") out.push({ run_id: c.run_id, prefix: c.metric });
   return out;
 }
 
@@ -226,9 +239,13 @@ export function evaluateRun(records, checkLines, runId, rules, { window = WINDOW
   if (own.length === 0) throw new UsageError(`no records of run '${runId}'`);
   const at = Date.parse(own[0].run_at);
   const earlier = passingRuns(records.filter((r) => r.run_id !== runId && Date.parse(r.run_at) < at), verdicts(checkLines));
+  const partial = acceptedPrefixes(checkLines).map((a) => ({ prefix: a.prefix, at: Date.parse(records.find((r) => r.run_id === a.run_id)?.run_at ?? "") })).filter((a) => !Number.isNaN(a.at));
   const results = own.map((rec) => {
+    // A metric accepted on its own resets only the series whose metric starts with the prefix.
+    const since = partial.reduce((t, a) => (rec.metric.startsWith(a.prefix) ? Math.max(t, a.at) : t), -Infinity);
     const baseline = [];
     for (let i = earlier.length - 1; i >= 0 && baseline.length < window; i--) {
+      if (Date.parse(earlier[i].run_at) < since) break;
       const match = earlier[i].records.find((r) => seriesKey(r) === seriesKey(rec));
       if (match) baseline.unshift(match.value);
     }
