@@ -2848,7 +2848,8 @@ async fn mark_cleared_again<R: ExecutorRpc>(
     cleared: &[(KeyId, Option<NoteToken>)],
     random: &dyn Random,
 ) -> Result<Option<u64>, ClientError> {
-    // Entries the record no longer lists, or lists `true` already: never written here.
+    // Entries the record no longer lists, or lists `true` already with no receipt owed: never
+    // written here. An owed entry is written even over a `true` (its receipt is met only so).
     let skipped: RefCell<Vec<KeyId>> = RefCell::new(Vec::new());
     let mut written = None;
     for _ in 0..record::MAX_WRITES {
