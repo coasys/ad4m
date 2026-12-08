@@ -18,7 +18,7 @@ export class AdamStatus extends LitElement {
   @property({ type: Boolean }) refreshing = false;
   /** Offer take-over and copy diagnostics here (the boot/unlock/error surface). */
   @property({ type: Boolean }) recovery = false;
-  /** This tab's own role says follower. Known locally, before any status snapshot arrives. */
+  /** This tab's own role says follower. Authoritative for take-over: known locally, never stale, and present before any status snapshot arrives. */
   @property({ type: Boolean }) follower = false;
   /** Copy feedback the parent reports: 'idle' | 'busy' | 'copied' | 'failed'. */
   @property({ type: String }) copyState: "idle" | "busy" | "copied" | "failed" = "idle";
@@ -277,7 +277,7 @@ export class AdamStatus extends LitElement {
         </div>
 
         <div class="actions">
-          ${this.recovery && (s ? !s.leader : this.follower) ? html`
+          ${this.recovery && this.follower ? html`
             <button class="secondary" type="button" data-testid="adam-takeover" @click=${this.takeover}>
               Run ADAM in this tab
             </button>

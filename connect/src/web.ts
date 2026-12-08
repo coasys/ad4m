@@ -306,6 +306,7 @@ export class Ad4mConnectElement extends LitElement {
       void this.refreshAdamStatus();
     });
     this.core.addEventListener('browserrolechange', () => {
+      this.requestUpdate();
       this.refreshBrowserStorage();
       void this.refreshAdamStatus();
     });

@@ -141,6 +141,7 @@ describe('<ad4m-connect> run in this browser', () => {
     const ui = element as any;
     await vi.waitFor(() => expect(core.connectInBrowser).toHaveBeenCalled());
     expect(core.authState).not.toBe('authenticated');
+    (core as any).browserTab = { ...(core as any).browserTab, role: 'follower' };
     ui.modalOpen = true;
     await ui.refreshAdamStatus();
     await element.updateComplete;
@@ -172,6 +173,34 @@ describe('<ad4m-connect> run in this browser', () => {
     const panel = element.renderRoot.querySelector('adam-status') as any;
     expect(panel).toBeTruthy();
     await panel.updateComplete;
+    const btn = panel.renderRoot.querySelector('[data-testid="adam-takeover"]') as HTMLButtonElement;
+    expect(btn).toBeTruthy();
+    btn.click();
+    expect(takeover).toHaveBeenCalledOnce();
+  });
+  it('take-over follows the local role even when a stale snapshot still says leader, and a role change re-renders on its own', async () => {
+    const { core } = lockedAfterReload();
+    // Stale snapshot from when this tab led; the frozen leader never answers a fresh read.
+    vi.spyOn(core, 'browserStatus').mockReturnValue(new Promise(() => {}) as any);
+    const takeover = vi.spyOn(core, 'takeoverBrowserTab').mockImplementation(() => {});
+    element = Ad4mConnectUI(core);
+    const ui = element as any;
+    await vi.waitFor(() => expect(core.connectInBrowser).toHaveBeenCalled());
+    ui.modalOpen = true;
+    ui.adamStatus = { mode: 'browser', leader: true } as any;
+    (core as any).browserTab = { ...(core as any).browserTab, role: 'leader' };
+    await element.updateComplete;
+    let panel = element.renderRoot.querySelector('adam-status') as any;
+    await panel.updateComplete;
+    expect(panel.renderRoot.querySelector('[data-testid="adam-takeover"]')).toBeNull();
+
+    // This tab becomes a follower. No manual render: the event alone must update the view.
+    (core as any).browserTab = { ...(core as any).browserTab, role: 'follower' };
+    core.dispatchEvent(new CustomEvent('browserrolechange', { detail: 'follower' }));
+    await element.updateComplete;
+    panel = element.renderRoot.querySelector('adam-status') as any;
+    await panel.updateComplete;
+    expect(ui.adamStatus.leader).toBe(true);
     const btn = panel.renderRoot.querySelector('[data-testid="adam-takeover"]') as HTMLButtonElement;
     expect(btn).toBeTruthy();
     btn.click();
