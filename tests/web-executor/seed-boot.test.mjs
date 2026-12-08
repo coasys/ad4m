@@ -117,7 +117,7 @@ const cases = [
     });
     try {
       const nhAddr = mainnetSeed.neighbourhoodLanguage;
-      if (!nhAddr || !nhAddr.startsWith('Qm')) fail(`mainnet_seed.json has no neighbourhoodLanguage: ${nhAddr}`);
+      if (!nhAddr || !(nhAddr.startsWith('Qm') || nhAddr.startsWith('bafk'))) fail(`mainnet_seed.json has no neighbourhoodLanguage: ${nhAddr}`);
       return `NH address from seed: ${nhAddr.slice(0, 20)}…`;
     } finally {
       await h.terminate();
@@ -172,4 +172,4 @@ for (const [label, fn] of cases) {
   }
 }
 console.log(`\n${pass} passed, ${failed} failed`);
-if (failed) process.exit(1);
+process.exit(failed ? 1 : 0);

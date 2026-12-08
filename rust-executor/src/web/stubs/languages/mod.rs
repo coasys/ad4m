@@ -13,6 +13,8 @@
 //! eval (`get_language_icons` answers `None`s), the settings writes and
 //! expression interactions (`expression_interact*` answer not-available — the
 //! host's export table has no interaction dispatch).
+//! `literal` is a URL codec shared with native: `expression_create` signs and encodes,
+//! `get_expression` decodes and re-verifies the proof, as native does on every read.
 
 #[path = "../../../languages/byte_array.rs"]
 pub mod byte_array;
@@ -205,15 +207,19 @@ impl LanguageController {
         Ok(Language::new(address))
     }
 
-    /// `expressionGet` on a registered language; `literal:` expressions decode
-    /// in place, as native does. An unregistered language stays unavailable.
+    /// `expressionGet` on a registered language. `literal` decodes its expression part and
+    /// re-verifies the proof, as native `get_expression` does on every read: `proof.valid` /
+    /// `proof.invalid` come from the check, never from what the URL carried. An unregistered
+    /// language stays unavailable.
     pub async fn get_expression(
         &self,
         lang_address: &str,
         expression_address: &str,
     ) -> Result<Option<JsonValue>, LanguageError> {
         if lang_address == "literal" {
-            return literal::literal_decode(expression_address).map(Some);
+            let mut expression = literal::literal_decode(expression_address)?;
+            Self::verify_literal_proof(&mut expression);
+            return Ok(Some(expression));
         }
         if !crate::language_host::is_registered(lang_address) {
             return Err(unavailable(lang_address));
@@ -250,15 +256,44 @@ impl LanguageController {
         })
     }
 
-    /// `expressionCreate` on a registered language; an unregistered language
-    /// stays unavailable. `_agent_context` is the caller's context on native;
-    /// the typed request does not carry it yet in this slice.
+    /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native
+    /// `verify_expression_proof` does on every read. Whatever the URL carried in those fields is
+    /// overwritten. The check is `identity::check_signed_own`, the stubs' one real-work path:
+    /// a good signature counts for an author that is one of this executor's agents; any other
+    /// signer is `cantCheck` (no key log here), so not valid. A value that is not a signed
+    /// envelope, or a malformed one, reads invalid.
+    fn verify_literal_proof(expression: &mut JsonValue) {
+        let valid =
+            match serde_json::from_value::<crate::types::Expression<JsonValue>>(expression.clone())
+            {
+                Ok(mut expr) => {
+                    // Native signs over alphabetically sorted keys.
+                    expr.data = sort_json_value(&expr.data);
+                    hex::decode(&expr.proof.signature).is_ok()
+                        && crate::identity::check_signed_own(&expr, None, None)
+                            .verdict
+                            .counts()
+                }
+                Err(_) => false,
+            };
+        if let Some(proof) = expression.get_mut("proof").and_then(|p| p.as_object_mut()) {
+            proof.insert("valid".to_string(), JsonValue::Bool(valid));
+            proof.insert("invalid".to_string(), JsonValue::Bool(!valid));
+        }
+    }
+
+    /// `expressionCreate` on a registered language; `literal` signs and encodes without a
+    /// language runtime, the same shared path native takes. An unregistered language stays
+    /// unavailable.
     pub async fn expression_create(
         &self,
         lang_address: &str,
         content: JsonValue,
-        _agent_context: &AgentContext,
+        agent_context: &AgentContext,
     ) -> Result<String, LanguageError> {
+        if lang_address == "literal" {
+            return literal::literal_create_signed_expression(content, agent_context);
+        }
         if !crate::language_host::is_registered(lang_address) {
             return Err(unavailable(lang_address));
         }
@@ -368,5 +403,19 @@ impl LanguageController {
                 }
             })?;
         self.get_expression(&language_language, address).await
+    }
+}
+
+/// Keys in alphabetical order, at every depth: the order native signs over (`js_core` is not
+/// built on wasm32, so this is the same few lines).
+fn sort_json_value(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(obj) => JsonValue::Object(serde_json::Map::from_iter(
+            obj.iter()
+                .map(|(k, v)| (k.clone(), sort_json_value(v)))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )),
+        JsonValue::Array(arr) => JsonValue::Array(arr.iter().map(sort_json_value).collect()),
+        _ => value.clone(),
     }
 }

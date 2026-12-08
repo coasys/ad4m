@@ -118,6 +118,32 @@ pub struct LogParams {
     pub fresh: Option<bool>,
 }
 
+/// `identity.keyOwner` params.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyOwnerParams {
+    /// An Ed25519 multikey (`z6Mk…`): a device key or a master key.
+    pub key: String,
+}
+
+/// `identity.keyOwner`: the identity whose log lists a key, by the store's key index. A hint
+/// only: a caller reads the named log and checks the key there.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyOwner {
+    /// The owner's `did:scid:coasys:1:…`.
+    pub did: String,
+    /// The key's id in that log (`m0`, `d3`).
+    pub key_id: String,
+    /// The seq of the event that added it.
+    #[ts(type = "number")]
+    pub added: u64,
+    /// The seq of the revoke that ended it, the rotate that replaced it (a master key), or the
+    /// event that ended the log. `None` for a key that was only unlinked.
+    #[ts(type = "number | null")]
+    pub revoked: Option<u64>,
+}
+
 /// `identity.resetLog` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -177,9 +203,6 @@ pub struct Offer {
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
-    #[ts(optional)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot: Option<Value>,
 }
 
 /// The log position of the key that signed.
@@ -358,7 +381,11 @@ pub struct AcceptJoinParams {
 }
 
 /// `identity.acceptJoin`: the claim is accepted; the next `identity.joinStatus` that reads
-/// `spent` binds the main agent and records the operator.
+/// `spent` binds the main agent and records the operator. One claim is accepted at a time:
+/// 409 `another-accepted` (the message names its offer) while an accepted claim's offer has
+/// not ended at the store, also when the store cannot answer; `identity.cancelJoin` of that
+/// claim lifts it. 409 `already-joined` when the main agent speaks for another identity than
+/// the accepted claim's, through a held claim of the same read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct JoinAccepted {
@@ -397,15 +424,6 @@ pub struct JoinStatus {
     pub seq: Option<u64>,
 }
 
-/// A bot key's scope.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct BotView {
-    pub can: Vec<String>,
-    #[ts(type = "number")]
-    pub expires: u64,
-}
-
 /// One device key of the identity, from its log. Names, places and the master-key holders
 /// are in the private record, which only an app opens (the executor never does): the app
 /// joins its entries to these by `keyId`.
@@ -414,9 +432,8 @@ pub struct BotView {
 pub struct DeviceView {
     pub key_id: String,
     pub sign: String,
-    pub bot: Option<BotView>,
-    #[ts(type = "number | null")]
-    pub expires: Option<u64>,
+    /// The key carries the bot mark.
+    pub bot: bool,
     #[ts(type = "number")]
     pub added_seq: u64,
     #[ts(type = "number | null")]
@@ -633,8 +650,9 @@ pub struct RecordPutParams {
 /// The store's word that it accepted a record write: its head key (`store`, a did:key) over
 /// `{scid, version, envelope, seq, kelHash, time, store}` (domain `coasys:record-receipt`).
 /// `envelope` is the sha2-256 multihash of the signed envelope (with `sig`), `seq` and
-/// `kelHash` the log's head the write was checked against: a reader checks that its log holds
-/// `kelHash` at `seq`, and the record's writer there
+/// `kelHash` the log's head the write was checked against and `time` the store's clock then: a
+/// reader checks that its log holds `kelHash` at `seq`, checks the record's writer there, and
+/// refuses one revoked with `since` at or before `time`
 /// (`ad4m_identity_core::record::open_record`). The executor passes it unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -666,13 +684,83 @@ pub struct StoredRecord {
     pub receipt: RecordReceipt,
 }
 
-/// `identity.recordPut`: the version written and the store's receipt for it.
+/// `identity.recordPut`: the version written, the signature of the stored envelope and the
+/// store's receipt for it. With `sig` the writer of an envelope the executor signed has the
+/// stored envelope, so it can check the receipt against it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordStored {
     #[ts(type = "number")]
     pub version: u64,
+    /// The signed envelope's `sig`: the device key's for an envelope sent with none, else
+    /// the one sent.
+    pub sig: String,
     pub receipt: RecordReceipt,
+}
+
+/// `identity.signHolderFact` params: the index of the master key this device keeps (without it
+/// the device keeps none), and the fact's counter.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SignHolderFactParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub master_index: Option<u32>,
+    /// Higher than the `n` of every earlier fact of this device: a reader refuses a lower one
+    /// than it has seen. The caller, which reads the record, picks it.
+    #[ts(type = "number")]
+    pub n: u64,
+}
+
+/// `identity.signHolderFact`: this device's word on whether it keeps the master key, for its
+/// entry of the private record (`ad4m_identity_core::record::HolderFact`, domain
+/// `coasys:holder-fact`). Signed for the custody channel only, by the device key alone: a fact
+/// that names a master counts in the record once the app that keeps that master adds
+/// `masterSig`, its signature over the same bytes (the executor has no master key).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HolderFact {
+    pub scid: String,
+    /// This device's key id in the log (`d3`).
+    pub key_id: String,
+    pub holds_master: bool,
+    /// The index of the master key kept; absent when `holdsMaster` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub master_index: Option<u32>,
+    /// The counter of this device's facts, as the caller passed it.
+    #[ts(type = "number")]
+    pub n: u64,
+    /// The device key's signature, base58btc (`z…`).
+    pub sig: String,
+}
+
+/// `identity.unwrapRecordKey` params: this executor's entry of a record's `wrapped`.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct UnwrapRecordKeyParams {
+    pub wrapped: String,
+}
+
+/// `identity.unwrapRecordKey`: the record key of one version of the private record, for the
+/// app on this machine that opens the record. Wiped when dropped; `Debug` without the key.
+#[derive(PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordKey {
+    /// 32 bytes, base58btc.
+    pub key: String,
+}
+
+impl Drop for RecordKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
+}
+
+impl std::fmt::Debug for RecordKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordKey").finish_non_exhaustive()
+    }
 }
 
 /// What a device asks in the request box.
@@ -960,23 +1048,14 @@ pub struct DidVerificationMethod {
     pub type_: String,
     pub controller: String,
     pub public_key_multibase: String,
-    /// A bot key's scope at the document's seq.
+    /// `true` on the signing key of a bot.
     #[ts(optional)]
     #[serde(
         rename = "coasys:bot",
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub bot: Option<DidBotScope>,
-}
-
-/// `coasys:bot`: what a bot key may do, until when.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DidBotScope {
-    pub can: Vec<String>,
-    #[ts(type = "number")]
-    pub expires: u64,
+    pub bot: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1205,7 +1284,6 @@ mod tests {
                 commit: "QmCommit".into(),
                 expires: 1_700_000_300,
                 device_key: None,
-                bot: None,
             },
             by: ad4m_ldk::identity::SignedBy {
                 key_id: "m0".into(),

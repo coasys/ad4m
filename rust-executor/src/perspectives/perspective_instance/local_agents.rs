@@ -136,7 +136,7 @@ mod tests {
         let attaching = instance.clone();
         let language = Language::new(address.clone());
         let attach =
-            tokio::spawn(async move { attaching.attach_link_language(&nh, language, false).await });
+            tokio::spawn(async move { attaching.attach_link_language(&nh, language).await });
 
         let mut local = Vec::new();
         let first = SetLocal::of(requests.recv().await.unwrap());
@@ -241,7 +241,7 @@ mod tests {
         let attaching = instance.clone();
         let language = Language::new(address.clone());
         let attach =
-            tokio::spawn(async move { attaching.attach_link_language(&nh, language, false).await });
+            tokio::spawn(async move { attaching.attach_link_language(&nh, language).await });
 
         let first = SetLocal::of(requests.recv().await.unwrap());
         assert_eq!(first.agents, [a.clone()]);

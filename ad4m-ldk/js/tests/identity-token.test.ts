@@ -58,7 +58,7 @@ const receipt: RecordReceipt = {
 // Events are opaque: odd keys, nesting and numbers must cross untouched.
 const events: JsonObject[] = [
     { v: 1, op: "incept", seq: 0, keys: [{ id: "d1", sign: "z6Mk1", enc: "z6LS1" }], "x-extra": { deep: [1, null, true] } },
-    { v: 1, op: "add", seq: 1, prev: "zHash0", add: { id: "d2", kind: "bot", can: ["read"], expires: 9 } },
+    { v: 1, op: "add", seq: 1, prev: "zHash0", add: { id: "d2", kind: "bot" } },
 ];
 
 const request: SignedRequest = {
@@ -115,7 +115,6 @@ function testLanguage() {
                 head,
                 note: null,
                 vouched: false,
-                pauses: [],
             };
             return page;
         },
