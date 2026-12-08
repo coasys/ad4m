@@ -1528,6 +1528,12 @@ impl Resolver {
             .is_some_and(|until| Instant::now() < until)
     }
 
+    /// Test seam: the breaker's wait has passed ([`BREAKER`]), as it would after 30 s.
+    #[cfg(test)]
+    pub(crate) fn close_breaker(&self) {
+        *self.index_down_until.lock().unwrap() = None;
+    }
+
     fn index_failed(&self) {
         if let Ok(mut until) = self.index_down_until.lock() {
             *until = Some(Instant::now() + BREAKER);

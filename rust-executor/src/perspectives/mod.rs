@@ -36,6 +36,7 @@ mod interpretation_e2e;
 #[cfg(not(target_arch = "wasm32"))]
 mod interpretation_harness_e2e;
 pub mod link_rows;
+pub(crate) mod undiscovered;
 // `pub(crate)` so test modules outside `perspectives` (e.g. the MCP flow
 // tools, which read flow state through the same loaders) can seed a real
 // `PerspectiveInstance` instead of duplicating the setup. Still `#[cfg(test)]`,

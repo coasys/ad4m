@@ -722,6 +722,10 @@ pub struct PerspectiveInstance {
     /// Where the next re-check of `cantCheck` links continues (the reifier of the last link
     /// of the previous page); `None` starts from the first.
     recheck_cursor: Arc<Mutex<Option<String>>>,
+    /// Signers a re-check left undiscovered (the discovery cap deferred them, or their lookup
+    /// failed) while their links kept a counted `valid`: each `cantCheck` tick re-checks a
+    /// bounded batch of the due ones ([`super::undiscovered`]).
+    undiscovered: Arc<std::sync::Mutex<super::undiscovered::Undiscovered>>,
     commit_debounce_timer: Arc<Mutex<Option<crate::rt::time::TimerInstant>>>,
     immediate_commits_remaining: Arc<Mutex<usize>>,
     /// Held by `commit` from its pending-queue check until the diff is sent or
@@ -908,6 +912,7 @@ impl PerspectiveInstance {
             trigger_subscription_check: Arc::new(AtomicBool::new(false)),
             changed_predicates: Arc::new(Mutex::new(ChangedPredicates::NoneRecorded)),
             recheck_cursor: Arc::new(Mutex::new(None)),
+            undiscovered: Arc::new(std::sync::Mutex::new(Default::default())),
             commit_debounce_timer: Arc::new(Mutex::new(None)),
             immediate_commits_remaining: Arc::new(Mutex::new(IMMEDIATE_COMMITS_COUNT)),
             commit_order: Arc::new(Mutex::new(())),
@@ -4482,7 +4487,10 @@ impl PerspectiveInstance {
     /// those signers, [`RECHECK_BATCH`] at a time; `Logged` (after the identity re-check lagged)
     /// pages through every link stored with a person the same way, then through every `valid` link stored without one (a file-store restart restores the verdict, not the person, and the KEL cache starts empty: this pass discovers those signers). `CantCheck` runs every tick: one page per
     /// call, continuing after the last one, so links that stay unresolvable rotate to the
-    /// back and every one is reached. The rewritten links go out as a remote diff does
+    /// back and every one is reached; the same tick then re-checks the links of up to
+    /// [`super::undiscovered::TAKE_PER_TICK`] signers a re-check left undiscovered while
+    /// their links kept a counted `valid` (deferred by the discovery cap or a failed
+    /// lookup), so every one is eventually attributed. The rewritten links go out as a remote diff does
     /// (`update_prolog_engines`): Prolog, notifications and subscriptions see the new verdict.
     pub async fn recheck_links(&self, scope: &super::Recheck) -> Result<usize, AnyError> {
         self.recheck_links_paged(scope, RECHECK_BATCH).await
@@ -4563,7 +4571,32 @@ impl PerspectiveInstance {
                 let rewrites = self.rejudge(stored).await?;
                 changed += rewrites.len();
                 self.publish_rewrites(rewrites).await;
+                // The continuation: signers whose counted links kept `valid` with no answer.
+                let due = self
+                    .undiscovered
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .due();
+                if !due.is_empty() {
+                    let scope = super::Recheck::Signers(due.into_iter().collect());
+                    match Box::pin(self.recheck_links_paged(&scope, page)).await {
+                        Ok(more) => changed += more,
+                        Err(e) => {
+                            unreadable.get_or_insert(e.to_string());
+                        }
+                    }
+                }
             }
+        }
+        // A signer that did not fit the bounded set: the sweep is incomplete, and the identity
+        // loop runs it again (a `Logged` sweep re-derives the signers from the stored rows).
+        if self
+            .undiscovered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_overflow()
+        {
+            unreadable.get_or_insert_with(|| "too many undiscovered signers".to_string());
         }
         match unreadable {
             Some(e) => Err(anyhow::anyhow!(
@@ -4623,12 +4656,21 @@ impl PerspectiveInstance {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut rewritten = Vec::new();
+        // Signers whose counted link kept `valid` with no answer (deferred or failed), and
+        // those judged for good, for the continuation ([`super::undiscovered`]).
+        let mut deferred = std::collections::BTreeSet::new();
+        let mut settled = std::collections::BTreeSet::new();
         for (before, link) in stored.into_iter().zip(&links) {
             // A link this store already counted was here before the revocation reached the
             // key map: the one order the executor knows. The store judges the same way.
             let entered = (before.verdict == Some(LinkVerdict::Valid)).then_some(false);
             let received_at = self.sparql_store.received_at(link)?;
             let now = link.check_entered(entered, received_at);
+            if before.verdict == Some(LinkVerdict::Valid) && now.verdict == LinkVerdict::CantCheck {
+                deferred.insert(link.author.clone());
+            } else if now.verdict != LinkVerdict::CantCheck {
+                settled.insert(link.author.clone());
+            }
             if before.verdict.as_ref() == Some(&now.verdict) && before.person == now.person {
                 continue;
             }
@@ -4667,6 +4709,20 @@ impl PerspectiveInstance {
             after.verdict = Some(now.verdict);
             after.person = now.person;
             rewritten.push((before, after));
+        }
+        {
+            let mut undiscovered = self
+                .undiscovered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for signer in &settled {
+                if !deferred.contains(signer) {
+                    undiscovered.settle(signer);
+                }
+            }
+            for signer in &deferred {
+                undiscovered.defer(signer);
+            }
         }
         // The durable rows take the verdicts the re-check wrote, still under
         // `persist_lock`: a stored verdict is not final for a listed signer, so a restart
@@ -10754,8 +10810,11 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(
-            KelCache::open(&dir.path().join("ad4m_db.sqlite"), vec![store_key().multikey()])
-                .unwrap(),
+            KelCache::open(
+                &dir.path().join("ad4m_db.sqlite"),
+                vec![store_key().multikey()],
+            )
+            .unwrap(),
         );
         let store = Arc::new(FakeStore::new(log.events.clone()));
         let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
@@ -10819,8 +10878,11 @@ mod tests {
         let again = crate::identity::with_test_resolver(
             Arc::new(Resolver::new(
                 Arc::new(
-                    KelCache::open(&dir.path().join("second.sqlite"), vec![store_key().multikey()])
-                        .unwrap(),
+                    KelCache::open(
+                        &dir.path().join("second.sqlite"),
+                        vec![store_key().multikey()],
+                    )
+                    .unwrap(),
                 ),
                 store.clone() as Arc<dyn crate::identity::backend::IdentityBackend>,
                 None,
@@ -10848,13 +10910,207 @@ mod tests {
     const OFFLINE_SINCE: u64 = 1_000_000_000_000;
 
     #[tokio::test]
-    async fn a_restart_with_an_empty_kel_cache_flags_a_restored_row_whose_signer_was_revoked_while_offline() {
+    async fn a_restart_with_an_empty_kel_cache_flags_a_restored_row_whose_signer_was_revoked_while_offline(
+    ) {
         restart_with_empty_kel_cache(172, Some(OFFLINE_SINCE + 1)).await;
     }
 
     #[tokio::test]
     async fn a_restart_keeps_valid_a_restored_row_received_before_the_offline_revocations_since() {
         restart_with_empty_kel_cache(173, Some(OFFLINE_SINCE - 1)).await;
+    }
+
+    /// A restored `valid` row (no person) signed by `device`, as a link-row rebuild writes it.
+    fn restored_valid_row(device: &ed25519_dalek::SigningKey, source: &str) -> LinkExpression {
+        use ad4m_identity_core::build::Signer;
+        let key = device.key();
+        let mut data = create_link();
+        data.source = source.to_string();
+        let data = data.normalize();
+        let at = chrono::Utc::now();
+        let timestamp = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let bytes = crate::agent::signatures::hash_data_and_timestamp(&data, &at);
+        LinkExpression {
+            author: format!("did:key:{key}"),
+            timestamp,
+            data,
+            proof: ExpressionProof {
+                key: format!("did:key:{key}#{key}"),
+                signature: hex::encode(device.sign(&bytes)),
+                anchor: None,
+            },
+            status: Some(LinkStatus::Shared),
+        }
+    }
+
+    /// A restart whose boot `Logged` sweep meets more unknown signers than one discovery batch
+    /// ([`crate::identity::resolver::DISCOVERY_PER_BATCH`]): with no unrelated link or lookup,
+    /// the periodic `cantCheck` ticks continue the discovery until every signer's restored
+    /// `valid` row has its person.
+    ///
+    /// Turns red on: the boot sweep abandoning the signers past the cap (the `cantCheck`
+    /// re-check never selects a counted `valid` row).
+    #[tokio::test]
+    async fn signers_past_one_discovery_batch_are_all_attributed_by_the_following_ticks() {
+        use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache};
+        use crate::identity::resolver::{Resolver, DISCOVERY_PER_BATCH};
+        use ed25519_dalek::SigningKey;
+        use std::sync::Arc;
+
+        let perspective = setup().await;
+        // Distinct people, one device each: one lookup discovers one signer.
+        let signers = DISCOVERY_PER_BATCH + 6;
+        let logs: Vec<TestLog> = (0..signers)
+            .map(|i| {
+                let mut seed = [0xd1u8; 32];
+                seed[0] = i as u8;
+                TestLog::with_device(i as u8 ^ 0x80, SigningKey::from_bytes(&seed))
+            })
+            .collect();
+        let people: std::collections::HashSet<String> = logs
+            .iter()
+            .map(|log| ad4m_identity_core::did_of(&log.scid()))
+            .collect();
+        assert_eq!(people.len(), signers);
+        let rows: Vec<_> = logs
+            .iter()
+            .map(|log| &log.device)
+            .enumerate()
+            .map(|(i, device)| {
+                (
+                    restored_valid_row(device, &format!("ad4m://many/{i}")),
+                    false,
+                    Some(LinkVerdict::Valid),
+                    crate::perspectives::sparql_store::RowReceipt::Fresh,
+                )
+            })
+            .collect();
+        perspective.sparql_store.reload_rows(rows).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            KelCache::open(
+                &dir.path().join("ad4m_db.sqlite"),
+                vec![store_key().multikey()],
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(FakeStore::new(logs[0].events.clone()));
+        *store.more_logs.lock().unwrap() = logs[1..].iter().map(|l| l.events.clone()).collect();
+        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
+        let resolver = Arc::new(Resolver::new(cache, backend, None, false));
+        let attributed = || {
+            perspective
+                .sparql_store
+                .get_all_links(&EvalStop::none())
+                .unwrap()
+                .into_iter()
+                .filter(|l| l.person.as_ref().is_some_and(|p| people.contains(p)))
+                .count()
+        };
+
+        crate::identity::with_test_resolver(
+            resolver.clone(),
+            perspective.recheck_links(&crate::perspectives::Recheck::Logged),
+        )
+        .await
+        .unwrap();
+        assert!(attributed() < signers, "one sweep asks one batch at most");
+        for _ in 0..3 {
+            crate::identity::with_test_resolver(
+                resolver.clone(),
+                perspective.recheck_links(&crate::perspectives::Recheck::CantCheck),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            attributed(),
+            signers,
+            "every signer is eventually attributed"
+        );
+        let stored = perspective
+            .sparql_store
+            .get_all_links(&EvalStop::none())
+            .unwrap();
+        assert!(stored.iter().all(|l| l.verdict == Some(LinkVerdict::Valid)));
+        for log in &logs {
+            global_key_map().forget(&log.scid());
+        }
+    }
+
+    /// A restart whose boot sweep meets the key index down for a signer: the counted row keeps
+    /// `valid` (never `cantCheck`), and once the index answers again a later `cantCheck` tick —
+    /// with no unrelated activity — attributes it.
+    ///
+    /// Turns red on: a failed first lookup leaving the signer for good.
+    #[tokio::test]
+    async fn a_signer_whose_first_lookup_failed_is_attributed_once_the_index_recovers() {
+        use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache};
+        use crate::identity::resolver::Resolver;
+        use ad4m_identity_core::build::Signer;
+        use std::sync::Arc;
+
+        let perspective = setup().await;
+        let log = TestLog::new(182);
+        let person = ad4m_identity_core::did_of(&log.scid());
+        let link = restored_valid_row(&log.device, "ad4m://transient");
+        perspective
+            .sparql_store
+            .reload_rows(vec![(
+                link,
+                false,
+                Some(LinkVerdict::Valid),
+                crate::perspectives::sparql_store::RowReceipt::Fresh,
+            )])
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            KelCache::open(
+                &dir.path().join("ad4m_db.sqlite"),
+                vec![store_key().multikey()],
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        store
+            .key_index_down_for
+            .lock()
+            .unwrap()
+            .insert(log.device.key());
+        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
+        let resolver = Arc::new(Resolver::new(cache, backend, None, false));
+        let stored = || {
+            perspective
+                .sparql_store
+                .get_all_links(&EvalStop::none())
+                .unwrap()
+        };
+
+        crate::identity::with_test_resolver(
+            resolver.clone(),
+            perspective.recheck_links(&crate::perspectives::Recheck::Logged),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored()[0].verdict, Some(LinkVerdict::Valid));
+        assert_eq!(stored()[0].person, None, "the index did not answer");
+
+        // The index recovers and the breaker's wait passes; nothing else happens.
+        store.key_index_down_for.lock().unwrap().clear();
+        resolver.close_breaker();
+        crate::identity::with_test_resolver(
+            resolver.clone(),
+            perspective.recheck_links(&crate::perspectives::Recheck::CantCheck),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored()[0].verdict, Some(LinkVerdict::Valid));
+        assert_eq!(stored()[0].person.as_deref(), Some(person.as_str()));
+        global_key_map().forget(&log.scid());
     }
 
     /// The lag recovery's sweep of the links stored with a person reads each person's log back
