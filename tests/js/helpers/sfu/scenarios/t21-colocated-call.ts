@@ -105,7 +105,8 @@ export interface T21Config {
  * "broadcast queue is full" lines), the rest at info. Other scenarios keep their level.
  */
 export const T21_EXECUTOR_ENV: Record<string, string> = {
-  RUST_LOG: "info,rust_executor::sfu=debug,rust_executor::perspectives::perspective_instance::language_broadcasts=debug",
+  // An explicit RUST_LOG in the caller's environment wins over these defaults.
+  RUST_LOG: process.env.RUST_LOG ?? "info,rust_executor::sfu=debug,rust_executor::perspectives::perspective_instance::language_broadcasts=debug",
 };
 
 export const t21ColocatedCall: Scenario = {

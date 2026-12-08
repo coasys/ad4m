@@ -199,11 +199,13 @@ export function acceptedPrefixes(checkLines) {
  * not older than the newest accepted run. An accepted run resets the baseline: its numbers are
  * the new normal, so the runs before it no longer count.
  */
-export function passingRuns(records, verdictOf) {
+export function passingRuns(records, verdictOf, partial = []) {
   const since = records.reduce((t, r) => (verdictOf.get(r.run_id) === "accepted" ? Math.max(t, Date.parse(r.run_at)) : t), -Infinity);
   const runs = new Map();
   for (const r of records) {
-    if (r.status === "failed" || verdictOf.get(r.run_id) === "regressed" || Date.parse(r.run_at) < since) continue;
+    // A regressed run's measurement still counts when `--accept RUN --metric P` accepted its series.
+    const seriesAccepted = partial.some((a) => a.run_id === r.run_id && r.metric.startsWith(a.prefix));
+    if (r.status === "failed" || (verdictOf.get(r.run_id) === "regressed" && !seriesAccepted) || Date.parse(r.run_at) < since) continue;
     if (!runs.has(r.run_id)) runs.set(r.run_id, { run_id: r.run_id, run_at: r.run_at, records: [] });
     runs.get(r.run_id).records.push(r);
   }
@@ -238,8 +240,11 @@ export function evaluateRun(records, checkLines, runId, rules, { window = WINDOW
   const own = records.filter((r) => r.run_id === runId);
   if (own.length === 0) throw new UsageError(`no records of run '${runId}'`);
   const at = Date.parse(own[0].run_at);
-  const earlier = passingRuns(records.filter((r) => r.run_id !== runId && Date.parse(r.run_at) < at), verdicts(checkLines));
-  const partial = acceptedPrefixes(checkLines).map((a) => ({ prefix: a.prefix, at: Date.parse(records.find((r) => r.run_id === a.run_id)?.run_at ?? "") })).filter((a) => !Number.isNaN(a.at));
+  // Only acceptances of runs strictly before this one apply: a run's own or a later acceptance never moves its baseline.
+  const partial = acceptedPrefixes(checkLines)
+    .map((a) => ({ run_id: a.run_id, prefix: a.prefix, at: Date.parse(records.find((r) => r.run_id === a.run_id)?.run_at ?? "") }))
+    .filter((a) => !Number.isNaN(a.at) && a.at < at);
+  const earlier = passingRuns(records.filter((r) => r.run_id !== runId && Date.parse(r.run_at) < at), verdicts(checkLines), partial);
   const results = own.map((rec) => {
     // A metric accepted on its own resets only the series whose metric starts with the prefix.
     const since = partial.reduce((t, a) => (rec.metric.startsWith(a.prefix) ? Math.max(t, a.at) : t), -Infinity);
