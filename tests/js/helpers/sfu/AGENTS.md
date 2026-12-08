@@ -523,17 +523,22 @@ it causes through `onNetworkChange`.
 
 The executor refuses a mesh signal for another node while 8 wait
 (`MAX_PENDING_BROADCASTS`), so a pair costs few signals: a description carries
-its candidates (sent when gathering completes, or after
-`GATHERING_BOUND_MS`), and the telepresence channel sends a refused signal for
+the candidates gathered when it leaves (a waiting one leaves when gathering
+completes, at the latest after `GATHERING_BOUND_MS`, unless an accepted incoming
+description discards it first), and the telepresence channel sends a refused signal for
 one peer again. It schedules no resend at or past `HANDSHAKE_GRACE_MS`, but a
 resend still pending then reports later. Never send application data or a beat
 again: the agents on the sender's executor already have it. A resend ends with
 its connection (`publish`'s `signal` aborts on a leave, a roster removal or a
 rebuild), and a `reset` is sent once: the receiver cannot drop a late copy by
 generation when it never heard from that connection, and would replace the pair
-that works. A result reaches only the listeners subscribed at the publish. A
+that works. A resend carries the `signal` to the SDK's RPC call, so one that
+waits for the socket is dropped too; a first send does not, or the `reset` would
+be. A result reaches only the registrations made before the publish. A
 new offer replaces an offer still gathering, but an answer still gathering is
-sent first: an impolite peer that waits for it ignores the offer.
+sent first: an impolite peer that waits for it ignores the offer. A resent
+description can arrive after a candidate that belongs to it, so a candidate
+whose ICE username fragment the applied description does not name is held.
 `core/src/neighbourhood/MeshManager.signalling.test.ts` pins these. T21's
 `mixed_audio_ms` is not a pair's handshake time: its clock starts after the
 roster and `sfuServesAllMembers` checks, so it is the audio wait left then, and

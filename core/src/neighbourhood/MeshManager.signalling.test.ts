@@ -24,6 +24,9 @@ import {
     HANDSHAKE_GRACE_MS,
     type TelepresenceProxy,
 } from "./MeshManager"
+import { NeighbourhoodClient } from "./NeighbourhoodClient"
+import { NeighbourhoodProxy } from "./NeighbourhoodProxy"
+import { ApiClient } from "../apiClient"
 import type { PerspectiveExpression, PerspectiveUnsignedInput } from "../perspectives/Perspective"
 
 // ── A connection that gathers candidates ────────────────────────────
@@ -34,6 +37,10 @@ import type { PerspectiveExpression, PerspectiveUnsignedInput } from "../perspec
  * pair connects once each side holds the other's description and that
  * candidate, whether it came inside the description or on its own. An ICE
  * restart gathers again, on both sides; its offer says so with `ice=N`.
+ *
+ * Each gathering has its own ICE username fragment, in the description and on
+ * every candidate. As in a browser, a candidate is refused unless its fragment
+ * is the applied remote description's.
  */
 interface Gathering {
     /** How many candidates each connection gathers, the working one included. */
@@ -68,6 +75,9 @@ class GatheringConnection {
     /** The candidates of the ICE generation being gathered, or last gathered. */
     private gathered: string[] = []
     private remoteCandidates: string[] = []
+    /** The candidates `addIceCandidate` accepted. */
+    readonly added: RTCIceCandidateInit[] = []
+    private gatherings = 0
     private asked = false
     private restartWanted = false
     private restarts = 0
@@ -79,6 +89,11 @@ class GatheringConnection {
         private readonly all: Map<string, GatheringConnection>,
     ) {
         all.set(this.id, this)
+    }
+
+    /** The ICE username fragment of the gathering under way, or the last one. */
+    get ufrag() {
+        return `${this.id}.${this.gatherings}`
     }
 
     /** As a browser's: a pending offer, else what was last agreed. */
@@ -129,8 +144,12 @@ class GatheringConnection {
             this.answeredRestart = offered
             again = true
         }
-        if (again) this.gathered = []
-        const local = { type, sdp: `v=0 ${type} ${this.id} ice=${this.restarts}`, candidates: this.gathered }
+        if (again) {
+            this.gathered = []
+            this.gatherings += 1
+        }
+        const sdp = `v=0 ${type} ${this.id} ice=${this.restarts}\na=ice-ufrag:${this.ufrag}`
+        const local = { type, sdp, candidates: this.gathered }
         if (type === "offer") {
             this.pending = local
         } else {
@@ -145,11 +164,14 @@ class GatheringConnection {
     private gather() {
         this.iceGatheringState = "gathering"
         const generation = this.gathered
+        const usernameFragment = this.ufrag
         const emit = (candidate: string) => {
             // A restart ends the gathering before it.
             if (generation !== this.gathered) return
             generation.push(`a=candidate:${candidate}`)
-            this.onicecandidate?.({ candidate: { toJSON: () => ({ candidate: `a=candidate:${candidate}` }) } })
+            this.onicecandidate?.({
+                candidate: { toJSON: () => ({ candidate: `a=candidate:${candidate}`, usernameFragment }) },
+            })
         }
         for (let i = 1; i < this.gathering.candidates; i += 1) setTimeout(() => emit(`host-${this.id}-${i}`), i)
         setTimeout(() => {
@@ -171,6 +193,10 @@ class GatheringConnection {
     }
 
     async addIceCandidate(candidate: RTCIceCandidateInit) {
+        if (!this.remoteDescription?.sdp?.split("\n").includes(`a=ice-ufrag:${candidate.usernameFragment}`)) {
+            throw new Error(`Unknown ufrag ${candidate.usernameFragment}`)
+        }
+        this.added.push(candidate)
         this.remoteCandidates.push(candidate.candidate!)
         this.check()
     }
@@ -213,7 +239,8 @@ interface Sent {
 /**
  * Peers on named executors. A broadcast reaches the agents on the sender's
  * executor at once; for the others it waits in that executor's queue, which
- * hands one on every `drainMs` and refuses a send while 8 wait.
+ * sends one at a time, `drainMs` each, and refuses a send while 8 wait behind
+ * the one being sent.
  */
 class Network {
     readonly sent: Sent[] = []
@@ -221,7 +248,9 @@ class Network {
     /** Refuse every send, whatever the queue holds. */
     refusing = false
     private handlers = new Map<string, { node: string; handler: (signal: PerspectiveExpression) => void }>()
+    /** What waits on each executor, without the broadcast being sent. */
     private queues = new Map<string, PerspectiveExpression[]>()
+    private sending = new Set<string>()
 
     constructor(private readonly drainMs = 60) {}
 
@@ -243,7 +272,7 @@ class Network {
                     throw new Error("The link-language broadcast queue is full; the broadcast was dropped")
                 }
                 queue.push(signal)
-                if (queue.length === 1) this.drain(node)
+                if (!this.sending.has(node)) this.drain(node)
                 return true
             },
             addSignalHandler: (handler) => this.handlers.set(did, { node, handler }),
@@ -258,10 +287,15 @@ class Network {
     }
 
     private drain(node: string) {
+        const next = this.queues.get(node)!.shift()
+        if (!next) {
+            this.sending.delete(node)
+            return
+        }
+        this.sending.add(node)
         setTimeout(() => {
-            const queue = this.queues.get(node)!
-            this.deliver(queue.shift()!, (other) => other !== node)
-            if (queue.length) this.drain(node)
+            this.deliver(next, (other) => other !== node)
+            this.drain(node)
         }, this.drainMs)
     }
 
@@ -444,6 +478,76 @@ describe("what a connection puts on the signalling channel", () => {
     })
 })
 
+describe("a candidate that arrives before the description it belongs to", () => {
+    it("is applied when it overtakes the resent offer of an ICE restart", async () => {
+        const network = new Network()
+        const { meshes, connected, connection, changeNetwork, leave } = await call(
+            network,
+            { alice: "one", bob: "two" },
+            { completes: false, lastAfterMs: GATHERING_BOUND_MS + 400 },
+        )
+        await pass(3_000)
+        expect(connected()).toBe(2)
+        const errors: unknown[] = []
+        meshes.get("bob")!.on("error", (error: unknown) => errors.push(error))
+
+        // The restart offer is refused; the candidate gathered after it is not.
+        network.refusing = true
+        changeNetwork("alice")
+        await pass(GATHERING_BOUND_MS + 300)
+        network.refusing = false
+        await pass(2_000)
+
+        expect(connection("bob").added.map((candidate) => candidate.usernameFragment)).toContain(
+            connection("alice").ufrag,
+        )
+        expect(errors).toEqual([])
+        await leave()
+    })
+
+    it("stays held while another description lands first", async () => {
+        const bob = `${did("bob")}#d`
+        const alice = `${did("alice")}#d`
+        let hear!: (from: string, payload: unknown) => void
+        let connection!: GatheringConnection
+        const mesh = new MeshManager({
+            channel: { publish: () => {}, onMessage: (cb) => { hear = cb; return () => {} } },
+            callId: "room",
+            selfId: bob,
+            createPeerConnection: () => {
+                connection = new GatheringConnection({ candidates: 1, lastAfterMs: 1, completes: true }, new Map())
+                return connection as unknown as RTCPeerConnection
+            },
+        })
+        const errors: unknown[] = []
+        mesh.on("error", (error: unknown) => errors.push(error))
+        await mesh.join(new MediaStream())
+        mesh.setRoster([alice])
+        const say = async (body: object) => {
+            hear(alice, { v: 1, call: "room", to: bob, gen: "alice-1", ...body })
+            await pass(10)
+        }
+        const offer = (number: number, ufrag: string) =>
+            say({
+                kind: "description",
+                offer: number,
+                description: { type: "offer", sdp: `v=0 offer peer ice=0\na=ice-ufrag:${ufrag}` },
+            })
+        const late = { candidate: "a=candidate:late", usernameFragment: "restarted" }
+
+        await offer(1, "first")
+        await say({ kind: "ice", candidate: late })
+        // A renegotiation on the transport this side already has.
+        await offer(2, "first")
+        expect(connection.added).toEqual([])
+        await offer(3, "restarted")
+
+        expect(connection.added).toEqual([late])
+        expect(errors).toEqual([])
+        await mesh.leave()
+    })
+})
+
 describe("a refused send on the telepresence channel", () => {
     const channel = (network: Network) => {
         const results: boolean[] = []
@@ -492,6 +596,90 @@ describe("a refused send on the telepresence channel", () => {
 
         expect(results).toEqual([false])
         expect(network.sent).toHaveLength(1)
+    })
+
+    it("reports to the registrations made before the publish, not to the same function registered again", async () => {
+        const publisher = createTelepresenceChannel(new Network().proxy(did("alice"), "one"), did("alice"), "d")
+        let results = 0
+        const listener = () => { results += 1 }
+        const unsubscribe = publisher.onPublishResult!(listener)
+
+        publisher.publish({ kind: "data" })
+        unsubscribe()
+        publisher.onPublishResult!(listener)
+        await pass(0)
+        expect(results).toBe(0)
+
+        publisher.publish({ kind: "data" })
+        await pass(0)
+        expect(results).toBe(1)
+    })
+})
+
+/** A socket to the executor that the test opens, answers and drops by hand. */
+class ManualSocket {
+    static all: ManualSocket[] = []
+    readyState = 0
+    sent: { id: string; type: string }[] = []
+    onopen: (() => void) | null = null
+    onmessage: ((e: { data: string }) => void) | null = null
+    onerror: unknown = null
+    onclose: ((e: { code: number; reason: string }) => void) | null = null
+
+    constructor() { ManualSocket.all.push(this) }
+    send(data: string) { this.sent.push(JSON.parse(data)) }
+    close() { this.readyState = 3 }
+    open() { this.readyState = 1; this.onopen?.() }
+    drop() { this.readyState = 3; this.onclose?.({ code: 1006, reason: "" }) }
+    reply(message: object) { this.onmessage?.({ data: JSON.stringify(message) }) }
+}
+
+describe("a send waiting for the SDK's socket when its connection is discarded", () => {
+    function sdk() {
+        ManualSocket.all = []
+        const api = new ApiClient("http://localhost:1", undefined, ManualSocket as unknown as new (url: string) => WebSocket)
+        const proxy = new NeighbourhoodProxy(new NeighbourhoodClient("", undefined, api), "uuid", api)
+        const channel = createTelepresenceChannel(proxy, did("alice"), "d")
+        const socket = () => ManualSocket.all[ManualSocket.all.length - 1]
+        const frames = (type: string) => ManualSocket.all.flatMap((each) => each.sent).filter((sent) => sent.type === type)
+        return { api, channel, socket, frames }
+    }
+    const to = { agentId: `${did("bob")}#d` }
+
+    it("is dropped when it is a resend", async () => {
+        const { api, channel, socket, frames } = sdk()
+        const connection = new AbortController()
+        channel.publish({ kind: "description" }, to, { signal: connection.signal })
+        socket().open()
+        const [first] = frames("neighbourhood.sendBroadcast")
+        socket().reply({ id: first.id, error: { code: 500, message: "queue full" } })
+        await pass(0)
+        socket().drop()
+        // The resend comes due while there is no open socket, and waits for one.
+        await pass(300)
+
+        connection.abort()
+        await pass(1_000)
+        socket().open()
+        await pass(0)
+
+        expect(ManualSocket.all.length).toBeGreaterThan(1)
+        expect(frames("neighbourhood.sendBroadcast")).toHaveLength(1)
+        api.closeAll()
+    })
+
+    it("still goes out when it is the first send, as a reset's is", async () => {
+        const { api, channel, socket, frames } = sdk()
+        const connection = new AbortController()
+        channel.publish({ kind: "reset" }, to, { signal: connection.signal })
+        // As `rebuild` does: the connection goes at once.
+        connection.abort()
+        socket().open()
+        await pass(0)
+
+        expect(frames("neighbourhood.sendBroadcast")).toHaveLength(1)
+        expect(frames("request.cancel")).toEqual([])
+        api.closeAll()
     })
 })
 
