@@ -11,6 +11,8 @@ pub mod error;
 mod heap_limit_tests;
 #[cfg(test)]
 mod install_tests;
+#[cfg(test)]
+mod seed_language_language_tests;
 /// How long one request to the language language may take before an install
 /// gives up on it. Its store is consistent, so this bounds a request that
 /// hangs, not a wait for a value to appear.
@@ -32,12 +34,13 @@ mod signing_reach_tests;
 mod template_local_tests;
 pub mod wasm_delegate;
 
-pub use literal::{literal_decode, literal_encode};
+pub use literal::{literal_create_signed_expression, literal_decode, literal_encode};
 
 use deno_core::error::AnyError;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use crate::content_hash::{content_hash, legacy_content_hash, verify_content_address};
 use crate::events::Event;
 use crate::logging::span;
 use crate::pubsub::get_global_pubsub;
@@ -229,7 +232,33 @@ impl LanguageController {
                 address: format!("{:?}", bundle_path),
                 message: format!("Failed to read language bundle {:?}: {}", bundle_path, e),
             })?;
-        let language_address = self.calculate_language_hash(&bundle_source);
+        // The address of an installed language is the name of the directory
+        // its bundle sits in — the name it was saved under. Recomputing the
+        // content hash here would silently re-address a bundle saved under
+        // the legacy `Qmz` format to a `bafk` address nothing looks up.
+        let language_address = bundle_path
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| LanguageError::LoadError {
+                address: format!("{:?}", bundle_path),
+                message: format!(
+                    "language bundle {:?} does not sit under an address directory",
+                    bundle_path
+                ),
+            })?;
+
+        if !verify_content_address(&language_address, &bundle_source) {
+            return Err(LanguageError::LoadError {
+                address: language_address.clone(),
+                message: format!(
+                    "bundle {:?} does not hash to its address {}",
+                    bundle_path, language_address
+                ),
+            });
+        }
 
         info!("Language address: {}", language_address);
 
@@ -530,11 +559,6 @@ impl LanguageController {
         .await
     }
 
-    /// Calculate IPFS hash for a language bundle using the same algorithm as utils_extension::hash()
-    fn calculate_language_hash(&self, bundle_content: &str) -> String {
-        crate::content_hash::content_hash(bundle_content)
-    }
-
     /// Get language settings from storage
     fn get_settings(&self, language_address: &str) -> Result<JsonValue, LanguageError> {
         let settings_path = languages_directory()
@@ -596,14 +620,17 @@ impl LanguageController {
         Ok(())
     }
 
-    /// Save a language bundle to disk, returning (hash, bundle_path)
+    /// Save a language bundle to disk under `address` and return its bundle
+    /// path. The address is the directory name: the caller picks the
+    /// content-address format (a new publish uses [`content_hash`]; a fetched
+    /// bundle keeps the requested address it was verified against).
     pub fn save_language_bundle(
         &self,
+        address: &str,
         bundle: &str,
         meta: Option<&JsonValue>,
-    ) -> Result<(String, PathBuf), LanguageError> {
-        let hash = self.calculate_language_hash(bundle);
-        let language_dir = languages_directory().join(&hash);
+    ) -> Result<PathBuf, LanguageError> {
+        let language_dir = languages_directory().join(address);
         fs::create_dir_all(&language_dir)?;
 
         let bundle_path = language_dir.join("bundle.js");
@@ -615,7 +642,7 @@ impl LanguageController {
             fs::write(&meta_path, meta_content)?;
         }
 
-        Ok((hash, bundle_path))
+        Ok(bundle_path)
     }
 
     /// Ensure a language bundle is saved on disk (fetching from the language language if needed)
@@ -716,21 +743,24 @@ impl LanguageController {
             });
         }
 
-        let (hash, saved_bundle_path) = self.save_language_bundle(&bundle_source, meta)?;
-
-        if hash != address {
+        // The bundle's hash must be the requested address, whatever format
+        // the address uses (`Qmz` legacy or `bafk` CIDv1): verify before
+        // saving so a bad bundle never lands under a good name.
+        if !verify_content_address(address, &bundle_source) {
             error!(
-                "install_language_from_address: hash mismatch for {}! Computed: {}",
-                address, hash
+                "install_language_from_address: hash mismatch for {}",
+                address
             );
             return Err(LanguageError::LoadError {
                 address: address.to_string(),
                 message: format!(
-                    "Bundle hash mismatch: expected {} but got {}",
-                    address, hash
+                    "Bundle hash mismatch: the source does not hash to {}",
+                    address
                 ),
             });
         }
+
+        let saved_bundle_path = self.save_language_bundle(address, &bundle_source, meta)?;
 
         info!("Saved language bundle for: {}", address);
 
@@ -801,7 +831,11 @@ impl LanguageController {
         let language_language_bundle =
             RuntimeService::with_global_instance(|rs| rs.get_language_language_bundle());
 
-        let (hash, bundle_path) = self.save_language_bundle(&language_language_bundle, None)?;
+        // The embedded language-language bundle keeps its published
+        // `ad4m-legacy-hash-v0` address: that is the address the seed and the
+        // language-language's own store know it by.
+        let hash = legacy_content_hash(&language_language_bundle);
+        let bundle_path = self.save_language_bundle(&hash, &language_language_bundle, None)?;
         info!("Saved language-language bundle, hash={}, loading...", hash);
         self.load_language(bundle_path, true).await?;
 
@@ -996,22 +1030,21 @@ impl LanguageController {
 
         // A bundle whose hash is not its address must not be installed: a
         // neighbourhood published with it would name a link language that no
-        // executor can use.
+        // executor can use. `verify_content_address` accepts both address
+        // formats (`Qmz` legacy, `bafk` CIDv1).
         let verify = |source: &str| {
-            let hash = self.calculate_language_hash(source);
-            if hash == language {
+            if verify_content_address(language, source) {
                 return Ok(());
             }
             error!(
-                "install_language: hash mismatch for {} (computed {}), not installing",
-                language, hash
+                "install_language: hash mismatch for {}, not installing",
+                language
             );
             Err(anyhow::anyhow!(
-                "install_language: hash mismatch for {} (computed {}). \
+                "install_language: hash mismatch for {}. \
                  The language language returned source that does not match \
                  the requested content address; refusing to install.",
-                language,
-                hash
+                language
             ))
         };
 
@@ -1095,7 +1128,7 @@ impl LanguageController {
             }
         };
 
-        let (_saved_hash, saved_bundle_path) = self.save_language_bundle(&source, meta.as_ref())?;
+        let saved_bundle_path = self.save_language_bundle(language, &source, meta.as_ref())?;
         info!("install_language: saved language bundle for {}", language);
         Ok(saved_bundle_path)
     }
@@ -1720,9 +1753,10 @@ impl LanguageController {
             Some(serde_json::to_string(&JsonValue::Object(template_data)).unwrap_or_default());
         meta.template_source_language_address = Some(source_language_hash.to_string());
 
-        // Compute hash of the joined lines
+        // Address of the templated bundle, in the CIDv1 format new
+        // languages publish under.
         let language_data = source_lines.join("\n");
-        let language_hash = self.calculate_language_hash(&language_data);
+        let language_hash = content_hash(&language_data);
         meta.address = language_hash;
 
         Ok(LanguageLanguageInput {
@@ -1807,7 +1841,8 @@ impl LanguageController {
         }
 
         let bundle = source_lines.join("\n");
-        let (address, _path) = self.save_language_bundle(&bundle, None)?;
+        let address = content_hash(&bundle);
+        self.save_language_bundle(&address, &bundle, None)?;
         // The same template data gives the same address. `install_language` keeps a
         // runtime that is already loaded; `load_language` would tear it down.
         Self::install_language(address.clone())
@@ -2015,12 +2050,11 @@ impl LanguageController {
                 });
             }
 
-            let language_hash = self.calculate_language_hash(&language_source);
-
             let meta_address = language_meta_data
                 .get("address")
                 .and_then(|a| a.as_str())
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_string();
 
             if meta_address.is_empty() {
                 return Err(LanguageError::LoadError {
@@ -2032,7 +2066,10 @@ impl LanguageController {
                 });
             }
 
-            if language_hash != meta_address {
+            // The meta's address selects the format: a legacy `Qmz` language
+            // verifies against `ad4m-legacy-hash-v0`, a `bafk` one against
+            // the CIDv1 hash.
+            if !verify_content_address(&meta_address, &language_source) {
                 return Err(LanguageError::LoadError {
                     address: resolved_address,
                     message: "Calculated language hash did not match address in meta".to_string(),
@@ -2182,14 +2219,15 @@ impl LanguageController {
                 });
             }
 
-            let language_hash = self.calculate_language_hash(&language_source);
-
-            if templated_input.meta.address != language_hash {
+            // `templated_input.meta.address` is the CIDv1 address of the
+            // re-templated bundle; the fetched source must hash to it,
+            // whatever format `resolved_address` itself uses.
+            if !verify_content_address(&templated_input.meta.address, &language_source) {
                 return Err(LanguageError::LoadError {
-                    address: resolved_address,
+                    address: resolved_address.clone(),
                     message: format!(
-                        "Templating of original source language did not result in the same language hash. Expected: {}. Got: {}",
-                        language_hash, templated_input.meta.address
+                        "Templating of original source language did not result in the language at {}. Re-templated address: {}",
+                        resolved_address, templated_input.meta.address
                     ),
                 });
             }
@@ -2967,20 +3005,7 @@ impl LanguageController {
         // Handle literal language — create a signed expression envelope so
         // provenance (author, timestamp, proof) is embedded in the URL.
         if lang_address == "literal" {
-            let signed_expr = crate::agent::create_signed_expression(content, agent_context)
-                .map_err(|e| LanguageError::RuntimeError {
-                    address: "literal".to_string(),
-                    message: format!("Failed to create signed expression: {}", e),
-                })?;
-
-            let signed_expr_json = serde_json::to_value(&signed_expr).map_err(|e| {
-                LanguageError::SerializationError {
-                    message: format!("Failed to serialize signed expression: {}", e),
-                }
-            })?;
-
-            let expression_part = literal_encode(&signed_expr_json);
-            return Ok(format!("literal:{}", expression_part));
+            return literal_create_signed_expression(content, agent_context);
         }
 
         // Resolve aliases in both directions:
@@ -3635,7 +3660,7 @@ mod agent_language_profile_tests {
     use crate::identity::cache::tests::{accept_signed, in_memory, trusting, TestLog};
     use crate::identity::cache::KelCache;
     use ad4m_identity_core::build::{add_unsigned, cosign, Signer};
-    use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
+    use ad4m_identity_core::{DeviceKey, KeyLife};
     use ed25519_dalek::SigningKey;
 
     const VALID: (JsonValue, JsonValue) = (JsonValue::Bool(true), JsonValue::Bool(false));
@@ -3746,7 +3771,7 @@ mod agent_language_profile_tests {
         crate::identity::resolver::test_profiles::with_record(&profile, signer, 1, anchor)
     }
 
-    /// Adds a bot key (`read`, never expiring) to `log`, signed by its master; its secret.
+    /// Adds a bot key to `log`, signed by its master; its secret.
     fn add_bot(log: &mut TestLog, seed: u8) -> SigningKey {
         let bot = SigningKey::from_bytes(&[seed; 32]);
         let chain = log.chain();
@@ -3754,10 +3779,7 @@ mod agent_language_profile_tests {
             id: chain.state().next_device_id(),
             sign: bot.key(),
             enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 4_000_000_000,
-            }),
+            life: KeyLife::Bot,
         };
         let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
         cosign(&mut event, "m0", &log.master).unwrap();

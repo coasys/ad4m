@@ -83,16 +83,69 @@ def ring2_code():
             yield rel, "\n".join(census.code_part(line) for line in lines)
 
 
-PATH = re.compile(r"\b(prolog_service|scryer_prolog)::((?:\w+::)*(?:\w+|\{[^;]*?\}))", re.S)
+PATH_ROOT = re.compile(r"\b(prolog_service|scryer_prolog)::")
+
+
+def _read_path_expr(code, i):
+    """Path expression starting at `i`, through the matching `}` of a use group.
+
+    Flat paths (`engine_pool::Foo`, `Foo as Bar`) stop at the first character
+    that is not an ident or `::`, so an alias stays outside the tree. A `{...}`
+    group is read to its matching brace, including nested groups, and stops
+    before a `;` if the brace is missing.
+    """
+    start, depth, n = i, 0, len(code)
+    while i < n:
+        c = code[i]
+        if c == "{":
+            depth += 1
+            i += 1
+            continue
+        if c == "}":
+            if depth == 0:
+                break
+            depth -= 1
+            i += 1
+            if depth == 0 and not code.startswith("::", i):
+                break
+            continue
+        if depth > 0:
+            if c == ";":
+                break
+            i += 1
+            continue
+        if c == ":" and code.startswith("::", i):
+            i += 2
+            continue
+        if c.isalnum() or c == "_":
+            i += 1
+            continue
+        break
+    return code[start:i]
+
+
+def path_trees(code):
+    """`(root, tree)` for each `prolog_service::` or `scryer_prolog::` path.
+
+    `expand` turns `tree` into the paths the stub must have. A nested group
+    (`{engine_pool::{self}, PrologService}`) is one tree, not a cut at the
+    inner `}`.
+    """
+    found = []
+    for m in PATH_ROOT.finditer(code):
+        tree = _read_path_expr(code, m.end())
+        if tree:
+            found.append((m.group(1), tree))
+    return found
 
 
 def main():
     paths, calls = {}, {}
     methods = pub_items(NATIVE) - {"PrologService", "PrologMode", "PROLOG_MODE"}
     for rel, code in ring2_code():
-        for m in PATH.finditer(code):
-            for p in expand(m.group(2)):
-                paths.setdefault((m.group(1), p), set()).add(rel)
+        for root, tree in path_trees(code):
+            for p in expand(tree):
+                paths.setdefault((root, p), set()).add(rel)
         for name in methods:
             if re.search(r"\.\s*" + name + r"\s*\(", code):
                 calls.setdefault(name, set()).add(rel)

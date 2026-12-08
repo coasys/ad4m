@@ -16,7 +16,7 @@
 //! and a miss folds with the core's `fold_stored` (`db::load_chain_before`), no signature
 //! checked. The bound is in bytes, not events,
 //! because one event can cost the heap a hundred times another: an `incept` lists as many keys
-//! as its 64 kB body holds, and a `scope` may name its actions many times over.
+//! as its 64 kB body holds.
 //!
 //! [`Settings::held_log_bytes`]: crate::Settings::held_log_bytes
 //! [`Settings::log_fold_bytes`]: crate::Settings::log_fold_bytes
@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use ad4m_hash_chain::store::SqliteChainStore;
 use ad4m_hash_chain::{Hash, Head};
-use ad4m_identity_core::{BotScope, KelChain, KeyRecord, KeyState};
+use ad4m_identity_core::{KelChain, KeyRecord, KeyState};
 use rusqlite::Connection;
 
 use crate::db::{self, KEL};
@@ -89,7 +89,7 @@ pub struct FoldBytes {
     /// [`Settings::log_fold_bytes`]: crate::Settings::log_fold_bytes
     pub total: usize,
     /// `total` less the records of the keys revoked at the head: a device key's record with its
-    /// strings, bot scopes and map entry, a master's record with its strings once a `rotate`
+    /// strings and map entry, a master's record with its strings once a `rotate`
     /// replaced it (`KeyRecord::revoked` set, for masters and device keys alike). The masters'
     /// vector, the event hashes and the fixed part stay in it. The per-log budget bounds it at
     /// [`Settings::log_fold_bytes`], so revoking the keys a thief padded frees the budget.
@@ -100,7 +100,7 @@ pub struct FoldBytes {
 
 /// The heap a held fold of `chain` takes ([`FoldBytes::total`]) and the part of it that is not
 /// the records of revoked keys ([`FoldBytes::live`]): every key record (masters and device keys)
-/// with its strings and bot scopes, every event hash, and the fold's fixed part. Vectors of the
+/// with its strings, every event hash, and the fold's fixed part. Vectors of the
 /// state count their capacity; the hash list, whose capacity is private, counts twice its
 /// headers (a vector grown by doubling holds at most that). It reads the state once, as a fold
 /// or an append already has. `tests/held_memory.rs` checks the total against a counting
@@ -110,17 +110,9 @@ pub fn fold_bytes_of(chain: &KelChain) -> FoldBytes {
     fn bytes(s: &str) -> usize {
         s.len().next_multiple_of(16)
     }
-    fn scope(scope: &BotScope) -> usize {
-        scope.can.capacity() * size_of::<String>()
-            + scope.can.iter().map(|c| bytes(c)).sum::<usize>()
-    }
     /// A record's heap, its own slot not included.
     fn record(r: &KeyRecord) -> usize {
-        bytes(&r.id)
-            + bytes(&r.sign)
-            + r.enc.as_ref().map_or(0, |e| bytes(e))
-            + r.scopes.capacity() * size_of::<(u64, BotScope)>()
-            + r.scopes.iter().map(|(_, s)| scope(s)).sum::<usize>()
+        bytes(&r.id) + bytes(&r.sign) + r.enc.as_ref().map_or(0, |e| bytes(e))
     }
     let state = chain.state();
     // The heap of the records of revoked keys, counted in the total and left out of the live part.
@@ -164,10 +156,10 @@ pub fn fold_bytes_of(chain: &KelChain) -> FoldBytes {
 
 /// The state of a log before `seq`, rebuilt from `state`, the state of the same log at a later
 /// head (seq ≥ `seq`), with no replay: the masters and device keys added before `seq`, each with
-/// the revocations and bot scopes before `seq` only, and `next`, the next-key commitment the
+/// the revocations before `seq` only, and `next`, the next-key commitment the
 /// caller read from the event that added the last of those masters (a state keeps only its
 /// latest). A key log only adds: an event never removes a key, and every change it makes to a
-/// key is stamped with its seq (`added`, `revoked`, a scope's seq), so this is exactly the state
+/// key is stamped with its seq (`added`, `revoked`, `unlinked`), so this is exactly the state
 /// a fold of the events before `seq` gives (`tests/held.rs` checks it at every seq of a log of
 /// every op). Not ended: a log holds no event after its end, and the head is at `seq` or later.
 pub fn state_before(state: &KeyState, seq: u64, next: Option<Hash>) -> KeyState {
@@ -181,12 +173,7 @@ pub fn state_before(state: &KeyState, seq: u64, next: Option<Hash>) -> KeyState 
         revoked_since: r
             .revoked_since
             .filter(|_| r.revoked.is_some_and(|at| at < seq)),
-        scopes: r
-            .scopes
-            .iter()
-            .filter(|(at, _)| *at < seq)
-            .cloned()
-            .collect(),
+        bot: r.bot,
     };
     let keys: BTreeMap<_, _> = state
         .keys

@@ -385,9 +385,14 @@ function base64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/** `bytes`' sha512 in the SRI form (`sha512-<base64>`). */
+async function sha512Sri(bytes: Uint8Array): Promise<string> {
+  return `sha512-${base64(new Uint8Array(await crypto.subtle.digest('SHA-512', bytes)))}`;
+}
+
 /** Throws unless `bytes` hash to `expected` (`sha512-<base64>`, the SRI form). */
 async function verifyDigest(name: string, bytes: Uint8Array, expected: string, from: URL): Promise<void> {
-  const actual = `sha512-${base64(new Uint8Array(await crypto.subtle.digest('SHA-512', bytes)))}`;
+  const actual = await sha512Sri(bytes);
   if (actual !== expected) {
     throw new Error(`the web executor's ${name} from ${from} does not match this build's digest (expected ${expected}, got ${actual}); refusing to start it`);
   }
@@ -429,11 +434,12 @@ function logPhase(phase: string, startedAt: number, note = ''): void {
 // ── The verified-asset cache ─────────────────────────────────────────────
 // The executor's files in Cache Storage, one entry per file, keyed by the
 // sha512 digest it was verified against: a reload that asks for the same build
-// reads them here and skips the fetch, the untar and the verify. A digest-keyed
-// entry is trusted — only bytes that matched their digest are ever put under
-// that key — so a hit needs no re-check. No Cache API (insecure context), a
-// miss, or a read error falls back to the network path; a failed `put` only
-// loses the cache. `cache.keys()` is pruned to the wanted digest set so old
+// reads them here and skips the fetch and the untar. Only bytes that matched
+// their digest are ever put under that key, but a hit is still hashed again
+// (one sha512 per file): a corrupt or truncated entry is dropped and the boot
+// takes the network path, so the cache heals itself instead of failing every
+// reload. No Cache API (insecure context), a miss, a mismatch or a read error
+// falls back to the network path; a failed `put` only loses the cache. `cache.keys()` is pruned to the wanted digest set so old
 // builds do not pile up (~20 MB each).
 
 const ASSET_CACHE = 'ad4m-executor-assets';
@@ -451,7 +457,11 @@ async function openAssetCache(): Promise<Cache | null> {
   }
 }
 
-/** The `names` found in the cache under their digests — all of them, or null on any miss. */
+/**
+ * The `names` found in the cache under their digests, each re-hashed against its digest — all
+ * of them, or null on any miss. An entry whose bytes do not match is deleted and counts as a
+ * miss.
+ */
 async function readAssetCache(names: string[], digests: Record<string, string>): Promise<Map<string, Uint8Array> | null> {
   const cache = await openAssetCache();
   if (!cache) return null;
@@ -460,9 +470,16 @@ async function readAssetCache(names: string[], digests: Record<string, string>):
     for (const name of names) {
       const digest = digests[name];
       if (typeof digest !== 'string') return null;
-      const hit = await cache.match(assetCacheKey(name, digest));
+      const key = assetCacheKey(name, digest);
+      const hit = await cache.match(key);
       if (!hit) return null;
-      files.set(name, new Uint8Array(await hit.arrayBuffer()));
+      const bytes = new Uint8Array(await hit.arrayBuffer());
+      if (await sha512Sri(bytes) !== digest) {
+        console.warn(`[ad4m boot] cached ${name} does not match its digest: dropped, fetching again`);
+        await cache.delete(key).catch(() => false);
+        return null;
+      }
+      files.set(name, bytes);
     }
     return files;
   } catch {
@@ -548,7 +565,7 @@ type RemoteAssets = {
  * the digests, and handed over as blob: URLs (a Worker script cannot come from another origin,
  * and a file the Worker fetched itself would be unchecked). The default seed is fetched and
  * checked the same way; an explicit `seedUrl` is the app's own choice and is fetched as before.
- * The digest-keyed cache is read first: a hit skips the fetch and the verify.
+ * The digest-keyed cache is read first: a hit (each file re-hashed) skips the fetch.
  */
 async function remoteDir(base: URL, options: WebExecutorOptions, progress: (update: BrowserProgress) => void): Promise<RemoteAssets> {
   const digests = digestsFor(options, base);

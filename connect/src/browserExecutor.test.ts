@@ -821,9 +821,9 @@ describe('Run ADAM in this browser', () => {
     //
     // The files a remote source verified are kept in Cache Storage under their
     // sha512 digests (`writeAssetCache`, floated past the Worker start). A reload
-    // asking for the same digests is a hit: no fetch, no untar, no re-verify.
+    // asking for the same digests is a hit: no fetch, no untar; each hit is re-hashed.
 
-    it('a reload over the asset cache skips the fetch, the untar and the verify', async () => {
+    it('a reload over the asset cache skips the fetch and the untar', async () => {
       const { entries } = fakeCacheStorage();
       const first = new Ad4mConnect(packageOptions());
       await first.connectInBrowser();
@@ -843,6 +843,27 @@ describe('Run ADAM in this browser', () => {
       expect(await (await blobOf(String(opts.workerUrl))).text()).toBe('WORKER JS');
       expect((await blobOf(opts.assets['web_executor_bg.wasm'])).type).toBe('application/wasm');
       expect(opts.config).toMatchObject({ seed: SEED });
+    });
+
+    it('a corrupt cache hit is dropped and fetched again, never run', async () => {
+      const { entries, cache } = fakeCacheStorage();
+      await new Ad4mConnect(packageOptions()).connectInBrowser();
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(DIST).length));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Truncate the cached worker.js under its (still right) digest key.
+      const workerKey = [...entries.keys()].find((url) => url.includes('/worker.js?'))!;
+      entries.set(workerKey, new TextEncoder().encode('WORKER'));
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      await new Ad4mConnect(packageOptions()).connectInBrowser();
+      // The bad entry went, the package was fetched and verified again, the good bytes run.
+      expect(cache.delete).toHaveBeenCalledWith(expect.objectContaining({ url: workerKey }));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const [opts] = startTabExecutor.mock.calls[1] as any[];
+      expect(await (await blobOf(String(opts.workerUrl))).text()).toBe('WORKER JS');
+      // And the cache healed: the next reload is a hit again.
+      await vi.waitFor(() => expect(new TextDecoder().decode(entries.get(workerKey))).toBe('WORKER JS'));
     });
 
     it('reports the page boot phases, the cached path marked', async () => {
@@ -971,6 +992,23 @@ describe('Run ADAM in this browser', () => {
       await core.connectInBrowser();
       expect(core.browserAgent).toEqual({ initialized: true, did: 'did:key:z9' });
       expect(core.authState).toBe('locked');
+    });
+
+    it('a peek rejected by a leader change retries once and still answers the prompt', async () => {
+      // The first peek went to the relay and failed when this tab took the lock; the boot still
+      // queues `agent.status`, so only the retry can settle the start.
+      agent.status.mockReturnValue(new Promise(() => {}));
+      let peeks = 0;
+      tab.call.mockImplementation(async (name: string) => {
+        if (name !== 'agent.peek') return undefined;
+        if (++peeks === 1) throw new Error('this tab now leads the web executor');
+        return { initialized: true, did: 'did:key:z2' };
+      });
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      expect(peeks).toBe(2);
+      expect(core.authState).toBe('locked');
+      expect(core.browserAgent).toEqual({ initialized: true, did: 'did:key:z2' });
     });
 
     it('the real status still wins when the executor is already booted', async () => {

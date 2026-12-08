@@ -112,7 +112,7 @@ fn an_unlink_names_one_active_device_key() {
     let late = build::unlink(&log.chain, &master(0), &"d2".to_string()).unwrap();
     assert_eq!(refused(&log, &late), FoldError::RevokedKey("d2".into()));
     // A bot key is a key like the others.
-    let bot_id = log.add(bot(&["read"], 2_000_000_000));
+    let bot_id = log.add(KeyLife::Bot);
     log.unlink(&bot_id);
     assert!(log.chain.state().keys[&bot_id].unlinked.is_some());
 }
@@ -132,29 +132,30 @@ fn a_revoke_may_follow_an_unlink_once() {
 }
 
 #[test]
-fn a_rotate_may_revoke_an_unlinked_key() {
+fn a_rotate_unlinks_the_keys_it_drops_and_never_revokes_them() {
     let mut log = two_devices();
-    log.unlink("d1");
     log.rotate(&["d1"], false);
-    assert_eq!(log.chain.state().keys["d1"].revoked, Some(3));
+    let record = &log.chain.state().keys["d1"];
+    assert_eq!((record.unlinked, record.revoked), (Some(2), None));
+    // an explicit revoke may still follow
+    log.revoke(&["d1"]);
+    let record = &log.chain.state().keys["d1"];
+    assert_eq!((record.unlinked, record.revoked), (Some(2), Some(3)));
 }
 
 #[test]
-fn a_scope_of_an_unlinked_bot_is_refused() {
-    let mut log = Log::new();
-    let id = log.add(bot(&["read"], 2_000_000_000));
-    log.unlink(&id);
-    let scope = build::scope(
-        &log.chain,
-        &master(0),
-        &id,
-        &ad4m_identity_core::BotScope {
-            can: vec!["write".into()],
-            expires: 2_100_000_000,
-        },
-    )
-    .unwrap();
-    assert_eq!(refused(&log, &scope), FoldError::UnlinkedKey(id));
+fn a_rotate_refuses_a_key_already_unlinked_or_revoked() {
+    let mut log = two_devices();
+    log.unlink("d1");
+    log.revoke(&["d2"]);
+    let again = log.rotate_event(&["d1"], false);
+    assert_eq!(refused(&log, &again), FoldError::UnlinkedKey("d1".into()));
+    let again = log.rotate_event(&["d2"], false);
+    assert_eq!(refused(&log, &again), FoldError::RevokedKey("d2".into()));
+    // and the same key twice in one rotate
+    let log = two_devices();
+    let twice = log.rotate_event(&["d1", "d1"], false);
+    assert_eq!(refused(&log, &twice), FoldError::UnlinkedKey("d1".into()));
 }
 
 #[test]

@@ -20,8 +20,9 @@ JS calls and sends the core's `log` records to the console.
   `WorkerSocket.ts` (`WorkerHost`, and the WebSocket surface `ApiClient` uses: each socket is
   one connection), `worker.ts` (the Worker's side), `node.ts` + `node-worker.ts`
   (`worker_threads`), `browser.ts` + `browser-worker.ts` (a module Worker; `startTabExecutor` shares one Worker per
-  origin), `multitab.ts` (Web Locks leader election, liveness pings and lock-steal takeover
-  (`steal` and `signal` exclude each other — a steal is unabortable) of a frozen leader, and the
+  origin), `multitab.ts` (Web Locks leader election, liveness pings and tab-lock-steal takeover
+  (`steal` and `signal` exclude each other — a steal is unabortable) of a frozen leader — only
+  the tab lock is stolen; the Worker's storage lock never is (`browser-worker.ts`) — and the
   BroadcastChannel relay followers' sockets take; `tests/web-executor/multitab.test.mjs`), `protocol.ts`
   (the messages), `language-host.ts` (the page's languages behind the fixed export table;
   `serveCore` registers the host at boot, and the one test fixture only when the boot

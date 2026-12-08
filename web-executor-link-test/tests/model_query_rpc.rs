@@ -1,10 +1,12 @@
 //! `perspective.modelQuery` on the web executor through `boot`/`dispatch`, as
 //! We's record reads issue them: a registered shape, matching links, and the
 //! query must return the instance (a browser-only run of
-//! perspectives/model_query over the same SparqlStore). The instance links go
-//! in already signed, through `perspective.addLinkExpression` — the path a
-//! neighbourhood sync takes — so the test stands for a peer's data: its links
-//! must count (`valid`), not wait on a key log the web executor does not hold.
+//! perspectives/model_query over the same SparqlStore). An instance this
+//! executor writes (`perspective.addLink`) counts and is found. One whose links
+//! arrive already signed (`perspective.addLinkExpression`, the path a
+//! neighbourhood sync takes) is `cantCheck` (the tab cannot fetch signer logs),
+//! and the model read sees it too under the interim counting policy
+//! (`LinkVerdict::counts`, #2132).
 #![cfg(target_arch = "wasm32")]
 
 use rust_executor::agent::{create_signed_expression_anchored, AgentContext};
@@ -57,17 +59,28 @@ async fn model_query_finds_registered_instances() {
     let listed = call("perspective.shapes", json!({ "uuid": uuid })).await;
     assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
 
+    // Written by this executor: signed in the write call, so they count.
+    for (predicate, target) in [
+        ("we://flag", "we://text_block"),
+        ("we://text", "literal:string:hello"),
+    ] {
+        call(
+            "perspective.addLink",
+            json!({ "uuid": uuid, "link": { "source": "ad4m://obj/m1", "predicate": predicate, "target": target } }),
+        )
+        .await;
+    }
     // Signed and handed in, as a synced link arrives: checked as a peer's.
     for link in [
         Link {
-            source: "ad4m://obj/m1".into(),
+            source: "ad4m://obj/m2".into(),
             predicate: Some("we://flag".into()),
             target: "we://text_block".into(),
         },
         Link {
-            source: "ad4m://obj/m1".into(),
+            source: "ad4m://obj/m2".into(),
             predicate: Some("we://text".into()),
-            target: "literal:string:hello".into(),
+            target: "literal:string:synced".into(),
         },
     ] {
         let signed = create_signed_expression_anchored(link, &AgentContext::main_agent(), None)
@@ -79,15 +92,19 @@ async fn model_query_finds_registered_instances() {
         .await;
     }
 
-    // The link is in the store — both raw paths agree.
-    let links = call(
-        "perspective.queryLinks",
-        json!({ "uuid": uuid, "source": "ad4m://obj/m1" }),
-    )
-    .await;
-    assert_eq!(links.as_array().map(Vec::len), Some(2), "{links}");
+    // Both are in the store — the raw path sees them.
+    for source in ["ad4m://obj/m1", "ad4m://obj/m2"] {
+        let links = call(
+            "perspective.queryLinks",
+            json!({ "uuid": uuid, "source": source }),
+        )
+        .await;
+        assert_eq!(links.as_array().map(Vec::len), Some(2), "{source}: {links}");
+    }
 
-    // The model read must see it.
+    // The model read sees both: the web executor counts every shown verdict (interim
+    // policy, `LinkVerdict::counts`), so the synced instance (m2, a peer's signed link the
+    // tab cannot check) hydrates too; its stored verdict keeps it marked "unverified".
     let found = call(
         "perspective.modelQuery",
         json!({ "uuid": uuid, "class_name": "we://TextBlock", "query_json": "{\"deepQuery\":true}" }),
@@ -95,9 +112,10 @@ async fn model_query_finds_registered_instances() {
     .await;
     let found: Value =
         serde_json::from_str(found.as_str().expect("modelQuery answers a string")).expect("parses");
-    assert_eq!(
-        found["instances"].as_array().map(Vec::len),
-        Some(1),
-        "{found}"
+    let instances = found["instances"].as_array().cloned().unwrap_or_default();
+    assert_eq!(instances.len(), 2, "{found}");
+    assert!(
+        found.to_string().contains("ad4m://obj/m1") && found.to_string().contains("ad4m://obj/m2"),
+        "the own and the synced instance both count: {found}"
     );
 }
