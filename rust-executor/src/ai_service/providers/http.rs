@@ -31,12 +31,13 @@ pub(crate) const CHAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 ///
 /// The timeout is a parameter rather than something a caller may add, because
 /// reqwest's default is none at all.
-pub(crate) fn credentialed_http(timeout: Duration) -> reqwest::ClientBuilder {
+pub fn credentialed_http(timeout: Duration) -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder();
-    // wasm32: reqwest's fetch backend exposes no redirect control — a credentialed request
-    // follows the fetch default (a redirect keeps its headers, cross-origin included).
-    // `is_transport_safe` still keeps keys off plain HTTP; the redirect refusal has no
-    // wasm equivalent.
+    // wasm32: reqwest's fetch backend exposes no redirect control, so `redirect_guard`
+    // wraps the page's `fetch` and makes every request that carries a credential header
+    // `redirect: 'error'`: a redirect rejects the send instead of forwarding the key.
+    #[cfg(target_arch = "wasm32")]
+    redirect_guard::install();
     #[cfg(not(target_arch = "wasm32"))]
     let builder = builder
         .redirect(reqwest::redirect::Policy::none())
@@ -46,6 +47,81 @@ pub(crate) fn credentialed_http(timeout: Duration) -> reqwest::ClientBuilder {
     #[cfg(target_arch = "wasm32")]
     let _ = timeout;
     builder
+}
+
+/// wasm32's redirect refusal for credentialed requests.
+///
+/// reqwest's fetch backend builds a `Request` with fetch's default `redirect: 'follow'`
+/// and gives the caller no way to change it. The send reaches the realm's global `fetch`,
+/// so [`install`](redirect_guard::install) wraps that once: a `Request` carrying
+/// `x-api-key` or `Authorization` is rebuilt with `redirect: 'error'` before it is sent,
+/// and the browser rejects the fetch on a 3xx instead of re-sending the headers.
+#[cfg(target_arch = "wasm32")]
+pub mod redirect_guard {
+    use js_sys::{Array, Function, Object, Reflect};
+    use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+
+    thread_local! {
+        static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Whether `input` is a `Request` with a credential header.
+    fn carries_credential(input: &JsValue) -> bool {
+        let Ok(headers) = Reflect::get(input, &"headers".into()) else {
+            return false;
+        };
+        let Ok(get) = Reflect::get(&headers, &"get".into()) else {
+            return false;
+        };
+        let Some(get) = get.dyn_ref::<Function>() else {
+            return false;
+        };
+        ["x-api-key", "authorization"].iter().any(|name| {
+            get.call1(&headers, &(*name).into())
+                .is_ok_and(|value| !value.is_null() && !value.is_undefined())
+        })
+    }
+
+    /// `input` with `redirect: 'error'`, when it carries a credential.
+    fn guarded(input: &JsValue) -> Option<JsValue> {
+        if !carries_credential(input) {
+            return None;
+        }
+        let global = js_sys::global();
+        let request = Reflect::get(&global, &"Request".into()).ok()?;
+        let init = Object::new();
+        Reflect::set(&init, &"redirect".into(), &"error".into()).ok()?;
+        let args = Array::of2(input, &init);
+        Reflect::construct(request.dyn_ref::<Function>()?, &args).ok()
+    }
+
+    /// Wrap the global `fetch` once per thread.
+    pub fn install() {
+        if INSTALLED.with(|installed| installed.replace(true)) {
+            return;
+        }
+        let global = js_sys::global();
+        let Ok(original) = Reflect::get(&global, &"fetch".into()) else {
+            return;
+        };
+        let Ok(original) = original.dyn_into::<Function>() else {
+            return;
+        };
+        let wrapper = Closure::<dyn FnMut(JsValue, JsValue) -> JsValue>::new({
+            let global = global.clone();
+            move |input: JsValue, init: JsValue| {
+                let input = guarded(&input).unwrap_or(input);
+                let args = if init.is_undefined() {
+                    Array::of1(&input)
+                } else {
+                    Array::of2(&input, &init)
+                };
+                original.apply(&global, &args).unwrap_or_else(|e| e)
+            }
+        });
+        let _ = Reflect::set(&global, &"fetch".into(), wrapper.as_ref());
+        wrapper.forget();
+    }
 }
 
 /// `request.send()`, giving up after `timeout` where reqwest cannot.
