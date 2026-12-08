@@ -15,7 +15,7 @@ use ad4m_identity_core::record::{
 use ad4m_identity_core::requests::{
     verify_posted, BoxedRequest, MAX_OPEN_REQUESTS, MAX_OPEN_REQUESTS_PER_KEY, REQUEST_TTL_S,
 };
-use ad4m_identity_core::{x25519_multikey_of, BotScope, X25519Secret};
+use ad4m_identity_core::{x25519_multikey_of, X25519Secret};
 use axum::http::StatusCode;
 use base64::Engine as _;
 use ed25519_dalek::SigningKey;
@@ -89,19 +89,12 @@ fn assert_nonce_seen(reply: &Reply) {
     );
 }
 
-fn bot_scope() -> BotScope {
-    BotScope {
-        can: vec!["read".into()],
-        expires: T0 + 86_400,
-    }
-}
-
 /// A store with room in the identity bucket, alice published with `d1`, and `d2` linked.
 async fn alice_with_phone(t: &TestStore) -> (Person, Device) {
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    let id = t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    let id = t.link(&mut alice, &phone, OfferKind::Device).await;
     assert_eq!(id, "d2");
     (alice, phone)
 }
@@ -159,7 +152,7 @@ async fn the_master_writes_a_joined_inbox_and_only_its_device_reads_and_acknowle
 
     // No other key reads or acknowledges it, the master included.
     let phone = Device::new("alice phone");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
     let master = alice.current_master();
     for signer in [("d2", &phone.key), ("m0", &master)] {
         assert_eq!(
@@ -344,9 +337,7 @@ async fn a_joined_write_needs_the_current_master_and_a_valid_device_key_without_
 
     // To a bot key, an unknown key or a revoked key: 404.
     let bot = Device::new("alice bot");
-    let bot_id = t
-        .link(&mut alice, &bot, OfferKind::Bot, Some(bot_scope()))
-        .await;
+    let bot_id = t.link(&mut alice, &bot, OfferKind::Bot).await;
     for key in [bot_id.as_str(), "d9", "m0"] {
         assert_eq!(
             master_put_joined(&t, &alice, key, &sealed).await.status,
@@ -556,12 +547,7 @@ async fn bound_offer(
     person: &mut Person,
     device: &Device,
 ) -> (ad4m_identity_core::link::SignedOffer, [u8; 32]) {
-    let (offer, s) = person.offer(
-        OfferKind::Device,
-        Some(device.sign_key()),
-        None,
-        t.now() + 300,
-    );
+    let (offer, s) = person.offer(OfferKind::Device, Some(device.sign_key()), t.now() + 300);
     let reply = t.open_offer(&offer).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     (offer, s)
@@ -773,7 +759,7 @@ async fn a_pre_join_write_needs_the_open_bound_offer_and_the_master_that_opened_
     let write = json!({"sealed": sealed, "bind": bind(&alice, &offer_id, &desk)});
     refused(put_pre(&t, &alice, &address, &write, ("d2", &phone.key)).await);
     // An unbound offer.
-    let (unbound, _) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (unbound, _) = alice.offer(OfferKind::Device, None, t.now() + 300);
     assert_eq!(t.open_offer(&unbound).await.status, StatusCode::CREATED);
     let write_unbound =
         json!({"sealed": sealed, "bind": bind(&alice, &unbound.offer.offer_id, &desk)});
@@ -1420,8 +1406,8 @@ async fn the_recovery_key_needs_the_current_masters_attestation() {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
     assert_eq!(reply.body["error"], "recovery-key");
 
-    // After a rotation m0's attestation no longer counts: a write carrying it is refused, a
-    // device write drops the key, and the new master attests it again.
+    // After a rotation m0's attestation no longer counts: a device write carrying it is
+    // refused, and so is one dropping the key; the new master attests it again.
     let rotate = alice.rotate(&[]);
     let reply = t.append_push(&mut alice, rotate).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
@@ -1437,15 +1423,66 @@ async fn the_recovery_key_needs_the_current_masters_attestation() {
     assert_eq!(reply.body["error"], "attestation");
     let dropped = alice.sealed_record_by(4, None, &phone.key);
     let reply = signed_body(&t, &alice, "PUT", &path, &put(&dropped), d1).await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "recovery-key");
     assert_eq!(alice.master_id(), "m1");
-    let v5 = alice.sealed_record_by(
-        5,
+    let v4 = alice.sealed_record_by(
+        4,
         Some(alice.attest_recovery(key_b)),
         &alice.current_master(),
     );
-    assert_eq!(v5.recovery_attestation.as_ref().unwrap().key_id, "m1");
-    let reply = signed_body(&t, &alice, "PUT", &path, &put(&v5), d1).await;
+    assert_eq!(v4.recovery_attestation.as_ref().unwrap().key_id, "m1");
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&v4), d1).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}
+
+/// After a rotation the old master's attestation no longer counts and the new master has not
+/// attested the recovery key yet. A device write that leaves the key out would take the words'
+/// way into the record, so the store refuses it: only a master-signed write follows.
+#[tokio::test]
+async fn a_device_does_not_drop_a_recovery_key_that_waits_for_the_new_master() {
+    let t = TestStore::with_identity_burst(100);
+    let (mut alice, _phone) = alice_with_phone(&t).await;
+    let path = format!("/v1/private/{}", alice.scid());
+    let d1_key = alice.device_key(1);
+    let d1 = ("d1", &d1_key);
+    let key = x25519_multikey_of(&X25519Secret::from([5u8; 32]));
+    let v1 = alice.sealed_record_by(
+        1,
+        Some(alice.attest_recovery(key.clone())),
+        &alice.current_master(),
+    );
+    let v1 = serde_json::to_value(v1).unwrap();
+    let reply = signed_body(&t, &alice, "PUT", &path, &v1, d1).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let rotate = alice.rotate(&[]);
+    let reply = t.append_push(&mut alice, rotate).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    let dropped = serde_json::to_value(alice.sealed_record(2, None)).unwrap();
+    let reply = signed_body(&t, &alice, "PUT", &path, &dropped, d1).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "recovery-key");
+    assert_eq!(
+        signed(&t, &alice, "GET", &path, d1).await.body["record"],
+        v1
+    );
+
+    // The new master attests the key again, and from then a device write carries it.
+    let again = alice.sealed_record_by(
+        2,
+        Some(alice.attest_recovery(key.clone())),
+        &alice.current_master(),
+    );
+    let reply = signed_body(
+        &t,
+        &alice,
+        "PUT",
+        &path,
+        &serde_json::to_value(again).unwrap(),
+        d1,
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
 }
 
@@ -1459,7 +1496,7 @@ async fn a_record_not_wrapped_to_exactly_the_logs_readers_or_by_a_bot_is_refused
     // Sealed before d2 joined: d2 has no wrap.
     let early = serde_json::to_value(alice.sealed_record(1, None)).unwrap();
     let phone = Device::new("alice phone");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
     let reply = signed_body(&t, &alice, "PUT", &path, &early, d1).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(reply.body["error"], "wrapped");
@@ -1474,9 +1511,7 @@ async fn a_record_not_wrapped_to_exactly_the_logs_readers_or_by_a_bot_is_refused
     );
     // A bot key neither writes nor reads it.
     let bot = Device::new("alice bot");
-    let bot_id = t
-        .link(&mut alice, &bot, OfferKind::Bot, Some(bot_scope()))
-        .await;
+    let bot_id = t.link(&mut alice, &bot, OfferKind::Bot).await;
     let good = serde_json::to_value(alice.sealed_record(1, None)).unwrap();
     assert_eq!(
         good["wrapped"].as_object().unwrap().len(),
@@ -1599,9 +1634,7 @@ async fn requests_need_a_device_key_seven_days_at_most_and_room_in_the_box() {
     .await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
     let bot = Device::new("alice bot");
-    let bot_id = t
-        .link(&mut alice, &bot, OfferKind::Bot, Some(bot_scope()))
-        .await;
+    let bot_id = t.link(&mut alice, &bot, OfferKind::Bot).await;
     let reply = signed_body(&t, &alice, "POST", &path, &send, (&bot_id, &bot.key)).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
 
@@ -1635,7 +1668,7 @@ async fn requests_need_a_device_key_seven_days_at_most_and_room_in_the_box() {
     let mut others = Vec::new();
     for i in 0..4 {
         let device = Device::new(&format!("alice device {i}"));
-        let id = t.link(&mut alice, &device, OfferKind::Device, None).await;
+        let id = t.link(&mut alice, &device, OfferKind::Device).await;
         others.push((id, device));
     }
     let (first_id, first) = &others[0];
@@ -1808,7 +1841,7 @@ async fn one_key_that_uses_up_its_share_leaves_the_others_their_writes() {
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
     // The link spent the master's tokens: let both buckets fill again.
     let start = T0 + 3600;
     t.set_now(start);
@@ -1992,7 +2025,7 @@ async fn an_inbox_message_lives_the_ttl_its_writer_set_up_to_30_days() {
 
     // A pre-join message lives no longer than its offer, and shorter when the writer says so.
     let phone = Device::new("alice phone");
-    let (offer, _) = alice.offer(OfferKind::Device, Some(phone.sign_key()), None, T0 + 300);
+    let (offer, _) = alice.offer(OfferKind::Device, Some(phone.sign_key()), T0 + 300);
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
     let path = format!("/v1/inbox/pre/{}", phone.pre_address());
     let bind = json!({"scid": alice.scid(), "offerId": offer.offer.offer_id,
