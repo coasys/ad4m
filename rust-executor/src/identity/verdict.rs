@@ -50,8 +50,6 @@ pub enum InvalidReason {
     Revoked,
     /// The key was unlinked at or before the anchor.
     Unlinked,
-    /// A bot key's scope is past its `expires` by the executor's clock.
-    Expired,
 }
 
 impl InvalidReason {
@@ -63,7 +61,6 @@ impl InvalidReason {
             InvalidReason::NotYetValid => "notYetValid",
             InvalidReason::Revoked => "revoked",
             InvalidReason::Unlinked => "unlinked",
-            InvalidReason::Expired => "expired",
         }
     }
 
@@ -75,7 +72,6 @@ impl InvalidReason {
             InvalidReason::NotYetValid,
             InvalidReason::Revoked,
             InvalidReason::Unlinked,
-            InvalidReason::Expired,
         ]
         .into_iter()
         .find(|r| r.name() == name)
@@ -152,8 +148,6 @@ pub struct LinkFacts<'a> {
     /// for a proof with no receipt (a link stored before receipts). Read only against a
     /// revoke's `since`.
     pub received_at: Option<u64>,
-    /// The executor's clock (unix seconds), for bot scopes only.
-    pub now: u64,
 }
 
 /// The verdict of a link.
@@ -165,8 +159,7 @@ pub struct LinkFacts<'a> {
 /// 4. With an anchor: no log lists the signer, `Invalid(NotListed)`; nothing known, or the
 ///    anchor past the trusted seq, `CantCheck`; a master key, `Invalid(MasterKey)`; the key not
 ///    added yet at the anchor, `Invalid(NotYetValid)`; revoked at or before it,
-///    `Invalid(Revoked)`; unlinked at or before it, `Invalid(Unlinked)`; past an expiry,
-///    `Invalid(Expired)`.
+///    `Invalid(Revoked)`; unlinked at or before it, `Invalid(Unlinked)`.
 /// 5. Revoked after the anchor (at or below the trusted seq): `Valid` only when the link is
 ///    known to have entered the space's history before the revocation did
 ///    (`entered_after_revoke == Some(false)` — the store counted it before the revocation
@@ -217,9 +210,6 @@ pub fn judge(facts: &LinkFacts) -> LinkVerdict {
     if record.unlinked.is_some_and(|u| u <= trusted && u <= at) {
         return Invalid(InvalidReason::Unlinked);
     }
-    if !state.key_valid_at_time(id, at, facts.now) {
-        return Invalid(InvalidReason::Expired);
-    }
     if revoked.is_some() {
         // A revoke with a `since` flags what this executor first received at or after it,
         // even a link it counted before.
@@ -246,7 +236,7 @@ pub fn judge(facts: &LinkFacts) -> LinkVerdict {
 /// `Flagged`, which the log decides.
 ///
 /// No other stored verdict needs this: `Invalid` and `Flagged` are computed again from the log,
-/// the signature and the clock alone, never from the stored verdict, so a link that passes
+/// and the signature alone, never from the stored verdict, so a link that passes
 /// through `CantCheck` comes back to them on the re-check that runs once the log is known.
 pub fn replaces(stored: Option<&LinkVerdict>, new: &LinkVerdict) -> bool {
     !matches!(
@@ -262,7 +252,6 @@ pub enum KeyVerdict {
     Valid,
     Revoked,
     Unlinked,
-    Expired,
     NotInLog,
 }
 
@@ -275,8 +264,8 @@ pub struct VerdictChange {
 }
 
 /// The verdict of `key` (a signing multikey, device or master) at the trusted seq `trusted` of
-/// the log `state`, by the clock `now`.
-pub fn key_verdict(state: &KeyState, trusted: u64, key: &str, now: u64) -> KeyVerdict {
+/// the log `state`.
+pub fn key_verdict(state: &KeyState, trusted: u64, key: &str) -> KeyVerdict {
     let Some(record) = state.record(key).filter(|r| r.added <= trusted) else {
         return KeyVerdict::NotInLog;
     };
@@ -286,20 +275,13 @@ pub fn key_verdict(state: &KeyState, trusted: u64, key: &str, now: u64) -> KeyVe
     if record.unlinked.is_some_and(|u| u <= trusted) {
         return KeyVerdict::Unlinked;
     }
-    if state.key_valid_at_time(&record.id, trusted, now) {
-        KeyVerdict::Valid
-    } else {
-        KeyVerdict::Expired
-    }
+    KeyVerdict::Valid
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::identity::cache::tests::TestLog;
-    use ad4m_identity_core::{BotScope, KeyRecord};
-
-    const NOW: u64 = 1_000;
 
     fn facts<'a>(log: SignerLog<'a>, signer: &'a str, anchor: Option<u64>) -> LinkFacts<'a> {
         LinkFacts {
@@ -309,7 +291,6 @@ mod tests {
             log,
             entered_after_revoke: None,
             received_at: None,
-            now: NOW,
         }
     }
 
@@ -480,6 +461,172 @@ mod tests {
         assert_eq!(judge(&facts(early, &device, Some(1))), LinkVerdict::Valid);
     }
 
+    /// A rotation salt: base58btc of 16 zero bytes.
+    const SALT: &str = "1111111111111111";
+
+    /// A log (m0, d1 at seq 0) whose next master is the returned key; the chain is folded from
+    /// real events, not set by hand.
+    fn rotatable() -> (Vec<ad4m_identity_core::Event>, ed25519_dalek::SigningKey) {
+        use ad4m_identity_core::build::{cosign, incept_human, Signer};
+        use ad4m_identity_core::{commitment, encode_x25519_multikey, DeviceKey, KeyLife};
+        let m0 = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
+        let m1 = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let d1 = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        let mut incept = incept_human(
+            &m0,
+            commitment(&m1.key(), SALT),
+            vec![DeviceKey {
+                id: "d1".into(),
+                sign: d1.key(),
+                enc: encode_x25519_multikey(&[4; 32]),
+                life: KeyLife::Standing,
+            }],
+        )
+        .expect("incept");
+        cosign(&mut incept, "d1", &d1).expect("cosign");
+        (vec![incept], m1)
+    }
+
+    #[test]
+    fn a_key_a_rotation_drops_is_unlinked_so_links_before_it_stay_valid() {
+        use ad4m_identity_core::build::{rotate, Signer};
+        use ad4m_identity_core::commitment;
+        let (mut events, m1) = rotatable();
+        let m2 = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let chain = ad4m_identity_core::fold(&events).expect("fold");
+        let event = rotate(
+            &chain,
+            &m1,
+            SALT,
+            Some(commitment(&m2.key(), SALT)),
+            &["d1".to_string()],
+        )
+        .expect("rotate");
+        events.push(event);
+        let chain = ad4m_identity_core::fold(&events).expect("fold");
+        let state = chain.state();
+        let device = state.keys["d1"].sign.clone();
+        assert_eq!(
+            (state.keys["d1"].unlinked, state.keys["d1"].revoked),
+            (Some(1), None)
+        );
+        let listed = SignerLog::Listed { state, trusted: 1 };
+        // anchored before the rotate: valid; at or after it: invalid, as an unlinked key's
+        assert_eq!(judge(&facts(listed, &device, Some(0))), LinkVerdict::Valid);
+        assert_eq!(
+            judge(&facts(listed, &device, Some(1))),
+            LinkVerdict::Invalid(InvalidReason::Unlinked)
+        );
+        // a link counted before is not flagged, however late this executor received it
+        let mut late = facts(listed, &device, Some(0));
+        late.received_at = Some(u64::MAX);
+        late.entered_after_revoke = Some(true);
+        assert_eq!(judge(&late), LinkVerdict::Valid);
+        assert_eq!(key_verdict(state, 1, &device), KeyVerdict::Unlinked);
+    }
+
+    #[test]
+    fn a_revoke_then_a_rotation_leaves_the_keys_revoked_with_their_since() {
+        use ad4m_identity_core::build::{revoke, rotate, Signer};
+        use ad4m_identity_core::commitment;
+        let (mut events, m1) = rotatable();
+        let m0 = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
+        let m2 = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let chain = ad4m_identity_core::fold(&events).expect("fold");
+        events.push(revoke(&chain, &m0, &["d1".to_string()], Some(5_000)).expect("revoke"));
+        let chain = ad4m_identity_core::fold(&events).expect("fold");
+        // the rotation names no key: the revoked one is not unlinked over its revoke
+        events.push(
+            rotate(&chain, &m1, SALT, Some(commitment(&m2.key(), SALT)), &[]).expect("rotate"),
+        );
+        let chain = ad4m_identity_core::fold(&events).expect("fold");
+        let state = chain.state();
+        let device = state.keys["d1"].sign.clone();
+        let record = &state.keys["d1"];
+        assert_eq!(
+            (record.revoked, record.revoked_since, record.unlinked),
+            (Some(1), Some(5_000), None)
+        );
+        let listed = SignerLog::Listed { state, trusted: 2 };
+        // anchored at or after the revoke: invalid; before it, flagged unless it entered
+        // before the revoke and was received before `since`
+        assert_eq!(
+            judge(&facts(listed, &device, Some(1))),
+            LinkVerdict::Invalid(InvalidReason::Revoked)
+        );
+        let mut early = facts(listed, &device, Some(0));
+        early.entered_after_revoke = Some(false);
+        early.received_at = Some(4_999);
+        assert_eq!(judge(&early), LinkVerdict::Valid);
+        early.received_at = Some(5_000);
+        assert_eq!(judge(&early), LinkVerdict::Flagged);
+        assert_eq!(key_verdict(state, 2, &device), KeyVerdict::Revoked);
+    }
+
+    /// A restore locks out a lost device: the rotation names no key and the explicit revoke
+    /// follows, signed by the new master, with the person's `since`. A thief holding the lost
+    /// device signs a new link with an old anchor (or none): received after the restore, it is
+    /// flagged or invalid, never valid. Under an unlink alone the same link counts as valid.
+    #[test]
+    fn a_restore_revokes_the_lost_device_so_a_new_link_with_an_old_anchor_is_not_valid() {
+        use ad4m_identity_core::build::{revoke, rotate, Signer};
+        use ad4m_identity_core::commitment;
+        let (events, m1) = rotatable();
+        let m2 = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let next = Some(commitment(&m2.key(), SALT));
+        let chain = ad4m_identity_core::fold(&events).expect("fold");
+
+        // The old lock-out: the rotation unlinks d1. A link anchored below the unlink stays
+        // valid whenever it arrives, and so does one with no anchor.
+        let mut unlinked = events.clone();
+        unlinked
+            .push(rotate(&chain, &m1, SALT, next.clone(), &["d1".to_string()]).expect("rotate"));
+        let folded = ad4m_identity_core::fold(&unlinked).expect("fold");
+        let device = folded.state().keys["d1"].sign.clone();
+        let listed = SignerLog::Listed {
+            state: folded.state(),
+            trusted: 1,
+        };
+        for anchor in [Some(0), None] {
+            let mut f = facts(listed, &device, anchor);
+            f.received_at = Some(9_000);
+            assert_eq!(judge(&f), LinkVerdict::Valid, "unlink alone, {anchor:?}");
+        }
+
+        // The restore: rotate (no key), then revoke signed by m1 with `since`.
+        let mut restored = events.clone();
+        restored.push(rotate(&chain, &m1, SALT, next, &[]).expect("rotate"));
+        let chain = ad4m_identity_core::fold(&restored).expect("fold");
+        restored.push(revoke(&chain, &m1, &["d1".to_string()], Some(5_000)).expect("revoke"));
+        let folded = ad4m_identity_core::fold(&restored).expect("fold");
+        let state = folded.state();
+        let record = &state.keys["d1"];
+        assert_eq!(
+            (record.revoked, record.revoked_since, record.unlinked),
+            (Some(2), Some(5_000), None)
+        );
+        let listed = SignerLog::Listed { state, trusted: 2 };
+        for anchor in [Some(0), Some(1), None] {
+            // received after the restore, order unknown or after the revoke
+            for entered in [None, Some(true)] {
+                let mut f = facts(listed, &device, anchor);
+                f.received_at = Some(9_000);
+                f.entered_after_revoke = entered;
+                assert_eq!(judge(&f), LinkVerdict::Flagged, "{anchor:?} {entered:?}");
+            }
+            // even one this store counted before the revoke: received at or after `since`
+            let mut f = facts(listed, &device, anchor);
+            f.received_at = Some(9_000);
+            f.entered_after_revoke = Some(false);
+            assert_eq!(judge(&f), LinkVerdict::Flagged, "{anchor:?} counted");
+        }
+        // anchored at or after the revoke: invalid
+        let mut f = facts(listed, &device, Some(2));
+        f.received_at = Some(9_000);
+        assert_eq!(judge(&f), LinkVerdict::Invalid(InvalidReason::Revoked));
+        assert_eq!(key_verdict(state, 2, &device), KeyVerdict::Revoked);
+    }
+
     #[test]
     fn a_revoke_with_a_since_flags_a_link_first_received_at_or_after_it() {
         let (mut state, device, _) = log_with(Some(1));
@@ -552,27 +699,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_bot_key_counts_within_its_scope() {
-        let (mut state, device, _) = log_with(None);
-        let d1: &mut KeyRecord = state.keys.get_mut("d1").expect("d1");
-        d1.scopes = vec![(
-            0,
-            BotScope {
-                can: vec!["write".into()],
-                expires: NOW + 1,
-            },
-        )];
-        let listed = SignerLog::Listed {
-            state: &state,
-            trusted: 0,
-        };
-        assert_eq!(judge(&facts(listed, &device, Some(0))), LinkVerdict::Valid);
-        let mut late = facts(listed, &device, Some(0));
-        late.now = NOW + 1;
-        assert_eq!(judge(&late), LinkVerdict::Invalid(InvalidReason::Expired));
-    }
-
     /// A key that a log listed after it signed (a guest key claimed as `d1`): judged as
     /// anchored at the seq that added it.
     #[test]
@@ -605,7 +731,7 @@ mod tests {
             LinkVerdict::Invalid(InvalidReason::MasterKey),
             LinkVerdict::Invalid(InvalidReason::NotYetValid),
             LinkVerdict::Invalid(InvalidReason::Revoked),
-            LinkVerdict::Invalid(InvalidReason::Expired),
+            LinkVerdict::Invalid(InvalidReason::Unlinked),
         ];
         for v in all {
             assert_eq!(LinkVerdict::from_stored(&v.stored()), Some(v.clone()));
@@ -644,15 +770,12 @@ mod tests {
     #[test]
     fn key_verdicts_read_the_log_up_to_its_trusted_seq() {
         let (state, device, _) = log_with(Some(1));
-        assert_eq!(key_verdict(&state, 0, &device, NOW), KeyVerdict::Valid);
-        assert_eq!(key_verdict(&state, 1, &device, NOW), KeyVerdict::Revoked);
+        assert_eq!(key_verdict(&state, 0, &device), KeyVerdict::Valid);
+        assert_eq!(key_verdict(&state, 1, &device), KeyVerdict::Revoked);
         let (mut state, device, _) = log_with(None);
         state.keys.get_mut("d1").expect("d1").unlinked = Some(1);
-        assert_eq!(key_verdict(&state, 0, &device, NOW), KeyVerdict::Valid);
-        assert_eq!(key_verdict(&state, 1, &device, NOW), KeyVerdict::Unlinked);
-        assert_eq!(
-            key_verdict(&state, 1, "z6MkUnknown", NOW),
-            KeyVerdict::NotInLog
-        );
+        assert_eq!(key_verdict(&state, 0, &device), KeyVerdict::Valid);
+        assert_eq!(key_verdict(&state, 1, &device), KeyVerdict::Unlinked);
+        assert_eq!(key_verdict(&state, 1, "z6MkUnknown"), KeyVerdict::NotInLog);
     }
 }

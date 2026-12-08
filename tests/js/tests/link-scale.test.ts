@@ -343,19 +343,26 @@ function peakRssMib(node: Node): number {
 }
 
 /** The bytes of every file under `dir`. */
+/**
+ * The bytes of the files under `dir`, without SQLite's write-ahead log and shared-memory files
+ * (`-wal`, `-shm`): the log holds recent writes, not the store, and SQLite bounds it at its
+ * checkpoint (about 4 MB), however many links the room holds.
+ */
 function dirBytes(dir: string): number {
   let bytes = 0;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const file = path.join(dir, entry.name);
-    bytes += entry.isDirectory() ? dirBytes(file) : statSync(file).size;
+    if (entry.isDirectory()) bytes += dirBytes(file);
+    else if (!entry.name.endsWith("-wal") && !entry.name.endsWith("-shm")) bytes += statSync(file).size;
   }
   return bytes;
 }
 
 /**
- * The node's directory of the language: its bundle, its settings and its key-value file
- * (`ad4m-language-kv.json`), the language's own storage (`language_storage_directory` in
- * rust-executor/src/utils.rs). Missing is an error: the language is not installed there.
+ * The node's directory of the language: its bundle, its settings and its key-value store
+ * (`language-kv.sqlite`, rust-executor/src/js_core/language_kv.rs), the language's own storage
+ * (`language_storage_directory` in rust-executor/src/utils.rs). Missing is an error: the
+ * language is not installed there.
  */
 function languageDirBytes(node: Node, languageAddress: string): number {
   return dirBytes(path.join(executorDataPath(node.dataPath), "ad4m", "languages", languageAddress));

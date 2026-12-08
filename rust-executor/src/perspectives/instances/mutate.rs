@@ -272,8 +272,17 @@ impl Drop for DropDiscard {
         }
         let perspective = self.perspective.clone();
         let batch_id = std::mem::take(&mut self.batch_id);
+        // Native: only when a tokio runtime is running (Drop during shutdown has none).
+        // wasm32 has no runtime handle; the task goes on `crate::rt` instead.
+        #[cfg(not(target_arch = "wasm32"))]
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
+                perspective.discard_batch(&batch_id).await;
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::rt::spawn(async move {
                 perspective.discard_batch(&batch_id).await;
             });
         }
