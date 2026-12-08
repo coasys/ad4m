@@ -614,7 +614,7 @@ async fn proof_valid_applies_to_getter_backed_relations() {
         comments(
             hand_written(
                 "?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <Base> <pv://comment> ?target )>> ; \
-                 <ad4m://ontology/proofValid> \"true\" . "
+                 <ad4m://ontology/proofValid> true . "
             ),
             None
         )
@@ -842,7 +842,7 @@ async fn proof_valid_sdk_literals_still_verify_after_a_read_back() {
 /// A literal the SDK would not write, with a raw space or raw JSON, is stored
 /// as a decoded typed literal. The store keeps the signed bytes beside it
 /// (`ad4m://ontology/wireTarget`, #1141), so the copy B ingests is what was
-/// signed, B stores `proofValid = "true"` and the default does not withhold
+/// signed, B stores `proofValid = true` and the default does not withhold
 /// it. Without that, the read-back is percent-encoded and B withholds it.
 #[tokio::test]
 async fn proof_valid_an_unencoded_literal_still_verifies_after_a_read_back() {

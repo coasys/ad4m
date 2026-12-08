@@ -628,6 +628,11 @@ pub(super) async fn execute_model_query_inner(
     resolver: &dyn ShapeResolver,
     depth: u8,
 ) -> Result<ModelQueryResult, Error> {
+    #[cfg(test)]
+    if depth == 0 {
+        let include_unverified = query_input.include_unverified == Some(true);
+        super::test_helpers::ensure_type_rules(store, &[shape], resolver, include_unverified);
+    }
     if depth > MAX_INCLUDE_DEPTH {
         log::warn!(
             "Include resolution depth {} exceeded for class '{}'; returning empty",

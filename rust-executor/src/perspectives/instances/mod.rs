@@ -218,7 +218,7 @@ impl<'a> PropView<'a> {
     }
 }
 
-/// Map an xsd datatype IRI (`xsd://string`, `xsd:dateTime`, …) to the friendly type vocabulary
+/// Map an xsd datatype IRI (`http://www.w3.org/2001/XMLSchema#string`, `xsd:dateTime`, …) to the friendly type vocabulary
 /// used in `describe_perspective` output and validation errors. Unknown datatypes pass through
 /// as their local name.
 pub(crate) fn friendly_type(datatype: Option<&str>) -> String {
@@ -300,7 +300,7 @@ pub(crate) fn generate_instance_uri() -> String {
 /// on a neighbourhood), then the names case-insensitively — held to the same
 /// rule, a match onto a shared name is ambiguous too — else
 /// [`InstanceError::UnknownClass`] with the class keys. A class that exists
-/// only as an `rdf://type ad4m://SubjectClass` link has no shape, so it is not
+/// only as an `http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://SubjectClass` link has no shape, so it is not
 /// in the registry and resolves to nothing.
 pub(crate) async fn resolve_class(
     perspective: &PerspectiveInstance,

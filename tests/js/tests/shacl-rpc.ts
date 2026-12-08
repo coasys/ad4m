@@ -148,19 +148,19 @@ export default function shaclRpcTests(testContext: TestContext) {
                         shape.addProperty({ name: "text", path: "note://text", datatype, maxCount: 1 });
                         return shape;
                     };
-                    const first = await p.registerShapes([note("xsd://string")]);
+                    const first = await p.registerShapes([note("http://www.w3.org/2001/XMLSchema#string")]);
                     expect(first.written).to.deep.equal(["note://Note"]);
                     // An annotation another app keeps on the property node.
                     await p.add(new Link({ source: "note://Note.text", predicate: "other://label", target: "literal://string:Text" }));
 
-                    const second = await p.registerShapes([note("xsd://integer")]);
+                    const second = await p.registerShapes([note("http://www.w3.org/2001/XMLSchema#integer")]);
                     expect(second.written).to.deep.equal(["note://Note"]);
                     expect(second.generation).to.be.greaterThan(first.generation);
 
                     const [stored] = await p.shapes(["Note"]);
-                    expect(stored.shape.properties.map((prop) => prop.datatype)).to.deep.equal(["xsd://integer"]);
-                    const datatypes = await p.get(new LinkQuery({ source: "note://Note.text", predicate: "sh://datatype" }));
-                    expect(datatypes.map((l) => l.data.target)).to.deep.equal(["xsd://integer"]);
+                    expect(stored.shape.properties.map((prop) => prop.datatype)).to.deep.equal(["http://www.w3.org/2001/XMLSchema#integer"]);
+                    const datatypes = await p.get(new LinkQuery({ source: "note://Note.text", predicate: "http://www.w3.org/ns/shacl#datatype" }));
+                    expect(datatypes.map((l) => l.data.target)).to.deep.equal(["http://www.w3.org/2001/XMLSchema#integer"]);
                     expect(await p.get(new LinkQuery({ source: "note://Note.text", predicate: "other://label" }))).to.have.length(1);
                 });
             });
@@ -169,7 +169,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                 await withPerspective("shacl-rpc-second-proxy", async (p) => {
                     const note = () => {
                         const shape = new SHACLShape("note://Note");
-                        shape.addProperty({ name: "text", path: "note://text", datatype: "xsd://string", maxCount: 1 });
+                        shape.addProperty({ name: "text", path: "note://text", datatype: "http://www.w3.org/2001/XMLSchema#string", maxCount: 1 });
                         return shape;
                     };
                     expect((await p.registerShapes([note()])).written).to.deep.equal(["note://Note"]);
@@ -345,7 +345,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                 await withPerspective("shacl-rpc-parents", async (p) => {
                     const shape = new SHACLShape("zoo://Dog");
                     shape.addParentShape("zoo://AnimalShape");
-                    shape.addProperty({ name: "name", path: "zoo://name", datatype: "xsd://string", maxCount: 1 });
+                    shape.addProperty({ name: "name", path: "zoo://name", datatype: "http://www.w3.org/2001/XMLSchema#string", maxCount: 1 });
                     await p.registerShapes([shape]);
 
                     const [dog] = await p.shapes(["Dog"]);

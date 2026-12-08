@@ -6,23 +6,45 @@ AD4M uses a high-performance SPARQL query engine powered by [Oxigraph](https://g
 
 ### RDF 1.2 Reifier Storage Model
 
-AD4M stores links using the [RDF 1.2 reifier pattern](https://www.w3.org/TR/rdf12-concepts/). Each link is represented as a reified statement, which means link metadata (author, timestamp, status) is accessible alongside the triple data:
+AD4M stores each link as one triple plus an [RDF 1.2 reifier](https://www.w3.org/TR/rdf12-concepts/) that holds the metadata of the link:
 
 ```turtle
-# A link: Alice follows Bob
-<urn:link:abc123> a rdf:Statement ;
-    rdf:subject <user://alice> ;
-    rdf:predicate <follows> ;
-    rdf:object <user://bob> ;
-    ad4m:author "did:key:z6Mk..." ;
-    ad4m:timestamp "2024-06-15T10:30:00Z"^^xsd:dateTime .
+<user://alice> <app://follows> <user://bob> .
+
+<link:abc123> rdf:reifies <<( <user://alice> <app://follows> <user://bob> )>> ;
+    <ad4m://ontology/author>     <did:key:z6Mk...> ;
+    <ad4m://ontology/timestamp>  "2026-06-15T10:30:00.000Z"^^xsd:dateTime ;
+    <ad4m://ontology/proofValid> true ;
+    <ad4m://ontology/status>     "Shared" .
 ```
 
-This means you can query both the link data (source, predicate, target) and its metadata (who created it, when) in a single SPARQL query.
+The author is the DID as an IRI, the timestamp is an `xsd:dateTime` and `proofValid` is a boolean, so `FILTER` and `ORDER BY` compare them without a cast. The status is the string `"Shared"` or `"Local"`. A query result gives each value as a string. A timestamp reads as UTC with milliseconds (`2026-06-15T10:30:00.000Z`). When a link was signed over a different time text, its reifier also holds that text in `ad4m://ontology/wireTimestamp`.
+
+Match the triple to read the data. Match the reifier to read who wrote it and when.
+
+### What a Query Sees
+
+| Graph | Holds |
+|---|---|
+| default graph | every link and its reifier |
+| `GRAPH <ad4m://derived/all>` | the type index: `?base a <ClassIri>` |
+| `GRAPH <ad4m://derived/shared>` | the type index from shared links only |
+| `GRAPH <ad4m://derived/current>` | the current value of each single-valued property |
+| `GRAPH <ad4m://derived/current-shared>` | the same, from shared links only |
+
+The derived graphs count only links whose signature is valid. The default graph also holds links that are not valid. To read valid links only, filter on the reifier:
+
+```sparql
+SELECT ?s ?o WHERE {
+  ?s <app://follows> ?o .
+  ?link rdf:reifies <<( ?s <app://follows> ?o )>> ;
+        ad4m:proofValid true .
+}
+```
 
 ### Querying with `perspective.querySparql()`
 
-The `querySparql()` method executes a SPARQL SELECT query against the perspective's Oxigraph store and returns the results:
+`querySparql()` runs a read-only SPARQL query on the perspective:
 
 ```typescript
 const results = await perspective.querySparql(`
@@ -32,30 +54,18 @@ const results = await perspective.querySparql(`
 `);
 ```
 
+These prefixes are declared in each query: `rdf:`, `rdfs:`, `sh:`, `xsd:`, `prov:`, `ldp:` and `ad4m:` (`ad4m://ontology/`). You can use them without a `PREFIX` line. See [Short Forms for IRIs](../perspectives#short-forms-for-iris).
+
 ## Basic Queries
 
-### Get All Links
-
-```typescript
-const allLinks = await perspective.querySparql(`
-  SELECT ?source ?predicate ?target WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject ?source ;
-          rdf:predicate ?predicate ;
-          rdf:object ?target .
-  }
-`);
-```
+The pattern `?s ?p ?o` also matches the reifier facts. Name a predicate to read data links only.
 
 ### Filter by Predicate
 
 ```typescript
 const follows = await perspective.querySparql(`
   SELECT ?source ?target WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject ?source ;
-          rdf:predicate <follows> ;
-          rdf:object ?target .
+    ?source <app://follows> ?target .
   }
 `);
 ```
@@ -63,12 +73,9 @@ const follows = await perspective.querySparql(`
 ### Filter by Source
 
 ```typescript
-const aliceLinks = await perspective.querySparql(`
-  SELECT ?predicate ?target WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject <user://alice> ;
-          rdf:predicate ?predicate ;
-          rdf:object ?target .
+const aliceFollows = await perspective.querySparql(`
+  SELECT ?target WHERE {
+    <user://alice> <app://follows> ?target .
   }
 `);
 ```
@@ -76,29 +83,36 @@ const aliceLinks = await perspective.querySparql(`
 ### Filter by Target
 
 ```typescript
-const linksToAlice = await perspective.querySparql(`
-  SELECT ?source ?predicate WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject ?source ;
-          rdf:predicate ?predicate ;
-          rdf:object <user://alice> .
+const followersOfAlice = await perspective.querySparql(`
+  SELECT ?source WHERE {
+    ?source <app://follows> <user://alice> .
   }
 `);
 ```
 
-## Accessing Metadata
+## One Value for Each Property
 
-The reifier pattern stores metadata on the link node itself. You can access author, timestamp, and other metadata:
+A class declares a property single-valued, but two replicas can each write a value. The default graph then holds both. A current-value graph holds the one that is current: the link with the latest timestamp, and with equal timestamps the greater target.
+
+```typescript
+const posts = await perspective.querySparql(`
+  SELECT ?post ?title WHERE {
+    GRAPH <ad4m://derived/shared> { ?post a <app://models/Post> }
+    GRAPH <ad4m://derived/current-shared> { ?post <app://title> ?title }
+  }
+`);
+```
+
+Collections have no current value: read them from the default graph. A property declared `local: true` is only in `ad4m://derived/current`.
+
+## Accessing Metadata
 
 ### Links with Author and Timestamp
 
 ```typescript
-const linksWithMeta = await perspective.querySparql(`
-  SELECT ?source ?predicate ?target ?author ?timestamp WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject ?source ;
-          rdf:predicate ?predicate ;
-          rdf:object ?target ;
+const followsWithMeta = await perspective.querySparql(`
+  SELECT ?source ?target ?author ?timestamp WHERE {
+    ?link rdf:reifies <<( ?source <app://follows> ?target )>> ;
           ad4m:author ?author ;
           ad4m:timestamp ?timestamp .
   }
@@ -109,14 +123,10 @@ const linksWithMeta = await perspective.querySparql(`
 ### Filter by Author
 
 ```typescript
-const bobsLinks = await perspective.querySparql(`
-  SELECT ?source ?predicate ?target ?timestamp WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject ?source ;
-          rdf:predicate ?predicate ;
-          rdf:object ?target ;
-          ad4m:author "did:key:bob" ;
-          ad4m:timestamp ?timestamp .
+const bobsFollows = await perspective.querySparql(`
+  SELECT ?source ?target WHERE {
+    ?link rdf:reifies <<( ?source <app://follows> ?target )>> ;
+          ad4m:author <did:key:bob> .
   }
 `);
 ```
@@ -124,14 +134,11 @@ const bobsLinks = await perspective.querySparql(`
 ### Filter by Time Range
 
 ```typescript
-const recentLinks = await perspective.querySparql(`
-  SELECT ?source ?predicate ?target ?timestamp WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject ?source ;
-          rdf:predicate ?predicate ;
-          rdf:object ?target ;
+const recentFollows = await perspective.querySparql(`
+  SELECT ?source ?target ?timestamp WHERE {
+    ?link rdf:reifies <<( ?source <app://follows> ?target )>> ;
           ad4m:timestamp ?timestamp .
-    FILTER(?timestamp > "2024-01-01T00:00:00Z"^^xsd:dateTime)
+    FILTER(?timestamp > "2026-01-01T00:00:00Z"^^xsd:dateTime)
   }
   ORDER BY DESC(?timestamp)
 `);
@@ -146,14 +153,8 @@ Single-hop traversal is just a basic filter — combine the source/target/predic
 ```typescript
 const friendsOfFriends = await perspective.querySparql(`
   SELECT DISTINCT ?fof WHERE {
-    ?link1 a rdf:Statement ;
-           rdf:subject <user://alice> ;
-           rdf:predicate <follows> ;
-           rdf:object ?friend .
-    ?link2 a rdf:Statement ;
-           rdf:subject ?friend ;
-           rdf:predicate <follows> ;
-           rdf:object ?fof .
+    <user://alice> <app://follows> ?friend .
+    ?friend <app://follows> ?fof .
     FILTER(?fof != <user://alice>)
   }
 `);
@@ -164,14 +165,8 @@ const friendsOfFriends = await perspective.querySparql(`
 ```typescript
 const feedPosts = await perspective.querySparql(`
   SELECT ?post ?author ?timestamp WHERE {
-    ?followLink a rdf:Statement ;
-               rdf:subject <user://alice> ;
-               rdf:predicate <follows> ;
-               rdf:object ?author .
-    ?postLink a rdf:Statement ;
-              rdf:subject ?author ;
-              rdf:predicate <authored> ;
-              rdf:object ?post ;
+    <user://alice> <app://follows> ?author .
+    ?postLink rdf:reifies <<( ?author <app://authored> ?post )>> ;
               ad4m:timestamp ?timestamp .
   }
   ORDER BY DESC(?timestamp)
@@ -181,17 +176,13 @@ const feedPosts = await perspective.querySparql(`
 
 ### Child Items with Types
 
+The type of an item is in the type index, for each subject class that the perspective holds:
+
 ```typescript
 const childTypes = await perspective.querySparql(`
   SELECT ?child ?type WHERE {
-    ?childLink a rdf:Statement ;
-               rdf:subject <parent://123> ;
-               rdf:predicate <ad4m://has_child> ;
-               rdf:object ?child .
-    ?typeLink a rdf:Statement ;
-              rdf:subject ?child ;
-              rdf:predicate <flux://entry_type> ;
-              rdf:object ?type .
+    <parent://123> <ad4m://has_child> ?child .
+    GRAPH <ad4m://derived/all> { ?child a ?type }
   }
 `);
 ```
@@ -204,10 +195,7 @@ SPARQL supports `ORDER BY`, `LIMIT`, and `OFFSET` for sorting and pagination:
 // First page
 const page1 = await perspective.querySparql(`
   SELECT ?source ?predicate ?target ?timestamp WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject ?source ;
-          rdf:predicate ?predicate ;
-          rdf:object ?target ;
+    ?link rdf:reifies <<( ?source ?predicate ?target )>> ;
           ad4m:timestamp ?timestamp .
   }
   ORDER BY DESC(?timestamp)
@@ -215,19 +203,7 @@ const page1 = await perspective.querySparql(`
   OFFSET 0
 `);
 
-// Second page
-const page2 = await perspective.querySparql(`
-  SELECT ?source ?predicate ?target ?timestamp WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject ?source ;
-          rdf:predicate ?predicate ;
-          rdf:object ?target ;
-          ad4m:timestamp ?timestamp .
-  }
-  ORDER BY DESC(?timestamp)
-  LIMIT 20
-  OFFSET 20
-`);
+// Second page: the same query with OFFSET 20
 ```
 
 ## Aggregations
@@ -236,27 +212,16 @@ const page2 = await perspective.querySparql(`
 // Count links by predicate
 const stats = await perspective.querySparql(`
   SELECT ?predicate (COUNT(?link) AS ?total) WHERE {
-    ?link a rdf:Statement ;
-          rdf:predicate ?predicate .
+    ?link rdf:reifies <<( ?source ?predicate ?target )>> .
   }
   GROUP BY ?predicate
   ORDER BY DESC(?total)
 `);
 
-// Count unique sources
-const uniqueSources = await perspective.querySparql(`
-  SELECT (COUNT(DISTINCT ?source) AS ?count) WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject ?source .
-  }
-`);
-
 // Count followers per user
 const followerCounts = await perspective.querySparql(`
-  SELECT ?target (COUNT(?link) AS ?followers) WHERE {
-    ?link a rdf:Statement ;
-          rdf:predicate <follows> ;
-          rdf:object ?target .
+  SELECT ?target (COUNT(?source) AS ?followers) WHERE {
+    ?source <app://follows> ?target .
   }
   GROUP BY ?target
   ORDER BY DESC(?followers)
@@ -270,22 +235,11 @@ const followerCounts = await perspective.querySparql(`
 ```typescript
 const messages = await perspective.querySparql(`
   SELECT ?id ?author ?timestamp ?body WHERE {
-    ?childLink a rdf:Statement ;
-               rdf:subject <channel://main> ;
-               rdf:predicate <ad4m://has_child> ;
-               rdf:object ?id ;
+    ?childLink rdf:reifies <<( <channel://main> <ad4m://has_child> ?id )>> ;
                ad4m:author ?author ;
                ad4m:timestamp ?timestamp .
-    ?typeLink a rdf:Statement ;
-              rdf:subject ?id ;
-              rdf:predicate <flux://entry_type> ;
-              rdf:object <flux://has_message> .
-    OPTIONAL {
-      ?bodyLink a rdf:Statement ;
-                rdf:subject ?id ;
-                rdf:predicate <flux://body> ;
-                rdf:object ?body .
-    }
+    ?id <flux://entry_type> <flux://has_message> .
+    OPTIONAL { ?id <flux://body> ?body }
   }
   ORDER BY ASC(?timestamp)
 `);
@@ -296,37 +250,22 @@ const messages = await perspective.querySparql(`
 ```typescript
 const activeTodos = await perspective.querySparql(`
   SELECT ?todo ?title ?state ?author WHERE {
-    ?stateLink a rdf:Statement ;
-               rdf:subject ?todo ;
-               rdf:predicate <todo://state> ;
-               rdf:object ?state .
+    ?stateLink rdf:reifies <<( ?todo <todo://state> ?state )>> ;
+               ad4m:author ?author .
     FILTER(?state != <todo://done>)
-    OPTIONAL {
-      ?titleLink a rdf:Statement ;
-                 rdf:subject ?todo ;
-                 rdf:predicate <todo://has_title> ;
-                 rdf:object ?title .
-    }
-    OPTIONAL {
-      ?authorLink a rdf:Statement ;
-                  rdf:subject ?todo ;
-                  rdf:predicate <todo://state> ;
-                  rdf:object ?state ;
-                  ad4m:author ?author .
-    }
+    OPTIONAL { ?todo <todo://has_title> ?title }
   }
 `);
 ```
 
 ### Reactions on a Post
 
+Two agents can sign the same triple. Count the reifiers to count each of them.
+
 ```typescript
 const reactions = await perspective.querySparql(`
   SELECT ?reaction (COUNT(?link) AS ?count) WHERE {
-    ?link a rdf:Statement ;
-          rdf:subject <post://abc123> ;
-          rdf:predicate <flux://has_reaction> ;
-          rdf:object ?reaction .
+    ?link rdf:reifies <<( <post://abc123> <flux://has_reaction> ?reaction )>> .
   }
   GROUP BY ?reaction
 `);
@@ -341,10 +280,7 @@ For most application development, you won't write raw SPARQL. The **model query 
 // Raw SPARQL
 const results = await perspective.querySparql(`
   SELECT ?todo WHERE {
-    ?stateLink a rdf:Statement ;
-               rdf:subject ?todo ;
-               rdf:predicate <todo://state> ;
-               rdf:object <todo://done> .
+    ?todo <todo://state> <todo://done> .
   }
 `);
 
@@ -378,14 +314,15 @@ const doneTodos = await Todo.findAll(perspective, {
 
 ## Security Note
 
-`querySparql()` only allows read-only `SELECT` queries. To modify links, use the standard AD4M methods:
+`querySparql()` allows read-only queries only: `SELECT`, `ASK`, `CONSTRUCT` and `DESCRIBE`. To modify links, use the standard AD4M methods:
 
 ```typescript
 // Adding links
-await perspective.add({ source: "user://alice", predicate: "follows", target: "user://bob" });
+await perspective.add({ source: "user://alice", predicate: "app://follows", target: "user://bob" });
 
-// Removing links
-await perspective.remove({ source: "user://alice", predicate: "follows", target: "user://bob" });
+// Removing links: pass the link expression that you read
+const [link] = await perspective.get(new LinkQuery({ source: "user://alice", predicate: "app://follows" }));
+await perspective.remove(link);
 ```
 
 ## Related Resources

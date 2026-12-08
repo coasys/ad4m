@@ -14,7 +14,7 @@ use serde_json::{json, Map};
 const COUNTED_SDNA: &str = r#"{
   "target_class": "ns://Counted",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Counted"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Counted"}
   ],
   "properties": [
     {"path":"ns://counted_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -158,10 +158,10 @@ async fn the_first_create_of_a_hard_wired_class_registers_it() {
 const NOTE_SDNA: &str = r#"{
   "target_class": "ns://Note",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Note"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Note"}
   ],
   "destructor_actions": [
-    {"action":"removeLink","source":"this","predicate":"rdf://type","target":"ns://Note"}
+    {"action":"removeLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Note"}
   ],
   "properties": [
     {"path":"ns://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -183,7 +183,7 @@ const NOTE_SDNA: &str = r#"{
 const MEMO_SDNA: &str = r#"{
   "target_class": "ns://Memo",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Memo"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Memo"}
   ],
   "properties": [
     {"path":"ns://memo_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -195,7 +195,7 @@ const MEMO_SDNA: &str = r#"{
 const LABELLED_SDNA: &str = r#"{
   "target_class": "ns://Labelled",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Labelled"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Labelled"}
   ],
   "properties": [
     {"path":"ns://label","name":"labels","collection":true,"min_count":1,"writable":true,
@@ -209,7 +209,7 @@ const LABELLED_SDNA: &str = r#"{
 const OWNED_SDNA: &str = r#"{
   "target_class": "ns://Owned",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Owned"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Owned"}
   ],
   "properties": [
     {"path":"ns://owner","name":"owner","node_kind":"IRI","relation_kind":"hasOne","max_count":1,
@@ -223,7 +223,7 @@ const OWNED_SDNA: &str = r#"{
 const OWNED_TITLED_SDNA: &str = r#"{
   "target_class": "ns://OwnedTitled",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://OwnedTitled"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://OwnedTitled"}
   ],
   "properties": [
     {"path":"ns://ot_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -238,7 +238,7 @@ const OWNED_TITLED_SDNA: &str = r#"{
 const OWNED_ADDER_SDNA: &str = r#"{
   "target_class": "ns://OwnedByAdder",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://OwnedByAdder"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://OwnedByAdder"}
   ],
   "properties": [
     {"path":"ns://owner","name":"owner","node_kind":"IRI","relation_kind":"hasOne","max_count":1,
@@ -804,7 +804,13 @@ mod mutate_rules {
         )
         .await
         .unwrap_or_else(|e| panic!("{:?}", e.error));
-        assert!(stored_targets(&p, "ns://n1", "rdf://type").await.is_empty());
+        assert!(stored_targets(
+            &p,
+            "ns://n1",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+        )
+        .await
+        .is_empty());
         assert_eq!(
             stored_targets(&p, "ns://n1", "ns://note_title").await.len(),
             1
@@ -1084,7 +1090,7 @@ mod mutate_rules {
 const LISTED_SDNA: &str = r#"{
   "target_class": "ns://Listed",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Listed"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Listed"}
   ],
   "properties": [
     {"path":"ns://item","name":"items","datatype":"xsd:integer","collection":true,"writable":true,
@@ -1098,7 +1104,7 @@ const LISTED_SDNA: &str = r#"{
 const INITIAL_SDNA: &str = r#"{
   "target_class": "ns://Initial",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Initial"},
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Initial"},
     {"action":"addLink","source":"this","predicate":"ns://initial_note","target":"literal:string:none"}
   ],
   "properties": [
@@ -1113,7 +1119,7 @@ const INITIAL_SDNA: &str = r#"{
 const DOC_SDNA: &str = r#"{
   "target_class": "ns://Doc",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Doc"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Doc"}
   ],
   "properties": [
     {"path":"ns://doc_meta","name":"meta","datatype":"xsd:string","max_count":1,"writable":true,
@@ -1138,7 +1144,7 @@ mod resolve_class {
     const TASK_A_SDNA: &str = r#"{
   "target_class": "a://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"a://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"a://Task"}
   ],
   "properties": [
     {"path":"a://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1149,7 +1155,7 @@ mod resolve_class {
     const TASK_B_SDNA: &str = r#"{
   "target_class": "b://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"b://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"b://Task"}
   ],
   "properties": [
     {"path":"b://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1172,7 +1178,7 @@ mod resolve_class {
             r#"{{
   "target_class": "{target_class}",
   "constructor_actions": [
-    {{"action":"addLink","source":"this","predicate":"rdf://type","target":"{target_class}"}}
+    {{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"{target_class}"}}
   ],
   "properties": [
     {{"path":"{target_class}.title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1274,7 +1280,7 @@ mod resolve_class {
         );
     }
 
-    /// A class that exists only as an `rdf://type ad4m://SubjectClass` link
+    /// A class that exists only as an `http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://SubjectClass` link
     /// (no registered shape) is not resolved.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_subject_class_marker_without_a_shape_is_not_a_class() {
@@ -1282,7 +1288,7 @@ mod resolve_class {
         p.add_link(
             Link {
                 source: "ns://Orphan".to_string(),
-                predicate: Some("rdf://type".to_string()),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
                 target: "ad4m://SubjectClass".to_string(),
             },
             LinkStatus::Shared,
@@ -1445,9 +1451,13 @@ mod caller_batch {
             .expect("op 1 fails");
         assert_eq!(failed.op_index, Some(1), "{:?}", failed.error);
         assert!(
-            stored_targets(&p, "ns://kept", "rdf://type")
-                .await
-                .is_empty(),
+            stored_targets(
+                &p,
+                "ns://kept",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            )
+            .await
+            .is_empty(),
             "op 0 of the failed call was published by the commit"
         );
     }
@@ -1487,7 +1497,9 @@ mod caller_batch {
         );
         for id in ["ns://kept", "ns://second"] {
             assert!(
-                stored_targets(&p, id, "rdf://type").await.is_empty(),
+                stored_targets(&p, id, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+                    .await
+                    .is_empty(),
                 "{id}"
             );
         }
@@ -1527,9 +1539,13 @@ mod caller_batch {
             vec!["ns://o"],
             "the restore overwrote the raw add"
         );
-        assert!(stored_targets(&p, "ns://kept", "rdf://type")
-            .await
-            .is_empty());
+        assert!(stored_targets(
+            &p,
+            "ns://kept",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+        )
+        .await
+        .is_empty());
     }
 
     /// A successful call merges into what the batch holds now: a raw add staged meanwhile stays.
@@ -1579,9 +1595,13 @@ mod caller_batch {
         p.commit_batch(batch, &ctx).await.expect("commit");
         // The raw add stays staged; the refused call wrote nothing.
         assert_eq!(stored_targets(&p, "ns://raw", "ns://p").await.len(), 1);
-        assert!(stored_targets(&p, "ns://kept", "rdf://type")
-            .await
-            .is_empty());
+        assert!(stored_targets(
+            &p,
+            "ns://kept",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+        )
+        .await
+        .is_empty());
     }
 
     /// Two calls into one batch replace the same single-valued property: the one that merges
@@ -1674,7 +1694,13 @@ mod caller_batch {
             p.open_batch_count().await
         );
         p.commit_batch(batch, &ctx).await.expect("commit");
-        assert!(stored_targets(&p, "ns://a", "rdf://type").await.is_empty());
+        assert!(stored_targets(
+            &p,
+            "ns://a",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+        )
+        .await
+        .is_empty());
     }
 
     /// Cancel a one-op call at the step that ends its batch, while that step waits for the
@@ -1816,7 +1842,7 @@ mod caller_batch {
 const BOARD_SDNA: &str = r#"{
   "target_class": "ns://Board",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Board"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Board"}
   ],
   "properties": [
     {"path":"ns://board_child","name":"children","collection":true,"writable":true,
@@ -1829,7 +1855,7 @@ const BOARD_SDNA: &str = r#"{
 const SLOT_SDNA: &str = r#"{
   "target_class": "ns://Slot",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Slot"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Slot"}
   ],
   "properties": [
     {"path":"ns://slot_value","name":"value","resolve_language":"literal","max_count":1,"writable":true,
@@ -1841,7 +1867,7 @@ const SLOT_SDNA: &str = r#"{
 const MIRRORED_SDNA: &str = r#"{
   "target_class": "ns://Mirrored",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Mirrored"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Mirrored"}
   ],
   "properties": [
     {"path":"ns://mirror_tag","name":"tags","collection":true,"resolve_language":"literal","writable":true,
@@ -1863,7 +1889,7 @@ const SET_FLAG_SDNA: &str = r#"{
 const REVERSED_SDNA: &str = r#"{
   "target_class": "ns://Reversed",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Reversed"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Reversed"}
   ],
   "properties": [
     {"path":"ns://shared","name":"parent","node_kind":"IRI","relation_kind":"belongsToOne","max_count":1,
@@ -1875,7 +1901,7 @@ const REVERSED_SDNA: &str = r#"{
 const FORWARD_SDNA: &str = r#"{
   "target_class": "ns://Forward",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Forward"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Forward"}
   ],
   "properties": [
     {"path":"ns://shared","name":"link","max_count":1,"writable":true,
@@ -1895,7 +1921,7 @@ const TAGGED_ABSTRACT_SDNA: &str = r#"{
 const HOLDER_SDNA: &str = r#"{
   "target_class": "ns://Holder",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Holder"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Holder"}
   ],
   "properties": [
     {"path":"ns://held","name":"held","node_kind":"IRI","relation_kind":"hasMany","collection":true,"writable":true,"alias":{"Container":"children"},
@@ -1908,7 +1934,7 @@ const HOLDER_SDNA: &str = r#"{
 const TAGGY_SDNA: &str = r#"{
   "target_class": "ns://Taggy",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Taggy"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Taggy"}
   ],
   "properties": [
     {"path":"ns://taggy_tag","name":"tags","collection":true,"resolve_language":"literal","writable":true,
@@ -1921,7 +1947,7 @@ const TAGGY_SDNA: &str = r#"{
 const TAGGR_SDNA: &str = r#"{
   "target_class": "ns://Taggr",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Taggr"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Taggr"}
   ],
   "properties": [
     {"path":"ns://taggr_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1936,7 +1962,7 @@ const TAGGR_SDNA: &str = r#"{
 const HOLDR_SDNA: &str = r#"{
   "target_class": "ns://Holdr",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Holdr"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Holdr"}
   ],
   "properties": [
     {"path":"ns://holdr_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -2071,7 +2097,10 @@ mod review_round_4 {
         );
         // The refused call left neither the parent nor the child behind.
         for id in ["ns://p", "ns://c"] {
-            for predicate in ["rdf://type", "ns://note_title"] {
+            for predicate in [
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ns://note_title",
+            ] {
                 assert!(
                     stored_targets(&p, id, predicate).await.is_empty(),
                     "{id} {predicate}"

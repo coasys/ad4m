@@ -559,7 +559,7 @@ describe("sh:class target shape reference", () => {
     shape.addProperty(prop);
 
     const links = shape.toLinks();
-    const classLink = links.find(l => l.predicate === "sh://class");
+    const classLink = links.find(l => l.predicate === "http://www.w3.org/ns/shacl#class");
     expect(classLink).toBeDefined();
     expect(classLink!.target).toBe("test://TargetShape");
 
@@ -651,7 +651,7 @@ describe("relation datatype vs target (#908)", () => {
         @HasMany({
           through: "test://pred",
           target: () => FlaggedTarget,
-          datatype: "xsd://string",
+          datatype: "http://www.w3.org/2001/XMLSchema#string",
         })
         items: string[] = [];
       }
@@ -664,7 +664,7 @@ describe("relation datatype vs target (#908)", () => {
       class _Invalid extends Ad4mModel {
         @HasMany(() => FlaggedTarget, {
           through: "test://pred",
-          datatype: "xsd://string",
+          datatype: "http://www.w3.org/2001/XMLSchema#string",
         })
         items: string[] = [];
       }
@@ -678,7 +678,7 @@ describe("relation datatype vs target (#908)", () => {
         @HasMany({
           getter: "SELECT ?target WHERE { ?target ?p <Base> . }",
           target: () => FlaggedTarget,
-          datatype: "xsd://string",
+          datatype: "http://www.w3.org/2001/XMLSchema#string",
         })
         items: string[] = [];
       }
@@ -691,7 +691,7 @@ describe("relation datatype vs target (#908)", () => {
       class _Invalid extends Ad4mModel {
         @HasOne(() => FlaggedTarget, {
           through: "test://pred",
-          datatype: "xsd://string",
+          datatype: "http://www.w3.org/2001/XMLSchema#string",
         })
         item: string = "";
       }
@@ -701,14 +701,14 @@ describe("relation datatype vs target (#908)", () => {
   it("keeps datatype with through as a literal relation", () => {
     @Model({ name: "ValidDatatypeThrough" })
     class ValidDatatypeThrough extends Ad4mModel {
-      @HasMany({ through: "test://pred", datatype: "xsd://string" })
+      @HasMany({ through: "test://pred", datatype: "http://www.w3.org/2001/XMLSchema#string" })
       items: string[] = [];
     }
 
     const { shape } = (ValidDatatypeThrough as any).generateSHACL();
     const rel = shape.properties.find((p: any) => p.name === "items");
 
-    expect(rel.datatype).toBe("xsd://string");
+    expect(rel.datatype).toBe("http://www.w3.org/2001/XMLSchema#string");
     expect(rel.nodeKind).toBe("Literal");
     expect(rel.class).toBeUndefined();
   });
@@ -718,7 +718,7 @@ describe("relation datatype vs target (#908)", () => {
     class ValidDatatypeGetter extends Ad4mModel {
       @HasMany({
         getter: "SELECT ?target WHERE { <Base> <test://pred> ?target . }",
-        datatype: "xsd://string",
+        datatype: "http://www.w3.org/2001/XMLSchema#string",
       })
       items: string[] = [];
     }
@@ -726,7 +726,7 @@ describe("relation datatype vs target (#908)", () => {
     const { shape } = (ValidDatatypeGetter as any).generateSHACL();
     const rel = shape.properties.find((p: any) => p.name === "items");
 
-    expect(rel.datatype).toBe("xsd://string");
+    expect(rel.datatype).toBe("http://www.w3.org/2001/XMLSchema#string");
     expect(rel.nodeKind).toBe("Literal");
   });
 

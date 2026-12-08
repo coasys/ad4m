@@ -157,7 +157,10 @@ fn an_import_into_an_empty_store_is_ready_with_the_incremental_index() {
     let (store, rule) = ready_store_with(&[]);
     let _limits = Limits::set(Some(64), None);
     let stats = store
-        .import_links_file(file_of(&links).path(), &crate::identity::resolver::ImportSigners::default())
+        .import_links_file(
+            file_of(&links).path(),
+            &crate::identity::resolver::ImportSigners::default(),
+        )
         .expect("the import");
     assert_eq!(stats.imported, links.len());
 
@@ -205,7 +208,10 @@ fn an_import_into_a_store_with_members_ends_with_the_incremental_index() {
     let (store, rule) = ready_store_with(&stored);
     let _limits = Limits::set(Some(50), None);
     store
-        .import_links_file(file_of(&file).path(), &crate::identity::resolver::ImportSigners::default())
+        .import_links_file(
+            file_of(&file).path(),
+            &crate::identity::resolver::ImportSigners::default(),
+        )
         .expect("the import");
 
     assert_eq!(store.scope_index_readiness(&rule), Readiness::Ready);
@@ -241,7 +247,12 @@ fn an_import_indexes_only_verified_links() {
         flag_link(&signer, "si://m/mixed", T0 + 9),
     ];
     let (store, rule) = ready_store_with(&[]);
-    store.import_links_file(file_of(&links).path(), &crate::identity::resolver::ImportSigners::default()).unwrap();
+    store
+        .import_links_file(
+            file_of(&links).path(),
+            &crate::identity::resolver::ImportSigners::default(),
+        )
+        .unwrap();
 
     let reader = store.scope_reader();
     assert!(reader.contains(&rule.class_scope(), "si://m/good").unwrap());
@@ -269,7 +280,10 @@ fn an_imported_link_that_waits_for_a_key_log_is_indexed_by_its_recheck() {
     let link = flag_link(&signer, "si://m/waits", T0 + 1);
     let (store, rule) = ready_store_with(&[]);
     let stats = store
-        .import_links_file(file_of(std::slice::from_ref(&link)).path(), &crate::identity::resolver::ImportSigners::default())
+        .import_links_file(
+            file_of(std::slice::from_ref(&link)).path(),
+            &crate::identity::resolver::ImportSigners::default(),
+        )
         .expect("the import");
     assert_eq!(stats.imported, 1);
     assert_eq!(store.scope_index_readiness(&rule), Readiness::Ready);

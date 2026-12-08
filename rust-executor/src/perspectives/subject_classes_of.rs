@@ -6,30 +6,27 @@
 //! back. Callers needing it looped over every registered class asking the
 //! yes/no question, one round trip per class per URI.
 //!
-//! # Why this is a classification, not a lookup
+//! # Membership
 //!
-//! AD4M writes no `rdf:type` triple for instances. Class membership is
-//! *structural*: a URI is an instance of a class when it carries that class's
-//! required triples — its flags, and its required properties. That has two
-//! consequences this module has to handle.
+//! Apps write no `rdf:type` triple for instances. Class membership is *structural*: a URI is
+//! an instance of a class when it carries that class's required triples — its flags, and its
+//! required properties ([`membership_triples`]). The executor keeps the answer as an index of
+//! derived `rdf:type` triples (`sparql_store::type_index`), computed from this rule
+//! ([`class_rules`]). A read of committed links asks the index
+//! ([`indexed_class_iris_of`]).
 //!
-//! **It cannot be answered by reading one triple.** There is nothing on the
-//! instance that names its class.
-//!
-//! **It is not exclusive.** A subclass carries everything its parent requires,
+//! **Membership is not exclusive.** A subclass carries everything its parent requires,
 //! so an `ImagePost` conforms to `Post` as well — and to any unrelated class
 //! whose required set happens to be a subset. Membership is therefore genuinely
 //! a *set*, and that set is what this module returns. Picking one member out of
 //! it is a policy, not a fact, so this module does not pick: it orders the set
 //! most specific first and leaves the choice to the caller.
 //!
-//! # Strategy
+//! # Staged links
 //!
-//! Every class has to be tested against every URI — that is what returning the
-//! whole set means — so there is nothing to be gained by testing them one class
-//! at a time. Two queries fetch the entire batch's relevant triples up front,
-//! and the set containment runs in memory against shapes that are already
-//! cached:
+//! The index holds committed links only. A caller whose links are staged in an open batch
+//! uses [`subject_classes_of_with_pending`], which applies the rule in memory. Two queries
+//! fetch the relevant triples of the whole batch of URIs:
 //!
 //! - flag predicates, with their objects, since a flag matches a fixed
 //!   `(predicate, value)` pair;
@@ -44,15 +41,17 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 use super::model_query::sparql_builder::LinkGuard;
-use super::model_query::types::{ModelShape, ShapeResolver};
+use super::model_query::types::{ModelShape, ShapeProperty, ShapeResolver};
 use super::model_query::utils::looks_like_absolute_iri;
 use super::shacl_parser::{class_name_of, ABSTRACT_PREDICATE};
+use super::sparql_store::current::SingleProperty;
+use super::sparql_store::type_index::{concrete_types_of, ClassRule, ALL_GRAPH};
 use super::sparql_store::{EvalStop, SparqlStore};
 
 /// Every subject class registered in this perspective.
 ///
 /// The SHACL writer records each one as
-/// `<namespace://ClassName> rdf://type <ad4m://SubjectClass>`, so the class
+/// `<namespace://ClassName> http://www.w3.org/1999/02/22-rdf-syntax-ns#type <ad4m://SubjectClass>`, so the class
 /// names are the local parts of those subjects.
 ///
 /// The registration triple joins a *counting* reifier, as every schema read
@@ -61,13 +60,13 @@ pub fn all_subject_class_names(stop: &EvalStop, store: &SparqlStore) -> Result<V
     let query = format!(
         r#"
         SELECT ?targetClass WHERE {{
-            ?targetClass <rdf://type> <ad4m://SubjectClass> .{type_guard}
+            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .{type_guard}
         }}
     "#,
         type_guard = LinkGuard::default().join(
             "?_ga_type",
             "?targetClass",
-            "<rdf://type>",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
             "<ad4m://SubjectClass>"
         ),
     );
@@ -108,7 +107,7 @@ pub fn concrete_subject_classes(
     let query = format!(
         r#"
         SELECT ?targetClass WHERE {{
-            ?targetClass <rdf://type> <ad4m://SubjectClass> .{type_guard}
+            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .{type_guard}
             MINUS {{
                 ?targetClass <ad4m://shape> ?shape .{shape_guard}
                 ?shape <{ABSTRACT_PREDICATE}> ?marker .{marker_guard}
@@ -118,7 +117,7 @@ pub fn concrete_subject_classes(
         type_guard = guard.join(
             "?_gc_type",
             "?targetClass",
-            "<rdf://type>",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
             "<ad4m://SubjectClass>"
         ),
         shape_guard = guard.join("?_gc_shape", "?targetClass", "<ad4m://shape>", "?shape"),
@@ -141,6 +140,60 @@ pub fn concrete_subject_classes(
     Ok(classes)
 }
 
+/// The type-index rule of each class in `classes`: its flags and required predicates, read
+/// with [`membership_triples`]. A class the resolver does not know gets no rule.
+pub(crate) fn class_rules(
+    resolver: &dyn ShapeResolver,
+    classes: impl IntoIterator<Item = String>,
+) -> Vec<ClassRule> {
+    let mut rules = Vec::new();
+    for class in classes {
+        let Ok(shape) = resolver.get_shape(&class) else {
+            continue;
+        };
+        let mut rule = ClassRule {
+            class,
+            flags: Vec::new(),
+            required: Vec::new(),
+            single: single_valued(&shape),
+        };
+        for (predicate, value) in membership_triples(&shape) {
+            match value {
+                Some(value) => rule.flags.push((predicate, value)),
+                None => rule.required.push(predicate),
+            }
+        }
+        rules.push(rule);
+    }
+    rules
+}
+
+/// The properties of `shape` that hold one value: not a flag, not a collection, written on
+/// the instance itself and not computed by a getter. A predicate that a collection of the
+/// class also reads has many values, so it is not one of them.
+pub(crate) fn single_valued(shape: &ModelShape) -> Vec<SingleProperty> {
+    // A to-one relation is a collection that holds one value, with a conformance getter.
+    let many = |p: &ShapeProperty| p.is_collection && !p.is_scalar_relation;
+    shape
+        .properties
+        .iter()
+        .filter(|p| !many(p) && !p.is_flag)
+        .filter(|p| p.getter.is_none() || p.is_scalar_relation)
+        .filter(|p| p.direction.as_deref() != Some("reverse"))
+        .filter(|p| looks_like_absolute_iri(&p.predicate))
+        .filter(|p| {
+            !shape
+                .properties
+                .iter()
+                .any(|other| many(other) && other.predicate == p.predicate)
+        })
+        .map(|p| SingleProperty {
+            predicate: p.predicate.clone(),
+            local: p.local,
+        })
+        .collect()
+}
+
 pub(crate) fn local_name(uri: &str) -> String {
     if let Some(p) = uri.rfind('#') {
         return uri[p + 1..].to_string();
@@ -154,40 +207,48 @@ pub(crate) fn local_name(uri: &str) -> String {
     uri.to_string()
 }
 
-/// The triples an instance of this class must carry, or `None` when the class
-/// cannot be tested at all.
+/// The triples an instance of this class must carry. This is the membership rule.
 ///
 /// Flags contribute `(predicate, Some(value))`; required properties contribute
 /// `(predicate, None)` — the value is whatever the instance holds, so only the
 /// predicate's presence is checked. This mirrors what `isSubjectInstance` builds
 /// its `ASK` from, so the two agree on what membership means.
 ///
-/// Every part of a required triple is emitted as an `<…>` IRIREF, where a
-/// relative reference does not merely fail to match — it fails to *parse*, and
-/// SPARQL rejects the whole query. A class carrying one is therefore dropped
-/// entirely rather than tested with the offending property quietly removed,
-/// which would only make the class easier to match than its definition says.
-fn required_triples(shape: &ModelShape) -> Option<Vec<(String, Option<String>)>> {
+/// The type index reads these: it compares stored terms, so a part that is not an
+/// absolute IRI is matched as it is.
+pub(crate) fn membership_triples(shape: &ModelShape) -> Vec<(String, Option<String>)> {
     let mut triples = Vec::new();
     for p in &shape.properties {
         if p.is_flag {
             // A flag with no fixed value pins nothing, so there is no triple to
             // require — that is not a reason to reject the class.
-            let Some(value) = p.initial_value.as_ref() else {
-                continue;
-            };
-            if !looks_like_absolute_iri(&p.predicate) || !looks_like_absolute_iri(value) {
-                return None;
+            if let Some(value) = p.initial_value.as_ref() {
+                triples.push((p.predicate.clone(), Some(value.clone())));
             }
-            triples.push((p.predicate.clone(), Some(value.clone())));
         } else if p.is_required && p.getter.is_none() {
-            if !looks_like_absolute_iri(&p.predicate) {
-                return None;
-            }
             triples.push((p.predicate.clone(), None));
         }
     }
-    Some(triples)
+    triples
+}
+
+/// [`membership_triples`] for a query that writes them into SPARQL text, or `None`
+/// when it cannot.
+///
+/// Every part of a required triple is emitted as an `<…>` IRIREF, where a
+/// relative reference does not merely fail to match — it fails to *parse*, and
+/// SPARQL rejects the whole query. A class carrying one is therefore dropped
+/// entirely rather than tested with the offending property quietly removed,
+/// which would only make the class easier to match than its definition says.
+pub(crate) fn required_triples(shape: &ModelShape) -> Option<Vec<(String, Option<String>)>> {
+    let triples = membership_triples(shape);
+    triples
+        .iter()
+        .all(|(predicate, value)| {
+            looks_like_absolute_iri(predicate)
+                && value.as_ref().map_or(true, |v| looks_like_absolute_iri(v))
+        })
+        .then_some(triples)
 }
 
 /// Order the classes a URI belongs to, most specific first.
@@ -215,32 +276,8 @@ fn order_by_specificity(matches: &mut Vec<(String, usize)>) -> Vec<String> {
     matches.iter().map(|(class, _)| class.clone()).collect()
 }
 
-/// Resolve each URI to every subject class it is an instance of, most specific
-/// first.
-///
-/// Membership is structural and therefore not exclusive: an instance conforms to
-/// its parent classes, and to any unrelated class whose required set happens to
-/// be a subset of what it carries. All of them are returned, ordered by
-/// [`order_by_specificity`]; a caller that can only act on one takes the first,
-/// accepting that a URI conforming to two unrelated classes makes that choice
-/// arbitrary.
-///
-/// A URI is **absent** from the result when no *registered* class matched it.
-/// That covers two situations, and nothing here separates them: the URI may not
-/// be a subject instance at all, or it may be an instance of a class this
-/// perspective has not registered. Absence is used rather than an empty list
-/// because an empty list would claim the stronger thing — that the URI belongs
-/// to no class — which this cannot know.
-pub fn subject_classes_of(
-    stop: &EvalStop,
-    store: &SparqlStore,
-    resolver: &dyn ShapeResolver,
-    uris: &[String],
-) -> Result<HashMap<String, Vec<String>>, Error> {
-    subject_classes_of_with_pending(stop, store, resolver, uris, &[])
-}
-
-/// [`subject_classes_of`], counting links that are staged but not yet committed.
+/// Each URI's classes, most specific first, by the structural rule, counting links that
+/// are staged but not yet committed.
 ///
 /// `pending` is `(source, predicate, target)` for links an open batch holds. The
 /// store cannot see them until the batch commits, and a subject is *created*
@@ -252,6 +289,13 @@ pub fn subject_classes_of(
 ///
 /// Membership is set containment, so a staged triple counts exactly as a
 /// committed one does — this widens what is known, never what conforms.
+///
+/// A URI is **absent** from the result when no *registered* class matched it.
+/// That covers two situations, and nothing here separates them: the URI may not
+/// be a subject instance at all, or it may be an instance of a class this
+/// perspective has not registered. Absence is used rather than an empty list
+/// because an empty list would claim the stronger thing — that the URI belongs
+/// to no class — which this cannot know.
 pub fn subject_classes_of_with_pending(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -259,35 +303,67 @@ pub fn subject_classes_of_with_pending(
     uris: &[String],
     pending: &[(String, String, String)],
 ) -> Result<HashMap<String, Vec<String>>, Error> {
-    Ok(
-        subject_class_iris_of_with_pending(stop, store, resolver, uris, pending)?
-            .into_iter()
-            .map(|(uri, classes)| {
-                let mut names: Vec<String> = Vec::new();
-                for name in classes.iter().map(|c| class_name_of(c)) {
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-                (uri, names)
-            })
-            .collect(),
-    )
+    Ok(class_names(subject_class_iris_of_with_pending(
+        stop, store, resolver, uris, pending,
+    )?))
 }
 
-/// [`subject_classes_of`] by target class IRI: each URI's classes, most
-/// specific first. Two classes of one name are told apart here, so a reader
-/// hydrates an instance through the class it conforms to.
-pub fn subject_class_iris_of(
-    stop: &EvalStop,
+/// The class names of each URI, answered by the type index: the classes of the links now
+/// committed. A caller with staged links uses [`subject_classes_of_with_pending`].
+pub fn indexed_subject_classes_of(
     store: &SparqlStore,
     resolver: &dyn ShapeResolver,
     uris: &[String],
-) -> Result<HashMap<String, Vec<String>>, Error> {
-    subject_class_iris_of_with_pending(stop, store, resolver, uris, &[])
+) -> HashMap<String, Vec<String>> {
+    class_names(indexed_class_iris_of(store, ALL_GRAPH, resolver, uris))
 }
 
-fn subject_class_iris_of_with_pending(
+/// Class names for class IRIs, each name once, the order kept.
+fn class_names(by_iri: HashMap<String, Vec<String>>) -> HashMap<String, Vec<String>> {
+    by_iri
+        .into_iter()
+        .map(|(uri, classes)| {
+            let mut names: Vec<String> = Vec::new();
+            for name in classes.iter().map(|c| class_name_of(c)) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            (uri, names)
+        })
+        .collect()
+}
+
+/// Each URI's classes by target class IRI, most specific first, read from a graph of the type
+/// index: one triple lookup per URI, no join. Two classes of one name are told apart here, so a
+/// reader hydrates an instance through the class it conforms to.
+pub(crate) fn indexed_class_iris_of(
+    store: &SparqlStore,
+    graph: &str,
+    resolver: &dyn ShapeResolver,
+    uris: &[String],
+) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    for uri in uris.iter().filter(|u| looks_like_absolute_iri(u)) {
+        let mut matches: Vec<(String, usize)> = Vec::new();
+        for class in concrete_types_of(store, graph, uri) {
+            // A class the resolver cannot load has no rule, so it is not in the index.
+            let Ok(shape) = resolver.get_shape(&class) else {
+                continue;
+            };
+            let weight = membership_triples(&shape).len();
+            matches.push((class, weight));
+        }
+        if !matches.is_empty() {
+            out.insert(uri.clone(), order_by_specificity(&mut matches));
+        }
+    }
+    out
+}
+
+/// [`indexed_class_iris_of`] computed from the links and `pending`: the same rule, without
+/// the index.
+pub(crate) fn subject_class_iris_of_with_pending(
     stop: &EvalStop,
     store: &SparqlStore,
     resolver: &dyn ShapeResolver,

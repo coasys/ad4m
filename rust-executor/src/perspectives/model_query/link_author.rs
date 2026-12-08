@@ -348,8 +348,8 @@ pub(super) fn link_author_join(
 /// restricted to `Local` links, each with an author and a timestamp, and only
 /// links the query's `guard` admits, as hydration reads them (#1120). Without
 /// that, a forged earlier link claiming A would make the instance's author A
-/// here while the row shows someone else. Timestamps compare as strings, as
-/// hydration compares them.
+/// here while the row shows someone else. Timestamps compare as instants (the
+/// `xsd:dateTime` of the reifier); the texts hydration compares sort the same way.
 ///
 /// When several links share the earliest timestamp hydration shows whichever
 /// it met first, which the store does not fix. This requires **every** one of
@@ -403,7 +403,7 @@ pub(super) fn instance_author_filter(
     };
     let failing = author_expr(&format!("?_ia{tag}a2"), cond)?;
     Some(format!(
-        "    FILTER EXISTS {{\n{first}\n        FILTER NOT EXISTS {{\n{earlier}\n            FILTER(STR(?_ia{tag}t1) < STR(?_ia{tag}t0))\n        }}\n        FILTER NOT EXISTS {{\n{tied}\n            FILTER(STR(?_ia{tag}t2) = STR(?_ia{tag}t0) && !({failing}))\n        }}\n    }}",
+        "    FILTER EXISTS {{\n{first}\n        FILTER NOT EXISTS {{\n{earlier}\n            FILTER(?_ia{tag}t1 < ?_ia{tag}t0)\n        }}\n        FILTER NOT EXISTS {{\n{tied}\n            FILTER(?_ia{tag}t2 = ?_ia{tag}t0 && !({failing}))\n        }}\n    }}",
         first = link("0", "        "),
         earlier = link("1", "            "),
         tied = link("2", "            "),

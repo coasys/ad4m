@@ -658,7 +658,7 @@ impl Ad4mMcpHandler {
             }
         }
 
-        // Strategy 2: rdf://type matching on the resolved class's IRI (for
+        // Strategy 2: http://www.w3.org/1999/02/22-rdf-syntax-ns#type matching on the resolved class's IRI (for
         // classes that use standard RDF typing). The class was resolved from
         // the shape registry already; its shape names the IRI instances type
         // against.
@@ -669,7 +669,7 @@ impl Ad4mMcpHandler {
 
         let instance_links = match perspective
             .get_links(&LinkQuery {
-                predicate: Some("rdf://type".to_string()),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
                 target: Some(target_class),
                 ..Default::default()
             })
@@ -824,7 +824,7 @@ impl Ad4mMcpHandler {
         let prop_links = match perspective
             .get_links(&LinkQuery {
                 source: Some(shape_uri.clone()),
-                predicate: Some("sh://property".to_string()),
+                predicate: Some("http://www.w3.org/ns/shacl#property".to_string()),
                 ..Default::default()
             })
             .await
@@ -844,7 +844,7 @@ impl Ad4mMcpHandler {
             let path_links = match perspective
                 .get_links(&LinkQuery {
                     source: Some(prop_uri.clone()),
-                    predicate: Some("sh://path".to_string()),
+                    predicate: Some("http://www.w3.org/ns/shacl#path".to_string()),
                     ..Default::default()
                 })
                 .await
@@ -859,7 +859,9 @@ impl Ad4mMcpHandler {
                 let is_collection = match perspective
                     .get_links(&LinkQuery {
                         source: Some(prop_uri.clone()),
-                        predicate: Some("rdf://type".to_string()),
+                        predicate: Some(
+                            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
+                        ),
                         target: Some("ad4m://CollectionShape".to_string()),
                         ..Default::default()
                     })
@@ -1445,7 +1447,7 @@ mod tests {
                 name: format!("property{i}"),
                 is_collection: false,
                 predicate: Some(format!("repro://class/property{i}")),
-                datatype: Some("xsd://string".into()),
+                datatype: Some("http://www.w3.org/2001/XMLSchema#string".into()),
                 min_count: None,
                 max_count: Some(1),
                 node_kind: None,
@@ -1463,7 +1465,7 @@ mod tests {
             datatype: None,
             min_count: None,
             max_count: None,
-            node_kind: Some("sh://IRI".into()),
+            node_kind: Some("http://www.w3.org/ns/shacl#IRI".into()),
             getter: None,
             class: None,
             resolve_language: None,

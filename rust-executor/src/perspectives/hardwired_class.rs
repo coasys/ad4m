@@ -32,7 +32,7 @@ pub(crate) async fn subject_class_registered(
 ) -> anyhow::Result<bool> {
     let links = perspective
         .get_links(&LinkQuery {
-            predicate: Some("rdf://type".to_string()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
             target: Some("ad4m://SubjectClass".to_string()),
             ..Default::default()
         })
@@ -45,10 +45,10 @@ pub(crate) async fn subject_class_registered(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HardwiredClass {
     pub(crate) sdna: &'static str,
-    /// The `sh://path` the newest revision added: a stored shape without it
+    /// The `http://www.w3.org/ns/shacl#path` the newest revision added: a stored shape without it
     /// is older.
     pub(crate) newest_path: Option<&'static str>,
-    /// A `sh://path` a later revision removed: a stored shape declaring it
+    /// A `http://www.w3.org/ns/shacl#path` a later revision removed: a stored shape declaring it
     /// is older.
     pub(crate) removed_path: Option<&'static str>,
 }

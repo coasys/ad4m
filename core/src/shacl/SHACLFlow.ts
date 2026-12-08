@@ -440,7 +440,7 @@ export class SHACLFlow {
    * Keep in step with `toLinks`.
    */
   static readonly FLOW_LEVEL_PREDICATES: readonly string[] = [
-    "rdf://type",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
     "ad4m://flowName",
     "ad4m://interpretationHint",
     "ad4m://inputTypes",
@@ -460,7 +460,7 @@ export class SHACLFlow {
    * definition removes only these from them. Keep in step with `toLinks`.
    */
   static readonly STATE_AND_TRANSITION_PREDICATES: readonly string[] = [
-    "rdf://type",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
     "ad4m://stateName",
     "ad4m://stateValue",
     "ad4m://interpretationHint",
@@ -648,7 +648,7 @@ export class SHACLFlow {
     // Flow type
     links.push({
       source: flowUri,
-      predicate: "rdf://type",
+      predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
       target: "ad4m://Flow"
     });
 
@@ -737,7 +737,7 @@ export class SHACLFlow {
       // State type
       links.push({
         source: stateUri,
-        predicate: "rdf://type",
+        predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
         target: "ad4m://FlowState"
       });
 
@@ -815,7 +815,7 @@ export class SHACLFlow {
       // Transition type
       links.push({
         source: transitionUri,
-        predicate: "rdf://type",
+        predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
         target: "ad4m://FlowTransition"
       });
 

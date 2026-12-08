@@ -72,6 +72,28 @@ fn a_flag_link_makes_a_member_newest_first() {
 }
 
 #[test]
+fn a_reload_moves_the_members_with_the_links() {
+    let (store, rule) = indexed_store(None);
+    let s = TestSigner::generate();
+    let kept = flag_link(&s, "si://m/kept", T0 + 1);
+    store.add_link(&flag_link(&s, "si://m/gone", T0)).unwrap();
+    store.add_link(&kept).unwrap();
+    store
+        .reload(vec![kept, flag_link(&s, "si://m/new", T0 + 2)])
+        .unwrap();
+    let class = rule.class_scope();
+    assert_eq!(
+        page(&store, &class),
+        vec![
+            ("si://m/new".into(), T0 + 2),
+            ("si://m/kept".into(), T0 + 1)
+        ]
+    );
+    assert_eq!(count(&store, &class), 2);
+    assert_consistent(&store);
+}
+
+#[test]
 fn both_arrival_orders_give_one_index() {
     let s = TestSigner::generate();
     let flag = flag_link(&s, "si://m/1", T0 + 5);
@@ -243,11 +265,11 @@ fn counts_and_readiness_survive_a_reopen() {
 fn a_time_that_is_not_canonical_is_counted_for_the_class() {
     let (store, rule) = indexed_store(None);
     let s = TestSigner::generate();
-    // Signed at a whole second, stored without the milliseconds: it verifies
-    // (the signature covers the time, not its text), but its string does not
-    // sort as the executor's form does.
-    let mut odd = flag_link(&s, "si://m/odd", T0 - T0 % 1000);
-    odd.timestamp = odd.timestamp.replace(".000Z", "Z");
+    // A time between two milliseconds: the signature covers the time to the
+    // millisecond, so it verifies, but the index keeps whole milliseconds and
+    // would order it by IRI against the members of its millisecond.
+    let mut odd = flag_link(&s, "si://m/odd", T0);
+    odd.timestamp = odd.timestamp.replace(".000Z", ".0005Z");
     assert!(odd.compute_proof_valid());
     store.add_link(&flag_link(&s, "si://m/1", T0)).unwrap();
     store.add_link(&odd).unwrap();

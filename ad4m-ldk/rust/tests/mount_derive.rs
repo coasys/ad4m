@@ -14,7 +14,7 @@ use ad4m_ldk::types::{MountShapes, MountSnapshot};
 /// adder/remover, a `datatype` hasMany (`node_kind` Literal), call
 /// setter, call constructor/destructor. `members` declares before every
 /// property, yet the namespace still derives from the first property
-/// entry (`rdf://type` → `rdf://`) and the shape still lists properties
+/// entry (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type` → `http://`) and the shape still lists properties
 /// before relations. `T` occurs only in the undecorated `scratch`
 /// field — the derive's `split_for_impl` keeps the generated `impl`
 /// generic, which this golden test also proves.
@@ -37,7 +37,10 @@ struct GoldenRecord<T> {
         remover = call("remove_member", params = "{\"soft\":true}"),
     )]
     members: Vec<String>,
-    #[ad4m_property(through = "rdf://type", flag = "mountgold://Record")]
+    #[ad4m_property(
+        through = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        flag = "mountgold://Record"
+    )]
     r#type: String,
     #[ad4m_property(through = "mountgold://title", setter = call("update"))]
     title: String,
@@ -50,7 +53,7 @@ struct GoldenRecord<T> {
     #[ad4m_relation(kind = one, through = "mountgold://owner", read_only)]
     owner: String,
     /// A `datatype` relation holds literal values — `node_kind` Literal.
-    #[ad4m_relation(kind = many, through = "mountgold://score", datatype = "xsd://integer")]
+    #[ad4m_relation(kind = many, through = "mountgold://score", datatype = "http://www.w3.org/2001/XMLSchema#integer")]
     scores: Vec<u32>,
     /// `T` occurs only here — a plain state field carries no `ad4m_*`
     /// attribute, so the shape never sees it.

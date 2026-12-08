@@ -385,7 +385,7 @@ impl super::PerspectiveInstance {
             // index entry or body lands (sync may deliver them apart) —
             // the reads `load_flow_receipts` makes — or a flow is
             // registered, whose definition is written with its
-            // `rdf://type ad4m://Flow` link.
+            // `http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://Flow` link.
             if query
                 .get("where")
                 .and_then(|w| w.get("producedByFlow"))
@@ -394,7 +394,7 @@ impl super::PerspectiveInstance {
                 use crate::perspectives::flow_instance::{produced, receipt};
                 predicates.push(produced::FLOW_RECEIPT_INDEX_PREDICATE.to_string());
                 predicates.push(receipt::FLOW_RECEIPT_CONTENT_PREDICATE.to_string());
-                predicates.push("rdf://type".to_string());
+                predicates.push("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string());
             }
         }
 

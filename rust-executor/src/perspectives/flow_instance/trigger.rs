@@ -60,14 +60,14 @@ pub const FLOW_PASS_DEBOUNCE: Duration = Duration::from_millis(10);
 
 /// The parts of a `SHACLFlow` definition the fold reads: states and the
 /// value that picks the genesis, transitions, and consensus rules (on the
-/// flow or on a state). `rdf://type`, `ad4m://context` and the
+/// flow or on a state). `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`, `ad4m://context` and the
 /// interpretation fields are left out — the first two are written by every
 /// class, and none of them changes what an instance derives.
 ///
 /// A `fromRole` gate is inside the rule literal, so changing the gate is
 /// covered. Not covered: an edit to the role class's own shape, which the
 /// gate's model query reads to resolve grants. That is rare, and triggering
-/// on `sh://path` would sweep on every class registration in the perspective;
+/// on `http://www.w3.org/ns/shacl#path` would sweep on every class registration in the perspective;
 /// such an edit is picked up on the next flow-relevant diff instead.
 pub const FLOW_DEFINITION_PREDICATES: [&str; 7] = [
     "ad4m://consensusRule",
@@ -615,7 +615,11 @@ mod tests {
     fn application_data_is_not_a_touch() {
         let diff = DecoratedPerspectiveDiff::from_additions(vec![
             link("flux://message/1", "flux://body", "literal:string:hi"),
-            link("ns://task/1", "rdf://type", "ns://Task"),
+            link(
+                "ns://task/1",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ns://Task",
+            ),
             // A legacy cache or mark link: nothing reads it any more.
             link(
                 "ad4m://flow/instance/i",
@@ -701,12 +705,16 @@ mod tests {
         }
     }
 
-    /// `rdf://type` and `ad4m://context` are written by every class, so they
+    /// `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` and `ad4m://context` are written by every class, so they
     /// are not a definition change.
     #[test]
     fn generic_class_links_are_not_a_definition_change() {
         let diff = DecoratedPerspectiveDiff::from_additions(vec![
-            link("ns://Flow", "rdf://type", "ad4m://Flow"),
+            link(
+                "ns://Flow",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             link("ns://Flow", "ad4m://context", "literal:string:x"),
         ]);
         assert!(FlowTouch::of_diff(&diff).is_empty());

@@ -874,7 +874,12 @@ fn an_import_into_a_ready_class_ends_with_the_incremental_index() {
             .collect(),
     };
     std::fs::write(file.path(), serde_json::to_string(&snapshot).unwrap()).unwrap();
-    let stats = store.import_links_file(file.path(), &crate::identity::resolver::ImportSigners::default()).unwrap();
+    let stats = store
+        .import_links_file(
+            file.path(),
+            &crate::identity::resolver::ImportSigners::default(),
+        )
+        .unwrap();
     assert_eq!(stats.imported, links.len());
 
     // The import wrote the entries of its links: ready with no build.

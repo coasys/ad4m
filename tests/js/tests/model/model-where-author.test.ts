@@ -43,8 +43,9 @@ const BOB = "did:key:zBobTheAppointee";
 
 /** `linkAs` links carry a signature that does not verify, and model queries
  *  withhold those by default (#1113). This suite is about `author`, not
- *  signatures, so every query opts in. The default is tested in
- *  model-unverified-links.test.ts. */
+ *  signatures, so every query opts in. The opt-in does not make a node an
+ *  instance: class membership reads verified links only. The default is tested
+ *  in model-unverified-links.test.ts. */
 const UNVERIFIED = { includeUnverified: true } as const;
 
 describe("Ad4mModel — where author: nested per link, side by side both", function () {
@@ -68,14 +69,15 @@ describe("Ad4mModel — where author: nested per link, side by side both", funct
     } as any);
   }
 
-  /** A role instance created by `creator` (it writes the earliest link). */
+  /** A role instance created by `creator` (it writes the earliest link). My
+   *  signed flag link makes the node an instance; the older link of another
+   *  `creator` makes that agent the instance author. */
   async function roleInstanceBy(creator: string): Promise<string> {
     const id = Literal.from(`role-instance-${Math.random()}`).toUrl();
-    if (creator === me) {
-      await perspective.add({ source: id, predicate: "test://role_grant_type", target: "test://reviewer" });
-    } else {
+    if (creator !== me) {
       await linkAs(creator, id, "test://role_grant_type", "test://reviewer", 60_000);
     }
+    await perspective.add({ source: id, predicate: "test://role_grant_type", target: "test://reviewer" });
     return id;
   }
 

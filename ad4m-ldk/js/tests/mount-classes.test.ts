@@ -41,7 +41,7 @@ const HAND_WRITTEN_SHAPE = {
         { action: "call", source: "this", predicate: "delete", target: "{}" },
     ],
     properties: [
-        { path: "rdf://type", name: "type", has_value: "mounttest://Thing", min_count: 1, max_count: 1 },
+        { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "type", has_value: "mounttest://Thing", min_count: 1, max_count: 1 },
         { path: "mounttest://title", name: "title", max_count: 1, writable: true, setter: updateCall },
         { path: "mounttest://done", name: "done", max_count: 1, writable: true, setter: updateCall },
         { path: "mounttest://tag", name: "tags", collection: true, writable: true, setter: updateCall },

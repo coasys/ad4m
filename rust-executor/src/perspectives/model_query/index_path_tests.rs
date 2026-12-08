@@ -398,8 +398,8 @@ async fn a_cursor_query_goes_to_sparql() {
     assert!(!world.compare(&second, "second page").await);
 }
 
-/// A member whose flag time is not in the executor's form makes the class go
-/// to SPARQL, which then gives what it always gave.
+/// A member whose flag time is not a whole millisecond makes the class go to
+/// SPARQL, which orders by the exact instant.
 #[tokio::test]
 async fn a_time_not_in_the_executor_form_goes_to_sparql() {
     let world = World::empty();
@@ -409,10 +409,11 @@ async fn a_time_not_in_the_executor_form_goes_to_sparql() {
     }
     world.index();
     let q = query(json!({"limit": 3}));
-    assert!(world.compare(&q, "canonical").await);
+    assert!(world.compare(&q, "whole milliseconds").await);
     let mut odd = flag_link(&s, "si://m/odd", T0 + 10);
-    // The same time, without milliseconds: still signed, not canonical.
-    odd.timestamp = odd.timestamp.replace(".010Z", ".01Z");
+    // A time between two milliseconds: still signed (the signature covers the
+    // millisecond), but the index holds whole milliseconds.
+    odd.timestamp = odd.timestamp.replace(".010Z", ".0105Z");
     assert!(odd.compute_proof_valid(), "the timestamp still verifies");
     world.add(&odd);
     assert!(!world.compare(&q, "noncanonical").await);
@@ -420,7 +421,7 @@ async fn a_time_not_in_the_executor_form_goes_to_sparql() {
     let rule = world.indexed.scope_index_rule("Message").unwrap();
     assert!(!world.indexed.scope_index_first_noncanonical(&rule));
     world.remove(&odd);
-    assert!(world.compare(&q, "canonical again").await);
+    assert!(world.compare(&q, "whole milliseconds again").await);
 }
 
 /// The index is read only when it is ready and holds this shape's rule, and

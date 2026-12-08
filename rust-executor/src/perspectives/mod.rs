@@ -261,6 +261,11 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                     "✅ SPARQL store for perspective {} already has data, skipping rebuild",
                     handle_clone.uuid
                 );
+                // The type rules are not stored: without them a write classifies
+                // nothing. Installed after the sweep and the migrations, so the
+                // index is built from what they leave (a rebuild below installs
+                // them itself).
+                p.refresh_type_index();
             } else {
                 match p.get_links(&LinkQuery::default()).await {
                     Ok(links) => {

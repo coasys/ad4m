@@ -62,7 +62,7 @@ impl AbstractIndex {
             type_once = guard.join_once(
                 "?_gr_type",
                 "?targetClass",
-                "<rdf://type>",
+                "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
                 "<ad4m://SubjectClass>"
             ),
             shape_once = guard.join_once("?_gr_shape", "?targetClass", "<ad4m://shape>", "?shape"),
@@ -90,11 +90,16 @@ impl AbstractIndex {
             type_once = guard.join_once(
                 "?_ga_type",
                 "?targetClass",
-                "<rdf://type>",
+                "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
                 "<ad4m://SubjectClass>"
             ),
             shape_once = guard.join_once("?_ga_shape", "?targetClass", "<ad4m://shape>", "?shape"),
-            prop_once = guard.join_once("?_ga_prop", "?shape", "<sh://property>", "?prop"),
+            prop_once = guard.join_once(
+                "?_ga_prop",
+                "?shape",
+                "<http://www.w3.org/ns/shacl#property>",
+                "?prop"
+            ),
             alias_once = guard.join_once(
                 "?_ga_alias",
                 "?prop",
@@ -153,6 +158,11 @@ impl AbstractIndex {
             abstract_classes,
             aliases,
         })
+    }
+
+    /// The stored abstract classes, by target class IRI.
+    pub fn abstract_class_iris(&self) -> impl Iterator<Item = &str> {
+        self.abstract_classes.iter().map(String::as_str)
     }
 
     /// Whether `class` (a target class IRI, or a class name) is abstract.
