@@ -1624,7 +1624,7 @@ mod tests {
     use crate::identity::resolver::Resolver;
     use crate::types::{AuthInfoInput, CapabilityInput, ResourceInput};
     use ad4m_identity_core::build::{add_unsigned, cosign, revoke, sign_domain, Signer};
-    use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
+    use ad4m_identity_core::{DeviceKey, KeyLife};
     use ed25519_dalek::SigningKey;
     use std::sync::atomic::Ordering;
 
@@ -1678,15 +1678,7 @@ mod tests {
         let bot = signing_key(seed.wrapping_add(2));
         let enc = |key: &SigningKey| crate::identity::device::enc_key_of(&key.key()).unwrap();
         add_key(&mut log, phone.key(), enc(&phone), KeyLife::Standing);
-        add_key(
-            &mut log,
-            bot.key(),
-            enc(&bot),
-            KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 4_000_000_000,
-            }),
-        );
+        add_key(&mut log, bot.key(), enc(&bot), KeyLife::Bot);
         let did = did_of(&log.scid());
         let world = World {
             service: service(log.events.clone()),
@@ -1789,15 +1781,7 @@ mod tests {
         let bot = signing_key(seed.wrapping_add(2));
         let enc = |key: &SigningKey| crate::identity::device::enc_key_of(&key.key()).unwrap();
         add_key(&mut log, phone.key(), enc(&phone), KeyLife::Standing);
-        add_key(
-            &mut log,
-            bot.key(),
-            enc(&bot),
-            KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 4_000_000_000,
-            }),
-        );
+        add_key(&mut log, bot.key(), enc(&bot), KeyLife::Bot);
         let did = did_of(&log.scid());
         let store = Arc::new(FakeStore::new(log.events.clone()));
         let backend: Arc<dyn IdentityBackend> = store.clone();

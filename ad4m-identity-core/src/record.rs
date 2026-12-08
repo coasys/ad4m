@@ -483,7 +483,7 @@ pub fn own_fact<'a>(
     let device = state.keys.get(key_id)?;
     if fact.scid != *chain.id()
         || fact.key_id != key_id
-        || !device.scopes.is_empty()
+        || device.bot
         || !state.key_valid_at(key_id, head)
     {
         return None;
@@ -859,7 +859,7 @@ fn writer_at<'a>(
         return Ok((Writer::Master(m.id.clone()), &m.sign));
     }
     match state.keys.get(signer) {
-        Some(r) if r.scopes.is_empty() && state.key_valid_at(&r.id, seq) => {
+        Some(r) if !r.bot && state.key_valid_at(&r.id, seq) => {
             Ok((Writer::Device(r.id.clone()), &r.sign))
         }
         _ => Err(RecordError::Signer(signer.to_string())),
@@ -1037,7 +1037,7 @@ pub fn readers(
     let mut out: BTreeMap<String, Multikey> = state
         .keys
         .values()
-        .filter(|r| r.scopes.is_empty() && state.key_valid_at(&r.id, head_seq))
+        .filter(|r| !r.bot && state.key_valid_at(&r.id, head_seq))
         .filter_map(|r| r.enc.clone().map(|enc| (r.id.clone(), enc)))
         .collect();
     if let Some(key) = recovery_key {

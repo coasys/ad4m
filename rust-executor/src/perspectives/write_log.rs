@@ -235,8 +235,8 @@ mod tests {
     }
 
     /// Each store write logs what it did: adding new links logs them; a
-    /// removal, a link written again, a diff with removals and a clear (or a
-    /// reload, which starts with one) log `Other`.
+    /// removal, a link written again, a diff with removals, a clear and a
+    /// reload log `Other`.
     #[test]
     fn each_store_write_logs_what_it_did() {
         use crate::agent::signatures::TestSigner;

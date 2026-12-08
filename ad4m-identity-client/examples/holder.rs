@@ -8,7 +8,7 @@
 //! {"cmd":"connect","url":"…","token":"","custody":true}         -> {"ok":true,"enc"}
 //! {"cmd":"prepareDevice"}                                       -> {"sign","enc","device","expires"}
 //! {"cmd":"create","name":"Home","kind":"desktop-app"}           -> {"did","scid","seq","words","record"}
-//! {"cmd":"open","did":"did:scid:…","store":"http://…"}           -> {"link","offerString","offerId"}
+//! {"cmd":"open","did":"did:scid:…","store":"http://…","bot":true?} -> {"link","offerString","offerId"}
 //! {"cmd":"scan","did":"…","store":"http://…","device":"coasys:device:1:…"} -> {"offerId"}
 //! {"cmd":"waitClaim"}                                -> {"matchCode","deviceKey","hint","canKeepMaster"}
 //! {"cmd":"confirm","name":"Desk","kind":"desktop-app","keepMaster":true}
@@ -427,18 +427,14 @@ async fn main() {
                 async {
                     let did = field(&command, "did")?;
                     let store = field(&command, "store")?;
-                    let flow = LinkFlow::open(
-                        &executor,
-                        &vault,
-                        did,
-                        OfferKind::Node,
-                        None,
-                        store,
-                        &CLOCK,
-                        &RANDOM,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    let kind = match command["bot"].as_bool() {
+                        Some(true) => OfferKind::Bot,
+                        _ => OfferKind::Node,
+                    };
+                    let flow =
+                        LinkFlow::open(&executor, &vault, did, kind, None, store, &CLOCK, &RANDOM)
+                            .await
+                            .map_err(|e| e.to_string())?;
                     let answer = json!({
                         "link": flow.link(),
                         "offerString": flow.offer_string(),

@@ -5,8 +5,7 @@
 //! types live in `ad4m-ldk/js/src/types.ts`. Events travel as opaque JSON
 //! objects: the store and the executor read each one with the identity
 //! core, the agent language never does. Hashes, key ids and multikeys are
-//! plain strings and a bot scope is plain JSON, so this crate does not
-//! depend on the identity core.
+//! plain strings, so this crate does not depend on the identity core.
 //!
 //! JSON field names are camelCase. An absent optional field is `null`,
 //! except on the signed offer and claim, whose absent fields are left out
@@ -41,8 +40,6 @@ pub struct LogPage {
     #[serde(default)]
     pub note: Option<VouchNote>,
     pub vouched: bool,
-    #[serde(default)]
-    pub pauses: Vec<PauseRecord>,
 }
 
 /// The most events a log page carries.
@@ -103,15 +100,9 @@ pub struct KeyIndexEntry {
     /// Seq of the unlink that stopped it signing anything new.
     #[serde(default)]
     pub unlinked: Option<u64>,
-    /// The bot scope in force at the head.
+    /// The key carries the bot mark.
     #[serde(default)]
-    pub bot: Option<serde_json::Value>,
-    /// The bot scope's expiry; `None` for a standing key or a master (only a bot key expires).
-    #[serde(default)]
-    pub expires: Option<u64>,
-    /// A bot key under a pause record in force; false for every other key.
-    #[serde(default)]
-    pub paused: bool,
+    pub bot: bool,
     /// The position the answer describes.
     pub head: SignedHead,
 }
@@ -213,31 +204,13 @@ pub struct VouchNote {
     pub sig: String,
 }
 
-/// The position of the key that signed an offer or a pause record.
+/// The position of the key that signed an offer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedBy {
     pub key_id: String,
     pub kel_seq: u64,
     pub kel_hash: String,
-}
-
-/// A bot key's pause record: the bot's owner stops the bot without revoking
-/// its key.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PauseRecord {
-    pub scid: String,
-    /// A bot key.
-    pub key_id: String,
-    pub paused: bool,
-    pub version: u64,
-    /// A non-bot device key of the owner, at the head.
-    pub by: SignedBy,
-    /// `coasys:pause`.
-    pub sig: String,
-    /// Set by the store, outside the signature.
-    pub stored_at: u64,
 }
 
 /// "node" = an executor.
@@ -263,9 +236,6 @@ pub struct Offer {
     /// A bound offer: only this signing key may claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
-    /// A bot offer's scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot: Option<serde_json::Value>,
 }
 
 /// `coasys:offer` over {offer, by}, by the current master key.

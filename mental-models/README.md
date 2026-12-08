@@ -71,6 +71,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
           - [Private record](agents/identity/person-identity/store-data/private-record.md)
           - [Request box](agents/identity/person-identity/store-data/request-box.md)
         - [Joining](agents/identity/person-identity/joining.md)
+        - [Bots](agents/identity/person-identity/bots.md)
         - [Custody channel](agents/identity/person-identity/custody-channel.md)
         - [Master key](agents/identity/person-identity/master-key/README.md)
           - [Rotation](agents/identity/person-identity/master-key/rotation.md)
