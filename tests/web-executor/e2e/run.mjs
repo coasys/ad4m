@@ -53,7 +53,8 @@ import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promis
 import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { createSocket } from 'node:dgram';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -708,28 +709,39 @@ const cases = [
       }
       throw err;
     }
-    const TURN_PORT = 13478;
-    const TURN_AUTH = { 'call-e2e': 'call-e2e-secret' };
-    const turn = new Turn({
-      authMech: 'long-term',
-      credentials: TURN_AUTH,
-      realm: 'call-e2e',
-      listeningPort: TURN_PORT,
-      debugLevel: 'ERROR',
+    // A free UDP port on loopback, so parallel CI runs do not collide.
+    const TURN_PORT = await new Promise((resolve, reject) => {
+      const probe = createSocket('udp4');
+      probe.once('error', reject);
+      probe.bind(0, '127.0.0.1', () => { const { port } = probe.address(); probe.close(() => resolve(port)); });
     });
-    turn.start();
-    const linkServer = await spawnLinkServer();
+    // A per-run credential, never committed: the relay only exists for this test.
+    const TURN_USER = `call-e2e-${randomBytes(4).toString('hex')}`;
+    const TURN_CREDENTIAL = randomBytes(18).toString('base64url');
     const ROOM = { language: 'ad4m-web-e2e-call-room', roomId: 'e2e-call-room' };
-    const ctxA = await browser.newContext();
-    const ctxB = await browser.newContext();
     const shots = process.env.E2E_SCREENSHOTS;
+    let turn, linkServer, ctxA, ctxB;
     try {
+      // Loopback only: node-turn otherwise listens (and relays) on every interface.
+      turn = new Turn({
+        authMech: 'long-term',
+        credentials: { [TURN_USER]: TURN_CREDENTIAL },
+        realm: 'call-e2e',
+        listeningIps: ['127.0.0.1'],
+        relayIps: ['127.0.0.1'],
+        listeningPort: TURN_PORT,
+        debugLevel: 'ERROR',
+      });
+      turn.start();
+      linkServer = await spawnLinkServer();
+      ctxA = await browser.newContext();
+      ctxB = await browser.newContext();
       const built = await buildServerLinkBundle({ serverUrl: linkServer.url, roomId: ROOM.roomId, hostKey: ROOM.language, outDir: out });
       const bundleUrl = `${origin}/${path.basename(built.path)}`;
       // What WE's deploy sets from VITE_ICE_SERVERS: TURN first. A fixed
       // credential here — `secret` minting needs coturn's use-auth-secret,
       // which node-turn does not implement.
-      const boot = { iceServers: [{ urls: [`turn:127.0.0.1:${TURN_PORT}`], username: 'call-e2e', credential: 'call-e2e-secret' }] };
+      const boot = { iceServers: [{ urls: [`turn:127.0.0.1:${TURN_PORT}`], username: TURN_USER, credential: TURN_CREDENTIAL }] };
       const a = await openPage(ctxA, 'callA');
       const b = await openPage(ctxB, 'callB');
       await e(a, (cfg) => globalThis.e2e.single(null, cfg), boot);
@@ -783,10 +795,10 @@ const cases = [
       return `relay on both (${statusA.participants[0].id.slice(-12)}), ${joinA.sfuIceServers} ICE servers each, ` +
         `A: ${statusA.participants[0].agent === didB ? 'B' : '??'} on tile, video flowing, via node-turn :${TURN_PORT}`;
     } finally {
-      await ctxA.close();
-      await ctxB.close();
-      await linkServer.close();
-      turn.stop();
+      await ctxA?.close().catch(() => {});
+      await ctxB?.close().catch(() => {});
+      await linkServer?.close().catch(() => {});
+      try { turn?.stop(); } catch { /* never started */ }
     }
   }],
 
