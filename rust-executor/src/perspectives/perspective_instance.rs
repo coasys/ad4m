@@ -1321,10 +1321,20 @@ impl PerspectiveInstance {
         let Some(url) = self.persisted.load().shared_url.clone() else {
             return false;
         };
-        let Some(address) = url.strip_prefix("neighbourhood://") else {
-            return false;
+        let address = match crate::neighbourhoods::neighbourhood_address(&url) {
+            Ok(address) => address,
+            Err(e) => {
+                // Permanently invalid: no backoff will fix a URL that does not parse.
+                log::error!(
+                    "ensure_link_language: shared_url {} of perspective {} is not a neighbourhood URL: {}",
+                    url,
+                    self.uuid,
+                    e
+                );
+                return false;
+            }
         };
-        let neighbourhood = match LanguageController::get_neighbourhood(address.to_string()).await {
+        let neighbourhood = match LanguageController::get_neighbourhood(address).await {
             Ok(Some(neighbourhood)) => neighbourhood,
             Ok(None) => {
                 log::warn!(

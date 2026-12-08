@@ -345,9 +345,11 @@ const cases = [
     ad4mB = new Ad4mClient(URL_, '', { webSocketImpl: b.WorkerSocket });
     const unlock = await ad4mB.agent.unlock('attach-b-pass', false);
     if (!unlock.isUnlocked) fail('agent did not unlock');
-    const handle = await handleOf(ad4mB, perspB.uuid);
-    if (!handle) fail('the joined perspective did not come back');
-    if (handle.state !== 'SYNCED') fail(`state after corrupt restore: ${handle.state}`);
+    const handle0 = await handleOf(ad4mB, perspB.uuid);
+    if (!handle0) fail('the joined perspective did not come back');
+    // A correct attach passes through installed-but-not-synced (and may retry
+    // initialization), so wait, bounded, for the eventual SYNCED state.
+    const handle = await waitSynced(ad4mB, perspB.uuid, 'sync after corrupt restore', 60000);
     if (handle.sharedUrl !== nhUrl) fail(`sharedUrl after corrupt restore: ${handle.sharedUrl}`);
     return `state ${handle.state}, neighbourhood column dropped on read`;
   }],
