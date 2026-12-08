@@ -15,6 +15,12 @@ wasm32-unknown-unknown`, which also gives the Wasm size.
   `boot` and `dispatch`). The executor's own `--lib` tests do
   not build for wasm32 (its ring-2 test modules use native-only helpers), so tests that need
   the real crate on wasm32 go here.
+- Node under the test runner gets `NODE_ARGS` from `.cargo/config.toml`, which keeps V8's
+  compilers on the main thread: the runner ends Node with `process.exit()`, which in Node 24
+  can deadlock against a background compile after every test passed
+  (<https://github.com/nodejs/node/issues/64274>). `tests/node_flags.rs` pins the flags. A
+  `NODE_ARGS` of your own replaces them. This covers every wasm-bindgen test crate of the
+  workspace.
 - Native: `#![cfg(target_arch = "wasm32")]` and a wasm32-only dependency, so it is an empty
   lib with no dependencies and changes no native build.
 - Not the web executor's entry crate (that is S9's `web-executor/`), and never published.
