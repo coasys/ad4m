@@ -324,10 +324,6 @@ describe("Ad4mModel — links option (per-link rows)", function () {
 
   it("a live query re-fires when a link on an undeclared links IRI is added", async () => {
     const post = await TestPost.create(perspective, { title: "watched" });
-    // Let the executor's 250 ms subscription batch drain first. Otherwise the
-    // setup links above land in the same batch as the tombstone and re-run the
-    // subscription on their own, which would hide a missing trigger predicate.
-    await sleep(1000);
 
     const all: TestPost[][] = [];
     const live = TestPost.query(perspective, { where: { id: post.id }, links: [TOMBSTONE] } as any);
@@ -363,10 +359,6 @@ describe("Ad4mModel — links option (per-link rows)", function () {
     const post = await TestPost.create(perspective, { title: "outer" });
     const c = await TestComment.create(perspective, { body: "inner" });
     await post.addComments(c.id);
-    // Let the executor's 250 ms subscription batch drain first. Otherwise the
-    // setup links above land in the same batch as the tombstone and re-run the
-    // subscription on their own, which would hide a missing trigger predicate.
-    await sleep(1000);
 
     const all: TestPost[][] = [];
     const live = TestPost.query(perspective, {

@@ -170,6 +170,7 @@ dependencies = [
  "sodoken",
  "spareval",
  "spargebra",
+ "sparql-reads",
  "str0m",
  "sys_traits",
  "sysinfo 0.38.4",
@@ -17023,6 +17024,14 @@ source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4
 dependencies = [
  "oxrdf",
  "rand 0.8.5",
+ "spargebra",
+]
+
+[[package]]
+name = "sparql-reads"
+version = "0.1.0"
+dependencies = [
+ "oxrdf",
  "spargebra",
 ]
 

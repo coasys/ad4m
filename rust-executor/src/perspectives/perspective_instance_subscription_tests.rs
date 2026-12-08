@@ -67,8 +67,52 @@ async fn next_update_event_for(
         })
 }
 
-async fn is_registered(perspective: &PerspectiveInstance, id: &str) -> bool {
-    perspective.subscribed_queries.lock().await.contains_key(id)
+fn is_registered(perspective: &PerspectiveInstance, id: &str) -> bool {
+    perspective.held_result(id).is_some()
+}
+
+/// Open a SPARQL live query under a new id.
+async fn open_query(
+    perspective: &PerspectiveInstance,
+    query: &str,
+    connection: &str,
+    subscriber: Option<String>,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    perspective
+        .subscribe_and_query(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            query.into(),
+            id.clone(),
+            connection.into(),
+            subscriber,
+        )
+        .await
+        .expect("subscribe");
+    id
+}
+
+/// Open a model live query under a new id: the id and the first result.
+async fn open_model(
+    perspective: &PerspectiveInstance,
+    classes: impl Into<crate::perspectives::model_query::QueryClasses>,
+    query: &str,
+    connection: &str,
+    subscriber: Option<String>,
+) -> (String, Value) {
+    let id = uuid::Uuid::new_v4().to_string();
+    let first = perspective
+        .model_subscribe_and_query(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            classes.into(),
+            wire(query),
+            id.clone(),
+            connection.into(),
+            subscriber,
+        )
+        .await
+        .expect("model subscribe");
+    (id, first.result.expect("first result"))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -76,36 +120,16 @@ async fn a_model_subscriber_keeps_its_updates_when_another_disposes() {
     let (mut perspective, _shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
     let query_json = r#"{"where":{"owner":"alice"}}"#;
 
-    let (id1, _, _) = perspective
-        .model_subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            "Task".into(),
-            wire(query_json),
-            uuid::Uuid::new_v4().to_string(),
-            "c".into(),
-            None,
-        )
-        .await
-        .expect("first model subscribe");
-    let (id2, _, _) = perspective
-        .model_subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            "Task".into(),
-            wire(query_json),
-            uuid::Uuid::new_v4().to_string(),
-            "c".into(),
-            None,
-        )
-        .await
-        .expect("second model subscribe");
+    let (id1, _) = open_model(&perspective, "Task", query_json, "c", None).await;
+    let (id2, _) = open_model(&perspective, "Task", query_json, "c", None).await;
     assert_ne!(id1, id2, "each subscriber gets its own subscription");
 
     let mut rx = get_global_pubsub().await.subscribe_events();
 
     assert!(perspective.dispose_query_subscription(&id1, "c").await);
-    assert!(!is_registered(&perspective, &id1).await);
+    assert!(!is_registered(&perspective, &id1));
     assert!(
-        is_registered(&perspective, &id2).await,
+        is_registered(&perspective, &id2),
         "one subscriber's dispose must leave the other's subscription"
     );
 
@@ -123,9 +147,7 @@ async fn a_model_subscriber_keeps_its_updates_when_another_disposes() {
         )
         .await
         .expect("create_subject(Task)");
-    perspective
-        .check_subscribed_queries(ChangedPredicates::CheckAll)
-        .await;
+    perspective.check_subscribed_queries().await;
 
     let update = next_update_for(&mut rx, &perspective.uuid, &id2).await;
     assert!(
@@ -134,7 +156,7 @@ async fn a_model_subscriber_keeps_its_updates_when_another_disposes() {
     );
 
     assert!(perspective.dispose_query_subscription(&id2, "c").await);
-    assert!(!is_registered(&perspective, &id2).await);
+    assert!(!is_registered(&perspective, &id2));
     assert!(
         !perspective.dispose_query_subscription(&id2, "c").await,
         "disposing an unknown id reports false"
@@ -144,28 +166,10 @@ async fn a_model_subscriber_keeps_its_updates_when_another_disposes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_query_subscriber_keeps_its_updates_when_another_connection_disposes() {
     let (mut perspective, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
-    let query = "SELECT ?s ?o WHERE { ?s <ns://title> ?o . }".to_string();
+    let query = "SELECT ?s ?o WHERE { ?s <ns://title> ?o . }";
 
-    let (id1, _, _) = perspective
-        .subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            query.clone(),
-            uuid::Uuid::new_v4().to_string(),
-            "a".into(),
-            None,
-        )
-        .await
-        .expect("first subscribe");
-    let (id2, _, _) = perspective
-        .subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            query.clone(),
-            uuid::Uuid::new_v4().to_string(),
-            "b".into(),
-            None,
-        )
-        .await
-        .expect("second subscribe");
+    let id1 = open_query(&perspective, query, "a", None).await;
+    let id2 = open_query(&perspective, query, "b", None).await;
     assert_ne!(id1, id2, "each subscriber gets its own subscription");
 
     let mut rx = get_global_pubsub().await.subscribe_events();
@@ -173,7 +177,7 @@ async fn a_query_subscriber_keeps_its_updates_when_another_connection_disposes()
     // A connection can end only its own subscriptions.
     assert!(!perspective.dispose_query_subscription(&id2, "a").await);
     assert!(perspective.dispose_query_subscription(&id1, "a").await);
-    assert!(is_registered(&perspective, &id2).await);
+    assert!(is_registered(&perspective, &id2));
 
     perspective
         .add_link(
@@ -188,11 +192,7 @@ async fn a_query_subscriber_keeps_its_updates_when_another_connection_disposes()
         )
         .await
         .expect("add_link");
-    perspective
-        .check_subscribed_queries(ChangedPredicates::Specific(
-            HashSet::from(["ns://title".to_string()]).into(),
-        ))
-        .await;
+    perspective.check_subscribed_queries().await;
 
     let event = next_update_event_for(&mut rx, &perspective.uuid, &id2).await;
     let update = &event.payload;
@@ -220,28 +220,10 @@ async fn a_rerun_update_reaches_only_its_subscriber() {
         .persisted
         .update(|h| h.owners = Some(vec![u.clone(), v.clone()]))
         .await;
-    let query = "SELECT ?s ?o WHERE { ?s <ns://audience-title> ?o . }".to_string();
+    let query = "SELECT ?s ?o WHERE { ?s <ns://audience-title> ?o . }";
 
-    let (id_u, _, _) = perspective
-        .subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            query.clone(),
-            uuid::Uuid::new_v4().to_string(),
-            "u-connection".into(),
-            Some(u.clone()),
-        )
-        .await
-        .expect("U subscribes");
-    let (id_v, _, _) = perspective
-        .subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            query.clone(),
-            uuid::Uuid::new_v4().to_string(),
-            "v-connection".into(),
-            Some(v.clone()),
-        )
-        .await
-        .expect("V subscribes");
+    let id_u = open_query(&perspective, query, "u-connection", Some(u.clone())).await;
+    let id_v = open_query(&perspective, query, "v-connection", Some(v.clone())).await;
     assert_ne!(id_u, id_v, "two agents' subscriptions are not shared");
 
     let mut rx = get_global_pubsub().await.subscribe_events();
@@ -258,11 +240,7 @@ async fn a_rerun_update_reaches_only_its_subscriber() {
         )
         .await
         .expect("add_link");
-    perspective
-        .check_subscribed_queries(ChangedPredicates::Specific(
-            HashSet::from(["ns://audience-title".to_string()]).into(),
-        ))
-        .await;
+    perspective.check_subscribed_queries().await;
 
     let mut got = std::collections::BTreeMap::new();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -360,20 +338,16 @@ async fn a_live_query_reads_its_subscribers_local_links_and_no_ones_else() {
     let mut subscriptions = Vec::new();
     let mut first = Vec::new();
     for did in [&alice, &bob] {
-        let (id, _, initial) = perspective
-            .viewed_as(Some(did))
-            .model_subscribe_and_query(
-                &crate::perspectives::sparql_store::EvalStop::none(),
-                "Memo".into(),
-                Default::default(),
-                uuid::Uuid::new_v4().to_string(),
-                format!("{did}-connection"),
-                Some(did.clone()),
-            )
-            .await
-            .expect("model subscribe");
+        let (id, initial) = open_model(
+            &perspective.viewed_as(Some(did)),
+            "Memo",
+            "{}",
+            &format!("{did}-connection"),
+            Some(did.clone()),
+        )
+        .await;
         subscriptions.push(id);
-        first.push(initial);
+        first.push(initial.to_string());
     }
     assert!(
         first[0].contains("first-note"),
@@ -402,15 +376,12 @@ async fn a_live_query_reads_its_subscribers_local_links_and_no_ones_else() {
         )
         .await
         .expect("the second Local link");
-    perspective
-        .check_subscribed_queries_with(
-            ChangedPredicates::NoneRecorded,
-            HashMap::from([(
-                alice.clone(),
-                ChangedPredicates::Specific(HashSet::from(["ns://memo_note".to_string()]).into()),
-            )]),
-        )
-        .await;
+    perspective.check_subscribed_queries().await;
+    assert_eq!(
+        subscriptions::reruns::count(&subscriptions[1]),
+        0,
+        "Alice's private write runs nothing of Bob's"
+    );
     let update = next_update_for(&mut rx, &perspective.uuid, &subscriptions[0]).await;
     assert!(
         update.to_string().contains("second-note"),
@@ -427,12 +398,7 @@ async fn a_live_query_reads_its_subscribers_local_links_and_no_ones_else() {
         )
         .await
         .expect("the Shared write");
-    perspective
-        .check_subscribed_queries_with(
-            ChangedPredicates::Specific(HashSet::from(["ns://memo_title".to_string()]).into()),
-            HashMap::new(),
-        )
-        .await;
+    perspective.check_subscribed_queries().await;
     let bobs = next_update_for(&mut rx, &perspective.uuid, &subscriptions[1]).await;
     assert!(bobs.to_string().contains("sentinel-title"), "{bobs}");
     assert!(
@@ -452,27 +418,16 @@ const NOTE_SDNA: &str = r#"{
   ]
 }"#;
 
-/// One subscription over two classes (#1238) re-runs on a write to a predicate
-/// only one of them declares, for each of the two. With the trigger set of
-/// only one class, the other class's edit would be skipped as disjoint.
+/// One subscription over two classes re-runs on a write to a predicate only one
+/// of them declares, for each of the two.
 #[tokio::test(flavor = "multi_thread")]
 async fn union_model_subscription_reruns_on_an_edit_to_either_class() {
     let (mut perspective, _shapes, ctx) =
         setup_perspective_no_llm(&[("Task", TASK_SDNA), ("Note", NOTE_SDNA)]).await;
     let classes =
         crate::perspectives::model_query::QueryClasses::union(vec!["Task".into(), "Note".into()]);
-    let (id, _, initial) = perspective
-        .model_subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            classes,
-            wire(r#"{"count":true}"#),
-            uuid::Uuid::new_v4().to_string(),
-            "c".into(),
-            None,
-        )
-        .await
-        .expect("union model subscribe");
-    assert!(initial.contains("\"totalCount\":0"), "{initial}");
+    let (id, initial) = open_model(&perspective, classes, r#"{"count":true}"#, "c", None).await;
+    assert_eq!(initial["totalCount"], 0, "{initial}");
 
     let mut rx = get_global_pubsub().await.subscribe_events();
 
@@ -505,13 +460,23 @@ async fn union_model_subscription_reruns_on_an_edit_to_either_class() {
             )
             .await
             .unwrap_or_else(|e| panic!("create_subject({class}): {e}"));
-        // Only a link on the predicate one class declares is reported as
-        // written, so the trigger must hold that class's rules.
-        let mut writes = subscription_triggers::Writes::new();
-        writes.record(base, changed, "literal://string:edited");
+        perspective.check_subscribed_queries().await;
+        next_update_for(&mut rx, &perspective.uuid, &id).await;
+        // One link on a predicate that only this class declares.
         perspective
-            .check_subscribed_queries(ChangedPredicates::Specific(writes))
-            .await;
+            .add_link(
+                Link {
+                    source: base.into(),
+                    predicate: Some(changed.into()),
+                    target: "literal://string:edited".into(),
+                },
+                LinkStatus::Shared,
+                None,
+                &ctx,
+            )
+            .await
+            .expect("edit");
+        perspective.check_subscribed_queries().await;
         let update = next_update_for(&mut rx, &perspective.uuid, &id)
             .await
             .to_string();
@@ -522,65 +487,31 @@ async fn union_model_subscription_reruns_on_an_edit_to_either_class() {
     }
 }
 
-/// A diff whose changed predicates are outside every requested class's trigger
-/// set does not re-run a union subscription. The Task is written for real, so
-/// the query's result *has* changed: a re-run would push it. Reporting only
-/// a link on `ns://unrelated` must therefore produce no push, which an empty
-/// ("re-run on every write") trigger set would.
+/// A write on a predicate none of the requested classes reads does not re-run a
+/// union subscription.
 #[tokio::test(flavor = "multi_thread")]
 async fn union_model_subscription_ignores_a_write_outside_its_classes() {
     let (mut perspective, _shapes, ctx) =
         setup_perspective_no_llm(&[("Task", TASK_SDNA), ("Note", NOTE_SDNA)]).await;
     let classes =
         crate::perspectives::model_query::QueryClasses::union(vec!["Task".into(), "Note".into()]);
-    let (id, _, _) = perspective
-        .model_subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            classes,
-            wire("{}"),
-            uuid::Uuid::new_v4().to_string(),
-            "c".into(),
-            None,
-        )
-        .await
-        .expect("union model subscribe");
-
-    let mut rx = get_global_pubsub().await.subscribe_events();
+    let (id, _) = open_model(&perspective, classes, "{}", "c", None).await;
 
     perspective
-        .create_subject_raw(
-            SubjectClassOption {
-                class_name: Some("Task".to_string()),
-                query: None,
+        .add_link(
+            Link {
+                source: "ns://thing/unrelated".into(),
+                predicate: Some("ns://unrelated".into()),
+                target: "literal://string:x".into(),
             },
-            "ad4m://task/unrelated-diff".to_string(),
-            Some(serde_json::json!({ "title": "quiet", "owner": "bob" })),
+            LinkStatus::Shared,
             None,
             &ctx,
         )
         .await
-        .expect("create_subject(Task)");
-    perspective
-        .check_subscribed_queries(ChangedPredicates::Specific({
-            let mut writes = subscription_triggers::Writes::new();
-            writes.record(
-                "ad4m://task/unrelated-diff",
-                "ns://unrelated",
-                "literal://string:x",
-            );
-            writes
-        }))
-        .await;
-
-    let quiet = tokio::time::timeout(
-        Duration::from_millis(1500),
-        next_update_for(&mut rx, &perspective.uuid, &id),
-    )
-    .await;
-    assert!(
-        quiet.is_err(),
-        "a write outside both classes' trigger sets must not re-run the subscription"
-    );
+        .expect("add_link");
+    perspective.check_subscribed_queries().await;
+    assert_eq!(subscriptions::reruns::count(&id), 0);
 }
 
 /// The same classes in another order, or named twice, are one union (#1311):
@@ -592,28 +523,22 @@ async fn union_model_subscriptions_answer_the_same_regardless_of_class_order() {
     let (perspective, _shapes, _ctx) =
         setup_perspective_no_llm(&[("Task", TASK_SDNA), ("Note", NOTE_SDNA)]).await;
     let query_json = "{}";
-    let (a, _, result_a) = perspective
-        .model_subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            QueryClasses::union(vec!["Task".into(), "Note".into()]),
-            wire(query_json),
-            uuid::Uuid::new_v4().to_string(),
-            "c".into(),
-            None,
-        )
-        .await
-        .expect("first union subscribe");
-    let (b, _, result_b) = perspective
-        .model_subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            QueryClasses::union(vec!["Note".into(), "Task".into(), "Note".into()]),
-            wire(query_json),
-            uuid::Uuid::new_v4().to_string(),
-            "c".into(),
-            None,
-        )
-        .await
-        .expect("second union subscribe");
+    let (a, result_a) = open_model(
+        &perspective,
+        QueryClasses::union(vec!["Task".into(), "Note".into()]),
+        query_json,
+        "c",
+        None,
+    )
+    .await;
+    let (b, result_b) = open_model(
+        &perspective,
+        QueryClasses::union(vec!["Note".into(), "Task".into(), "Note".into()]),
+        query_json,
+        "c",
+        None,
+    )
+    .await;
     assert_ne!(a, b, "each subscriber gets its own subscription");
     assert_eq!(result_a, result_b, "equal unions answer the same");
 }
@@ -631,30 +556,10 @@ async fn identical_subscriptions_share_one_evaluation_per_pass() {
 
     let mut copies = vec![];
     for connection in ["c", "c", "c", "d"] {
-        let (id, _, _) = perspective
-            .model_subscribe_and_query(
-                &crate::perspectives::sparql_store::EvalStop::none(),
-                "Task".into(),
-                wire(query_json),
-                uuid::Uuid::new_v4().to_string(),
-                connection.into(),
-                None,
-            )
-            .await
-            .expect("model subscribe");
+        let (id, _) = open_model(&perspective, "Task", query_json, connection, None).await;
         copies.push((id, connection));
     }
-    let (other, _, _) = perspective
-        .model_subscribe_and_query(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            "Task".into(),
-            wire(other_json),
-            uuid::Uuid::new_v4().to_string(),
-            "c".into(),
-            None,
-        )
-        .await
-        .expect("model subscribe to another query");
+    let (other, _) = open_model(&perspective, "Task", other_json, "c", None).await;
     let ids: HashSet<&String> = copies.iter().map(|(id, _)| id).collect();
     assert_eq!(
         ids.len(),
@@ -678,9 +583,7 @@ async fn identical_subscriptions_share_one_evaluation_per_pass() {
         .expect("create_subject(Task)");
 
     let before = subscriptions::evaluations::count(&perspective.uuid);
-    perspective
-        .check_subscribed_queries(ChangedPredicates::CheckAll)
-        .await;
+    perspective.check_subscribed_queries().await;
     assert_eq!(
         subscriptions::evaluations::count(&perspective.uuid) - before,
         2,
@@ -718,5 +621,5 @@ async fn identical_subscriptions_share_one_evaluation_per_pass() {
         assert_eq!(event.payload["revision"], 1);
         assert_eq!(event.connection.as_deref(), Some(*connection));
     }
-    assert!(is_registered(&perspective, &other).await);
+    assert!(is_registered(&perspective, &other));
 }

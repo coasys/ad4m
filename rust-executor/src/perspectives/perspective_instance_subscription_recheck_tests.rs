@@ -68,16 +68,16 @@ fn grow_until_slow(p: &PerspectiveInstance, at_least: Duration) -> (usize, Durat
 async fn subscribe(p: &PerspectiveInstance, query: &str, count: usize) -> Vec<String> {
     let mut ids = Vec::with_capacity(count);
     for _ in 0..count {
-        let (id, _, _) = p
-            .subscribe_and_query(
-                &crate::perspectives::sparql_store::EvalStop::none(),
-                query.into(),
-                uuid::Uuid::new_v4().to_string(),
-                "c".into(),
-                None,
-            )
-            .await
-            .expect("subscribe");
+        let id = uuid::Uuid::new_v4().to_string();
+        p.subscribe_and_query(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            query.into(),
+            id.clone(),
+            "c".into(),
+            None,
+        )
+        .await
+        .expect("subscribe");
         ids.push(id);
     }
     ids
@@ -104,8 +104,7 @@ async fn pass_with_sibling(p: &PerspectiveInstance) -> (Duration, Duration) {
     };
     let pass = async {
         let started = Instant::now();
-        p.check_subscribed_queries(ChangedPredicates::CheckAll)
-            .await;
+        p.check_all_subscribed_queries().await;
         done.store(true, Ordering::Release);
         started.elapsed()
     };
@@ -113,12 +112,15 @@ async fn pass_with_sibling(p: &PerspectiveInstance) -> (Duration, Duration) {
     (elapsed, longest)
 }
 
-async fn assert_updated(p: &PerspectiveInstance, ids: &[String], query: &str) {
+fn assert_updated(p: &PerspectiveInstance, ids: &[String], query: &str) {
     let expected = p.sparql_query(query.into()).expect("query");
-    let queries = p.subscribed_queries.lock().await;
+    let expected: serde_json::Value = serde_json::from_str(&expected).expect("JSON");
     for id in ids {
-        assert_eq!(queries[id].last_result, expected, "subscription {id}");
-        assert_eq!(queries[id].revision, 1, "subscription {id}");
+        assert_eq!(
+            p.held_result(id),
+            Some((1, expected.clone())),
+            "subscription {id}"
+        );
     }
 }
 
@@ -141,7 +143,7 @@ async fn a_recheck_pass_leaves_its_task_free_while_the_store_works() {
 
     let gate = subscriptions::evaluations::Gate::install(&p.uuid);
     const TICKS: usize = 3;
-    let pass = p.check_subscribed_queries(ChangedPredicates::CheckAll);
+    let pass = p.check_all_subscribed_queries();
     // On the pass's task, as the perspective's other loops are. It opens the
     // gate once it has run TICKS times while the re-check is held.
     let sibling = async {
@@ -157,7 +159,7 @@ async fn a_recheck_pass_leaves_its_task_free_while_the_store_works() {
         !gate.gave_up(),
         "the re-check was held for the whole limit: the sibling did not run while it waited"
     );
-    assert_updated(&p, &ids, FAST_QUERY).await;
+    assert_updated(&p, &ids, FAST_QUERY);
 }
 
 /// On dev a pass took the sum of its queries' times. Each re-check is held
@@ -178,7 +180,7 @@ async fn independent_rechecks_run_side_by_side() {
     add_links(&p, "ns://title", 1..2);
 
     let gate = subscriptions::evaluations::Gate::install(&p.uuid);
-    let pass = p.check_subscribed_queries(ChangedPredicates::CheckAll);
+    let pass = p.check_all_subscribed_queries();
     let opener = async {
         gate.arrivals(width).await;
         gate.open();
@@ -190,10 +192,7 @@ async fn independent_rechecks_run_side_by_side() {
         "{width} re-checks did not all run at the same time"
     );
     for (id, query) in ids.iter().zip(&queries) {
-        let expected = p.sparql_query(query.clone()).expect("query");
-        let subscribed = p.subscribed_queries.lock().await;
-        assert_eq!(subscribed[id].last_result, expected, "subscription {id}");
-        assert_eq!(subscribed[id].revision, 1, "subscription {id}");
+        assert_updated(&p, std::slice::from_ref(id), query);
     }
 }
 
@@ -209,21 +208,22 @@ async fn each_result_lands_on_its_own_subscription_and_passes_stay_in_order() {
     add_links(&p, SLOW_PREDICATE, n..n + 1);
     add_links(&p, "ns://title", 0..1);
 
-    p.check_subscribed_queries(ChangedPredicates::CheckAll)
-        .await;
-    assert_updated(&p, &slow, SLOW_QUERY).await;
-    assert_updated(&p, &fast, FAST_QUERY).await;
+    p.check_all_subscribed_queries().await;
+    assert_updated(&p, &slow, SLOW_QUERY);
+    assert_updated(&p, &fast, FAST_QUERY);
 
     add_links(&p, SLOW_PREDICATE, n + 1..n + 2);
     add_links(&p, "ns://title", 1..2);
-    p.check_subscribed_queries(ChangedPredicates::CheckAll)
-        .await;
-    let queries = p.subscribed_queries.lock().await;
+    p.check_all_subscribed_queries().await;
     for (ids, query) in [(&slow, SLOW_QUERY), (&fast, FAST_QUERY)] {
         let newest = p.sparql_query(query.into()).expect("query");
+        let newest: serde_json::Value = serde_json::from_str(&newest).expect("JSON");
         for id in ids {
-            assert_eq!(queries[id].last_result, newest, "subscription {id}");
-            assert_eq!(queries[id].revision, 2, "subscription {id}");
+            assert_eq!(
+                p.held_result(id),
+                Some((2, newest.clone())),
+                "subscription {id}"
+            );
         }
     }
 }

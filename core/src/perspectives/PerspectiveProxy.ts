@@ -1280,6 +1280,10 @@ export class PerspectiveProxy {
      *  done.
      *
      *  An ASK query gives a boolean, not rows: use `liveSparql<boolean>`.
+     *  A `CONSTRUCT` or `DESCRIBE` gives its result graph, a set of triples in
+     *  no order: use `liveSparql<SparqlTriple[]>`. A `CONSTRUCT` whose template
+     *  is its one pattern (`CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }`) is a
+     *  live copy of the perspective's dataset.
      *
      *  ```typescript
      *  const live = perspective.liveSparql("SELECT ?s WHERE { ?s ?p ?o }");

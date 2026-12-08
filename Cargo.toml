@@ -6,6 +6,7 @@ members = [
     "ad4m-identity-core",
     "ad4m-identity-client",
     "identity-store",
+    "sparql-reads",
     "cli",
     "rust-client",
     "rust-executor",
@@ -32,8 +33,9 @@ exclude = [
 # oxigraph, spargebra and spareval.
 [workspace.dependencies]
 oxigraph = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2", default-features = false }
-spargebra = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2" }
+spargebra = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2", features = ["sparql-12", "sep-0006"] }
 spareval = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2" }
+oxrdf = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2", features = ["rdf-12"] }
 
 [patch.crates-io]
 # coasys/lair 0.9.0-coasys-rusqlite-0.40 fork: upstream lair 0.9.0 with

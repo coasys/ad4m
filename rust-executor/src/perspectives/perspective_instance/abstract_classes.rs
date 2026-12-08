@@ -1,5 +1,5 @@
 //! Abstract model classes on `PerspectiveInstance` (#1435): the cached
-//! resolution, the query and subscription wiring, and writes through one.
+//! resolution, the query wiring, and writes through one.
 //! The rule lives in `model_query::abstract_classes`; this module caches and
 //! wires it, as a child of `perspective_instance` to reach its private state.
 //!
@@ -18,9 +18,7 @@ use std::sync::Arc;
 
 use super::{Action, Command, Parameter, PerspectiveInstance};
 use crate::agent::AgentContext;
-use crate::perspectives::model_query::abstract_classes::{
-    self, AbstractIndex, Resolution, ViewResolver,
-};
+use crate::perspectives::model_query::abstract_classes::{self, AbstractIndex, Resolution};
 use crate::perspectives::model_query::builtin_classes::{
     builtin, CONTAINER_URI, MENTIONING_URI, TEXT_CONTENT_URI,
 };
@@ -37,8 +35,7 @@ use crate::perspectives::subject_classes_of::{
 use serde_json::Value;
 
 /// What the installed shapes say about abstract classes, and how many times
-/// they have changed. A subscription over an abstract class keeps the
-/// generation it resolved at and resolves again when it moves.
+/// they have changed.
 #[derive(Default)]
 pub(super) struct AbstractCache {
     pub(super) generation: u64,
@@ -55,22 +52,15 @@ pub(super) struct AbstractCache {
     pub(super) own_links: Option<Arc<super::shapes::OwnLinks>>,
 }
 
-/// The classes a model query or subscription reads: those it names, or an
+/// The classes a model query reads: those it names, or an
 /// abstract class's, with their views.
 pub(super) struct ReadTargets {
     pub(super) classes: QueryClasses,
     pub(super) views: HashMap<String, Arc<ModelShape>>,
-    /// Set when the caller named an abstract class.
-    pub(super) resolution: Option<Arc<Resolution>>,
-    /// Not resolved (a store error): a subscription tries again next pass.
-    pub(super) unresolved: bool,
     /// The containment edge set, when the query reads containment (a
     /// containment scope, or a query over `Container`).
     pub(super) containment: Option<ContainmentEdges>,
 }
-
-/// The generation an unresolved subscription records: never a real one.
-pub(super) const UNRESOLVED: u64 = u64::MAX;
 
 impl PerspectiveInstance {
     /// Drop every cached shape, and what was derived from them.
@@ -125,6 +115,10 @@ impl PerspectiveInstance {
         cache.containment = None;
         cache.registry = None;
         cache.own_links = None;
+        drop(cache);
+        // A live query reads through the shapes: no link it read need have
+        // changed.
+        self.wake_shape_subscriptions();
     }
 
     /// How many times the installed shapes have changed. Read it *before*
@@ -250,44 +244,8 @@ impl PerspectiveInstance {
         Ok(ReadTargets {
             classes: QueryClasses::union(resolution.classes.clone()),
             views: resolution.views.clone(),
-            resolution: Some(resolution),
-            unresolved: false,
             containment: None,
         })
-    }
-
-    /// [`Self::read_targets`] for a subscription's trigger. On an error the
-    /// classes are watched as named and marked `unresolved`, so the next pass
-    /// resolves them again: a transient store error must not leave it
-    /// watching predicates no class writes.
-    pub(super) fn trigger_targets(
-        &self,
-        classes: &QueryClasses,
-        query: &ModelQueryInput,
-    ) -> ReadTargets {
-        self.read_targets(classes, query).unwrap_or_else(|e| {
-            log::warn!(
-                "subscription over {:?}: its classes did not resolve, trying again on the \
-                 next pass: {e}",
-                classes.names()
-            );
-            ReadTargets {
-                unresolved: true,
-                ..ReadTargets::named(classes)
-            }
-        })
-    }
-
-    /// What a subscription over `targets` records as read (see
-    /// `ModelSubscriptionParams::abstract_read`): the generation, when what
-    /// it reads depends on the installed shapes. An abstract class's classes
-    /// do, and so does a containment read: a class installed later can add
-    /// a containment edge.
-    pub(super) fn abstract_read(targets: &ReadTargets, generation: u64) -> Option<u64> {
-        if targets.unresolved {
-            return Some(UNRESOLVED);
-        }
-        (targets.resolution.is_some() || targets.containment.is_some()).then_some(generation)
     }
 
     /// Whether `class_name` is an abstract class here: a built-in's URI
@@ -877,71 +835,6 @@ impl PerspectiveInstance {
             beside_own,
         }))
     }
-
-    /// Resolve again every subscription over an abstract class, or reading
-    /// containment, resolved before the installed shapes last changed, and
-    /// rebuild its trigger: a change can move its classes, only a view (an
-    /// alias moved), or the containment edge set. Returns
-    /// their ids, which re-run this pass whatever was written. One still
-    /// unresolved waits for the next pass.
-    pub(super) async fn refresh_abstract_subscriptions(&self) -> HashSet<String> {
-        let generation = self.shapes_generation();
-        let stale: Vec<(String, QueryClasses, Arc<ModelQueryInput>)> = {
-            let queries = self.subscribed_queries.lock().await;
-            queries
-                .iter()
-                .filter_map(|(id, q)| {
-                    let params = q.model_query_params.as_ref()?;
-                    match &params.abstract_read {
-                        Some(at) if *at != generation => {
-                            Some((id.clone(), params.classes.clone(), params.query.clone()))
-                        }
-                        _ => None,
-                    }
-                })
-                .collect()
-        };
-        let mut changed = HashSet::new();
-        for (id, classes, model_query) in stale {
-            let targets = self.trigger_targets(&classes, &model_query);
-            if targets.unresolved {
-                continue;
-            }
-            // No resolution: no longer abstract (re-registered as a concrete
-            // class). The re-run reads it as named; watch it as named.
-            let mut queries = self.subscribed_queries.lock().await;
-            let Some(query) = queries.get_mut(&id) else {
-                continue;
-            };
-            let trigger = self.build_model_trigger_for(&targets, &model_query, &query.last_result);
-            let Some(params) = query.model_query_params.as_mut() else {
-                continue;
-            };
-            params.abstract_read = Self::abstract_read(&targets, generation);
-            params.trigger = trigger;
-            changed.insert(id);
-        }
-        changed
-    }
-
-    /// [`Self::build_model_trigger`] over `targets`, reading the views of an
-    /// abstract class's classes.
-    pub(super) fn build_model_trigger_for(
-        &self,
-        targets: &ReadTargets,
-        query: &ModelQueryInput,
-        result: &str,
-    ) -> super::subscription_triggers::ModelTrigger {
-        let base = self.shape_resolver();
-        let resolver = ViewResolver::new(&base, &targets.views);
-        self.build_model_trigger_with(
-            &resolver,
-            targets.classes.names().iter().map(String::as_str),
-            query,
-            result,
-            targets.containment.as_deref().map(Vec::as_slice),
-        )
-    }
 }
 
 /// One `execute_commands` run of a write that sets a collection: a
@@ -1031,8 +924,6 @@ impl ReadTargets {
         ReadTargets {
             classes: classes.clone(),
             views: HashMap::new(),
-            resolution: None,
-            unresolved: false,
             containment: None,
         }
     }

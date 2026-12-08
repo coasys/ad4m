@@ -1,11 +1,12 @@
 //! Plain SPARQL answered from the ordered index.
 //!
-//! [`answer`] reads the algebra of a `SELECT` query ([`spargebra`]). Three shapes have an answer
-//! from the scope index ([`crate::perspectives::scope_index`]). The model queries of
-//! [`crate::perspectives::model_query`] have the first and the third, as sub-selects joined to
+//! [`answer`] reads the algebra of a `SELECT` or `CONSTRUCT` query ([`spargebra`]). Three shapes
+//! have an answer from the scope index ([`crate::perspectives::scope_index`]). The model queries
+//! of [`crate::perspectives::model_query`] have the first and the third, as sub-selects joined to
 //! the rows of their fields (`sites_of` finds them: in a join or a `UNION`, on the left of a
 //! `LATERAL` or `OPTIONAL`, not on the right, where the left binds them; one page for each
-//! query, any number of counts); a caller of `querySparql` can write all of them at the top:
+//! query, any number of counts); a caller of `querySparql` can write all of them at the top of a
+//! `SELECT`, or as a sub-select of a `CONSTRUCT`:
 //!
 //! - **A page of members of a class**, in the order of their creation time, of the class or of
 //!   the class under one parent (or under several, as one `UNION` of `<parent> <relation> ?m`):
@@ -20,10 +21,16 @@
 //!   of the links of one source and predicate: `SELECT (COUNT(DISTINCT ?m) AS ?n) WHERE { ... }`
 //!   over those patterns alone.
 //!
+//! A `<parent>` or `<source>` can be a variable that a `VALUES` of one row binds to the IRI, in
+//! the same group: how a client binds a parameter of its query. A `VALUES` of what the list
+//! itself holds (the member, the reifier, its time) selects from the list: not one of these
+//! shapes.
+//!
 //! **The index selects candidates, SPARQL does the rest.** For a page, the index gives the
 //! members (or reifiers) at the start of the order, with every one at the time of the last. The
 //! query then runs with them bound by `VALUES`, joined to the patterns that bind them, so its
-//! patterns, filters, order, offset and limit stay in effect. Rows of other members all sort
+//! patterns, filters, order, offset and limit stay in effect. A page of links is evaluated from
+//! the candidates out ([`super::ordered_rewrite`]). Rows of other members all sort
 //! after the candidates (the candidates end at an instant, ties included), so when the rows
 //! reach the limit they are the rows of the whole query. When the filters leave fewer rows, the
 //! read takes more candidates, up to [`MAX_SCAN`] past the page. Past that, the query runs
@@ -36,11 +43,12 @@
 //! rule change. The readers of the lists are in [`super::candidates`].
 
 use super::candidates::{concrete_classes, probe_of, Guard, Reader, Target, MAX_SCAN};
+use super::ordered_rewrite::{inject, values, with_count};
 use super::type_index::{TypeRules, ALL_GRAPH, RDF_TYPE};
-use super::{EvalStop, SparqlStore, ONT_TIMESTAMP, RDF_REIFIES, XSD_INTEGER};
+use super::{EvalStop, SparqlStore, ONT_TIMESTAMP, RDF_REIFIES};
 use crate::types::prefixes;
 use anyhow::Error;
-use oxigraph::model::{Literal, NamedNode};
+use oxigraph::model::NamedNode;
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction, Expression, Function, GraphPattern, OrderExpression,
 };
@@ -97,24 +105,17 @@ pub(super) fn answer(
     if INDEX_OFF.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
     }
-    let Ok(Query::Select {
-        dataset: None,
-        pattern,
-        base_iri,
-    }) = prefixes::sparql_parser().parse_query(query_string)
-    else {
+    let Ok(query) = prefixes::sparql_parser().parse_query(query_string) else {
+        return Ok(None);
+    };
+    let Some(asked) = Asked::of(&query) else {
         return Ok(None);
     };
     // The guard is opened before the index is read, and checked after the query ran: a write
     // that the reads or the query could see changes the generation or the rules by then.
     let guard = Guard::open(store);
-    let select = |pattern: GraphPattern| Query::Select {
-        dataset: None,
-        pattern,
-        base_iri: base_iri.clone(),
-    };
     let mut sites = Vec::new();
-    sites_of(guard.rules(), &pattern, &mut sites);
+    sites_of(guard.rules(), asked.pattern, &mut sites);
     let pages = sites
         .iter()
         .filter(|s| matches!(s.kind, Kind::Page(_)))
@@ -122,13 +123,70 @@ pub(super) fn answer(
     let read = if sites.is_empty() || pages > 1 {
         None
     } else {
-        read_sites(store, stop, &guard, &sites, &pattern, &select, &mut run)?
+        read_sites(store, stop, &guard, &sites, &asked, &mut run)?
     };
     #[cfg(test)]
     if read.is_some() {
         ANSWERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     Ok(read)
+}
+
+/// The query a caller sent: a `SELECT` or a `CONSTRUCT` of the whole dataset.
+struct Asked<'a> {
+    query: &'a Query,
+    /// Its `WHERE`.
+    pattern: &'a GraphPattern,
+}
+
+impl<'a> Asked<'a> {
+    fn of(query: &'a Query) -> Option<Self> {
+        match query {
+            Query::Select {
+                dataset: None,
+                pattern,
+                ..
+            }
+            | Query::Construct {
+                dataset: None,
+                pattern,
+                ..
+            } => Some(Asked { query, pattern }),
+            _ => None,
+        }
+    }
+
+    fn is_select(&self) -> bool {
+        matches!(self.query, Query::Select { .. })
+    }
+
+    /// A `SELECT` of `pattern`: how a sub-select of the query runs on its own.
+    fn select(&self, pattern: GraphPattern) -> Query {
+        let (Query::Select { base_iri, .. }
+        | Query::Construct { base_iri, .. }
+        | Query::Describe { base_iri, .. }
+        | Query::Ask { base_iri, .. }) = self.query;
+        Query::Select {
+            dataset: None,
+            pattern,
+            base_iri: base_iri.clone(),
+        }
+    }
+
+    /// The query with `pattern` as its `WHERE`.
+    fn with(&self, pattern: GraphPattern) -> Query {
+        match self.query {
+            Query::Construct {
+                template, base_iri, ..
+            } => Query::Construct {
+                template: template.clone(),
+                dataset: None,
+                pattern,
+                base_iri: base_iri.clone(),
+            },
+            _ => self.select(pattern),
+        }
+    }
 }
 
 /// What the index answers in a query.
@@ -295,10 +353,12 @@ struct Parts<'a> {
     unions: Vec<&'a GraphPattern>,
     /// Whether an `OPTIONAL` is among the joins.
     optional: bool,
+    /// What each `VALUES` of one row binds.
+    bound: Vec<(&'a Variable, Option<&'a GroundTerm>)>,
 }
 
-/// Split a pattern of joins, `GRAPH <g>`, `FILTER`, `BIND` and `OPTIONAL` into [`Parts`].
-/// `false` for any other pattern (a sub-select, `MINUS`, `VALUES`, a path).
+/// Split a pattern of joins, `GRAPH <g>`, `FILTER`, `BIND`, `OPTIONAL` and one-row `VALUES` into
+/// [`Parts`]. `false` for any other pattern (a sub-select, `MINUS`, a longer `VALUES`, a path).
 fn collect<'a>(
     pattern: &'a GraphPattern,
     graph: Option<&'a NamedNode>,
@@ -329,6 +389,18 @@ fn collect<'a>(
         }
         GraphPattern::Union { .. } => {
             parts.unions.push(pattern);
+            true
+        }
+        GraphPattern::Values {
+            variables,
+            bindings,
+        } => {
+            let [row] = bindings.as_slice() else {
+                return false;
+            };
+            parts
+                .bound
+                .extend(variables.iter().zip(row.iter().map(Option::as_ref)));
             true
         }
         _ => false,
@@ -371,11 +443,27 @@ fn predicate(triple: &TriplePattern) -> Option<&str> {
     }
 }
 
-/// The IRI of a term pattern.
-fn iri(term: &TermPattern) -> Option<&str> {
-    match term {
-        TermPattern::NamedNode(n) => Some(n.as_str()),
-        _ => None,
+impl<'a> Parts<'a> {
+    /// The IRI `term` stands for: written, or bound to it by a `VALUES`.
+    fn iri<'t>(&'t self, term: &'t TermPattern) -> Option<&'t str> {
+        let name = match term {
+            TermPattern::NamedNode(n) => return Some(n.as_str()),
+            TermPattern::Variable(v) => v,
+            _ => return None,
+        };
+        let mut terms = self.bound.iter().filter(|(v, _)| *v == name);
+        let (_, Some(GroundTerm::NamedNode(first))) = terms.next()? else {
+            return None;
+        };
+        // Two `VALUES` that differ leave no rows: no source to read the index for.
+        terms
+            .all(|(_, t)| matches!(t, Some(GroundTerm::NamedNode(n)) if n == first))
+            .then_some(first.as_str())
+    }
+
+    /// Whether a `VALUES` binds one of `names`.
+    fn binds(&self, names: &[&str]) -> bool {
+        self.bound.iter().any(|(v, _)| names.contains(&v.as_str()))
     }
 }
 
@@ -493,13 +581,13 @@ impl Page {
     }
 }
 
-/// The parent of `member` that `required` states: `<x> <relation> ?member`.
-fn parent_of(required: &[Required], member: &Variable) -> Option<(String, String)> {
-    required.iter().find_map(|r| {
+/// The parent of `member` that `parts` state: `<x> <relation> ?member`.
+fn parent_of(parts: &Parts, member: &Variable) -> Option<(String, String)> {
+    parts.required.iter().find_map(|r| {
         let object = variable(&r.triple.object)?;
         (r.graph.is_none() && object == member).then_some(())?;
         Some((
-            iri(&r.triple.subject)?.to_string(),
+            parts.iri(&r.triple.subject)?.to_string(),
             predicate(r.triple)?.to_string(),
         ))
     })
@@ -581,7 +669,7 @@ fn members(
     let mut parents: Vec<(String, String)> = Vec::new();
     let mut branch_parts: Vec<Parts> = Vec::new();
     match parts.unions.as_slice() {
-        [] => parents.extend(parent_of(&parts.required, member)),
+        [] => parents.extend(parent_of(&parts, member)),
         [union] => {
             let mut all = Vec::new();
             branches(union, &mut all);
@@ -590,7 +678,7 @@ fn members(
                 if !collect(branch, None, &mut inner) || !inner.unions.is_empty() {
                     return None;
                 }
-                parents.push(parent_of(&inner.required, member)?);
+                parents.push(parent_of(&inner, member)?);
                 branch_parts.push(inner);
             }
         }
@@ -604,7 +692,10 @@ fn members(
                 && variable(&triple.subject) == Some(member)
                 && !matches!(triple.predicate, NamedNodePattern::Variable(_));
             is_probe.then_some(())?;
-            let flag = (predicate(triple)?, iri(&triple.object)?);
+            let TermPattern::NamedNode(value) = &triple.object else {
+                return None;
+            };
+            let flag = (predicate(triple)?, value.as_str());
             let (j, _) = parts.required.iter().enumerate().find(|(_, t)| {
                 t.graph.is_none()
                     && predicate(t.triple) == Some(ONT_TIMESTAMP)
@@ -617,17 +708,20 @@ fn members(
             Some((class, i, j, reifier))
         })?;
     // No other pattern restricts the probe's reifiers or times: the earliest of them would not
-    // be the member's time in the index then.
+    // be the member's time in the index then. A `VALUES` of the members selects from the list.
     let own = [reifier.as_str(), time.as_str()];
+    let selected = [member.as_str(), reifier.as_str(), time.as_str()];
     let restricted = parts
         .required
         .iter()
         .enumerate()
         .any(|(n, r)| n != probe_at && n != time_at && triple_mentions(r.triple, &own))
         || parts.filters.iter().any(|f| filter_mentions(f, &own))
+        || parts.binds(&selected)
         || branch_parts.iter().any(|b| {
             b.required.iter().any(|r| triple_mentions(r.triple, &own))
                 || b.filters.iter().any(|f| filter_mentions(f, &own))
+                || b.binds(&selected)
         });
     if restricted {
         return None;
@@ -660,10 +754,14 @@ fn links(pattern: &GraphPattern, key: &Variable) -> Option<(Vec<Target>, Variabl
         let (variable, triple) = reifies(r.triple)?;
         (r.graph.is_none() && variable == reifier).then_some(())?;
         Some(Target::Links {
-            source: iri(&triple.subject)?.to_string(),
+            source: parts.iri(&triple.subject)?.to_string(),
             predicate: predicate(triple)?.to_string(),
         })
     })?;
+    // A `VALUES` of the reifiers or the times selects from the list.
+    if parts.binds(&[reifier.as_str(), key.as_str()]) {
+        return None;
+    }
     Some((vec![target], reifier.clone()))
 }
 
@@ -727,8 +825,12 @@ fn links_count(parts: &Parts) -> Option<Vec<Target>> {
     let [only] = parts.required.as_slice() else {
         return None;
     };
-    let (_, triple) = reifies(only.triple)?;
-    let plain_object = variable(&triple.object).is_some();
+    let (reifier, triple) = reifies(only.triple)?;
+    // Any target: a variable of its own, that no `VALUES` binds.
+    let plain_object = variable(&triple.object).is_some_and(|object| {
+        variable(&triple.subject) != Some(object)
+            && !parts.binds(&[object.as_str(), reifier.as_str()])
+    });
     let clean = only.graph.is_none()
         && plain_object
         && parts.filters.is_empty()
@@ -736,7 +838,7 @@ fn links_count(parts: &Parts) -> Option<Vec<Target>> {
         && !matches!(triple.predicate, NamedNodePattern::Variable(_));
     clean.then_some(())?;
     Some(vec![Target::Links {
-        source: iri(&triple.subject)?.to_string(),
+        source: parts.iri(&triple.subject)?.to_string(),
         predicate: predicate(triple)?.to_string(),
     }])
 }
@@ -771,8 +873,20 @@ fn members_count(rules: &TypeRules, parts: &Parts, counted: &Variable) -> Option
     if !parts.filters.iter().all(|f| is_iri(f) || names_class(f)) {
         return None;
     }
+    // No `VALUES` selects among the members or their class.
+    let selected: Vec<&str> = parts
+        .required
+        .iter()
+        .filter(|r| is_class_triple(r, counted))
+        .filter_map(|r| variable(&r.triple.object))
+        .chain([counted])
+        .map(Variable::as_str)
+        .collect();
+    if parts.binds(&selected) {
+        return None;
+    }
     // Every pattern is a class pattern or the parent.
-    let parent = parent_of(&parts.required, counted);
+    let parent = parent_of(parts, counted);
     if parts.required.len() != class_patterns + usize::from(parent.is_some()) {
         return None;
     }
@@ -787,107 +901,6 @@ fn members_count(rules: &TypeRules, parts: &Parts, counted: &Variable) -> Option
     )
 }
 
-/// `VALUES ?variable { names }`.
-fn values(variable: &Variable, names: &[String]) -> GraphPattern {
-    GraphPattern::Values {
-        variables: vec![variable.clone()],
-        bindings: names
-            .iter()
-            .map(|name| {
-                vec![Some(GroundTerm::NamedNode(NamedNode::new_unchecked(
-                    name.clone(),
-                )))]
-            })
-            .collect(),
-    }
-}
-
-/// `pattern` with `values` joined to the patterns that bind its variable: into the group of a
-/// page of members, else to the patterns under the order.
-fn inject(pattern: &GraphPattern, values: &GraphPattern) -> GraphPattern {
-    let again = |inner: &GraphPattern| Box::new(inject(inner, values));
-    match pattern {
-        GraphPattern::Slice {
-            inner,
-            start,
-            length,
-        } => GraphPattern::Slice {
-            inner: again(inner),
-            start: *start,
-            length: *length,
-        },
-        GraphPattern::Distinct { inner } => GraphPattern::Distinct {
-            inner: again(inner),
-        },
-        GraphPattern::Reduced { inner } => GraphPattern::Reduced {
-            inner: again(inner),
-        },
-        GraphPattern::Project { inner, variables } => GraphPattern::Project {
-            inner: again(inner),
-            variables: variables.clone(),
-        },
-        GraphPattern::OrderBy { inner, expression } => GraphPattern::OrderBy {
-            inner: again(inner),
-            expression: expression.clone(),
-        },
-        GraphPattern::Extend {
-            inner,
-            variable,
-            expression,
-        } => GraphPattern::Extend {
-            inner: again(inner),
-            variable: variable.clone(),
-            expression: expression.clone(),
-        },
-        GraphPattern::Filter { expr, inner } => GraphPattern::Filter {
-            expr: expr.clone(),
-            inner: again(inner),
-        },
-        GraphPattern::Group {
-            inner,
-            variables,
-            aggregates,
-        } => GraphPattern::Group {
-            inner: Box::new(GraphPattern::Join {
-                left: Box::new(values.clone()),
-                right: inner.clone(),
-            }),
-            variables: variables.clone(),
-            aggregates: aggregates.clone(),
-        },
-        other => GraphPattern::Join {
-            left: Box::new(values.clone()),
-            right: Box::new(other.clone()),
-        },
-    }
-}
-
-/// `pattern` with the group of its count replaced by the one row of the count.
-fn with_count(pattern: &GraphPattern, aggregate: &Variable, count: usize) -> GraphPattern {
-    match pattern {
-        GraphPattern::Project { inner, variables } => GraphPattern::Project {
-            inner: Box::new(with_count(inner, aggregate, count)),
-            variables: variables.clone(),
-        },
-        GraphPattern::Extend {
-            inner,
-            variable,
-            expression,
-        } => GraphPattern::Extend {
-            inner: Box::new(with_count(inner, aggregate, count)),
-            variable: variable.clone(),
-            expression: expression.clone(),
-        },
-        _ => GraphPattern::Values {
-            variables: vec![aggregate.clone()],
-            bindings: vec![vec![Some(GroundTerm::Literal(Literal::new_typed_literal(
-                count.to_string(),
-                NamedNode::new_unchecked(XSD_INTEGER),
-            )))]],
-        },
-    }
-}
-
 /// The candidates of `page` as a `VALUES` joined into its sub-select `node`, and the rows of that
 /// sub-select alone. The window grows until it has a full page or holds every member.
 fn read_page(
@@ -895,7 +908,7 @@ fn read_page(
     stop: &EvalStop,
     page: &Page,
     node: &GraphPattern,
-    select: &dyn Fn(GraphPattern) -> Query,
+    asked: &Asked,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
 ) -> Result<Option<(GraphPattern, Rendered)>, Error> {
     let first = page.offset.saturating_add(page.limit);
@@ -909,7 +922,7 @@ fn read_page(
             return Ok(None);
         };
         let restricted = inject(node, &values(&page.candidate, &window.names));
-        let rendered = run(select(restricted.clone()))?;
+        let rendered = run(asked.select(restricted.clone()))?;
         // Every other row sorts after the candidates, so a full page is the page of the query.
         if window.complete || rendered.rows >= page.limit {
             return Ok(Some((restricted, rendered)));
@@ -927,8 +940,7 @@ fn read_sites(
     stop: &EvalStop,
     guard: &Guard,
     sites: &[Site],
-    pattern: &GraphPattern,
-    select: &dyn Fn(GraphPattern) -> Query,
+    asked: &Asked,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
 ) -> Result<Option<String>, Error> {
     let Some(reader) = Reader::open(store) else {
@@ -937,7 +949,7 @@ fn read_sites(
     #[cfg(test)]
     fire(&BEFORE_READS, store);
     let mut swaps: Vec<(*const GraphPattern, GraphPattern)> = Vec::new();
-    // The rows of the one page, when the query is that page alone.
+    // The rows of the one page, when the query is a `SELECT` of that page alone.
     let mut alone: Option<Rendered> = None;
     for site in sites {
         match &site.kind {
@@ -949,11 +961,11 @@ fn read_sites(
             }
             Kind::Page(page) => {
                 let Some((restricted, rendered)) =
-                    read_page(&reader, stop, page, site.node, select, run)?
+                    read_page(&reader, stop, page, site.node, asked, run)?
                 else {
                     return Ok(None);
                 };
-                if std::ptr::eq(site.node, pattern) {
+                if asked.is_select() && std::ptr::eq(site.node, asked.pattern) {
                     alone = Some(rendered);
                 }
                 swaps.push((site.node, restricted));
@@ -962,7 +974,7 @@ fn read_sites(
     }
     let rendered = match alone {
         Some(rendered) => rendered,
-        None => run(select(replace(pattern, &swaps)))?,
+        None => run(asked.with(replace(asked.pattern, &swaps)))?,
     };
     #[cfg(test)]
     fire(&AFTER_READS, store);

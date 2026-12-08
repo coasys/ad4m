@@ -971,6 +971,7 @@ async fn the_field_read_of_a_page_binds_the_instances_from_the_page() {
 /// field of the result: the index must answer it on a store with the whole index.
 fn raw_queries(rng: &mut StdRng, world: &World) -> Vec<(String, bool)> {
     let ch = world.channels.choose(rng).unwrap().clone();
+    let other = world.channels.iter().find(|c| **c != ch).unwrap();
     let (dir, limit, offset) = (
         ["ASC", "DESC"][rng.gen_range(0..2)],
         rng.gen_range(1..=30),
@@ -1015,6 +1016,80 @@ fn raw_queries(rng: &mut StdRng, world: &World) -> Vec<(String, bool)> {
         (
             format!("SELECT (COUNT(?r) AS ?n) WHERE {{ ?r <{REIFIES}> <<( {child} )>> }}"),
             true,
+        ),
+        // A source or a parent that a one-row `VALUES` binds is as good as the IRI.
+        (
+            format!(
+                "SELECT ?r ?t WHERE {{ VALUES ?ch {{ <{ch}> }} \
+                 ?r <{REIFIES}> <<( ?ch <{HAS_CHILD}> ?o )>> . ?r <{TS}> ?t }} \
+                 ORDER BY {dir}(?t) ASC(?r) LIMIT {limit} OFFSET {offset}"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?ch {{ <{ch}> }} \
+                 ?r <{REIFIES}> <<( ?ch <{HAS_CHILD}> ?o )>> }}"
+            ),
+            true,
+        ),
+        (
+            page(format!(
+                "VALUES ?ch {{ <{ch}> }} {}",
+                class(&format!("?ch <{IN_CHANNEL}> ?m ."))
+            )),
+            true,
+        ),
+        (
+            count(format!(
+                "VALUES ?ch {{ <{ch}> }} {}",
+                counted(&format!("?ch <{IN_CHANNEL}> ?m ."))
+            )),
+            true,
+        ),
+        // The rest of the group of a page of links: the link itself, an `OPTIONAL`, a `FILTER`,
+        // a blank node.
+        (
+            format!(
+                "SELECT ?r ?o ?body WHERE {{ VALUES ?ch {{ <{ch}> }} ?ch <{HAS_CHILD}> ?o . \
+                 ?r <{REIFIES}> <<( ?ch <{HAS_CHILD}> ?o )>> ; <{TS}> ?t . \
+                 OPTIONAL {{ ?o <si://body> ?body }} FILTER(isIRI(?o)) }} \
+                 ORDER BY {dir}(?t) ASC(?r) ASC(?body) LIMIT {limit} OFFSET {offset}"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "SELECT ?r ?o WHERE {{ ?r <{REIFIES}> <<( {child} )>> ; <{TS}> ?t . \
+                 {child} . ?o <si://body> [] }} \
+                 ORDER BY {dir}(?t) ASC(?r) LIMIT {limit} OFFSET {offset}"
+            ),
+            true,
+        ),
+        // Two rows are two sources, and a `VALUES` of what the list holds is a selection of
+        // it: not index shapes.
+        (
+            format!(
+                "SELECT ?r ?t WHERE {{ VALUES ?ch {{ <{ch}> <{other}> }} \
+                 ?r <{REIFIES}> <<( ?ch <{HAS_CHILD}> ?o )>> . ?r <{TS}> ?t }} \
+                 ORDER BY {dir}(?t) ASC(?r) LIMIT {limit}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?o {{ <{other}> }} \
+                 ?r <{REIFIES}> <<( {child} )>> }}"
+            ),
+            false,
+        ),
+        (
+            count(format!("VALUES ?m {{ <{other}> }} {}", counted(""))),
+            false,
+        ),
+        (
+            page(format!("VALUES ?m {{ <{other}> }} {}", class(""))),
+            false,
         ),
         // The order is not the time of the probe: not an index shape.
         (
@@ -1070,6 +1145,58 @@ fn raw_sparql_equals_the_plain_path_on_random_worlds() {
     }
     eprintln!("raw queries answered by the index: {served} of {total}");
     assert!(served * 2 > total);
+}
+
+/// The triples of a `CONSTRUCT` on `store`, and whether the index answered it.
+fn graph(
+    store: &SparqlStore,
+    sparql: &str,
+    index_off: bool,
+) -> (std::collections::BTreeSet<String>, bool) {
+    INDEX_OFF.store(index_off, Ordering::SeqCst);
+    let before = pages_served();
+    let triples = store
+        .query_graph(&EvalStop::none(), sparql)
+        .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+    INDEX_OFF.store(false, Ordering::SeqCst);
+    (triples, pages_served() > before)
+}
+
+/// A `CONSTRUCT` with a page sub-select, as a live query of a page of a channel writes it: the
+/// channel bound by a `VALUES` in the sub-select and around it, or the page alone as the whole
+/// `WHERE`. The index answers it with the triples of the plain path.
+#[test]
+fn a_construct_with_a_page_sub_select_equals_the_plain_path() {
+    for (seed, members) in [(21u64, 240usize), (22, 360)] {
+        let world = World::random(seed, members);
+        let mut found = 0;
+        for ch in &world.channels {
+            for limit in [1, 7, 20, 500] {
+                let channel = format!("VALUES ?ch {{ <{ch}> }}");
+                let sub_select = format!(
+                    "SELECT ?r ?m ?t WHERE {{ {channel} ?ch <{HAS_CHILD}> ?m . \
+                     ?r <{REIFIES}> <<( ?ch <{HAS_CHILD}> ?m )>> ; <{TS}> ?t }} \
+                     ORDER BY DESC(?t) ?r LIMIT {limit}"
+                );
+                let joined = format!(
+                    "CONSTRUCT {{ ?r <si://at> ?t ; <si://body> ?body ; <si://in> ?ch }} \
+                     WHERE {{ {channel} {{ {sub_select} }} ?m <si://body> ?body }}"
+                );
+                let alone = format!(
+                    "CONSTRUCT {{ ?r <si://at> ?t ; <si://of> ?m }} WHERE {{ {sub_select} }}"
+                );
+                for sparql in [joined, alone] {
+                    let (plain, off_served) = graph(&world.indexed, &sparql, true);
+                    let (fast, used) = graph(&world.indexed, &sparql, false);
+                    assert!(!off_served);
+                    assert!(used, "the index must answer {sparql}");
+                    assert_eq!(fast, plain, "world {seed}: {sparql}");
+                    found += plain.len();
+                }
+            }
+        }
+        assert!(found > 0, "the queries of world {seed} found nothing");
+    }
 }
 
 /// The number a one-row `COUNT` answer holds.

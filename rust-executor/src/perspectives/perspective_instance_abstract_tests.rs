@@ -1,8 +1,8 @@
 //! Abstract classes on a perspective (#1435): writes dispatched to the
 //! record's own classes, the resolution cache, reads on their own, and
 //! subscriptions that follow the installed shapes. The background
-//! `subscribed_queries_loop` is not running: `check_subscribed_queries` is
-//! driven directly with the writes each step reports.
+//! `subscribed_queries_loop` is not running: `check_subscribed_queries` runs
+//! what each step's writes woke.
 
 use super::*;
 use crate::agent::signatures::TestSigner;
@@ -563,34 +563,27 @@ struct Sub {
 
 impl Sub {
     async fn open(p: &PerspectiveInstance) -> (Sub, String) {
-        let (id, _, initial) = p
+        let id = uuid::Uuid::new_v4().to_string();
+        let subscribed = p
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 one("TextContent"),
                 wire(ALL),
-                uuid::Uuid::new_v4().to_string(),
+                id.clone(),
                 "c".into(),
                 None,
             )
             .await
             .expect("subscribe");
+        let initial = subscribed.result.expect("first result").to_string();
         let rx = get_global_pubsub().await.subscribe_events();
         (Sub { id, rx }, initial)
     }
 
-    /// One pass over the writes a step reports; the update it pushed, if
-    /// any, within 5 s.
-    async fn pass(
-        &mut self,
-        p: &PerspectiveInstance,
-        links: &[(&str, &str, &str)],
-    ) -> Option<String> {
-        let mut writes = subscription_triggers::Writes::new();
-        for (s, pr, t) in links {
-            writes.record(s, pr, t);
-        }
-        p.check_subscribed_queries(ChangedPredicates::Specific(writes))
-            .await;
+    /// One pass over what the writes since the last one woke; the update it
+    /// pushed, if any, within 5 s.
+    async fn pass(&mut self, p: &PerspectiveInstance) -> Option<String> {
+        p.check_subscribed_queries().await;
         let wait = async {
             loop {
                 let event = match self.rx.recv().await {
@@ -616,8 +609,8 @@ impl Sub {
 
 /// A subscription over an abstract class follows the installed shapes:
 /// installing a class re-runs it whatever was written, so records written
-/// before their class are pushed; its trigger then watches the new class's
-/// predicates; and an alias that moves (same class list) moves the trigger.
+/// before their class are pushed; it then reads the new class's predicates;
+/// and an alias that moves (same class list) moves what it reads.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_follows_the_installed_shapes() {
     let (mut p, _shapes, ctx) =
@@ -635,51 +628,33 @@ async fn a_subscription_follows_the_installed_shapes() {
 
     // Message's SHACL, alone: its predicates are no record's.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
-    let shape = [(
-        "ns://MessageShape",
-        "http://www.w3.org/ns/shacl#property",
-        "ns://Message.body",
-    )];
-    let update = sub.pass(&p, &shape).await.expect("records already there");
+    let update = sub.pass(&p).await.expect("records already there");
     assert!(
         update.contains(early) && update.contains("\"text\""),
         "{update}"
     );
 
-    // A new Message, alone in its pass: only a rebuilt trigger sees it.
+    // A new Message, alone in its pass: only reads taken anew see it.
     let late = "ad4m://message/late";
     let body = json!({"body": "@data hi"});
     create(&mut p, &ctx, "Message", late, body).await.unwrap();
-    let writes = [
-        (late, "ns://entry_type", "ns://message"),
-        (late, "ns://body", "literal://string:@data hi"),
-    ];
-    let update = sub.pass(&p, &writes).await.expect("the new class's record");
+    let update = sub.pass(&p).await.expect("the new class's record");
     assert!(update.contains(late) && update.contains("\"__subjectClass\":\"ns://Message\""));
 
     // The alias moves to `content`, which only the new view reads.
     install(&mut p, &ctx, "Message", MESSAGE_MOVED_SDNA).await;
-    let shape = [(
-        "ns://MessageShape",
-        "http://www.w3.org/ns/shacl#property",
-        "ns://Message.content",
-    )];
-    sub.pass(&p, &shape).await;
+    sub.pass(&p).await;
     let moved = vec![link(early, "ns://content", "literal:string:moved")];
     p.add_links(moved, LinkStatus::Shared, None, &ctx)
         .await
         .unwrap();
-    let writes = [(early, "ns://content", "literal:string:moved")];
-    let update = sub
-        .pass(&p, &writes)
-        .await
-        .expect("a write to the moved alias");
+    let update = sub.pass(&p).await.expect("a write to the moved alias");
     assert!(update.contains("\"text\":\"moved\""), "{update}");
 }
 
-/// A store error while a subscription's classes resolve, at subscribe time
-/// or on a later pass, is retried on the next pass. Kept, it would watch the
-/// abstract class's own predicates, which no class writes.
+/// A store error while a subscription's classes resolve fails the subscribe.
+/// On a later pass it is retried on the next one: kept, the subscription would
+/// read the abstract class's own predicates, which no class writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_resolution_is_tried_again_on_the_next_pass() {
     use super::abstract_classes::faults::fail_next_index;
@@ -687,43 +662,34 @@ async fn a_failed_resolution_is_tried_again_on_the_next_pass() {
         setup_perspective_no_llm(&[("TextContent", TEXT_CONTENT_SDNA), ("Chat", CHAT_SDNA)]).await;
 
     fail_next_index(&p.uuid);
+    p.model_subscribe_and_query(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        one("TextContent"),
+        wire(ALL),
+        uuid::Uuid::new_v4().to_string(),
+        "c".into(),
+        None,
+    )
+    .await
+    .expect_err("the store error reaches the subscriber");
     let (mut sub, initial) = Sub::open(&p).await;
     assert!(initial.contains("\"instances\":[]"), "{initial}");
     let chat = json!({"text": "first"});
     create(&mut p, &ctx, "Chat", "ad4m://chat/1", chat)
         .await
         .unwrap();
-    let writes = [
-        ("ad4m://chat/1", "ns://type", "ns://chat"),
-        ("ad4m://chat/1", "ns://message", "literal://string:first"),
-    ];
-    let update = sub
-        .pass(&p, &writes)
-        .await
-        .expect("resolved on the next pass");
+    let update = sub.pass(&p).await.expect("resolved on the next pass");
     assert!(update.contains("ad4m://chat/1"), "{update}");
 
     // A class is installed and its re-resolution fails.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
     fail_next_index(&p.uuid);
-    let shape = [(
-        "ns://MessageShape",
-        "http://www.w3.org/ns/shacl#property",
-        "ns://Message.body",
-    )];
-    sub.pass(&p, &shape).await;
+    sub.pass(&p).await;
     let body = json!({"body": "second"});
     create(&mut p, &ctx, "Message", "ad4m://message/1", body)
         .await
         .unwrap();
-    let writes = [
-        ("ad4m://message/1", "ns://entry_type", "ns://message"),
-        ("ad4m://message/1", "ns://body", "literal://string:second"),
-    ];
-    let update = sub
-        .pass(&p, &writes)
-        .await
-        .expect("the class installed meanwhile");
+    let update = sub.pass(&p).await.expect("the class installed meanwhile");
     assert!(update.contains("ad4m://message/1"), "{update}");
 }
 
