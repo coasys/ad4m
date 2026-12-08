@@ -2558,28 +2558,28 @@ async fn an_accepted_claim_whose_log_fails_to_read_binds_nothing() {
     );
 }
 
-/// A `HttpClient` that answers `GET /v1/logs/{scid}?from=` itself — `make_page` computes
-/// the body for the requested `from` — and passes everything else to the router. A store
-/// whose pages never reach the head it signs, whose head moves mid-read, or whose pages
-/// run past the byte budget. Past 100 pages it refuses, so a client without a page cap
+/// A `HttpClient` that answers each `GET` of a paged route itself — `make_page` computes the
+/// body for the requested cursor, the number after `prefix` — and passes everything else to
+/// the router. A store whose log pages never reach the head it signs, whose head moves
+/// mid-read, or whose log or inbox pages run past the byte budget. Past 100 pages it refuses, so a client without a page cap
 /// fails here instead of hanging the test.
 struct PagingHttp {
     inner: RouterHttp,
-    scid: String,
-    /// The page body for a requested `from`, as the store would serve it.
+    /// The paged route's URL up to its cursor.
+    prefix: String,
+    /// The page body for a requested cursor, as the store would serve it.
     make_page: Rc<dyn Fn(u64) -> Vec<u8>>,
-    /// How many log pages were served.
+    /// How many pages were served.
     served: Rc<Cell<usize>>,
 }
 
 #[async_trait(?Send)]
 impl HttpClient for PagingHttp {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let prefix = format!("{STORE_URL}/v1/logs/{}?from=", self.scid);
-        if request.method == "GET" && request.url.starts_with(&prefix) {
-            let cursor: u64 = request.url[prefix.len()..]
+        if request.method == "GET" && request.url.starts_with(&self.prefix) {
+            let cursor: u64 = request.url[self.prefix.len()..]
                 .parse()
-                .expect("the from query is a seq");
+                .expect("the cursor is a seq");
             self.served.set(self.served.get() + 1);
             if self.served.get() > 100 {
                 return Err(HttpError("the fake store gave up".into()));
@@ -2592,6 +2592,11 @@ impl HttpClient for PagingHttp {
         }
         self.inner.send(request).await
     }
+}
+
+/// The paged log route of `did`, up to its cursor.
+fn log_prefix(did: &str) -> String {
+    format!("{STORE_URL}/v1/logs/{}?from=", scid(did))
 }
 
 /// `page` (a real log page, as `log_page` serves it) reshaped: the events and the head's
@@ -2627,7 +2632,7 @@ async fn a_log_whose_pages_never_reach_the_head_is_refused() {
             inner: RouterHttp {
                 router: router.clone(),
             },
-            scid: scid(&did).to_string(),
+            prefix: log_prefix(&did),
             served: served.clone(),
             make_page: Rc::new(move |from| {
                 fake_page(&page, json!([{ "seq": from }]), 1_000_000, None)
@@ -2659,7 +2664,7 @@ async fn a_head_that_moves_between_pages_is_refused() {
             inner: RouterHttp {
                 router: router.clone(),
             },
-            scid: scid(&did).to_string(),
+            prefix: log_prefix(&did),
             served: Rc::new(Cell::new(0)),
             make_page: Rc::new(move |from| {
                 fake_page(
@@ -2699,7 +2704,7 @@ async fn a_log_page_that_does_not_advance_is_refused() {
             inner: RouterHttp {
                 router: router.clone(),
             },
-            scid: scid(&did).to_string(),
+            prefix: log_prefix(&did),
             served: served.clone(),
             make_page: Rc::new(move |_| fake_page(&page, json!([{ "seq": 0 }]), 5, None)),
         },
@@ -2736,7 +2741,7 @@ async fn a_log_past_the_byte_budget_is_refused() {
             inner: RouterHttp {
                 router: router.clone(),
             },
-            scid: scid(&did).to_string(),
+            prefix: log_prefix(&did),
             served: served.clone(),
             make_page: Rc::new(move |_| padded.clone()),
         },
@@ -2749,6 +2754,60 @@ async fn a_log_past_the_byte_budget_is_refused() {
         .message;
     assert!(message.contains("bytes"), "{message}");
     assert_eq!(served.get(), 2);
+}
+
+/// The joined inbox is bounded in bytes over its pages, not only per reply. An honest store
+/// serves at most `MAX_INBOX_PAGE_BYTES` a page, so a full round of such pages is read; a
+/// store that serves per-reply maxima is refused at the second page.
+#[tokio::test]
+async fn a_joined_inbox_past_the_byte_budget_is_refused() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let did = create(&holder, &MemoryVault::new(), 96).await;
+    let key_id = status(&holder).await["keyId"].as_str().unwrap().to_string();
+    // The inbox read over pages of `page_bytes` (trailing whitespace parses), and how many
+    // were served.
+    let read = |page_bytes: usize| {
+        let served = Rc::new(Cell::new(0));
+        let e = phone_with(
+            PagingHttp {
+                inner: RouterHttp {
+                    router: router.clone(),
+                },
+                prefix: format!("{STORE_URL}/v1/inbox/{}/{key_id}?after=", scid(&did)),
+                served: served.clone(),
+                make_page: Rc::new(move |after| {
+                    let message = json!({
+                        "id": format!("m{after}"),
+                        "seq": after + 1,
+                        "sealed": "no sealed message",
+                        "storedAt": 0,
+                        "expires": 0,
+                    });
+                    let mut body = serde_json::to_vec(&json!([message])).unwrap();
+                    body.resize(page_bytes, b' ');
+                    body
+                }),
+            },
+            1,
+            Some(scid(&did).to_string()),
+        );
+        async move {
+            let answer = e.rpc().call("identity.inbox", json!({})).await;
+            (answer, served.get())
+        }
+    };
+
+    let (answer, served) = read(ad4m_ldk::identity::MAX_INBOX_PAGE_BYTES).await;
+    answer.expect("a full round of the store's largest pages is read");
+    assert_eq!(served, 8);
+
+    let (answer, served) = read(ad4m_ldk::identity::MAX_LOG_PAGE_BYTES).await;
+    let message = answer
+        .expect_err("a read past the budget is refused")
+        .message;
+    assert!(message.contains("bytes"), "{message}");
+    assert_eq!(served, 2);
 }
 
 /// Answers every request with `status` and a body one byte past the per-reply maximum.

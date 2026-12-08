@@ -132,6 +132,10 @@ const MAX_PAGES: usize = 64;
 /// The most pages one read of the joined inbox walks — the executor's
 /// `INBOX_PAGES_PER_ROUND`.
 const INBOX_PAGES_PER_ROUND: usize = 8;
+/// The most bytes one read of the joined inbox holds over those pages: a full round of the
+/// largest page a store serves, so only a store past its own page bound meets it.
+const MAX_INBOX_ROUND_BYTES: usize =
+    INBOX_PAGES_PER_ROUND * ad4m_ldk::identity::MAX_INBOX_PAGE_BYTES;
 /// The calls that sign with this device's keys or write at the store, a caller's signed
 /// request passed on included.
 const SIGNS_OR_COMMITS: [&str; 11] = [
@@ -430,11 +434,13 @@ pub struct HttpError(pub String);
 /// - **Authenticated HTTPS only.** The URL is the store's origin; requests go nowhere
 ///   else. A redirect is refused, or followed only when it keeps the origin.
 /// - **A streaming reply-size limit.** The reply body is read with a cap and the read
-///   fails past it; the adapter never allocates past the limit to find out. (This client
-///   refuses a body over [`MAX_REPLY_BYTES`]; the limit the surface picks must be at
-///   least that.)
+///   fails past it; the adapter never allocates past the limit to find out. The cap counts
+///   the bytes after any decompression, which are what `body` holds. (This client refuses
+///   a body over [`MAX_REPLY_BYTES`]; the limit the surface picks must be at least that.)
 /// - **Timeouts**: a connect timeout, a read timeout and a deadline on the whole call —
-///   a stalled store must not hang a flow.
+///   a stalled store must not hang a flow. [`ViaStore`] sets none of its own: it runs on
+///   any executor, wasm included, and has no timer. A long poll (`?wait=`) holds its reply
+///   for some seconds, so the deadline is longer than that.
 /// - **Nothing is logged.** No request or reply headers or bodies — a claim's body
 ///   carries the offer's secret `s`, the `x-coasys-*` headers carry signed statements.
 #[async_trait(?Send)]
@@ -450,7 +456,8 @@ pub struct StoreEndpoint {
     pub url: String,
     /// The store keys (Ed25519 multikeys) a signed head must be signed by — the executor's
     /// `identity.storeKeys`. Empty: reads take the store's heads unchecked, and every call that
-    /// signs or commits refuses `no-store-keys`.
+    /// signs or commits refuses `no-store-keys`. They come from a pinned value shipped with the
+    /// app, never from what the store says about itself, an offer string or a device string.
     pub keys: Vec<String>,
 }
 
@@ -1602,11 +1609,13 @@ impl ViaStore {
     }
 
     /// The joined inbox, over its pages: each starts after the `seq` of the last message of
-    /// the page before, until one is empty or [`INBOX_PAGES_PER_ROUND`] were read.
+    /// the page before, until one is empty or [`INBOX_PAGES_PER_ROUND`] were read. Pages past
+    /// [`MAX_INBOX_ROUND_BYTES`] together fail the read.
     async fn joined_messages(&self, position: &Position) -> Result<Vec<Value>, RpcError> {
         let path = format!("/v1/inbox/{}/{}", position.scid, position.key_id);
         let mut messages = Vec::new();
         let mut after = 0;
+        let mut budget = MAX_INBOX_ROUND_BYTES;
         for _ in 0..INBOX_PAGES_PER_ROUND {
             // Each page is a request of its own, signed fresh.
             let (status, body) = self
@@ -1615,6 +1624,11 @@ impl ViaStore {
             if status != 200 {
                 return Err(refused(status, &body));
             }
+            budget = budget.checked_sub(body.len()).ok_or_else(|| {
+                unavailable(format!(
+                    "the store's inbox passes {MAX_INBOX_ROUND_BYTES} bytes"
+                ))
+            })?;
             let page: Vec<Value> = serde_json::from_slice(&body)
                 .map_err(|e| bad_reply(format!("the store served {e}")))?;
             let Some(last) = page.last() else { break };
