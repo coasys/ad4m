@@ -1,6 +1,41 @@
 /** Validation of the "Calls" ICE-server setting (the executor's `IceServerSetting`: `urls` is required). */
 
-const URL_RE = /^(stun|turn|turns):\S+$/i;
+const HOST_RE = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._~%-]+)$/;
+
+/**
+ * RFC 7064/7065 grammar: `stun:|turn:|turns:` host [`:` port 1-65535] and, for turn/turns only,
+ * an optional `?transport=udp|tcp`. IPv6 hosts are bracketed.
+ */
+export function isValidIceUrl(u: string): boolean {
+  const m = /^(stun|turn|turns):([^?]*)(?:\?(.*))?$/i.exec(u);
+  if (!m) return false;
+  const scheme = m[1].toLowerCase();
+  const hostPort = m[2];
+  const query = m[3];
+  if (query !== undefined) {
+    if (scheme === 'stun' || !/^transport=(udp|tcp)$/i.test(query)) return false;
+  }
+  const pm = /^(.*?)(?::(\d+))?$/.exec(hostPort);
+  if (!pm) return false;
+  let host = pm[1];
+  let port = pm[2];
+  // A bare IPv6 literal would be split above; only the bracketed form is valid.
+  if (hostPort.startsWith('[')) {
+    const close = hostPort.indexOf(']');
+    if (close < 0) return false;
+    host = hostPort.slice(0, close + 1);
+    const rest = hostPort.slice(close + 1);
+    if (rest === '') port = undefined;
+    else if (/^:\d+$/.test(rest)) port = rest.slice(1);
+    else return false;
+  }
+  if (!HOST_RE.test(host)) return false;
+  if (port !== undefined) {
+    const n = Number(port);
+    if (port.length > 5 || n < 1 || n > 65535) return false;
+  }
+  return true;
+}
 
 export type IceValidation = { servers: Record<string, unknown>[]; error: null } | { servers: null; error: string };
 
@@ -15,13 +50,15 @@ export function validateIceEntry(entry: unknown): { entry: Record<string, unknow
   if (!Array.isArray(urls) || urls.length === 0) {
     return { entry: null, error: '"urls" must be a non-empty string or array' };
   }
-  for (const u of urls) {
-    if (typeof u !== 'string' || !URL_RE.test(u)) {
-      return { entry: null, error: `"urls" entries must be stun:, turn: or turns: URLs (got ${JSON.stringify(u)})` };
+  for (let i = 0; i < urls.length; i++) {
+    const u = urls[i];
+    if (typeof u !== 'string') return { entry: null, error: `"urls"[${i}] must be a string` };
+    if (!isValidIceUrl(u)) {
+      return { entry: null, error: `"urls"[${i}] is not a valid stun:/turn:/turns: URL (host, port 1-65535, turn ?transport=udp|tcp)` };
     }
   }
-  for (const k of ['username', 'credential'] as const) {
-    if (e[k] !== undefined && typeof e[k] !== 'string') {
+  for (const k of ['username', 'credential', 'secret'] as const) {
+    if (e[k] !== undefined && e[k] !== null && typeof e[k] !== 'string') {
       return { entry: null, error: `"${k}" must be a string` };
     }
   }
