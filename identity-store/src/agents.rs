@@ -3,8 +3,7 @@
 //!
 //! The record signature is the `coasys:agent-record` domain over `{profile, version, anchor}`
 //! (`anchor` is `null` for a `did:key` record), by the device key `signedBy` names. A
-//! `did:key` record is signed by that key itself and needs no signed request; a bot key may
-//! write it only while its scope is in force (the bot-scope check). A `did:scid` record comes
+//! `did:key` record is signed by that key itself and needs no signed request. A `did:scid` record comes
 //! with a signed request of that identity and carries its anchor: the seq of the identity's log
 //! that the signer knew when it signed. It is accepted only when the anchor lies at or below the
 //! log's head (`400 anchor` otherwise) and `signedBy` is a non-bot device key the log lists (never
@@ -33,10 +32,10 @@
 use ad4m_hash_chain::{decode_ed25519_multikey, decode_proof_value};
 use ad4m_identity_core::{scid_of, verify_signed, AGENT_RECORD_DOMAIN};
 use ad4m_ldk::identity::AgentRecord;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::db::{self, from_sql, to_sql};
+use crate::db::{from_sql, to_sql};
 use crate::error::ApiError;
 use crate::request::{Incoming, SignedTx, Signer};
 use crate::Store;
@@ -120,7 +119,6 @@ impl Store {
             if !record_signed_by(record, key) {
                 return Err(signature_refused());
             }
-            self.check_bot_writer(&tx, key, now)?;
         } else if let Some(scid) = scid_of(did) {
             let verified = self.verify_request_in(&tx, incoming, Some(did), Signer::AnyKey)?;
             let anchor = record.anchor.ok_or_else(|| {
@@ -145,9 +143,7 @@ impl Store {
                 ));
             }
             let state = chain.state();
-            let valid_at = |id, seq| {
-                state.bot_scope_at(id, seq).is_none() && state.key_valid_at_time(id, seq, now)
-            };
+            let valid_at = |id, seq| !state.is_bot(id) && state.key_valid_at(id, seq);
             // Device keys only, never a master: the master never signs for the person.
             let device_id = state.device_key_id_of(&key.to_string());
             let valid = device_id.is_some_and(|id| valid_at(id, anchor) && valid_at(id, head));
@@ -189,27 +185,6 @@ impl Store {
             params![did, text, to_sql(record.version)?, to_sql(now)?],
         )?;
         tx.commit()?;
-        Ok(())
-    }
-}
-
-impl Store {
-    /// The bot-scope check: a bot key writes its own record only while its scope is in force.
-    /// Read from the key index (the bot scope in force at the stored head, its `expires`, and
-    /// whether the key is revoked there), so a record never makes the store replay a log. Runs
-    /// in the write's transaction.
-    fn check_bot_writer(&self, conn: &Connection, key: &str, now: u64) -> Result<(), ApiError> {
-        let Some(standing) = db::standing(conn, key)? else {
-            return Ok(());
-        };
-        if let Some(expires) = standing.bot_expires {
-            if standing.revoked || now >= expires {
-                return Err(ApiError::forbidden(
-                    "writer",
-                    "the bot key's scope is not in force",
-                ));
-            }
-        }
         Ok(())
     }
 }

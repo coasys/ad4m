@@ -25,8 +25,8 @@ use ad4m_identity_core::record::{
 use ad4m_identity_core::requests::{check_post, DeviceRequestBody, PostedRequest, REQUEST_TTL_S};
 use ad4m_identity_core::{
     commitment, derive_scid, did_document, encode_x25519_multikey, error_code, event_hash, fold,
-    fold_json, pow, signing_bytes, verify_signed, BotScope, DeviceKey, Event, FoldError, KelChain,
-    KelPolicy, KeyLife, Multikey, Op, KEL_DOMAIN,
+    fold_json, pow, signing_bytes, verify_signed, DeviceKey, Event, FoldError, KelChain, KelPolicy,
+    KeyLife, Multikey, Op, KEL_DOMAIN,
 };
 use ad4m_identity_core::{x25519_multikey_of, X25519Secret};
 use ed25519_dalek::SigningKey;
@@ -75,13 +75,6 @@ pub fn device(n: u32, life: KeyLife) -> DeviceKey {
         enc: enc(&format!("d{n}")),
         life,
     }
-}
-
-pub fn bot(can: &[&str], expires: u64) -> KeyLife {
-    KeyLife::Bot(BotScope {
-        can: can.iter().map(|s| s.to_string()).collect(),
-        expires,
-    })
 }
 
 fn id_number(id: &str) -> u32 {
@@ -185,15 +178,6 @@ impl Log {
         self.push(event);
     }
 
-    pub fn scope(&mut self, id: &str, can: &[&str], expires: u64) {
-        let scope = BotScope {
-            can: can.iter().map(|s| s.to_string()).collect(),
-            expires,
-        };
-        let event = build::scope(&self.chain, &master(self.n), &id.to_string(), &scope).unwrap();
-        self.push(event);
-    }
-
     /// The `rotate` to master n+1 (not appended), dropping (unlinking) the keys `unlink`;
     /// `end` commits to nothing.
     pub fn rotate_event(&self, unlink: &[&str], end: bool) -> Event {
@@ -231,13 +215,12 @@ pub fn vector_log() -> Log {
         device(1, KeyLife::Standing),
         device(2, KeyLife::Standing),
     ]);
-    let bot_id = log.add(bot(&["read", "write"], 1_750_000_000)); // d3, seq 1
-    log.scope(&bot_id, &["read"], 1_900_000_000); // seq 2
-    log.unlink("d2"); // seq 3
-    log.revoke_since(&["d2"], 1_700_000_000_000); // seq 4
-    log.rotate(&["d1"], false); // seq 5: m1
-    log.add(KeyLife::Standing); // d4, seq 6
-    log.rotate(&[], true); // seq 7: m2, end
+    log.add(KeyLife::Bot); // d3, seq 1
+    log.unlink("d2"); // seq 2
+    log.revoke_since(&["d2"], 1_700_000_000_000); // seq 3
+    log.rotate(&["d1"], false); // seq 4: m1
+    log.add(KeyLife::Standing); // d4, seq 5
+    log.rotate(&[], true); // seq 6: m2, end
     log
 }
 
@@ -310,13 +293,13 @@ pub fn refusal_cases() -> Vec<Case> {
     case(
         "float",
         "10",
-        incept_json(|v| v["add"][0]["expires"] = json!(1.5)),
+        incept_json(|v| v["seq"] = json!(1.5)),
         format("Float"),
     );
     case(
         "big integer",
         "10",
-        incept_json(|v| v["add"][0]["expires"] = json!(9_007_199_254_740_992u64)),
+        incept_json(|v| v["seq"] = json!(9_007_199_254_740_992u64)),
         format("BigInteger"),
     );
     case(
@@ -346,24 +329,13 @@ pub fn refusal_cases() -> Vec<Case> {
         format("TooLarge"),
     );
     case(
-        "can without bot mark",
-        "8",
-        with_second(&base, &add, |v| v["add"][0]["can"] = json!(["read"])),
-        policy("CanWithoutBotMark"),
-    );
-    case(
-        "expires without bot mark",
+        "a bot key carries no scope",
         "8",
         with_second(&base, &add, |v| {
+            v["add"][0]["kind"] = json!("bot");
             v["add"][0]["expires"] = json!(1_800_000_000u64)
         }),
-        policy("ExpiresWithoutBotMark"),
-    );
-    case(
-        "expires without bot mark in incept",
-        "8",
-        incept_json(|v| v["add"][0]["expires"] = json!(1_800_000_000u64)),
-        policy("ExpiresWithoutBotMark"),
+        format("UnknownField"),
     );
     case(
         "wrong prev",
@@ -443,12 +415,8 @@ pub fn refusal_cases() -> Vec<Case> {
     sign(&mut dup, "m0", &master(0));
     case("duplicate key", "7", typed(&[dup]), policy("DuplicateKey"));
 
-    let mut bot_incept = build::incept_unsigned(
-        &mk(&master(0)),
-        next(1),
-        vec![device(1, bot(&["read"], 10))],
-    )
-    .unwrap();
+    let mut bot_incept =
+        build::incept_unsigned(&mk(&master(0)), next(1), vec![device(1, KeyLife::Bot)]).unwrap();
     sign(&mut bot_incept, "m0", &master(0));
     sign(&mut bot_incept, "d1", &dev(1));
     case(
@@ -468,26 +436,6 @@ pub fn refusal_cases() -> Vec<Case> {
         "4",
         typed(&[first.clone(), two]),
         policy("AddNotOne"),
-    );
-
-    let mut empty_scope =
-        build::add_unsigned(&base.chain, device(2, bot(&[], 10)), "o", "c").unwrap();
-    sign(&mut empty_scope, "m0", &master(0));
-    case(
-        "bot with no action",
-        "8",
-        typed(&[first.clone(), empty_scope]),
-        policy("EmptyScope"),
-    );
-
-    let mut bad_action =
-        build::add_unsigned(&base.chain, device(2, bot(&["admin"], 10)), "o", "c").unwrap();
-    sign(&mut bad_action, "m0", &master(0));
-    case(
-        "bot with an unknown action",
-        "8",
-        typed(&[first.clone(), bad_action]),
-        format("UnknownAction"),
     );
 
     let mut x_sign = build::add_unsigned(
@@ -644,46 +592,6 @@ pub fn refusal_cases() -> Vec<Case> {
         "16",
         typed(&events),
         policy("MissingProof"),
-    );
-
-    let not_bot = build::scope(
-        &base.chain,
-        &master(0),
-        &"d1".to_string(),
-        &BotScope {
-            can: vec!["read".into()],
-            expires: 10,
-        },
-    )
-    .unwrap();
-    case(
-        "scope on a key without the bot mark",
-        "8",
-        typed(&[first.clone(), not_bot]),
-        policy("NotABot"),
-    );
-
-    // A `scope` of a bot key, signed by the master, that names no action or an unknown one.
-    let mut with_bot = Log::new();
-    let bot_id = with_bot.add(bot(&["read"], 10));
-    let scoped = |can: Vec<String>| {
-        let scope = BotScope { can, expires: 20 };
-        let event = build::scope(&with_bot.chain, &master(0), &bot_id, &scope).unwrap();
-        let mut events = with_bot.events.clone();
-        events.push(event);
-        typed(&events)
-    };
-    case(
-        "scope with no action",
-        "8",
-        scoped(Vec::new()),
-        policy("EmptyScope"),
-    );
-    case(
-        "scope with an unknown action",
-        "8",
-        scoped(vec!["read".into(), "admin".into()]),
-        format("UnknownAction"),
     );
 
     let mut wrong_salt =
@@ -883,13 +791,10 @@ fn build_log() -> Value {
     let mut validity = Vec::new();
     for key in ["m0", "m1", "m2", "d1", "d2", "d3", "d4"] {
         for seq in 0..=log.seq() {
-            for now in [1_700_000_000u64, 1_850_000_000] {
-                validity.push(json!({
-                    "key": key, "seq": seq, "now": now,
-                    "validAt": state.key_valid_at(key, seq),
-                    "validAtTime": state.key_valid_at_time(key, seq, now),
-                }));
-            }
+            validity.push(json!({
+                "key": key, "seq": seq,
+                "validAt": state.key_valid_at(key, seq),
+            }));
         }
     }
     json!({
@@ -1093,13 +998,7 @@ fn check_log(file: &Value) {
     for row in file["validity"].as_array().unwrap() {
         let key = row["key"].as_str().unwrap();
         let seq = row["seq"].as_u64().unwrap();
-        let now = row["now"].as_u64().unwrap();
         assert_eq!(state.key_valid_at(key, seq), row["validAt"], "{row}");
-        assert_eq!(
-            state.key_valid_at_time(key, seq, now),
-            row["validAtTime"],
-            "{row}"
-        );
     }
 }
 
@@ -1269,7 +1168,7 @@ pub fn link_offer_id() -> String {
 pub const LINK_NOW: u64 = 1_700_000_000;
 
 /// An offer of `kind` on `log`'s identity, issued at [`LINK_NOW`], expiring 300 s later.
-pub fn link_offer(log: &Log, kind: OfferKind, bot: Option<BotScope>) -> Offer {
+pub fn link_offer(log: &Log, kind: OfferKind) -> Offer {
     Offer {
         scid: log.chain.state().scid.clone(),
         offer_id: link_offer_id(),
@@ -1277,7 +1176,6 @@ pub fn link_offer(log: &Log, kind: OfferKind, bot: Option<BotScope>) -> Offer {
         commit: offer_commit(&link_secret()),
         expires: LINK_NOW + OFFER_TTL_S,
         device_key: None,
-        bot,
     }
 }
 
@@ -1314,15 +1212,11 @@ fn build_link() -> Value {
     let log = Log::new();
     let scid = log.chain.state().scid.clone();
     let s = link_secret();
-    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device, None));
+    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device));
     let claim = link_claim(&log, 2, true);
     let view = claim_view(&claim, LINK_NOW + 10);
     let add = build::add_claimed(&log.chain, &master(0), &offer.offer, &view).unwrap();
-    let bot_scope = BotScope {
-        can: vec!["read".into()],
-        expires: 1_800_000_000,
-    };
-    let bot_offer = signed_offer(&log, link_offer(&log, OfferKind::Bot, Some(bot_scope)));
+    let bot_offer = signed_offer(&log, link_offer(&log, OfferKind::Bot));
     let bot_add = build::add_claimed(&log.chain, &master(0), &bot_offer.offer, &view).unwrap();
     let offer_string = OfferString {
         store: "https://store.ad4m.dev".into(),
@@ -1571,7 +1465,7 @@ pub fn devices_log() -> Log {
         sealable_device(1, KeyLife::Standing),
         sealable_device(2, KeyLife::Standing),
     ]);
-    log.add_key(sealable_device(3, bot(&["read"], 1_900_000_000)));
+    log.add_key(sealable_device(3, KeyLife::Bot));
     log
 }
 

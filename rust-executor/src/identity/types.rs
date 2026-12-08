@@ -203,9 +203,6 @@ pub struct Offer {
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
-    #[ts(optional)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot: Option<Value>,
 }
 
 /// The log position of the key that signed.
@@ -427,15 +424,6 @@ pub struct JoinStatus {
     pub seq: Option<u64>,
 }
 
-/// A bot key's scope.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct BotView {
-    pub can: Vec<String>,
-    #[ts(type = "number")]
-    pub expires: u64,
-}
-
 /// One device key of the identity, from its log. Names, places and the master-key holders
 /// are in the private record, which only an app opens (the executor never does): the app
 /// joins its entries to these by `keyId`.
@@ -444,9 +432,8 @@ pub struct BotView {
 pub struct DeviceView {
     pub key_id: String,
     pub sign: String,
-    pub bot: Option<BotView>,
-    #[ts(type = "number | null")]
-    pub expires: Option<u64>,
+    /// The key carries the bot mark.
+    pub bot: bool,
     #[ts(type = "number")]
     pub added_seq: u64,
     #[ts(type = "number | null")]
@@ -1061,23 +1048,14 @@ pub struct DidVerificationMethod {
     pub type_: String,
     pub controller: String,
     pub public_key_multibase: String,
-    /// A bot key's scope at the document's seq.
+    /// `true` on the signing key of a bot.
     #[ts(optional)]
     #[serde(
         rename = "coasys:bot",
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub bot: Option<DidBotScope>,
-}
-
-/// `coasys:bot`: what a bot key may do, until when.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DidBotScope {
-    pub can: Vec<String>,
-    #[ts(type = "number")]
-    pub expires: u64,
+    pub bot: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1306,7 +1284,6 @@ mod tests {
                 commit: "QmCommit".into(),
                 expires: 1_700_000_300,
                 device_key: None,
-                bot: None,
             },
             by: ad4m_ldk::identity::SignedBy {
                 key_id: "m0".into(),

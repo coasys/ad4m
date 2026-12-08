@@ -3660,7 +3660,7 @@ mod agent_language_profile_tests {
     use crate::identity::cache::tests::{accept_signed, in_memory, trusting, TestLog};
     use crate::identity::cache::KelCache;
     use ad4m_identity_core::build::{add_unsigned, cosign, Signer};
-    use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
+    use ad4m_identity_core::{DeviceKey, KeyLife};
     use ed25519_dalek::SigningKey;
 
     const VALID: (JsonValue, JsonValue) = (JsonValue::Bool(true), JsonValue::Bool(false));
@@ -3771,7 +3771,7 @@ mod agent_language_profile_tests {
         crate::identity::resolver::test_profiles::with_record(&profile, signer, 1, anchor)
     }
 
-    /// Adds a bot key (`read`, never expiring) to `log`, signed by its master; its secret.
+    /// Adds a bot key to `log`, signed by its master; its secret.
     fn add_bot(log: &mut TestLog, seed: u8) -> SigningKey {
         let bot = SigningKey::from_bytes(&[seed; 32]);
         let chain = log.chain();
@@ -3779,10 +3779,7 @@ mod agent_language_profile_tests {
             id: chain.state().next_device_id(),
             sign: bot.key(),
             enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 4_000_000_000,
-            }),
+            life: KeyLife::Bot,
         };
         let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
         cosign(&mut event, "m0", &log.master).unwrap();

@@ -187,18 +187,14 @@ pub async fn create<H: Http>(
 }
 
 /// `expressionGet`: the agent's profile as an expression, or `None`.
-pub async fn get<H: Http>(
-    store: &Store<H>,
-    did: &str,
-    now_s: u64,
-) -> LanguageResult<Option<Expression>> {
+pub async fn get<H: Http>(store: &Store<H>, did: &str) -> LanguageResult<Option<Expression>> {
     let record: Option<AgentRecord> = store
         .read(&format!("/v1/agents/{}", segment(did)), Send::default())
         .await?;
     let Some(record) = record.filter(|r| r.did == did) else {
         return Ok(None);
     };
-    if !verified(store, &record, now_s).await? {
+    if !verified(store, &record).await? {
         return Ok(None);
     }
     if record.did.starts_with("did:key:") {
@@ -259,11 +255,7 @@ fn scid_profile_of(record: &AgentRecord) -> Option<Expression> {
     Some(expression)
 }
 
-async fn verified<H: Http>(
-    store: &Store<H>,
-    record: &AgentRecord,
-    now_s: u64,
-) -> LanguageResult<bool> {
+async fn verified<H: Http>(store: &Store<H>, record: &AgentRecord) -> LanguageResult<bool> {
     if let Some(key) = record.did.strip_prefix("did:key:") {
         return Ok(decode_ed25519_multikey(key).is_some()
             && record.signed_by == record.did
@@ -289,9 +281,7 @@ async fn verified<H: Http>(
     let state = chain.state();
     // Device keys only, never a master: the master never signs for the person.
     let device_id = state.device_key_id_of(&key.to_string());
-    Ok(device_id.is_some_and(|id| {
-        state.bot_scope_at(id, anchor).is_none() && state.key_valid_at_time(id, anchor, now_s)
-    }))
+    Ok(device_id.is_some_and(|id| !state.is_bot(id) && state.key_valid_at(id, anchor)))
 }
 
 /// The whole log of `did` from the store, replayed (every event's signatures checked).

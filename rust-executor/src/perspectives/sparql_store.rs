@@ -432,6 +432,9 @@ const ONT_LINK_VERDICT: &str = "ad4m://ontology/linkVerdict";
 /// The derived person of a valid link: the `did:scid` its signer's key speaks for. This
 /// executor's index only; the link never carries it.
 const ONT_PERSON: &str = "ad4m://ontology/person";
+/// `"true"` when a valid link's signer is a bot key of [`ONT_PERSON`]'s log (the person is
+/// the bot's owner); absent otherwise. This executor's index only, like the person.
+const ONT_BY_BOT: &str = "ad4m://ontology/byBot";
 /// When this executor first received a signed statement (unix ms), on its receipt node in
 /// [`RECEIPTS_GRAPH`]. Set once, never changed, never removed. The judge reads it against a
 /// revoke's `since`. This executor's index only; the link never carries it.
@@ -710,8 +713,8 @@ fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
     })
 }
 
-/// A stored link's decorated parts: the proof (with `valid` from the verdict), the verdict and
-/// the person (kept only for a valid link).
+/// A stored link's decorated parts: the proof (with `valid` from the verdict), the verdict, the
+/// person (kept only for a valid link) and the bot mark (kept only with the person).
 fn decode_proof(
     key: String,
     signature: String,
@@ -719,10 +722,17 @@ fn decode_proof(
     verdict: &str,
     proof_valid: &str,
     person: &str,
-) -> (DecoratedExpressionProof, LinkVerdict, Option<String>) {
+    by_bot: &str,
+) -> (
+    DecoratedExpressionProof,
+    LinkVerdict,
+    Option<String>,
+    Option<bool>,
+) {
     let verdict = decode_verdict(verdict, proof_valid);
     let valid = verdict.counts();
     let person = (valid && !person.is_empty()).then(|| person.to_string());
+    let by_bot = (person.is_some() && by_bot == "true").then_some(true);
     let proof = DecoratedExpressionProof {
         key,
         signature,
@@ -730,7 +740,7 @@ fn decode_proof(
         invalid: Some(!valid),
         anchor: anchor.parse().ok(),
     };
-    (proof, verdict, person)
+    (proof, verdict, person, by_bot)
 }
 
 /// Back-compat SPARQL function for legacy notification triggers and SDNA
@@ -1216,12 +1226,14 @@ struct LinkWrite {
 /// What the store judged of a link's proof: the verdict from its signature
 /// and the signer's key log, never from the caller. `valid` is what
 /// `proofValid` records, `verdict` the stored verdict, `person` the person
-/// the signer stands for. `keep`: the reifier's stored judgement stays
-/// (a `valid` is not replaced by `cantCheck`), so none is written.
+/// the signer stands for, `by_bot` whether that signer is a bot key of the
+/// person. `keep`: the reifier's stored judgement stays (a `valid` is not
+/// replaced by `cantCheck`), so none is written.
 struct Judgement {
     valid: bool,
     verdict: String,
     person: Option<String>,
+    by_bot: bool,
     keep: bool,
 }
 
@@ -1280,6 +1292,7 @@ fn link_quads(
             (ONT_PROOF_VALID, Some(valid_str.as_str())),
             (ONT_LINK_VERDICT, Some(judgement.verdict.as_str())),
             (ONT_PERSON, judgement.person.as_deref()),
+            (ONT_BY_BOT, judgement.by_bot.then_some("true")),
         ]
     };
     match write {
@@ -1411,6 +1424,7 @@ fn write_link_quads_proof(
         valid: checked.verdict.counts(),
         verdict: checked.verdict.stored(),
         person: checked.person,
+        by_bot: checked.by_bot,
     };
 
     let wire_target = signed_target_annotation(link, &make_direct_triple(link).2);
@@ -1542,7 +1556,7 @@ fn signed_link_of(
     // A signature verifies against the author's DID whatever key it names,
     // so the key the link was stored with is the one naming the author. The
     // candidate is chosen by its signature alone: the verdict (revocation
-    // order, freshness, expiry) is judged afterwards from the restored proof,
+    // order, freshness) is judged afterwards from the restored proof,
     // and a genuine proof whose verdict does not count is still the one.
     keys.sort_by_key(|key| !key.starts_with(author.as_str()));
     let verified = targets.iter().find_map(|target| {
@@ -1661,7 +1675,7 @@ pub struct SparqlStore {
 pub(crate) fn decorated_links_query(source_constraint: &str, filter: &str) -> String {
     format!(
         r#"PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?status WHERE {{
+SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?byBot ?status WHERE {{
     {source_constraint}
     ?source ?predicate ?target .
     ?reifier rdf:reifies <<( ?source ?predicate ?target )>> .
@@ -1674,6 +1688,7 @@ SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proo
     OPTIONAL {{ ?reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/linkVerdict> ?linkVerdict . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/person> ?person . }}
+    OPTIONAL {{ ?reifier <ad4m://ontology/byBot> ?byBot . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/status> ?status . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
 }}"#
@@ -2354,6 +2369,7 @@ fn build_segment_quads(
                     valid: checked.verdict.counts(),
                     verdict: checked.verdict.stored(),
                     person: checked.person,
+                    by_bot: checked.by_bot,
                     keep: false,
                 };
                 let mut write = link_quads(&link, reifier, &status, &judgement, ProofWrite::Whole)?;
@@ -3247,6 +3263,7 @@ impl SparqlStore {
                 let mut proof_anchor = String::new();
                 let mut verdict_str = String::new();
                 let mut person = String::new();
+                let mut by_bot = String::new();
                 let mut status_val = String::new();
                 let mut wire_target = None;
                 for ann_quad in self.store.quads_for_pattern(
@@ -3270,6 +3287,7 @@ impl SparqlStore {
                         ONT_PROOF_ANCHOR => proof_anchor = value,
                         ONT_LINK_VERDICT => verdict_str = value,
                         ONT_PERSON => person = value,
+                        ONT_BY_BOT => by_bot = value,
                         ONT_STATUS => status_val = value,
                         ONT_WIRE_TARGET => wire_target = Some(value),
                         _ => {}
@@ -3320,13 +3338,14 @@ impl SparqlStore {
                     }
                 }
 
-                let (proof, verdict, person) = decode_proof(
+                let (proof, verdict, person, by_bot) = decode_proof(
                     proof_key,
                     proof_sig,
                     &proof_anchor,
                     &verdict_str,
                     &proof_valid_str,
                     &person,
+                    &by_bot,
                 );
                 let status = status_from_str(&status_val);
 
@@ -3346,6 +3365,7 @@ impl SparqlStore {
                     status,
                     verdict: Some(verdict),
                     person,
+                    by_bot,
                 };
 
                 if let ControlFlow::Break(_) = callback(link) {
@@ -3552,13 +3572,14 @@ impl SparqlStore {
         let timestamp = get_str("timestamp");
         let proof_key = get_str("proofKey");
         let proof_sig = get_str("proofSig");
-        let (proof, verdict, person) = decode_proof(
+        let (proof, verdict, person, by_bot) = decode_proof(
             proof_key,
             proof_sig,
             &get_str("proofAnchor"),
             &get_str("linkVerdict"),
             &get_str("proofValid"),
             &get_str("person"),
+            &get_str("byBot"),
         );
         let status = status_from_str(&get_str("status"));
 
@@ -3574,6 +3595,7 @@ impl SparqlStore {
             status,
             verdict: Some(verdict),
             person,
+            by_bot,
         })
     }
 
@@ -9488,6 +9510,7 @@ mod tests {
                     status: Some(LinkStatus::Shared),
                     verdict: None,
                     person: None,
+                    by_bot: None,
                 }
             })
             .collect();

@@ -280,6 +280,7 @@ mod touches_shape_tests {
             status: Some(LinkStatus::Shared),
             verdict: None,
             person: None,
+            by_bot: None,
         }
     }
 
@@ -10287,31 +10288,154 @@ mod tests {
         map.forget(&log.scid());
     }
 
-    /// A bot's link counts while its scope lasts. When the scope expires, the next tick
-    /// re-checks that key's links and the stored verdict turns `invalid`, though no new head
-    /// came in.
+    /// A valid link by a bot key of a person's log is stored with the person (the owner) and
+    /// the bot mark, and both read paths (the SPARQL query and the reifier scan) return
+    /// `by_bot`; a device's link of the same person carries none.
     #[tokio::test]
-    async fn a_bot_link_turns_invalid_when_its_scope_expires() {
+    async fn a_bots_link_is_stored_and_read_with_the_bot_mark() {
         use crate::identity::cache::tests::TestLog;
         use crate::identity::cache::{global_key_map, TrustedLog};
-        use crate::identity::verdict::InvalidReason;
-        use ad4m_identity_core::build::Signer;
-        use ad4m_identity_core::BotScope;
+        use ad4m_identity_core::build::{add_unsigned, cosign, Signer};
+        use ad4m_identity_core::{DeviceKey, KeyLife};
 
         let perspective = setup().await;
-        let log = TestLog::new(98);
+        let mut log = TestLog::new(93);
+        let bot = ed25519_dalek::SigningKey::from_bytes(&[94; 32]);
+        let chain = log.chain();
+        let bot_key = DeviceKey {
+            id: chain.state().next_device_id(),
+            sign: bot.key(),
+            enc: ad4m_identity_core::encode_x25519_multikey(&[94; 32]),
+            life: KeyLife::Bot,
+        };
+        let mut event = add_unsigned(&chain, bot_key, "offer", "co-sig").unwrap();
+        cosign(&mut event, "m0", &log.master).unwrap();
+        log.events.push(event);
         let map = global_key_map();
-        let start = chrono::Utc::now().timestamp() as u64;
-        let mut state = log.chain().state().clone();
-        state.keys.get_mut("d1").unwrap().scopes = vec![(
-            0,
-            BotScope {
-                can: vec!["read".into()],
-                expires: start + 2,
+        map.publish(
+            &log.scid(),
+            TrustedLog {
+                state: log.chain().state().clone(),
+                trusted: 1,
             },
-        )];
-        map.publish(&log.scid(), TrustedLog { state, trusted: 0 });
-        map.note_confirmed(&log.scid(), start);
+        );
+        // The store confirmed that head just now.
+        map.note_confirmed(&log.scid(), chrono::Utc::now().timestamp() as u64);
+        let person = ad4m_identity_core::did_of(&log.scid());
+        let signed = |signer: &ed25519_dalek::SigningKey, target: &str, anchor: u64| {
+            let key = signer.key();
+            let data = Link {
+                source: "ad4m://bot-mark".into(),
+                predicate: Some("ad4m://says".into()),
+                target: target.into(),
+            }
+            .normalize();
+            let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let bytes = crate::agent::signatures::anchored_signing_bytes(&data, &timestamp, anchor)
+                .unwrap();
+            LinkExpression {
+                author: format!("did:key:{key}"),
+                timestamp,
+                data,
+                proof: ExpressionProof {
+                    key: format!("did:key:{key}#{key}"),
+                    signature: hex::encode(signer.sign(&bytes)),
+                    anchor: Some(anchor),
+                },
+                status: Some(LinkStatus::Shared),
+            }
+        };
+        let by_bot = signed(&bot, "ad4m://by-bot", 1);
+        let by_device = signed(&log.device.clone(), "ad4m://by-device", 0);
+        perspective.sparql_store.add_link(&by_bot).unwrap();
+        perspective.sparql_store.add_link(&by_device).unwrap();
+
+        let marks = |links: Vec<DecoratedLinkExpression>| {
+            let mut marks: Vec<_> = links
+                .into_iter()
+                .map(|l| (l.data.target, l.verdict, l.person, l.by_bot))
+                .collect();
+            marks.sort_by(|a, b| a.0.cmp(&b.0));
+            marks
+        };
+        let expected = vec![
+            (
+                "ad4m://by-bot".to_string(),
+                Some(LinkVerdict::Valid),
+                Some(person.clone()),
+                Some(true),
+            ),
+            (
+                "ad4m://by-device".to_string(),
+                Some(LinkVerdict::Valid),
+                Some(person.clone()),
+                None,
+            ),
+        ];
+        let queried = marks(
+            perspective
+                .sparql_store
+                .get_all_links(&EvalStop::none())
+                .unwrap(),
+        );
+        assert_eq!(queried, expected, "the SPARQL read");
+        let scanned = marks(
+            perspective
+                .sparql_store
+                .query_shown_links_top_n_by_timestamp(
+                    &EvalStop::none(),
+                    Some("ad4m://bot-mark"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    10,
+                    false,
+                )
+                .unwrap(),
+        );
+        assert_eq!(scanned, expected, "the reifier scan");
+        map.forget(&log.scid());
+    }
+
+    /// A device's link stored `valid` with its person, then its key revoked and its log evicted
+    /// from the key map: what a lost change leaves behind ([`evicted_revoked_device`]).
+    struct EvictedDevice {
+        perspective: PerspectiveInstance,
+        resolver: std::sync::Arc<crate::identity::resolver::Resolver>,
+        cache: std::sync::Arc<crate::identity::cache::KelCache>,
+        scid: String,
+        /// The cache's database file.
+        db: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    /// The device of the log of `seed`, held in a cache at an accepted head with the key index
+    /// and the store down. Its link is stored `valid` with its person; then the cache takes a
+    /// revoke of the key from the start of time, and the map drops the log.
+    async fn evicted_revoked_device(seed: u8) -> EvictedDevice {
+        use crate::identity::cache::tests::{accept_signed, store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache};
+        use crate::identity::resolver::Resolver;
+        use ad4m_identity_core::build::Signer;
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        let perspective = setup().await;
+        let mut log = TestLog::new(seed);
+        let scid = log.scid();
+        let person = ad4m_identity_core::did_of(&scid);
+
+        // The cache holds the log at an accepted head and feeds the global key map.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ad4m_db.sqlite");
+        let cache = Arc::new(KelCache::open(&db, vec![store_key().multikey()]).unwrap());
+        accept_signed(&cache, &log.events).await;
+        let start = chrono::Utc::now().timestamp() as u64;
+        let map = global_key_map();
+        map.note_confirmed(&scid, start);
+        cache.note_refreshed(&scid, start);
+
         let key = log.device.key();
         let data = create_link().normalize();
         let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -10327,135 +10451,6 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
-        perspective.sparql_store.add_link(&link).unwrap();
-        let stored = perspective
-            .sparql_store
-            .get_all_links(&EvalStop::none())
-            .unwrap();
-        assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
-
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let now = chrono::Utc::now().timestamp() as u64;
-        let cache = crate::identity::cache::tests::trusting();
-        let (expired, _) = crate::identity::expired_signers(&cache, start, now);
-        assert_eq!(
-            expired,
-            std::collections::BTreeSet::from([link.author.clone()])
-        );
-        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
-        assert_eq!(
-            perspective
-                .recheck_links(&crate::perspectives::Recheck::Signers(expired))
-                .await
-                .unwrap(),
-            1
-        );
-        let stored = perspective
-            .sparql_store
-            .get_all_links(&EvalStop::none())
-            .unwrap();
-        assert_eq!(
-            stored[0].verdict,
-            Some(LinkVerdict::Invalid(InvalidReason::Expired))
-        );
-        assert_eq!(stored[0].person, None);
-        // Clients see the rewrite as an update from the old verdict to the new.
-        let updated = loop {
-            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
-                .await
-                .expect("a link-updated event")
-                .unwrap();
-            if event.topic == Topic::LinkUpdated
-                && event.payload.to_string().contains(&perspective.uuid)
-            {
-                break event;
-            }
-        };
-        let payload = updated.payload.to_string();
-        assert!(
-            payload.contains(r#""kind":"valid""#),
-            "the old verdict: {payload}"
-        );
-        assert!(
-            payload.contains(r#""reason":"expired""#),
-            "the new verdict: {payload}"
-        );
-        map.forget(&log.scid());
-    }
-
-    /// A bot's link stored `valid` with its person, then its log evicted from the key map and
-    /// its scope expired: what a lost change leaves behind ([`evicted_expired_bot`]).
-    struct EvictedBot {
-        perspective: PerspectiveInstance,
-        resolver: std::sync::Arc<crate::identity::resolver::Resolver>,
-        cache: std::sync::Arc<crate::identity::cache::KelCache>,
-        scid: String,
-        /// The cache's database file.
-        db: std::path::PathBuf,
-        _dir: tempfile::TempDir,
-    }
-
-    /// A bot (key seed `seed + 1`) of the log of `seed` with a scope that expires 2 s from now,
-    /// held in a cache at an accepted head with the key index and the store down. The bot's
-    /// link is stored `valid` with its person; then the map drops the log and the scope expires.
-    async fn evicted_expired_bot(seed: u8) -> EvictedBot {
-        use crate::identity::cache::tests::{accept_signed, store_key, FakeStore, TestLog};
-        use crate::identity::cache::{global_key_map, KelCache};
-        use crate::identity::resolver::Resolver;
-        use ad4m_identity_core::build::{add_unsigned, cosign, Signer};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
-        use std::sync::atomic::Ordering;
-        use std::sync::Arc;
-
-        let perspective = setup().await;
-        let mut log = TestLog::new(seed);
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[seed + 1; 32]);
-        let start = chrono::Utc::now().timestamp() as u64;
-        let chain = log.chain();
-        let device = DeviceKey {
-            id: chain.state().next_device_id(),
-            sign: bot.key(),
-            enc: crate::identity::device::enc_key_of(&bot.key()).unwrap(),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: start + 2,
-            }),
-        };
-        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
-        cosign(&mut event, "m0", &log.master).unwrap();
-        log.events.push(event);
-        let scid = log.scid();
-        let person = ad4m_identity_core::did_of(&scid);
-
-        // The cache holds the log at an accepted head and feeds the global key map.
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("ad4m_db.sqlite");
-        let cache = Arc::new(KelCache::open(&db, vec![store_key().multikey()]).unwrap());
-        accept_signed(&cache, &log.events).await;
-        let map = global_key_map();
-        map.note_confirmed(&scid, start);
-        cache.note_refreshed(&scid, start);
-        let store = Arc::new(FakeStore::new(log.events.clone()));
-        store.key_index_down.store(true, Ordering::SeqCst);
-        store.store_down.store(true, Ordering::SeqCst);
-        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
-        let resolver = Arc::new(Resolver::new(cache.clone(), backend, None, false));
-
-        let key = bot.key();
-        let data = create_link().normalize();
-        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let bytes = crate::agent::signatures::anchored_signing_bytes(&data, &timestamp, 1).unwrap();
-        let link = LinkExpression {
-            author: format!("did:key:{key}"),
-            timestamp,
-            data,
-            proof: ExpressionProof {
-                key: format!("did:key:{key}#{key}"),
-                signature: hex::encode(bot.sign(&bytes)),
-                anchor: Some(1),
-            },
-            status: Some(LinkStatus::Shared),
-        };
         assert!(perspective.sparql_store.add_remote_link(&link).unwrap());
         let stored = perspective
             .sparql_store
@@ -10464,10 +10459,17 @@ mod tests {
         assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
         assert_eq!(stored[0].person.as_deref(), Some(person.as_str()));
 
-        // The bound evicts the log and the scope expires.
+        // The revoke arrives, and the bound evicts the log before anything judges the link.
+        log.revoke_d1_since(Some(0));
+        accept_signed(&cache, &log.events).await;
         map.forget(&scid);
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        EvictedBot {
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        store.key_index_down.store(true, Ordering::SeqCst);
+        store.store_down.store(true, Ordering::SeqCst);
+        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
+        let resolver = Arc::new(Resolver::new(cache.clone(), backend, None, false));
+
+        EvictedDevice {
             perspective,
             resolver,
             cache,
@@ -10478,40 +10480,39 @@ mod tests {
     }
 
     /// A start-up load past the key map's bound evicts logs while the change buffer overflows:
-    /// the re-check's receiver lags and the change for a bot whose scope expired is lost after
-    /// its log left the map. Covers the recovery's scopes, not the channel: the scopes
-    /// [`crate::identity::lag_scopes`] answers must judge that bot's stored links again, though
+    /// the re-check's receiver lags and the change for a revoked key is lost after its log left
+    /// the map. Covers the recovery's scopes, not the channel: the scopes
+    /// [`crate::identity::lag_scopes`] answers must judge that key's stored links again, though
     /// no key the map lists is its key, and with the key index down (the log comes back from
-    /// the cache, named by the person the stored link carries). The link turns `invalid`.
+    /// the cache, named by the person the stored link carries). The link turns `flagged`.
     #[tokio::test]
     async fn the_lag_scopes_judge_again_the_links_of_a_signer_the_key_map_dropped() {
         use crate::identity::cache::global_key_map;
-        use crate::identity::verdict::InvalidReason;
 
-        let bot = evicted_expired_bot(150).await;
+        let device = evicted_revoked_device(150).await;
         let map = global_key_map();
         let (scopes, _) =
-            crate::identity::lag_scopes(&bot.cache, std::collections::BTreeSet::new(), 0).await;
+            crate::identity::lag_scopes(&device.cache, std::collections::BTreeSet::new(), 0).await;
         for scope in scopes {
             crate::identity::with_test_resolver(
-                bot.resolver.clone(),
-                bot.perspective.recheck_links(&scope),
+                device.resolver.clone(),
+                device.perspective.recheck_links(&scope),
             )
             .await
             .unwrap();
         }
-        let stored = bot
+        let stored = device
             .perspective
             .sparql_store
             .get_all_links(&EvalStop::none())
             .unwrap();
         assert_eq!(
             stored[0].verdict,
-            Some(LinkVerdict::Invalid(InvalidReason::Expired)),
-            "the evicted bot's link is judged again"
+            Some(LinkVerdict::Flagged),
+            "the evicted device's link is judged again"
         );
         assert_eq!(stored[0].person, None);
-        map.forget(&bot.scid);
+        map.forget(&device.scid);
     }
 
     /// The case `Logged` cannot reach: a link stored `valid` with no person — no log listed
@@ -10594,30 +10595,31 @@ mod tests {
     /// from the cache. When the cache cannot read it, the sweep keeps the link `valid` (never
     /// `cantCheck` over a stored `valid`) but answers failure, so `run_recheck` runs the
     /// `Logged` sweep again on its next tick; once the cache reads again, that retry judges the
-    /// link by its log and turns it `invalid`.
+    /// link by its log and turns it `flagged`.
     #[tokio::test]
     async fn a_logged_sweep_whose_log_read_back_fails_reports_failure_and_the_retry_judges_it() {
         use crate::identity::cache::global_key_map;
-        use crate::identity::verdict::InvalidReason;
 
-        let bot = evicted_expired_bot(152).await;
+        let device = evicted_revoked_device(152).await;
         let map = global_key_map();
         let sweep = || {
             crate::identity::with_test_resolver(
-                bot.resolver.clone(),
-                bot.perspective
+                device.resolver.clone(),
+                device
+                    .perspective
                     .recheck_links(&crate::perspectives::Recheck::Logged),
             )
         };
         let stored = || {
-            bot.perspective
+            device
+                .perspective
                 .sparql_store
                 .get_all_links(&EvalStop::none())
                 .unwrap()
         };
 
         // The cache's heads table goes away under it: every read of a head fails.
-        let db = rusqlite::Connection::open(&bot.db).unwrap();
+        let db = rusqlite::Connection::open(&device.db).unwrap();
         db.execute_batch("ALTER TABLE identity_heads RENAME TO identity_heads_away")
             .unwrap();
         let failed = sweep().await;
@@ -10636,12 +10638,9 @@ mod tests {
             .unwrap();
         assert_eq!(sweep().await.unwrap(), 1);
         let stored = stored();
-        assert_eq!(
-            stored[0].verdict,
-            Some(LinkVerdict::Invalid(InvalidReason::Expired))
-        );
+        assert_eq!(stored[0].verdict, Some(LinkVerdict::Flagged));
         assert_eq!(stored[0].person, None);
-        map.forget(&bot.scid);
+        map.forget(&device.scid);
     }
 
     /// A rewrite goes to Prolog as an update does: the old link removed and the new added, so

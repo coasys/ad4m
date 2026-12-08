@@ -92,6 +92,14 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   packages (`apt-get download`, `dpkg -x`) and list the `.so` files,
   dependencies first, in `WEBKIT_LD_PRELOAD`. `SFU_BROWSERS_DEBUG=1` dumps
   every tab's SDPs when a wait times out.
+- **playwright-core stays at 1.65.2 or later.** The WebKit of 1.63 (build 2359)
+  segfaults mid-call (`Target crashed`) in two over-reads of its GStreamer
+  port: threads race on its shared video frame converter (`orcexec` in the
+  kernel log, [WebKit 320569](https://bugs.webkit.org/show_bug.cgi?id=320569)),
+  and outgoing audio captured at 44.1 kHz, the mock microphone's rate, reads
+  past its input ([WebKit 323217](https://bugs.webkit.org/show_bug.cgi?id=323217)).
+  Safari does not run that code, so the SDK has no workaround for either.
+  `journalctl -k | grep segfault` names the thread and library of a tab crash.
 - CI installs the browsers' system libraries with
   `tests/js/scripts/install-browser-deps.sh` (sfu-browsers, sfu-capacity, coasys-spaces,
   feed-scale). Nightly jobs share one runner host and run it at the same time. apt fails at
