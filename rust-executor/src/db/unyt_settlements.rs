@@ -104,17 +104,22 @@ impl Ad4mDb {
     }
 
     /// The pending settlements a poll may retry now: due ones, oldest `next_attempt_at`
-    /// first, at most `limit` — a backlog cannot starve the rest of the poll.
-    pub fn due_unyt_settlements(&self, limit: i64) -> Ad4mDbResult<Vec<UnytSettlement>> {
+    /// first, at most `limit`, of `network_id` only — filtered before the LIMIT so rows of
+    /// another network cannot take its slots — a backlog cannot starve the rest of the poll.
+    pub fn due_unyt_settlements(
+        &self,
+        network_id: &str,
+        limit: i64,
+    ) -> Ad4mDbResult<Vec<UnytSettlement>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, status, tx_json, network_id, attempts, next_attempt_at, created_at, updated_at
              FROM unyt_settlements
-             WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= datetime('now'))
+             WHERE status = 'pending' AND network_id = ?1 AND (next_attempt_at IS NULL OR next_attempt_at <= datetime('now'))
              ORDER BY COALESCE(next_attempt_at, created_at) ASC
-             LIMIT ?1",
+             LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![limit], |row| {
+            .query_map(params![network_id, limit], |row| {
                 Ok(UnytSettlement {
                     id: row.get(0)?,
                     status: row.get(1)?,
@@ -340,6 +345,28 @@ mod tests {
         assert_eq!(settlement(&db, "net:tx-1").status, "pending");
     }
 
+    /// Foreign-network rows are filtered in SQL before the LIMIT: ten older foreign due
+    /// rows cannot take the slots of the one eligible row.
+    #[test]
+    fn foreign_network_rows_do_not_take_the_batch_slots() {
+        let db = db();
+        for n in 0..10 {
+            let id = format!("other:old-{n}");
+            db.record_unyt_settlement(&id, "other", "{}").unwrap();
+            db.conn
+                .execute(
+                    "UPDATE unyt_settlements SET created_at = datetime('now', '-1 day') WHERE id = ?1",
+                    params![id],
+                )
+                .unwrap();
+        }
+        db.record_unyt_settlement("net:mine", "net", "{}").unwrap();
+        let due = db.due_unyt_settlements("net", 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "net:mine");
+        assert_eq!(db.due_unyt_settlements("other", 10).unwrap().len(), 10);
+    }
+
     /// A settlement without a recorded row is refused: crediting without the dedup row
     /// would break the exactly-once guarantee.
     #[test]
@@ -360,7 +387,7 @@ mod tests {
         db.record_unyt_settlement("net:old", "net", "{}").unwrap();
         db.record_unyt_settlement("net:new", "net", "{}").unwrap();
         assert_eq!(
-            db.due_unyt_settlements(10)
+            db.due_unyt_settlements("net", 10)
                 .unwrap()
                 .iter()
                 .map(|row| row.id.as_str())
@@ -374,7 +401,7 @@ mod tests {
         assert!(row.next_attempt_at.is_some());
         // The backed-off row is no longer due; the untried one still is.
         assert_eq!(
-            db.due_unyt_settlements(10)
+            db.due_unyt_settlements("net", 10)
                 .unwrap()
                 .iter()
                 .map(|r| r.id.as_str())
@@ -384,7 +411,7 @@ mod tests {
         // Until its backoff passes, a bounded poll takes at most `limit` due rows.
         db.note_unyt_settlement_attempt("net:new").unwrap();
         db.record_unyt_settlement("net:due", "net", "{}").unwrap();
-        assert_eq!(db.due_unyt_settlements(1).unwrap().len(), 1);
+        assert_eq!(db.due_unyt_settlements("net", 1).unwrap().len(), 1);
 
         // The backoff doubles per attempt and stops at the cap.
         for expected in [2, 3, 4, 5, 6, 7, 8] {

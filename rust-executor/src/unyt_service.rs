@@ -1161,7 +1161,13 @@ pub fn hf_unit_index(units: &JsonValue) -> Option<String> {
 /// The HoloFuel unit index of this network: asked of the DNA once
 /// (`get_global_units_details`), then kept under the installed network seed.
 async fn resolve_hf_unit_index() -> Result<String, AnyError> {
-    let seed = installed_network_seed();
+    resolve_hf_unit_index_for(&installed_network_seed()).await
+}
+
+/// [`resolve_hf_unit_index`] for the network a settlement row was recorded under. The DNA
+/// can only be asked about the installed network, so a caller passes a row's own network
+/// only after checking it is the installed one.
+async fn resolve_hf_unit_index_for(seed: &str) -> Result<String, AnyError> {
     let key = format!("unyt_hf_unit_index:{seed}");
     if let Some(index) = crate::db_backend::db_backend()
         .get_setting(&key)
@@ -1639,7 +1645,11 @@ fn incoming_proposal_hash(tx: &JsonValue) -> Option<&str> {
 /// under the network's HF unit index counts; no other unit and no positional fallback is
 /// accepted. `settlement_id` is the payment's durable dedup key: the credit, the settled
 /// mark and a tracked request's completion land in one database transaction.
-async fn process_incoming_payment(tx: &JsonValue, settlement_id: &str) -> IncomingPaymentOutcome {
+async fn process_incoming_payment(
+    tx: &JsonValue,
+    settlement_id: &str,
+    network_id: &str,
+) -> IncomingPaymentOutcome {
     let proposal_hash = incoming_proposal_hash(tx);
     let tracked_request = match proposal_hash {
         Some(hash) => match crate::db_backend::db_backend().get_payment_request_by_hash(hash) {
@@ -1660,7 +1670,7 @@ async fn process_incoming_payment(tx: &JsonValue, settlement_id: &str) -> Incomi
         None => None,
     };
 
-    let hf_index = match resolve_hf_unit_index().await {
+    let hf_index = match resolve_hf_unit_index_for(network_id).await {
         Ok(index) => index,
         Err(e) => {
             warn!("Unyt signal: could not resolve the HF unit index: {}", e);
@@ -1779,7 +1789,28 @@ async fn process_incoming_payment(tx: &JsonValue, settlement_id: &str) -> Incomi
 /// (the credit landed), a backed-off retry (a temporary failure), or ignored (the
 /// transaction can never pay a local user). The claim is held by the caller.
 async fn process_settlement(id: &str, tx: &JsonValue, driver: SettlementDriver) {
-    match process_incoming_payment(tx, id).await {
+    // Provenance is the ROW's stored network, never the current seed: a row of another
+    // network than the installed one is not reinterpreted — it stays pending for its own.
+    let network_id = match crate::db_backend::db_backend().get_unyt_settlement(id) {
+        Ok(Some(row)) => row.network_id,
+        Ok(None) => {
+            warn!("Unyt settlement {} has no recorded row; not processing it", id);
+            return;
+        }
+        Err(e) => {
+            warn!("Failed to read the Unyt settlement {}: {}", id, e);
+            return;
+        }
+    };
+    let installed = installed_network_seed();
+    if network_id != installed {
+        warn!(
+            "Unyt settlement {} is from network {}, not the installed {}; leaving it pending",
+            id, network_id, installed
+        );
+        return;
+    }
+    match process_incoming_payment(tx, id, &network_id).await {
         IncomingPaymentOutcome::Completed => {
             // The credit settled the row already; this also closes a row whose tracked
             // request was completed by another path.
@@ -1812,7 +1843,7 @@ const SETTLEMENT_RETRY_BATCH: i64 = 10;
 /// [`SETTLEMENT_RETRY_BATCH`] of them. Each retry runs as its own task under its claim,
 /// so one stalled conductor lookup holds up neither the other retries nor this poll.
 async fn retry_due_settlements() {
-    let due = match crate::db_backend::db_backend().due_unyt_settlements(SETTLEMENT_RETRY_BATCH) {
+    let due = match crate::db_backend::db_backend().due_unyt_settlements(&installed_network_seed(), SETTLEMENT_RETRY_BATCH) {
         Ok(due) => due,
         Err(e) => {
             warn!("Failed to list pending Unyt settlements: {}", e);
@@ -2976,14 +3007,14 @@ mod tests {
         // the rest of the backlog is still due and untouched.
         wait_until("the retried batch to record its failures", || {
             crate::db_backend::db_backend()
-                .due_unyt_settlements(100)
+                .due_unyt_settlements(&installed_network_seed(), 100)
                 .unwrap()
                 .len()
                 == 2
         })
         .await;
         let due = crate::db_backend::db_backend()
-            .due_unyt_settlements(100)
+            .due_unyt_settlements(&installed_network_seed(), 100)
             .unwrap();
         assert_eq!(due.len(), 2, "one poll retries at most the batch size");
         assert!(due.iter().all(|row| row.attempts == 0));
@@ -3009,6 +3040,31 @@ mod tests {
             }
         });
         calls
+    }
+
+    /// A row's own network decides its processing, not the current seed: a row recorded
+    /// under another network is neither credited nor settled, whoever drives it.
+    #[tokio::test]
+    async fn a_row_of_another_network_is_not_processed() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let seed = set_joining_seed(&format!("unyt-row-{tag}"));
+        let db = crate::db_backend::db_backend();
+        let other = format!("{seed}-other");
+        let id = namespaced_settlement_id(&other, "proposal-x");
+        let tx = json!({ "proposal": "proposal-x", "tx_type": "Accept",
+            "amount": { "2": "1" }, "counterparty": ["x"] });
+        assert!(db.record_unyt_settlement(&id, &other, &tx.to_string()).unwrap());
+        process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
+        let row = db.get_unyt_settlement(&id).unwrap().unwrap();
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.attempts, 0);
     }
 
     /// Lal's item 4: no bound on settled rows may drop the dedup guard. After 2,000 settled

@@ -153,7 +153,7 @@ macro_rules! ad4m_db_methods {
                 tx_json: &str
             ) -> Ad4mDbResult<bool>;
             fn get_unyt_settlement(&self, id: &str) -> Ad4mDbResult<Option<UnytSettlement>>;
-            fn due_unyt_settlements(&self, limit: i64) -> Ad4mDbResult<Vec<UnytSettlement>>;
+            fn due_unyt_settlements(&self, network_id: &str, limit: i64) -> Ad4mDbResult<Vec<UnytSettlement>>;
             fn settle_incoming_payment(
                 &self,
                 id: &str,
