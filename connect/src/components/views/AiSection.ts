@@ -351,7 +351,7 @@ export class AiSection extends LitElement {
           @input=${(e: InputEvent) => set({ ...form, baseUrl: (e.target as HTMLInputElement).value })}
         />
         <input
-          placeholder="API key (optional — never leaves this device)"
+          placeholder="API key (optional — stored here, sent to the configured endpoint)"
           .value=${form.apiKey}
           data-testid="ai-${modelType.toLowerCase()}-key"
           autocomplete="off"
