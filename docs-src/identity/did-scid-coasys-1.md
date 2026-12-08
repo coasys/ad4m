@@ -1234,8 +1234,9 @@ current master key:
   master or a later one.
 - *Removes the master key from a device* only while the record lists another copy of the
   current master key in another vault, signed earlier by that device and the master key. This
-  does not prove that the copy still exists: a lost or wiped device counts until it signs a new
-  holder fact or is revoked (another write, such as a rename, keeps its old fact), and a rolled-back store can show a removed copy; the recovery words remain the
+  does not prove that the copy still exists: a lost or wiped device counts while the record keeps
+  a qualifying positive holder fact of it (a rename keeps the old fact; only a landed write of a
+  fact that it keeps none, or a revoke, ends it), and a rolled-back store can show a removed copy; the recovery words remain the
   way back. A listed copy is another device valid at the head that the log lets keep it, listed
   `holdsMaster: true` with `masterIndex` equal to the index of the log's current master and a
   `vault` that is not this device's vault, and its own `holderFact` saying the same, that `vault`
