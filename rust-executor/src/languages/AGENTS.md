@@ -39,7 +39,7 @@ reads (`identityLog`, `keyOwner`, `listOffers`, `offerState`, the
 tolerates (MeshManager numbers offers and drops overtaken ones). Ordered stays:
 `commit` and `sync` (diff order, the sync cursor), `current_revision` and
 `render` (the fallback sync reads them as a fence behind an in-flight commit:
-`share_links_missing_remotely` would otherwise commit its links again),
+`ensure_public_links_are_shared` would otherwise commit its links again),
 `setLocalAgents`,
 `setOnlineStatus`, `expressionCreate`, `expressionInteract`, Holochain signal
 delivery, identity writes (`append`, `putAgent`, `openOffer`, `claimOffer`),

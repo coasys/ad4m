@@ -13,8 +13,8 @@
 //! triples and removes every copy of each stale one. Copies of an expected
 //! triple stay: two peers that registered the same shape agree.
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};

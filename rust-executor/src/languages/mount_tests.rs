@@ -27,7 +27,10 @@ pub(crate) async fn load_mount_test_language() -> String {
         uuid::Uuid::new_v4()
     );
     let controller = LanguageController::global_instance();
-    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+    let address = crate::content_hash::content_hash(&source);
+    let path = controller
+        .save_language_bundle(&address, &source, None)
+        .unwrap();
     controller.load_language(path, false).await.unwrap()
 }
 
@@ -249,7 +252,10 @@ async fn a_language_without_mount_exports_cannot_be_mounted() {
         uuid::Uuid::new_v4()
     );
     let controller = LanguageController::global_instance();
-    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+    let address = crate::content_hash::content_hash(&source);
+    let path = controller
+        .save_language_bundle(&address, &source, None)
+        .unwrap();
     let addr = controller.load_language(path, false).await.unwrap();
 
     let error = controller
@@ -304,7 +310,10 @@ pub(crate) async fn load_counting_resolve_language() -> String {
         uuid::Uuid::new_v4()
     );
     let controller = crate::languages::LanguageController::global_instance();
-    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+    let address = crate::content_hash::content_hash(&source);
+    let path = controller
+        .save_language_bundle(&address, &source, None)
+        .unwrap();
     controller.load_language(path, false).await.unwrap()
 }
 

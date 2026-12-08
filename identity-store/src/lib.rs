@@ -59,7 +59,8 @@ pub struct Settings {
     pub pow_bits: u8,
     /// `FEED_TOKEN`: the mirror token of `GET /v1/feed`. None: the feed answers `401` to all.
     pub feed_token: Option<String>,
-    /// `CORS_ORIGINS`: the origins allowed to call from a browser (the auth domain, the web app).
+    /// `CORS_ORIGINS`: the origins allowed to call from a browser (the auth domain, the web app);
+    /// `*` allows any.
     pub cors_origins: Vec<String>,
     /// `IDENTITY_BURST`: writes per identity at once (offer opens, inbox writes, record writes,
     /// request posts), the identity bucket's size (default 10; 0 counts as 1). Each writing
@@ -78,7 +79,7 @@ pub struct Settings {
     /// at most this, and the whole fold at most twice this. An append past either is
     /// `400 log-too-large`, unless all its events are `rotate`s (the recovery from a stolen
     /// master is never refused by it). A thief can pad the live part to the budget; after the
-    /// owner rotates and revokes the thief's keys, the live part drops and the owner appends
+    /// owner revokes the thief's keys (a rotation only unlinks, which keeps a record live), the live part drops and the owner appends
     /// again, up to the whole-fold bound. A log stolen and padded twice can reach that bound
     /// and stays full. It bounds what a miss in the held folds costs (the parse and hashing of
     /// one log) and keeps every log within it holdable.
@@ -99,15 +100,14 @@ impl Default for Settings {
     }
 }
 
-/// The default of [`Settings::held_log_bytes`]: 256 MiB, about 670 000 events of the costliest
-/// common kind (a rotation, about 400 B held; `tests/held_memory.rs`), so a full log of
+/// The default of [`Settings::held_log_bytes`]: 256 MiB, about 600 000 events of the costliest
+/// common kind (a rotation, about 430 B held; `tests/held_memory.rs`), so a full log of
 /// rotations (`log::MAX_LOG_EVENTS`) takes under 3 % of it.
 pub const DEFAULT_HELD_LOG_BYTES: usize = 256 << 20;
 
 /// The default of [`Settings::log_fold_bytes`]: 16 MiB. A full log of rotations
-/// (`log::MAX_LOG_EVENTS`, the costliest common kind) takes about 6.5 MB, so no ordinary log
-/// comes near it; what reaches it is a log padded on purpose (a `scope` may name its actions
-/// many times over). The held folds' default bound holds 8 logs at the whole-fold bound
+/// (`log::MAX_LOG_EVENTS`, the costliest common kind) takes about 4.9 MB, so no ordinary log
+/// comes near it. The held folds' default bound holds 8 logs at the whole-fold bound
 /// (32 MiB each).
 pub const DEFAULT_LOG_FOLD_BYTES: usize = 16 << 20;
 

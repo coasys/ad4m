@@ -47,7 +47,7 @@ pub(crate) async fn get_perspective_or_404(uuid: &str) -> Result<PerspectiveInst
     if config.db_backend.as_deref() == Some("shared") {
         let uuid_owned = uuid.to_string();
         let rehydrated =
-            tokio::task::spawn_blocking(move || rehydrate_perspective_from_backend(&uuid_owned))
+            crate::rt::spawn_blocking(move || rehydrate_perspective_from_backend(&uuid_owned))
                 .await
                 .map_err(|e| WsRpcError::internal(format!("rehydrate task join: {}", e)))?;
         if let Ok(Some(perspective)) = rehydrated {
@@ -107,7 +107,7 @@ fn rehydrate_perspective_from_backend(uuid: &str) -> Result<Option<PerspectiveIn
     crate::perspectives::register_perspective(uuid.to_string(), p.clone());
 
     // Start background tasks
-    tokio::task::spawn(p.clone().start_background_tasks());
+    crate::rt::spawn(p.clone().start_background_tasks());
 
     Ok(Some(p))
 }
@@ -253,7 +253,7 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
     // responds. Wrap the whole scan in `spawn_blocking`.
     let config = crate::config::get_global_config();
     if config.db_backend.as_deref() == Some("shared") {
-        tokio::task::spawn_blocking(|| {
+        crate::rt::spawn_blocking(|| {
             let backend = crate::db_backend::db_backend();
             if let Ok(remote_perspectives) = backend.list("shared:platform", "perspectives") {
                 for meta in remote_perspectives {
@@ -621,7 +621,7 @@ async fn query_prolog(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
 /// The wire answer for a stopped evaluation: a cancelled one is 499, the
 /// same as `ws_rpc` gives a raced call; one that hit the query deadline is
 /// 504 and its message says which deadline passed. Other errors are 500.
-fn query_eval_error_ws(e: deno_core::anyhow::Error) -> WsRpcError {
+fn query_eval_error_ws(e: anyhow::Error) -> WsRpcError {
     let msg = e.to_string();
     if msg.contains("query cancelled") {
         WsRpcError {
@@ -839,7 +839,7 @@ async fn subscribed(
     perspective: &PerspectiveInstance,
     ctx: &RequestContext,
     connection_id: &str,
-    opened: Result<(String, u64, String), deno_core::error::AnyError>,
+    opened: Result<(String, u64, String), anyhow::Error>,
 ) -> Result<Value, WsRpcError> {
     let (subscription_id, revision, result) = opened.map_err(|e| {
         if e.downcast_ref::<SubscriptionIdTaken>().is_some() {
@@ -959,7 +959,7 @@ async fn subject_classes_of_handler(
     let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let stop = gate.stop();
     let result =
-        tokio::task::spawn_blocking(move || perspective.subject_classes_of_stopped(&stop, &uris))
+        crate::rt::spawn_blocking(move || perspective.subject_classes_of_stopped(&stop, &uris))
             .await;
 
     match result {
@@ -1098,7 +1098,7 @@ async fn evaluate_getters_handler(
     // cancel, the deadline, or this call's future dropped ends the eval.
     let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let stop = gate.stop();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::rt::spawn_blocking(move || {
         perspective.evaluate_getters_stopped(
             &stop,
             &class_name,
@@ -1244,7 +1244,7 @@ async fn run_interpretation_handler(
     // `model_query_handler` / `evaluate_getters_handler`, but with a longer
     // budget appropriate for the interpretation pass (see
     // `RUN_INTERPRETATION_TIMEOUT_SECS`).
-    let bases = match tokio::time::timeout(
+    let bases = match crate::rt::time::timeout(
         Duration::from_secs(RUN_INTERPRETATION_TIMEOUT_SECS),
         crate::perspectives::interpretation::run_interpretation_observed(
             &mut perspective,
@@ -1449,7 +1449,7 @@ async fn run_interpretation_with_harness_handler(
         std::sync::Arc::new(WsHarnessCreditGate::new(ctx.user_did().map(str::to_string))),
     );
 
-    let bases = match tokio::time::timeout(
+    let bases = match crate::rt::time::timeout(
         Duration::from_secs(RUN_INTERPRETATION_HARNESS_TIMEOUT_SECS),
         crate::perspectives::interpretation::run_interpretation_with_harness_and_model(
             &mut perspective,

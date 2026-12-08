@@ -7,22 +7,15 @@ mod common;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
-use ad4m_identity_core::build::{self, BuildError};
+use ad4m_identity_core::build;
 use ad4m_identity_core::link::*;
-use ad4m_identity_core::{BotScope, KeyLife, Op};
+use ad4m_identity_core::{KeyLife, Op};
 use common::*;
-
-fn bot_scope() -> BotScope {
-    BotScope {
-        can: vec!["read".into(), "write".into()],
-        expires: 1_800_000_000,
-    }
-}
 
 #[test]
 fn a_signed_offer_at_the_head_verifies() {
     let log = Log::new();
-    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device, None));
+    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device));
     assert_eq!(verify_offer(&offer, &log.chain, LINK_NOW), Ok(()));
 }
 
@@ -30,7 +23,7 @@ fn a_signed_offer_at_the_head_verifies() {
 fn an_offer_signed_by_a_device_key_is_refused() {
     let log = Log::new();
     let offer = sign_offer(
-        link_offer(&log, OfferKind::Device, None),
+        link_offer(&log, OfferKind::Device),
         signed_by(&log),
         &dev(1),
     )
@@ -50,20 +43,20 @@ fn an_offer_signed_by_a_device_key_is_refused() {
 #[test]
 fn an_offer_by_the_old_master_after_a_rotation_is_refused() {
     let mut log = Log::new();
-    let old = signed_offer(&log, link_offer(&log, OfferKind::Device, None));
+    let old = signed_offer(&log, link_offer(&log, OfferKind::Device));
     log.rotate(&[], false);
     assert_eq!(
         verify_offer(&old, &log.chain, LINK_NOW),
         Err(LinkError::Signer)
     );
-    let fresh = signed_offer(&log, link_offer(&log, OfferKind::Device, None));
+    let fresh = signed_offer(&log, link_offer(&log, OfferKind::Device));
     assert_eq!(verify_offer(&fresh, &log.chain, LINK_NOW), Ok(()));
 }
 
 #[test]
 fn an_offer_at_a_moved_head_is_refused_as_moved() {
     let mut log = Log::new();
-    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device, None));
+    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device));
     log.revoke(&["d1"]);
     assert_eq!(
         verify_offer(&offer, &log.chain, LINK_NOW),
@@ -74,13 +67,13 @@ fn an_offer_at_a_moved_head_is_refused_as_moved() {
 #[test]
 fn an_offer_expiring_more_than_300_s_ahead_or_in_the_past_is_refused() {
     let log = Log::new();
-    let mut long = link_offer(&log, OfferKind::Device, None);
+    let mut long = link_offer(&log, OfferKind::Device);
     long.expires = LINK_NOW + OFFER_TTL_S + 1;
     assert_eq!(
         verify_offer(&signed_offer(&log, long), &log.chain, LINK_NOW),
         Err(LinkError::TooLong)
     );
-    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device, None));
+    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device));
     assert_eq!(
         verify_offer(&offer, &log.chain, LINK_NOW + OFFER_TTL_S),
         Err(LinkError::Expired)
@@ -90,29 +83,12 @@ fn an_offer_expiring_more_than_300_s_ahead_or_in_the_past_is_refused() {
 #[test]
 fn an_offer_signature_does_not_cover_another_offer() {
     let log = Log::new();
-    let mut offer = signed_offer(&log, link_offer(&log, OfferKind::Device, None));
+    let mut offer = signed_offer(&log, link_offer(&log, OfferKind::Device));
     offer.offer.kind = OfferKind::Node;
     assert_eq!(
         verify_offer(&offer, &log.chain, LINK_NOW),
         Err(LinkError::Signature)
     );
-}
-
-#[test]
-fn a_bot_offer_carries_its_scope_and_no_other_offer_does() {
-    let log = Log::new();
-    let bot_without = signed_offer(&log, link_offer(&log, OfferKind::Bot, None));
-    assert!(matches!(
-        verify_offer(&bot_without, &log.chain, LINK_NOW),
-        Err(LinkError::Malformed(_))
-    ));
-    let device_with = signed_offer(&log, link_offer(&log, OfferKind::Device, Some(bot_scope())));
-    assert!(matches!(
-        verify_offer(&device_with, &log.chain, LINK_NOW),
-        Err(LinkError::Malformed(_))
-    ));
-    let bot = signed_offer(&log, link_offer(&log, OfferKind::Bot, Some(bot_scope())));
-    assert_eq!(verify_offer(&bot, &log.chain, LINK_NOW), Ok(()));
 }
 
 #[test]
@@ -133,10 +109,31 @@ fn a_claim_verifies_and_its_cosig_covers_enc_key_and_can_keep_master() {
     assert_eq!(verify_claim("QmOther", &claim), Err(LinkError::CoSig));
 }
 
+/// The log decides which device may keep the master key: a standing key of the incept, or an
+/// `add` whose co-signature is over a claim that said `canKeepMaster`. A claim that said no, a
+/// co-signature that is no claim's, a bot key and a key the log does not list are not let.
+#[test]
+fn the_log_says_which_device_may_keep_the_master_key() {
+    let mut log = Log::new();
+    let offer = link_offer(&log, OfferKind::Device);
+    for (n, can_keep_master) in [(2, true), (3, false)] {
+        let view = claim_view(&link_claim(&log, n, can_keep_master), LINK_NOW + 5);
+        let add = build::add_claimed(&log.chain, &master(0), &offer, &view).unwrap();
+        log.push(add);
+    }
+    let d4 = log.add(KeyLife::Standing);
+    let d5 = log.add(KeyLife::Bot);
+    assert_eq!(
+        ["d1", "d2", "d3", d4.as_str(), d5.as_str(), "d9", "m0"]
+            .map(|id| may_keep_master(&log.events, id)),
+        [true, true, false, false, false, false, false]
+    );
+}
+
 #[test]
 fn the_holder_checks_the_stores_claim_view_before_signing_the_add() {
     let log = Log::new();
-    let offer = link_offer(&log, OfferKind::Device, None);
+    let offer = link_offer(&log, OfferKind::Device);
     let view = claim_view(&link_claim(&log, 2, true), LINK_NOW + 5);
     assert_eq!(verify_claim_view(&offer, &view), Ok(()));
 
@@ -188,7 +185,7 @@ fn a_store_that_swaps_the_whole_key_of_a_bound_offer_is_refused() {
     let view = claim_view(&link_claim(&log, 2, true), LINK_NOW + 5);
     let whole_swap = claim_view(&link_claim(&log, 3, true), LINK_NOW + 5);
 
-    let mut bound = link_offer(&log, OfferKind::Device, None);
+    let mut bound = link_offer(&log, OfferKind::Device);
     bound.device_key = Some(mk(&dev(2)));
     assert_eq!(verify_claim_view(&bound, &view), Ok(()));
     assert_eq!(
@@ -197,7 +194,7 @@ fn a_store_that_swaps_the_whole_key_of_a_bound_offer_is_refused() {
     );
 
     // An unbound offer names no key: any well-formed, co-signed view passes as before.
-    let unbound = link_offer(&log, OfferKind::Device, None);
+    let unbound = link_offer(&log, OfferKind::Device);
     assert_eq!(unbound.device_key, None);
     assert_eq!(verify_claim_view(&unbound, &whole_swap), Ok(()));
 }
@@ -205,7 +202,7 @@ fn a_store_that_swaps_the_whole_key_of_a_bound_offer_is_refused() {
 #[test]
 fn a_claim_with_the_wrong_secret_fails_the_commit() {
     let log = Log::new();
-    let offer = link_offer(&log, OfferKind::Device, None);
+    let offer = link_offer(&log, OfferKind::Device);
     let claim = link_claim(&log, 2, false);
     assert!(check_secret(&offer, &claim));
     let mut wrong = claim;
@@ -252,7 +249,7 @@ fn claimed(log: &Log, n: u32) -> ClaimView {
 #[test]
 fn add_claimed_spends_the_claim_and_folds() {
     let mut log = Log::new();
-    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device, None));
+    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device));
     let view = claimed(&log, 2);
     let add = build::add_claimed(&log.chain, &master(0), &offer.offer, &view).unwrap();
     assert_eq!(
@@ -269,30 +266,24 @@ fn add_claimed_spends_the_claim_and_folds() {
 }
 
 #[test]
-fn add_claimed_copies_a_bot_offers_scope_and_refuses_a_mismatched_shape() {
-    let log = Log::new();
-    let bot = signed_offer(&log, link_offer(&log, OfferKind::Bot, Some(bot_scope())));
+fn add_claimed_marks_the_key_of_a_bot_offer() {
+    let mut log = Log::new();
+    let bot = signed_offer(&log, link_offer(&log, OfferKind::Bot));
+    assert_eq!(verify_offer(&bot, &log.chain, LINK_NOW), Ok(()));
     let view = claimed(&log, 2);
     let add = build::add_claimed(&log.chain, &master(0), &bot.offer, &view).unwrap();
-    let Op::Add { add: keys, .. } = &add.op else {
-        panic!("not an add")
-    };
-    assert_eq!(keys[0].life, KeyLife::Bot(bot_scope()));
-    for offer in [
-        link_offer(&log, OfferKind::Bot, None),
-        link_offer(&log, OfferKind::Device, Some(bot_scope())),
-    ] {
-        assert_eq!(
-            build::add_claimed(&log.chain, &master(0), &offer, &view),
-            Err(BuildError::OfferShape)
-        );
-    }
+    assert_eq!(
+        check_add(&bot, &view, log.chain.state(), &add, LINK_NOW),
+        Ok(())
+    );
+    log.push(add);
+    assert!(log.chain.state().is_bot("d2"));
 }
 
 #[test]
 fn check_add_refuses_each_condition_alone() {
     let log = Log::new();
-    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device, None));
+    let offer = signed_offer(&log, link_offer(&log, OfferKind::Device));
     let view = claimed(&log, 2);
     let good = build::add_claimed(&log.chain, &master(0), &offer.offer, &view).unwrap();
     let state = log.chain.state();
@@ -300,7 +291,7 @@ fn check_add_refuses_each_condition_alone() {
 
     // 2. The offer's signer is no longer the current master.
     let mut rotated = Log::new();
-    let old_offer = signed_offer(&rotated, link_offer(&rotated, OfferKind::Device, None));
+    let old_offer = signed_offer(&rotated, link_offer(&rotated, OfferKind::Device));
     rotated.rotate(&[], false);
     let after = build::add_claimed(&rotated.chain, &master(1), &old_offer.offer, &view).unwrap();
     assert!(claim_err(check_add(
@@ -336,23 +327,11 @@ fn check_add_refuses_each_condition_alone() {
     )));
 
     // 5. A bot offer with an add without the mark, and a device offer with a bot key.
-    let bot = signed_offer(&log, link_offer(&log, OfferKind::Bot, Some(bot_scope())));
+    let bot = signed_offer(&log, link_offer(&log, OfferKind::Bot));
     assert!(claim_err(check_add(&bot, &view, state, &good, LINK_NOW)));
     let bot_add = build::add_claimed(&log.chain, &master(0), &bot.offer, &view).unwrap();
     assert!(claim_err(check_add(
         &offer, &view, state, &bot_add, LINK_NOW
-    )));
-    let mut other_scope = bot.clone();
-    other_scope.offer.bot = Some(BotScope {
-        can: vec!["read".into()],
-        expires: 1_800_000_000,
-    });
-    assert!(claim_err(check_add(
-        &other_scope,
-        &view,
-        state,
-        &bot_add,
-        LINK_NOW
     )));
 
     // The add names another offer.
@@ -482,7 +461,7 @@ fn the_longest_claim_fields_verify_and_overlong_ones_are_refused_before_decoding
         Err(LinkError::Malformed(_))
     ));
     assert!(!quickly(|| check_secret(
-        &link_offer(&log, OfferKind::Device, None),
+        &link_offer(&log, OfferKind::Device),
         &huge_s
     )));
     let mut huge_id = claim.clone();
@@ -502,7 +481,7 @@ fn the_longest_claim_fields_verify_and_overlong_ones_are_refused_before_decoding
 #[test]
 fn an_offer_with_the_longest_id_is_well_formed_and_an_overlong_id_is_refused() {
     let log = Log::new();
-    let mut offer = link_offer(&log, OfferKind::Device, None);
+    let mut offer = link_offer(&log, OfferKind::Device);
     offer.offer_id = bs58::encode([0xff; 16]).into_string();
     assert_eq!(check_offer_shape(&offer), Ok(()));
     offer.offer_id = huge_base58();
