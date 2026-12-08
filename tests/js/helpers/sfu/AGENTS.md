@@ -510,6 +510,15 @@ section `replaceTrack` has to add; the offerer's sweep resends such an offer
 while it stays unanswered. T20 pins that with a lost ICE restart offer, which
 it causes through `onNetworkChange`.
 
+The executor refuses a mesh signal for another node while 8 wait
+(`MAX_PENDING_BROADCASTS`), so a pair costs few signals: a description carries
+its candidates (sent when gathering completes, or after
+`GATHERING_BOUND_MS`), and the telepresence channel sends a refused signal for
+one peer again, giving up before `HANDSHAKE_GRACE_MS`. Never send application
+data or a beat again: the agents on the sender's executor already have it.
+`core/src/neighbourhood/MeshManager.signalling.test.ts` pins both. T21's
+`mixed_audio_ms` shows a pair that waited for the sweep as about 10 s.
+
 Mesh codecs: the two browsers negotiate with each other. Before the mesh
 applies a peer's description, it removes `max-fs` and `max-fr` from the VP9
 lines (`core/src/neighbourhood/meshSdp.ts`). Firefox adds them, and WebKit on

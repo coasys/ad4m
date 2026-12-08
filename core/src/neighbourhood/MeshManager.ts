@@ -34,8 +34,11 @@
  * received it, sends are dispatched concurrently, and the first broadcast on a
  * freshly joined neighbourhood has been measured at eighteen seconds. Against
  * that, a lost offer deadlocks a pair, a candidate overtaking its description
- * gets discarded, and concurrent handling corrupts the state machine. Four
- * mechanisms fix that:
+ * gets discarded, and concurrent handling corrupts the state machine. The
+ * executor also refuses a send when its queue for other nodes is full, so a
+ * description leaves with the candidates inside it rather than one message each
+ * ({@link MeshManager.sendDescription}), and a refused message for one peer is
+ * sent again ({@link createTelepresenceChannel}). Four mechanisms fix the rest:
  *
  * 1. **Per-peer serialisation.** Signalling for one peer runs one message at a
  *    time ({@link MeshManager.enqueue}).
@@ -248,6 +251,17 @@ export function agentOfMeshPeer(peerId: string): string {
  * broadcast: the recipient DID goes in the link's `target` and
  * receivers drop anything not addressed to them. That provides
  * **addressing, not privacy** — every peer still receives the payload.
+ *
+ * ## A refused send is sent again
+ *
+ * The executor fails a broadcast while its queue for other nodes is full, and
+ * only this call knows which message that was. One addressed to a peer is sent
+ * again, waiting twice as long each time, and given up before
+ * {@link HANDSHAKE_GRACE_MS}; it reports one result, at the end, so the mesh
+ * counts it outstanding until then. A peer drops or re-answers a copy it
+ * already has, which the agents on this executor do: they got it before the
+ * refusal. A message for all (application data, a beat) is not sent again,
+ * because they would get it twice.
  */
 export function createTelepresenceChannel(
     proxy: TelepresenceProxy,
@@ -268,27 +282,35 @@ export function createTelepresenceChannel(
     return {
         publish(payload, to) {
             const started = Date.now()
-            // Every publish must report, or the mesh counts it outstanding forever
-            // and never repairs again — so a synchronous throw becomes a rejection.
-            let sent: Promise<boolean>
-            try {
-                sent = proxy.sendBroadcastU({
-                    links: [{
-                        source: JSON.stringify({ device: selfDevice, message: payload }),
-                        predicate: RTC_PREDICATE,
-                        target: to?.agentId ?? TARGET_ALL,
-                    }],
-                })
-            } catch (err) {
-                sent = Promise.reject(err)
+            const status: PerspectiveUnsignedInput = {
+                links: [{
+                    source: JSON.stringify({ device: selfDevice, message: payload }),
+                    predicate: RTC_PREDICATE,
+                    target: to?.agentId ?? TARGET_ALL,
+                }],
             }
-            sent.then(
-                (ok) => report({ ok: ok !== false, ms: Date.now() - started }),
-                (err) => {
-                    console.error("mesh: telepresence publish failed:", err)
-                    report({ ok: false, ms: Date.now() - started })
-                },
-            )
+            const attempt = (wait: number) => {
+                // Every publish must report, or the mesh counts it outstanding forever
+                // and never repairs again — so a synchronous throw becomes a rejection.
+                let sent: Promise<boolean>
+                try {
+                    sent = proxy.sendBroadcastU(status)
+                } catch (err) {
+                    sent = Promise.reject(err)
+                }
+                sent.then(
+                    (ok) => report({ ok: ok !== false, ms: Date.now() - started }),
+                    (err) => {
+                        if (to?.agentId && Date.now() - started + wait < HANDSHAKE_GRACE_MS) {
+                            setTimeout(() => attempt(wait * 2), wait)
+                            return
+                        }
+                        console.error("mesh: telepresence publish failed:", err)
+                        report({ ok: false, ms: Date.now() - started })
+                    },
+                )
+            }
+            attempt(FIRST_RESEND_MS)
         },
 
         onMessage(cb) {
@@ -412,6 +434,17 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
  */
 export const HANDSHAKE_GRACE_MS = 10_000
 
+/**
+ * How long a description waits for ICE gathering before it is sent. Host
+ * candidates take milliseconds and a reachable STUN server a round trip; one
+ * that does not answer holds gathering open for many seconds, so what comes
+ * after this bound is sent on its own.
+ */
+export const GATHERING_BOUND_MS = 300
+
+/** The wait before a refused message is first sent again; see {@link createTelepresenceChannel}. */
+const FIRST_RESEND_MS = 250
+
 /** How long each rung of the ladder is given before escalating to the next. */
 export const RECOVERY_INTERVAL_MS = 8_000
 
@@ -486,6 +519,8 @@ interface PeerSlot {
     remoteReady: boolean
     /** Candidates that cannot be applied yet, each with the peer connection that gathered it. */
     earlyCandidates: { gen?: string; candidate: RTCIceCandidateInit }[]
+    /** A local description waiting for ICE gathering; see {@link MeshManager.sendDescription}. */
+    unsent: { send: () => void; timer: ReturnType<typeof setTimeout> } | null
     /** The last description this side sent, so a lost one can be sent again rather than rebuilt. */
     lastSent: Extract<CallBody, { kind: "description" }> | null
     /** How many offers this connection has made: the last one's `offer` number. */
@@ -988,18 +1023,43 @@ export class MeshManager {
         this.send(peerId, { ...message, ...this.stamp(slot) })
     }
 
-    /** Send the connection's local description, numbered as {@link CallBody} describes. */
+    /**
+     * Send the connection's local description, numbered as {@link CallBody}
+     * describes, once it holds this connection's candidates: when ICE gathering
+     * completes, or after {@link GATHERING_BOUND_MS}. One message then carries
+     * what a message per candidate would, and those overrun the executor's
+     * broadcast queue. Candidates gathered later go one by one.
+     * A connection that reports no gathering state has nothing to wait for.
+     */
     private sendDescription(peerId: string, slot: PeerSlot): void {
-        const { type, sdp } = slot.pc.localDescription!
+        this.dropUnsent(slot)
+        const pc = slot.pc
+        const { type } = pc.localDescription!
+        // Numbered now, so a late answer to the offer before is refused while this one waits.
         const offer = type === "offer" ? ++slot.offers : slot.remoteOffer
         const superseded = type === "answer" && slot.offers > 0 ? slot.offers : undefined
-        slot.lastSent = {
-            kind: "description",
-            description: { type, sdp },
-            ...(offer !== undefined ? { offer } : {}),
-            ...(superseded !== undefined ? { superseded } : {}),
+        const send = () => {
+            this.dropUnsent(slot)
+            slot.lastSent = {
+                kind: "description",
+                // Read now: it includes the candidates gathered since it was set.
+                description: { type, sdp: pc.localDescription!.sdp },
+                ...(offer !== undefined ? { offer } : {}),
+                ...(superseded !== undefined ? { superseded } : {}),
+            }
+            this.sendFrom(peerId, slot, slot.lastSent)
         }
-        this.sendFrom(peerId, slot, slot.lastSent)
+        // "complete" with no candidate in the description is the gathering before an ICE restart.
+        const gathered =
+            pc.iceGatheringState === undefined ||
+            (pc.iceGatheringState === "complete" && /^a=candidate:/m.test(pc.localDescription!.sdp ?? ""))
+        if (gathered) send()
+        else slot.unsent = { send, timer: setTimeout(send, GATHERING_BOUND_MS) }
+    }
+
+    private dropUnsent(slot: PeerSlot): void {
+        if (slot.unsent) clearTimeout(slot.unsent.timer)
+        slot.unsent = null
     }
 
     private retire(peerId: string, generation: string | null | undefined): void {
@@ -1032,6 +1092,7 @@ export class MeshManager {
             work: Promise.resolve(),
             remoteReady: false,
             earlyCandidates: [],
+            unsent: null,
             lastSent: null,
             offers: 0,
             remoteOffer: undefined,
@@ -1140,6 +1201,11 @@ export class MeshManager {
 
         pc.onicecandidate = ({ candidate }) => {
             if (slot.pc !== pc) return
+            // A description still waiting will carry this one; no candidate means that was the last.
+            if (slot.unsent) {
+                if (!candidate) slot.unsent.send()
+                return
+            }
             if (candidate) this.sendFrom(peerId, slot, { kind: "ice", candidate: candidate.toJSON() })
         }
 
@@ -1613,6 +1679,7 @@ export class MeshManager {
         // Stop this connection's clones before it goes. The other connections
         // keep theirs, and the camera the caller holds is not one of them.
         this.releaseClones(slot)
+        this.dropUnsent(slot)
         slot.pc.onnegotiationneeded = null
         slot.pc.onicecandidate = null
         slot.pc.ontrack = null
@@ -1781,6 +1848,8 @@ export class MeshManager {
                  * Before the description is applied. Afterwards the offer's
                  * sections are already on this connection, beside any it created.
                  */
+                // A description of ours still waiting is rolled back or replaced by this one.
+                this.dropUnsent(slot)
                 if (description.type === "offer" && this.shouldReseatForOffer(slot)) this.reseat(peerId, slot)
                 await slot.pc.setRemoteDescription(
                     description.sdp === undefined
