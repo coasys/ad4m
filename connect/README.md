@@ -79,7 +79,11 @@ const ui = Ad4mConnect({
   appIconPath: "https://myapp.com/icon.png",
   port: 12345,  // Custom port
   token: "existing-token",  // Existing JWT token
-  url: "custom-executor-url"  // Custom executor URL
+  url: "custom-executor-url",  // Custom executor URL
+  // The executor your app signs its users in to. With no stored token, or one the executor
+  // refuses, Connect opens on sign-up/sign-in for it if a multi-user executor answers there,
+  // else on the connection options. An app that the executor serves itself passes window.location.origin.
+  remoteUrl: "https://executor.example.com"
 });
 
 // Listen for authentication state changes

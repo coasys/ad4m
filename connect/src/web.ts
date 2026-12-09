@@ -236,9 +236,8 @@ export class Ad4mConnectElement extends LitElement {
     this.core.addEventListener('authstatechange', (e: any) => {
       if (e.detail !== 'locked') this.stopStoredSessionRetry();
       if (e.detail === 'unauthenticated') {
-        // Token expired or invalid - show connection options
-        this.currentView = "connection-options";
-        this.modalOpen = true;
+        // Token expired or invalid: ask the user to sign in again.
+        this.showStart();
       } else if (e.detail === 'authenticated') {
         // Successfully authenticated - switch to dashboard and close modal
         this.currentView = "logged-in-dashboard";
@@ -289,10 +288,26 @@ export class Ad4mConnectElement extends LitElement {
           .then((client) => { if (client) this.storedSessionConnected(); });
       });
     } else {
-      // No token - show connection options
+      this.showStart();
+    }
+  }
+
+  /**
+   * The first screen when there is no session to use: sign-in for `remoteUrl` when a multi-user
+   * executor answers there, else the connection options. The modal stays closed until that executor
+   * has answered, so the user is not shown one screen and then another.
+   */
+  private showStart() {
+    const remoteUrl = this.core.options.remoteUrl;
+    if (!remoteUrl) {
       this.currentView = "connection-options";
       this.modalOpen = true;
+      return;
     }
+    void this.openRemoteAuthentication(remoteUrl).then((opened) => {
+      if (!opened) this.currentView = "connection-options";
+      this.modalOpen = true;
+    });
   }
 
   /** The stored session connected, at load or on a later retry: a hosted node tracks its credits. */
@@ -454,17 +469,28 @@ export class Ad4mConnectElement extends LitElement {
   private async connectRemoteNode(e: CustomEvent) {
     // Legacy direct-URL connection (kept for backward compat if needed)
     this.stopStoredSessionRetry();
-    this.core.url = e.detail.remoteUrl;
+    await this.openRemoteAuthentication(e.detail.remoteUrl);
+  }
+
+  /**
+   * Open sign-up/sign-in for the executor at `url`, once it answers as a multi-user AD4M executor.
+   * Resolves `false`, with the view unchanged, when it does not.
+   */
+  private async openRemoteAuthentication(url: string): Promise<boolean> {
+    this.core.url = url;
 
     try {
-      await checkConnection(wsUrlToHttpBase(e.detail.remoteUrl));
+      await checkConnection(wsUrlToHttpBase(url));
       const isValidAd4mApi = await this.core.isValidAd4mAPI();
       if (!isValidAd4mApi) throw new Error("Server is reachable but doesn't appear to be an AD4M executor");
+      if (!(await this.core.isMultiUser())) throw new Error('The executor is not in multi-user mode');
       setLocal("ad4m-url", this.core.url);
 
       this.currentView = "remote-authentication";
+      return true;
     } catch (error) {
       console.error('[Ad4m Connect UI] Remote connection failed:', error);
+      return false;
     }
   }
 

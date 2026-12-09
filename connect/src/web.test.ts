@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import Ad4mConnect from './core';
 import Ad4mConnectUI, { Ad4mConnectElement } from './web';
-import { setLocal } from './utils';
+import { getLocal, setLocal } from './utils';
 import type { RemoteHost } from './types';
 
 const options = {
@@ -81,5 +81,101 @@ describe('<ad4m-connect> stored session', () => {
     await retry.mock.results[0].value;
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(startCreditSubscription).not.toHaveBeenCalled();
+  });
+});
+
+describe('<ad4m-connect> with a remoteUrl', () => {
+  const remoteUrl = 'https://executor.example';
+  let element: Ad4mConnectElement | undefined;
+
+  /** `/health` answers as an AD4M executor does, or the request fails. */
+  const executorHealth = (reachable: boolean) =>
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (!reachable) throw new TypeError('Failed to fetch');
+      return new Response(JSON.stringify({ status: 'ok' }));
+    }));
+
+  /** A core whose answers about the executor are given here; its own RPC reads are in core.test.ts. */
+  const coreFor = (opts: { remoteUrl?: string }, multiUser = true) => {
+    const core = new Ad4mConnect({ ...options, ...opts });
+    vi.spyOn(core, 'isValidAd4mAPI').mockResolvedValue(true);
+    vi.spyOn(core, 'isMultiUser').mockResolvedValue(multiUser);
+    return core;
+  };
+
+  const view = (name: string) => element!.shadowRoot!.querySelector(name);
+  const shows = (name: string) => vi.waitFor(() => expect(view(name)).not.toBeNull());
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    element?.remove();
+    element = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  it('opens on sign-in for that executor when there is no stored token', async () => {
+    executorHealth(true);
+    const core = coreFor({ remoteUrl });
+
+    element = Ad4mConnectUI(core);
+
+    await shows('remote-authentication');
+    expect(core.url).toBe(remoteUrl);
+    expect(getLocal('ad4m-url')).toBe(remoteUrl);
+  });
+
+  it.each([
+    ['is unreachable', false, true],
+    ['is not multi-user', true, false],
+  ])('opens on the connection options when the executor %s', async (_, reachable, multiUser) => {
+    executorHealth(reachable);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    element = Ad4mConnectUI(coreFor({ remoteUrl }, multiUser));
+
+    await shows('connection-options');
+    expect(view('remote-authentication')).toBeNull();
+    expect(getLocal('ad4m-url')).toBeNull();
+  });
+
+  it('opens on the connection options without a remoteUrl', async () => {
+    executorHealth(true);
+
+    element = Ad4mConnectUI(coreFor({}));
+
+    await shows('connection-options');
+    expect(view('remote-authentication')).toBeNull();
+  });
+
+  it('opens on sign-in for that executor when it refuses the stored token', async () => {
+    executorHealth(true);
+    setLocal('ad4m-token', 'expired-jwt');
+    const core = coreFor({ remoteUrl });
+    vi.spyOn(core, 'connect').mockResolvedValue({} as any);
+
+    element = Ad4mConnectUI(core);
+    await element.updateComplete;
+    core.dispatchEvent(new CustomEvent('authstatechange', { detail: 'unauthenticated' }));
+
+    await shows('remote-authentication');
+    expect(core.url).toBe(remoteUrl);
+  });
+
+  it('connects with the stored token and shows no form', async () => {
+    executorHealth(true);
+    setLocal('ad4m-token', 'saved-jwt');
+    const core = coreFor({ remoteUrl });
+    const connect = vi.spyOn(core, 'connect').mockResolvedValue({} as any);
+
+    element = Ad4mConnectUI(core);
+    await element.updateComplete;
+
+    expect(connect).toHaveBeenCalled();
+    expect(element.modalOpen).toBe(false);
+    expect(view('remote-authentication')).toBeNull();
+    expect(core.url).not.toBe(remoteUrl);
   });
 });
