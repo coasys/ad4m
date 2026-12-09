@@ -851,6 +851,9 @@ async fn ensure_live_cell_unchanged(dna_hash: &str, generation: u64) -> Result<(
 /// any other network, or of a cell that is not available, stays pending; it is never
 /// handed to another cell.
 async fn ensure_live_cell(dna_hash: &str) -> Result<(), AnyError> {
+    if let Some(reason) = gate_dna_hash().and_then(|current| reinstall_reason(dna_hash, &current)) {
+        return Err(anyhow::anyhow!(reason));
+    }
     match live_alliance_dna_hash().await {
         Some(live) if live == dna_hash => Ok(()),
         Some(live) => Err(anyhow::anyhow!(
@@ -995,10 +998,55 @@ pub fn bound_auth_material_for(dna_hash: &str, auth_server_url: &str) -> Option<
 }
 
 /// Startup consumes this pair without re-reading the joining config for the endpoints.
-pub fn space_override_snapshot(dna_hash: &str) -> (JoiningConfig, Option<String>) {
+/// `None` when the installed cell `dna_hash` is not the current alliance DNA
+/// ([`reinstall_reason`]): it gets no bootstrap, relay or auth override (fail closed).
+pub fn space_override_snapshot(dna_hash: &str) -> Option<(JoiningConfig, Option<String>)> {
+    if reinstall_reason(dna_hash, &current_dna_hash()).is_some() {
+        return None;
+    }
     let config = joining_config();
     let material = bound_auth_material_for(dna_hash, &config.auth_server_url);
-    (config, material)
+    Some((config, material))
+}
+
+/// The DNA hash of the bundled alliance DNA v1.0.1 with MainNet's modifiers, as
+/// `GET https://1-0-0-joining.unyt.co/v1/info` publishes it.
+pub const MAINNET_DNA_HASH: &str = "uhC0kOBWuVS8XSQI7R2XR8ejKufABXyMGyTETbfEzrC6GPd_2hlSf";
+
+/// The DNA hash the installed alliance cell must have: the stored provision's, else MainNet's.
+pub fn current_dna_hash() -> String {
+    crate::unyt_join::stored_provision()
+        .map(|provision| provision.dna_hash)
+        .unwrap_or_else(|| MAINNET_DNA_HASH.to_string())
+}
+
+/// Why the installed cell `installed` needs a reinstall, or `None` when it is the current DNA.
+/// An executor upgraded from an older alliance DNA keeps its old cell; that cell must not get
+/// the current network's endpoints, and Unyt settles nothing on it until a join or reinstall.
+pub fn reinstall_reason(installed: &str, current: &str) -> Option<String> {
+    (installed != current).then(|| {
+        format!(
+            "Unyt needs reinstall: the installed alliance DNA {installed} is not the current {current}; \
+             it is not joined and settles nothing until it reinstalls"
+        )
+    })
+}
+
+/// [`current_dna_hash`] for the settlement gate. Tests run fake cells: they opt in.
+#[cfg(not(test))]
+fn gate_dna_hash() -> Option<String> {
+    Some(current_dna_hash())
+}
+
+#[cfg(test)]
+lazy_static! {
+    static ref GATE_DNA_HASH_OVERRIDE: std::sync::Mutex<Option<String>> =
+        std::sync::Mutex::new(None);
+}
+
+#[cfg(test)]
+fn gate_dna_hash() -> Option<String> {
+    GATE_DNA_HASH_OVERRIDE.lock().unwrap().clone()
 }
 
 /// Binding and material go into one setting, in one write, so a crash cannot leave
@@ -1159,6 +1207,10 @@ pub(crate) async fn capture_dna_hash() -> Result<String, AnyError> {
     let dna_hash = hash.to_string();
     // Never mark an install/auth setup successful with a stale persisted override key.
     crate::db_backend::db_backend().set_setting("unyt_dna_hash", &dna_hash)?;
+    // An old alliance DNA: install and auth setup fail, and the error is the Unyt status.
+    if let Some(reason) = reinstall_reason(&dna_hash, &current_dna_hash()) {
+        return Err(anyhow!(reason));
+    }
     *ALLIANCE_DNA_HASH.write().await = Some(
         hash.get_raw_39()
             .iter()
@@ -2701,7 +2753,8 @@ mod tests {
         let provision = crate::unyt_join::StoredProvision {
             config: config.clone(),
             membrane_proof: String::new(),
-            dna_hash: String::new(),
+            // The current DNA, so the space override applies to the installed MainNet cell.
+            dna_hash: MAINNET_DNA_HASH.to_string(),
             agent_key: String::new(),
         };
         crate::db_backend::db_backend()
@@ -2797,15 +2850,42 @@ mod tests {
         let _guard = AUTH_TEST_LOCK.lock().await;
         auth_test_db();
         let old = joining_config();
-        store_bound_auth_material("cell", &old.auth_server_url, "material-A").unwrap();
-        let snapshot = space_override_snapshot("cell");
+        store_bound_auth_material(MAINNET_DNA_HASH, &old.auth_server_url, "material-A").unwrap();
+        let snapshot = space_override_snapshot(MAINNET_DNA_HASH).unwrap();
         let mut next = old.clone();
         next.auth_server_url = "https://auth-B.test".into();
         next.bootstrap_url = "https://bootstrap-B.test".into();
         store_test_joining_config(&next);
         assert_eq!(snapshot.0, old);
         assert_eq!(snapshot.1.as_deref(), Some("material-A"));
-        assert_eq!(space_override_snapshot("cell"), (next, None));
+        assert_eq!(
+            space_override_snapshot(MAINNET_DNA_HASH),
+            Some((next, None))
+        );
+    }
+
+    /// #2182: an executor upgraded from an older alliance DNA keeps its old cell. With no
+    /// stored joining config, that cell gets no MainNet bootstrap/relay/auth override and
+    /// the status says it needs a reinstall; the current MainNet DNA still gets its override.
+    #[tokio::test]
+    async fn an_old_dna_cell_gets_no_mainnet_override_and_needs_reinstall() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        auth_test_db();
+        assert!(crate::unyt_join::stored_provision().is_none());
+        let old = "uhC0kOLDALLIANCEDNA";
+        store_bound_auth_material(old, &joining_config().auth_server_url, "old").unwrap();
+        assert_eq!(space_override_snapshot(old), None);
+        let reason = reinstall_reason(old, &current_dna_hash()).unwrap();
+        assert!(reason.starts_with("Unyt needs reinstall"), "{reason}");
+        assert!(reason.contains(old) && reason.contains(MAINNET_DNA_HASH));
+
+        let (config, material) = space_override_snapshot(MAINNET_DNA_HASH).unwrap();
+        assert_eq!(config, JoiningConfig::mainnet());
+        assert_eq!(material, None);
+        assert_eq!(
+            reinstall_reason(MAINNET_DNA_HASH, &current_dna_hash()),
+            None
+        );
     }
 
     #[tokio::test]
@@ -4069,6 +4149,48 @@ mod tests {
         fn drop(&mut self) {
             *LIVE_DNA_HASH_OVERRIDE.lock().unwrap() = None;
         }
+    }
+
+    /// #2182: the conductor runs an old alliance cell and no joining config is stored. A
+    /// payment signal from that cell is recorded but settles nothing: no credit, no attempt,
+    /// no conductor call; the row stays pending until a join or reinstall.
+    #[tokio::test]
+    async fn an_old_dna_cell_settles_nothing() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, _did, wallet) = unyt_user(&tag);
+        let old_cell = set_installed_network(&format!("uhC0kOldDna{tag}"));
+        let db = crate::db_backend::db_backend();
+        db.set_setting(&hf_unit_index_key(&old_cell), "2").unwrap();
+        let (receiver, running, was_installed) = install_mock_conductor().await;
+        let calls = count_conductor_calls(receiver);
+        let live = LiveCell::set(&old_cell);
+        *GATE_DNA_HASH_OVERRIDE.lock().unwrap() = Some(current_dna_hash());
+
+        let tx = json!({ "id": format!("tx-{tag}"), "proposal": format!("p-{tag}"),
+            "tx_type": "Accept", "amount": { "2": "5" }, "counterparty": [wallet] });
+        handle_signal(&old_cell, &tx).await;
+        let id = namespaced_settlement_id(&old_cell, &format!("p-{tag}"));
+        check_pending_payments().await;
+        process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
+        let row = db.get_unyt_settlement(&id).unwrap();
+        let credits = db.get_user_credits(&email).unwrap();
+        *GATE_DNA_HASH_OVERRIDE.lock().unwrap() = None;
+        drop(live);
+        restore_conductor(running, was_installed).await;
+
+        if let Some(row) = row {
+            assert_eq!(row.status, "pending", "an old-DNA row was settled");
+            assert_eq!(row.attempts, 0);
+        }
+        assert_eq!(credits, 0.0, "an old-DNA cell credited a payment");
+        assert_eq!(*calls.lock().unwrap(), 0);
     }
 
     /// A replace-join is in flight. The conductor already routes the new
