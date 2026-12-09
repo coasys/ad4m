@@ -1,4 +1,4 @@
-//! The `unyt_settlements` table: the durable record of every mHOT payment this executor
+//! The `unyt_settlements` table: the durable record of every HoloFuel (HF) payment this executor
 //! settles (an Accept/Receipt signal, tracked or ad-hoc).
 //!
 //! A signal is one-shot, so its settlement is recorded as a `pending` row before any

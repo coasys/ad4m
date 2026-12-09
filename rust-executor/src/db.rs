@@ -539,7 +539,7 @@ impl Ad4mDb {
             )",
         )?;
 
-        // Payment requests table for tracking mHOT payment proposals
+        // Payment requests table for tracking HoloFuel (HF) payment proposals
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS payment_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4161,7 +4161,7 @@ impl Ad4mDb {
         Ok(requests)
     }
 
-    /// The account whose mHOT wallet is `address`: its email and its agent's DID.
+    /// The account whose HoloFuel wallet is `address`: its email and its agent's DID.
     pub fn get_user_by_hot_wallet_address(
         &self,
         address: &str,

@@ -57,6 +57,6 @@ Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled
 - [rust-executor/src/api/runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs): free hosting and host-rate RPC.
 - [rust-executor/src/perspectives/perspective_instance.rs](../../../../rust-executor/src/perspectives/perspective_instance.rs): billing on link writes.
 - [rust-executor/src/db.rs](../../../../rust-executor/src/db.rs): `host_rates`, `compute_log`, `payment_requests`, credits on `users`.
-- [rust-executor/src/db/unyt_settlements.rs](../../../../rust-executor/src/db/unyt_settlements.rs): the `unyt_settlements` table — pending, settled and ignored mHOT payments, the atomic credit-and-complete settle.
+- [rust-executor/src/db/unyt_settlements.rs](../../../../rust-executor/src/db/unyt_settlements.rs): the `unyt_settlements` table — pending, settled and ignored HoloFuel (HF) payments, the atomic credit-and-complete settle.
 
 </details>

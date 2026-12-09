@@ -1,4 +1,4 @@
-//! Unyt/mHOT currency integration service.
+//! Unyt / HoloFuel (HF) currency integration service.
 //!
 //! Manages the alliance DNA on the Holochain conductor, providing payment
 //! request/acceptance flows and balance queries for the hosting credit system.
@@ -1155,7 +1155,7 @@ fn binary_json_to_holohash(val: &JsonValue) -> Option<String> {
     Some(format!("u{}", encoded))
 }
 
-/// Get the host's agent public key on the mHOT DHT.
+/// Get the host's agent public key on the HoloFuel network.
 pub async fn whoami() -> Result<String, AnyError> {
     let result = call_zome("whoami", None).await?;
     // Result comes back as {"__binary": [132, 32, 36, ...]} — convert to base64 HoloHash
@@ -1233,7 +1233,7 @@ async fn resolve_hf_unit_index_for(seed: &str) -> Result<String, AnyError> {
     Ok(index)
 }
 
-/// Create a payment proposal targeting a user's mHOT agent key.
+/// Create a payment proposal targeting a user's HoloFuel agent key.
 /// Returns the proposal action hash.
 pub async fn create_proposal(
     amount_hot: &str,
@@ -1301,7 +1301,7 @@ pub async fn get_actionable_transactions(links: JsonValue) -> Result<JsonValue, 
     call_zome("get_actionable_transactions", Some(encode_payload(&links)?)).await
 }
 
-/// Send mHOT to an external address (host withdrawal).
+/// Send HoloFuel (HF) to an external address (host withdrawal).
 /// Creates a proposal with negative amount (offer to send) to the recipient.
 /// The recipient's AD4M will auto-commit, then we auto-accept.
 pub async fn send_hot(
@@ -1319,7 +1319,7 @@ pub async fn send_hot(
         .map_err(|e| anyhow::anyhow!("Failed to track pending send in DB: {}", e))?;
 
     info!(
-        "Created outgoing proposal {} to send {} HOT to {}",
+        "Created outgoing proposal {} to send {} HF to {}",
         proposal_hash, amount_hot, recipient_agent_key
     );
     Ok(proposal_hash)
@@ -1387,11 +1387,11 @@ fn credit_and_complete(request: &crate::db::PaymentRequest, status: &JsonValue) 
     ) {
         Ok(Some(email)) => {
             mark_credits_dirty(&email);
-            info!("Credited user {} with {} HOT", email, amount);
+            info!("Credited user {} with {} HF", email, amount);
         }
         Ok(None) => info!("Unyt settlement {} was settled already", id),
         Err(e) => error!(
-            "Failed to settle the payment of {} HOT to agent {}: {}",
+            "Failed to settle the payment of {} HF to agent {}: {}",
             amount, request.agent_did, e
         ),
     }
@@ -1824,7 +1824,7 @@ async fn process_incoming_payment(
         }
     };
 
-    // Look up user by their mHOT wallet address (= agent pubkey).
+    // Look up user by their HoloFuel wallet address (= agent pubkey).
     let (email, agent_did) =
         match crate::db_backend::db_backend().get_user_by_hot_wallet_address(counterparty) {
             Ok(Some(user)) => user,
@@ -1881,7 +1881,7 @@ async fn process_incoming_payment(
         Ok(true) => {
             mark_credits_dirty(&email);
             info!(
-                "Credited user {} with {} HOT from mHOT payment",
+                "Credited user {} with {} HF from a HoloFuel payment",
                 email, amount_f64
             );
             IncomingPaymentOutcome::Completed
@@ -1892,7 +1892,7 @@ async fn process_incoming_payment(
         }
         Err(e) => {
             error!(
-                "Failed to settle the payment of {} HOT to user {}: {}",
+                "Failed to settle the payment of {} HF to user {}: {}",
                 amount_f64, email, e
             );
             IncomingPaymentOutcome::Retry
