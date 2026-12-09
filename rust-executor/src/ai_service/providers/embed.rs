@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use super::http::{credentialed_http, fetch_json, is_transport_safe, versioned_endpoint};
+use super::http::{credentialed_client, fetch_json, is_transport_safe, versioned_endpoint};
 use super::ollama::ollama_root;
 use crate::types::{Endpoint, EndpointKind};
 
@@ -41,9 +41,7 @@ pub fn embed_client(endpoint: &Endpoint) -> Result<Box<dyn RemoteEmbed>> {
         ));
     }
     let timeout = crate::ai_service::endpoints::request_timeout(endpoint, EMBED_TIMEOUT);
-    let http = credentialed_http(timeout)
-        .build()
-        .expect("the HTTP client builds");
+    let http = credentialed_client(timeout).map_err(|e| anyhow!("{e}"))?;
     let api_key = endpoint.api_key.expose().to_string();
     match endpoint.kind {
         EndpointKind::Anthropic => Err(anyhow!(

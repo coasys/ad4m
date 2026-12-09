@@ -28,7 +28,7 @@ use crate::types::{DiscoveredModel, EndpointKind};
 const REQUEST_TIMEOUT: Duration = super::http::CHAT_REQUEST_TIMEOUT;
 
 pub struct OpenAiChat {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     /// The bound given to `http`. reqwest does not return it. Tests read this
     /// so a factory change is visible without waiting out the timer.
     timeout: Duration,
@@ -62,9 +62,7 @@ impl OpenAiChat {
         Self {
             // `expect`: the default client follows redirects, so a fallback to it would
             // drop the policy that keeps the key on the host it was set for.
-            http: super::http::credentialed_http(timeout)
-                .build()
-                .expect("the HTTP client builds"),
+            http: super::http::credentialed_client(timeout),
             timeout,
             api_key: api_key.to_string(),
             endpoint: super::http::versioned_endpoint(base_url, "chat/completions"),
@@ -85,7 +83,9 @@ impl OpenAiChat {
     }
 
     async fn send(&self, body: &Value) -> Result<reqwest::Response> {
-        let mut request = self.http.post(&self.endpoint).json(body);
+        let mut request = super::http::usable(&self.http)?
+            .post(&self.endpoint)
+            .json(body);
         // A local server takes no key, and some refuse an empty `Bearer `.
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
@@ -467,7 +467,7 @@ impl RemoteChat for OpenAiChat {
 /// Model listing for every OpenAI-shaped kind — `GET {base}/v1/models`.
 pub struct OpenAiDiscover {
     kind: EndpointKind,
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     /// The client's bound, kept for `fetch_json`'s send wrap on wasm32.
     timeout: Duration,
     api_key: String,
@@ -478,9 +478,7 @@ impl OpenAiDiscover {
     pub fn new(kind: EndpointKind, api_key: &str, base_url: Url, timeout: Duration) -> Self {
         Self {
             kind,
-            http: super::http::credentialed_http(timeout)
-                .build()
-                .expect("the HTTP client builds"),
+            http: super::http::credentialed_client(timeout),
             timeout,
             api_key: api_key.to_string(),
             base_url,
@@ -503,7 +501,7 @@ fn context_length(entry: &Value) -> Option<u32> {
 impl Discover for OpenAiDiscover {
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>> {
         let url = super::http::versioned_endpoint(self.base_url.clone(), "models");
-        let mut request = self.http.get(&url);
+        let mut request = super::http::usable(&self.http)?.get(&url);
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
         }
