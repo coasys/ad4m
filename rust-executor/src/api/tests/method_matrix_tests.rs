@@ -730,7 +730,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ("identity.unwrapRecordKey", || json!({ "wrapped": "w" })),
     (
         "identity.signHolderFact",
-        || json!({ "masterIndex": 0, "n": 1 }),
+        || json!({ "masterIndex": 0, "vault": "1111111111111111", "n": 1 }),
     ),
     // Key sessions.
     (

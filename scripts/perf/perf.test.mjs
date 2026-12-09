@@ -145,14 +145,30 @@ describe("thresholds.json", () => {
     assert.equal(limitsFor({ job: "integration-tests-sfu", metric: "sfu.suite.duration_ms" }, rules).ceiling, 1800000);
   });
 
-  test("an LLM maximum, the slowest single call, needs 3 times its median; the other latencies 1.5 times", () => {
+  test("an LLM maximum needs 3 times its median, a p90 2.5 times, a median 1.5 times", () => {
     const rules = loadThresholds();
     for (const suite of ["rust", "js_model"]) {
       const limits = (stat) => limitsFor({ job: "llm-e2e", metric: `llm.${suite}.latency_ms.${stat}` }, rules);
       assert.deepEqual(limits("max"), { factor: 3, min_delta: 1000 });
       assert.deepEqual(limits("median"), { factor: 1.5, min_delta: 1000 });
-      assert.deepEqual(limits("p90"), { factor: 1.5, min_delta: 1000 });
+      assert.deepEqual(limits("p90"), { factor: 2.5, min_delta: 1000 });
     }
+  });
+
+  test("the 5-call js_integration series needs 3 times its baseline; its calls and failures keep 2", () => {
+    const rules = loadThresholds();
+    const limits = (metric) => limitsFor({ job: "llm-e2e", metric: `llm.js_integration.${metric}` }, rules);
+    assert.deepEqual(limits("latency_ms.median"), { factor: 3, min_delta: 1000 });
+    assert.deepEqual(limits("latency_ms.p90"), { factor: 3, min_delta: 1000 });
+    assert.deepEqual(limits("output_tokens_per_s.median"), { factor: 3, min_delta: 2 });
+    assert.equal(limits("calls").factor, 2);
+    assert.equal(limits("failures").factor, 2);
+  });
+
+  test("an llm-e2e test's duration needs 4 times its median and 30 s more", () => {
+    const rules = loadThresholds();
+    const limits = limitsFor({ job: "llm-e2e", metric: "test.rust.some_real_llm_test.duration" }, rules);
+    assert.deepEqual(limits, { factor: 4, min_delta: 30 });
   });
 
   test("the agent-scale rules: later rules win, a growth is a ratio, a leak has a ceiling of 0", () => {

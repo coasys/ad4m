@@ -698,14 +698,18 @@ pub struct RecordStored {
     pub receipt: RecordReceipt,
 }
 
-/// `identity.signHolderFact` params: the index of the master key this device keeps (without it
-/// the device keeps none), and the fact's counter.
+/// `identity.signHolderFact` params: the index of the master key this device keeps and the
+/// vault that keeps it (without both the device keeps none), and the fact's counter.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SignHolderFactParams {
     #[serde(default)]
     #[ts(optional)]
     pub master_index: Option<u32>,
+    /// The vault id (base58btc of 16 bytes); goes with `masterIndex`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub vault: Option<String>,
     /// Higher than the `n` of every earlier fact of this device: a reader refuses a lower one
     /// than it has seen. The caller, which reads the record, picks it.
     #[ts(type = "number")]
@@ -728,6 +732,10 @@ pub struct HolderFact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub master_index: Option<u32>,
+    /// The id of the vault that keeps that key; absent when `holdsMaster` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub vault: Option<String>,
     /// The counter of this device's facts, as the caller passed it.
     #[ts(type = "number")]
     pub n: u64,
