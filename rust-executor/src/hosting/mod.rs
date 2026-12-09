@@ -10,7 +10,7 @@
 //! | `tenants.rs` | `TenantRecord`, its states, the gate and `join`, activation, expiry and the revocation sweep, `leave`, `remove_tenant`, `admit_claimed_guest`, `admit_call` (the Held rule), invites |
 //! | `meter.rs` | `host.usage` (AR-05 4.6): spaces, private perspectives, storage (re-measured every 15 minutes), AI runs counted per tenant per day, spend |
 //! | `transfer.rs` | The chunked carriage of an export and of an import: gzip, 1 MiB chunks, one at a time per person, 4 exports an hour, 15 minutes to expiry |
-//! | `types.rs` | `HostRefusal`, the event payloads and the policy types: the part the web executor's stub includes by path |
+//! | `types.rs` | `HostRefusal`, the event payloads, the policy types, `IndexConfig` and `OwnListing`: the part the web executor's stub includes by path |
 //!
 //! Every effect outside the tenants table goes through [`HostEnv`], so the gate and the
 //! states run in unit tests without a wallet, a keyring or a store.
