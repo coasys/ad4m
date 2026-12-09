@@ -1125,7 +1125,7 @@ jobs:
               cargo test --release -p ad4m
             bash .circleci/scripts/with-release-root.sh \
               cargo test --release -p ad4m-identity-client \
-              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-client/vendored
+              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-identity-client/store,ad4m-client/vendored
           no_output_timeout: 30m
       - run:
           # The other identity crates: one run per crate, because each tests its own feature set.

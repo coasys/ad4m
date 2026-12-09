@@ -21,7 +21,7 @@ request box), is informative.
 | `src/keys.rs` | X25519 multikeys; key-type checks; `X25519Secret`, `x25519_multikey_of`, `x25519_secret_of_ed25519` (an executor key's `enc` secret) |
 | `src/seal.rs` | the one HPKE construction (RFC 9180 base mode, X25519/HKDF-SHA256/ChaCha20-Poly1305, `base64url(enc ‖ ct)`), crate-private; used by `inbox` and `record` |
 | `src/inbox.rs` | the device inbox (spec section 17): `InboxAddress`, `pre_address`, `InboxPayload`, `InboxBody` (`OfferTicket`, `Master`), `sign_payload`, `seal`/`open`, `check_payload` → `Accept` (`ClaimOffer`, `KeepMaster`, `Stale`), `PreInboxAuth` (`sign_pre_auth`, `verify_pre_auth`), `check_sealed` (the store's shape check), the limits (`InboxBody::ttl_s`: `MASTER_TTL_S` 24 hours, `JOINED_TTL_S` 30 days) |
-| `src/record.rs` | the private details record: `SealedRecord`, `PrivateRecord`, `DeviceEntry`, `DeviceKind`, `Place`, `HoldsMaster`, `PendingRevocation`, `RevocationReason`; a device's own word on its custody, `HolderFact`, `HOLDER_FACT_DOMAIN`, `own_fact`, `held_master`; `readers` (who a record is wrapped to), `seal_record` (signs the envelope), `open_record` (verifies the receipt and the envelope first), `verify_envelope` → `Writer` (at the head), `envelope_signing_bytes`, `check_sealed` (the store's check), the store's `RecordReceipt` (`sign_receipt`, `verify_receipt` → `Writer` at the receipt's seq, `envelope_hash`, `RECEIPT_DOMAIN`), `record_aad`, `wrap_info`; the recovery key's `RecoveryAttestation`, `Recovery`, `attest_recovery_key`, `verify_attestation`, `recovery_of`, `attestation_signing_bytes` |
+| `src/record.rs` | the private details record: `SealedRecord`, `PrivateRecord`, `DeviceEntry` (with `holdsMaster: true`, `masterIndex` and `vault`), `VaultId` (16 random bytes per identity and physical vault, base58btc on the wire; copies are vaults), `DeviceKind`, `Place`, `HoldsMaster`, `PendingRevocation`, `RevocationReason`; a device's own word on its custody, `HolderFact`, `HOLDER_FACT_DOMAIN`, `own_fact`, `held_master`; `readers` (who a record is wrapped to), `seal_record` (signs the envelope), `open_record` (verifies the receipt and the envelope first), `verify_envelope` → `Writer` (at the head), `envelope_signing_bytes`, `check_sealed` (the store's check), the store's `RecordReceipt` (`sign_receipt`, `verify_receipt` → `Writer` at the receipt's seq, `envelope_hash`, `RECEIPT_DOMAIN`), `record_aad`, `wrap_info`; the recovery key's `RecoveryAttestation`, `Recovery`, `attest_recovery_key`, `verify_attestation`, `recovery_of`, `attestation_signing_bytes` |
 | `src/requests.rs` | the request box: `DeviceRequestBody` (`SendMaster`, `ConfirmRevoke`), `PostedRequest`, `check_post`, `posted_bytes`, `verify_posted` (a reader's check of the poster, on `BoxedRequest`/`SignedStoreRequest`), `REQUEST_TTL_S`, `MAX_OPEN_REQUESTS`, `MAX_OPEN_REQUESTS_PER_KEY` |
 | `src/document.rs` | `did_document(chain, version, also_known_as)`: `DidDocument`, `VerificationMethod`, `DocumentMetadata`, `DocumentError` (spec section 9); the contexts `DID_CONTEXT`, `MULTIKEY_CONTEXT`, `COASYS_CONTEXT` |
 | `src/domain.rs` | the signing-domain registry and labels (spec sections 7 and 16); `signing_bytes`, `verify_signed`, `check_domain`; `LINK_DOMAIN`, `AGENT_RECORD_DOMAIN`, `HEAD_DOMAIN`, `REQUEST_DOMAIN`, `SESSION_DOMAIN` (key statements: a device key's login on an executor); `HeadStatement` (what the store signs for a head; the store signs it, executors verify it) |
@@ -100,13 +100,16 @@ request box), is informative.
   lets only a master-signed write change the recovery key. So after a rotation the master's
   holder attests the recovery key with the new master and rewrites the record promptly.
 - **A device's custody is its own word** (`record::HolderFact` in `DeviceEntry::holder_fact`,
-  `coasys:holder-fact` over `{scid, keyId, holdsMaster, masterIndex, n}`). Any writer can rewrite
+  `coasys:holder-fact` over `{scid, keyId, holdsMaster, masterIndex, vault, n}`). Any writer can rewrite
   every entry, so `holdsMaster` alone proves nothing: `own_fact` answers only a fact the entry's
   own device key signed, naming this identity and key id, that key valid at the head and without
   the bot mark, and `held_master` the index such a fact says the device keeps, only when the
   fact also carries that master's signature over the same bytes (`masterSig`, added by
   `HolderFact::prove`): a device that gave the key up still signs facts, so keeping a master
-  is proven by the master, while keeping none needs the device alone. `n` orders one
+  is proven by the master, while keeping none needs the device alone. `claims_master` says
+  whether the record still says a device keeps one: `holdsMaster: true`, or `false` beside an
+  `own_fact` that says it keeps one (the state a write without the fact leaves). The fact's `vault`
+  says where the copy is, so a writer cannot move a device's copy to another vault. `n` orders one
   device's facts: the signer takes it above the entry's fact and the writer's mark, and a reader
   that saw it refuses a lower one (`Seen`, above). `next_fact_n` is the one rule for the next
   `n`: past `MAX_SAFE_INTEGER` it is `HolderFactExhausted`, and a fact with such an `n` has no
