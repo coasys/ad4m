@@ -46,7 +46,7 @@ pub(crate) async fn get_perspective_or_404(uuid: &str) -> Result<PerspectiveInst
     if config.db_backend.as_deref() == Some("shared") {
         let uuid_owned = uuid.to_string();
         let rehydrated =
-            tokio::task::spawn_blocking(move || rehydrate_perspective_from_backend(&uuid_owned))
+            crate::rt::spawn_blocking(move || rehydrate_perspective_from_backend(&uuid_owned))
                 .await
                 .map_err(|e| WsRpcError::internal(format!("rehydrate task join: {}", e)))?;
         if let Ok(Some(perspective)) = rehydrated {
@@ -106,7 +106,7 @@ fn rehydrate_perspective_from_backend(uuid: &str) -> Result<Option<PerspectiveIn
     crate::perspectives::register_perspective(uuid.to_string(), p.clone());
 
     // Start background tasks
-    tokio::task::spawn(p.clone().start_background_tasks());
+    crate::rt::spawn(p.clone().start_background_tasks());
 
     Ok(Some(p))
 }
@@ -252,7 +252,7 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
     // responds. Wrap the whole scan in `spawn_blocking`.
     let config = crate::config::get_global_config();
     if config.db_backend.as_deref() == Some("shared") {
-        tokio::task::spawn_blocking(|| {
+        crate::rt::spawn_blocking(|| {
             let backend = crate::db_backend::db_backend();
             if let Ok(remote_perspectives) = backend.list("shared:platform", "perspectives") {
                 for meta in remote_perspectives {
@@ -620,7 +620,7 @@ async fn query_prolog(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
 /// The wire answer for a stopped evaluation: a cancelled one is 499, the
 /// same as `ws_rpc` gives a raced call; one that hit the query deadline is
 /// 504 and its message says which deadline passed. Other errors are 500.
-fn query_eval_error_ws(e: deno_core::anyhow::Error) -> WsRpcError {
+fn query_eval_error_ws(e: anyhow::Error) -> WsRpcError {
     let msg = e.to_string();
     if msg.contains("query cancelled") {
         WsRpcError {
@@ -838,7 +838,7 @@ async fn subscribed(
     perspective: &PerspectiveInstance,
     ctx: &RequestContext,
     connection_id: &str,
-    opened: Result<(String, u64, String), deno_core::error::AnyError>,
+    opened: Result<(String, u64, String), anyhow::Error>,
 ) -> Result<Value, WsRpcError> {
     let (subscription_id, revision, result) = opened.map_err(|e| {
         if e.downcast_ref::<SubscriptionIdTaken>().is_some() {
@@ -958,7 +958,7 @@ async fn subject_classes_of_handler(
     let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let stop = gate.stop();
     let result =
-        tokio::task::spawn_blocking(move || perspective.subject_classes_of_stopped(&stop, &uris))
+        crate::rt::spawn_blocking(move || perspective.subject_classes_of_stopped(&stop, &uris))
             .await;
 
     match result {
@@ -1028,7 +1028,7 @@ async fn evaluate_getters_handler(
     // cancel, the deadline, or this call's future dropped ends the eval.
     let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let stop = gate.stop();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::rt::spawn_blocking(move || {
         perspective.evaluate_getters_stopped(
             &stop,
             &class_name,
@@ -1111,25 +1111,9 @@ async fn run_interpretation_handler(
         })
         .collect();
 
-    // Pre-pass snapshot of every instance URI the target classes already
-    // know about — used below to filter mint-scope linking to freshly
-    // created bases only. Skipped entirely when mint_scope is absent so
-    // one-shot callers not using mint-scope pay nothing. Matches the
-    // watcher's approach (`auto_processor::watcher::pass::run_pass`).
-    let pre_existing_uris: std::collections::HashSet<String> = if body.mint_scope.is_some() {
-        crate::perspectives::interpretation::existing_instance_context(
-            &mut perspective,
-            &shapes,
-            None,
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?
-        .into_values()
-        .flat_map(|instances| instances.into_iter().map(|i| i.id))
-        .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
+    // Refuse a scope that is not `Raw` before the model runs, not after.
+    crate::perspectives::interpretation::mint_scope_parents(&body.mint_scopes)
+        .map_err(|e| WsRpcError::bad_request(format!("runInterpretation: {e:#}")))?;
 
     /*
        Live observability for a one-shot pass (#903 follow-up).
@@ -1190,19 +1174,9 @@ async fn run_interpretation_handler(
     // `model_query_handler` / `evaluate_getters_handler`, but with a longer
     // budget appropriate for the interpretation pass (see
     // `RUN_INTERPRETATION_TIMEOUT_SECS`).
-    // Same per-slice link as the watcher. A later half that fails has
-    // already committed earlier halves, and this handler only links after
-    // `Ok`. The trailing link below stays, and skips an edge already written.
-    let slice_link = body.mint_scope.as_ref().map(|mint_scope| {
-        crate::perspectives::interpretation::SliceScopeLink {
-            mint_scope,
-            pre_existing: &pre_existing_uris,
-            processor_id: "runInterpretation",
-        }
-    });
-    let bases = match tokio::time::timeout(
+    let bases = match crate::rt::time::timeout(
         Duration::from_secs(RUN_INTERPRETATION_TIMEOUT_SECS),
-        crate::perspectives::interpretation::run_interpretation_observed_linked(
+        crate::perspectives::interpretation::run_interpretation_observed(
             &mut perspective,
             &shapes,
             &transcript,
@@ -1215,7 +1189,8 @@ async fn run_interpretation_handler(
             // pre-scope default that #883 originally added the plumbing for.
             body.existing_scope.as_ref(),
             emit_ctx.as_ref(),
-            slice_link.as_ref(),
+            // Written in the commit of the records they point at.
+            &body.mint_scopes,
         ),
     )
     .await
@@ -1256,29 +1231,6 @@ async fn run_interpretation_handler(
         }
     };
 
-    // Mint-scope child links: same rule as AutoProcessor — only freshly
-    // created bases get an extra `mintScope.id --predicate--> new_base` edge
-    // so upserts of pre-existing instances don't get re-parented into the
-    // caller's scope. Written after the slice commits (the watcher takes
-    // the same approach). A failed link write leaves that base unlinked:
-    // the source is consumed and the next pass's snapshot treats the base
-    // as pre-existing, so nothing retries the link.
-    if let Some(mint_scope) = body.mint_scope.as_ref() {
-        let created = crate::perspectives::auto_processor::watcher::partition_created(
-            &bases,
-            &pre_existing_uris,
-        );
-        crate::perspectives::auto_processor::watcher::write_mint_scope_links(
-            &mut perspective,
-            mint_scope,
-            &created,
-            &agent_context,
-            "runInterpretation",
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    }
-
     if !bases.is_empty() {
         if let Err(e) = reserve_credits(ctx.user_did(), bases.len() as f64 * DEFAULT_LINK_WRITE) {
             log::warn!(
@@ -1288,9 +1240,7 @@ async fn run_interpretation_handler(
         }
     }
 
-    // Emitted after the mint-scope links are written, not before: `Processed` carries the bases,
-    // and a consumer that reads it as "these records exist and are attached" would be reading it
-    // half a write early if it fired the moment interpretation returned.
+    // `Processed` carries the bases; the mint-scope links are in the commit that wrote them.
     if let Some((id, did)) = observe {
         emit_one_shot_bases(&uuid, id, did, &bases).await;
         emit_one_shot_phase(
@@ -1429,7 +1379,7 @@ async fn run_interpretation_with_harness_handler(
         std::sync::Arc::new(WsHarnessCreditGate::new(ctx.user_did().map(str::to_string))),
     );
 
-    let bases = match tokio::time::timeout(
+    let bases = match crate::rt::time::timeout(
         Duration::from_secs(RUN_INTERPRETATION_HARNESS_TIMEOUT_SECS),
         crate::perspectives::interpretation::run_interpretation_with_harness_and_model(
             &mut perspective,
@@ -1453,6 +1403,8 @@ async fn run_interpretation_with_harness_handler(
             // `flows` request field can narrow this later (per-run flow
             // targeting, Nico 2026-09-04 — processor configs already have it).
             None,
+            // The harness request carries no mint scopes.
+            &[],
         ),
     )
     .await
@@ -1633,6 +1585,9 @@ async fn add_auto_processor_handler(
     if body.max_wait_ms.is_some_and(|w| w < 0) {
         return Err(WsRpcError::bad_request("`maxWaitMs` must be >= 0 when set"));
     }
+    // A scope that is not `Raw` would fail the pass every time it runs: refuse it before the write.
+    crate::perspectives::interpretation::mint_scope_parents(&body.mint_scopes)
+        .map_err(|e| WsRpcError::bad_request(format!("addAutoProcessor: {e:#}")))?;
 
     let mut perspective = guarded_perspective(&params).await?;
     let agent_context = ctx.acts_as();
@@ -1652,7 +1607,7 @@ async fn add_auto_processor_handler(
         dedup_strategy_json: body.dedup_strategy_json,
         source_window_ms: body.source_window_ms,
         existing_scope: body.existing_scope,
-        mint_scope: body.mint_scope,
+        mint_scopes: body.mint_scopes,
         max_tool_calls: body.max_tool_calls,
         emit_debug_events: emit_debug_events_write.unwrap_or(false),
     };
@@ -1748,15 +1703,36 @@ async fn reject_interpretation_handler(
 }
 
 /// `perspective.interpretationOverlays` — pending overlay suggestions in the
-/// perspective (read-only), for a UI to surface human accept/reject.
+/// perspective (read-only), for a UI to surface human accept/reject. With a
+/// `scope` (`{ id, predicate }`), only the overlays on the records the links
+/// `<id> <predicate> ?` point to; without, every overlay. A scope of another
+/// shape, or with a predicate that is not an IRI, is a 400.
 async fn interpretation_overlays_handler(
     params: Value,
     _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     use crate::perspectives::interpretation::overlay::list_overlays;
+    use crate::perspectives::model_query::types::Scope;
 
+    let body: InterpretationOverlaysParams = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    match &body.scope {
+        None => {}
+        Some(Scope::Raw { predicate, .. })
+            if crate::perspectives::model_query::utils::emittable_iri(predicate) => {}
+        Some(Scope::Raw { predicate, .. }) => {
+            return Err(WsRpcError::bad_request(format!(
+                "Invalid scope: predicate `{predicate}` is not a valid IRI"
+            )))
+        }
+        Some(_) => {
+            return Err(WsRpcError::bad_request(
+                "Invalid scope: interpretationOverlays takes a raw scope { id, predicate }",
+            ))
+        }
+    }
     let perspective = guarded_perspective(&params).await?;
-    let overlays = list_overlays(&perspective)
+    let overlays = list_overlays(&perspective, body.scope.as_ref())
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
     Ok(serde_json::to_value(overlays)?)
@@ -2167,7 +2143,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         reject_interpretation_handler,
     )
     .guard(update());
-    map.method::<PerspectiveUuidParams, Vec<OverlayView>>(
+    map.method::<InterpretationOverlaysParams, Vec<OverlayView>>(
         "perspective.interpretationOverlays",
         interpretation_overlays_handler,
     )
@@ -2554,8 +2530,8 @@ pub struct PerspectiveAddAutoProcessorParams {
     #[ts(optional, type = "any")]
     pub existing_scope: Option<crate::perspectives::model_query::types::Scope>,
     #[serde(default)]
-    #[ts(optional, type = "any")]
-    pub mint_scope: Option<crate::perspectives::model_query::types::Scope>,
+    #[ts(optional, type = "any[]")]
+    pub mint_scopes: Vec<crate::perspectives::model_query::types::Scope>,
     #[serde(default)]
     #[ts(optional)]
     pub max_tool_calls: Option<u32>,
@@ -2570,6 +2546,18 @@ pub struct PerspectiveAddAutoProcessorParams {
 pub struct PerspectiveRemoveAutoProcessorParams {
     pub uuid: String,
     pub processor_id: String,
+}
+
+/// `scope` limits the list to the overlays on the targets of `<scope.id>
+/// <scope.predicate> ?`; omit it for every overlay of the perspective. Only the
+/// raw `{ id, predicate }` form is accepted.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct InterpretationOverlaysParams {
+    pub uuid: String,
+    #[serde(default)]
+    #[ts(optional, type = "{ id: string; predicate: string }")]
+    pub scope: Option<crate::perspectives::model_query::types::Scope>,
 }
 
 /// `property` scopes the resolution to one predicate; omit it for the whole base.

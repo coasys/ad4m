@@ -12,7 +12,7 @@ use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::device::{self, EncKey};
 use ad4m_identity_core::inbox::*;
 use ad4m_identity_core::link::OfferKind;
-use ad4m_identity_core::record::{sign_receipt, PrivateRecord};
+use ad4m_identity_core::record::{sign_receipt, PrivateRecord, Seen};
 use common::*;
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
@@ -37,7 +37,7 @@ fn sealed_ticket(log: &Log) -> (String, String) {
         log,
         ad4m_identity_core::link::Offer {
             device_key: Some(mk(&browser())),
-            ..link_offer(log, OfferKind::Device, None)
+            ..link_offer(log, OfferKind::Device)
         },
     );
     let body = InboxBody::OfferTicket(Box::new(OfferTicket {
@@ -59,6 +59,7 @@ fn sealed_ticket(log: &Log) -> (String, String) {
     let sealed = seal(
         &enc().multikey(),
         &InboxAddress::Pre(address.clone()),
+        Some(&device_r()),
         &payload,
         &mut TestRng::new("device"),
     )
@@ -94,7 +95,7 @@ fn a_new_device_takes_every_link_step_with_the_bytes_it_signs() {
 
     // The pre-join read: the bytes to sign, then the header.
     let auth = json!({
-        "address": address, "sign": me, "r": device_r(), "store": store_did(),
+        "address": address, "sign": me, "store": store_did(),
         "method": "GET", "path": format!("/v1/inbox/pre/{address}"),
         "nonce": bs58::encode(&sha256(b"nonce")[..16]).into_string(),
         "expires": LINK_NOW + 60,
@@ -114,7 +115,7 @@ fn a_new_device_takes_every_link_step_with_the_bytes_it_signs() {
     );
 
     // Open, fetch the log, check, claim.
-    let payload = device::open_message(&enc(), &address, &sealed).unwrap();
+    let payload = device::open_message(&enc(), &address, &device_r(), &sealed).unwrap();
     assert_eq!(device::ticket_scid(&payload), Some(scid.as_str()));
     let Accept::ClaimOffer(ticket) =
         device::check_message(&payload, &me, &log.chain, LINK_NOW).unwrap()
@@ -134,8 +135,13 @@ fn a_new_device_takes_every_link_step_with_the_bytes_it_signs() {
     assert_eq!(claim.offer_id, link_offer_id());
     ad4m_identity_core::link::verify_claim(&scid, &claim).unwrap();
     assert_eq!(
-        device::match_code(&scid, &ticket.offer_id, &me),
-        ad4m_identity_core::link::match_code(&scid, &ticket.offer_id, &me)
+        device::match_code(&scid, &ticket.offer_id, &me, &device_r()),
+        ad4m_identity_core::link::match_code(&scid, &ticket.offer_id, &me, Some(&device_r()))
+    );
+    // The code covers the device string's `r`: another `r` shows another code.
+    assert_ne!(
+        device::match_code(&scid, &ticket.offer_id, &me, &device_r()),
+        device::match_code(&scid, &ticket.offer_id, &me, "another-r")
     );
 }
 
@@ -148,17 +154,19 @@ fn a_step_refuses_what_does_not_hold() {
     // Another X25519 key, or another address, does not open the message.
     let wrong = EncKey::from_secret(enc_secret(5).to_bytes());
     assert_eq!(
-        device::open_message(&wrong, &address, &sealed)
+        device::open_message(&wrong, &address, &device_r(), &sealed)
             .unwrap_err()
             .reason,
         "open"
     );
+    // The seal covers the device string's `r`: another `r` does not open it.
+    assert!(device::open_message(&enc(), &address, "another-r", &sealed).is_err());
     let other_address =
         device::pre_address(&me, &bs58::encode(&sha256(b"r2")[..16]).into_string()).unwrap();
-    assert!(device::open_message(&enc(), &other_address, &sealed).is_err());
+    assert!(device::open_message(&enc(), &other_address, &device_r(), &sealed).is_err());
 
     // A ticket checked by another device is not for it.
-    let payload = device::open_message(&enc(), &address, &sealed).unwrap();
+    let payload = device::open_message(&enc(), &address, &device_r(), &sealed).unwrap();
     assert!(device::check_message(&payload, &mk(&dev(5)), &log.chain, LINK_NOW).is_err());
 
     // A co-signature of another key, or over another claim, is refused.
@@ -234,17 +242,32 @@ fn the_record_opens_with_the_receipt_and_lists_the_devices_that_answer() {
         &mut TestRng::new("record"),
     )
     .unwrap();
-    let receipt = sign_receipt(log.chain.id(), &sealed, log.chain.head().seq, &store).unwrap();
+    let receipt =
+        sign_receipt(log.chain.id(), &sealed, &log.chain.head(), LINK_NOW, &store).unwrap();
     let stores = vec![format!("did:key:{}", mk(&store))];
     let key = EncKey::from_secret(enc_secret(2).to_bytes());
-    let record = device::open_record(&sealed, &receipt, &log.chain, &stores, "d2", &key).unwrap();
+    let mut seen = Seen::default();
+    let record = device::open_record(
+        &sealed, &receipt, &log.chain, &stores, &mut seen, "d2", &key,
+    )
+    .unwrap();
+    assert_eq!(seen.version, 1, "the read raised the marks to the record's");
     let picked = device::picker_devices(&record);
     assert_eq!(picked.len(), 1);
     assert_eq!(picked[0].key_id, "d1");
     assert_eq!(picked[0].address, "wss://laptop.example");
 
     // A receipt from a store the device does not trust, or the wrong key, is refused.
-    assert!(device::open_record(&sealed, &receipt, &log.chain, &[], "d2", &key).is_err());
+    let open = |stores: &[String], key: &EncKey, seen: &mut Seen| {
+        device::open_record(&sealed, &receipt, &log.chain, stores, seen, "d2", key)
+    };
+    assert!(open(&[], &key, &mut Seen::default()).is_err());
     let wrong = EncKey::from_secret(enc_secret(1).to_bytes());
-    assert!(device::open_record(&sealed, &receipt, &log.chain, &stores, "d2", &wrong).is_err());
+    assert!(open(&stores, &wrong, &mut Seen::default()).is_err());
+    // A device that has accepted a later version refuses this one.
+    let mut later = Seen {
+        version: 2,
+        ..Seen::default()
+    };
+    assert!(open(&stores, &key, &mut later).is_err());
 }

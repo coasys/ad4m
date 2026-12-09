@@ -230,7 +230,7 @@ pub(super) async fn attach_links(
         // Required patterns before the first OPTIONAL: oxigraph does not reorder joins inside
         // an OPTIONAL chain that a required pattern follows, so they run as cartesian products.
         let sparql = format!(
-            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?byBot ?judgementVersion ?rowStatus WHERE {{
+            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?byBot ?rowStatus WHERE {{
     {source_constraint}
 {predicate_filter}    ?source ?predicate ?target .
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
@@ -243,7 +243,6 @@ pub(super) async fn attach_links(
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/person> ?person . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/byBot> ?byBot . }}
-    OPTIONAL {{ ?_reifier <ad4m://ontology/judgementVersion> ?judgementVersion . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/status> ?rowStatus . }}
 {local_status}}}"#
         );
@@ -294,8 +293,7 @@ pub(super) async fn attach_links(
 
 /// One `__links` row from a result row binding `source`, `predicate`,
 /// `target`, `wireTarget`, `author`, `timestamp`, `proofKey`, `proofSig`,
-/// `proofAnchor`, `proofValid`, `person`, `byBot` and `judgementVersion`, shaped as a
-/// `DecoratedLinkExpression`.
+/// `proofAnchor`, `proofValid`, `person` and `byBot`, shaped as a `DecoratedLinkExpression`.
 pub(super) fn decorated_link(row: &Value) -> Value {
     let s = |var: &str| row[var].as_str().unwrap_or("").to_string();
     // Same decoding as `sparql_store::decode_proof_valid`: only a
@@ -333,14 +331,9 @@ pub(super) fn decorated_link(row: &Value) -> Value {
     // The person the store derived for the signing key and the bot mark, as
     // `perspective.get` returns them (`sparql_store::decode_proof`): the person on a valid
     // row only, the bot mark only beside it. A flow reader counts a device-signed vote or
-    // proposer link that names the person by it, and never a bot's (`flow_person`), so a
-    // row without its bot mark would let a bot act as its owner. A signed row judged before
-    // the rules now in force may lack the mark its signer now gets: it is read
-    // unclassified, no person and no mark, until the re-check judges it again.
+    // proposer link that names the person by it, and never a bot's (`flow_person`).
     let person = s("person");
-    let stale =
-        crate::perspectives::sparql_store::judgement_stale(&s("judgementVersion"), &s("proofSig"));
-    if valid && !stale && !person.is_empty() {
+    if valid && !person.is_empty() {
         row["person"] = json!(person);
         if s("byBot") == "true" {
             row["byBot"] = json!(true);
@@ -710,7 +703,7 @@ mod tests {
             .collect();
         for (status, include_unverified) in [(None, None), (Some(LinkStatus::Shared), Some(true))] {
             let mut instances = vec![json!({ "id": "we://s7" })];
-            let started = std::time::Instant::now();
+            let started = web_time::Instant::now();
             attach_links(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 &store,

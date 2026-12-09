@@ -1,11 +1,10 @@
-//! [`LiveEnv`]: the host's side effects on the real executor (wallet, users table, person
-//! store, identity service, grants).
+//! [`LiveEnv`]: the host's side effects on the real executor (wallet, users table,
+//! identity service, grants).
 
 use async_trait::async_trait;
 
 use super::{ClaimFacts, HostEnv, HostEvent, HostRefusal, KeyStanding, LeaveResult, LogFacts};
 use crate::agent::{AgentContext, AgentService};
-use crate::at_rest::data_keys::DestroyReason;
 use crate::identity::cache::{scid_from, CacheError};
 use crate::identity::types::OfferKind;
 
@@ -25,6 +24,62 @@ fn unusable_password_hash() -> String {
     let mut bytes = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
     format!("!{}", bs58::encode(bytes).into_string())
+}
+
+/// Deletes the data of the tenant `tenant_id`: every perspective it solely owns (files and
+/// store rows, as `perspectives::remove_perspective` does), and its name out of the owners
+/// of every perspective it shares. The caller has ended the tenant's sessions first, so no
+/// write of the tenant runs meanwhile.
+async fn delete_tenant_data(tenant_id: &str) -> Result<LeaveResult, String> {
+    let db = crate::db_backend::db_backend();
+    let mut left = LeaveResult {
+        kept: false,
+        removed_perspectives: 0,
+        left_shared_perspectives: 0,
+    };
+    let Some(did) = db
+        .get_user(tenant_id)
+        .ok()
+        .map(|user| user.did)
+        .filter(|did| !did.is_empty())
+    else {
+        return Ok(left);
+    };
+    for handle in db.get_all_perspectives().map_err(db_error)? {
+        let owners = handle.owners.clone().unwrap_or_default();
+        if !owners.contains(&did) {
+            continue;
+        }
+        let others: Vec<String> = owners.into_iter().filter(|o| *o != did).collect();
+        if others.is_empty() {
+            crate::perspectives::remove_perspective(&handle.uuid).await;
+            left.removed_perspectives += 1;
+        } else {
+            leave_shared(&handle, others).await?;
+            left.left_shared_perspectives += 1;
+        }
+    }
+    Ok(left)
+}
+
+/// Takes the tenant out of the owners of a perspective that keeps `others`.
+async fn leave_shared(
+    handle: &crate::types::PerspectiveHandle,
+    others: Vec<String>,
+) -> Result<(), String> {
+    if crate::perspectives::get_perspective(&handle.uuid).is_some() {
+        crate::perspectives::update_perspective_with(&handle.uuid, |h| {
+            h.owners = Some(others);
+        })
+        .await
+        .map(|_| ())
+    } else {
+        let mut handle = handle.clone();
+        handle.owners = Some(others);
+        crate::db_backend::db_backend()
+            .update_perspective(&handle)
+            .map_err(db_error)
+    }
 }
 
 fn db_error(e: impl std::fmt::Display) -> String {
@@ -75,9 +130,6 @@ impl HostEnv for LiveEnv {
         first_join: bool,
     ) -> Result<(String, String), String> {
         crate::user_management::check_executor_unlocked()?;
-        if first_join {
-            crate::at_rest::persons::create_for_user(tenant_id)?;
-        }
         let did = AgentService::create_managed_agent_key(tenant_id)
             .map_err(|e| format!("Failed to create the tenant's key: {e}"))?;
         save_wallet();
@@ -145,9 +197,7 @@ impl HostEnv for LiveEnv {
                 let Some(id) = state.device_key_id_of(&key).cloned() else {
                     return KeyStanding::Gone;
                 };
-                if state.bot_scope_at(&id, head).is_none()
-                    && state.key_valid_at_time(&id, head, self.now())
-                {
+                if !state.is_bot(&id) && state.key_valid_at(&id, head) {
                     KeyStanding::Valid
                 } else {
                     KeyStanding::Gone
@@ -186,9 +236,7 @@ impl HostEnv for LiveEnv {
         if let Some((did, name)) = device {
             self.end_device(did, name)?;
         }
-        crate::at_rest::persons::leave(tenant_id, false, DestroyReason::PendingExpired)
-            .await
-            .map(drop)?;
+        delete_tenant_data(tenant_id).await?;
         crate::db_backend::db_backend()
             .delete_user(tenant_id)
             .map_err(db_error)?;
@@ -204,18 +252,136 @@ impl HostEnv for LiveEnv {
     }
 
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String> {
-        let left =
-            crate::at_rest::persons::leave(tenant_id, keep_data, DestroyReason::TenantDeleted)
-                .await?;
-        if !keep_data {
-            crate::db_backend::db_backend()
-                .delete_user(tenant_id)
-                .map_err(db_error)?;
+        if keep_data {
+            return Ok(LeaveResult {
+                kept: true,
+                removed_perspectives: 0,
+                left_shared_perspectives: 0,
+            });
         }
-        Ok(left.into())
+        let left = delete_tenant_data(tenant_id).await?;
+        crate::db_backend::db_backend()
+            .delete_user(tenant_id)
+            .map_err(db_error)?;
+        Ok(left)
     }
 
     fn emit(&self, event: HostEvent) {
         event.publish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perspectives::interpretation_test_support::ensure_db_init;
+    use crate::types::PerspectiveHandle;
+
+    fn owned_by(name: &str, owners: &[&str]) -> PerspectiveHandle {
+        let mut handle = PerspectiveHandle::new_from_name(name.to_string());
+        handle.owners = Some(owners.iter().map(|o| o.to_string()).collect());
+        crate::db_backend::db_backend()
+            .add_perspective(&handle)
+            .unwrap();
+        handle
+    }
+
+    fn owners_of(uuid: &str) -> Option<Vec<String>> {
+        crate::db_backend::db_backend()
+            .get_all_perspectives()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.uuid == uuid)
+            .map(|h| h.owners.unwrap_or_default())
+    }
+
+    /// A tenant's `users` row with `did`, and three perspectives: its own, one it shares with
+    /// `other`, and one of `other` alone.
+    fn tenant_with_data(
+        tenant: &str,
+        did: &str,
+        other: &str,
+    ) -> (PerspectiveHandle, PerspectiveHandle, PerspectiveHandle) {
+        ensure_db_init();
+        crate::db_backend::db_backend()
+            .add_user_prehashed(tenant, did, &unusable_password_hash())
+            .unwrap();
+        (
+            owned_by("sole", &[did]),
+            owned_by("shared", &[did, other]),
+            owned_by("theirs", &[other]),
+        )
+    }
+
+    #[tokio::test]
+    async fn leave_with_delete_removes_sole_perspectives_and_leaves_shared_ones() {
+        let (sole, shared, theirs) = tenant_with_data(
+            "leave-delete",
+            "did:key:leave-delete",
+            "did:key:leave-delete-other",
+        );
+        let left = LiveEnv.leave_person("leave-delete", false).await.unwrap();
+        assert_eq!(
+            left,
+            LeaveResult {
+                kept: false,
+                removed_perspectives: 1,
+                left_shared_perspectives: 1,
+            }
+        );
+        assert_eq!(owners_of(&sole.uuid), None);
+        assert_eq!(
+            owners_of(&shared.uuid),
+            Some(vec!["did:key:leave-delete-other".to_string()])
+        );
+        assert_eq!(
+            owners_of(&theirs.uuid),
+            Some(vec!["did:key:leave-delete-other".to_string()])
+        );
+        assert!(crate::db_backend::db_backend()
+            .get_user("leave-delete")
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn leave_with_keep_deletes_nothing() {
+        let (sole, shared, _) = tenant_with_data(
+            "leave-keep",
+            "did:key:leave-keep",
+            "did:key:leave-keep-other",
+        );
+        let left = LiveEnv.leave_person("leave-keep", true).await.unwrap();
+        assert_eq!(
+            left,
+            LeaveResult {
+                kept: true,
+                removed_perspectives: 0,
+                left_shared_perspectives: 0,
+            }
+        );
+        assert_eq!(
+            owners_of(&sole.uuid),
+            Some(vec!["did:key:leave-keep".to_string()])
+        );
+        assert_eq!(
+            owners_of(&shared.uuid),
+            Some(vec![
+                "did:key:leave-keep".to_string(),
+                "did:key:leave-keep-other".to_string()
+            ])
+        );
+        assert!(crate::db_backend::db_backend()
+            .get_user("leave-keep")
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn undo_first_join_deletes_the_tenant_data_and_row() {
+        let (sole, _, _) = tenant_with_data("undo-join", "did:key:undo-join", "did:key:undo-other");
+        LiveEnv.undo_first_join("undo-join", None).await.unwrap();
+        assert_eq!(owners_of(&sole.uuid), None);
+        assert!(crate::db_backend::db_backend()
+            .get_user("undo-join")
+            .is_err());
     }
 }

@@ -5,6 +5,6 @@
  */
 export type HostLeaveParams = { 
 /**
- * Keep the tenant's data for a later rejoin; false destroys its data key.
+ * Keep the tenant's data for a later rejoin; false deletes its perspectives.
  */
 keepData: boolean, };

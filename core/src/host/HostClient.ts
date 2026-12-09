@@ -54,7 +54,7 @@ export class HostClient {
         return this.#apiClient.call("host.usage", {});
     }
 
-    /** The calling tenant leaves; `keepData` false destroys its data key. */
+    /** The calling tenant leaves; `keepData` false deletes its perspectives. */
     async leave(keepData: boolean): Promise<LeaveResult> {
         return this.#apiClient.call("host.leave", { keepData });
     }

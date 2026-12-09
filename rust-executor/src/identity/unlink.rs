@@ -403,7 +403,7 @@ pub(crate) async fn sweep_dead_keys(cache: &KelCache) {
             let Some(key) = agent_did.strip_prefix("did:key:") else {
                 continue;
             };
-            let verdict = key_verdict(chain.state(), trusted, key, now());
+            let verdict = key_verdict(chain.state(), trusted, key);
             if matches!(verdict, KeyVerdict::Unlinked | KeyVerdict::Revoked) {
                 end_dead_key(&VerdictChange {
                     key: key.to_string(),

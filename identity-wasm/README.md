@@ -25,7 +25,10 @@ Exports (see `pkg/identity.d.ts`): `EncKey`, `KelChain` / `KelHandle` (`deviceKe
 `deviceString`, `newR`, `preInboxAddress`, `preInboxBytes`, `preInboxHeader`, `openMessage`,
 `ticketScid`, `checkMessage`, `claimBytes`, `claim`, `matchCode`, `bodyHash`, `requestBytes`,
 `requestHeader`, `openRecord`, `pickerDevices`, `statementBytes`, `signedStatement`,
-`ed25519Multikey`, `x25519Multikey`, `proofValue`. A failure throws `{ code, reason, detail }`.
+`ed25519Multikey`, `x25519Multikey`, `proofValue`. `openMessage` and `matchCode` take the device
+string's `r`; `openRecord` takes what the device has accepted of the record so far (`seen`, or
+`undefined` for a first read) and returns `{ record, seen }`: keep `seen` for the next read, which
+refuses an older record. A failure throws `{ code, reason, detail }`.
 
 Build: `pnpm --filter @coasys/identity-wasm build` (Rust, the `wasm32-unknown-unknown` target and
 the `wasm-bindgen` CLI at the version `Cargo.lock` pins).

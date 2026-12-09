@@ -174,7 +174,7 @@ impl Store {
             // The redeem took up to its timeout: a revocation or a rotation may have retired
             // the requesting key since it was verified. It is checked again here, in the
             // transaction that takes the identity's one note slot.
-            if !self.speaks_for(&tx, scid, &signer, now)? {
+            if !self.speaks_for(&tx, scid, &signer)? {
                 return Err(ApiError::forbidden(
                     "vouch",
                     "the requesting key no longer speaks for the identity",
@@ -190,20 +190,12 @@ impl Store {
 impl Store {
     /// True when the key `key_id` is valid at the stored head of `scid` and the identity is not
     /// frozen: what [`Store::verify_request`] checked of the key, read again on `conn`.
-    fn speaks_for(
-        &self,
-        conn: &Connection,
-        scid: &str,
-        key_id: &str,
-        now: u64,
-    ) -> Result<bool, ApiError> {
+    fn speaks_for(&self, conn: &Connection, scid: &str, key_id: &str) -> Result<bool, ApiError> {
         let Some(chain) = self.held_chain(conn, scid)? else {
             return Ok(false);
         };
         Ok(crate::db::freezing_fork(conn, scid, &chain)?.is_none()
-            && chain
-                .state()
-                .key_valid_at_time(key_id, chain.head().seq, now))
+            && chain.state().key_valid_at(key_id, chain.head().seq))
     }
 }
 

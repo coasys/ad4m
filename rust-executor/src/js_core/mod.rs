@@ -22,9 +22,10 @@ use url::Url;
 pub mod agent_extension;
 pub mod error;
 mod futures;
+pub mod language_kv;
 pub mod languages_extension;
 mod options;
-pub use options::ad4m_language_extensions;
+pub use options::{ad4m_language_extensions, LANGUAGE_HEAP_LIMIT};
 pub mod pubsub_extension;
 #[allow(dead_code)]
 pub mod residual_lazy;
@@ -44,13 +45,42 @@ use self::futures::{EventLoopFuture, SmartGlobalVariableFuture};
 pub struct JsCore {
     worker: Arc<TokioMutex<MainWorker>>,
     loaded_modules: Arc<TokioMutex<HashSet<String>>>,
-    /// A system language: bundled with the executor and trusted with plain files under the
-    /// executor's working directory.
-    system_language: bool,
     /// Event-loop errors a call's future found while driving the loop, for
     /// the loop's owner to report: an event-loop error belongs to the
     /// isolate, not to the call whose poll surfaced it (`futures.rs`).
     event_loop_errors: futures::EventLoopErrors,
+    /// Set when the isolate reached [`LANGUAGE_HEAP_LIMIT`].
+    out_of_memory: Arc<OutOfMemory>,
+}
+
+/// The isolate reached its heap limit: its near-heap-limit callback stopped the script that
+/// ran and gave V8 [`HEAP_LIMIT_HEADROOM`] once, to unwind it. The isolate is not used again:
+/// its owner waits for [`JsCore::out_of_memory`] and drops it.
+#[derive(Default)]
+struct OutOfMemory {
+    hit: std::sync::atomic::AtomicBool,
+    /// Wakes the one waiter, the language runtime's loop. `notify_one` keeps a permit when
+    /// that loop is not waiting yet; a second waiter would never wake.
+    notify: tokio::sync::Notify,
+}
+
+/// The heap V8 gets past [`LANGUAGE_HEAP_LIMIT`], once, to unwind the script the limit
+/// stopped. A later hit gets none: the limit stays bounded, and V8 aborts the process
+/// rather than let one isolate grow without end.
+const HEAP_LIMIT_HEADROOM: usize = 64 * 1024 * 1024;
+
+impl OutOfMemory {
+    /// Records the hit and wakes the waiter. Returns the new heap limit for V8:
+    /// `current` plus the headroom the first time, `current` after.
+    fn near_heap_limit(&self, current: usize) -> usize {
+        let first = !self.hit.swap(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+        if first {
+            current + HEAP_LIMIT_HEADROOM
+        } else {
+            current
+        }
+    }
 }
 
 /// Per-language-instance runtime state.
@@ -63,12 +93,6 @@ pub struct IsolateState {
     pub language_storage_directory: Option<String>,
     pub language_address: Option<String>,
     pub language_settings: Option<String>,
-    /// A system language: its storage calls may also use plain files under the executor's
-    /// working directory.
-    pub system_language: bool,
-    /// The keys the language's storage files are sealed under; `None`: the installed ones
-    /// (`at_rest::lang_storage::installed`), and plain files when none are.
-    pub storage_keys: Option<Arc<crate::at_rest::DataKeys>>,
 }
 
 impl IsolateState {
@@ -79,8 +103,6 @@ impl IsolateState {
             language_storage_directory: None,
             language_address: None,
             language_settings: None,
-            system_language: false,
-            storage_keys: None,
         }
     }
 }
@@ -105,11 +127,9 @@ impl std::fmt::Display for ExternWrapper {
 
 impl JsCore {
     /// Create a new language-specific JsCore instance with sandboxed permissions.
-    /// A non-system language gets no filesystem permission at all: its storage
-    /// files go through the host's storage ops (`LANGUAGE_CONTROLLER.readStorageFile`
-    /// / `writeStorageFile`), which seal them. System/bootstrap languages (bundled
-    /// by the developer and trusted) keep read and write access to their storage
-    /// directory and the executor's CWD.
+    /// Filesystem access is scoped to the language's storage directory only.
+    /// System/bootstrap languages additionally get access to the executor's CWD
+    /// (they are bundled by the developer and trusted).
     /// Network access is allowed (languages need HTTP for peers/DHT).
     /// All other capabilities (env, run, ffi, sys) are denied.
     pub fn new_for_language(storage_directory: PathBuf, is_system_language: bool) -> Self {
@@ -128,19 +148,15 @@ impl JsCore {
             storage_dir_str
         );
 
-        // The filesystem allow list. `Some(vec![])` would allow every path, so a
-        // language without file access gets `None`.
-        let allowed_paths = if is_system_language {
-            let mut allowed = vec![storage_dir_str.clone()];
+        // Build the filesystem allow list
+        let mut allowed_paths = vec![storage_dir_str.clone()];
+        if is_system_language {
             if let Ok(cwd) = std::env::current_dir() {
                 let cwd_str = cwd.to_string_lossy().to_string();
                 info!("System language also gets CWD access: {}", cwd_str);
-                allowed.push(cwd_str);
+                allowed_paths.push(cwd_str);
             }
-            Some(allowed)
-        } else {
-            None
-        };
+        }
 
         // deno v2.9 removed `allow_all` from PermissionsOptions — the old
         // semantics of "allow_all = true bypasses everything" is now expressed
@@ -148,9 +164,9 @@ impl JsCore {
         // (as in AD4M's sandboxed language runtime), the field was already a
         // no-op, so simply removing it preserves behavior.
         let permissions_opts = PermissionsOptions {
-            allow_read: allowed_paths.clone(),
+            allow_read: Some(allowed_paths.clone()),
             deny_read: None,
-            allow_write: allowed_paths,
+            allow_write: Some(allowed_paths),
             deny_write: None,
             allow_net: Some(vec![]),
             deny_net: None,
@@ -171,14 +187,12 @@ impl JsCore {
             .expect("Failed to create sandboxed permissions for language runtime");
         let container = PermissionsContainer::new(permission_desc_parser, permissions);
 
-        let mut core = Self::new_with_options(
+        Self::new_with_options(
             options::language_main_module_url(),
             options::language_module_loader(),
             options::language_worker_options(),
             container,
-        );
-        core.system_language = is_system_language;
-        core
+        )
     }
 
     fn new_with_options(
@@ -193,7 +207,7 @@ impl JsCore {
         crate::test_utils::init_v8_platform();
         let fs = Arc::new(RealFs);
 
-        let worker = MainWorker::bootstrap_from_options(
+        let mut worker = MainWorker::bootstrap_from_options(
             &module_url,
             WorkerServiceOptions::<
                 DenoInNpmPackageChecker,
@@ -226,13 +240,42 @@ impl JsCore {
             worker_options,
         );
 
+        // The headroom returned (`OutOfMemory::near_heap_limit`) is what lets V8 unwind the
+        // terminated script instead of aborting the process; the isolate is dropped right after.
+        let out_of_memory = Arc::<OutOfMemory>::default();
+        {
+            let isolate = worker.js_runtime.v8_isolate().thread_safe_handle();
+            let out_of_memory = out_of_memory.clone();
+            worker
+                .js_runtime
+                .add_near_heap_limit_callback(move |current, _initial| {
+                    isolate.terminate_execution();
+                    out_of_memory.near_heap_limit(current)
+                });
+        }
+
         JsCore {
             #[allow(clippy::arc_with_non_send_sync)]
             worker: Arc::new(TokioMutex::new(worker)),
             loaded_modules: Arc::new(TokioMutex::new(HashSet::new())),
-            system_language: false,
             event_loop_errors: Default::default(),
+            out_of_memory,
         }
+    }
+
+    /// Resolves once the isolate has reached its heap limit (at once when it already has).
+    /// From then on the isolate runs no script: every call into it fails.
+    pub async fn out_of_memory(&self) {
+        if !self.is_out_of_memory() {
+            self.out_of_memory.notify.notified().await;
+        }
+    }
+
+    /// Whether the isolate has reached its heap limit.
+    pub fn is_out_of_memory(&self) -> bool {
+        self.out_of_memory
+            .hit
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Set the language context into the thread-local IsolateState.
@@ -243,29 +286,10 @@ impl JsCore {
         language_address: String,
         language_settings: String,
     ) {
-        self.set_language_context_with_keys(
-            storage_directory,
-            language_address,
-            language_settings,
-            None,
-        );
-    }
-
-    /// [`Self::set_language_context`] with the keys the language's storage files are sealed
-    /// under given, not the installed ones: tests open their own keyring.
-    pub fn set_language_context_with_keys(
-        &self,
-        storage_directory: String,
-        language_address: String,
-        language_settings: String,
-        storage_keys: Option<Arc<crate::at_rest::DataKeys>>,
-    ) {
         let mut state = IsolateState::new();
         state.language_storage_directory = Some(storage_directory);
         state.language_address = Some(language_address);
         state.language_settings = Some(language_settings);
-        state.system_language = self.system_language;
-        state.storage_keys = storage_keys;
         languages_extension::init_isolate_state(state);
     }
 
@@ -429,5 +453,27 @@ impl JsCore {
             self.event_loop_errors.clone(),
             resolve_fut,
         ))
+    }
+}
+
+#[cfg(test)]
+mod out_of_memory_tests {
+    use super::{OutOfMemory, HEAP_LIMIT_HEADROOM};
+
+    /// The isolate gets headroom past its limit once. If it reached the new limit again (the
+    /// terminated script or a later turn allocating), more headroom each time would let one
+    /// language grow the heap without end.
+    #[test]
+    fn the_heap_limit_grows_once_by_the_headroom() {
+        let oom = OutOfMemory::default();
+        let limit = super::LANGUAGE_HEAP_LIMIT;
+        assert_eq!(oom.near_heap_limit(limit), limit + HEAP_LIMIT_HEADROOM);
+        assert!(oom.hit.load(std::sync::atomic::Ordering::SeqCst));
+        let raised = limit + HEAP_LIMIT_HEADROOM;
+        assert_eq!(
+            oom.near_heap_limit(raised),
+            raised,
+            "no headroom a second time"
+        );
     }
 }

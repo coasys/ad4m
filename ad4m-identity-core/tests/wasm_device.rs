@@ -103,12 +103,14 @@ fn the_claim_and_the_match_code_match_the_vector() {
     let err = rust(&claim(js(&ticket), device_key, enc_key, true, None, &wrong).unwrap_err());
     assert_eq!(err["code"], "link");
 
-    let m = &l["match"];
+    // The device-string path: the code covers the device string's `r`.
+    let m = &l["matchDeviceString"];
     assert_eq!(
         match_code(
             m["scid"].as_str().unwrap(),
             m["offerId"].as_str().unwrap(),
-            m["deviceKey"].as_str().unwrap()
+            m["deviceKey"].as_str().unwrap(),
+            m["r"].as_str().unwrap()
         ),
         m["code"].as_str().unwrap()
     );
@@ -123,17 +125,21 @@ fn the_record_vector_opens_through_the_log_and_the_receipt() {
     let enc = EncKeyJs::from_secret(&secret).unwrap();
     assert_eq!(enc.multikey(), d["seal"]["to"].as_str().unwrap());
     let stores = vec![r["receipt"]["value"]["store"].as_str().unwrap().to_string()];
-    let record = rust(
+    let opened = rust(
         &open_record(
             js(&r["sealed"]),
             js(&r["receipt"]["value"]),
             &chain,
             stores.clone(),
+            JsValue::UNDEFINED,
             "d1",
             &enc,
         )
         .unwrap(),
     );
+    // The read raised the marks to the record's version, for the next read to keep.
+    assert_eq!(opened["seen"]["version"], r["sealed"]["version"]);
+    let record = opened["record"].clone();
     assert_eq!(
         record,
         serde_json::from_str::<Value>(r["plaintext"].as_str().unwrap()).unwrap()
@@ -147,6 +153,7 @@ fn the_record_vector_opens_through_the_log_and_the_receipt() {
             js(&r["receipt"]["value"]),
             &chain,
             vec![],
+            JsValue::UNDEFINED,
             "d1",
             &enc,
         )
@@ -158,9 +165,27 @@ fn the_record_vector_opens_through_the_log_and_the_receipt() {
         js(&r["sealed"]),
         js(&r["receipt"]["value"]),
         &chain,
-        stores,
+        stores.clone(),
+        JsValue::UNDEFINED,
         "d1",
         &other
+    )
+    .is_err());
+    // A device that has accepted a later version refuses this record.
+    let later = js(&json!({
+        "version": r["sealed"]["version"].as_u64().unwrap() + 1,
+        "seq": 0,
+        "attestations": {},
+        "holderFacts": {}
+    }));
+    assert!(open_record(
+        js(&r["sealed"]),
+        js(&r["receipt"]["value"]),
+        &chain,
+        stores,
+        later,
+        "d1",
+        &enc
     )
     .is_err());
 }

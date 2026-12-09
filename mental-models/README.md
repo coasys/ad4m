@@ -48,7 +48,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
 - [rust-executor/](../rust-executor/): the executor: agents, sessions, the language runtime, perspectives, executor services, the RPC and MCP servers. Start with its [AGENTS.md](../rust-executor/AGENTS.md).
 - [core/](../core/): the TypeScript SDK `@coasys/ad4m`: `Ad4mClient`, `PerspectiveProxy`, model classes, generated RPC contracts; [ad4m-hooks/](../ad4m-hooks/) holds its React and Vue hooks.
 - [connect-lib/](../connect-lib/): `@coasys/connect`, the app's side of Coasys Connect on the web.
-- [cli/](../cli/): the `ad4m` client and the `ad4m-executor` binary; [rust-client/](../rust-client/) is the Rust client they use.
+- [cli/](../cli/): the `ad4m` client and the `ad4m-executor` binary; [rust-client/](../rust-client/) is the Rust client they use; [ad4m-literal/](../ad4m-literal/) is the shared `Literal` type for `literal:` URLs.
 - [bootstrap-languages/](../bootstrap-languages/): the languages that ship with ADAM (language, agent, neighbourhood, link and file languages); [ad4m-ldk/](../ad4m-ldk/) is the kit to write new ones.
 - [link-server/](../link-server/): the self-hosted server behind the server link language.
 - [docs-src/](../docs-src/): the user documentation and the language interface specs.
@@ -71,6 +71,8 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
           - [Private record](agents/identity/person-identity/store-data/private-record.md)
           - [Request box](agents/identity/person-identity/store-data/request-box.md)
         - [Joining](agents/identity/person-identity/joining.md)
+        - [Bots](agents/identity/person-identity/bots.md)
+        - [Log admission](agents/identity/person-identity/log-admission.md)
         - [Client flows](agents/identity/person-identity/client-flows/README.md)
           - [Custody channel](agents/identity/person-identity/client-flows/custody-channel.md)
           - [ViaStore](agents/identity/person-identity/client-flows/via-store.md)
@@ -78,9 +80,6 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
           - [Rotation](agents/identity/person-identity/master-key/rotation.md)
           - [Restore](agents/identity/person-identity/master-key/restore.md)
           - [Copies](agents/identity/person-identity/master-key/copies.md)
-        - [Bots](agents/identity/person-identity/bots/README.md)
-          - [Bot grant](agents/identity/person-identity/bots/grant.md)
-          - [Bot activity log](agents/identity/person-identity/bots/activity-log.md)
       - [Key login](agents/identity/key-login.md)
     - [Executor](agents/executor/README.md)
       - [Executor startup](agents/executor/startup.md)
@@ -92,6 +91,10 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
         - [SFU](agents/executor/services/sfu.md)
         - [Holochain service](agents/executor/services/holochain.md)
         - [Billing and hosting](agents/executor/services/billing-and-hosting.md)
+      - [Executor runtime](agents/executor/runtime.md)
+      - [Web executor](agents/executor/web/README.md)
+        - [Web executor boot](agents/executor/web/boot.md)
+        - [Web executor stubs](agents/executor/web/stubs.md)
     - [Access](agents/access/README.md)
       - [Sessions](agents/access/sessions.md)
       - [Operator and main agent](agents/access/operator-and-main-agent.md)

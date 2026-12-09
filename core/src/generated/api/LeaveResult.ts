@@ -3,12 +3,4 @@
 /**
  * What `host.leave` did (AR-05 4.13.1).
  */
-export type LeaveResult = { kept: boolean, removedPerspectives: number, leftSharedPerspectives: number, 
-/**
- * Delete only: when the tenant's data key was destroyed.
- */
-keyDestroyedAt: string | null, 
-/**
- * Delete only: equal to `key_destroyed_at`, as the closed beta keeps no backups.
- */
-shreddedEverywhereAt: string | null, };
+export type LeaveResult = { kept: boolean, removedPerspectives: number, leftSharedPerspectives: number, };

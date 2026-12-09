@@ -1,20 +1,12 @@
 #!/usr/bin/env bash
-# Deploys a released ad4m build to Coasys cloud (coasys-cloud.service) and
-# unlocks it. Layout, secrets and the rebuild drill: deploy/coasys-cloud/README.md
-# (AR-09 4.12).
+# Deploys a released ad4m build to Coasys cloud (coasys-cloud.service). Layout and
+# the rebuild drill: deploy/coasys-cloud/README.md (AR-09 4.12).
 #
 #   coasys-cloud install <tag>   a fresh machine: user, directories, unit, vhost, release; no data
 #   coasys-cloud deploy <tag>    fetch + check the release, stop, copy the data, switch, start,
-#                                unlock, gate (health, storage open, agent unlocked, 300 s)
+#                                gate (health, agent unlocked, 300 s)
 #   coasys-cloud rollback        previous release and the data copied before the last deploy
-#   coasys-cloud unlock          type the storage secret and call storage.unlock on loopback
-#   coasys-cloud status          deployed tag, previous tag, health, storage, rollback copy
-#
-# The executor starts sealed: no start opens the data without a person. The
-# storage secret is read with no echo, held in a shell variable for the length
-# of the command, and handed to `ad4m-executor storage unlock` through a pipe
-# (`printf` is a builtin, so it is in no argument list). It is never written to
-# a file or put into the environment.
+#   coasys-cloud status          deployed tag, previous tag, health, rollback copy
 #
 # Run as root (sudo): it makes the user, copies the data and switches links; the
 # executor's own commands run as the coasys-cloud user ($RUN_AS).
@@ -36,8 +28,6 @@ URL=${COASYS_CLOUD_URL:-http://127.0.0.1:12500}
 RELEASE_BASE=${COASYS_CLOUD_RELEASE_BASE:-https://github.com/coasys/ad4m/releases/download}
 ASSET=${COASYS_CLOUD_ASSET:-ad4m-executor-x86_64-unknown-linux-gnu}
 GATE_SECONDS=${COASYS_CLOUD_GATE_SECONDS:-300}
-# Where the secret is typed. Replaced by a file only in tests.
-SECRET_INPUT=${COASYS_CLOUD_SECRET_INPUT:-/dev/tty}
 ADMIN_CREDENTIAL_FILE=${COASYS_CLOUD_ADMIN_CREDENTIAL_FILE:-/run/credentials/$UNIT/admin-credential}
 AGENT_MJS=${COASYS_CLOUD_AGENT_MJS:-$OPT/agent.mjs}
 LOCK=${COASYS_CLOUD_LOCK:-/run/lock/coasys-cloud.lock}
@@ -48,14 +38,9 @@ read -r -a RUN_AS <<<"${COASYS_CLOUD_RUN_AS:-runuser -u $SVC_USER --}"
 RELEASES=$OPT/releases
 CURRENT=$OPT/current
 PREVIOUS=$OPT/previous
-SECRET=""
 
 log() { echo "coasys-cloud: $*"; }
 die() { echo "coasys-cloud: $*" >&2; exit 1; }
-
-# The secret goes out of memory when the command ends, however it ends.
-forget_secret() { SECRET=""; }
-trap forget_secret EXIT
 
 valid_tag() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $1 != *..* ]]; }
 
@@ -77,81 +62,31 @@ as_service() { "${RUN_AS[@]}" env AD4M_ADMIN_CREDENTIAL_FILE="$ADMIN_CREDENTIAL_
 
 healthy() { curl -fsS --max-time 5 "$URL/health" >/dev/null 2>&1; }
 
-# One word: sealed | unlocking | migrating | open | unknown.
-storage_state() {
-  local text
-  text=$(as_service "$CURRENT/ad4m-executor" storage status --executor-url "$URL" 2>/dev/null) || {
-    echo unknown
-    return 0
-  }
-  case $text in
-    "Storage sealed"*) echo sealed ;;
-    "Storage unlocking"*) echo unlocking ;;
-    "Storage migrating"*) echo migrating ;;
-    "Storage open"*) echo open ;;
-    *) echo unknown ;;
-  esac
-}
-
-# One word: unlocked | locked | no-agent | sealed | unknown.
+# One word: unlocked | locked | no-agent | unknown.
 agent_state() {
   local word
   word=$(as_service env AD4M_URL="$URL" node "$AGENT_MJS" status 2>/dev/null) || word=unknown
   echo "${word:-unknown}"
 }
 
-# ask_secret: the storage secret, typed with no echo, checked for its shape
-# (64 hex characters) before anything is stopped.
-ask_secret() {
-  local line
-  if [[ $SECRET_INPUT == /dev/tty ]]; then
-    [[ -r /dev/tty ]] || die "no terminal to type the storage secret on"
-    read -r -s -p "Storage secret (not shown): " line <"$SECRET_INPUT" || die "no secret read"
-    echo >&2
-  else
-    read -r -s line <"$SECRET_INPUT" || die "no secret read"
-  fi
-  [[ $line =~ ^[0-9a-fA-F]{64}$ ]] || die "that is not a storage secret (64 hex characters)"
-  SECRET=$line
-  line=""
-}
-
-# send_secret: storage.unlock through the pipe; prints the CLI's answer
-# (state, keyring and the secret's fingerprint only).
-send_secret() {
-  printf '%s\n' "$SECRET" | as_service "$CURRENT/ad4m-executor" storage unlock --executor-url "$URL"
-}
-
-# gate <seconds>: unlock a sealed executor once, then wait for health, storage
-# open and the agent unlocked. Returns 1 on a timeout, a refused secret or an
-# executor that does not come up.
+# gate <seconds>: wait for health and the agent unlocked. Returns 1 on a timeout.
 gate() {
-  local deadline=$((SECONDS + $1)) unlocked=0 storage agent
+  local deadline=$((SECONDS + $1)) agent
   while ((SECONDS < deadline)); do
     if healthy; then
-      storage=$(storage_state)
-      if [[ $storage == sealed && $unlocked == 0 ]]; then
-        if send_secret >/dev/null; then
-          unlocked=1
-        else
-          log "storage.unlock was refused"
-          return 1
-        fi
-      elif [[ $storage == open ]]; then
-        agent=$(agent_state)
-        if [[ $agent == unlocked ]]; then
-          return 0
-        fi
-        # A new data folder has no agent; the executor makes none on its own.
-        if [[ $agent == no-agent ]]; then
-          log "no agent in this data folder yet: it needs its first-run setup (README)"
-          return 0
-        fi
+      agent=$(agent_state)
+      if [[ $agent == unlocked ]]; then
+        return 0
+      fi
+      # A new data folder has no agent; the executor makes none on its own.
+      if [[ $agent == no-agent ]]; then
+        log "no agent in this data folder yet: it needs its first-run setup (README)"
+        return 0
       fi
     fi
     sleep "${COASYS_CLOUD_POLL_SECONDS:-3}"
   done
-  log "gate: not healthy, open and unlocked within $1 s"
+  log "gate: not healthy and unlocked within $1 s"
   return 1
 }
 
@@ -215,7 +150,7 @@ restore_data() {
 # --- Commands ---------------------------------------------------------------
 
 # switch_back: stop what runs, restore the data, point current at previous,
-# start it and unlock it with the secret held in memory.
+# start it and gate it.
 switch_back() {
   local back=$1
   systemctl stop "$UNIT" || true
@@ -249,7 +184,6 @@ cmd_deploy() {
     die "$tag is already deployed"
   fi
   fetch_release "$tag"
-  ask_secret
 
   systemctl stop "$UNIT" || true
   if ! copy_data; then
@@ -283,7 +217,6 @@ cmd_rollback() {
   now=$(tag_of "$CURRENT")
   [[ -n $back ]] || die "no previous release"
   [[ -d $ROLLBACK ]] || die "no rollback copy of the data"
-  ask_secret
   if switch_back "$back"; then
     point "$PREVIOUS" "$now"
     log "rolled back from $now to $back"
@@ -292,32 +225,14 @@ cmd_rollback() {
   die "rollback to $back failed"
 }
 
-cmd_unlock() {
-  lock
-  [[ -x $CURRENT/ad4m-executor ]] || die "no release is deployed"
-  healthy || die "the executor does not answer on $URL: start $UNIT first"
-  case $(storage_state) in
-    open) log "storage is already open"; return 0 ;;
-  esac
-  ask_secret
-  send_secret
-  gate "$GATE_SECONDS" || die "unlocked, but the executor is not healthy and unlocked"
-  log "storage open"
-}
-
 cmd_status() {
-  local health=down storage=unknown rb=no
+  local health=down rb=no
   healthy && health=ok
-  [[ -x $CURRENT/ad4m-executor && $health == ok ]] && storage=$(storage_state)
   [[ -d $ROLLBACK ]] && rb=yes
   echo "deployed:      $(tag_of "$CURRENT")"
   echo "previous:      $(tag_of "$PREVIOUS")"
   echo "health:        $health"
-  echo "storage:       $storage"
   echo "rollback copy: $rb"
-  if [[ $storage == sealed ]]; then
-    echo "sealed: run \`sudo coasys-cloud unlock\`"
-  fi
 }
 
 cmd_install() {
@@ -353,7 +268,6 @@ case ${1:-} in
   install) shift; cmd_install "$@" ;;
   deploy) shift; cmd_deploy "$@" ;;
   rollback) cmd_rollback ;;
-  unlock) cmd_unlock ;;
   status) cmd_status ;;
-  *) die "usage: coasys-cloud install <tag> | deploy <tag> | rollback | unlock | status" ;;
+  *) die "usage: coasys-cloud install <tag> | deploy <tag> | rollback | status" ;;
 esac

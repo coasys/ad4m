@@ -11,7 +11,7 @@ mod common;
 
 use ad4m_identity_core::build;
 use ad4m_identity_core::link::{sign_offer, OfferKind};
-use ad4m_identity_core::{BotScope, Event, Op};
+use ad4m_identity_core::{Event, Op};
 use axum::http::StatusCode;
 use identity_store::held::held_bytes_of;
 use identity_store::log::MAX_LOG_EVENTS;
@@ -212,7 +212,7 @@ async fn a_log_holds_at_most_what_its_readers_read() {
 async fn an_offer_the_master_did_not_sign_replays_nothing() {
     let (t, mut alice) = unheld_alice().await;
     let folds = t.store.held.folds();
-    let (offer, _) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, _) = alice.offer(OfferKind::Device, None, t.now() + 300);
     let forged = sign_offer(offer.offer.clone(), offer.by.clone(), &key("mallory")).unwrap();
     for _ in 0..5 {
         let reply = t.open_offer(&forged).await;
@@ -236,17 +236,7 @@ async fn an_offer_the_master_did_not_sign_replays_nothing() {
 async fn a_request_by_a_bot_key_replays_nothing() {
     let (t, mut alice) = unheld_alice().await;
     let bot = Device::new("alice bot");
-    let bot_id = t
-        .link(
-            &mut alice,
-            &bot,
-            OfferKind::Bot,
-            Some(BotScope {
-                can: vec!["read".into()],
-                expires: t.now() + 86_400,
-            }),
-        )
-        .await;
+    let bot_id = t.link(&mut alice, &bot, OfferKind::Bot).await;
     assert!(!t.store.held.holds(&alice.scid()));
     let folds = t.store.held.folds();
     let path = format!("/v1/notes/{}", alice.scid());

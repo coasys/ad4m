@@ -17,10 +17,10 @@
 //! | `VOUCH_URL` | none | the vouching service's base URL; unset: tokens get `503 vouch-unavailable` |
 //! | `VOUCH_CREDENTIAL` | none | the store's bearer credential at the vouching service |
 //! | `VOUCH_KEYS` | none | comma-separated multikeys of the trusted vouching keys |
-//! | `CORS_ORIGINS` | none | comma-separated origins allowed from a browser |
+//! | `CORS_ORIGINS` | none | comma-separated origins allowed from a browser; `*` allows any |
 //! | `FEED_TOKEN` | none | the mirror token of `GET /v1/feed` |
-//! | `IDENTITY_BURST` | `10` | writes per identity at once (the identity bucket) |
-//! | `IDENTITY_REFILL_S` | `60` | seconds per write the identity bucket refills |
+//! | `IDENTITY_BURST` | `10` | writes per identity at once (the identity bucket); each writing key gets 6/10 of it; 0 counts as 1 |
+//! | `IDENTITY_REFILL_S` | `60` | seconds per write the identity bucket refills; a key's bucket takes twice as long |
 //! | `HELD_LOG_BYTES` | 256 MiB | the most heap the held folds take together; at least twice `LOG_FOLD_BYTES` |
 //! | `LOG_FOLD_BYTES` | 16 MiB | the per-log budget: the most heap one log's fold may take without revoked keys; the whole fold at most twice it |
 //!

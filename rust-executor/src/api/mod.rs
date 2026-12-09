@@ -24,7 +24,6 @@ pub mod agent_session_ws;
 pub mod agent_ws;
 pub mod ai_sessions_ws;
 pub mod ai_ws;
-pub mod bots_ws;
 pub mod config_ws;
 pub mod data_ws;
 pub mod expressions_ws;
@@ -39,7 +38,6 @@ pub mod perspective_instances_ws;
 pub mod perspectives_ws;
 pub mod runtime_ws;
 pub mod sfu_ws;
-pub mod storage_ws;
 pub mod users_ws;
 pub mod ws_handler;
 
@@ -51,8 +49,10 @@ use axum::{
     http::Method,
     response::Json,
     routing::{get, post},
+    serve::{Listener, ListenerExt, TapIo},
     Extension, Router,
 };
+use axum_server::{accept::NoDelayAcceptor, tls_rustls::RustlsAcceptor};
 use deno_core::error::AnyError;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -165,10 +165,23 @@ pub fn listener_router(
     Ok(api_router(state).layer(Extension(reach)))
 }
 
+/// The API's cleartext listener: Nagle's algorithm is off on every connection it accepts
+/// (`send_at_once`).
+pub(crate) type ApiTcpListener = TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)>;
+
+/// Turns Nagle's algorithm off on an accepted connection. The WebSocket writes small frames
+/// back to back (an `events.watch` reply, then the next call's reply); with the algorithm on,
+/// the second waits for the client's delayed ACK of the first, about 40 ms on Linux.
+fn send_at_once(stream: &mut tokio::net::TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        log::warn!("API: could not set TCP_NODELAY on a connection: {e}");
+    }
+}
+
 /// The API's listeners, bound, each with the router marked from its own socket.
 pub(crate) struct ApiListeners {
     /// Cleartext HTTP and WebSocket.
-    pub http: (tokio::net::TcpListener, Router),
+    pub http: (ApiTcpListener, Router),
     /// HTTPS and WSS, when TLS is configured and its port could be bound.
     pub https: Option<(std::net::TcpListener, Router)>,
 }
@@ -214,7 +227,7 @@ pub(crate) async fn bind_api_listeners(
     };
 
     Ok(ApiListeners {
-        http: (listener, app),
+        http: (listener.tap_io(send_at_once), app),
         https,
     })
 }
@@ -292,7 +305,10 @@ pub async fn start_server(config: Ad4mConfig) -> Result<(), AnyError> {
         );
 
         tokio::spawn(async move {
-            axum_server::from_tcp_rustls(tls_listener, rustls_config)
+            // `NoDelayAcceptor` under TLS: Nagle's algorithm off, as `send_at_once` does
+            // for the cleartext listener.
+            axum_server::from_tcp(tls_listener)
+                .acceptor(RustlsAcceptor::new(rustls_config).acceptor(NoDelayAcceptor::new()))
                 .serve(tls_app.into_make_service_with_connect_info::<SocketAddr>())
                 .await
                 // Same reasoning as the MCP HTTPS listener: the cleartext API

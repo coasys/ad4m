@@ -6,7 +6,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use ad4m_identity_core::link::OfferKind;
-use ad4m_identity_core::{pow, BotScope, Event};
+use ad4m_identity_core::{pow, Event};
 use ad4m_ldk::identity::{KeyIndexEntry, LogPage, SignedHead};
 use axum::http::StatusCode;
 use identity_store::{Fault, Settings};
@@ -19,20 +19,13 @@ fn head_of(body: &Value) -> SignedHead {
     serde_json::from_value(body["head"].clone()).unwrap()
 }
 
-fn bot_scope(expires: u64) -> BotScope {
-    BotScope {
-        can: vec!["read".into()],
-        expires,
-    }
-}
-
 #[tokio::test]
 async fn an_append_on_the_head_passes_the_same_seq_again_and_a_gap_get_409_with_the_head() {
     let t = TestStore::new();
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
     assert_eq!(alice.head_seq(), 1);
 
     // The same seq again: the stored event resent, and an event at seq 1 that differs from the
@@ -43,7 +36,7 @@ async fn an_append_on_the_head_passes_the_same_seq_again_and_a_gap_get_409_with_
     assert_eq!(reply.body["error"], "conflict");
     let mut fork = Person::new("alice");
     let other = Device::new("alice other");
-    let (offer, s) = fork.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, s) = fork.offer(OfferKind::Device, None, t.now() + 300);
     let claim = other.claim(&fork.scid(), &offer.offer.offer_id, s, false);
     let mut add = fork.add_claimed(&offer.offer, &other.view(&claim, t.now()));
     add.proof[0].proof_value = alice.events[0].proof[0].proof_value.clone();
@@ -75,13 +68,13 @@ async fn a_fork_by_the_current_master_freezes_the_identity_until_a_rotate() {
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
     let stored_hash = alice.chain.head().hash;
 
     // The master signs a second event at seq 1: it replays on #0, so it is a fork.
     let mut twin = Person::new("alice");
     let other = Device::new("alice other");
-    let (offer, s) = twin.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, s) = twin.offer(OfferKind::Device, None, t.now() + 300);
     let claim = other.claim(&twin.scid(), &offer.offer.offer_id, s, false);
     let competitor = twin.add_claimed(&offer.offer, &other.view(&claim, t.now()));
     let reply = t.append(&alice.scid(), &[&competitor]).await;
@@ -171,7 +164,7 @@ async fn a_fork_signed_by_a_retired_master_is_recorded_but_does_not_freeze_the_i
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
     let mut thief = Person::new("alice");
     thief.push(alice.events[1].clone());
     let rotate = alice.rotate(&[]);
@@ -211,7 +204,7 @@ async fn many_rivals_by_one_retired_master_keep_one_fork_and_leave_the_owner_fre
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
     let mut thief = Person::new("alice");
     thief.push(alice.events[1].clone());
     let rotate = alice.rotate(&[]);
@@ -222,7 +215,7 @@ async fn many_rivals_by_one_retired_master_keep_one_fork_and_leave_the_owner_fre
     let mut first = None;
     for i in 0..200 {
         let device = Device::new(&format!("thief device {i}"));
-        let (offer, s) = thief.offer(OfferKind::Device, None, None, t.now() + 300);
+        let (offer, s) = thief.offer(OfferKind::Device, None, t.now() + 300);
         let claim = device.claim(&thief.scid(), &offer.offer.offer_id, s, false);
         let rival = thief.add_claimed(&offer.offer, &device.view(&claim, t.now()));
         assert_eq!(rival.seq, 2);
@@ -258,7 +251,7 @@ async fn a_rival_rotate_onto_the_next_key_freezes_once_the_owner_rotates_onto_it
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
     let twin = Person::new("alice");
     let rival = twin.rotate(&[]);
     assert_eq!(rival.seq, 1);
@@ -305,7 +298,7 @@ async fn a_key_of_log_a_in_an_incept_of_log_b_is_taken_also_after_a_revoked_it()
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let laptop = Device::new("shared laptop");
-    let id = t.link(&mut alice, &laptop, OfferKind::Device, None).await;
+    let id = t.link(&mut alice, &laptop, OfferKind::Device).await;
 
     // Bob's #0 lists the laptop's key, co-signed by it.
     let bob_incept = |laptop: &Device| {
@@ -407,7 +400,7 @@ async fn every_events_response_carries_a_head_that_verifies_under_the_store_key(
     assert_eq!(head.store, format!("did:key:{}", t.store_key()));
 
     let phone = Device::new("alice phone");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
     let page: LogPage = serde_json::from_value(
         t.get(&format!("/v1/logs/{}?from=0", alice.scid()))
             .await
@@ -438,15 +431,12 @@ async fn every_events_response_carries_a_head_that_verifies_under_the_store_key(
 }
 
 #[tokio::test]
-async fn the_key_index_answers_revoked_keys_bot_keys_with_scope_and_404_for_unknown_keys() {
+async fn the_key_index_answers_revoked_keys_bot_keys_with_their_mark_and_404_for_unknown_keys() {
     let t = TestStore::new();
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let bot = Device::new("alice bot");
-    let scope = bot_scope(T0 + 86_400);
-    let bot_id = t
-        .link(&mut alice, &bot, OfferKind::Bot, Some(scope.clone()))
-        .await;
+    let bot_id = t.link(&mut alice, &bot, OfferKind::Bot).await;
     let revoke = alice.revoke(&["d1"]);
     assert_eq!(
         t.append_push(&mut alice, revoke).await.status,
@@ -460,6 +450,7 @@ async fn the_key_index_answers_revoked_keys_bot_keys_with_scope_and_404_for_unkn
     assert_eq!(entry.key_id, "d1");
     assert_eq!(entry.added, 0);
     assert_eq!(entry.revoked, Some(2));
+    assert!(!entry.bot);
     assert_eq!(entry.head.seq, 2);
     assert!(verify_head(&entry.head, &[t.store_key()]));
 
@@ -467,9 +458,7 @@ async fn the_key_index_answers_revoked_keys_bot_keys_with_scope_and_404_for_unkn
         serde_json::from_value(t.get(&format!("/v1/keys/{}", bot.sign_key())).await.body).unwrap();
     assert_eq!(entry.key_id, bot_id);
     assert_eq!(entry.revoked, None);
-    assert_eq!(entry.bot, Some(serde_json::to_value(&scope).unwrap()));
-    assert_eq!(entry.expires, Some(scope.expires));
-    assert!(!entry.paused);
+    assert!(entry.bot);
 
     let master: KeyIndexEntry = serde_json::from_value(
         t.get(&format!("/v1/keys/{}", multikey(&alice.master(0))))
@@ -489,91 +478,12 @@ async fn the_key_index_answers_revoked_keys_bot_keys_with_scope_and_404_for_unkn
 }
 
 #[tokio::test]
-async fn a_bot_scope_expiring_in_the_past_or_401_days_ahead_is_refused_and_the_index_answers_expires(
-) {
-    let t = TestStore::new();
-    let mut alice = Person::new("alice");
-    t.publish(&alice).await;
-    let bot = Device::new("alice bot");
-    for expires in [T0 - 1, T0 + 401 * 86_400] {
-        let (offer, view) = t
-            .claimed_offer(&mut alice, &bot, OfferKind::Bot, Some(bot_scope(expires)))
-            .await;
-        let add = alice.add_claimed(&offer.offer, &view);
-        let reply = t.append(&alice.scid(), &[&add]).await;
-        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
-        assert_eq!(reply.body["error"], "expires");
-        // Cancel, so the next offer's claim by the same key is not a second claim.
-        let path = format!("/v1/offers/{}/{}", alice.scid(), offer.offer.offer_id);
-        let header = alice.master_request("DELETE", &path, b"", t.now() + 60);
-        assert_eq!(
-            t.send("DELETE", &path, None, Some(header)).await.status,
-            StatusCode::NO_CONTENT
-        );
-    }
-    let scope = bot_scope(T0 + 30 * 86_400);
-    t.link(&mut alice, &bot, OfferKind::Bot, Some(scope.clone()))
-        .await;
-    let entry: KeyIndexEntry =
-        serde_json::from_value(t.get(&format!("/v1/keys/{}", bot.sign_key())).await.body).unwrap();
-    assert_eq!(entry.expires, Some(scope.expires));
-    assert_eq!(entry.bot, Some(serde_json::to_value(&scope).unwrap()));
-    assert!(!entry.paused);
-    let page = t.get(&format!("/v1/logs/{}", alice.scid())).await.body;
-    assert_eq!(page["pauses"], json!([]));
-}
-
-#[tokio::test]
-async fn a_standing_key_has_no_expires_in_the_index_and_an_add_with_expires_without_the_bot_mark_is_refused(
-) {
-    let t = TestStore::new();
-    let mut alice = Person::new("alice");
-    t.publish(&alice).await;
-    let browser = Device::new("alice browser");
-    let (offer, view) = t
-        .claimed_offer(&mut alice, &browser, OfferKind::Device, None)
-        .await;
-    let add = alice.add_claimed(&offer.offer, &view);
-    // A device key with `expires` and no `kind: "bot"`: the core refuses it on replay, as a
-    // format rule, before any proof is checked; the store answers its name and keeps nothing.
-    let mut raw = serde_json::to_value(&add).unwrap();
-    raw["add"][0]["expires"] = json!(T0 + 30 * 86_400);
-    let reply = t
-        .post(
-            &format!("/v1/logs/{}/events", alice.scid()),
-            &json!({ "events": [raw] }),
-        )
-        .await;
-    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
-    assert_eq!(reply.body["error"], "ExpiresWithoutBotMark");
-    assert_eq!(
-        t.get(&format!("/v1/keys/{}", browser.sign_key()))
-            .await
-            .status,
-        StatusCode::NOT_FOUND
-    );
-
-    // The same add without `expires` lands, a standing key with no expiry in the index.
-    assert_eq!(t.append_push(&mut alice, add).await.status, StatusCode::OK);
-    let entry: KeyIndexEntry = serde_json::from_value(
-        t.get(&format!("/v1/keys/{}", browser.sign_key()))
-            .await
-            .body,
-    )
-    .unwrap();
-    assert_eq!(entry.expires, None);
-    assert_eq!(entry.bot, None);
-}
-
-#[tokio::test]
 async fn a_key_index_wait_answers_within_one_second_of_the_append() {
     let t = TestStore::new();
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    let (offer, view) = t
-        .claimed_offer(&mut alice, &phone, OfferKind::Device, None)
-        .await;
+    let (offer, view) = t.claimed_offer(&mut alice, &phone, OfferKind::Device).await;
 
     let router = t.router.clone();
     let path = format!("/v1/keys/{}?wait=8", phone.sign_key());
@@ -613,16 +523,9 @@ async fn signed_requests_expired_replayed_wrong_body_bot_key_and_revoked_key_are
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let bot = Device::new("alice bot");
-    let bot_id = t
-        .link(
-            &mut alice,
-            &bot,
-            OfferKind::Bot,
-            Some(bot_scope(T0 + 86_400)),
-        )
-        .await;
+    let bot_id = t.link(&mut alice, &bot, OfferKind::Bot).await;
     let phone = Device::new("alice phone");
-    let phone_id = t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    let phone_id = t.link(&mut alice, &phone, OfferKind::Device).await;
 
     let path = format!("/v1/notes/{}", alice.scid());
     let body = serde_json::to_vec(&json!({ "token": "a-token" })).unwrap();
@@ -802,9 +705,7 @@ async fn a_signed_request_of_one_identity_is_refused_on_another_identitys_route(
     t.publish(&alice).await;
     t.publish(&bob).await;
     let phone = Device::new("alice phone");
-    let (offer, _) = t
-        .claimed_offer(&mut alice, &phone, OfferKind::Device, None)
-        .await;
+    let (offer, _) = t.claimed_offer(&mut alice, &phone, OfferKind::Device).await;
     let id = offer.offer.offer_id.clone();
     let later = t.now() + 60;
     let refused = |reply: common::Reply| {
@@ -892,8 +793,18 @@ async fn a_new_log_with_no_note_needs_a_proof_that_meets_the_bits() {
     t.set_now(T0);
     assert_eq!(t.count("logs"), 0);
     // A proof for another SCID over a good challenge: 403 pow.
+    // Bob's proof also meets Alice's 8 bits once in 256 SCIDs: take one that does not.
     let bob = Person::new("bob");
-    let wrong = t.pow_for(&bob.scid());
+    let bob_challenge = t.store.pow_challenge().nonce;
+    let mut start = 0u128;
+    let wrong = loop {
+        let p = pow::solve_range(&bob.scid(), &bob_challenge, 8, start, 1 << 24)
+            .expect("an 8-bit proof");
+        if !pow::check(&alice.scid(), &p, 8) {
+            break p;
+        }
+        start = nonce_after(&p);
+    };
     let reply = t
         .post(&path, &json!({ "events": events, "pow": wrong }))
         .await;
@@ -909,12 +820,7 @@ async fn a_new_log_with_no_note_needs_a_proof_that_meets_the_bits() {
         if !pow::check(&alice.scid(), &p, 8) {
             break p;
         }
-        let bytes: [u8; 16] = bs58::decode(&p.nonce)
-            .into_vec()
-            .unwrap()
-            .try_into()
-            .unwrap();
-        start = u128::from_be_bytes(bytes) + 1;
+        start = nonce_after(&p);
     };
     let reply = t
         .post(&path, &json!({ "events": events, "pow": weak }))
@@ -969,6 +875,16 @@ async fn a_new_log_with_no_note_needs_a_proof_that_meets_the_bits() {
 
     let pow_params = t.get("/v1/pow").await.body;
     assert_eq!(pow_params["bits"], 8);
+}
+
+/// The nonce after `p`'s: where `pow::solve_range` goes on searching.
+fn nonce_after(p: &pow::Pow) -> u128 {
+    let bytes: [u8; 16] = bs58::decode(&p.nonce)
+        .into_vec()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    u128::from_be_bytes(bytes) + 1
 }
 
 #[tokio::test]
@@ -1083,79 +999,12 @@ async fn a_did_key_record_signed_by_its_key_is_stored_and_one_signed_by_another_
 }
 
 #[tokio::test]
-async fn a_bot_writes_its_own_record_only_while_its_scope_is_in_force() {
-    let t = TestStore::new();
-    let mut alice = Person::new("alice");
-    t.publish(&alice).await;
-    let bot = Device::new("alice bot");
-    t.link(&mut alice, &bot, OfferKind::Bot, Some(bot_scope(T0 + 100)))
-        .await;
-    let profile = json!({ "name": "bot" });
-    let path = format!("/v1/agents/did:key:{}", bot.sign_key());
-    let record = did_key_record(&bot.key, profile.clone(), 1);
-    let reply = t
-        .send(
-            "PUT",
-            &path,
-            Some(serde_json::to_vec(&record).unwrap()),
-            None,
-        )
-        .await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    t.set_now(T0 + 100);
-    let record = did_key_record(&bot.key, profile, 2);
-    let reply = t
-        .send(
-            "PUT",
-            &path,
-            Some(serde_json::to_vec(&record).unwrap()),
-            None,
-        )
-        .await;
-    assert_eq!(reply.status, StatusCode::FORBIDDEN);
-    assert_eq!(reply.body["error"], "writer");
-}
-
-#[tokio::test]
-async fn a_revoked_bot_writes_no_record_while_its_scope_would_still_be_in_force() {
-    let t = TestStore::new();
-    let mut alice = Person::new("alice");
-    t.publish(&alice).await;
-    let bot = Device::new("alice bot");
-    let bot_id = t
-        .link(&mut alice, &bot, OfferKind::Bot, Some(bot_scope(T0 + 1000)))
-        .await;
-    let profile = json!({ "name": "bot" });
-    let path = format!("/v1/agents/did:key:{}", bot.sign_key());
-    let put = |version: u64| {
-        let record = did_key_record(&bot.key, profile.clone(), version);
-        t.send(
-            "PUT",
-            &path,
-            Some(serde_json::to_vec(&record).unwrap()),
-            None,
-        )
-    };
-    let reply = put(1).await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-
-    let revoke = alice.revoke(&[bot_id.as_str()]);
-    let reply = t.append_push(&mut alice, revoke).await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    // The scope's `expires` is still ahead: only the revocation stops the bot.
-    assert!(t.now() < T0 + 1000);
-    let reply = put(2).await;
-    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
-    assert_eq!(reply.body["error"], "writer");
-}
-
-#[tokio::test]
 async fn a_did_scid_record_needs_a_signed_request_and_a_valid_non_bot_key_of_the_log() {
     let t = TestStore::new();
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    let phone_id = t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    let phone_id = t.link(&mut alice, &phone, OfferKind::Device).await;
     let d1 = alice.device_key(1);
     let path = format!("/v1/agents/{}", alice.did());
     let profile = json!({ "did": alice.did(), "perspective": { "links": [] } });
@@ -1265,13 +1114,7 @@ async fn a_did_scid_record_signed_by_a_bot_key_is_refused() {
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let bot = Device::new("alice bot");
-    t.link(
-        &mut alice,
-        &bot,
-        OfferKind::Bot,
-        Some(bot_scope(T0 + 86_400)),
-    )
-    .await;
+    t.link(&mut alice, &bot, OfferKind::Bot).await;
     let d1 = alice.device_key(1);
     let path = format!("/v1/agents/{}", alice.did());
     // The person's own request carries it; the record is the bot's, valid at its anchor.
@@ -1332,7 +1175,7 @@ async fn a_version_past_the_store_clock_is_refused_so_a_revoked_thief_cannot_fre
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    let phone_id = t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    let phone_id = t.link(&mut alice, &phone, OfferKind::Device).await;
     let d1 = alice.device_key(1);
     let path = format!("/v1/agents/{}", alice.did());
     let profile = json!({ "perspective": { "links": [] } });
@@ -1660,4 +1503,42 @@ async fn logs_and_heads_are_readable_from_any_origin_and_writes_only_from_the_co
     let pow = read_from_origin(&t, "/v1/pow").await;
     assert_eq!(pow.status, StatusCode::OK);
     assert_eq!(header(&pow, "access-control-allow-origin"), None);
+}
+
+#[tokio::test]
+async fn a_star_in_cors_origins_lets_any_origin_write() {
+    let t = TestStore::with_settings(Settings {
+        pow_bits: 8,
+        feed_token: None,
+        cors_origins: vec!["*".into()],
+        ..Settings::default()
+    });
+    let alice = Person::new("alice");
+    let preflight = t
+        .send_with(
+            "OPTIONS",
+            &format!("/v1/logs/{}/events", alice.scid()),
+            None,
+            None,
+            &[
+                ("origin", ORIGIN),
+                ("access-control-request-method", "POST"),
+            ],
+        )
+        .await;
+    assert_eq!(header(&preflight, "access-control-allow-origin"), Some("*"));
+    let incept =
+        serde_json::to_vec(&json!({ "events": [alice.json(0)], "pow": t.pow_for(&alice.scid()) }))
+            .unwrap();
+    let write = t
+        .send_with(
+            "POST",
+            &format!("/v1/logs/{}/events", alice.scid()),
+            Some(incept),
+            None,
+            &[("origin", ORIGIN)],
+        )
+        .await;
+    assert_eq!(write.status, StatusCode::OK, "{}", write.body);
+    assert_eq!(header(&write, "access-control-allow-origin"), Some("*"));
 }

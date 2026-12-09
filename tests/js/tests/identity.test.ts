@@ -25,10 +25,8 @@ import {
     PerspectiveProxy, PerspectiveState,
 } from "@coasys/ad4m";
 import WebSocket from "ws";
-import { v4 as uuidv4 } from "uuid";
 import {
     baseUrl, executorBinary, executorDataPath, pollUntil, quitExecutor, spawnExecutor, startExecutor,
-    testStorageSecretEnv,
 } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { buildIdentityTools, ClaimCommand, Holder, IdentityStore, VouchService } from "../helpers/identity";
@@ -68,6 +66,53 @@ function serverLinkLanguageHash(): string {
     const hash = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : "";
     if (!hash) throw new Error("run prepare-test-local first: no server link language");
     return hash;
+}
+
+/** One raw RPC on a fresh socket, with `token` when given: the SDK has no call for a method
+ *  the executor does not have. Rejects when the socket closes before the reply, or when none
+ *  comes within `timeoutMs`; resolves with the reply frame (result or error). */
+function rawCall(
+    port: number,
+    type: string,
+    params: unknown,
+    { headers = {}, token, timeoutMs = 10_000 }: { headers?: Record<string, string>; token?: string; timeoutMs?: number } = {},
+): Promise<any> {
+    return new Promise<any>((resolve, reject) => {
+        const query = token === undefined ? "" : `?token=${encodeURIComponent(token)}`;
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws${query}`, { headers });
+        let replied = false;
+        const timer = setTimeout(() => {
+            ws.terminate();
+            reject(new Error(`no reply to ${type} within ${timeoutMs} ms`));
+        }, timeoutMs);
+        ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
+        ws.on("message", (data) => {
+            let reply: any;
+            try {
+                reply = JSON.parse(String(data));
+            } catch (e) {
+                clearTimeout(timer);
+                ws.terminate();
+                reject(new Error(`${type}: unreadable reply: ${e}`));
+                return;
+            }
+            if (reply.id === "raw") {
+                replied = true;
+                clearTimeout(timer);
+                ws.close();
+                resolve(reply);
+            }
+        });
+        ws.on("close", (code, reason) => {
+            if (replied) return;
+            clearTimeout(timer);
+            reject(new Error(`socket closed before the reply to ${type}: ${code} ${String(reason)}`));
+        });
+        ws.on("error", (e) => {
+            clearTimeout(timer);
+            reject(e);
+        });
+    });
 }
 
 interface Node {
@@ -383,38 +428,6 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         return { proof, app, session, client: new Ad4mClient(baseUrl(target.ports[0]), session.token) };
     }
 
-    /** One raw RPC on a fresh socket. Rejects when the socket closes before the reply, or when
-     *  none comes within `timeoutMs`; resolves with the reply frame (result or error). */
-    function rawCall(port: number, type: string, params: unknown, headers: Record<string, string> = {}, timeoutMs = 10_000): Promise<any> {
-        return new Promise<any>((resolve, reject) => {
-            const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, { headers });
-            let replied = false;
-            const timer = setTimeout(() => {
-                ws.terminate();
-                reject(new Error(`no reply to ${type} within ${timeoutMs} ms`));
-            }, timeoutMs);
-            ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
-            ws.on("message", (data) => {
-                const reply = JSON.parse(String(data));
-                if (reply.id === "raw") {
-                    replied = true;
-                    clearTimeout(timer);
-                    ws.close();
-                    resolve(reply);
-                }
-            });
-            ws.on("close", (code, reason) => {
-                if (replied) return;
-                clearTimeout(timer);
-                reject(new Error(`socket closed before the reply to ${type}: ${code} ${String(reason)}`));
-            });
-            ws.on("error", (e) => {
-                clearTimeout(timer);
-                reject(e);
-            });
-        });
-    }
-
     /** Resolves with the reason once the SDK client learns its token stopped working (a 401, or
      *  a socket closed with 1008); rejects after `timeoutMs`. Register it before the action. */
     function authFailed(client: Ad4mClient, timeoutMs = 15_000): Promise<string> {
@@ -474,7 +487,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
     // only its own loopback origins are accepted.
     it("refuses a key statement signed for another origin, whatever Host the connection sends", async () => {
         const port = a.ports[0];
-        const call = (host: string, type: string, params: unknown) => rawCall(port, type, params, { Host: host });
+        const call = (host: string, type: string, params: unknown) => rawCall(port, type, params, { headers: { Host: host } });
         const signed = async (audience: string) => {
             const challenge = await a.client.agent.sessionChallenge();
             return b.client.agent.signSessionStatement({
@@ -526,18 +539,13 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(String(refused?.message ?? refused)).to.contain("no-operator");
 
         // With an operator recorded for another identity, the first link must come from it.
-        // The executor's database is under its key, so `init` needs the storage secret too.
-        const env = { ...process.env, ...testStorageSecretEnv() };
-        execSync(
-            `"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --network-bootstrap-seed "${SEED_PATH}" --operator ${STRANGER}`,
-            { env },
-        );
+        execSync(`"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --network-bootstrap-seed "${SEED_PATH}" --operator ${STRANGER}`);
         refused = await c.client.identity.claimOffer(opened.link).then(() => null, (e) => e);
         expect(String(refused?.message ?? refused)).to.contain("first-link");
         // `init` never replaces a recorded operator.
         expect(() => execSync(
             `"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --network-bootstrap-seed "${SEED_PATH}" --operator ${did}`,
-            { stdio: "pipe", env },
+            { stdio: "pipe" },
         )).to.throw(/This executor's operator is/);
         expect((await c.client.identity.status()).did).to.be.null;
     });
@@ -919,7 +927,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
 describe("Identity: the device inbox, a ticket in the pre-join inbox and a master key for the custody service", function () {
     this.timeout(600_000);
     const CREDENTIAL = "desktop-admin-credential";
-    const CUSTODY = "custody-service-credential";
+    const CUSTODY = "custody-service-credential-0123456789";
 
     let store: IdentityStore;
     let holder: Holder;
@@ -970,23 +978,6 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
             return e instanceof Error ? e.message : String(e);
         }
         throw new Error("the call was not refused");
-    }
-
-    /** One raw RPC `type` to the executor at `port` with `token`: its whole reply. The SDK has no
-     *  call for a method the executor does not have. */
-    function rawCall(port: number, token: string, type: string, params: unknown = {}): Promise<any> {
-        return new Promise<any>((resolve, reject) => {
-            const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws?token=${encodeURIComponent(token)}`);
-            ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
-            ws.on("message", (data) => {
-                const reply = JSON.parse(String(data));
-                if (reply.id === "raw") {
-                    ws.close();
-                    resolve(reply);
-                }
-            });
-            ws.on("error", reject);
-        });
     }
 
     before(async () => {
@@ -1081,6 +1072,8 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         const opened = await holder.send({ cmd: "record", did });
         expect(opened.version).to.equal(2);
         expect(opened.record.devices.d2).to.include({ name: "Desk", kind: "desktop-app", holdsMaster: false });
+        // The desktop has not written its own word on the master key yet.
+        expect(opened.record.devices.d2).to.not.have.property("holderFact");
         // `deviceEnc` still names the wallet's key; the log lists the custody service's key for
         // d2, which the next tests' seal to it shows.
         expect(joined.deviceEnc).to.equal(status.deviceEnc);
@@ -1119,7 +1112,7 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
 
         // The executor has no call that hands out a master key, to any credential.
         for (const token of [CREDENTIAL, CUSTODY]) {
-            const reply = await rawCall(desk.ports[0], token, "identity.takeMaster");
+            const reply = await rawCall(desk.ports[0], "identity.takeMaster", {}, { token });
             expect(JSON.stringify(reply.error)).to.contain("Unknown type: identity.takeMaster");
         }
 
@@ -1152,14 +1145,45 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         // The executor relays it sealed: the custody service's adapter opens it
         // (`identity.inboxSealed`, its own fold of the log) and acknowledges it.
         const taken = await custody.send({ cmd: "takeMaster" });
-        expect(taken).to.deep.equal({ did, index: 0, record: sent.record + 1 });
+        // The record says the desktop holds the key, then the message is acknowledged.
+        expect(taken).to.deep.equal({ did, index: 0, record: sent.record + 1, acked: true });
         expect(await desk.client.identity.inbox()).to.deep.equal([]);
         // Both devices read the same record: the desktop holds the master key.
         for (const reader of [holder, custody]) {
             const opened = await reader.send({ cmd: "record", did });
             expect(opened.version).to.equal(sent.record + 1);
             expect(opened.record.devices.d2).to.include({ name: "Desk", holdsMaster: true });
+            // The desktop's own device key says so too (`identity.signHolderFact`), and the
+            // master it keeps proves it.
+            expect(opened.record.devices.d2.holderFact).to.include({ keyId: "d2", holdsMaster: true, masterIndex: 0 });
+            expect(opened.record.devices.d2.holderFact.masterSig).to.match(/^z/);
         }
+    });
+
+    it("signs a device's holder fact about its own key of the identity, for the custody service only", async () => {
+        const scid = did.split(":").pop();
+        // Neither the admin credential (an app's window may hold it) nor a caller without a
+        // credential speaks for whether this device holds the master key.
+        // A vault id is base58btc of 16 bytes; these are zeros.
+        const vault = "1111111111111111";
+        expect(await refused(desk.client.identity.signHolderFact(1, 0, vault))).to.contain("no-custody-channel");
+        const stranger = new Ad4mClient(baseUrl(desk.ports[0]));
+        expect(await refused(stranger.identity.signHolderFact(1, 0, vault))).to.match(/Admin credential required|403/);
+        // The plain holder is not the custody service, so d1's entry carries no fact.
+        expect((await holder.send({ cmd: "record", did })).record.devices.d1).to.not.have.property("holderFact");
+
+        const service = new Ad4mClient(baseUrl(desk.ports[0]), CUSTODY);
+        // The caller picks the counter `n`; it is part of what the device signs.
+        const kept = await service.identity.signHolderFact(1, 0, vault);
+        expect(kept).to.include({ scid, keyId: "d2", holdsMaster: true, masterIndex: 0, vault, n: 1 });
+        expect(kept.sig).to.match(/^z/);
+        // The executor has no master key to prove the claim with.
+        expect(kept).to.not.have.property("masterSig");
+        const none = await service.identity.signHolderFact(2);
+        expect(none).to.include({ scid, keyId: "d2", holdsMaster: false, n: 2 });
+        expect(none).to.not.have.property("masterIndex");
+        expect(none).to.not.have.property("vault");
+        expect(none.sig).to.not.equal(kept.sig);
     });
 
     it("answers the desktop's request for the master key from the holder", async () => {
@@ -1169,6 +1193,7 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
 
         const answered = await holder.send({ cmd: "answer", did, id: posted.id });
         expect(answered.answered).to.equal("send-master");
+        expect(answered.deleted).to.equal(true);
         expect(await holder.send({ cmd: "requests" })).to.deep.equal([]);
         // The desktop holds the master key already: an "offered" never replaces `true`, so
         // the record is not written and still says it holds the key.
@@ -1186,8 +1211,11 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         // calls it a server; a key the log does not list is refused.
         await holder.send({ cmd: "recordDevice", did, keyId: "d1", name: "Home", kind: "server" });
         expect(await refused(holder.send({ cmd: "sendMaster", did, keyId: "d9" }))).to.contain("may not keep");
-        await holder.send({ cmd: "sendMaster", did, keyId: "d1" });
+        const sent = await holder.send({ cmd: "sendMaster", did, keyId: "d1" });
+        expect(store.holdsInboxMessage(sent.id)).to.equal(true);
         expect(await home.client.identity.inbox()).to.deep.equal([]);
+        // Deleted at the store, not only left out of the listing.
+        expect(store.holdsInboxMessage(sent.id)).to.equal(false);
         expect(await refused(home.client.identity.inboxSealed())).to.contain("no-custody-channel");
         // A claim saying it keeps the master key is refused there too, with or without a key.
         expect(await refused(home.client.identity.claimOffer("coasys:offer:1:x", undefined, true)))
@@ -1261,58 +1289,40 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
     });
 });
 
-describe("Identity: a bot acts for its owner in the spaces of its grant, gives its reasons, and stops when revoked", function () {
+describe("Identity: a bot is a device key with the bot mark", function () {
     this.timeout(600_000);
     const CREDENTIAL = "bots-admin-credential";
-    const CUSTODY = "bots-custody-credential";
-    const DIFF_SYNC = () => fs.readFileSync(path.join(__dirname, "..", "scripts", "perspective-diff-sync-hash"), "utf8").trim();
 
     let store: IdentityStore;
     let holder: Holder;
     const nodes: Node[] = [];
-    let home: Node, desk: Node;
+    let desk: Node;
     let did = "";
-    let botDid = "";
+    // A managed user of `desk`: the agent that becomes the bot.
     let bot: Ad4mClient;
-    // Three neighbourhoods the owner made on the desktop; the grant names the first two.
-    const spaces: { uuid: string; url: string }[] = [];
-    // The perspective the bot acts in: the first neighbourhood, as the bot joined it.
-    let botSpace = "";
+    let space = "";
 
-    async function start(
-        name: string,
-        opts: { credential?: string; env?: Record<string, string>; custodyCredential?: string } = {},
-    ): Promise<Node> {
+    async function start(name: string, credential?: string): Promise<Node> {
         const ports = await getFreePorts(3);
         registerPorts(ports);
         const dataPath = path.join(TEST_DIR, "agents", `identity-${name}`);
         fs.mkdirSync(path.dirname(dataPath), { recursive: true });
         const process = await startExecutor(
             dataPath, SEED_PATH, ports[0], ports[1], ports[2],
-            false, opts.credential, undefined, undefined, undefined, false, undefined, undefined,
+            false, credential, undefined, undefined, undefined, false, undefined, undefined,
             false,          // runHolochain
             true,           // sharedStores
-            { ...store.executorEnv(), ...(opts.env ?? {}) },
-            [],
-            opts.custodyCredential,
+            store.executorEnv(),
         );
-        const client = new Ad4mClient(baseUrl(ports[0]), opts.credential);
+        const client = new Ad4mClient(baseUrl(ports[0]), credential);
         await client.agent.generate("passphrase");
         const node = { name, dataPath, ports, process, client };
         nodes.push(node);
         return node;
     }
 
-    async function refused(call: Promise<unknown>): Promise<string> {
-        try {
-            await call;
-        } catch (e) {
-            return e instanceof Error ? e.message : String(e);
-        }
-        throw new Error("the call was not refused");
-    }
-
-    const note = (n: number) => ({ source: "ad4m://self", predicate: "test://note", target: `literal://string:note-${n}` });
+    const note = (n: number) => new Link({ source: "ad4m://self", predicate: "test://note", target: `literal://string:note-${n}` });
+    const notes = () => bot.perspective.queryLinks(space, new LinkQuery({ predicate: "test://note" }));
 
     before(async () => {
         if (!fs.existsSync(TEST_DIR)) throw Error("run prepare-test-local before the identity suite");
@@ -1321,22 +1331,21 @@ describe("Identity: a bot acts for its owner in the spaces of its grant, gives i
         const [storePort] = await getFreePorts(1);
         registerPorts([storePort]);
         store = await IdentityStore.start(path.join(TEST_DIR, "identity-store-bots"), storePort);
-        home = await start("bots-home");
+        const home = await start("bots-home");
         holder = new Holder();
         await holder.send({ cmd: "connect", url: baseUrl(home.ports[0]), token: "" });
         ({ did } = await holder.send({ cmd: "create" }));
-        // The bots' executor is a desktop with the custody channel: one person, no multi-user mode.
-        desk = await start("bots-desktop", {
-            credential: CREDENTIAL,
-            env: { AD4M_CUSTODY_CHANNEL: "true" },
-            custodyCredential: CUSTODY,
-        });
+        desk = await start("bots-desk", CREDENTIAL);
+        await desk.client.runtime.setMultiUserEnabled(true);
+        await desk.client.agent.createUser("gardener@example.org", "password");
+        bot = new Ad4mClient(baseUrl(desk.ports[0]), await desk.client.agent.loginUser("gardener@example.org", "password"));
     });
 
     after(async () => {
         bot?.close();
         await holder?.stop();
         for (const node of nodes) {
+            node.client.close();
             if (node.process) await quitExecutor(node.process, node.ports[0]);
             deregisterPorts(node.ports);
         }
@@ -1344,112 +1353,51 @@ describe("Identity: a bot acts for its owner in the spaces of its grant, gives i
         if (store) deregisterPorts([store.port]);
     });
 
-    it("makes a bot agent on a desktop with the custody channel, and the owner's log lists its key with the bot mark", async () => {
-        // A person stays the desktop's only person.
-        const person = await desk.client.agent.createUser("person@example.org", "password");
-        expect(person.success).to.be.false;
-
-        const expires = Math.floor(Date.now() / 1000) + 3600;
-        const opened = await holder.send({ cmd: "openBot", did, store: store.url, can: ["read", "write", "join"], expires });
-        const created = await desk.client.bot.createAgent(opened.offerString, "Gardener");
-        botDid = created.did;
-        expect(created.did).to.equal(`did:key:${created.key}`);
-        expect(created.owner).to.equal(did);
-        expect(created.offerId).to.equal(opened.offerId);
-        expect(created.token).to.be.a("string").and.not.empty;
-
+    it("joins a managed agent by a bot offer: its links count for the owner, marked byBot, and it does not speak as the owner", async () => {
+        const opened = await holder.send({ cmd: "open", did, store: store.url, bot: true });
+        const claim = await bot.identity.claimOffer(opened.offerString, "Gardener");
+        expect(claim).to.include({ did, offerId: opened.offerId, kind: "bot", needsAccept: false });
         const claimed = await holder.send({ cmd: "waitClaim" });
-        expect(claimed.matchCode).to.equal(created.matchCode);
-        expect(claimed.deviceKey).to.equal(created.key);
+        expect(claimed.matchCode).to.equal(claim.matchCode);
         expect(claimed.hint).to.equal("Gardener");
-        expect(claimed.canKeepMaster).to.be.false;
         const confirmed = await holder.send({ cmd: "confirm" });
         expect(confirmed.keyId).to.equal("d2");
+        await pollUntil(
+            async () => (await bot.identity.joinStatus(opened.offerId)).state === "spent",
+            { timeoutMs: 60_000, intervalMs: 100, label: "the bot's claim is spent" },
+        );
 
-        const view = await desk.client.bot.grant(botDid);
-        expect(view).to.include({ did: botDid, name: "Gardener", owner: did });
-        expect(view.grant).to.include({ state: "active", version: 1 });
-        expect(view.grant.spaces).to.deep.equal([]);
-        expect(view.key).to.deep.equal({ keyId: "d2", verdict: "valid", can: ["read", "write", "join"], expires });
-        expect((await desk.client.bot.list()).map((b) => b.did)).to.deep.equal([botDid]);
+        const status = await bot.agent.status();
+        expect(status.identity).to.not.exist;
 
-        bot = new Ad4mClient(baseUrl(desk.ports[0]), created.token);
-        // Its own session answers before any grant.
-        expect((await bot.agent.status()).did).to.equal(botDid);
+        space = (await bot.perspective.add("garden")).uuid;
+        await bot.perspective.addLink(space, note(1));
+        const [link] = await notes();
+        expect(link.author).to.equal(status.did);
+        expect(link.person).to.equal(did);
+        expect(link.byBot).to.equal(true);
+        expect(link.verdict).to.deep.equal({ kind: "valid" });
     });
 
-    it("grants two of three spaces: the bot joins and writes there with its reasons, and the third answers bot-grant", async () => {
-        for (const n of [1, 2, 3]) {
-            const perspective = await desk.client.perspective.add(`bots space ${n}`);
-            const language = await desk.client.languages.applyTemplateAndPublish(
-                DIFF_SYNC(), JSON.stringify({ uid: uuidv4(), name: `bots space ${n}` }),
-            );
-            const url = await desk.client.neighbourhood.publishFromPerspective(perspective.uuid, language.address, new Perspective());
-            spaces.push({ uuid: perspective.uuid, url });
-        }
-        const granted = await desk.client.bot.setGrant(botDid, {
-            spaces: [spaces[0].url, spaces[1].url], can: ["read", "write", "join"], state: "active", version: 1,
-        });
-        expect(granted.grant).to.include({ state: "active", version: 2 });
-
-        // A write and a join give a reason.
-        expect(await refused(bot.neighbourhood.joinFromUrl(spaces[0].url))).to.contain("reason-required");
-        bot.setReason("tend the garden board");
-        const joined = await bot.neighbourhood.joinFromUrl(spaces[0].url);
-        botSpace = joined.uuid;
-        await bot.neighbourhood.joinFromUrl(spaces[1].url);
-        await bot.perspective.addLink(botSpace, note(1));
-        bot.setReason("log the first sowing");
-        await bot.perspective.addLink(botSpace, note(2));
-        const links = await bot.perspective.queryLinks(botSpace, { predicate: "test://note" } as any);
-        expect(links.map((l: any) => l.data.target).sort()).to.deep.equal(["literal://string:note-1", "literal://string:note-2"]);
-
-        const third = await refused(bot.neighbourhood.joinFromUrl(spaces[2].url));
-        expect(third).to.contain("bot-grant");
-        // The owner's work outside any space is no bot's either.
-        expect(await refused(bot.perspective.add("bot's own"))).to.contain("bot-grant");
-    });
-
-    it("pauses the bot: its calls in its spaces answer bot-paused, then work again on resume", async () => {
-        await desk.client.bot.pause(botDid);
-        expect(await refused(bot.perspective.addLink(botSpace, note(3)))).to.contain("bot-paused");
-        expect(await refused(bot.perspective.queryLinks(botSpace, {} as any))).to.contain("bot-paused");
-        const resumed = await desk.client.bot.resume(botDid);
-        expect(resumed.grant).to.include({ state: "active", version: 4 });
-        await bot.perspective.addLink(botSpace, note(3));
-    });
-
-    it("narrows the grant to reading: a write answers not-in-can and a read still answers", async () => {
-        const view = await desk.client.bot.grant(botDid);
-        await desk.client.bot.setGrant(botDid, { ...view.grant, can: ["read"] });
-        expect(await refused(bot.perspective.addLink(botSpace, note(4)))).to.contain("not-in-can");
-        const links = await bot.perspective.queryLinks(botSpace, { predicate: "test://note" } as any);
-        expect(links).to.have.length(3);
-    });
-
-    it("revokes the bot: its calls are refused, its grant stays revoked, and its log keeps every entry", async () => {
-        const revoked = await desk.client.bot.revoke(botDid);
-        expect(revoked.grant.state).to.equal("revoked");
-        const after = await refused(bot.perspective.queryLinks(botSpace, {} as any));
-        expect(after).to.match(/bot-revoked|revoked|Unauthorized/);
-        // A revoked grant is for good.
-        const again = await refused(desk.client.bot.resume(botDid));
-        expect(again).to.contain("bot-revoked");
-
-        const log = await desk.client.bot.log(botDid);
-        const allowed = log.filter((e) => e.outcome === "allowed");
-        expect(allowed.map((e) => [e.method, e.reason])).to.deep.include.members([
-            ["neighbourhood.join", "tend the garden board"],
-            ["perspective.addLink", "log the first sowing"],
-            ["perspective.addLink", "tend the garden board"],
-        ]);
-        expect(allowed.every((e) => e.action === "write" || e.action === "join")).to.be.true;
-        const outcomes = log.map((e) => e.outcome);
-        for (const code of ["reason-required", "bot-grant", "bot-paused", "not-in-can"]) {
-            expect(outcomes, code).to.include(code);
-        }
-        // Newest first.
-        expect(log.map((e) => e.at)).to.deep.equal([...log.map((e) => e.at)].sort((x, y) => y - x));
-        expect((await desk.client.bot.log(botDid, { limit: 2 }))).to.have.length(2);
+    it("revokes the bot as any device: the executor takes the key out of use, and the earlier link still counts", async () => {
+        await holder.send({ cmd: "revoke", did, keyIds: ["d2"] });
+        // The bot's executor learns of the revocation when it reads the log again.
+        await desk.client.identity.log(did, undefined, true);
+        let written = 1;
+        await pollUntil(
+            async () => {
+                try {
+                    await bot.perspective.addLink(space, note(++written));
+                    return false;
+                } catch {
+                    return true;
+                }
+            },
+            { timeoutMs: 60_000, intervalMs: 100, label: "the revoked bot can no longer write" },
+        );
+        const [first] = await desk.client.perspective.queryLinks(space, new LinkQuery({ target: note(1).target }));
+        expect(first.person).to.equal(did);
+        expect(first.byBot).to.equal(true);
+        expect(first.verdict).to.deep.equal({ kind: "valid" });
     });
 });

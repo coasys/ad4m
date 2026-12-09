@@ -14,6 +14,8 @@ assert.equal(identity.EncKey.fromSecret(enc.secret()).multikey(), enc.multikey()
 const sign = identity.ed25519Multikey(new Uint8Array(32).fill(9));
 const text = identity.deviceString(sign, enc.multikey(), identity.newR(), 1_700_000_300, undefined, "https://store.example");
 assert.ok(text.startsWith("coasys:device:1:"));
-assert.equal(identity.matchCode("scid", "offer", sign), identity.matchCode("scid", "offer", sign));
+const r = identity.newR();
+assert.equal(identity.matchCode("scid", "offer", sign, r), identity.matchCode("scid", "offer", sign, r));
+assert.notEqual(identity.matchCode("scid", "offer", sign, r), identity.matchCode("scid", "offer", sign, identity.newR()));
 assert.throws(() => identity.deviceString("nope", enc.multikey(), identity.newR(), 1, undefined, "x"));
 console.log("identity-wasm: ok");

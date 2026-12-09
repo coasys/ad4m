@@ -215,12 +215,14 @@ export class AgentClient {
   }
 
   /**
-   * Keeps the agent an own profile write returned: its profile entry and the own entry, unless
-   * an event or an invalidation changed the own entry since the write went out (`since` is its
-   * version then): what came is newer than the reply, which the executor may have computed earlier.
+   * Keeps the agent an own profile write returned: its profile entry and the own entry. When an
+   * event or an invalidation changed the own entry since the write went out (`since` is its
+   * version then), nothing orders the two: the event may be newer than the reply, or a late one
+   * of an earlier write. The own entry is then invalidated, so the next read asks the executor.
    */
   #cacheAgent(agent: Agent | null, since: number): void {
-    if (!agent?.did || this.#meEntry().version !== since) return;
+    if (!agent?.did) return;
+    if (this.#meEntry().version !== since) return this.#meEntry().invalidate();
     this.#agents().set(agent.did, agent);
     pushAgent(this.#meEntry(), agent);
   }

@@ -8,8 +8,6 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Action** (`AD4MAction`, `Command`): A JSON list of commands that a subject class stores for its constructor, its destructor, or the setter, adder or remover of a property. Example: "The constructor action of the class writes one `ad4m://type` link." [Subject classes](perspectives/social-dna/subject-classes.md)
 
-**Activity log** (`bots/log.rs`, `bot.log`, `BotActivity`): The executor's record of the writes, joins and refused calls of a bot, with the reason and the outcome of each. Example: "The person reads the bot's activity log." [Bot activity log](agents/identity/person-identity/bots/activity-log.md)
-
 **ad4m:host** (`rust-executor/src/js_core/host.js`): The ES module that every language imports to call the executor: agent, Holochain, HTTP, hash, context, emit and storage functions. Example: "The language reads its agent DID through `ad4m:host`." [Language isolates](languages/runtime/isolates.md)
 
 **Admin credential** (`Ad4mConfig.admin_credential`, `is_admin_credential_token_on`, `insecure_no_admin_credential`): The static secret token that makes a caller the operator. `run` does not start the executor without one, unless the config sets `insecure_no_admin_credential`. Example: "The launcher holds the admin credential." [Operator and main agent](agents/access/operator-and-main-agent.md)
@@ -52,17 +50,15 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Bootstrap seed** (`BootstrapSeed`, `mainnet_seed.json`): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
-**Bot** (`rust-executor/src/bots/`, `bot.createAgent`): A managed agent that acts for a person under a bot grant, with a device key that the person's key log lists with the bot mark. Example: "The bot writes a link, and the link's `person` is the person that the bot acts for." [Bots](agents/identity/person-identity/bots/README.md)
-
-**Bot grant** (`BotGrantRow`, `bot.setGrant`): The limit that the hosting executor keeps on a bot: its spaces, actions, expiry and state. It is not the grant behind a token. Example: "The person pauses the bot grant." [Bot grant](agents/identity/person-identity/bots/grant.md)
-
-**Bot mark** (`KeyLife::Bot`, `BotScope`): The mark on a device key in a key log that makes it the key of a bot, with the actions that the key may take and until when. A key with the bot mark does not speak for the person. Example: "The `add` lists the key with the bot mark." [Bots](agents/identity/person-identity/bots/README.md)
+**Brake** (`identity-store/src/brake.rs`): The identity store's limit on new key logs that carry no vouching note: a proof of work, a token bucket per sender address and one for the whole store. Example: "The brake refuses a fourth new log from one address in a day." [Log admission](agents/identity/person-identity/log-admission.md)
 
 **Broadcast** (`PerspectiveInstance::send_broadcast`, `neighbourhood.sendBroadcast`): A signed payload that the link language sends to all agents of a neighbourhood and does not store. Example: "A device sends a `beat` as a broadcast every 20 s." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
 
 **Call** (SDK `Session` in `core/src/neighbourhood/Session.ts`, `createSession`, `SessionTopology`): An audio and video connection among members of a neighbourhood. Media goes directly between the participants (mesh) or through the executor's SFU. In RPC pages, "method call" names a request to an RPC method. Example: "Three members join the call through the SFU." [Neighbourhood calls](perspectives/neighbourhoods/calls.md)
 
 **Call policy** (`CallPolicy`, `SfuConfig`, link predicate `ad4m://sfu_config`): A link by the neighbourhood creator that sets the neighbourhood's call mode and mesh size. The call modes are `mesh`, `designated`, `gateway` and `cascaded`. Example: "The call policy sets the call mode `designated`." [SFU](agents/executor/services/sfu.md)
+
+**Bot** (`KeyLife::Bot`, `byBot`): A device key that a person's key log lists with the **bot mark**, and the agent that signs with it. It does not speak for the person. Example: "The bot writes a link, and the link has `person` and `byBot`." [Bots](agents/identity/person-identity/bots.md)
 
 **Capability** (`Capability { with: Resource, can }` in `agent/capabilities/types.rs`): A domain, a list of pointers and a list of verbs that together name one kind of action a caller may take. For languages, see Language capability. Example: "The capability `perspective` `QUERY` on `*` lets a caller query any perspective that it owns." [Capabilities](agents/access/capabilities.md)
 
@@ -72,7 +68,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
 
-**Custody epoch** (`Vault::custody_epoch`): A value in the vault that changes each time the vault stores, promotes or forgets the kept master key of an identity. A flow compares it to learn whether the kept key changed during its work. Example: "The removal forgets the key only at the custody epoch that it read." [Copies](agents/identity/person-identity/master-key/copies.md)
+**Custody epoch** (`Vault::custody_epoch`): A value in the vault that changes each time the vault stores, promotes or forgets the kept master key of an identity, and each time a removal reserves it. A flow compares it to learn whether the kept key changed, or its removal began, during its work. Example: "The removal forgets the key only at the custody epoch that it read." [Master key](agents/identity/person-identity/master-key/README.md)
 
 **Custody note** (`CustodyNote`, `Vault::custody_note`, `swap_custody_note`): What the vault keeps for one device key of a person identity about the master key mark that the private record owes: a stack of intents, receipts and releases. Example: "The next refresh reads the custody note and writes the mark." [Copies](agents/identity/person-identity/master-key/copies.md)
 
@@ -116,6 +112,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Holder** (`ad4m-identity-client`): An app that keeps the master key of a person identity and signs with it. Example: "The holder compares the match code and adds the device key." [Person identity](agents/identity/person-identity/README.md)
 
+**Holder fact** (`HolderFact`, `identity.signHolderFact`): A device's own signed word, in its entry of the private record, on whether it keeps the master key of the person identity, and in which vault, with a counter that rises with each new one. A claim to keep a master also carries that master's signature, made once and carried unchanged by later writes. Example: "The rotation sends the new key only where the holder fact says the device kept one." [Private record](agents/identity/person-identity/store-data/private-record.md)
+
 **Holder mark** (`hold_mark`): The write of a device's `holdsMaster` in the private record from what its vault and custody note say. Example: "The holder mark names the vault id of the copy." [Copies](agents/identity/person-identity/master-key/copies.md)
 
 **Holochain service** (`HolochainService`, `HolochainServiceInterface`): The executor service that runs the embedded Holochain conductor behind one actor channel. Example: "Languages call Holochain through the Holochain service." [Holochain service](agents/executor/services/holochain.md)
@@ -140,7 +138,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Language** (`rust-executor/src/languages/`): A JavaScript bundle that runs in its own language isolate. Each language capability it exports adds one job: create and get expressions, commit, sync, render and query links, list peers, or carry telepresence. Example: "The language exports `expressionGet`, so it is an expression language." [Languages](languages/README.md)
 
-**Language address** (`calculate_language_hash`, op `hash`): The ID of a language: `Qm` followed by the base58btc string of a CIDv1, with codec `0x00`, over the SHA-256 of the bundle text. Example: "Installing checks that the bundle hashes to the language address." [Language addresses](languages/expressions/addresses.md)
+**Language address** (`content_hash`, op `hash`): The ID of a language: a CIDv1 (raw codec `0x55`) over the SHA-256 of the bundle text, base32-lower, so it starts with `bafk`. Languages published before the switch keep their legacy `Qmz…` address (`ad4m-legacy-hash-v0`). Example: "Installing checks that the bundle hashes to the language address." [Language addresses](languages/expressions/addresses.md)
 
 **Language capability** (`Capability` in `languages/capability.rs`): One function group that a language exports. The executor detects it once at load, and the presence of the export is the capability. Example: "The language has the capability `PerspectiveCommit`, so the executor can commit to it." [Language interface](languages/runtime/interface.md)
 
@@ -160,7 +158,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Link language sync status** (`emitSyncStateChange`): The state that a link language reports about its own sync with its peers. The executor uses it to set the perspective state. Example: "p-diff-sync reports `LinkLanguageInstalledButNotSynced` when peer revisions differ." [Link languages](languages/link-languages/README.md)
 
-**Link server** (`link-server/`): A self-hosted Node.js server that stores the links of link-server rooms for the server link language. Example: "The link server stores the links of 12 link-server rooms." [Link server](languages/link-languages/link-server.md)
+**Link server** (`link-server/`): A self-hosted Node.js server that stores the links of link-server rooms for the server link language, as sealed batches. Example: "The link server stores the links of 12 link-server rooms." [Link server](languages/link-languages/link-server.md)
 
 **Link verdict** (`LinkVerdict`, `proof.valid`, `ad4m://ontology/linkVerdict`): Whether a link counts: `valid`, `invalid`, `cantCheck` or `flagged`, as the executor derives it from the signature and the signer's key log. Example: "A vote counts only when its link verdict is `valid`." [Link verdicts](perspectives/links/verdicts.md)
 
@@ -170,7 +168,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Link status** (`LinkStatus`): The status of a link: `Shared` when it is committed to the neighbourhood, `Local` when it stays on this executor. Example: "A link with the link status `Local` never leaves this executor." [Local and shared links](perspectives/links/local-and-shared.md)
 
-**Literal expression** (`Literal`, `literal_encode`, `literal_decode`): A value that its URL holds in full: `literal:string:`, `literal:number:`, `literal:boolean:` or `literal:json:`. Example: "The link's target is the literal expression `literal:string:hello`." [Literal expressions](languages/expressions/literals.md)
+**Literal expression** (`Literal` in `ad4m-literal`, `literal_encode`, `literal_decode`): A value that its URL holds in full: `literal:string:`, `literal:number:`, `literal:boolean:` or `literal:json:`. Example: "The link's target is the literal expression `literal:string:hello`." [Literal expressions](languages/expressions/literals.md)
 
 **Live query** (`SubscribedQuery`, `perspective.subscribe`, SDK `LiveQuery`): A SPARQL query or model query that the executor runs again after relevant writes. The executor sends each change of the result only to the RPC connection that opened the query. Identifiers and event names keep the word "subscription"; prose says "live query". Example: "The app opens a live query and gets each change of the result." [Live queries](perspectives/querying/live-queries.md)
 
@@ -188,7 +186,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Main key** (wallet key `main`, `KEY_NAME_MAIN`): The wallet key of the main agent, which the operator's passphrase unlocks. It is not the master key of an identity in `ad4m-identity-client`, which is a different key that never reaches an executor. Example: "`agent.generate` writes the main key to the wallet." [Wallet and keys](agents/identity/wallet-and-keys.md)
 
-**Managed agent** (`AgentContext::Managed { did }`): An agent other than the main agent that the executor hosts for a user account: the account of a user in multi-user mode, or of a bot. Identifiers and RPC text keep "managed user". Example: "Each signed-up user gets a managed agent." [Managed agents](agents/executor/managed-agents.md) — not: hosted agent
+**Managed agent** (`AgentContext::Managed { did }`): An agent other than the main agent that the executor hosts for a user account in multi-user mode. Identifiers and RPC text keep "managed user". Example: "Each signed-up user gets a managed agent." [Managed agents](agents/executor/managed-agents.md) — not: hosted agent
 
 **Master key** (`words::master_key`, `masterIndex`): The key that signs the key log of a person identity. The 12 words derive each master key by its index, and the log names the current one. Example: "A rotation makes the next master key current." [Master key](agents/identity/person-identity/master-key/README.md) — not: main key
 
@@ -238,7 +236,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Publishing (a neighbourhood)** (`neighbourhood.publish`, `neighbourhood_publish_from_perspective_with_context`): Storing a neighbourhood expression for a perspective and recording its URL on that perspective. The perspective is then a neighbourhood. Example: "`neighbourhood.publish` turns Alice's perspective into a neighbourhood." [Publishing and joining](perspectives/neighbourhoods/publishing-and-joining.md)
 
-**Record receipt** (`RecordReceipt`): The identity store's signed statement that it accepted one version of a private record at a seq of the key log. Example: "The reader checks the record receipt before it opens the record." [Private record](agents/identity/person-identity/store-data/private-record.md)
+**Record receipt** (`RecordReceipt`): The identity store's signed statement that it accepted one version of a private record at a seq of the key log (with the hash of the event there) and at a store time. Example: "The reader checks the record receipt before it opens the record." [Private record](agents/identity/person-identity/store-data/private-record.md)
 
 **Recovery key** (`words::recovery_secret`, `RecoveryAttestation`): The X25519 key that derives from the 12 words and opens a private record that is sealed to it. It counts only with an attestation by the current master key. Example: "The restoring app opens the private record with the recovery key." [Private record](agents/identity/person-identity/store-data/private-record.md)
 
@@ -292,16 +290,20 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **TypeScript SDK** (`@coasys/ad4m`, `core/`, `Ad4mClient`, `ApiClient`): The TypeScript client of the RPC API, with the shared types and the model class decorators. Example: "The app uses `Ad4mClient` from the TypeScript SDK." [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
 
-**User account** (`users` table, `user_management.rs`): The account record of a managed agent: email, DID and password hash. Example: "A user account holds the email and the password hash." [Managed agents](agents/executor/managed-agents.md)
+**User account** (`users` table, `user_management.rs`): The login of a managed agent: email, DID and password hash. Example: "A user account holds the email and the password hash." [Managed agents](agents/executor/managed-agents.md)
 
 **User cell** (`UserCells`, `user_app_id`, app id `<app id>@<did>`): A managed agent's own copy of a language's Holochain app, installed from the main app's payload under the agent's own key for that language on its first call. It has the main cell's DNA hash, so it joins the same network, and it writes and signs as the managed agent. System languages have no user cells. Example: "The user's zome call goes to its user cell, not to the main agent's cell." [Holochain service](agents/executor/services/holochain.md)
 
 **User token** (`generate_user_jwt`): A JWT that the executor issues at a password or email-code login, with the DID of a managed agent as its `sub`. Its grant holds the default user capabilities. Example: "`user.login` returns the user token." [Managed agents](agents/executor/managed-agents.md) — not: user JWT, login JWT
 
-**Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends and the highest private record version that it read. For each person identity it keeps at most one kept key and one staged key, a vault id and custody notes. Example: "The device stores the master key in its vault." [Master key](agents/identity/person-identity/master-key/README.md)
+**Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends, the highest private record marks that it accepted from a read or a write, the seq and event hash of the highest log head at which it used a master key and a master-signed event that no log showed yet, with whether its publish was refused. For each person identity it keeps at most one kept key and one staged key, a vault id and custody notes. Example: "The device stores the master key in its vault." [Master key](agents/identity/person-identity/master-key/README.md)
 
 **Vault id** (`VaultId`, `Vault::vault_id`): The random value that names one physical vault for one person identity. A private record entry that holds the master key names it, so copies are counted by vault. Example: "Two apps on one vault have the same vault id." [Copies](agents/identity/person-identity/master-key/copies.md)
 
 **ViaStore** (`ad4m-identity-client/src/store.rs`): The part of the client library that answers the `identity.*` calls from the identity store, for a device without an executor. Example: "The phone runs the take flow through ViaStore." [ViaStore](agents/identity/person-identity/client-flows/via-store.md)
 
+**Vouching note** (`VouchNote`, `identity.attachNote`): The note that the platform's vouching service redeemed for a key log, kept beside the log in the identity store. A log with one skips the brake. Example: "The store serves the vouching note with the log's last page." [Log admission](agents/identity/person-identity/log-admission.md)
+
 **Wallet** (`WalletBackend`, `LocalWallet`, `SharedWallet`): The executor's store of all its Ed25519 keys, by name, which the operator's passphrase locks. The keystore is its encrypted form in a file. Example: "The wallet holds the main key and the key of each managed agent." [Wallet and keys](agents/identity/wallet-and-keys.md)
+
+**Web executor** (`lib_wasm.rs`, `web-executor/`, `target_arch = "wasm32"`): The wasm32 build of the executor crate, with in-process JS entry points. On that target `lib.rs` includes `lib_wasm.rs`. It compiles the agent, the perspectives, the database and the wallet from their native source, and stubs the modules that do not build for wasm32. The database, the link stores and the agent file stay in memory. `boot` opens an operator session with an empty token on a loopback listener. Example: "The web executor spawns tasks on the JS event loop." [Web executor](agents/executor/web/README.md)

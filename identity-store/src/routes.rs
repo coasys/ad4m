@@ -22,7 +22,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::brake::Sender;
 use crate::db::{from_sql, to_sql};
 use crate::error::ApiError;
-use crate::inbox::{joined_address, pre_text, PRE_INBOX_HEADER};
+use crate::inbox::{joined_address, PRE_INBOX_HEADER};
 use crate::offers::ClaimAnswer;
 use crate::request::{Incoming, Signer, REQUEST_HEADER};
 use crate::{Store, Topic, MAX_WAIT_S};
@@ -43,14 +43,21 @@ type Answer = Result<Response, ApiError>;
 
 /// The store's routes on `store`.
 pub fn router(store: Arc<Store>) -> Router {
-    let origins: Vec<HeaderValue> = store
-        .settings
-        .cors_origins
-        .iter()
-        .filter_map(|o| HeaderValue::from_str(o).ok())
-        .collect();
+    // `*` allows any origin: an agent language in a browser (the web executor) writes from
+    // whatever page hosts it. No route reads a cookie, so the origin grants nothing.
+    let origins = &store.settings.cors_origins;
+    let allow_origin = if origins.iter().any(|o| o == "*") {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::list(
+            origins
+                .iter()
+                .filter_map(|o| HeaderValue::from_str(o).ok())
+                .collect::<Vec<_>>(),
+        )
+    };
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::list(origins))
+        .allow_origin(allow_origin)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
         .allow_headers([
             header::CONTENT_TYPE,
@@ -345,13 +352,7 @@ async fn cancel_offer(
     uri: Uri,
     headers: HeaderMap,
 ) -> Answer {
-    let did = ad4m_identity_core::did_of(&scid);
-    store.verify_request(
-        &incoming(&headers, &method, &uri, &[]),
-        Some(&did),
-        Signer::Master,
-    )?;
-    store.cancel_offer(&scid, &offer_id)?;
+    store.cancel_offer(&scid, &offer_id, &incoming(&headers, &method, &uri, &[]))?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -457,8 +458,9 @@ async fn inbox_list_pre(
 ) -> Answer {
     let wait = wait_of(&q)?;
     let after = number(&q, "after")?.unwrap_or(0);
-    store.check_pre_reader(&address, pre_header(&headers), method.as_str(), uri.path())?;
-    messages(&store, &pre_text(&address), after, wait).await
+    let text =
+        store.check_pre_reader(&address, pre_header(&headers), method.as_str(), uri.path())?;
+    messages(&store, &text, after, wait).await
 }
 
 async fn inbox_list_joined(

@@ -286,15 +286,14 @@ jobs:
         asset_content_type: application/octet-stream
 
     # The headless executor that servers run is this asset, not a build of their own. It starts
-    # here (`storage new-secret` prints 64 hex characters and touches no data), and its SHA-256
-    # goes beside it under the asset's name, so a download checks with `sha256sum -c`.
+    # here (`--version` needs no data folder), and its SHA-256 goes beside it under the asset's
+    # name, so a download checks with `sha256sum -c`.
     - name: Check the headless executor and write its SHA-256
       env:
         ASSET: ad4m-cli-executor-linux-${{ steps.extract_version.outputs.version }}-x64
       run: |
         bin=target/release/ad4m-executor
-        first_line="$("$bin" storage new-secret | sed -n 1p)"
-        printf '%s' "$first_line" | grep -Eq '^[0-9a-f]{64}$' || { echo "$bin storage new-secret failed"; exit 1; }
+        "$bin" --version
         bash scripts/release-checksum.sh "$bin" "$ASSET" > "target/release/$ASSET.sha256"
         cat "target/release/$ASSET.sha256"
 
@@ -496,17 +495,15 @@ jobs:
         asset_name: ad4m-cli-client-macos-${{ steps.extract_version.outputs.version }}-aarch64
         asset_content_type: application/octet-stream
 
-    # Apple silicon only (no macOS Intel build). The binary starts here and links no OpenSSL
-    # from the system: SQLCipher's crypto is the vendored OpenSSL, built into the binary.
+    # Apple silicon only (no macOS Intel build). The binary is arm64 and starts here; its
+    # SHA-256 goes beside it under the asset's name.
     - name: Check the headless executor and write its SHA-256
       env:
         ASSET: ad4m-cli-executor-macos-${{ steps.extract_version.outputs.version }}-aarch64
       run: |
         bin=target/release/ad4m-executor
         [ "$(lipo -archs "$bin")" = arm64 ] || { echo "$bin is $(lipo -archs "$bin"), not arm64"; exit 1; }
-        if otool -L "$bin" | grep -Ei 'libssl|libcrypto'; then echo "$bin links a system OpenSSL"; exit 1; fi
-        first_line="$("$bin" storage new-secret | sed -n 1p)"
-        printf '%s' "$first_line" | grep -Eq '^[0-9a-f]{64}$' || { echo "$bin storage new-secret failed"; exit 1; }
+        "$bin" --version
         bash scripts/release-checksum.sh "$bin" "$ASSET" > "target/release/$ASSET.sha256"
         cat "target/release/$ASSET.sha256"
 
@@ -833,6 +830,17 @@ jobs:
 
       - run: pnpm install --no-frozen-lockfile
       - run: cargo login ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Publish ad4m-literal crate (ad4m-client depends on it)
+        working-directory: ad4m-literal
+        run: |
+          set +e
+          OUTPUT=$(cargo publish --allow-dirty 2>&1)
+          EXIT=$?
+          set -e
+          echo "$OUTPUT"
+          if [ $EXIT -ne 0 ]; then
+            echo "$OUTPUT" | grep -q "already exists" && echo "Already published — OK" || exit $EXIT
+          fi
       - name: Publish ad4m-client crate
         working-directory: rust-client
         run: |

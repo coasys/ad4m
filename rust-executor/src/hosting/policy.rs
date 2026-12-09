@@ -1,117 +1,17 @@
 //! The host's settings (AR-05 4.3): who may join, the cap, the label, and the fields the
 //! config file fixes. Kept as one JSON row `host_policy` of the `settings` table.
 
-use serde::{Deserialize, Serialize};
-use ts_rs::TS;
-
 use crate::db_backend::db_backend;
 
 use super::HostRefusal;
 
+pub use super::types::{
+    HostConfigSection, HostDisplay, HostPolicy, HostPolicyPatch, HostPolicyView, PinnedField,
+    SignupPolicy,
+};
+
 /// The `settings` row that holds the policy.
 const POLICY_KEY: &str = "host_policy";
-
-/// Who may join through `host.join`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum SignupPolicy {
-    Anyone,
-    ByInvite,
-    /// A new executor's value, until its operator chooses.
-    NoOne,
-}
-
-/// A field the config file fixes, so `host.setPolicy` refuses it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum PinnedField {
-    Signup,
-}
-
-/// What the chrome shows of the host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub struct HostDisplay {
-    pub name: String,
-    /// A label only: the hosting index decides which hosts are run by Coasys.
-    pub run_by_coasys: bool,
-}
-
-impl Default for HostDisplay {
-    fn default() -> Self {
-        HostDisplay {
-            name: "This executor".into(),
-            run_by_coasys: false,
-        }
-    }
-}
-
-/// The host's settings. The config file's `host` section has this shape.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-#[ts(export)]
-pub struct HostPolicy {
-    pub signup: SignupPolicy,
-    /// The cap on `Active` plus `Pending` tenants; `None` for none.
-    pub max_tenants: Option<u32>,
-    pub display: HostDisplay,
-    pub pinned: Vec<PinnedField>,
-}
-
-impl Default for HostPolicy {
-    fn default() -> Self {
-        HostPolicy {
-            signup: SignupPolicy::NoOne,
-            max_tenants: None,
-            display: HostDisplay::default(),
-            pinned: Vec::new(),
-        }
-    }
-}
-
-/// The `host` section of the config file: every field optional, as the file sets some.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct HostConfigSection {
-    pub signup: Option<SignupPolicy>,
-    pub max_tenants: Option<u32>,
-    pub display: Option<HostDisplay>,
-    pub pinned: Option<Vec<PinnedField>>,
-    /// Withdrawn fields (no allowlist, no per-tenant limits): read so a file that carries
-    /// them loads, and logged once at start.
-    #[serde(default)]
-    pub language_policy: Option<serde_json::Value>,
-    #[serde(default)]
-    pub default_limits: Option<serde_json::Value>,
-}
-
-/// `host.policy` and `host.setPolicy`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct HostPolicyView {
-    pub signup: SignupPolicy,
-    pub max_tenants: Option<u32>,
-    pub display: HostDisplay,
-    pub pinned: Vec<PinnedField>,
-    /// True while no policy was ever saved: the operator has not chosen (the notice
-    /// "No one - choose who may join this device").
-    pub choice_needed: bool,
-}
-
-/// What `host.setPolicy` changes. A field left out stays.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct HostPolicyPatch {
-    pub signup: Option<SignupPolicy>,
-    /// The cap; 0 takes the cap away.
-    pub max_tenants: Option<u32>,
-    pub display_name: Option<String>,
-}
 
 /// The policy row, `None` before the operator or the config file chose.
 fn stored() -> Result<Option<HostPolicy>, HostRefusal> {

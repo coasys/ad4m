@@ -23,8 +23,8 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use crate::domain::{
-    secret_signing_bytes, signing_bytes, verify_secret_signed, verify_signed, DomainError,
-    WipedJson,
+    labelled_bytes, secret_signing_bytes, signing_bytes, verify_secret_signed, verify_signed,
+    DomainError, WipedJson,
 };
 use crate::keys::{is_ed25519_multikey, X25519Secret};
 use crate::link::{
@@ -33,11 +33,18 @@ use crate::link::{
 use crate::seal;
 use crate::{KelChain, KeyId};
 
-/// The signing domain of inbox payloads and of a pre-join read; also the `info` label of the
-/// seal (`"coasys:inbox" ‖ 0x00 ‖ address`).
+/// The signing domain of inbox payloads; also the `info` label of the seal
+/// (`"coasys:inbox" ‖ 0x00 ‖ address`).
 pub const INBOX_DOMAIN: &str = "coasys:inbox";
+/// The signing domain of a pre-join read.
+pub const INBOX_READ_DOMAIN: &str = "coasys:inbox-read";
+/// The label of a pre-join address's hash.
+pub const INBOX_ADDRESS_LABEL: &str = "coasys:inbox-address";
 /// A joined message waits up to 30 days.
 pub const JOINED_TTL_S: u64 = 30 * 86_400;
+/// A master key waits up to 24 hours: it is the one secret the inbox carries that does not
+/// expire by itself.
+pub const MASTER_TTL_S: u64 = 86_400;
 /// The longest sealed text (base64url) the store keeps.
 pub const MAX_SEALED_BYTES: usize = 8 * 1024;
 /// Pre-join messages per writing identity at one address, and per offer over every address.
@@ -88,12 +95,16 @@ pub enum InboxError {
     Recipient,
     #[error("the signer is not a master key of the identity at a position the log holds")]
     Signer,
+    #[error("the message is signed at seq {0}, past this log's head: read the log first")]
+    Behind(u64),
     #[error("the signature does not verify")]
     Signature,
     #[error("the offer ticket does not hold: {0}")]
     Ticket(LinkError),
     #[error("the secret is not master key {0} of the log")]
     Master(u32),
+    #[error("the message is older than its kind lives")]
+    Expired,
     #[error("{0}")]
     Domain(#[from] DomainError),
 }
@@ -106,9 +117,11 @@ impl InboxError {
             InboxError::Open => "open",
             InboxError::Recipient => "recipient",
             InboxError::Signer => "signer",
+            InboxError::Behind(_) => "behind",
             InboxError::Signature => "signature",
             InboxError::Ticket(_) => "ticket",
             InboxError::Master(_) => "master",
+            InboxError::Expired => "expired",
             InboxError::Domain(_) => "domain",
         }
     }
@@ -127,7 +140,7 @@ fn is_device_r(r: &str) -> bool {
 }
 
 /// The pre-join address of a device string's `sign` and `r`:
-/// `base58btc(sha256(signing_bytes("coasys:inbox", {"sign": sign, "r": r})))`.
+/// `base58btc(sha256(JCS({"domain": "coasys:inbox-address", "r": r, "sign": sign})))`.
 pub fn pre_address(sign: &str, r: &str) -> Result<String, InboxError> {
     if !is_ed25519_multikey(sign) {
         return Err(malformed("sign is an Ed25519 multikey"));
@@ -135,13 +148,14 @@ pub fn pre_address(sign: &str, r: &str) -> Result<String, InboxError> {
     if !is_device_r(r) {
         return Err(malformed("r is 16 bytes of base58btc"));
     }
-    let bytes = signing_bytes(INBOX_DOMAIN, &json!({ "sign": sign, "r": r }))?;
+    let bytes = labelled_bytes(INBOX_ADDRESS_LABEL, &json!({ "sign": sign, "r": r }))?;
     Ok(bs58::encode(sha256(&bytes)).into_string())
 }
 
 /// What a holder sends a device it scanned: the offer to claim, the offer string's fields and
-/// the signed offer, which the device checks against the log before it claims.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// the signed offer, which the device checks against the log before it claims. `Debug` never
+/// prints the offer secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OfferTicket {
     /// The store's base URL.
@@ -151,6 +165,17 @@ pub struct OfferTicket {
     /// The offer secret, 32 bytes, base58btc.
     pub s: String,
     pub signed_offer: SignedOffer,
+}
+
+impl fmt::Debug for OfferTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OfferTicket")
+            .field("store", &self.store)
+            .field("scid", &self.scid)
+            .field("offer_id", &self.offer_id)
+            .field("signed_offer", &self.signed_offer)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OfferTicket {
@@ -181,6 +206,17 @@ pub enum InboxBody {
         /// The Ed25519 secret of that master key, 32 bytes, base58btc.
         secret: MasterSecret,
     },
+}
+
+impl InboxBody {
+    /// How long a message of this kind lives, in seconds: the `ttl` its sender writes it
+    /// with, and the oldest `sentAt` [`check_payload`] takes.
+    pub fn ttl_s(&self) -> u64 {
+        match self {
+            InboxBody::OfferTicket(_) => JOINED_TTL_S,
+            InboxBody::Master { .. } => MASTER_TTL_S,
+        }
+    }
 }
 
 /// The base58btc text of a master key's secret: wiped when dropped, a plain string on the wire,
@@ -283,15 +319,35 @@ pub fn sign_payload(
     })
 }
 
-/// The seal's `info`: `"coasys:inbox" ‖ 0x00 ‖ address`.
-pub fn seal_info(address: &InboxAddress) -> Vec<u8> {
-    seal::info(INBOX_DOMAIN, &address.text())
+/// The seal's `info`: `"coasys:inbox" ‖ 0x00 ‖ address` for a joined address, and
+/// `"coasys:inbox" ‖ 0x00 ‖ "pre:" address ‖ 0x00 ‖ r` for a pre-join address. `r` is the
+/// device string's `r`, the secret the QR code carries: the store sees the address and `sign`
+/// but never `r`, so only a holder that scanned the code seals a pre-join message that opens.
+/// `None` for a pre-join address, or `Some` for a joined one, is refused.
+pub fn seal_info(address: &InboxAddress, r: Option<&str>) -> Result<Vec<u8>, InboxError> {
+    match (address, r) {
+        (InboxAddress::Joined { .. }, None) => Ok(seal::info(INBOX_DOMAIN, &address.text())),
+        (InboxAddress::Pre(_), Some(r)) if is_device_r(r) => {
+            let mut info = seal::info(INBOX_DOMAIN, &address.text());
+            info.push(0);
+            info.extend_from_slice(r.as_bytes());
+            Ok(info)
+        }
+        (InboxAddress::Pre(_), _) => Err(malformed(
+            "a pre-join seal needs the device string's r (16 bytes of base58btc)",
+        )),
+        (InboxAddress::Joined { .. }, Some(_)) => {
+            Err(malformed("a joined seal carries no device string's r"))
+        }
+    }
 }
 
-/// Seals `payload` (its canonical JSON) to the X25519 key `to_enc` for `address`.
+/// Seals `payload` (its canonical JSON) to the X25519 key `to_enc` for `address`; `r` is the
+/// device string's `r` for a pre-join address and `None` for a joined one ([`seal_info`]).
 pub fn seal<R: CryptoRng + RngCore>(
     to_enc: &str,
     address: &InboxAddress,
+    r: Option<&str>,
     payload: &InboxPayload,
     rng: &mut R,
 ) -> Result<String, InboxError> {
@@ -300,7 +356,8 @@ pub fn seal<R: CryptoRng + RngCore>(
     let value = WipedJson::of(payload).map_err(|e| malformed(e.to_string()))?;
     let text =
         Zeroizing::new(canonical_json_exact(&value.0).map_err(|e| malformed(e.to_string()))?);
-    let sealed = seal::seal(to_enc, &seal_info(address), text.as_bytes(), rng)
+    let info = seal_info(address, r)?;
+    let sealed = seal::seal(to_enc, &info, text.as_bytes(), rng)
         .map_err(|_| malformed("the recipient is an X25519 multikey"))?;
     if sealed.len() > MAX_SEALED_BYTES {
         return Err(malformed(format!(
@@ -310,17 +367,20 @@ pub fn seal<R: CryptoRng + RngCore>(
     Ok(sealed)
 }
 
-/// Opens a message sealed for `address` with the device's X25519 `secret`. It does not check
-/// the payload: [`check_payload`] does, against the log.
+/// Opens a message sealed for `address` (and, for a pre-join address, the device string's
+/// `r`) with the device's X25519 `secret`. It does not check the payload: [`check_payload`]
+/// does, against the log. A wrong or missing `r` reads as "does not open".
 pub fn open(
     secret: &X25519Secret,
     address: &InboxAddress,
+    r: Option<&str>,
     sealed: &str,
 ) -> Result<InboxPayload, InboxError> {
     if sealed.len() > MAX_SEALED_BYTES {
         return Err(InboxError::Open);
     }
-    let bytes = seal::open(secret, &seal_info(address), sealed).map_err(|_| InboxError::Open)?;
+    let info = seal_info(address, r).map_err(|_| InboxError::Open)?;
+    let bytes = seal::open(secret, &info, sealed).map_err(|_| InboxError::Open)?;
     serde_json::from_slice(&bytes).map_err(|e| malformed(e.to_string()))
 }
 
@@ -336,11 +396,14 @@ pub enum Accept {
 }
 
 /// The device's checks after opening, against its replayed copy of the log, at `now`:
-/// `to` is `me`; `by` names a master key of the identity, valid at a position the log holds
-/// with that hash; the signature verifies. An offer ticket's signed offer verifies
-/// (`link::verify_offer`), names the ticket's offer, is signed by the same master key, is
-/// bound to `me`, and its commit is the ticket's `s`. A `Master` secret must be
-/// `masters[index]` of the log; `index` must be the current master, or the answer is `Stale`.
+/// `to` is `me`; `sentAt` is at most [`InboxBody::ttl_s`] before `now`; `by` names a master
+/// key of the identity, valid at a position the log holds with that hash; the signature
+/// verifies. A position past the log's head is `Behind`: the log copy is old, not the message
+/// wrong, so a consumer keeps the message and checks it again with a newer log. An offer
+/// ticket's signed offer verifies (`link::verify_offer`), names the ticket's
+/// offer, is signed by the same master key, is bound to `me`, and its commit is the ticket's
+/// `s`. A `Master` secret must be `masters[index]` of the log; `index` must be the current
+/// master, or the answer is `Stale`.
 ///
 /// A payload carries no single-use mark: a store can deliver an exact copy of a message again,
 /// and while its master is still current the copy passes as the first did. A consumer acts
@@ -354,6 +417,13 @@ pub fn check_payload(
 ) -> Result<Accept, InboxError> {
     if p.to != me {
         return Err(InboxError::Recipient);
+    }
+    if p.sent_at.saturating_add(p.body.ttl_s()) < now {
+        return Err(InboxError::Expired);
+    }
+    // Before the master lookup: a log that is behind may not hold the signing master yet.
+    if p.by.kel_seq > chain.head().seq {
+        return Err(InboxError::Behind(p.by.kel_seq));
     }
     let state = chain.state();
     let master = state
@@ -385,8 +455,7 @@ pub fn check_payload(
                 .masters
                 .get(*index as usize)
                 .ok_or(InboxError::Master(*index))?;
-            let secret =
-                Zeroizing::new(decode_secret(secret.as_str()).ok_or(InboxError::Master(*index))?);
+            let secret = decode_secret(secret.as_str()).ok_or(InboxError::Master(*index))?;
             let key = ed25519_dalek::SigningKey::from_bytes(&secret);
             let multikey = ad4m_hash_chain::encode_ed25519_multikey(key.verifying_key().as_bytes());
             if multikey != listed.sign {
@@ -431,8 +500,10 @@ fn check_ticket(
 }
 
 /// A pre-join read or acknowledgement: header `X-Coasys-Inbox` = base64url(JCS(PreInboxAuth)).
-/// `sig` is the device key `sign` over [`pre_auth_signing_bytes`]; `pre_address(sign, r)` must
-/// be `address`. Like a store request it names the store it is for (`store`, the store key's
+/// `sig` is the device key `sign` over [`pre_auth_signing_bytes`]. It carries no `r`: `r` is
+/// the secret the device string shares with the holder that scans it, and the store must not
+/// learn it. The store cannot check `address` against `sign`, so it serves a pre-join reader
+/// only the messages whose writer bound them to the reader's `sign`. Like a store request it names the store it is for (`store`, the store key's
 /// `did:key`, so a read cannot be replayed to another store), its method and path (without the
 /// query), and its nonce is single use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,7 +511,6 @@ fn check_ticket(
 pub struct PreInboxAuth {
     pub address: String,
     pub sign: Multikey,
-    pub r: String,
     /// did:key of the store the read is for: a store refuses a read for another
     /// (`403 store`), as it refuses a signed request.
     pub store: String,
@@ -456,7 +526,6 @@ fn pre_auth_value(auth: &PreInboxAuth) -> Value {
     json!({
         "address": auth.address,
         "sign": auth.sign,
-        "r": auth.r,
         "store": auth.store,
         "method": auth.method,
         "path": auth.path,
@@ -465,13 +534,13 @@ fn pre_auth_value(auth: &PreInboxAuth) -> Value {
     })
 }
 
-/// The bytes the device key signs: `signing_bytes("coasys:inbox", auth without sig)`.
+/// The bytes the device key signs: `signing_bytes("coasys:inbox-read", auth without sig)`.
 pub fn pre_auth_signing_bytes(auth: &PreInboxAuth) -> Result<Vec<u8>, InboxError> {
-    Ok(signing_bytes(INBOX_DOMAIN, &pre_auth_value(auth))?)
+    Ok(signing_bytes(INBOX_READ_DOMAIN, &pre_auth_value(auth))?)
 }
 
 /// A pre-join read of the inbox of `sign`'s device string with `r`, at the store whose key is
-/// the `did:key` `store`, signed by `device`.
+/// the `did:key` `store`, signed by `device`. `r` gives the address and is not sent.
 #[cfg(feature = "build")]
 pub fn sign_pre_auth(
     r: &str,
@@ -486,7 +555,6 @@ pub fn sign_pre_auth(
     let mut auth = PreInboxAuth {
         address: pre_address(&sign, r)?,
         sign,
-        r: r.to_string(),
         store: store.to_string(),
         method: method.to_string(),
         path: path.to_string(),
@@ -498,29 +566,34 @@ pub fn sign_pre_auth(
     Ok(auth)
 }
 
-/// Checks a pre-join read's address and signature. The store checks `store`, `method`, `path`,
-/// `expires` and the nonce against the request it serves.
+/// Checks a pre-join read's signature and the shape of its key. The store checks `store`,
+/// `method`, `path`, `expires` and the nonce against the request it serves; without `r` it
+/// cannot check `address`, so it serves only the messages bound to `sign`.
 pub fn verify_pre_auth(auth: &PreInboxAuth) -> Result<(), InboxError> {
-    if pre_address(&auth.sign, &auth.r)? != auth.address {
-        return Err(malformed("address is not pre_address(sign, r)"));
+    if !is_ed25519_multikey(&auth.sign) {
+        return Err(malformed("sign is an Ed25519 multikey"));
     }
     let sig = decode_proof_value(&auth.sig).ok_or(InboxError::Signature)?;
-    if !verify_signed(INBOX_DOMAIN, &pre_auth_value(auth), &auth.sign, &sig) {
+    if !verify_signed(INBOX_READ_DOMAIN, &pre_auth_value(auth), &auth.sign, &sig) {
         return Err(InboxError::Signature);
     }
     Ok(())
 }
 
-/// Checks a sealed text's shape as the store keeps it: base64url, at most
-/// [`MAX_SEALED_BYTES`]. The store cannot open it.
+/// Checks a sealed text's shape as the store keeps it: at most [`MAX_SEALED_BYTES`] of
+/// base64url that decodes to more than a seal's framing (the encapsulated key and the tag), so
+/// it holds a ciphertext of at least one byte. The store cannot open it.
 pub fn check_sealed(sealed: &str) -> Result<(), InboxError> {
     if sealed.len() > MAX_SEALED_BYTES {
         return Err(malformed(format!(
             "a sealed message is at most {MAX_SEALED_BYTES} bytes"
         )));
     }
-    if !seal::is_base64url(sealed) {
-        return Err(malformed("sealed is base64url without padding"));
+    let framing = seal::sealed_len(0);
+    if seal::decoded_len(sealed).is_none_or(|n| n <= framing) {
+        return Err(malformed(format!(
+            "sealed is base64url without padding of more than {framing} bytes"
+        )));
     }
     Ok(())
 }

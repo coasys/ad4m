@@ -10,6 +10,7 @@ use ad4m_client::ws_rpc::WsRpcClient;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::broadcast;
 
 /// The executor database in the data folder `init` and `run` share.
 pub fn database_path(data_path: Option<&str>) -> PathBuf {
@@ -278,6 +279,46 @@ fn ticket_of(event: serde_json::Value, device: &str) -> Option<Result<LinkTicket
     }
 }
 
+/// Reads the tickets of the device string `device` until `take` keeps one, which it answers
+/// with `Some`. `None` is a ticket the person rejected: whoever else saw the string may have
+/// sent it, so the read continues for the person's own. Past `until` the read still gives the
+/// tickets already received, then ends.
+async fn follow_tickets<F, Fut>(
+    events: &mut broadcast::Receiver<serde_json::Value>,
+    device: &str,
+    until: tokio::time::Instant,
+    mut take: F,
+) -> Result<LinkTicket>
+where
+    F: FnMut(LinkTicket) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<LinkTicket>>>,
+{
+    let mut rejected = None;
+    while let Ok(event) = tokio::time::timeout_at(until, events.recv()).await {
+        match event {
+            Ok(event) => {
+                if let Some(ticket) = ticket_of(event, device) {
+                    let ticket = ticket?;
+                    let did = ticket.did.clone();
+                    match take(ticket).await? {
+                        Some(ticket) => return Ok(ticket),
+                        None => rejected = Some(did),
+                    }
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(e) => bail!("the executor closed the connection: {e}"),
+        }
+    }
+    match rejected {
+        Some(did) => bail!("cancelled: this executor does not join {did}"),
+        None => bail!(
+            "no app's offer was claimed before the device string expired (the executor's log \
+             says why it refused one)"
+        ),
+    }
+}
+
 /// Whether the person's answer to the accept question is yes.
 fn accepts(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
@@ -308,7 +349,8 @@ pub fn qr_code(text: &str) -> Result<String> {
 /// `ad4m-executor link-code`: asks the executor at `executor_url` (a loopback address) for a
 /// fresh device string, prints it with its QR code, and once the executor claimed the offer
 /// of the holder that scanned it (`link-ticket`), prints the identity and the match code and
-/// follows the claim until the holder confirms.
+/// follows the claim until the holder confirms. After a ticket the person rejects it waits for
+/// the next one until the string expires.
 pub async fn link_code(executor_url: &str, token: &str) -> Result<()> {
     if !is_loopback_url(executor_url) {
         bail!(
@@ -328,44 +370,30 @@ pub async fn link_code(executor_url: &str, token: &str) -> Result<()> {
         "It is valid for {} minutes; run `ad4m-executor link-code` again for a new one.",
         prepared.expires.saturating_sub(unix_now()).div_ceil(60)
     );
-    let wait = Duration::from_secs(prepared.expires.saturating_sub(unix_now()));
-    let ticket = tokio::time::timeout(wait, async {
-        loop {
-            match events.recv().await {
-                Ok(event) => {
-                    if let Some(ticket) = ticket_of(event, &prepared.device) {
-                        return ticket;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(e) => return Err(anyhow!("the executor closed the connection: {e}")),
+    let until = tokio::time::Instant::now()
+        + Duration::from_secs(prepared.expires.saturating_sub(unix_now()));
+    let ticket = follow_tickets(&mut events, &prepared.device, until, |ticket| async {
+        println!("Claimed the offer of {}.", ticket.did);
+        println!("Match code: {}", ticket.match_code);
+        println!("Confirm on the app that it shows the same code.");
+        if ticket.needs_accept {
+            // Whoever saw the device string may have sent this ticket: the executor joins
+            // only once the person here accepts it.
+            let offer = json!({ "offerId": ticket.offer_id });
+            if !ask_accept(&ticket.did).await? {
+                client
+                    .call::<serde_json::Value>("identity.cancelJoin", offer)
+                    .await?;
+                println!("Cancelled. Waiting for another app until the device string expires.");
+                return Ok(None);
             }
-        }
-    })
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "no app's offer was claimed before the device string expired (the executor's log \
-             says why it refused one)"
-        )
-    })??;
-    println!("Claimed the offer of {}.", ticket.did);
-    println!("Match code: {}", ticket.match_code);
-    println!("Confirm on the app that it shows the same code.");
-    if ticket.needs_accept {
-        // Whoever saw the device string may have sent this ticket: the executor joins only
-        // once the person here accepts it.
-        let offer = json!({ "offerId": ticket.offer_id });
-        if !ask_accept(&ticket.did).await? {
             client
-                .call::<serde_json::Value>("identity.cancelJoin", offer)
+                .call::<serde_json::Value>("identity.acceptJoin", offer)
                 .await?;
-            bail!("cancelled: this executor does not join {}", ticket.did);
         }
-        client
-            .call::<serde_json::Value>("identity.acceptJoin", offer)
-            .await?;
-    }
+        Ok(Some(ticket))
+    })
+    .await?;
     // The event names no expiry: the offer lives at most `OFFER_TTL_S` from its claim.
     let joined = follow_claim(
         &client,
@@ -395,7 +423,7 @@ pub fn admin_credential(
 }
 
 /// Whether `url` names a loopback host: `identity.rekey` answers only there.
-pub(crate) fn is_loopback_url(url: &str) -> bool {
+fn is_loopback_url(url: &str) -> bool {
     let Ok(url) = url::Url::parse(url) else {
         return false;
     };
@@ -467,6 +495,37 @@ mod tests {
         let mut old = ticket("first");
         old.as_object_mut().unwrap().remove("device");
         assert!(ticket_of(old, "first").unwrap().is_err());
+    }
+
+    /// A rejected ticket does not end the command: the next one of the string may be the
+    /// person's own, also when it arrived before the string expired and is read after.
+    #[tokio::test]
+    async fn a_rejected_ticket_is_followed_by_the_next_one() {
+        let (send, mut events) = broadcast::channel(8);
+        let ticket = |offer: &str| {
+            json!({
+                "type": "link-ticket", "device": "mine", "did": A,
+                "offerId": offer, "matchCode": "123456", "needsAccept": true
+            })
+        };
+        send.send(ticket("stranger")).unwrap();
+        send.send(ticket("own")).unwrap();
+        let keep_own =
+            |ticket: LinkTicket| async move { Ok((ticket.offer_id == "own").then_some(ticket)) };
+        // Already past: the queued tickets are still read.
+        let until = tokio::time::Instant::now();
+        let kept = follow_tickets(&mut events, "mine", until, keep_own)
+            .await
+            .unwrap();
+        assert_eq!(kept.offer_id, "own");
+
+        // With only a rejected one, the command ends with the string and says what it cancelled.
+        send.send(ticket("stranger")).unwrap();
+        let ended = follow_tickets(&mut events, "mine", until, keep_own).await;
+        let error = ended.err().unwrap().to_string();
+        assert_eq!(error, format!("cancelled: this executor does not join {A}"));
+        let none = follow_tickets(&mut events, "mine", until, keep_own).await;
+        assert!(none.err().unwrap().to_string().contains("expired"));
     }
 
     #[test]

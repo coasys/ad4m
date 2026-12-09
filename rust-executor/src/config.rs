@@ -1,7 +1,7 @@
 use crate::secret::Secret;
 use crate::utils;
 use crate::wallet::{KEY_NAME_MAIN, KEY_NAME_PLATFORM};
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -225,6 +225,9 @@ pub struct Ad4mConfig {
     /// "unknown" unless the bind address is private. A loopback bind is
     /// never probed.
     pub sfu_stun_server: Option<String>,
+    /// ICE servers (STUN and TURN) callers get from `sfu.getConfig`, for mesh
+    /// and SFU calls. Unset: none, and the SDK uses public STUN.
+    pub sfu_ice_servers: Option<Vec<crate::sfu::IceServerSetting>>,
     /// UDP port the SFU binds. Unset (or 0): a free port, chosen at each
     /// start. Fixed, a router can forward it; startup fails when it is taken.
     pub sfu_udp_port: Option<u16>,
@@ -295,14 +298,6 @@ pub struct Ad4mConfig {
     #[serde(serialize_with = "crate::secret::serialize_redacted")]
     pub internal_api_token: Option<Secret>,
 
-    /// The operator secret that opens the keyring of data keys, for a shell that embeds the
-    /// executor (the launcher) or the secret file the cli read (`AD4M_STORAGE_SECRET_FILE`).
-    /// Unset: `run` waits sealed for `storage.unlock`. Never serialised and no config file key.
-    #[serde(skip)]
-    pub storage_secret: Option<crate::at_rest::StorageSecret>,
-    /// Accept a storage secret file on the data folder's disk; the status then reports the
-    /// data as not encrypted at rest. Default false.
-    pub allow_secret_on_data_disk: Option<bool>,
     /// The config file's `host` section, seeded into the host policy at start.
     #[serde(default)]
     pub host: Option<crate::hosting::policy::HostConfigSection>,
@@ -494,6 +489,18 @@ impl Ad4mConfig {
                 redact(value);
             }
         }
+        // TURN credentials and shared secrets, in the setting and in the override that pins it.
+        for pointer in ["/sfuIceServers", "/configOverrides/sfu_ice_servers"] {
+            if let Some(servers) = json.pointer_mut(pointer).and_then(|s| s.as_array_mut()) {
+                for server in servers {
+                    for key in ["credential", "secret"] {
+                        if let Some(value) = server.get_mut(key) {
+                            redact(value);
+                        }
+                    }
+                }
+            }
+        }
         // An endpoint URL's user name and password, for a config built in code (a file
         // with them is refused at parse).
         if let Some(endpoints) = json
@@ -566,41 +573,10 @@ pub fn refuse_custody_channel_with_multi_user(
     Ok(())
 }
 
-/// Who a managed agent of this executor is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UserKind {
-    /// A person with an account (`user.create`, `user.signup`).
-    Person,
-    /// A bot that acts for a person under the person's grant (`bot.createAgent`).
-    Bot,
-}
-
-/// What [`may_add_managed_user`] answers for a person without multi-user mode.
-pub const PERSON_WITHOUT_MULTI_USER_ERROR: &str = "Multi-user mode is not enabled";
-
-/// Whether this executor may add a managed agent of `kind`. A person's account needs
-/// multi-user mode, which the custody channel refuses (a host would hold the person's master
-/// key). A bot is no account: it acts for its owner, whose master key never reaches it, under
-/// a grant its owner sets and the owner's key log bounds. So a desktop with the custody channel
-/// runs bots, and an executor without multi-user mode does too.
-pub fn may_add_managed_user(
-    kind: UserKind,
-    custody_channel: bool,
-    multi_user_on: bool,
-) -> Result<(), String> {
-    match kind {
-        UserKind::Bot => Ok(()),
-        UserKind::Person if custody_channel => {
-            Err(CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR.to_string())
-        }
-        UserKind::Person if !multi_user_on => Err(PERSON_WITHOUT_MULTI_USER_ERROR.to_string()),
-        UserKind::Person => Ok(()),
-    }
-}
-
 /// The custody channel opens only with its own credential, and that credential is not the
 /// admin credential: whoever holds the admin credential (an app's window among them) must not
-/// take a master key. The CLI (exit 78) and `run` call it.
+/// take a master key. It has at least [`CUSTODY_CREDENTIAL_MIN_BYTES`] bytes, so it is not
+/// guessed. [`read_custody_credential`] (the CLI, exit 78) and `run` call it.
 pub fn refuse_custody_channel_without_its_credential(
     custody_channel: bool,
     custody_credential: &Option<Secret>,
@@ -617,6 +593,9 @@ pub fn refuse_custody_channel_without_its_credential(
         .is_some_and(|admin| admin.expose_for_compare(custody.expose()))
     {
         return Err(CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR.to_string());
+    }
+    if custody.expose().len() < CUSTODY_CREDENTIAL_MIN_BYTES {
+        return Err(CUSTODY_CREDENTIAL_TOO_SHORT_ERROR.to_string());
     }
     Ok(())
 }
@@ -653,8 +632,9 @@ pub const CUSTODY_CHANNEL_WITHOUT_LOOPBACK_ERROR: &str =
 /// pipe's contents are gone once read.
 ///
 /// Refused (the CLI exits 78): `input` ends before a line ends, an empty or whitespace-only
-/// line, a line that is not UTF-8, and the admin credential's value. The value is never in the
-/// error. The read buffer is wiped.
+/// line, a line that is not UTF-8, the admin credential's value and a value shorter than
+/// [`CUSTODY_CREDENTIAL_MIN_BYTES`]. The value is never in the error. The read buffer is
+/// wiped.
 pub fn read_custody_credential(
     input: &mut impl std::io::BufRead,
     admin_credential: &Option<Secret>,
@@ -676,13 +656,9 @@ pub fn read_custody_credential(
     if value.trim().is_empty() {
         return Err(CUSTODY_CHANNEL_WITHOUT_CREDENTIAL_ERROR.to_string());
     }
-    if admin_credential
-        .as_ref()
-        .is_some_and(|admin| admin.expose_for_compare(value))
-    {
-        return Err(CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR.to_string());
-    }
-    Ok(Secret::new(value))
+    let custody = Secret::new(value);
+    refuse_custody_channel_without_its_credential(true, &Some(custody.clone()), admin_credential)?;
+    Ok(custody)
 }
 
 /// Why an executor refuses the custody channel without a custody credential.
@@ -695,6 +671,15 @@ pub const CUSTODY_CHANNEL_WITHOUT_CREDENTIAL_ERROR: &str =
 pub const CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR: &str =
     "Refusing the custody channel: the custody credential on stdin is the admin credential. \
      The custody channel needs a credential of its own, which only the custody service holds.";
+
+/// The shortest custody credential, in bytes. A UUID (36 characters, what the desktop app
+/// makes) and 32 random bytes in base64url (43) both pass.
+pub const CUSTODY_CREDENTIAL_MIN_BYTES: usize = 32;
+
+/// Why an executor refuses a short custody credential.
+pub const CUSTODY_CREDENTIAL_TOO_SHORT_ERROR: &str =
+    "Refusing the custody channel: the custody credential on stdin is shorter than 32 bytes. \
+     Make a new random one at each start: a UUID, or 32 random bytes in base64url.";
 
 /// Why an executor refuses to start with a custody credential in its environment.
 pub fn custody_credential_in_environment_error(variable: &str) -> String {
@@ -881,6 +866,7 @@ impl Ad4mConfig {
             sfu_cascade_peers: None,
             sfu_bind_addr: None,
             sfu_stun_server: None,
+            sfu_ice_servers: None,
             sfu_udp_port: None,
             sfu_public_addr: None,
             sfu_preferred_node: None,
@@ -901,8 +887,6 @@ impl Ad4mConfig {
             db_backend_url: None,
             snapshot_interval_secs: None,
             internal_api_token: None,
-            storage_secret: None,
-            allow_secret_on_data_disk: None,
             host: None,
         }
     }
@@ -1027,25 +1011,8 @@ mod tests {
         assert!(refuse_custody_channel_with_multi_user(false, false).is_ok());
     }
 
-    /// A bot agent is added beside the custody channel and without multi-user mode; a
-    /// person's account needs multi-user mode and never runs beside the channel.
-    #[test]
-    fn a_bot_is_a_managed_agent_beside_the_custody_channel_and_a_person_is_not() {
-        for custody in [true, false] {
-            for multi_user in [true, false] {
-                assert!(may_add_managed_user(UserKind::Bot, custody, multi_user).is_ok());
-            }
-        }
-        assert_eq!(
-            may_add_managed_user(UserKind::Person, true, false).unwrap_err(),
-            CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR
-        );
-        assert_eq!(
-            may_add_managed_user(UserKind::Person, false, false).unwrap_err(),
-            PERSON_WITHOUT_MULTI_USER_ERROR
-        );
-        assert!(may_add_managed_user(UserKind::Person, false, true).is_ok());
-    }
+    /// A custody credential of the shape the desktop app makes (a UUID).
+    const CUSTODY: &str = "8d0f5b52-3f6a-4c1e-9a47-2b7c1e0d9f34";
 
     /// The custody channel needs its own credential, not the admin credential; without the
     /// channel neither matters.
@@ -1067,15 +1034,11 @@ mod tests {
                 .unwrap_err(),
             CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR
         );
-        assert!(refuse_custody_channel_without_its_credential(
-            true,
-            &secret("custody"),
-            &secret("admin")
-        )
-        .is_ok());
+        let custody = secret(CUSTODY);
         assert!(
-            refuse_custody_channel_without_its_credential(true, &secret("custody"), &None).is_ok()
+            refuse_custody_channel_without_its_credential(true, &custody, &secret("admin")).is_ok()
         );
+        assert!(refuse_custody_channel_without_its_credential(true, &custody, &None).is_ok());
         assert!(refuse_custody_channel_without_its_credential(false, &None, &None).is_ok());
         assert!(CUSTODY_CHANNEL_WITHOUT_CREDENTIAL_ERROR.contains("first line of stdin"));
     }
@@ -1108,21 +1071,21 @@ mod tests {
     fn the_custody_credential_is_the_first_line_of_stdin() {
         use std::io::Read;
         let admin = Some(Secret::from("admin"));
-        let mut input = std::io::Cursor::new(b"custody\nthe watcher's\n".to_vec());
+        let mut input = std::io::Cursor::new(format!("{CUSTODY}\nthe watcher's\n").into_bytes());
         let custody = read_custody_credential(&mut input, &admin).unwrap();
-        assert!(custody.expose_for_compare("custody"));
+        assert!(custody.expose_for_compare(CUSTODY));
         let mut rest = String::new();
         input.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "the watcher's\n");
 
-        let mut crlf = std::io::Cursor::new(b"custody\r\n".to_vec());
+        let mut crlf = std::io::Cursor::new(format!("{CUSTODY}\r\n").into_bytes());
         assert!(read_custody_credential(&mut crlf, &admin)
             .unwrap()
-            .expose_for_compare("custody"));
+            .expose_for_compare(CUSTODY));
 
         for refused in [
             &b""[..],
-            b"custody",
+            CUSTODY.as_bytes(),
             b"\n",
             b"\r\n",
             b"  \t\n",
@@ -1143,15 +1106,41 @@ mod tests {
         assert!(!error.contains("admin\n"));
     }
 
+    /// A credential short enough to guess stops the start, from stdin and from a config an
+    /// embedder passes to `run`. The shortest that passes, a UUID and 32 random bytes in
+    /// base64url all start.
+    #[test]
+    fn a_short_custody_credential_is_refused_at_start() {
+        let read = |value: &str| {
+            read_custody_credential(&mut std::io::Cursor::new(format!("{value}\n")), &None)
+        };
+        for short in ["x", &"x".repeat(CUSTODY_CREDENTIAL_MIN_BYTES - 1)] {
+            let error = read(short).err().expect("refused");
+            assert_eq!(error, CUSTODY_CREDENTIAL_TOO_SHORT_ERROR, "{short}");
+            assert_eq!(
+                refuse_custody_channel_without_its_credential(true, &Some(short.into()), &None)
+                    .unwrap_err(),
+                CUSTODY_CREDENTIAL_TOO_SHORT_ERROR
+            );
+        }
+        for long_enough in [
+            "x".repeat(CUSTODY_CREDENTIAL_MIN_BYTES),
+            uuid::Uuid::new_v4().to_string(),
+            "A".repeat(43),
+        ] {
+            assert!(read(&long_enough).is_ok(), "{long_enough}");
+        }
+    }
+
     /// A pipe, as a supervisor gives stdin: the line is read once it is written, before the
     /// pipe closes, and a buffered reader leaves what follows for the watcher.
     #[test]
     fn the_custody_line_and_the_watcher_share_one_buffered_pipe() {
         let (reader, mut writer) = std::io::pipe().expect("a pipe");
-        std::io::Write::write_all(&mut writer, b"custody\nmore").unwrap();
+        std::io::Write::write_all(&mut writer, format!("{CUSTODY}\nmore").as_bytes()).unwrap();
         let mut reader = std::io::BufReader::new(reader);
         let custody = read_custody_credential(&mut reader, &None).unwrap();
-        assert!(custody.expose_for_compare("custody"));
+        assert!(custody.expose_for_compare(CUSTODY));
         let (closed_tx, closed_rx) = std::sync::mpsc::channel();
         let watcher = crate::exit::stop_when_closed(reader, move || closed_tx.send(()).unwrap());
         assert!(closed_rx

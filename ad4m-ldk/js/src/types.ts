@@ -107,8 +107,8 @@ export interface JsonObject {
 // Shared by the store, the executor and the agent language. Events travel
 // as opaque JSON objects: the store and the executor read them with the
 // identity core, the agent language never does. Hashes, key ids and
-// multikeys are strings; a bot scope is plain JSON. Optional fields are
-// `null` when absent, as the Rust types serialise them.
+// multikeys are strings. Optional fields are `null` when absent, as the
+// Rust types serialise them.
 
 /** The store's signature over a log's head (`coasys:head`). */
 export interface SignedHead {
@@ -121,21 +121,6 @@ export interface SignedHead {
     sig: string;
 }
 
-/** A bot key's pause record: the bot's owner stops the bot without revoking its key. */
-export interface PauseRecord {
-    scid: string;
-    /** A bot key. */
-    keyId: string;
-    paused: boolean;
-    version: number;
-    /** A non-bot device key of the owner, at the head. */
-    by: SignedBy;
-    /** `coasys:pause`. */
-    sig: string;
-    /** Set by the store, outside the signature. */
-    storedAt: number;
-}
-
 /** `GET /v1/logs/{scid}?from=`. */
 export interface LogPage {
     events: JsonObject[];
@@ -144,7 +129,6 @@ export interface LogPage {
     head: SignedHead;
     note: VouchNote | null;
     vouched: boolean;
-    pauses: PauseRecord[];
 }
 
 /** A proof of work on a new log with no note (section 14, host admission policy, of `docs-src/identity/did-scid-coasys-1.md`). */
@@ -193,12 +177,8 @@ export interface KeyIndexEntry {
     revoked: number | null;
     /** Seq of the unlink that stopped it signing anything new. */
     unlinked?: number | null;
-    /** The bot scope in force at the head. */
-    bot: JsonObject | null;
-    /** The bot scope's expiry; null for a standing key or a master (only a bot key expires). */
-    expires: number | null;
-    /** A bot key under a pause record in force; false for every other key. */
-    paused: boolean;
+    /** The key carries the bot mark. */
+    bot: boolean;
     /** The position the answer describes. */
     head: SignedHead;
 }
@@ -269,7 +249,7 @@ export interface VouchNote {
     sig: string;
 }
 
-/** The position of the master key that signed an offer or a pause record. */
+/** The position of the master key that signed an offer. */
 export interface SignedBy {
     keyId: string;
     kelSeq: number;
@@ -290,8 +270,6 @@ export interface Offer {
     expires: number;
     /** A bound offer: only this signing key may claim. Absent on an unbound offer. */
     deviceKey?: string;
-    /** A bot offer's scope. Absent on any other offer. */
-    bot?: JsonObject;
 }
 
 /** `coasys:offer` over {offer, by}, by the current master key. */
@@ -366,10 +344,8 @@ export type InboxAddress = { pre: string } | { scid: string; keyId: string };
 export interface InboxBind {
     scid: string;
     offerId: string;
-    /** The device string's signing key, the offer's bound key. */
+    /** The device string's signing key, the offer's bound key. No `r`: it enters the seal, never the store. */
     sign: string;
-    /** The device string's `r`. */
-    r: string;
 }
 
 /** The body of an inbox write; only a pre-join write carries `bind`. */
@@ -377,6 +353,8 @@ export interface InboxWrite {
     /** base64url HPKE ciphertext, at most 8 KiB. */
     sealed: string;
     bind?: InboxBind;
+    /** Seconds the message lives, at least 1; the store cuts a longer one to the message's normal life (pre-join: the offer's `expires`; joined: 30 days). */
+    ttl?: number;
 }
 
 export interface InboxStored {
@@ -401,12 +379,12 @@ export interface InboxMessage {
 
 /**
  * A pre-join read or acknowledgement (header `X-Coasys-Inbox`), signed by the device
- * string's key under `coasys:inbox` over every field but `sig`.
+ * string's key under `coasys:inbox-read` over every field but `sig`.
  */
+/** A pre-join read; it carries no `r`, and the store serves only the messages bound to `sign`. */
 export interface PreInboxAuth {
     address: string;
     sign: string;
-    r: string;
     /** did:key of the store the read is for, as a `SignedRequest`'s `store`: a store refuses a read for another (`403 store`). */
     store: string;
     method: string;
@@ -421,6 +399,8 @@ export interface SealedRecord {
     version: number;
     /** Key id or "recovery" → the record key sealed to that reader. */
     wrapped: Record<string, string>;
+    /** sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds another key. */
+    keyHash: string;
     recoveryKey?: string;
     /** The current master's attestation of `recoveryKey`; present exactly when it is. */
     recoveryAttestation?: RecoveryAttestation;
@@ -432,18 +412,22 @@ export interface SealedRecord {
     sig: string;
 }
 
-/** A master key over `{scid, recoveryKey, keyId}` (`coasys:recovery-key`). */
+/** A master key over `{scid, recoveryKey, keyId, n}` (`coasys:recovery-key`). */
 export interface RecoveryAttestation {
     /** The master key's id ("m0"). */
     keyId: string;
+    /** The master's counter for its attestations; a reader refuses a lower one than it has seen. */
+    n: number;
     sig: string;
 }
 
 /**
  * The store's word that it accepted a record write: its head key (`store`, a did:key) over
- * `{scid, version, envelope, seq, store}` (`coasys:record-receipt`). `envelope` is the hash of
- * the signed envelope, `seq` the log's head the write was checked against; a reader checks the
- * record's writer at `seq`, so a record outlives its writer's revocation.
+ * `{scid, version, envelope, seq, kelHash, time, store}` (`coasys:record-receipt`). `envelope` is
+ * the hash of the signed envelope, `seq` and `kelHash` the log's head the write was checked
+ * against, `time` the store's clock then; a reader checks that its log holds `kelHash` at `seq`
+ * and the record's writer there, so a record outlives its writer's revocation unless the revoke's
+ * `since` is at or before `time`.
  */
 export interface RecordReceipt {
     scid: string;
@@ -451,6 +435,10 @@ export interface RecordReceipt {
     /** sha2-256 multihash of the signed envelope, base58btc. */
     envelope: string;
     seq: number;
+    /** sha2-256 multihash of the log's event at `seq`, base58btc. */
+    kelHash: string;
+    /** When the store accepted the write, in seconds since the Unix epoch. */
+    time: number;
     /** did:key of the store. */
     store: string;
     sig: string;

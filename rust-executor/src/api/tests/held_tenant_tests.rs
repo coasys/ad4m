@@ -34,7 +34,6 @@ fn tenant(id: &str, state: &str, device_did: &str) -> TenantRow {
 fn world() {
     ensure_db_init();
     crate::config::set_global_config(crate::config::Ad4mConfig::default());
-    crate::bots::set_loaded(true);
     let db = crate::db_backend::db_backend();
     crate::db::Ad4mDb::with_global_instance(|db| db.clear_hosting_for_test().unwrap());
     db.insert_tenant(&tenant("t-held", "held", HELD_DID))

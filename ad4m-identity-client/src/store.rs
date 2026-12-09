@@ -12,24 +12,40 @@
 //!   `X-Coasys-Request` header of a signed route, the `X-Coasys-Inbox` header of a pre-join
 //!   read, and a claim's co-signature. The seed stays behind the trait.
 //! - [`EncKey`]: the X25519 key a device string carries as `enc`. It opens inbox messages
-//!   (`identity.inbox`, `identity.takeMaster`, a pre-join ticket's claim) and unwraps the
-//!   record key (`identity.unwrapRecordKey`). [`crate::SoftEncKey`] is the software version. An
-//!   `EncOpenError::Unavailable` (a locked keystore) keeps the message and answers 503; a
-//!   `Sealed` drops it.
+//!   (`identity.inbox`, [`KeyCalls::take_master`], a pre-join ticket's claim) and unwraps the
+//!   record key ([`KeyCalls::unwrap_record_key`]). [`crate::SoftEncKey`] is the software
+//!   version. An `EncOpenError::Unavailable` (a locked keystore) keeps the message and
+//!   answers 503; a `Sealed` drops it.
 //! - `clock` and `random`: a signed request's `expires` and `nonce`, and a device string's
-//!   `r`.
+//!   `r`. `r` is the secret the device string shares with the holder that scans it: it opens
+//!   the ticket and goes into the match code, and no request to the store carries it.
 //! - [`StoreEndpoint`]: the store's base URL (an offer or device string names it) and the
 //!   store keys (Ed25519 multikeys) a signed head must be signed by — the executor's
 //!   `identity.storeKeys`. With no key, the calls that sign or commit refuse
-//!   `no-store-keys`, as `identity.publish` does on an executor.
+//!   `no-store-keys`, as `identity.publish` does on an executor, a caller's signed request
+//!   passed on included.
 //! - [`LogCheckpoints`] (`with_checkpoints`): where the `(seq, hash)` head each identity's
 //!   log was last admitted lives — under it `409 store-behind`, beside it `409 fork`,
 //!   `identity.resetLog` forgets it. The default keeps it in memory; a phone that wants
 //!   the refusal to survive a restart passes a persisting port. Without one, a restart
 //!   starts with no checkpoint.
 //!
-//! `identity` is the SCID this device's key speaks for. A caller reloads it from its own
-//! storage; when it is `None`, the store's key index (`GET /v1/keys/{key}`) discovers it.
+//! `identity` is the SCID this device's key speaks for. Only two things set it: this device
+//! publishing an incept that lists its key (a create), and a claim the person accepted
+//! (`identity.acceptJoin`) once the log lists the key. A caller reads it with
+//! [`ViaStore::identity`], keeps it in its own storage and passes it to [`ViaStore::new`];
+//! with `None`, a log that lists the key binds nothing, since whoever confirms this
+//! device's claim of their offer can put the key into their log. A claim is held in memory: after a restart before the
+//! identity is set, no claim of before binds. A call that waits for the store decides on the
+//! claim as it is afterwards, so one cancelled meanwhile neither binds nor is answered.
+//!
+//! What is held is bounded. A claim nobody accepted is dropped, as a cancelled one is,
+//! [`OFFER_TTL_S`] + [`CONFIRM_GRACE_S`] after it was made (by `clock`): the store takes no
+//! `add` of its offer after that. And as the executor's pre-join read, `identity.inbox` takes
+//! no further ticket while three claims wait for an accept; the messages stay in the store
+//! until a claim is cancelled, accepted or dropped. A ticket is not acknowledged when its
+//! claim meets a rate limit or a store that is down, or while it is signed past the head of
+//! the log read.
 //!
 //! Every call is one store route, as the executor's backend maps them (`rust-executor`'s
 //! identity module, and the agent language's `store.rs`, which sends the same canonical
@@ -37,7 +53,7 @@
 //!
 //! | `identity.*` | Route |
 //! |---|---|
-//! | `status` | `GET /v1/keys/{deviceKey}`, then `GET /v1/logs/{scid}` for `keyId`, `revoked`, `head`, `vouched` |
+//! | `status` | for the identity above, `GET /v1/logs/{scid}` for `keyId`, `revoked`, `unlinked`, `head`, `vouched` |
 //! | `log` | `GET /v1/logs/{scid}` paged from 0 to the head; `from` only trims the answer |
 //! | `keyOwner` | `GET /v1/keys/{key}` (`404` → `null`) |
 //! | `publish` | `POST /v1/logs/{scid}/events` with the caller's `pow` unchanged (`409` → head when the log holds the events) |
@@ -45,17 +61,19 @@
 //! | `attachNote` | `POST /v1/notes/{scid}` `{token}` (`409 already-vouched`, `403 vouch`, `503 vouch-unavailable`) |
 //! | `openOffer` | `POST /v1/offers/{scid}` |
 //! | `offers` | `GET /v1/offers/{scid}?wait=` with the caller's `X-Coasys-Request` |
-//! | `claimOffer` | `POST /v1/offers/{scid}/{offerId}/claim`, the claim co-signed by `device` |
-//! | `joinStatus` | `GET /v1/offers/{scid}/{offerId}/state?key=` |
+//! | `claimOffer` | `POST /v1/offers/{scid}/{offerId}/claim`, the claim co-signed by `device`; the claim is held (`needsAccept`) |
+//! | `joinStatus` | `GET /v1/offers/{scid}/{offerId}/state?key=`; `awaiting-accept` until accepted |
+//! | `acceptJoin`, `cancelJoin` | local: the person's answer to a held claim |
 //! | `devices` | folded `GET /v1/logs/{scid}`, the record's names stay in the app |
-//! | `prepareDevice` | local device string; `identity.inbox` reads `/v1/inbox/pre/{a}` |
-//! | `inbox` | `GET /v1/inbox/pre/{a}` (`X-Coasys-Inbox`), `GET /v1/inbox/{scid}/{keyId}` (signed) |
+//! | `prepareDevice` | local device string with a fresh `r`; `identity.inbox` reads `/v1/inbox/pre/{a}`, `a` = H(`sign`, `r`) |
+//! | `inbox` | `GET /v1/inbox/pre/{a}` (`X-Coasys-Inbox`, signed by `sign`, no `r`; a ticket opens only with `r`), `GET /v1/inbox/{scid}/{keyId}?after=` (signed, page by page) |
 //! | `inboxAck` | `DELETE /v1/inbox/{scid}/{keyId}/{id}` signed by `device` |
-//! | `takeMaster` | the joined read above; each message opened by `enc`, checked against the log |
+//! | `take_master` ([`KeyCalls`], typed) | the joined read above; each message opened by `enc`, checked against the log |
 //! | `inboxPut` | `PUT /v1/inbox/pre/{a}` / `PUT /v1/inbox/{scid}/{keyId}` with the caller's request |
 //! | `record` | `GET /v1/private/{scid}`: `device`-signed, or the caller's master-signed request |
-//! | `recordPut` | `PUT /v1/private/{scid}` the same way (`404`/`200` → `null`/record) |
-//! | `unwrapRecordKey` | local: `enc` unwraps this device's entry |
+//! | `recordPut` | `PUT /v1/private/{scid}` the same way; the store's `{version, receipt}` plus the envelope's `sig` |
+//! | `signHolderFact` | local: `device` signs this device's holder fact (`masterIndex` with its `vault`, or neither) |
+//! | `unwrap_record_key` ([`KeyCalls`], typed) | local: `enc` unwraps this device's entry |
 //! | `requests` | `GET /v1/requests/{scid}?since=` signed by `device` |
 //! | `postRequest` | `POST /v1/requests/{scid}` signed by `device` |
 //! | `deleteRequest` | `DELETE` to the caller request's signed `path` |
@@ -68,25 +86,29 @@
 //! `Builder::new_current_thread` runtime), with no tokio multi-thread runtime and no `Send`
 //! bound.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ad4m_hash_chain::{canonical_json, encode_proof_value, hash_bytes, Multikey};
 use ad4m_identity_core::build::{cosign, Signer};
 use ad4m_identity_core::inbox::{
-    check_payload, pre_address, sign_pre_auth, Accept, InboxAddress, InboxBody, InboxPayload,
-    PreInboxAuth,
+    check_payload, pre_address, sign_pre_auth, Accept, InboxAddress, InboxBody, InboxError,
+    InboxPayload, PreInboxAuth,
 };
-use ad4m_identity_core::link::{decode_secret, make_claim, match_code, DeviceString, OfferString};
-use ad4m_identity_core::record::{envelope_signing_bytes, SealedRecord};
+use ad4m_identity_core::link::{
+    decode_secret, make_claim, match_code, DeviceString, OfferString, CONFIRM_GRACE_S, OFFER_TTL_S,
+};
+use ad4m_identity_core::record::{
+    envelope_signing_bytes, HolderFact, SealedRecord, VaultId, RECORD_KEY_LEN,
+};
 use ad4m_identity_core::{
     did_of, is_ed25519_multikey, scid_of, signing_bytes, Event, HeadStatement, KelChain, Op,
     REQUEST_DOMAIN,
 };
 use ad4m_ldk::identity::{
-    InboxAddress as RouteAddress, InboxBind, InboxWrite, LogPage, PostedRequest, RequestBody,
-    SignedHead, SignedRequest, LOG_PAGE_EVENTS,
+    InboxAddress as RouteAddress, InboxWrite, LogPage, PostedRequest, RequestBody, SignedHead,
+    SignedRequest, LOG_PAGE_EVENTS,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -94,26 +116,55 @@ use serde_json::{json, Value};
 use zeroize::Zeroize;
 
 use crate::enc::{take_from, EncKey, EncOpenError, SealedInboxMessage};
-use crate::executor::{ExecutorRpc, RpcError};
+use crate::executor::{ExecutorRpc, KeyCalls, RpcError, TakenMaster};
 use crate::request::REQUEST_TTL_S;
+use crate::secret::Secret;
 use crate::{Clock, Random};
 
 /// `X-Coasys-Request`: base64url(JCS(SignedRequest)), on every signed route.
 const REQUEST_HEADER: &str = "x-coasys-request";
 /// `X-Coasys-Inbox`: base64url(JCS(PreInboxAuth)), on a pre-join inbox read or delete.
 const PRE_INBOX_HEADER: &str = "x-coasys-inbox";
-/// A reply body over one log page is refused (`invalid: too-large`), as the agent language
-/// bounds `httpFetch`.
+/// The most bytes of a reply body that are read, one log page, as the agent language bounds
+/// `httpFetch`. What a larger reply answers is [`ViaStore::send`]'s.
 const MAX_REPLY_BYTES: usize = ad4m_ldk::identity::MAX_LOG_PAGE_BYTES;
 /// The most pages one log read takes: 64 × [`LOG_PAGE_EVENTS`] events, far past any
 /// person's log — the executor's `MAX_PAGES`.
 const MAX_PAGES: usize = 64;
+/// The most pages one read of the joined inbox walks — the executor's
+/// `INBOX_PAGES_PER_ROUND`.
+const INBOX_PAGES_PER_ROUND: usize = 8;
+/// The most bytes one read of the joined inbox holds over those pages: a full round of the
+/// largest page a store serves, so only a store past its own page bound meets it.
+const MAX_INBOX_ROUND_BYTES: usize =
+    INBOX_PAGES_PER_ROUND * ad4m_ldk::identity::MAX_INBOX_PAGE_BYTES;
+/// The calls that sign with this device's keys or write at the store, a caller's signed
+/// request passed on included.
+const SIGNS_OR_COMMITS: [&str; 11] = [
+    "identity.cosignIncept",
+    "identity.publish",
+    "identity.openOffer",
+    "identity.claimOffer",
+    "identity.prepareDevice",
+    "identity.inboxAck",
+    "identity.inboxPut",
+    "identity.recordPut",
+    "identity.signHolderFact",
+    "identity.postRequest",
+    "identity.deleteRequest",
+];
 /// The most bytes one log read holds over all its pages, copies included — the executor's
 /// `MAX_STORE_LOG_BYTES`. A person's key log is an incept and a few events of about a
 /// kilobyte each, so this is far past any log and far below the page cap (64 ×
 /// [`MAX_REPLY_BYTES`], about 1 GiB): a store cannot make a phone hold a gigabyte for one
 /// answer.
 const MAX_STORE_LOG_BYTES: usize = 32 << 20;
+/// How long a claim nobody accepted is held: an offer lives [`OFFER_TTL_S`] at most, and the
+/// store takes its `add` [`CONFIRM_GRACE_S`] past that.
+const HELD_CLAIM_TTL_S: u64 = OFFER_TTL_S + CONFIRM_GRACE_S;
+/// While this many claims wait for an accept, `identity.inbox` takes no further ticket — the
+/// executor's `MAX_HELD_TICKETS`.
+const MAX_HELD_TICKETS: usize = 3;
 /// `identity.prepareDevice`'s device string lives this long, as on the executor.
 const DEVICE_STRING_TTL_S: u64 = 300;
 /// The request box's default time to live, as the executor's `post_request`.
@@ -156,12 +207,41 @@ fn bad_reply(what: impl Into<String>) -> RpcError {
     error(502, what)
 }
 
+/// An error of an append, or of a read that checks it, when the store may have taken the
+/// append. It says nothing about the publish, so it is never a refusal: a flow would discard
+/// what the publish staged.
+fn unconfirmed(e: RpcError) -> RpcError {
+    if e.code >= 500 || e.code == 429 {
+        return e;
+    }
+    error(
+        502,
+        format!(
+            "unconfirmed: the append could not be confirmed: {}",
+            e.message
+        ),
+    )
+}
+
 /// `409`: this device's key speaks for no identity (as the executor's `bound_position`).
 fn no_identity() -> RpcError {
     error_with(
         409,
         "no-identity: this device's key speaks for no identity".to_string(),
         json!({"error": "no-identity"}),
+    )
+}
+
+/// `404`: this device holds no claim under the offer id.
+fn no_claim() -> RpcError {
+    error(404, "not-found: no claim of this device")
+}
+
+/// A claim or an accept on a device that is a device of `scid` already.
+fn already_linked(scid: &str) -> RpcError {
+    error(
+        409,
+        format!("already-linked: this device's key speaks for an identity already ({scid})"),
     )
 }
 
@@ -379,11 +459,13 @@ pub struct HttpError(pub String);
 /// - **Authenticated HTTPS only.** The URL is the store's origin; requests go nowhere
 ///   else. A redirect is refused, or followed only when it keeps the origin.
 /// - **A streaming reply-size limit.** The reply body is read with a cap and the read
-///   fails past it; the adapter never allocates past the limit to find out. (This client
-///   refuses a body over [`MAX_REPLY_BYTES`]; the limit the surface picks must be at
-///   least that.)
+///   fails past it; the adapter never allocates past the limit to find out. The cap counts
+///   the bytes after any decompression, which are what `body` holds. (This client reads no
+///   body over [`MAX_REPLY_BYTES`]; the limit the surface picks must be at least that.)
 /// - **Timeouts**: a connect timeout, a read timeout and a deadline on the whole call —
-///   a stalled store must not hang a flow.
+///   a stalled store must not hang a flow. [`ViaStore`] sets none of its own: it runs on
+///   any executor, wasm included, and has no timer. A long poll (`?wait=`) holds its reply
+///   for some seconds, so the deadline is longer than that.
 /// - **Nothing is logged.** No request or reply headers or bodies — a claim's body
 ///   carries the offer's secret `s`, the `x-coasys-*` headers carry signed statements.
 #[async_trait(?Send)]
@@ -399,7 +481,8 @@ pub struct StoreEndpoint {
     pub url: String,
     /// The store keys (Ed25519 multikeys) a signed head must be signed by — the executor's
     /// `identity.storeKeys`. Empty: reads take the store's heads unchecked, and every call that
-    /// signs or commits refuses `no-store-keys`.
+    /// signs or commits refuses `no-store-keys`. They come from a pinned value shipped with the
+    /// app, never from what the store says about itself, an offer string or a device string.
     pub keys: Vec<String>,
 }
 
@@ -475,9 +558,25 @@ impl LogCheckpoints for MemoryCheckpoints {
 struct Prepared {
     r: String,
     address: String,
-    /// The `store` of a `PreInboxAuth`: the did:key of the first trusted store key.
-    store: String,
+    /// The did:keys of the trusted store keys. A `PreInboxAuth` names the first as its
+    /// `store`; a read that the store refuses under it moves to the next.
+    stores: Vec<String>,
     expires: u64,
+}
+
+/// A claim this device made. It is held until the person on this device accepts it
+/// (`identity.acceptJoin`): whoever sees the device string can open an offer, deliver its
+/// ticket and confirm the claim, so neither the claim nor a log listing the key says that
+/// the person chose this identity.
+#[derive(Clone)]
+struct Join {
+    /// Which claim this is. A claim made again after a cancel is another one, though it has
+    /// the same offer id and identity: the person has not seen it.
+    number: u64,
+    scid: String,
+    accepted: bool,
+    /// When the claim is dropped if nobody accepted it (unix seconds, by `clock`).
+    until: u64,
 }
 
 /// This device key's position in its identity's log: `key_id` at the verified `head` a
@@ -510,8 +609,11 @@ pub struct ViaStore {
     can_keep_master: bool,
     /// The SCID this device's key speaks for, once settled.
     identity: RefCell<Option<String>>,
-    /// offer id → scid, of claims this device made (`identity.joinStatus` looks one up).
-    joins: RefCell<BTreeMap<String, String>>,
+    /// offer id → the claim this device made of it. Only an accepted one can bind. Read it
+    /// through [`ViaStore::joins`], which drops what expired.
+    joins: RefCell<BTreeMap<String, Join>>,
+    /// The `number` of the next claim.
+    claims_made: Cell<u64>,
     /// The pre-join inbox `identity.prepareDevice` opened, until its device string expires.
     prepared: RefCell<Option<Prepared>>,
     /// Per identity, the head this phone last accepted: a store that serves a lower seq,
@@ -522,8 +624,10 @@ pub struct ViaStore {
 }
 
 impl ViaStore {
-    /// The executor of a phone. `identity` is the SCID this device's key speaks for, reloaded
-    /// from the caller's storage; `None` and the key index discovers it.
+    /// The executor of a phone. `identity` is the SCID this device's key speaks for, as the
+    /// caller stored it from [`ViaStore::identity`]; with `None` the phone is a device of
+    /// nothing until it publishes an incept or the person accepts a claim
+    /// (`identity.acceptJoin`). A log that merely lists this device's key binds nothing.
     pub fn new(
         http: Box<dyn HttpClient>,
         device: Box<dyn Signer>,
@@ -543,6 +647,7 @@ impl ViaStore {
             can_keep_master: true,
             identity: RefCell::new(identity),
             joins: RefCell::new(BTreeMap::new()),
+            claims_made: Cell::new(0),
             prepared: RefCell::new(None),
             checkpoints: Box::new(MemoryCheckpoints::default()),
         }
@@ -595,7 +700,10 @@ impl ViaStore {
     }
 
     /// Sends one request to the store and answers `(status, body)`. A transport failure is
-    /// `unavailable` (503); a body over [`MAX_REPLY_BYTES`] is `invalid: too-large`.
+    /// `unavailable` (503). A body over [`MAX_REPLY_BYTES`] is dropped. On a 2xx that is
+    /// `invalid: too-large`, and a caller whose request may have changed the store makes it
+    /// [`unconfirmed`]. Any other status stands with an empty body: a flow retries on a 5xx
+    /// or 429, and takes a `400` as the refusal it is.
     async fn send(
         &self,
         method: &str,
@@ -628,7 +736,10 @@ impl ViaStore {
             .await
             .map_err(|e| unavailable(e.0))?;
         if reply.body.len() > MAX_REPLY_BYTES {
-            return Err(bad_request("too-large"));
+            if (200..300).contains(&reply.status) {
+                return Err(bad_request("too-large"));
+            }
+            return Ok((reply.status, Vec::new()));
         }
         Ok((reply.status, reply.body))
     }
@@ -743,7 +854,10 @@ impl ViaStore {
                     "the store's log page does not advance past seq {cursor}"
                 )));
             }
-            cursor = last + 1;
+            // The seq is the store's word until the log folds.
+            cursor = last
+                .checked_add(1)
+                .ok_or_else(|| bad_reply("the store's log page carries a seq no log reaches"))?;
             events.extend(page.events);
             if last >= page.head.seq {
                 done = true;
@@ -839,43 +953,50 @@ impl ViaStore {
         Ok((chain, head))
     }
 
-    /// The SCID this device's key speaks for: `identity`, else the key index's entry for the
-    /// device key (`None` when it sits in no log). The index's answer is a candidate, never
-    /// the binding: its log is admitted here first, and `identity` installs only when that
-    /// log lists this key — the executor's `trusted_listing`. A candidate that fails to
-    /// read, or names a log the key is not in, installs nothing and is never exposed (a
-    /// confirmed-but-revoked binding stays a binding: `position` judges validity).
+    /// The SCID this device's key speaks for: `identity`, else that of the accepted claim,
+    /// once its admitted log lists this key (`None` until then). The store's key index is not
+    /// asked: that a log lists the key does not say that the person chose it. A
+    /// confirmed-but-revoked binding stays a binding: `position` judges validity.
     async fn scid_of_self(&self) -> Result<Option<String>, RpcError> {
         if let Some(scid) = self.identity.borrow().as_ref() {
             return Ok(Some(scid.clone()));
         }
-        let key = self.device.key();
-        let (status, body) = self
-            .send("GET", &format!("/v1/keys/{key}"), None, Auth::None)
-            .await?;
-        match status {
-            200 => {
-                let entry: ad4m_ldk::identity::KeyIndexEntry = serde_json::from_slice(&body)
-                    .map_err(|e| {
-                        bad_reply(format!("the store's key index entry does not parse: {e}"))
-                    })?;
-                let Some(scid) = scid_of(&entry.did).map(str::to_string) else {
-                    return Err(bad_reply(format!(
-                        "the store's key index names {} for this key",
-                        entry.did
-                    )));
-                };
-                let (chain, _head) = self.chain(&scid).await?;
-                if chain.state().device_key_id_of(&self.device.key()).is_none() {
-                    // The index names a log this key is not in: nothing binds.
-                    return Ok(None);
-                }
-                *self.identity.borrow_mut() = Some(scid.clone());
-                Ok(Some(scid))
-            }
-            404 => Ok(None),
-            _ => Err(refused(status, &body)),
+        let accepted = self
+            .joins()
+            .values()
+            .find(|join| join.accepted)
+            .map(|join| join.scid.clone());
+        let Some(scid) = accepted else {
+            return Ok(None);
+        };
+        let (chain, _head) = self.chain(&scid).await?;
+        Ok(self.bind(&scid, &chain))
+    }
+
+    /// Binds `scid` if `chain` lists this device's key and an accept of it stands, and answers
+    /// the SCID this device speaks for. It runs after a log read and asks what is held now: a
+    /// `identity.cancelJoin` that ended during the read leaves nothing to bind.
+    fn bind(&self, scid: &str, chain: &KelChain) -> Option<String> {
+        let mut identity = self.identity.borrow_mut();
+        if identity.is_none()
+            && chain.state().device_key_id_of(&self.device.key()).is_some()
+            && self
+                .joins()
+                .values()
+                .any(|join| join.accepted && join.scid == scid)
+        {
+            *identity = Some(scid.to_string());
         }
+        identity.clone()
+    }
+
+    /// The claims held now. One nobody accepted is gone once its time is over, as a cancelled
+    /// one is.
+    fn joins(&self) -> RefMut<'_, BTreeMap<String, Join>> {
+        let now = self.clock.now();
+        let mut joins = self.joins.borrow_mut();
+        joins.retain(|_, join| join.accepted || now < join.until);
+        joins
     }
 
     /// This device key's position in its identity's log: `scid`, `key_id` and the verified
@@ -891,13 +1012,9 @@ impl ViaStore {
         };
         let (chain, head) = self.chain(&scid).await?;
         let state = chain.state();
-        let now = self.clock.now();
         let Some(key_id) = state
             .device_key_id_of(&self.device.key())
-            .filter(|id| {
-                state.bot_scope_at(id, chain.head().seq).is_none()
-                    && state.key_valid_at_time(id, chain.head().seq, now)
-            })
+            .filter(|id| !state.is_bot(id) && state.key_valid_at(id, chain.head().seq))
             .cloned()
         else {
             return Err(no_identity());
@@ -911,7 +1028,7 @@ impl ViaStore {
     }
 
     /// [`ViaStore::position`] as an option: `None` when this device's key speaks for no
-    /// identity, for calls that answer `null` or an empty list then (`takeMaster`, the
+    /// identity, for calls that answer nothing or an empty list then (`take_master`, the
     /// joined `inbox`).
     async fn maybe_position(&self) -> Result<Option<Position>, RpcError> {
         match self.position().await {
@@ -976,8 +1093,9 @@ impl ViaStore {
         let _ = self.as_device(position, "DELETE", &path, None).await;
     }
 
-    /// `identity.status`: the keys this device holds, the identity the key index settles,
-    /// and `keyId`, `revoked`, `head` from the folded log.
+    /// `identity.status`: the keys this device holds, the identity it speaks for
+    /// ([`ViaStore::scid_of_self`]), and `keyId`, `revoked`, `unlinked`, `head` from the
+    /// folded log.
     async fn status(&self) -> Result<Value, RpcError> {
         let mut out = json!({
             "did": Value::Null,
@@ -985,6 +1103,7 @@ impl ViaStore {
             "deviceEnc": self.enc.enc(),
             "keyId": Value::Null,
             "revoked": Value::Null,
+            "unlinked": Value::Null,
             "head": Value::Null,
             "fork": Value::Null,
             "storeBehind": Value::Null,
@@ -1003,10 +1122,9 @@ impl ViaStore {
         let state = chain.state();
         let key_id = state.key_id_of(&self.device.key());
         out["keyId"] = key_id.map_or(Value::Null, |id| json!(id));
-        out["revoked"] = key_id
-            .and_then(|id| state.keys.get(id))
-            .and_then(|r| r.revoked)
-            .map_or(Value::Null, |r| json!(r));
+        let record = key_id.and_then(|id| state.keys.get(id));
+        out["revoked"] = json!(record.and_then(|r| r.revoked));
+        out["unlinked"] = json!(record.and_then(|r| r.unlinked));
         out["head"] = serde_json::to_value(head).unwrap_or(Value::Null);
         Ok(out)
     }
@@ -1073,9 +1191,6 @@ impl ViaStore {
     /// store's log already holds the events (same hashes), else the conflict — the executor's
     /// `appended_elsewhere`.
     async fn publish(&self, params: &Value) -> Result<Value, RpcError> {
-        if !self.trusted() {
-            return Err(no_store_keys());
-        }
         let events: Vec<Event> = params["events"]
             .as_array()
             .ok_or_else(|| bad_request("no events"))?
@@ -1112,7 +1227,9 @@ impl ViaStore {
                 Some(body_bytes(&append)?),
                 Auth::None,
             )
-            .await?;
+            .await
+            // A success too large to read says nothing about the append: no refusal.
+            .map_err(unconfirmed)?;
         let head: SignedHead = match status {
             200..=299 => serde_json::from_value(
                 serde_json::from_slice::<Value>(&body)
@@ -1129,7 +1246,8 @@ impl ViaStore {
                 )
                 .map_err(|_| refused())?;
                 let from = events.iter().map(|e| e.seq).min().unwrap_or(0);
-                let (held_values, held_head, _) = self.log_from(&scid, from).await?;
+                let (held_values, held_head, _) =
+                    self.log_from(&scid, from).await.map_err(unconfirmed)?;
                 let held: Vec<Event> = held_values
                     .iter()
                     .map(Event::from_json)
@@ -1163,7 +1281,7 @@ impl ViaStore {
         }
         // And the confirmed log holds the very events sent, at their seqs: the admitted chain
         // (bound to its head, checkpoint kept) has their hashes there.
-        let (_, chain, _) = self.admitted(&scid).await?;
+        let (_, chain, _) = self.admitted(&scid).await.map_err(unconfirmed)?;
         if events
             .iter()
             .any(|e| ad4m_identity_core::event_hash(e).ok().as_ref() != chain.hash_at(e.seq))
@@ -1173,8 +1291,15 @@ impl ViaStore {
                 "bad-head: the confirmed log does not hold the events published",
             ));
         }
-        // The publish bound this key to `scid` when the log lists it; the index settles it on
-        // the next `scid_of_self`.
+        // An incept published from this device that lists its key is the person's own create:
+        // it binds without an accept.
+        let key = self.device.key();
+        if events
+            .iter()
+            .any(|e| matches!(&e.op, Op::Incept { add, .. } if add.iter().any(|d| d.sign == key)))
+        {
+            self.identity.borrow_mut().get_or_insert(scid);
+        }
         serde_json::to_value(head).map_err(|e| internal(e.to_string()))
     }
 
@@ -1218,21 +1343,26 @@ impl ViaStore {
             .ok_or_else(|| bad_request("offer is an offer string or link"))?;
         let offer =
             OfferString::parse_link(offer).map_err(|e| bad_request(format!("the offer: {e}")))?;
-        self.claim(&offer, params["hint"].as_str().map(str::to_string), params)
-            .await
+        self.claim(
+            &offer,
+            params["hint"].as_str().map(str::to_string),
+            params,
+            None,
+        )
+        .await
     }
 
     /// The claim of `offer` with this device's keys — `identity.claimOffer`, and a ticket
-    /// claimed through `identity.inbox` (which carries `can_keep_master`, not a param).
+    /// claimed through `identity.inbox` (which carries `can_keep_master`, not a param). `r` is
+    /// the device string's `r` the match code covers on the device-string path, else `None`;
+    /// it is never sent.
     async fn claim(
         &self,
         offer: &OfferString,
         hint: Option<String>,
         params: &Value,
+        r: Option<&str>,
     ) -> Result<Value, RpcError> {
-        if !self.trusted() {
-            return Err(no_store_keys());
-        }
         if offer.store.trim_end_matches('/') != self.endpoint.url.trim_end_matches('/') {
             return Err(error(
                 400,
@@ -1243,11 +1373,17 @@ impl ViaStore {
             ));
         }
         if let Some(scid) = self.scid_of_self().await? {
+            return Err(already_linked(&scid));
+        }
+        // `acceptJoin` names a claim by its offer id alone, which the offer's maker chooses.
+        if self
+            .joins()
+            .get(&offer.offer_id)
+            .is_some_and(|held| held.scid != offer.scid)
+        {
             return Err(error(
                 409,
-                format!(
-                    "already-linked: this device's key speaks for an identity already ({scid})"
-                ),
+                "offer-held: this device holds a claim of another identity under this offer id",
             ));
         }
         let secret = decode_secret(&offer.s)
@@ -1258,7 +1394,7 @@ impl ViaStore {
         let claim = make_claim(
             &offer.scid,
             &offer.offer_id,
-            secret,
+            *secret,
             self.device.as_ref(),
             self.enc.enc(),
             can_keep_master,
@@ -1273,27 +1409,33 @@ impl ViaStore {
                 Auth::None,
             )
             .await?;
-        self.joins
-            .borrow_mut()
-            .insert(offer.offer_id.clone(), offer.scid.clone());
+        // A repeat of a claim keeps what the person decided about it.
+        let accepted = self
+            .joins()
+            .entry(offer.offer_id.clone())
+            .or_insert_with(|| Join {
+                number: self.claims_made.replace(self.claims_made.get() + 1),
+                scid: offer.scid.clone(),
+                accepted: false,
+                until: self.clock.now().saturating_add(HELD_CLAIM_TTL_S),
+            })
+            .accepted;
         Ok(json!({
             "did": did_of(&offer.scid),
             "offerId": offer.offer_id,
-            "matchCode": match_code(&offer.scid, &offer.offer_id, &self.device.key()),
+            "matchCode": match_code(&offer.scid, &offer.offer_id, &self.device.key(), r),
             "kind": receipt["kind"],
             "expires": receipt["expires"],
+            "needsAccept": !accepted,
         }))
     }
 
-    /// `identity.joinStatus`: the offer's `state` for this device's key; on `spent` the log
-    /// lists the key and `identity` settles.
+    /// `identity.joinStatus`: the offer's `state` for this device's key. While the claim is not
+    /// accepted, a `claimed` or `spent` offer answers `awaiting-accept` and nothing binds. On
+    /// `spent` of an accepted one the log lists the key and `identity` settles. A claim
+    /// cancelled while the store answered is `404`.
     async fn join_status(&self, params: &Value) -> Result<Value, RpcError> {
-        let offer_id = params["offerId"]
-            .as_str()
-            .ok_or_else(|| bad_request("offerId"))?;
-        let Some(scid) = self.joins.borrow().get(offer_id).cloned() else {
-            return Err(error(404, "not-found: no claim of this device"));
-        };
+        let (offer_id, Join { number, scid, .. }) = self.join_of(params)?;
         let progress = self
             .fetch(
                 "GET",
@@ -1305,20 +1447,89 @@ impl ViaStore {
                 Auth::None,
             )
             .await?;
+        let accepted = self.join_still_held(params, number)?.accepted;
+        let state = match progress["state"].as_str() {
+            Some("claimed" | "spent") if !accepted => json!("awaiting-accept"),
+            _ => progress["state"].clone(),
+        };
         let mut out = json!({
-            "state": progress["state"],
+            "state": state,
             "did": did_of(&scid),
             "keyId": Value::Null,
             "seq": progress["seq"],
         });
-        if progress["state"].as_str() == Some("spent") {
+        if state == "spent" {
             let (chain, _head) = self.chain(&scid).await?;
-            if let Some(key_id) = chain.state().device_key_id_of(&self.device.key()) {
-                *self.identity.borrow_mut() = Some(scid.clone());
-                out["keyId"] = json!(key_id);
+            self.join_still_held(params, number)?;
+            if self.bind(&scid, &chain).as_ref() == Some(&scid) {
+                if let Some(key_id) = chain.state().device_key_id_of(&self.device.key()) {
+                    out["keyId"] = json!(key_id);
+                }
             }
         }
         Ok(out)
+    }
+
+    /// The claim `params.offerId` names; `404` when this device holds none under it.
+    fn join_of(&self, params: &Value) -> Result<(String, Join), RpcError> {
+        let offer_id = params["offerId"]
+            .as_str()
+            .ok_or_else(|| bad_request("offerId"))?;
+        let join = self.joins().get(offer_id).cloned().ok_or_else(no_claim)?;
+        Ok((offer_id.to_string(), join))
+    }
+
+    /// The claim `number` under `params.offerId`, asked again after an await: `404` when it
+    /// was cancelled or dropped meanwhile, also when the same offer was claimed again.
+    fn join_still_held(&self, params: &Value, number: u64) -> Result<Join, RpcError> {
+        let (_, join) = self.join_of(params)?;
+        if join.number != number {
+            return Err(no_claim());
+        }
+        Ok(join)
+    }
+
+    /// `identity.acceptJoin`: the person on this device accepts the claim of `offerId`, the one
+    /// call that lets a claim bind. Every other claim is dropped and the pre-join inbox is
+    /// closed. `409 already-linked` once this device is a device of an identity; an earlier
+    /// accept whose offer never spent is replaced.
+    async fn accept_join(&self, params: &Value) -> Result<Value, RpcError> {
+        let (offer_id, join) = self.join_of(params)?;
+        if !join.accepted {
+            if let Some(scid) = self.scid_of_self().await? {
+                return Err(already_linked(&scid));
+            }
+            // A cancel that ended during the log read is final: nothing is accepted.
+            let accepted = Join {
+                accepted: true,
+                ..self.join_still_held(params, join.number)?
+            };
+            *self.joins() = BTreeMap::from([(offer_id, accepted)]);
+            self.prepared.take();
+        }
+        Ok(json!({ "accepted": true }))
+    }
+
+    /// `identity.cancelJoin`: forgets the claim of `offerId`, so it never binds. `409
+    /// already-joined` once it has bound this device. A log that cannot be read does not keep
+    /// the person from cancelling a claim that has bound nothing.
+    async fn cancel_join(&self, params: &Value) -> Result<Value, RpcError> {
+        let (offer_id, join) = self.join_of(params)?;
+        if join.accepted {
+            let bound = match self.scid_of_self().await {
+                Ok(bound) => bound,
+                // What stands now: a call that ended during the read may have bound it.
+                Err(_) => self.identity(),
+            };
+            if bound.as_ref() == Some(&join.scid) {
+                return Err(error(
+                    409,
+                    "already-joined: this device is a device of the identity already",
+                ));
+            }
+        }
+        self.joins().remove(&offer_id);
+        Ok(json!({ "cancelled": true }))
     }
 
     /// `identity.devices`: the log's device keys as `DeviceView`s; the names stay in the
@@ -1334,14 +1545,13 @@ impl ViaStore {
             .keys
             .values()
             .map(|record| {
-                let scope = record.scopes.last().map(|(_, scope)| scope);
                 json!({
                     "keyId": record.id,
                     "sign": record.sign,
-                    "bot": scope.map(|s| json!({ "can": s.can, "expires": s.expires })),
-                    "expires": scope.map(|s| s.expires),
+                    "bot": record.bot,
                     "addedSeq": record.added,
                     "revokedSeq": record.revoked,
+                    "unlinkedSeq": record.unlinked,
                     "thisDevice": record.sign == key,
                 })
             })
@@ -1360,9 +1570,6 @@ impl ViaStore {
     /// `identity.prepareDevice`: the device string (`coasys:device:1:…`); `identity.inbox`
     /// reads its pre-join inbox until `expires`.
     async fn prepare_device(&self) -> Result<Value, RpcError> {
-        if !self.trusted() {
-            return Err(no_store_keys());
-        }
         let sign = self.device.key();
         let enc = self.enc.enc();
         let mut r = [0u8; 16];
@@ -1382,7 +1589,12 @@ impl ViaStore {
         *self.prepared.borrow_mut() = Some(Prepared {
             r,
             address,
-            store: format!("did:key:{}", self.endpoint.keys[0]),
+            stores: self
+                .endpoint
+                .keys
+                .iter()
+                .map(|key| format!("did:key:{key}"))
+                .collect(),
             expires,
         });
         Ok(json!({
@@ -1394,27 +1606,49 @@ impl ViaStore {
     }
 
     /// `identity.inbox`: the waiting messages of the pre-join inbox (while a device string is
-    /// live; a ticket that passes its checks is claimed at once, like the executor's
-    /// pre-join read) and of the joined inbox, by `id` and `kind` only.
+    /// live and no claim is accepted; a ticket that passes its checks is claimed at once, like
+    /// the executor's pre-join read, and held for `identity.acceptJoin`) and of the joined
+    /// inbox, by `id` and `kind` only.
     async fn inbox(&self, params: &Value) -> Result<Value, RpcError> {
         let mut entries = Vec::new();
         let prepared = self.prepared.borrow().clone();
-        if let Some(pre) = prepared {
+        if let Some(mut pre) = prepared {
             if self.clock.now() >= pre.expires {
                 self.prepared.take();
             } else {
                 let wait = params["wait"].as_u64().unwrap_or(0).min(8);
                 let path = format!("/v1/inbox/pre/{}", pre.address);
-                let auth = self.pre_auth(&pre, "GET", &path)?;
-                let listed = self
-                    .fetch(
-                        "GET",
-                        &format!("{path}?wait={wait}"),
-                        None,
-                        Auth::Pre(&auth),
-                    )
-                    .await?;
+                let read = format!("{path}?wait={wait}");
+                let mut others = pre.stores.len().saturating_sub(1);
+                let listed = loop {
+                    let auth = self.pre_auth(&pre, "GET", &path)?;
+                    match self.fetch("GET", &read, None, Auth::Pre(&auth)).await {
+                        // The store holds another of the trusted keys (it rotates its key).
+                        Err(e)
+                            if others > 0
+                                && e.code == 403
+                                && e.message == "forbidden: \"store\"" =>
+                        {
+                            others -= 1;
+                            pre.stores.rotate_left(1);
+                        }
+                        listed => break listed?,
+                    }
+                };
+                // The key that worked, for the next read: unless another device string
+                // replaced this one meanwhile.
+                if let Some(kept) = self.prepared.borrow_mut().as_mut() {
+                    if kept.r == pre.r {
+                        kept.stores.clone_from(&pre.stores);
+                    }
+                }
                 for message in listed.as_array().cloned().unwrap_or_default() {
+                    // At the cap the other messages wait in the store, as on the executor.
+                    if self.joins().values().filter(|join| !join.accepted).count()
+                        >= MAX_HELD_TICKETS
+                    {
+                        break;
+                    }
                     if let Some(entry) = self.take_ticket(&pre, &message).await? {
                         entries.push(entry);
                     }
@@ -1422,23 +1656,18 @@ impl ViaStore {
             }
         }
         if let Some(position) = self.maybe_position().await? {
-            let path = format!("/v1/inbox/{}/{}", position.scid, position.key_id);
-            let (status, body) = self.as_device(&position, "GET", &path, None).await?;
-            if status != 200 {
-                return Err(refused(status, &body));
-            }
-            let listed: Vec<Value> = serde_json::from_slice(&body)
-                .map_err(|e| bad_reply(format!("the store served {e}")))?;
+            let listed = self.joined_messages(&position).await?;
             let sealed_at = InboxAddress::Joined {
                 scid: position.scid.clone(),
                 key_id: position.key_id.clone(),
             };
             for message in listed {
                 let id = message["id"].as_str().unwrap_or_default().to_string();
-                match self
-                    .enc
-                    .open(&sealed_at, message["sealed"].as_str().unwrap_or_default())
-                {
+                match self.enc.open(
+                    &sealed_at,
+                    None,
+                    message["sealed"].as_str().unwrap_or_default(),
+                ) {
                     Ok(payload) => {
                         // `Opened` wipes the payload's secret on drop.
                         let payload = Opened(payload);
@@ -1461,13 +1690,46 @@ impl ViaStore {
         Ok(Value::Array(entries))
     }
 
-    /// A pre-join read's `X-Coasys-Inbox`, signed by `device` under `coasys:inbox`.
+    /// The joined inbox, over its pages: each starts after the `seq` of the last message of
+    /// the page before, until one is empty or [`INBOX_PAGES_PER_ROUND`] were read. Pages past
+    /// [`MAX_INBOX_ROUND_BYTES`] together fail the read.
+    async fn joined_messages(&self, position: &Position) -> Result<Vec<Value>, RpcError> {
+        let path = format!("/v1/inbox/{}/{}", position.scid, position.key_id);
+        let mut messages = Vec::new();
+        let mut after = 0;
+        let mut budget = MAX_INBOX_ROUND_BYTES;
+        for _ in 0..INBOX_PAGES_PER_ROUND {
+            // Each page is a request of its own, signed fresh.
+            let (status, body) = self
+                .as_device(position, "GET", &format!("{path}?after={after}"), None)
+                .await?;
+            if status != 200 {
+                return Err(refused(status, &body));
+            }
+            budget = budget.checked_sub(body.len()).ok_or_else(|| {
+                unavailable(format!(
+                    "the store's inbox passes {MAX_INBOX_ROUND_BYTES} bytes"
+                ))
+            })?;
+            let page: Vec<Value> = serde_json::from_slice(&body)
+                .map_err(|e| bad_reply(format!("the store served {e}")))?;
+            let Some(last) = page.last() else { break };
+            after = last["seq"]
+                .as_u64()
+                .filter(|seq| *seq > after)
+                .ok_or_else(|| bad_reply("the store's inbox page does not advance"))?;
+            messages.extend(page);
+        }
+        Ok(messages)
+    }
+
+    /// A pre-join read's `X-Coasys-Inbox`, signed by `device` under `coasys:inbox-read`.
     fn pre_auth(&self, pre: &Prepared, method: &str, path: &str) -> Result<PreInboxAuth, RpcError> {
         let mut nonce = [0u8; 16];
         self.random.fill(&mut nonce);
         sign_pre_auth(
             &pre.r,
-            &pre.store,
+            &pre.stores[0],
             method,
             path,
             &bs58::encode(nonce).into_string(),
@@ -1497,10 +1759,10 @@ impl ViaStore {
     ) -> Result<Option<Value>, RpcError> {
         let id = message["id"].as_str().unwrap_or_default().to_string();
         let sealed_at = InboxAddress::Pre(pre.address.clone());
-        let payload = match self
-            .enc
-            .open(&sealed_at, message["sealed"].as_str().unwrap_or_default())
-        {
+        // The seal covers the device string's `r`, which only the holder that scanned the
+        // string knows: a message sealed without it, or under another, does not open.
+        let sealed = message["sealed"].as_str().unwrap_or_default();
+        let payload = match self.enc.open(&sealed_at, Some(&pre.r), sealed) {
             Ok(payload) => Opened(payload),
             Err(EncOpenError::Sealed(_)) => {
                 self.ack_pre(pre, &id).await;
@@ -1523,6 +1785,8 @@ impl ViaStore {
         {
             Ok(Accept::ClaimOffer(ticket)) => ticket,
             Ok(_) => return Ok(None),
+            // Signed past the head of the log read: not judged yet, it waits for a newer log.
+            Err(InboxError::Behind(_)) => return Ok(None),
             Err(_) => {
                 self.ack_pre(pre, &id).await;
                 return Ok(None);
@@ -1536,13 +1800,21 @@ impl ViaStore {
                 &offer.0,
                 None,
                 &json!({ "canKeepMaster": self.can_keep_master }),
+                Some(&pre.r),
             )
             .await;
         drop(offer);
+        // As `take_ticket` on the executor: a rate limit or a store that is down may pass, so
+        // the ticket stays for the next round. (A claim the store did take ends the ticket
+        // there, whatever came of its answer.)
+        if matches!(&claimed, Err(e) if e.code == 429 || e.code >= 500) {
+            return Ok(None);
+        }
         self.ack_pre(pre, &id).await;
         match claimed {
             Ok(claim) => {
-                self.prepared.take();
+                // The inbox stays open: this claim is only held, and a ticket someone else
+                // delivered first must not keep the person's own from arriving.
                 Ok(Some(json!({
                     "id": id,
                     "kind": "offer-ticket",
@@ -1551,32 +1823,26 @@ impl ViaStore {
                     "did": claim["did"],
                     "offerId": claim["offerId"],
                     "matchCode": claim["matchCode"],
+                    "needsAccept": claim["needsAccept"],
                 })))
             }
-            // As `take_ticket` on the executor: after a failed claim the message is
-            // acknowledged and the read goes on. The error is not reported: the holder sees the
-            // offer still open and can send it again.
+            // Refused for good: the read goes on. The error is not reported: the holder sees
+            // the offer still open and can send it again.
             Err(_) => Ok(None),
         }
     }
 
-    /// `identity.takeMaster`: the oldest waiting master key sealed to this device, opened by
-    /// `enc` and checked against the fresh log ([`take_from`], the same open, check and choice
-    /// as a desktop's [`crate::WithEncKey`]); `null` when none waits. Each message that does
-    /// not open, is stale or fails the check is acknowledged (`DELETE`); a locked keystore
-    /// answers 503 and keeps them all.
-    async fn take_master(&self) -> Result<Value, RpcError> {
+    /// The oldest waiting master key sealed to this device, opened by `enc` and checked
+    /// against the fresh log ([`take_from`], the same open, check and choice as a desktop's
+    /// [`crate::WithEncKey`]); `None` when none waits. Each message that does not open, is
+    /// stale or fails the check is acknowledged (`DELETE`); a locked keystore answers 503 and
+    /// keeps them all.
+    async fn take(&self) -> Result<Option<TakenMaster>, RpcError> {
         let Some(position) = self.maybe_position().await? else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
         let (chain, _head) = self.chain(&position.scid).await?;
-        let path = format!("/v1/inbox/{}/{}", position.scid, position.key_id);
-        let (status, body) = self.as_device(&position, "GET", &path, None).await?;
-        if status != 200 {
-            return Err(refused(status, &body));
-        }
-        let listed: Vec<Value> = serde_json::from_slice(&body)
-            .map_err(|e| bad_reply(format!("the store served {e}")))?;
+        let listed = self.joined_messages(&position).await?;
         let messages: Vec<SealedInboxMessage> = listed
             .iter()
             .map(|message| SealedInboxMessage {
@@ -1602,15 +1868,7 @@ impl ViaStore {
         for id in &taken.drop {
             self.drop_joined(&position, id).await;
         }
-        Ok(match taken.master {
-            Some(master) => json!({
-                "messageId": master.message_id,
-                "did": master.did,
-                "index": master.index,
-                "secret": bs58::encode(master.secret.expose()).into_string(),
-            }),
-            None => Value::Null,
-        })
+        Ok(taken.master)
     }
 
     /// `identity.inboxAck`: `DELETE` of message `id` of the joined inbox, signed by `device`;
@@ -1635,19 +1893,10 @@ impl ViaStore {
             RouteAddress::Pre { pre } => format!("/v1/inbox/pre/{pre}"),
             RouteAddress::Joined { scid, key_id } => format!("/v1/inbox/{scid}/{key_id}"),
         };
-        let bind = params
-            .get("bind")
-            .filter(|b| !b.is_null())
-            .map(|b| serde_json::from_value::<InboxBind>(b.clone()))
-            .transpose()
-            .map_err(|e| bad_request(format!("bind: {e}")))?;
-        let write = InboxWrite {
-            sealed: params["sealed"]
-                .as_str()
-                .ok_or_else(|| bad_request("sealed"))?
-                .to_string(),
-            bind,
-        };
+        // The caller's request signs the whole write, so every field of it goes on (`ttl`
+        // included): the store compares the body's hash and cuts the message's life to it.
+        let write: InboxWrite = serde_json::from_value(params.clone())
+            .map_err(|e| bad_request(format!("the write: {e}")))?;
         let request = signed_request_of(&params["request"])?;
         self.fetch(
             "PUT",
@@ -1694,7 +1943,8 @@ impl ViaStore {
     /// the bytes the request's `bodyHash` covers — and the caller's master-signed request or
     /// `device`'s. An envelope with an empty `sig` is this device's write: its `signer` must
     /// be this device key's id, and `device` signs the envelope here (the executor signs it
-    /// in the wallet). A signed envelope — a master-signed write — passes unchanged.
+    /// in the wallet). A signed envelope — a master-signed write — passes unchanged. Answers
+    /// `{version, sig, receipt}`, as the executor does.
     async fn record_put(&self, params: &Value) -> Result<Value, RpcError> {
         let mut sealed: SealedRecord = serde_json::from_value(params["record"].clone())
             .map_err(|e| bad_request(format!("record: {e}")))?;
@@ -1713,7 +1963,7 @@ impl ViaStore {
             position = Some(at);
         }
         let body = body_bytes(&sealed)?;
-        if let Some(request) = params.get("request").filter(|r| !r.is_null()) {
+        let mut stored = if let Some(request) = params.get("request").filter(|r| !r.is_null()) {
             let request = signed_request_of(request)?;
             let scid = record_scid(&request, "PUT")?;
             self.fetch(
@@ -1722,7 +1972,7 @@ impl ViaStore {
                 Some(body),
                 Auth::Request(&request),
             )
-            .await
+            .await?
         } else {
             let position = match position {
                 Some(at) => at,
@@ -1733,27 +1983,69 @@ impl ViaStore {
             if !(200..300).contains(&status) {
                 return Err(refused(status, &reply));
             }
-            serde_json::from_slice(&reply).map_err(|e| bad_reply(format!("the store served {e}")))
+            serde_json::from_slice::<Value>(&reply)
+                .map_err(|e| bad_reply(format!("the store served {e}")))?
+        };
+        // The store answers `{version, receipt}`; the envelope's `sig` completes the
+        // executor's answer. The writer checks the receipt (`crate::record`).
+        if !stored.is_object() {
+            return Err(bad_reply(
+                "the store answered the record write with no object",
+            ));
         }
+        stored["sig"] = json!(sealed.sig);
+        Ok(stored)
     }
 
-    /// `identity.unwrapRecordKey`: `enc` unwraps this device's entry of the identity's record
-    /// — local.
-    async fn unwrap_record_key(&self, params: &Value) -> Result<Value, RpcError> {
+    /// `identity.signHolderFact`: `device` signs which master key it keeps and in which vault
+    /// (none without `masterIndex` and `vault`), as its fact number `n`. The scid and the key id
+    /// are this device's own position, never the caller's. The phone is its own custody service,
+    /// so the call is never refused for a caller.
+    async fn sign_holder_fact(&self, params: &Value) -> Result<Value, RpcError> {
+        let kept = match params.get("masterIndex").filter(|v| !v.is_null()) {
+            Some(index) => Some(
+                index
+                    .as_u64()
+                    .and_then(|index| u32::try_from(index).ok())
+                    .ok_or_else(|| bad_request("masterIndex is a u32"))?,
+            ),
+            None => None,
+        };
+        let vault = match params.get("vault").filter(|v| !v.is_null()) {
+            Some(vault) => Some(
+                vault
+                    .as_str()
+                    .and_then(|vault| vault.parse::<VaultId>().ok())
+                    .ok_or_else(|| bad_request("vault is a vault id"))?,
+            ),
+            None => None,
+        };
+        let kept = match (kept, vault) {
+            (Some(index), Some(vault)) => Some((index, vault)),
+            (None, None) => None,
+            _ => return Err(bad_request("masterIndex and vault go together")),
+        };
+        let n = params["n"].as_u64().ok_or_else(|| bad_request("n"))?;
+        let position = self.position().await?;
+        let mut fact = HolderFact::unsigned(&position.scid, &position.key_id, kept, n);
+        let bytes = fact
+            .signing_bytes()
+            .map_err(|e| bad_request(e.to_string()))?;
+        fact.sig = encode_proof_value(&self.device.sign(&bytes));
+        serde_json::to_value(&fact).map_err(|e| internal(e.to_string()))
+    }
+
+    /// `enc` unwraps this device's entry of the identity's record — local.
+    async fn unwrap_key(&self, wrapped: &str) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
         let Some(scid) = self.scid_of_self().await? else {
             return Err(no_identity());
         };
-        let wrapped = params["wrapped"]
-            .as_str()
-            .ok_or_else(|| bad_request("wrapped"))?;
-        let key = self
-            .enc
+        self.enc
             .unwrap_record_key(&scid, wrapped)
             .map_err(|e| match e {
                 EncOpenError::Sealed(e) => error(400, format!("open: {e}")),
                 EncOpenError::Unavailable(_) => unavailable("the wallet is locked"),
-            })?;
-        Ok(json!({ "key": bs58::encode(key.expose()).into_string() }))
+            })
     }
 
     /// `identity.requests`: `GET /v1/requests/{scid}?since=` signed by `device`.
@@ -1889,8 +2181,31 @@ impl Drop for HeldOffer {
 }
 
 #[async_trait(?Send)]
+impl KeyCalls for ViaStore {
+    async fn take_master(&self) -> Result<Option<TakenMaster>, RpcError> {
+        self.take().await
+    }
+
+    async fn unwrap_record_key(
+        &self,
+        wrapped: &str,
+    ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
+        self.unwrap_key(wrapped).await
+    }
+}
+
+#[async_trait(?Send)]
 impl ExecutorRpc for ViaStore {
+    fn keys(&self) -> &dyn KeyCalls {
+        self
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        // With no store key nothing is signed or committed; reads still answer, and those
+        // `device` signs refuse in `position`.
+        if !self.trusted() && SIGNS_OR_COMMITS.contains(&method) {
+            return Err(no_store_keys());
+        }
         match method {
             "identity.status" => self.status().await,
             "identity.log" => self.log(&params).await,
@@ -1902,15 +2217,16 @@ impl ExecutorRpc for ViaStore {
             "identity.offers" => self.offers(&params).await,
             "identity.claimOffer" => self.claim_offer(&params).await,
             "identity.joinStatus" => self.join_status(&params).await,
+            "identity.acceptJoin" => self.accept_join(&params).await,
+            "identity.cancelJoin" => self.cancel_join(&params).await,
             "identity.devices" => self.devices().await,
             "identity.prepareDevice" => self.prepare_device().await,
             "identity.inbox" => self.inbox(&params).await,
             "identity.inboxAck" => self.inbox_ack(&params).await,
-            "identity.takeMaster" => self.take_master().await,
             "identity.inboxPut" => self.inbox_put(&params).await,
             "identity.record" => self.record(&params).await,
             "identity.recordPut" => self.record_put(&params).await,
-            "identity.unwrapRecordKey" => self.unwrap_record_key(&params).await,
+            "identity.signHolderFact" => self.sign_holder_fact(&params).await,
             "identity.requests" => self.requests(&params).await,
             "identity.postRequest" => self.post_request(&params).await,
             "identity.deleteRequest" => self.delete_request(&params).await,

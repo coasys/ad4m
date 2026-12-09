@@ -29,7 +29,11 @@ pub fn encode_x25519_multikey(public_key: &[u8; 32]) -> Multikey {
     format!("z{}", bs58::encode(bytes).into_string())
 }
 
-/// The X25519 public key inside a multikey. Any other key type is refused.
+/// The X25519 public key inside a multikey. Any other key type is refused, and so is a
+/// non-canonical u-coordinate (RFC 7748: the top bit set, or a value of 2^255 − 19 or more).
+/// X25519 reads such bytes as another encoding of a canonical key, so with them two different
+/// multikeys could name one key; without them the multikey text is the key's identity. HPKE
+/// also cannot open a seal made to them.
 pub fn decode_x25519_multikey(multikey: &str) -> Option<[u8; 32]> {
     if multikey.len() > X25519_MULTIKEY_TEXT_MAX {
         return None;
@@ -41,7 +45,12 @@ pub fn decode_x25519_multikey(multikey: &str) -> Option<[u8; 32]> {
     }
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes[2..]);
-    Some(key)
+    is_canonical_u(&key).then_some(key)
+}
+
+/// True when the little-endian `u` is below 2^255 − 19 (`ed ff … ff 7f`).
+fn is_canonical_u(u: &[u8; 32]) -> bool {
+    u[31] < 0x7f || (u[31] == 0x7f && (u[0] < 0xed || u[1..31].iter().any(|b| *b != 0xff)))
 }
 
 /// True when `key` is an X25519 encryption multikey.
@@ -97,7 +106,9 @@ mod tests {
 
     #[test]
     fn the_length_limit_fits_the_longest_x25519_multikey() {
-        let key = [0xff; 32];
+        // The largest canonical key: p − 1.
+        let mut key = [0xff; 32];
+        (key[0], key[31]) = (0xec, 0x7f);
         let longest = encode_x25519_multikey(&key);
         assert_eq!(
             1 + bs58::encode([0xff; 34]).into_string().len(),
@@ -105,6 +116,26 @@ mod tests {
         );
         assert!(longest.len() <= X25519_MULTIKEY_TEXT_MAX);
         assert_eq!(decode_x25519_multikey(&longest), Some(key));
+    }
+
+    #[test]
+    fn a_non_canonical_x25519_encoding_is_refused() {
+        let mut p = [0xff; 32];
+        (p[0], p[31]) = (0xed, 0x7f);
+        let mut above_p = p;
+        above_p[0] = 0xff;
+        // The same key as [5; 32] to X25519, which ignores the top bit.
+        let mut top_bit = [5; 32];
+        top_bit[31] |= 0x80;
+        for bytes in [p, above_p, top_bit, [0xff; 32]] {
+            let enc = encode_x25519_multikey(&bytes);
+            assert_eq!(decode_x25519_multikey(&enc), None, "{bytes:02x?}");
+            assert!(!is_usable_x25519_multikey(&enc));
+        }
+        // A high byte below p's does not make a value large.
+        let mut low = [0xff; 32];
+        low[31] = 0x7e;
+        assert!(is_x25519_multikey(&encode_x25519_multikey(&low)));
     }
 
     #[test]

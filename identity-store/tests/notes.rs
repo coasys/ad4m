@@ -5,7 +5,7 @@
 mod common;
 
 use ad4m_identity_core::link::OfferKind;
-use ad4m_identity_core::{verify_note, BotScope, Event, VouchNote};
+use ad4m_identity_core::{verify_note, Event, VouchNote};
 use ad4m_ldk::identity::LogPage;
 use axum::http::StatusCode;
 use identity_store::Settings;
@@ -71,13 +71,6 @@ async fn ask_note(
     let body = serde_json::to_vec(&json!({ "token": token })).unwrap();
     let header = person.request(key_id, signer, "POST", &path, &body, t.now() + 60);
     t.send("POST", &path, Some(body), Some(header)).await
-}
-
-fn bot_scope(expires: u64) -> BotScope {
-    BotScope {
-        can: vec!["read".into()],
-        expires,
-    }
 }
 
 #[tokio::test]
@@ -304,16 +297,9 @@ async fn a_note_request_by_a_device_key_or_the_master_is_201_and_by_a_bot_or_rev
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let bot = Device::new("alice bot");
-    let bot_id = t
-        .link(
-            &mut alice,
-            &bot,
-            OfferKind::Bot,
-            Some(bot_scope(T0 + 86_400)),
-        )
-        .await;
+    let bot_id = t.link(&mut alice, &bot, OfferKind::Bot).await;
     let phone = Device::new("alice phone");
-    let phone_id = t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    let phone_id = t.link(&mut alice, &phone, OfferKind::Device).await;
     let revoke = alice.revoke(&[&phone_id]);
     assert_eq!(
         t.append_push(&mut alice, revoke).await.status,
@@ -502,7 +488,7 @@ async fn a_device_revoked_while_the_voucher_waits_gets_403_and_the_slot_stays_fr
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    let phone_id = t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    let phone_id = t.link(&mut alice, &phone, OfferKind::Device).await;
     server.hold();
     let revoke = alice.revoke(&[&phone_id]);
     let (reply, revoked) =

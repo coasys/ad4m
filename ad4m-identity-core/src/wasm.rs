@@ -26,15 +26,15 @@
 //! deviceString(sign, enc, r, exp, hint: string | undefined, store): string;
 //! preInboxAddress(sign, r): string;
 //! preInboxBytes(auth): Uint8Array;  preInboxHeader(auth, sig): string;
-//! openMessage(enc: EncKey, address, sealed): InboxPayload;
+//! openMessage(enc: EncKey, address, r, sealed): InboxPayload;
 //! ticketScid(payload): string | undefined;
 //! checkMessage(payload, me: string, chain: KelHandle, now: number): Accept;
 //! claimBytes(ticket, deviceKey, encKey, canKeepMaster): Uint8Array;
 //! claim(ticket, deviceKey, encKey, canKeepMaster, hint: string | undefined, coSig): Claim;
-//! matchCode(scid, offerId, deviceKey): string;
+//! matchCode(scid, offerId, deviceKey, r): string;
 //! bodyHash(body: Uint8Array): string;
 //! requestBytes(req): Uint8Array;  requestHeader(req, sig): string;
-//! openRecord(sealed, receipt, chain: KelHandle, stores: string[], keyId, enc: EncKey): PrivateRecord;
+//! openRecord(sealed, receipt, chain: KelHandle, stores: string[], seen: Seen | undefined, keyId, enc: EncKey): { record: PrivateRecord, seen: Seen };
 //! pickerDevices(record): { keyId, name, kind, address }[];
 //! statementBytes(statement): Uint8Array;  signedStatement(statement, sig): { statement, sig };
 //! ```
@@ -49,6 +49,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::device::{self, EncKey as Enc, Failure};
 use crate::inbox::Accept;
+use crate::record::Seen;
 use crate::{error_code, KelChain as Chain};
 
 fn to_js(value: &Value) -> Result<JsValue, JsValue> {
@@ -352,11 +353,16 @@ pub fn pre_inbox_header(auth: JsValue, sig: &str) -> Result<String, JsValue> {
     device::pre_auth_header(&value_of(&auth)?, sig).map_err(failed)
 }
 
-/// Opens an inbox message sealed to `enc` at the pre-join `address`: the `InboxPayload`. It is
-/// not checked: `checkMessage` does that against the log.
+/// Opens an inbox message sealed to `enc` at the pre-join `address` with the device string's `r`:
+/// the `InboxPayload`. It is not checked: `checkMessage` does that against the log.
 #[wasm_bindgen(js_name = openMessage)]
-pub fn open_message(enc: &EncKeyJs, address: &str, sealed: &str) -> Result<JsValue, JsValue> {
-    json_of(&device::open_message(&enc.key, address, sealed).map_err(failed)?)
+pub fn open_message(
+    enc: &EncKeyJs,
+    address: &str,
+    r: &str,
+    sealed: &str,
+) -> Result<JsValue, JsValue> {
+    json_of(&device::open_message(&enc.key, address, r, sealed).map_err(failed)?)
 }
 
 /// The identity a message's offer ticket is for (the log to fetch before `checkMessage`).
@@ -419,10 +425,10 @@ pub fn claim(
     )
 }
 
-/// The match code both screens show.
+/// The match code both screens show; `r` is the device string's `r`.
 #[wasm_bindgen(js_name = matchCode)]
-pub fn match_code(scid: &str, offer_id: &str, device_key: &str) -> String {
-    device::match_code(scid, offer_id, device_key)
+pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: &str) -> String {
+    device::match_code(scid, offer_id, device_key, r)
 }
 
 /// The `bodyHash` of a store request for `body`.
@@ -444,27 +450,36 @@ pub fn request_header(req: JsValue, sig: &str) -> Result<String, JsValue> {
 }
 
 /// The private record, opened with `enc` through the entry `key_id` after the receipt, the
-/// writer's signature and the log have been checked. `stores` are the store keys trusted.
+/// writer's signature and the log have been checked. `stores` are the store keys trusted. `seen`
+/// is what the device accepted of this identity's record before (`undefined` for a first read): an
+/// older record is refused. It returns `{ record, seen }`, `seen` raised to this record, for the
+/// caller to keep for the next read.
 #[wasm_bindgen(js_name = openRecord)]
 pub fn open_record(
     sealed: JsValue,
     receipt: JsValue,
     chain: &KelHandle,
     stores: Vec<String>,
+    seen: JsValue,
     key_id: &str,
     enc: &EncKeyJs,
 ) -> Result<JsValue, JsValue> {
-    json_of(
-        &device::open_record(
-            &typed(&sealed)?,
-            &typed(&receipt)?,
-            &chain.chain,
-            &stores,
-            key_id,
-            &enc.key,
-        )
-        .map_err(failed)?,
+    let mut seen_now: Seen = if seen.is_undefined() || seen.is_null() {
+        Seen::default()
+    } else {
+        typed(&seen)?
+    };
+    let record = device::open_record(
+        &typed(&sealed)?,
+        &typed(&receipt)?,
+        &chain.chain,
+        &stores,
+        &mut seen_now,
+        key_id,
+        &enc.key,
     )
+    .map_err(failed)?;
+    json_of(&json!({ "record": record, "seen": seen_now }))
 }
 
 /// The devices of an opened record that run an executor: `{ keyId, name, kind, address }[]`.

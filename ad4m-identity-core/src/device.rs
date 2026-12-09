@@ -29,7 +29,7 @@ use crate::inbox::{
 };
 use crate::keys::{x25519_multikey_of, X25519Secret};
 use crate::link::{self, Claim, DeviceString, LinkError, CLAIM_DOMAIN};
-use crate::record::{self, PrivateRecord, RecordError, RecordReceipt, SealedRecord};
+use crate::record::{self, PrivateRecord, RecordError, RecordReceipt, SealedRecord, Seen};
 use crate::requests::{SignedStoreRequest, StoreRequest};
 use crate::KelChain;
 
@@ -203,11 +203,18 @@ pub fn request_header(req: &Value, sig: &str) -> Result<String, Failure> {
     })
 }
 
-/// Opens an inbox message sealed to `enc` at the pre-join `address`.
-pub fn open_message(enc: &EncKey, address: &str, sealed: &str) -> Result<InboxPayload, Failure> {
+/// Opens an inbox message sealed to `enc` at the pre-join `address`, which the sender sealed
+/// with the device string's `r`.
+pub fn open_message(
+    enc: &EncKey,
+    address: &str,
+    r: &str,
+    sealed: &str,
+) -> Result<InboxPayload, Failure> {
     Ok(inbox::open(
         &enc.0,
         &InboxAddress::Pre(address.to_string()),
+        Some(r),
         sealed,
     )?)
 }
@@ -283,9 +290,9 @@ pub fn claim(
     Ok(claim)
 }
 
-/// The match code both screens show.
-pub fn match_code(scid: &str, offer_id: &str, device_key: &str) -> String {
-    link::match_code(scid, offer_id, device_key)
+/// The match code both screens show; `r` is the device string's `r`, which the code covers.
+pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: &str) -> String {
+    link::match_code(scid, offer_id, device_key, Some(r))
 }
 
 /// The bytes the device key signs for a key statement (`coasys:session`): a login or a renewal
@@ -315,12 +322,15 @@ pub fn proof_value(signature: &[u8]) -> Result<String, Failure> {
 
 /// The record `sealed` of the identity whose log is `chain`, opened with `enc` through the
 /// entry `key_id`, after the store's `receipt` (signed by one of `stores`, `did:key:…` as a store
-/// names itself) and the writer's signature have been checked.
+/// names itself) and the writer's signature have been checked. `seen` is what the device has
+/// accepted of this identity's record so far: an older record is refused, and the marks rise
+/// once this one opens (a first read passes `Seen::default()`).
 pub fn open_record(
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
     chain: &KelChain,
     stores: &[String],
+    seen: &mut Seen,
     key_id: &str,
     enc: &EncKey,
 ) -> Result<PrivateRecord, Failure> {
@@ -329,7 +339,7 @@ pub fn open_record(
         .filter_map(|s| s.strip_prefix("did:key:").map(str::to_string))
         .collect();
     Ok(record::open_record(
-        sealed, receipt, chain, &keys, key_id, &enc.0,
+        sealed, receipt, chain, &keys, seen, key_id, &enc.0,
     )?)
 }
 
