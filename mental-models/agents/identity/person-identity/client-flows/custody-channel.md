@@ -25,6 +25,8 @@ The **custody channel** is the set of calls that the desktop app's **custody ser
 - [rust-executor/src/config.rs](../../../../../rust-executor/src/config.rs): `read_custody_credential`, `is_custody_credential`, `refuse_custody_channel_without_its_credential`.
 - [rust-executor/src/identity/inbox.rs](../../../../../rust-executor/src/identity/inbox.rs): `pull_inbox`, `inbox_sealed`.
 - [ad4m-identity-client/src/enc.rs](../../../../../ad4m-identity-client/src/enc.rs): `EncKey`, `WithEncKey`.
+- [ad4m-custody/src/service.rs](../../../../../ad4m-custody/src/service.rs): the custody service that makes these calls.
+- [ad4m-custody/src/sidecar.rs](../../../../../ad4m-custody/src/sidecar.rs): the same service as a sidecar process.
 - [docs-src/identity/did-scid-coasys-1.md](../../../../../docs-src/identity/did-scid-coasys-1.md): the specification.
 
 </details>
