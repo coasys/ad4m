@@ -2279,8 +2279,8 @@ jobs:
           command: npm test
 
   deploy-scripts:
-    # Checks the shell scripts in deploy/staging on every pipeline (about
-    # 20 s, no build needed), in two steps:
+    # Checks the shell scripts in deploy/staging and the release's checksum
+    # script on every pipeline (about 20 s, no build needed), in these steps:
     #
     # 1. shellcheck, a static linter for shell scripts. It parses the script
     #    without running it and reports the classic shell bugs: unquoted
@@ -2310,6 +2310,9 @@ jobs:
     #    and a bug there is what turns a failed deploy into a node that stays
     #    down. The stubs make the whole run take seconds and touch nothing
     #    outside a temp dir.
+    #
+    # 3. scripts/release-checksum.test.sh checks the SHA-256 line that the
+    #    release workflows publish beside each executor binary.
     machine: true
     resource_class: coasys/marvin-light
     steps:
@@ -2325,7 +2328,8 @@ jobs:
             echo "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87  $dir/shellcheck.tar.xz" | sha256sum -c -
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             # -x follows `source`d files, so a sourced helper is checked too.
-            "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh
+            "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh \
+              scripts/release-checksum.sh scripts/release-checksum.test.sh
             # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
             "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh
             rm -rf "$dir"
@@ -2333,6 +2337,11 @@ jobs:
           name: update.sh test
           # Stubbed build and systemd; see the job comment above.
           command: deploy/staging/test/update.test.sh
+      - run:
+          # The `.sha256` line the release workflows publish beside each executor binary
+          # checks a download with `sha256sum -c` and refuses an altered one. No network.
+          name: release-checksum.sh test
+          command: bash scripts/release-checksum.test.sh
       - run:
           name: docker AI env test
           # docker/ai-env.sh against a fake executor: the AD4M_AI_* variables register

@@ -123,7 +123,17 @@ jobs:
         with:
           tag_name: ${{ steps.create_tag.outputs.version }}
           release_name: ADAM (Launcher & CLI binaries) ${{ steps.create_tag.outputs.version }} Prerelease
-          body: See the assets to download this version and install.
+          body: |
+            See the assets to download this version and install.
+
+            The headless executor for servers is `ad4m-cli-executor-linux-<version>-x64` (Linux x86_64) or `ad4m-cli-executor-macos-<version>-aarch64` (macOS, Apple silicon). Each has a `.sha256` file beside it. Download both into one folder and check the binary before you run it:
+
+            ```
+            sha256sum -c ad4m-cli-executor-linux-<version>-x64.sha256          # Linux
+            shasum -a 256 -c ad4m-cli-executor-macos-<version>-aarch64.sha256  # macOS
+            ```
+
+            Both print `OK` for an intact download. See `docs-src/headless-executor.md` for running it.
           draft: true
           prerelease: true
 
@@ -275,6 +285,18 @@ jobs:
         asset_name: ad4m-cli-client-linux-${{ steps.extract_version.outputs.version }}-x64
         asset_content_type: application/octet-stream
 
+    # The headless executor that servers run is this asset, not a build of their own. It starts
+    # here (`--version` needs no data folder), and its SHA-256 goes beside it under the asset's
+    # name, so a download checks with `sha256sum -c`.
+    - name: Check the headless executor and write its SHA-256
+      env:
+        ASSET: ad4m-cli-executor-linux-${{ steps.extract_version.outputs.version }}-x64
+      run: |
+        bin=target/release/ad4m-executor
+        "$bin" --version
+        bash scripts/release-checksum.sh "$bin" "$ASSET" > "target/release/$ASSET.sha256"
+        cat "target/release/$ASSET.sha256"
+
     - name: Upload Release AD4M CLI executor Linux Binary
       id: upload-release-linux-ad4m-cli-executor-binary
       uses: actions/upload-release-asset@v1
@@ -285,6 +307,16 @@ jobs:
         asset_path: target/release/ad4m-executor
         asset_name: ad4m-cli-executor-linux-${{ steps.extract_version.outputs.version }}-x64
         asset_content_type: application/octet-stream
+
+    - name: Upload Release AD4M CLI executor Linux Binary SHA-256
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ needs.create-release.outputs.upload_url }}
+        asset_path: target/release/ad4m-cli-executor-linux-${{ steps.extract_version.outputs.version }}-x64.sha256
+        asset_name: ad4m-cli-executor-linux-${{ steps.extract_version.outputs.version }}-x64.sha256
+        asset_content_type: text/plain
 
   # ============================================================================
   # macOS Binary Build - Uses aggressive caching (Docker not available on macOS)
@@ -463,6 +495,18 @@ jobs:
         asset_name: ad4m-cli-client-macos-${{ steps.extract_version.outputs.version }}-aarch64
         asset_content_type: application/octet-stream
 
+    # Apple silicon only (no macOS Intel build). The binary is arm64 and starts here; its
+    # SHA-256 goes beside it under the asset's name.
+    - name: Check the headless executor and write its SHA-256
+      env:
+        ASSET: ad4m-cli-executor-macos-${{ steps.extract_version.outputs.version }}-aarch64
+      run: |
+        bin=target/release/ad4m-executor
+        [ "$(lipo -archs "$bin")" = arm64 ] || { echo "$bin is $(lipo -archs "$bin"), not arm64"; exit 1; }
+        "$bin" --version
+        bash scripts/release-checksum.sh "$bin" "$ASSET" > "target/release/$ASSET.sha256"
+        cat "target/release/$ASSET.sha256"
+
     - name: Upload Release AD4M CLI executor macOS Binary
       id: upload-release-macos-ad4m-cli-executor-binary
       uses: actions/upload-release-asset@v1
@@ -473,6 +517,16 @@ jobs:
         asset_path: /Users/runner/work/ad4m/ad4m/target/release/ad4m-executor
         asset_name: ad4m-cli-executor-macos-${{ steps.extract_version.outputs.version }}-aarch64
         asset_content_type: application/octet-stream
+
+    - name: Upload Release AD4M CLI executor macOS Binary SHA-256
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ needs.create-release.outputs.upload_url }}
+        asset_path: /Users/runner/work/ad4m/ad4m/target/release/ad4m-cli-executor-macos-${{ steps.extract_version.outputs.version }}-aarch64.sha256
+        asset_name: ad4m-cli-executor-macos-${{ steps.extract_version.outputs.version }}-aarch64.sha256
+        asset_content_type: text/plain
 
   # ============================================================================
   # Windows Binary Build - Re-enabled now that V8 uses pre-built binaries

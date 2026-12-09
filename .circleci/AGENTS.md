@@ -120,6 +120,16 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
     `pr` set of a scenario on neither list.
   - To move a test, add it to its list; to bring one back, remove it.
 
+### Release artefacts
+
+CircleCI does not build them; GitHub workflows do. `publish.yml` (a release) and
+`publish_staging.yml` (a prerelease) build the headless executor for Linux x86_64 and
+macOS arm64, start each with `--version`, and upload it with its `.sha256` line made by
+`scripts/release-checksum.sh`. `publish-images.yml` tests and pushes the `identity-store`
+and `link-server` images on their own tags, and writes the digest into the tag's release
+(`.github/actions/record-image-release`). The `deploy-scripts` job runs
+`scripts/release-checksum.test.sh`.
+
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
