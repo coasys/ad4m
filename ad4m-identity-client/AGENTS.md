@@ -141,8 +141,12 @@ master key for the person.
   A vault that keeps no key says nothing by itself: `refresh_master` writes `false` on its own
   device's `true` entry (`sweep_emptied` with `own`), whichever vault it names, only when
   `Vault::keeps_master` answers `false`, the note holds no `MarkOwed` layer and
-  `vault_emptying` is false. A caller runs `refresh_master` on an empty vault too, or a lost
-  key stays listed.
+  `vault_emptying` is false. A caller that is not the custody service writes that `false` without
+  a holder fact (`sign_facts` keeps the older one). So the sweep also takes a `false` entry whose
+  own fact still says that it keeps a key, once a probe of `sign_holder_fact` answers one; a
+  caller it answers `None` writes nothing more. Both cases are `record::claims_master`. A caller
+  runs `refresh_master` on an empty vault too, or a lost key stays listed; one that read the
+  record already may skip it while `claims_master` is false for its own entry.
   A vault outside this crate (WE desktop, phone) must implement both methods with a
   compare-and-swap on the whole note (all nested layers) and persist it as opaque serde JSON.
 - **One unlock per flow** (`Vault::unlock`): linking signs the offer, the list requests, the

@@ -106,7 +106,9 @@ request box), is informative.
   the bot mark, and `held_master` the index such a fact says the device keeps, only when the
   fact also carries that master's signature over the same bytes (`masterSig`, added by
   `HolderFact::prove`): a device that gave the key up still signs facts, so keeping a master
-  is proven by the master, while keeping none needs the device alone. The fact's `vault`
+  is proven by the master, while keeping none needs the device alone. `claims_master` says
+  whether the record still says a device keeps one: `holdsMaster: true`, or `false` beside an
+  `own_fact` that says it keeps one (the state a write without the fact leaves). The fact's `vault`
   says where the copy is, so a writer cannot move a device's copy to another vault. `n` orders one
   device's facts: the signer takes it above the entry's fact and the writer's mark, and a reader
   that saw it refuses a lower one (`Seen`, above). `next_fact_n` is the one rule for the next

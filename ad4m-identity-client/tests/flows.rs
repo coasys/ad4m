@@ -8044,6 +8044,124 @@ async fn a_refresh_of_a_lost_vault_touches_no_other_vaults_entry() {
     }
 }
 
+/// The `holdsMaster` and `n` of the holder fact that device `key_id` itself signed.
+async fn signed_word(x: &Custody, vault: &dyn Vault, did: &str, key_id: &str) -> (bool, u64) {
+    let chain = chain_of(x, did).await;
+    let opened = record::read(x, vault, did).await.unwrap().unwrap();
+    let fact = record_core::own_fact(&chain, key_id, &opened.record.devices[key_id]).unwrap();
+    (fact.holds_master, fact.n)
+}
+
+/// A caller that the executor signs no fact for still unlists the device whose vault lost the
+/// key, and its older word that it keeps one stays. The next refresh of the custody service
+/// ends that word with a newer one, so a writer that lists the old copy again makes no copy.
+#[tokio::test]
+async fn a_custody_refresh_ends_the_fact_that_a_refused_one_left() {
+    for wiped in [false, true] {
+        let (a, desk, vault, desk_vault, did) = two_vaults(214).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        let (_, listed_in, _) = custody_claim(&a, &vault, &did, "d2").await;
+        let (holds, proven_n) = signed_word(&a, &vault, &did, "d2").await;
+        assert!(holds);
+        let desk_vault = if wiped {
+            MemoryVault::new()
+        } else {
+            lose_the_key(&desk_vault, &scid);
+            desk_vault
+        };
+
+        desk.fake().not_custody.set(true);
+        refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert_eq!(
+            custody_claim(&a, &vault, &did, "d2").await,
+            (HoldsMaster::No, None, Some(true)),
+            "wiped: {wiped}"
+        );
+        assert_eq!(signed_word(&a, &vault, &did, "d2").await, (true, proven_n));
+
+        desk.fake().not_custody.set(false);
+        refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        let (holds, n) = signed_word(&a, &vault, &did, "d2").await;
+        assert!(!holds, "wiped: {wiped}");
+        assert!(n > proven_n, "wiped: {wiped}: {n} <= {proven_n}");
+        let puts = desk.fake().record_puts.get();
+        refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert_eq!(desk.fake().record_puts.get(), puts, "written once");
+
+        record::write(
+            &a,
+            &vault,
+            &did,
+            &[Change::Holds {
+                key_id: "d2".into(),
+                index: 0,
+                vault: listed_in.unwrap(),
+            }],
+            &OsRandom,
+        )
+        .await
+        .unwrap();
+        let removed = remove_master(&a, &vault, &did, &OsRandom).await;
+        assert!(
+            matches!(removed, Err(ClientError::OnlyCopy)),
+            "wiped: {wiped}: {removed:?}"
+        );
+    }
+}
+
+/// A caller that the executor signs no fact for writes the `false` once: its later refreshes
+/// find the older fact and write nothing. An entry that is offered the key again is left as it
+/// is, by the custody service too.
+#[tokio::test]
+async fn a_refused_refresh_writes_a_lost_key_once() {
+    let (a, desk, vault, desk_vault, did) = two_vaults(215).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    lose_the_key(&desk_vault, &scid);
+    desk.fake().not_custody.set(true);
+    refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let left = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    let puts = desk.fake().record_puts.get();
+
+    for _ in 0..2 {
+        let refreshed = refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert!(matches!(refreshed, Refreshed::Unknown), "{refreshed:?}");
+    }
+    assert_eq!(desk.fake().record_puts.get(), puts);
+    let after = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(after.version, left.version);
+    assert_eq!(
+        custody_claim(&a, &vault, &did, "d2").await,
+        (HoldsMaster::No, None, Some(true))
+    );
+
+    let offered = Change::Offered {
+        key_id: "d2".into(),
+        index: 0,
+    };
+    record::write(&a, &vault, &did, &[offered], &OsRandom)
+        .await
+        .unwrap();
+    desk.fake().not_custody.set(false);
+    refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(desk.fake().record_puts.get(), puts);
+    assert_eq!(
+        custody_claim(&a, &vault, &did, "d2").await.0,
+        HoldsMaster::Offered
+    );
+}
+
 /// The master index that the entry of `key_id` proves it holds, by its own holder fact.
 async fn proven_index(x: &Custody, vault: &dyn Vault, did: &str, key_id: &str) -> Option<u32> {
     let chain = chain_of(x, did).await;

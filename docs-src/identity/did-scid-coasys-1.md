@@ -1236,7 +1236,7 @@ current master key:
   current master key in another vault, signed earlier by that device and the master key. This
   does not prove that the copy still exists. A device counts while the record keeps a
   qualifying positive holder fact of it (a rename keeps the old fact, a rotation ends it). A device whose vault lost
-  the key writes a fact that it keeps none at its next refresh (below); a device that can no
+  the key writes a fact that it keeps none at its next refresh by the custody service (below); a device that can no
   longer sign counts until it is revoked. A rolled-back store can show a removed copy. The
   recovery words remain the way back. A listed copy is another device valid at the head that
   the log lets keep it, listed
@@ -1310,7 +1310,10 @@ current master key:
   finds that the vault keeps no key, none waits in the inbox, and the record still lists this
   device `holdsMaster: true`, the app writes `false` on that entry, with its `holderFact` saying
   it keeps none, and on the entries that name this vault. The entry of this device goes `false`
-  whichever `vault` it names, because a wiped vault has a new id. The app writes nothing while
+  whichever `vault` it names, because a wiped vault has a new id. An app that is not the custody
+  service writes the `false` without a `holderFact`, so the older one stays. A later refresh of
+  the custody service that finds that entry `false` beside a fact saying that the device keeps a
+  key writes the fact that it keeps none. The app writes nothing while
   the vault cannot say whether it keeps a key, while the device's custody note holds an intent
   or a receipt, or while a removal of the vault is pending.
 - *Lists itself at creation.* The record's first version, written right after the `incept`

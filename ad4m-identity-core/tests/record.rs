@@ -1495,6 +1495,39 @@ fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
     assert_eq!(held(&log, "d2", d2), None);
 }
 
+/// The record claims a master key for a device whose entry says `true`, or says `false` beside
+/// the device's own fact that it keeps one. An offer, a `false` with no fact, a "keeps none"
+/// fact and a fact another key signed claim none.
+#[test]
+fn a_record_claims_a_master_by_the_entry_or_the_devices_own_fact() {
+    let log = devices_log();
+    let entry = |holds: HoldsMaster, fact: Option<HolderFact>| {
+        let mut entry = record_fixture().devices.remove("d1").unwrap();
+        entry.holds_master = holds;
+        entry.holder_fact = fact;
+        entry
+    };
+    let keeps = holder_fact(&log, 1, Some(0), 1, &dev(1));
+    for (holds, fact, claims) in [
+        (HoldsMaster::Yes, None, true),
+        (HoldsMaster::No, Some(keeps.clone()), true),
+        (HoldsMaster::No, None, false),
+        (
+            HoldsMaster::No,
+            Some(holder_fact(&log, 1, None, 2, &dev(1))),
+            false,
+        ),
+        (
+            HoldsMaster::No,
+            Some(holder_fact(&log, 1, Some(0), 1, &dev(2))),
+            false,
+        ),
+        (HoldsMaster::Offered, Some(keeps), false),
+    ] {
+        assert_eq!(claims_master(&log.chain, "d1", &entry(holds, fact)), claims);
+    }
+}
+
 /// The device key signs on after the device removed the master, so its signature alone keeps no
 /// master: the named master signs the same fact, its counter included.
 #[test]

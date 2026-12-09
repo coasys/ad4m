@@ -153,8 +153,10 @@
 //! **A lost key.** A vault can lose its key with no removal: it is wiped, or the app is
 //! installed again and the device key survives. The record then still lists the device holding,
 //! and another holder's removal counts that entry. So a [`refresh_master`] that finds no key
-//! lists its own device `false`, with its "keeps none" fact ([`sweep_emptied`]). A device
-//! that can no longer sign writes nothing: it counts until the log revokes it.
+//! lists its own device `false`, with its "keeps none" fact ([`sweep_emptied`]). A caller that
+//! is not the custody service writes the `false` without the fact, and the next such refresh
+//! of the custody service writes the fact. A device that can no longer sign writes nothing: it
+//! counts until the log revokes it.
 //!
 //! Why a mark never outlives a release (a happens-before argument, not one atomic step): every
 //! holder mark reads the note again inside its record write, after the record version it
@@ -222,7 +224,8 @@ use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{InboxAddress, InboxError, MASTER_TTL_S};
 use ad4m_identity_core::link::may_keep_master;
 use ad4m_identity_core::record::{
-    next_fact_n, DeviceEntry, HolderFact, HoldsMaster, PrivateRecord, RecordError, VaultId,
+    claims_master, next_fact_n, DeviceEntry, HolderFact, HoldsMaster, PrivateRecord, RecordError,
+    VaultId,
 };
 use ad4m_identity_core::{Event, KelChain, KeyId};
 use ad4m_ldk::identity::InboxWrite;
@@ -2650,9 +2653,12 @@ async fn mark_kept_again<R: ExecutorRpc>(
 /// is followed by its own mark, which this write never overwrites. `None`: nothing written.
 ///
 /// - `own: None`, after a removal forgot the key: written when an entry names `here`.
-/// - `own: Some`, a [`refresh_master`] that found no key: written only while the record lists
-///   that device, the executor's own, `holdsMaster: true`. Its entry goes `false` whichever
-///   vault it names (a wiped vault draws a new id), with its "keeps none" fact. Not while the
+/// - `own: Some`, a [`refresh_master`] that found no key: written while the record lists that
+///   device, the executor's own, `holdsMaster: true`. Its entry goes `false` whichever vault it
+///   names (a wiped vault draws a new id), with its "keeps none" fact. A caller that is not the
+///   custody service gets no fact ([`ViaExecutor::sign_holder_fact`]), so its write leaves the
+///   device's older fact that it keeps a key beside the `false`. Written for that state too,
+///   once the executor signs this caller a fact, and only then. Not while the
 ///   vault cannot say that it keeps none ([`Vault::keeps_master`]), while an acquisition is on
 ///   the device's custody note, or while a removal of the vault is pending
 ///   ([`vault_emptying`]).
@@ -2666,7 +2672,10 @@ async fn sweep_emptied<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Option<u64>, ClientError> {
     let idle = Cell::new(false);
-    let check = |record: Option<&PrivateRecord>, _: &KelChain| {
+    // Whether a `false` beside the positive fact waits for a caller that gets facts, and whether
+    // this one does. Asked only for that state.
+    let (unretired, signs) = (Cell::new(false), Cell::new(false));
+    let check = |record: Option<&PrivateRecord>, chain: &KelChain| {
         let holds = match own {
             None => {
                 record.is_some_and(|r| r.devices.values().any(|e| e.vault == Some(here)))
@@ -2675,7 +2684,13 @@ async fn sweep_emptied<R: ExecutorRpc>(
             Some(own) => {
                 record
                     .and_then(|r| r.devices.get(own))
-                    .is_some_and(|entry| entry.holds_master == HoldsMaster::Yes)
+                    .is_some_and(|entry| {
+                        // A `false` beside a positive fact: only a caller that gets facts.
+                        let unsigned = entry.holds_master == HoldsMaster::No;
+                        let claims = claims_master(chain, own, entry);
+                        unretired.set(claims && unsigned && !signs.get());
+                        claims && (!unsigned || signs.get())
+                    })
                     && !vault.keeps_master(scid)?
                     && !vault.custody_note(scid, own)?.is_some_and(|note| {
                         note.layers()
@@ -2699,10 +2714,18 @@ async fn sweep_emptied<R: ExecutorRpc>(
         });
         changes.push(Change::HolderFact { kept: None });
     }
-    match record::write_if(executor, vault, did, &changes, &check, random).await {
-        Ok(version) => Ok(Some(version)),
-        Err(ClientError::CustodyNoteMoved) if idle.get() => Ok(None),
-        Err(e) => Err(e),
+    loop {
+        match record::write_if(executor, vault, did, &changes, &check, random).await {
+            Ok(version) => return Ok(Some(version)),
+            Err(ClientError::CustodyNoteMoved) if idle.get() => {}
+            Err(e) => return Err(e),
+        }
+        // As in [`record::lacks_fact`]: the signature asked for tells whether this caller gets
+        // facts, and is dropped. A caller that gets none would write at every refresh.
+        if !unretired.take() || executor.sign_holder_fact(None, 1).await?.is_none() {
+            return Ok(None);
+        }
+        signs.set(true);
     }
 }
 
