@@ -27,7 +27,7 @@
 //! The batch that ends phase 1 writes the mark `Ready`.
 
 use crate::rt::time::{Duration, Instant};
-use deno_core::anyhow::{anyhow, Error};
+use anyhow::{anyhow, Error};
 use oxigraph::model::{NamedNode, NamedNodeRef, NamedOrBlankNode, TermRef};
 use oxigraph::store::{Store, Transaction};
 use std::collections::VecDeque;

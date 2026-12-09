@@ -140,7 +140,7 @@ move the whole data folder. `agent.import` is not local only either — but it i
 implemented: its handler answers "Agent import not yet implemented". The guard table marks
 the local-only methods "local only". `runtime.setConfig` is not local only as a whole: it refuses each `machine` key to a caller
 off this machine (`config_rpc`). `identity.custodyStatus`, `identity.inboxSealed` (the
-joined inbox still sealed to the custody service's key), the custody key in
+joined inbox still sealed to the custody service's key), `identity.signHolderFact`, the custody key in
 `identity.claimOffer` and `identity.prepareDevice` (when they carry a custody key), and, with the
 channel on, `identity.inboxAck` add the
 custody channel's own check (`identity::custody::admit`: the custody credential on a loopback
@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-249 methods: Cap 85, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 14.
+251 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -291,7 +291,7 @@ the guard checked:
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
 | `identity.acceptJoin` | `Operator`, local only |
 | `identity.cancelJoin` | `Operator`, local only |
-| `identity.claimOffer` | `Operator` |
+| `identity.claimOffer` | `UserOrOperator(agent:UPDATE)` |
 | `identity.cosignIncept` | `UserOrOperator(agent:SIGN)` |
 | `identity.custodyStatus` | `Operator`, local only |
 | `identity.deleteRequest` | `UserOrOperator(agent:UPDATE)` |
@@ -302,6 +302,7 @@ the guard checked:
 | `identity.inboxPut` | `Cap(agent:UPDATE)` |
 | `identity.inboxSealed` | `Operator`, local only |
 | `identity.joinStatus` | `Cap(agent:READ)` |
+| `identity.keyOwner` | `Cap(agent:READ)` |
 | `identity.log` | `Cap(agent:READ)` |
 | `identity.offers` | `Cap(agent:READ)` |
 | `identity.openOffer` | `Cap(agent:UPDATE)` |
@@ -314,6 +315,7 @@ the guard checked:
 | `identity.requests` | `UserOrOperator(agent:READ)` |
 | `identity.resetLog` | `Operator` |
 | `identity.resolve` | `Cap(agent:READ)` |
+| `identity.signHolderFact` | `Operator`, local only |
 | `identity.status` | `Cap(agent:READ)` |
 | `identity.unlinkSelf` | `UserLoginOrOperator(agent:UPDATE)` |
 | `identity.unwrapRecordKey` | `Operator`, local only |

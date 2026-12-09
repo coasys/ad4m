@@ -70,7 +70,7 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod writer_tests;
 
-use deno_core::anyhow::{anyhow, Error};
+use anyhow::{anyhow, Error};
 use oxigraph::store::Store;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};

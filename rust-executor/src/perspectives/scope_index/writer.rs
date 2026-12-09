@@ -17,7 +17,7 @@
 //! Applying the same diff twice therefore changes nothing the second time,
 //! and the order links arrive in does not matter.
 
-use deno_core::anyhow::{anyhow, Error};
+use anyhow::{anyhow, Error};
 use oxigraph::model::{
     GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Term, TermRef, Triple,
 };

@@ -31,7 +31,7 @@
 //! that was building keeps its mark at the start of its build: the build
 //! covers the file's links with the rest.
 
-use deno_core::anyhow::Error;
+use anyhow::Error;
 use oxigraph::model::{NamedNode, NamedNodeRef, Term, TermRef};
 use oxigraph::store::Store;
 use std::collections::{HashMap, HashSet};

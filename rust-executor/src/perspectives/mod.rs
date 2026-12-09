@@ -1,5 +1,11 @@
+// AI: not in the web executor (wasm32).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod agent_session;
+#[cfg(target_arch = "wasm32")]
+#[path = "../web/stubs/agent_session.rs"]
 pub(crate) mod agent_session;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod agent_session_tests;
 pub mod auto_processor;
 pub(crate) mod content_address;
@@ -18,10 +24,16 @@ pub(crate) mod hardwired_class;
 pub(crate) mod hosted_status;
 pub(crate) mod ingest;
 pub mod instances;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod interpretation;
+#[cfg(target_arch = "wasm32")]
+#[path = "../web/stubs/interpretation.rs"]
 pub mod interpretation;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod interpretation_e2e;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod interpretation_harness_e2e;
 // `pub(crate)` so test modules outside `perspectives` (e.g. the MCP flow
 // tools, which read flow state through the same loaders) can seed a real
@@ -30,6 +42,7 @@ mod interpretation_harness_e2e;
 #[cfg(test)]
 mod ingest_proof_tests;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod interpretation_test_support;
 pub mod memory_diagnostics;
 pub mod migration;
@@ -89,12 +102,10 @@ static FAIL_METADATA_SWEEP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::ne
 
 /// Remove the links in the store's metadata vocabulary that `p`'s store holds
 /// (see [`sparql_store::SparqlStore::purge_link_metadata_links`]).
-fn sweep_link_metadata(p: &PerspectiveInstance) -> Result<usize, deno_core::anyhow::Error> {
+fn sweep_link_metadata(p: &PerspectiveInstance) -> Result<usize, anyhow::Error> {
     #[cfg(test)]
     if FAIL_METADATA_SWEEP.lock().unwrap().contains(&p.uuid) {
-        return Err(deno_core::anyhow::anyhow!(
-            "induced metadata-vocabulary sweep failure"
-        ));
+        return Err(anyhow::anyhow!("induced metadata-vocabulary sweep failure"));
     }
     p.sparql_store.purge_link_metadata_links()
 }
@@ -839,9 +850,15 @@ pub async fn import_perspective(
     // `instance.links` is already `LinkExpression`. Decorating just to persist
     // would convert back at the store boundary. Missing status defaults to
     // Local, matching the previous decorate path (not Shared).
+    // A link in the store's own metadata vocabulary is skipped, as
+    // `SparqlStore::reload` and `import_links_file` skip it: no store keeps
+    // one, and the write path refuses it, which would fail the whole import.
     let additions: Vec<crate::types::LinkExpression> = instance
         .links
         .into_iter()
+        .filter(|link| {
+            !sparql_store::is_link_metadata(link.data.predicate.as_deref().unwrap_or(""))
+        })
         .map(|mut link| {
             if link.status.is_none() {
                 link.status = Some(LinkStatus::Local);
@@ -1032,6 +1049,45 @@ mod tests {
         assert_eq!(imported_links[0].data.source, test_link.data.source);
         assert_eq!(imported_links[0].proof.signature, test_link.proof.signature);
 
+        remove_perspective(&handle.uuid).await;
+    }
+
+    #[tokio::test]
+    async fn an_import_skips_a_link_in_the_store_metadata_vocabulary() {
+        setup();
+        let handle = PerspectiveHandle::new_from_name("Import with metadata".to_string());
+        let link = |predicate: &str| LinkExpression {
+            author: "did:test:author".to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            data: Link {
+                source: "test://source".to_string(),
+                predicate: Some(predicate.to_string()),
+                target: "test://target".to_string(),
+            },
+            proof: ExpressionProof {
+                key: "test-key".to_string(),
+                signature: "test-signature".to_string(),
+                anchor: None,
+            },
+            status: Some(LinkStatus::Local),
+        };
+        let metadata = "ad4m://system/status";
+        assert!(sparql_store::is_link_metadata(metadata));
+
+        import_perspective(SerializedPerspective {
+            handle: handle.clone(),
+            links: vec![link("test://predicate"), link(metadata)],
+        })
+        .await
+        .expect("the metadata link is skipped, not a failure");
+
+        let links = get_perspective(&handle.uuid)
+            .unwrap()
+            .get_links(&LinkQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].data.predicate.as_deref(), Some("test://predicate"));
         remove_perspective(&handle.uuid).await;
     }
 

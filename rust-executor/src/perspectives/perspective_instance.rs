@@ -35,10 +35,10 @@ use crate::types::{
     PerspectiveExpression, PerspectiveHandle, PerspectiveLinkEvent, PerspectiveLinkUpdatedEvent,
     PerspectiveState, PerspectiveStateFilter,
 };
-use ad4m_client::literal::Literal;
+use ad4m_literal::Literal;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use chrono::DateTime;
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
 use futures::future;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -104,6 +104,8 @@ mod import;
 mod language_broadcasts;
 // Committing one queued pending-diff row, a batch at a time.
 mod commit_pending_row;
+// A link re-check's wait for the write in progress.
+mod write_barrier;
 
 #[cfg(test)]
 #[path = "perspective_instance_subscription_tests.rs"]
@@ -221,7 +223,7 @@ pub(crate) fn model_query_sends_cursor(query_json: &str) -> bool {
 fn refuse_before_empty_model_answer(
     classes: &super::model_query::QueryClasses,
     query_input: &super::model_query::ModelQueryInput,
-) -> Result<(), deno_core::anyhow::Error> {
+) -> Result<(), anyhow::Error> {
     match classes {
         super::model_query::QueryClasses::Union(_) => {
             super::model_query::refuse_union_reads(query_input)
@@ -278,6 +280,7 @@ mod touches_shape_tests {
             status: Some(LinkStatus::Shared),
             verdict: None,
             person: None,
+            by_bot: None,
         }
     }
 
@@ -1302,7 +1305,7 @@ impl PerspectiveInstance {
     pub fn sync_existing_links_to_sparql(
         &self,
         links: &[DecoratedLinkExpression],
-    ) -> Result<(), deno_core::anyhow::Error> {
+    ) -> Result<(), anyhow::Error> {
         let link_exprs: Vec<LinkExpression> = links
             .iter()
             .map(|l| {
@@ -1328,23 +1331,11 @@ impl PerspectiveInstance {
         let mut retry = LINK_LANGUAGE_RETRY_MIN;
         // One immediate check after an install that worked, rather than a wait.
         let mut just_installed = false;
-        // Whether this perspective was just published here, so the attach
-        // owes the room the creator's links. This records what this loop
-        // iteration observes: a Synced callback from the language can arrive
-        // before the first read and overwrite the state, so the flag is not
-        // a guaranteed pre-empt. The flag is memory-only and is lost if the
-        // executor restarts between publish and attach. A failed install
-        // below, or the language's own early `Synced` emit, overwrites
-        // `NeighbourhoodCreationInitiated`; the flag accumulates across
-        // retries so attach does not read the state directly.
-        let mut owes_publish_push = false;
         while !self.is_teardown.load(Ordering::Acquire) {
             let Some(nh) = self.persisted.load().neighbourhood.clone() else {
                 self.wakes.link_language.notified().await;
                 continue;
             };
-            owes_publish_push |=
-                self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated;
             log::debug!(
                 "ensure_link_language: checking language {} for perspective",
                 nh.data.link_language
@@ -1352,8 +1343,7 @@ impl PerspectiveInstance {
 
             match LanguageController::language_by_address(nh.data.link_language.clone()).await {
                 Ok(Some(language)) => {
-                    self.attach_link_language(&nh, language, owes_publish_push)
-                        .await;
+                    self.attach_link_language(&nh, language).await;
                     return;
                 }
                 Ok(None) if !just_installed => {
@@ -1405,17 +1395,45 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Make `language` this perspective's link language, then let the sync
-    /// loop run its first sync at once. `owes_publish_push`: this executor
-    /// published the neighbourhood, so push the links made before the attach
-    /// (`share_links_after_publish`). The caller decides it, as the state may
-    /// no longer say `NeighbourhoodCreationInitiated` by now.
+    /// Make `language` this perspective's link language, queue the shared
+    /// links after a publish, then let the sync loop run its first sync at
+    /// once. After a publish the state is `NeighbourhoodCreationInitiated`,
+    /// and only this leaves it, once the links are queued
+    /// (`update_perspective_state` holds back every other writer), so a
+    /// restart before that finds it again. While the shared links cannot be
+    /// queued, it retries with the backoff of `ensure_link_language`; it
+    /// stops at teardown.
     async fn attach_link_language(
         &self,
         nh: &crate::types::DecoratedNeighbourhoodExpression,
         mut language: Language,
-        owes_publish_push: bool,
     ) {
+        // After a publish: the links made before the neighbourhood existed
+        // were never sent. They are queued before the language is set, so
+        // neither the pending-diffs loop nor a fallback pass (both need the
+        // language) sends a row while a retry waits: the retry would queue
+        // the sent links again. The pending-diffs loop polls the queue every
+        // tick, so it needs no wake. The state moves on only after they are
+        // queued: after that, a fallback pass refuses to send most of the
+        // shared set (`fallback_push_refused`), and a restart queues them
+        // again only when it finds `NeighbourhoodCreationInitiated`.
+        if self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated {
+            let mut retry = LINK_LANGUAGE_RETRY_MIN;
+            while !self.queue_unsent_shared_links().await {
+                if self.is_teardown.load(Ordering::Acquire) {
+                    return;
+                }
+                log::error!(
+                    "attach_link_language: could not queue the shared links of perspective {}, retrying in {:?}",
+                    self.uuid, retry
+                );
+                tokio::select! {
+                    _ = sleep(retry) => retry = std::cmp::min(retry * 2, LINK_LANGUAGE_RETRY_MAX),
+                    // Teardown wakes this loop.
+                    _ = self.wakes.link_language.notified() => {}
+                }
+            }
+        }
         let registered = self.register_local_agents(&mut language, None).await;
 
         *self.link_language.write().await = Some(language.clone());
@@ -1434,13 +1452,16 @@ impl PerspectiveInstance {
                 );
             })
             .await;
-        if owes_publish_push {
-            self.share_links_after_publish().await;
+        // Callers read this state as "the language is usable", so it follows
+        // the language. The sync loop waits for it (it skips its turns in
+        // `NeighbourhoodCreationInitiated`), and this wake runs its first
+        // sync.
+        if let Err(e) = self
+            .write_perspective_state(PerspectiveState::LinkLanguageInstalledButNotSynced)
+            .await
+        {
+            log::error!("Error updating perspective state: {:?}", e);
         }
-        self.update_perspective_state_log_error(
-            PerspectiveState::LinkLanguageInstalledButNotSynced,
-        )
-        .await;
         self.wakes.sync.notify_one();
     }
 
@@ -1466,29 +1487,37 @@ impl PerspectiveInstance {
                 // perspective-sync capability, the sync loop has nothing
                 // to do — mark the perspective synced and stop polling
                 // so we don't burn a task slot on a no-op tick forever.
+                // In `NeighbourhoodCreationInitiated` that one write would be
+                // held back and lost: the attach sets the language before it
+                // leaves that state, so wait for its wake.
                 if !link_language.has(crate::languages::capability::Capability::PerspectiveSync) {
-                    let _ = self
-                        .update_perspective_state(PerspectiveState::Synced)
-                        .await;
-                    return;
-                }
-                match link_language.sync().await {
-                    Ok(_) => {
-                        current_interval = BASE_INTERVAL;
-                        // Transition to Synced state on successful sync
+                    if self.persisted.load().state
+                        != PerspectiveState::NeighbourhoodCreationInitiated
+                    {
                         let _ = self
                             .update_perspective_state(PerspectiveState::Synced)
                             .await;
+                        return;
                     }
-                    Err(e) => {
-                        log::error!("Error calling sync on link language: {:?}", e);
-                        current_interval =
-                            std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL);
-                        let _ = self
-                            .update_perspective_state(
-                                PerspectiveState::LinkLanguageInstalledButNotSynced,
-                            )
-                            .await;
+                } else {
+                    match link_language.sync().await {
+                        Ok(_) => {
+                            current_interval = BASE_INTERVAL;
+                            // Transition to Synced state on successful sync
+                            let _ = self
+                                .update_perspective_state(PerspectiveState::Synced)
+                                .await;
+                        }
+                        Err(e) => {
+                            log::error!("Error calling sync on link language: {:?}", e);
+                            current_interval =
+                                std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL);
+                            let _ = self
+                                .update_perspective_state(
+                                    PerspectiveState::LinkLanguageInstalledButNotSynced,
+                                )
+                                .await;
+                        }
                     }
                 }
             }
@@ -1749,7 +1778,26 @@ impl PerspectiveInstance {
         }
     }
 
+    /// Sets and announces the state, except out of
+    /// `NeighbourhoodCreationInitiated`: that state records that a published
+    /// perspective's shared links are not queued yet, and only
+    /// `attach_link_language` leaves it.
     pub async fn update_perspective_state(&self, state: PerspectiveState) -> Result<(), AnyError> {
+        let creating = PerspectiveState::NeighbourhoodCreationInitiated;
+        if self.persisted.load().state == creating && state != creating {
+            log::debug!(
+                "Perspective {} stays {:?} until its shared links are queued; held back {:?}",
+                self.uuid,
+                creating,
+                state
+            );
+            return Ok(());
+        }
+        self.write_perspective_state(state).await
+    }
+
+    /// `update_perspective_state` without its hold on the creation state.
+    async fn write_perspective_state(&self, state: PerspectiveState) -> Result<(), AnyError> {
         if self.persisted.load().state != state {
             let handle = update_perspective_with(&self.uuid, |h| h.state = state.clone())
                 .await
@@ -3635,7 +3683,7 @@ impl PerspectiveInstance {
     /// text is caller-supplied, so it uses `query_arbitrary` rather than
     /// `query` (no wire-format re-encoding of coincidentally-named
     /// `?target`/`?t` bindings; see `SparqlStore::query_arbitrary`).
-    pub fn sparql_query(&self, query: String) -> Result<String, deno_core::anyhow::Error> {
+    pub fn sparql_query(&self, query: String) -> Result<String, anyhow::Error> {
         self.sparql_query_stopped(&EvalStop::none(), &query)
     }
 
@@ -3646,7 +3694,7 @@ impl PerspectiveInstance {
         &self,
         stop: &EvalStop,
         query: &str,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         self.sparql_store.query_arbitrary(stop, query)
     }
 
@@ -3692,7 +3740,7 @@ impl PerspectiveInstance {
         &self,
         stop: EvalStop,
         query: String,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         self.sparql_store.query_cancellable(&stop, &query).await
     }
 
@@ -4001,7 +4049,7 @@ impl PerspectiveInstance {
         &self,
         class_name: &str,
         query_json: &str,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         let classes = super::model_query::QueryClasses::One(class_name.to_string());
         self.model_query_classes(&classes, query_json).await
     }
@@ -4011,7 +4059,7 @@ impl PerspectiveInstance {
         &self,
         classes: &super::model_query::QueryClasses,
         query_json: &str,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         self.model_query_classes_stopped(&EvalStop::none(), classes, query_json)
             .await
     }
@@ -4023,7 +4071,7 @@ impl PerspectiveInstance {
         stop: &EvalStop,
         classes: &super::model_query::QueryClasses,
         query_json: &str,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         self.run_model_query(stop, classes, query_json, MODEL_QUERY_SHAPE_WAIT)
             .await
     }
@@ -4036,7 +4084,7 @@ impl PerspectiveInstance {
         class_name: &str,
         query_json: &str,
         shape_wait: Duration,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         let classes = super::model_query::QueryClasses::One(class_name.to_string());
         self.run_model_query(&EvalStop::none(), &classes, query_json, shape_wait)
             .await
@@ -4051,9 +4099,9 @@ impl PerspectiveInstance {
         classes: &super::model_query::QueryClasses,
         query_json: &str,
         shape_wait: Duration,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         let mut query_input: super::model_query::ModelQueryInput = serde_json::from_str(query_json)
-            .map_err(|e| deno_core::anyhow::anyhow!("Failed to parse model query: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to parse model query: {}", e))?;
 
         // A malformed `after` fails the same way however the query would have
         // been answered: the empty results below (a hard-wired class nothing
@@ -4073,7 +4121,7 @@ impl PerspectiveInstance {
         // of N is N *valid* outputs, never N rows later thinned. Malformed or
         // mis-placed filters error rather than silently admit everything.
         let produced_by_flow = super::model_query::take_produced_by_flow(&mut query_input)
-            .map_err(deno_core::anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg)?;
 
         // Cross-peer safety: on a shared perspective we may be asked about
         // a class whose SHACL hasn't synced yet. Poll briefly rather than
@@ -4113,9 +4161,7 @@ impl PerspectiveInstance {
                 total_count: query_input.count.unwrap_or(false).then_some(0),
                 next_cursor: None,
             })
-            .map_err(|e| {
-                deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
-            });
+            .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
         }
         for class_name in classes.names() {
             // A built-in abstract class is not stored (#1446).
@@ -4145,9 +4191,7 @@ impl PerspectiveInstance {
                 total_count: query_input.count.unwrap_or(false).then_some(0),
                 next_cursor: None,
             })
-            .map_err(|e| {
-                deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
-            });
+            .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
         }
         // A built-in's own rows (`Container`) are read through its view.
         let shapes = classes
@@ -4196,7 +4240,7 @@ impl PerspectiveInstance {
                 .map(|v| v.output.id)
                 .collect();
             if !super::model_query::constrain_ids(&mut query_input, allowed)
-                .map_err(deno_core::anyhow::Error::msg)?
+                .map_err(anyhow::Error::msg)?
             {
                 // No valid output survives; answer directly rather than
                 // handing the store an empty VALUES block.
@@ -4205,9 +4249,7 @@ impl PerspectiveInstance {
                     total_count: query_input.count.unwrap_or(false).then_some(0),
                     next_cursor: None,
                 })
-                .map_err(|e| {
-                    deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
-                });
+                .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
             }
         }
 
@@ -4268,9 +4310,8 @@ impl PerspectiveInstance {
         self.finish_container_rows(stop, named, &query_input, &mut result)
             .await?;
 
-        serde_json::to_string(&result).map_err(|e| {
-            deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
-        })
+        serde_json::to_string(&result)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e))
     }
 
     /// Evaluate property getters for a batch of instances in-process.
@@ -4281,7 +4322,7 @@ impl PerspectiveInstance {
         class_name: &str,
         instance_ids: &[String],
         property_names: Option<&[String]>,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         self.evaluate_getters_stopped(&EvalStop::none(), class_name, instance_ids, property_names)
     }
 
@@ -4292,7 +4333,7 @@ impl PerspectiveInstance {
         class_name: &str,
         instance_ids: &[String],
         property_names: Option<&[String]>,
-    ) -> Result<String, deno_core::anyhow::Error> {
+    ) -> Result<String, anyhow::Error> {
         let shape = self.get_shape(class_name)?;
         let result = super::model_query::evaluate_getters_batch(
             stop,
@@ -4302,9 +4343,8 @@ impl PerspectiveInstance {
             property_names,
         )?;
 
-        serde_json::to_string(&result).map_err(|e| {
-            deno_core::anyhow::anyhow!("Failed to serialize evaluate_getters result: {}", e)
-        })
+        serde_json::to_string(&result)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize evaluate_getters result: {}", e))
     }
 
     /// Returns what `ad4m://retracted` tombstones did on the way in
@@ -4361,9 +4401,13 @@ impl PerspectiveInstance {
             .cloned()
             .collect();
 
-        // One store transaction for the whole diff, so a batch lands as one
-        // write. On failure nothing was written; fall back to one link at a
-        // time.
+        // One store transaction for the whole diff: readers see all of it or
+        // none of it, and a write the store refuses (a link in its metadata
+        // vocabulary, a storage error) fails the call with nothing written.
+        // Every caller publishes and commits the diff only after this returns
+        // `Ok`, so it must not report or send links the store does not hold. A
+        // peer's diff takes `persist_remote_diff`, which keeps the links it
+        // can write.
         //
         // A class's SHACL written or removed by any path (`register_shapes`, a raw
         // link write, a sync, an import) can change which classes are abstract,
@@ -4379,46 +4423,11 @@ impl PerspectiveInstance {
                 .chain(additions.iter())
                 .map(|link| &link.data),
         );
-        match self.sparql_store.apply_diff(&removals, &additions, own) {
-            Ok(_) => {
-                if touches {
-                    self.clear_shape_cache();
-                }
-                crate::metrics::record_link_writes(&self.metrics, additions.len(), removals.len());
-                return Ok(effects);
-            }
-            Err(e) => log::warn!(
-                "Failed to apply link diff to SPARQL store in one transaction, \
-                 writing links one by one: {:?}",
-                e
-            ),
-        }
-
-        // Removals first
-        let mut removed = 0;
-        for removal in &removals {
-            match self.sparql_store.remove_link(removal) {
-                Ok(_) => removed += 1,
-                Err(e) => log::warn!("Failed to remove link from SPARQL store: {:?}", e),
-            }
-        }
-        // Additions after
-        let mut added = 0;
-        for addition in &additions {
-            let write = if own {
-                self.sparql_store.add_link(addition)
-            } else {
-                self.sparql_store.add_link_supplied(addition)
-            };
-            match write {
-                Ok(_) => added += 1,
-                Err(e) => log::warn!("Failed to add link to SPARQL store: {:?}", e),
-            }
-        }
+        self.sparql_store.apply_diff(&removals, &additions, own)?;
         if touches {
             self.clear_shape_cache();
         }
-        crate::metrics::record_link_writes(&self.metrics, added, removed);
+        crate::metrics::record_link_writes(&self.metrics, additions.len(), removals.len());
 
         // EXPERIMENT: removed per-write flush. The fix-branch added a flush
         // call here to reclaim memtable memory, but flushing on EVERY single
@@ -4469,6 +4478,7 @@ impl PerspectiveInstance {
                     super::Recheck::Signers(signers) => signers.iter().cloned().collect(),
                     _ => Vec::new(),
                 };
+                self.wait_for_write_in_progress().await?;
                 let mut after: Option<String> = None;
                 loop {
                     let stored = match scope {
@@ -4516,7 +4526,7 @@ impl PerspectiveInstance {
             }
         }
         match unreadable {
-            Some(e) => Err(deno_core::anyhow::anyhow!(
+            Some(e) => Err(anyhow::anyhow!(
                 "re-check incomplete after {changed} rewrites: {e}"
             )),
             None => Ok(changed),
@@ -7672,9 +7682,10 @@ mod tests {
         instance
     }
 
-    /// What `neighbourhood_publish_from_perspective` writes: a neighbourhood
-    /// on a link language this executor has never loaded.
-    async fn publish(instance: &PerspectiveInstance) {
+    /// A neighbourhood on a link language this executor has never loaded, in
+    /// `state`: `NeighbourhoodCreationInitiated` as a publish writes it,
+    /// `NeighbourhoodJoinInitiated` as a join does.
+    async fn set_neighbourhood(instance: &PerspectiveInstance, state: PerspectiveState) {
         update_perspective_with(&instance.uuid, |h| {
             h.shared_url = Some(format!("neighbourhood://{}", Uuid::new_v4()));
             h.neighbourhood = Some(crate::types::DecoratedNeighbourhoodExpression {
@@ -7684,7 +7695,7 @@ mod tests {
                 },
                 ..Default::default()
             });
-            h.state = PerspectiveState::NeighbourhoodCreationInitiated;
+            h.state = state;
         })
         .await
         .unwrap();
@@ -7695,7 +7706,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_publish_wakes_the_link_language_loop_at_once() {
+    async fn a_new_neighbourhood_wakes_the_link_language_loop_at_once() {
         let instance = private_perspective();
         let looping = instance.clone();
         let task = tokio::spawn(async move { looping.ensure_link_language().await });
@@ -7706,8 +7717,9 @@ mod tests {
         assert_eq!(state_of(&instance).await, PerspectiveState::Private);
 
         // The install fails (nothing serves the language), and says so at
-        // once rather than on the next tick.
-        publish(&instance).await;
+        // once rather than on the next tick. As a join: a publish keeps its
+        // state through a failed install.
+        set_neighbourhood(&instance, PerspectiveState::NeighbourhoodJoinInitiated).await;
         tokio::time::timeout(Duration::from_millis(200), async {
             while state_of(&instance).await != PerspectiveState::LinkLanguageFailedToInstall {
                 // A timer, so the paused clock advances while this waits.
@@ -7715,7 +7727,7 @@ mod tests {
             }
         })
         .await
-        .expect("the publish did not wake the link language loop");
+        .expect("the new neighbourhood did not wake the link language loop");
 
         instance.teardown_background_tasks().await;
         task.await.unwrap();
@@ -7724,12 +7736,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_failing_install_retries_with_backoff() {
-        // As `add_perspective` does: the loop runs before the publish.
+        // As `add_perspective` does: the loop runs before the neighbourhood.
         let instance = private_perspective();
         let looping = instance.clone();
         let task = tokio::spawn(async move { looping.ensure_link_language().await });
         sleep(Duration::from_secs(1)).await;
-        publish(&instance).await;
+        set_neighbourhood(&instance, PerspectiveState::NeighbourhoodJoinInitiated).await;
 
         // Each retry sets the failed state again; clear it to count attempts.
         let attempts_within = |window: Duration| {
@@ -7742,7 +7754,7 @@ mod tests {
                         attempts += 1;
                         instance
                             .persisted
-                            .update(|h| h.state = PerspectiveState::NeighbourhoodCreationInitiated)
+                            .update(|h| h.state = PerspectiveState::NeighbourhoodJoinInitiated)
                             .await;
                     }
                     sleep(Duration::from_millis(10)).await;
@@ -7755,7 +7767,7 @@ mod tests {
         // Then 7.5, 15.5, 31.5 s, and every 30 s (the cap) to 301.5 s.
         assert_eq!(attempts_within(Duration::from_secs(300)).await, 12);
         // A new link language starts the backoff afresh, not 30 s on.
-        publish(&instance).await;
+        set_neighbourhood(&instance, PerspectiveState::NeighbourhoodJoinInitiated).await;
         assert_eq!(attempts_within(Duration::from_millis(4_000)).await, 4);
 
         instance.teardown_background_tasks().await;
@@ -7763,15 +7775,16 @@ mod tests {
         crate::perspectives::unregister_perspective(&instance.uuid);
     }
 
-    /// S13 (#2090): links the creator wrote before the link language
-    /// attached must still be pushed when the install failed first. The
-    /// failed install overwrites `NeighbourhoodCreationInitiated` with
-    /// `LinkLanguageFailedToInstall` (the language's own early "Synced" state
-    /// does the same), so attach cannot read the debt off the state; the push
-    /// was skipped and the links only left by a much later fallback sync.
+    /// Links the creator wrote before the link language attached are queued
+    /// even when the first install fails and the executor restarts before the
+    /// attach: the failed install leaves the state at
+    /// `NeighbourhoodCreationInitiated`, and the instance loaded from the
+    /// database reads it there.
     #[tokio::test(start_paused = true)]
-    async fn the_publish_push_survives_a_failed_first_install() {
+    async fn the_publish_push_survives_a_failed_first_install_and_a_restart() {
         let mut instance = private_perspective();
+        let db = crate::db_backend::db_backend();
+        db.add_perspective(&instance.persisted.snapshot()).unwrap();
         let link = instance
             .add_link(
                 create_link(),
@@ -7783,7 +7796,7 @@ mod tests {
             .unwrap();
         let looping = instance.clone();
         let task = tokio::spawn(async move { looping.ensure_link_language().await });
-        publish(&instance).await;
+        set_neighbourhood(&instance, PerspectiveState::NeighbourhoodCreationInitiated).await;
         let address = instance
             .persisted
             .load()
@@ -7793,32 +7806,38 @@ mod tests {
             .data
             .link_language;
 
-        // The first install fails: nothing serves the language yet.
-        tokio::time::timeout(Duration::from_millis(200), async {
-            while state_of(&instance).await != PerspectiveState::LinkLanguageFailedToInstall {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the first install did not fail");
+        // The first install fails: nothing serves the language yet. The paused
+        // clock moves only when the loop is idle, in its retry wait.
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            state_of(&instance).await,
+            PerspectiveState::NeighbourhoodCreationInitiated,
+            "the failed install moved the state"
+        );
+        instance.teardown_background_tasks().await;
+        task.await.unwrap();
+        crate::perspectives::unregister_perspective(&instance.uuid);
 
         // The commit of the link, with no link language yet, queued it.
-        // Clear that, simulating S13's observation (queue empty, link
-        // unsent). In production the pending-diffs loop normally delivers
-        // the link before or alongside the publish push (a commit that
-        // finds no language queues the link immediately). Clearing it here
-        // skips the production publish-push path and isolates
-        // share_links_after_publish as the sole recovery, which shows it
-        // works alone. This also changes the #2090 diagnosis: in production
-        // the pending queue may already deliver the link;
-        // share_links_after_publish is belt-and-suspenders, not the sole fix.
-        let db = crate::db_backend::db_backend();
+        // Clear that, so only the attach's queueing of the shared links can
+        // put it back.
         let (_, ids) = db.get_pending_diffs(&instance.uuid, None).unwrap();
         db.clear_pending_diffs(&instance.uuid, ids).unwrap();
 
-        // Now the language is up; the retry attaches it. A language without
-        // capabilities cannot render, so the push lands in the pending-diff
-        // queue, where the commit loop sends it.
+        // The restart: a new instance over the stored handle. The links are
+        // on disk in an executor, in memory here, so the store is handed over.
+        let handle = db
+            .get_all_perspectives()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.uuid == instance.uuid)
+            .unwrap();
+        let mut restarted = PerspectiveInstance::new(handle, None);
+        restarted.sparql_store = instance.sparql_store.clone();
+        crate::perspectives::register_perspective(restarted.uuid.clone(), restarted.clone());
+
+        // Now the language is up; the attach queues the shared links, where
+        // the pending-diffs loop sends them.
         let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
         LanguageController::global_instance()
             .set_runtime_for_test(
@@ -7836,10 +7855,9 @@ mod tests {
                 let _ = request.response_tx.send(Ok("null".to_string()));
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(5), restarted.ensure_link_language())
             .await
-            .expect("the link language did not attach")
-            .unwrap();
+            .expect("the link language did not attach");
 
         let (queued, _) = crate::db_backend::db_backend()
             .get_pending_diffs(&instance.uuid, None)
@@ -7849,12 +7867,17 @@ mod tests {
             "the creator's pre-attach link was not pushed"
         );
 
+        assert_eq!(
+            state_of(&restarted).await,
+            PerspectiveState::LinkLanguageInstalledButNotSynced
+        );
+
         LanguageController::global_instance()
             .set_runtime_for_test(&address, None)
             .await;
         answering.abort();
-        instance.teardown_background_tasks().await;
-        crate::perspectives::unregister_perspective(&instance.uuid);
+        restarted.teardown_background_tasks().await;
+        crate::perspectives::unregister_perspective(&restarted.uuid);
     }
 
     #[tokio::test(start_paused = true)]
@@ -7957,6 +7980,119 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// A write the store refuses fails the call, and the call writes nothing:
+    /// here one of two links is in the store's metadata vocabulary (#1564).
+    /// Before, `persist_link_diff` fell back to writing the links one by one,
+    /// logged the refusal and returned `Ok`, so the caller reported both
+    /// links added and committed the refused one to the link language.
+    #[tokio::test]
+    async fn a_link_the_store_refuses_fails_add_links_and_writes_nothing() {
+        let mut perspective = setup().await;
+        let context = AgentContext::main_agent();
+        let sent = record_committed_targets(&perspective).await;
+
+        let result = perspective
+            .add_links(
+                vec![create_link(), refused_link()],
+                LinkStatus::Shared,
+                None,
+                &context,
+            )
+            .await;
+
+        assert!(result.is_err(), "the refused link must fail the call");
+        assert_only_the_next_write_is_stored_and_sent(&mut perspective, &sent).await;
+    }
+
+    /// The same for a batch: `commit_batch` sends nothing to the link language
+    /// before the store has taken the diff.
+    #[tokio::test]
+    async fn a_batch_the_store_refuses_writes_and_sends_nothing() {
+        let mut perspective = setup().await;
+        let context = AgentContext::main_agent();
+        let sent = record_committed_targets(&perspective).await;
+
+        let batch_id = perspective.create_batch().await;
+        perspective
+            .add_links(
+                vec![create_link(), refused_link()],
+                LinkStatus::Shared,
+                Some(batch_id.clone()),
+                &context,
+            )
+            .await
+            .unwrap();
+        let result = perspective.commit_batch(batch_id, &context).await;
+
+        assert!(result.is_err(), "the refused link must fail the commit");
+        assert_only_the_next_write_is_stored_and_sent(&mut perspective, &sent).await;
+    }
+
+    /// A link the store refuses: its predicate is in the metadata vocabulary.
+    fn refused_link() -> Link {
+        Link {
+            source: "ad4m://n".to_string(),
+            predicate: Some("ad4m://ontology/author".to_string()),
+            target: "did:key:someone".to_string(),
+        }
+    }
+
+    /// Make `perspective` a neighbourhood and return the targets of the
+    /// additions its link language is sent.
+    async fn record_committed_targets(
+        perspective: &PerspectiveInstance,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = sent.clone();
+        perspective
+            .persisted
+            .update(|h| h.neighbourhood = Some(DecoratedNeighbourhoodExpression::default()))
+            .await;
+        *perspective.link_language.write().await = Some(Language::with_test_commit(
+            "test-link-language".to_string(),
+            Arc::new(move |diff: PerspectiveDiff| {
+                let targets = diff.additions.into_iter().map(|l| l.data.target);
+                record.lock().unwrap().extend(targets);
+                Ok(None)
+            }),
+        ));
+        sent
+    }
+
+    /// Write one more link and wait for the link language to get it. Commits
+    /// go out in order, so anything an earlier call sent has arrived by then.
+    async fn assert_only_the_next_write_is_stored_and_sent(
+        perspective: &mut PerspectiveInstance,
+        sent: &std::sync::Mutex<Vec<String>>,
+    ) {
+        let next = create_link().normalize();
+        perspective
+            .add_link(
+                next.clone(),
+                LinkStatus::Shared,
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !sent.lock().unwrap().contains(&next.target) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the next write reaches the link language");
+        assert_eq!(*sent.lock().unwrap(), vec![next.target.clone()]);
+        let stored: Vec<String> = perspective
+            .get_links(&LinkQuery::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.target.clone())
+            .collect();
+        assert_eq!(stored, vec![next.target]);
     }
 
     /// A removal that matches no stored link is not committed, even when the
@@ -10194,31 +10330,154 @@ mod tests {
         map.forget(&log.scid());
     }
 
-    /// A bot's link counts while its scope lasts. When the scope expires, the next tick
-    /// re-checks that key's links and the stored verdict turns `invalid`, though no new head
-    /// came in.
+    /// A valid link by a bot key of a person's log is stored with the person (the owner) and
+    /// the bot mark, and both read paths (the SPARQL query and the reifier scan) return
+    /// `by_bot`; a device's link of the same person carries none.
     #[tokio::test]
-    async fn a_bot_link_turns_invalid_when_its_scope_expires() {
+    async fn a_bots_link_is_stored_and_read_with_the_bot_mark() {
         use crate::identity::cache::tests::TestLog;
         use crate::identity::cache::{global_key_map, TrustedLog};
-        use crate::identity::verdict::InvalidReason;
-        use ad4m_identity_core::build::Signer;
-        use ad4m_identity_core::BotScope;
+        use ad4m_identity_core::build::{add_unsigned, cosign, Signer};
+        use ad4m_identity_core::{DeviceKey, KeyLife};
 
         let perspective = setup().await;
-        let log = TestLog::new(98);
+        let mut log = TestLog::new(93);
+        let bot = ed25519_dalek::SigningKey::from_bytes(&[94; 32]);
+        let chain = log.chain();
+        let bot_key = DeviceKey {
+            id: chain.state().next_device_id(),
+            sign: bot.key(),
+            enc: ad4m_identity_core::encode_x25519_multikey(&[94; 32]),
+            life: KeyLife::Bot,
+        };
+        let mut event = add_unsigned(&chain, bot_key, "offer", "co-sig").unwrap();
+        cosign(&mut event, "m0", &log.master).unwrap();
+        log.events.push(event);
         let map = global_key_map();
-        let start = chrono::Utc::now().timestamp() as u64;
-        let mut state = log.chain().state().clone();
-        state.keys.get_mut("d1").unwrap().scopes = vec![(
-            0,
-            BotScope {
-                can: vec!["read".into()],
-                expires: start + 2,
+        map.publish(
+            &log.scid(),
+            TrustedLog {
+                state: log.chain().state().clone(),
+                trusted: 1,
             },
-        )];
-        map.publish(&log.scid(), TrustedLog { state, trusted: 0 });
-        map.note_confirmed(&log.scid(), start);
+        );
+        // The store confirmed that head just now.
+        map.note_confirmed(&log.scid(), chrono::Utc::now().timestamp() as u64);
+        let person = ad4m_identity_core::did_of(&log.scid());
+        let signed = |signer: &ed25519_dalek::SigningKey, target: &str, anchor: u64| {
+            let key = signer.key();
+            let data = Link {
+                source: "ad4m://bot-mark".into(),
+                predicate: Some("ad4m://says".into()),
+                target: target.into(),
+            }
+            .normalize();
+            let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let bytes = crate::agent::signatures::anchored_signing_bytes(&data, &timestamp, anchor)
+                .unwrap();
+            LinkExpression {
+                author: format!("did:key:{key}"),
+                timestamp,
+                data,
+                proof: ExpressionProof {
+                    key: format!("did:key:{key}#{key}"),
+                    signature: hex::encode(signer.sign(&bytes)),
+                    anchor: Some(anchor),
+                },
+                status: Some(LinkStatus::Shared),
+            }
+        };
+        let by_bot = signed(&bot, "ad4m://by-bot", 1);
+        let by_device = signed(&log.device.clone(), "ad4m://by-device", 0);
+        perspective.sparql_store.add_link(&by_bot).unwrap();
+        perspective.sparql_store.add_link(&by_device).unwrap();
+
+        let marks = |links: Vec<DecoratedLinkExpression>| {
+            let mut marks: Vec<_> = links
+                .into_iter()
+                .map(|l| (l.data.target, l.verdict, l.person, l.by_bot))
+                .collect();
+            marks.sort_by(|a, b| a.0.cmp(&b.0));
+            marks
+        };
+        let expected = vec![
+            (
+                "ad4m://by-bot".to_string(),
+                Some(LinkVerdict::Valid),
+                Some(person.clone()),
+                Some(true),
+            ),
+            (
+                "ad4m://by-device".to_string(),
+                Some(LinkVerdict::Valid),
+                Some(person.clone()),
+                None,
+            ),
+        ];
+        let queried = marks(
+            perspective
+                .sparql_store
+                .get_all_links(&EvalStop::none())
+                .unwrap(),
+        );
+        assert_eq!(queried, expected, "the SPARQL read");
+        let scanned = marks(
+            perspective
+                .sparql_store
+                .query_shown_links_top_n_by_timestamp(
+                    &EvalStop::none(),
+                    Some("ad4m://bot-mark"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    10,
+                    false,
+                )
+                .unwrap(),
+        );
+        assert_eq!(scanned, expected, "the reifier scan");
+        map.forget(&log.scid());
+    }
+
+    /// A device's link stored `valid` with its person, then its key revoked and its log evicted
+    /// from the key map: what a lost change leaves behind ([`evicted_revoked_device`]).
+    struct EvictedDevice {
+        perspective: PerspectiveInstance,
+        resolver: std::sync::Arc<crate::identity::resolver::Resolver>,
+        cache: std::sync::Arc<crate::identity::cache::KelCache>,
+        scid: String,
+        /// The cache's database file.
+        db: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    /// The device of the log of `seed`, held in a cache at an accepted head with the key index
+    /// and the store down. Its link is stored `valid` with its person; then the cache takes a
+    /// revoke of the key from the start of time, and the map drops the log.
+    async fn evicted_revoked_device(seed: u8) -> EvictedDevice {
+        use crate::identity::cache::tests::{accept_signed, store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache};
+        use crate::identity::resolver::Resolver;
+        use ad4m_identity_core::build::Signer;
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        let perspective = setup().await;
+        let mut log = TestLog::new(seed);
+        let scid = log.scid();
+        let person = ad4m_identity_core::did_of(&scid);
+
+        // The cache holds the log at an accepted head and feeds the global key map.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ad4m_db.sqlite");
+        let cache = Arc::new(KelCache::open(&db, vec![store_key().multikey()]).unwrap());
+        accept_signed(&cache, &log.events).await;
+        let start = chrono::Utc::now().timestamp() as u64;
+        let map = global_key_map();
+        map.note_confirmed(&scid, start);
+        cache.note_refreshed(&scid, start);
+
         let key = log.device.key();
         let data = create_link().normalize();
         let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -10234,135 +10493,6 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
-        perspective.sparql_store.add_link(&link).unwrap();
-        let stored = perspective
-            .sparql_store
-            .get_all_links(&EvalStop::none())
-            .unwrap();
-        assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
-
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let now = chrono::Utc::now().timestamp() as u64;
-        let cache = crate::identity::cache::tests::trusting();
-        let (expired, _) = crate::identity::expired_signers(&cache, start, now);
-        assert_eq!(
-            expired,
-            std::collections::BTreeSet::from([link.author.clone()])
-        );
-        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
-        assert_eq!(
-            perspective
-                .recheck_links(&crate::perspectives::Recheck::Signers(expired))
-                .await
-                .unwrap(),
-            1
-        );
-        let stored = perspective
-            .sparql_store
-            .get_all_links(&EvalStop::none())
-            .unwrap();
-        assert_eq!(
-            stored[0].verdict,
-            Some(LinkVerdict::Invalid(InvalidReason::Expired))
-        );
-        assert_eq!(stored[0].person, None);
-        // Clients see the rewrite as an update from the old verdict to the new.
-        let updated = loop {
-            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
-                .await
-                .expect("a link-updated event")
-                .unwrap();
-            if event.topic == Topic::LinkUpdated
-                && event.payload.to_string().contains(&perspective.uuid)
-            {
-                break event;
-            }
-        };
-        let payload = updated.payload.to_string();
-        assert!(
-            payload.contains(r#""kind":"valid""#),
-            "the old verdict: {payload}"
-        );
-        assert!(
-            payload.contains(r#""reason":"expired""#),
-            "the new verdict: {payload}"
-        );
-        map.forget(&log.scid());
-    }
-
-    /// A bot's link stored `valid` with its person, then its log evicted from the key map and
-    /// its scope expired: what a lost change leaves behind ([`evicted_expired_bot`]).
-    struct EvictedBot {
-        perspective: PerspectiveInstance,
-        resolver: std::sync::Arc<crate::identity::resolver::Resolver>,
-        cache: std::sync::Arc<crate::identity::cache::KelCache>,
-        scid: String,
-        /// The cache's database file.
-        db: std::path::PathBuf,
-        _dir: tempfile::TempDir,
-    }
-
-    /// A bot (key seed `seed + 1`) of the log of `seed` with a scope that expires 2 s from now,
-    /// held in a cache at an accepted head with the key index and the store down. The bot's
-    /// link is stored `valid` with its person; then the map drops the log and the scope expires.
-    async fn evicted_expired_bot(seed: u8) -> EvictedBot {
-        use crate::identity::cache::tests::{accept_signed, store_key, FakeStore, TestLog};
-        use crate::identity::cache::{global_key_map, KelCache};
-        use crate::identity::resolver::Resolver;
-        use ad4m_identity_core::build::{add_unsigned, cosign, Signer};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
-        use std::sync::atomic::Ordering;
-        use std::sync::Arc;
-
-        let perspective = setup().await;
-        let mut log = TestLog::new(seed);
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[seed + 1; 32]);
-        let start = chrono::Utc::now().timestamp() as u64;
-        let chain = log.chain();
-        let device = DeviceKey {
-            id: chain.state().next_device_id(),
-            sign: bot.key(),
-            enc: crate::identity::device::enc_key_of(&bot.key()).unwrap(),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: start + 2,
-            }),
-        };
-        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
-        cosign(&mut event, "m0", &log.master).unwrap();
-        log.events.push(event);
-        let scid = log.scid();
-        let person = ad4m_identity_core::did_of(&scid);
-
-        // The cache holds the log at an accepted head and feeds the global key map.
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("ad4m_db.sqlite");
-        let cache = Arc::new(KelCache::open(&db, vec![store_key().multikey()]).unwrap());
-        accept_signed(&cache, &log.events).await;
-        let map = global_key_map();
-        map.note_confirmed(&scid, start);
-        cache.note_refreshed(&scid, start);
-        let store = Arc::new(FakeStore::new(log.events.clone()));
-        store.key_index_down.store(true, Ordering::SeqCst);
-        store.store_down.store(true, Ordering::SeqCst);
-        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
-        let resolver = Arc::new(Resolver::new(cache.clone(), backend, None, false));
-
-        let key = bot.key();
-        let data = create_link().normalize();
-        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let bytes = crate::agent::signatures::anchored_signing_bytes(&data, &timestamp, 1).unwrap();
-        let link = LinkExpression {
-            author: format!("did:key:{key}"),
-            timestamp,
-            data,
-            proof: ExpressionProof {
-                key: format!("did:key:{key}#{key}"),
-                signature: hex::encode(bot.sign(&bytes)),
-                anchor: Some(1),
-            },
-            status: Some(LinkStatus::Shared),
-        };
         assert!(perspective.sparql_store.add_remote_link(&link).unwrap());
         let stored = perspective
             .sparql_store
@@ -10371,10 +10501,17 @@ mod tests {
         assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
         assert_eq!(stored[0].person.as_deref(), Some(person.as_str()));
 
-        // The bound evicts the log and the scope expires.
+        // The revoke arrives, and the bound evicts the log before anything judges the link.
+        log.revoke_d1_since(Some(0));
+        accept_signed(&cache, &log.events).await;
         map.forget(&scid);
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        EvictedBot {
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        store.key_index_down.store(true, Ordering::SeqCst);
+        store.store_down.store(true, Ordering::SeqCst);
+        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
+        let resolver = Arc::new(Resolver::new(cache.clone(), backend, None, false));
+
+        EvictedDevice {
             perspective,
             resolver,
             cache,
@@ -10385,40 +10522,39 @@ mod tests {
     }
 
     /// A start-up load past the key map's bound evicts logs while the change buffer overflows:
-    /// the re-check's receiver lags and the change for a bot whose scope expired is lost after
-    /// its log left the map. Covers the recovery's scopes, not the channel: the scopes
-    /// [`crate::identity::lag_scopes`] answers must judge that bot's stored links again, though
+    /// the re-check's receiver lags and the change for a revoked key is lost after its log left
+    /// the map. Covers the recovery's scopes, not the channel: the scopes
+    /// [`crate::identity::lag_scopes`] answers must judge that key's stored links again, though
     /// no key the map lists is its key, and with the key index down (the log comes back from
-    /// the cache, named by the person the stored link carries). The link turns `invalid`.
+    /// the cache, named by the person the stored link carries). The link turns `flagged`.
     #[tokio::test]
     async fn the_lag_scopes_judge_again_the_links_of_a_signer_the_key_map_dropped() {
         use crate::identity::cache::global_key_map;
-        use crate::identity::verdict::InvalidReason;
 
-        let bot = evicted_expired_bot(150).await;
+        let device = evicted_revoked_device(150).await;
         let map = global_key_map();
         let (scopes, _) =
-            crate::identity::lag_scopes(&bot.cache, std::collections::BTreeSet::new(), 0).await;
+            crate::identity::lag_scopes(&device.cache, std::collections::BTreeSet::new(), 0).await;
         for scope in scopes {
             crate::identity::with_test_resolver(
-                bot.resolver.clone(),
-                bot.perspective.recheck_links(&scope),
+                device.resolver.clone(),
+                device.perspective.recheck_links(&scope),
             )
             .await
             .unwrap();
         }
-        let stored = bot
+        let stored = device
             .perspective
             .sparql_store
             .get_all_links(&EvalStop::none())
             .unwrap();
         assert_eq!(
             stored[0].verdict,
-            Some(LinkVerdict::Invalid(InvalidReason::Expired)),
-            "the evicted bot's link is judged again"
+            Some(LinkVerdict::Flagged),
+            "the evicted device's link is judged again"
         );
         assert_eq!(stored[0].person, None);
-        map.forget(&bot.scid);
+        map.forget(&device.scid);
     }
 
     /// The case `Logged` cannot reach: a link stored `valid` with no person — no log listed
@@ -10501,30 +10637,31 @@ mod tests {
     /// from the cache. When the cache cannot read it, the sweep keeps the link `valid` (never
     /// `cantCheck` over a stored `valid`) but answers failure, so `run_recheck` runs the
     /// `Logged` sweep again on its next tick; once the cache reads again, that retry judges the
-    /// link by its log and turns it `invalid`.
+    /// link by its log and turns it `flagged`.
     #[tokio::test]
     async fn a_logged_sweep_whose_log_read_back_fails_reports_failure_and_the_retry_judges_it() {
         use crate::identity::cache::global_key_map;
-        use crate::identity::verdict::InvalidReason;
 
-        let bot = evicted_expired_bot(152).await;
+        let device = evicted_revoked_device(152).await;
         let map = global_key_map();
         let sweep = || {
             crate::identity::with_test_resolver(
-                bot.resolver.clone(),
-                bot.perspective
+                device.resolver.clone(),
+                device
+                    .perspective
                     .recheck_links(&crate::perspectives::Recheck::Logged),
             )
         };
         let stored = || {
-            bot.perspective
+            device
+                .perspective
                 .sparql_store
                 .get_all_links(&EvalStop::none())
                 .unwrap()
         };
 
         // The cache's heads table goes away under it: every read of a head fails.
-        let db = rusqlite::Connection::open(&bot.db).unwrap();
+        let db = rusqlite::Connection::open(&device.db).unwrap();
         db.execute_batch("ALTER TABLE identity_heads RENAME TO identity_heads_away")
             .unwrap();
         let failed = sweep().await;
@@ -10543,12 +10680,9 @@ mod tests {
             .unwrap();
         assert_eq!(sweep().await.unwrap(), 1);
         let stored = stored();
-        assert_eq!(
-            stored[0].verdict,
-            Some(LinkVerdict::Invalid(InvalidReason::Expired))
-        );
+        assert_eq!(stored[0].verdict, Some(LinkVerdict::Flagged));
         assert_eq!(stored[0].person, None);
-        map.forget(&bot.scid);
+        map.forget(&device.scid);
     }
 
     /// A rewrite goes to Prolog as an update does: the old link removed and the new added, so

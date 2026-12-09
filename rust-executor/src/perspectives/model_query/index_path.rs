@@ -55,7 +55,7 @@
 //! phase; past it the query goes to SPARQL, which costs the same at any
 //! offset. Infinite scroll asks for small offsets first and seldom goes far.
 
-use deno_core::anyhow::Error;
+use anyhow::Error;
 use serde_json::Value;
 use std::collections::HashMap;
 
