@@ -331,10 +331,7 @@ impl Ad4mDb {
     /// that carries no ledger at all. A row that cannot be stored as it was exported fails
     /// the restore instead of being skipped: a missing dedup row could credit a settled
     /// payment again.
-    pub(super) fn replace_unyt_settlements(
-        &self,
-        rows: &serde_json::Value,
-    ) -> Ad4mDbResult<()> {
+    pub(super) fn replace_unyt_settlements(&self, rows: &serde_json::Value) -> Ad4mDbResult<()> {
         let rows: Vec<serde_json::Value> = serde_json::from_value(rows.clone())
             .map_err(|e| anyhow::anyhow!("Invalid unyt_settlements in import: {}", e))?;
         self.conn.execute("DELETE FROM unyt_settlements", [])?;
