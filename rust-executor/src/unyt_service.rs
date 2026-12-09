@@ -1584,11 +1584,7 @@ pub async fn accept_commitment(
 /// settlement row the signal path uses too, so a payment the signal settled first is a
 /// no-op here instead of a second credit, and the request's completion lands in the same
 /// transaction as the credit.
-fn credit_and_complete(
-    request: &crate::db::PaymentRequest,
-    status: &JsonValue,
-    network_id: &str,
-) {
+fn credit_and_complete(request: &crate::db::PaymentRequest, status: &JsonValue, network_id: &str) {
     let amount = match request.amount_hot.parse::<f64>() {
         Ok(amount) => amount,
         Err(e) => {
@@ -1601,11 +1597,9 @@ fn credit_and_complete(
         return;
     };
     let id = namespaced_settlement_id(network_id, action_hash);
-    if let Err(e) = crate::db_backend::db_backend().record_unyt_settlement(
-        &id,
-        network_id,
-        &status.to_string(),
-    ) {
+    if let Err(e) =
+        crate::db_backend::db_backend().record_unyt_settlement(&id, network_id, &status.to_string())
+    {
         error!("Failed to record Unyt settlement {}: {}", id, e);
         return;
     }
@@ -2293,7 +2287,10 @@ pub async fn check_pending_payments() -> Vec<tokio::task::JoinHandle<()>> {
             };
             let status = get_status(action_hash).await;
             if let Err(e) = ensure_live_cell_unchanged(&network_id, generation).await {
-                warn!("Payment request {}: {}; checking it on the next poll", action_hash, e);
+                warn!(
+                    "Payment request {}: {}; checking it on the next poll",
+                    action_hash, e
+                );
                 continue;
             }
             match status {
@@ -3637,13 +3634,10 @@ mod tests {
                             }
                             ZomeCallResponse::Ok(ExternIO::encode(&units).unwrap())
                         }
-                        "get_status" => {
-                            ZomeCallResponse::Ok(ExternIO::encode(&completed).unwrap())
-                        }
+                        "get_status" => ZomeCallResponse::Ok(ExternIO::encode(&completed).unwrap()),
                         other => panic!("unexpected zome call {other}"),
                     };
-                    let _ =
-                        response.send(HolochainServiceResponse::CallZomeFunction(Ok(result)));
+                    let _ = response.send(HolochainServiceResponse::CallZomeFunction(Ok(result)));
                 });
             }
         });
@@ -3893,12 +3887,21 @@ mod tests {
         restore_conductor(running, was_installed).await;
 
         assert_eq!(old_row.network_id, old_cell);
-        assert_eq!(old_row.status, "pending", "the old cell's row ran under the new cell");
+        assert_eq!(
+            old_row.status, "pending",
+            "the old cell's row ran under the new cell"
+        );
         assert_eq!(old_row.attempts, 0);
         assert_eq!(credits_while_b_runs, 0.0);
-        assert_eq!(new_row.network_id, new_cell, "recorded under the stale setting");
+        assert_eq!(
+            new_row.network_id, new_cell,
+            "recorded under the stale setting"
+        );
         assert_eq!(new_row.status, "settled");
-        assert_eq!(credits_after_new, 1.5, "credited under another network's unit index");
+        assert_eq!(
+            credits_after_new, 1.5,
+            "credited under another network's unit index"
+        );
         assert_eq!(*calls.lock().unwrap(), 0);
     }
 
@@ -3946,7 +3949,8 @@ mod tests {
             "tx_type": "Accept", "amount": { "9": "4", "2": "40" }, "counterparty": [wallet] });
         let id = namespaced_settlement_id(&cell_a, &format!("aba-{tag}"));
         let db = crate::db_backend::db_backend();
-        db.record_unyt_settlement(&id, &cell_a, &tx.to_string()).unwrap();
+        db.record_unyt_settlement(&id, &cell_a, &tx.to_string())
+            .unwrap();
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap().unwrap();
         let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
@@ -4003,7 +4007,8 @@ mod tests {
             "tx_type": "Accept", "amount": { "9": "4", "2": "40" }, "counterparty": [wallet] });
         let id = namespaced_settlement_id(&cell_a, &format!("swer-{tag}"));
         let db = crate::db_backend::db_backend();
-        db.record_unyt_settlement(&id, &cell_a, &tx.to_string()).unwrap();
+        db.record_unyt_settlement(&id, &cell_a, &tx.to_string())
+            .unwrap();
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap().unwrap();
         let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
@@ -4050,7 +4055,9 @@ mod tests {
                 };
                 assert_eq!(fn_name, "get_global_units_details");
                 let _ = (&swapped_to, &back_to);
-                drop(crate::holochain_service::AllianceMutation::begin(UNYT_APP_ID));
+                drop(crate::holochain_service::AllianceMutation::begin(
+                    UNYT_APP_ID,
+                ));
                 let _ = response.send(HolochainServiceResponse::CallZomeFunction(Ok(
                     ZomeCallResponse::Ok(ExternIO::encode(&b_units).unwrap()),
                 )));
@@ -4061,7 +4068,8 @@ mod tests {
             "tx_type": "Accept", "amount": { "9": "4", "2": "40" }, "counterparty": [wallet] });
         let id = namespaced_settlement_id(&cell_a, &format!("bnd-{tag}"));
         let db = crate::db_backend::db_backend();
-        db.record_unyt_settlement(&id, &cell_a, &tx.to_string()).unwrap();
+        db.record_unyt_settlement(&id, &cell_a, &tx.to_string())
+            .unwrap();
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap().unwrap();
         let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
@@ -4114,14 +4122,20 @@ mod tests {
 
         let request_hash = "uhCkkdwAAuHr_AKFTzF2vjvVzlkWTOxdAhqZ00jcBe9GZQs77BSjQ";
         let db = crate::db_backend::db_backend();
-        Ad4mDb::with_global_instance(|d| d.create_payment_request(&did, "2.5", request_hash).unwrap());
+        Ad4mDb::with_global_instance(|d| {
+            d.create_payment_request(&did, "2.5", request_hash).unwrap()
+        });
         check_pending_payments().await;
         let pending = db.get_pending_payment_requests().unwrap();
         let credits = db.get_user_credits(&email).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
-        assert_eq!(pending.len(), 1, "the request was completed from B's answer");
+        assert_eq!(
+            pending.len(),
+            1,
+            "the request was completed from B's answer"
+        );
         assert_eq!(credits, 0.0);
     }
 
@@ -4428,11 +4442,7 @@ mod tests {
         }
         let row = db.get_unyt_settlement(&id).unwrap().expect("recorded");
         let credits_after_poll = db.get_user_credits(&email).unwrap();
-        let still_buffered = UNRECORDED_SETTLEMENTS
-            .lock()
-            .unwrap()
-            .ids
-            .contains(&id);
+        let still_buffered = UNRECORDED_SETTLEMENTS.lock().unwrap().ids.contains(&id);
 
         // A redelivery and another poll add nothing.
         handle_signal(&installed, &transaction).await;
@@ -4444,7 +4454,10 @@ mod tests {
         restore_conductor(running, was_installed).await;
 
         assert_eq!(credits_after_failure, 0.0, "nothing is credited unrecorded");
-        assert!(row_after_failure.is_none(), "the failed write recorded nothing");
+        assert!(
+            row_after_failure.is_none(),
+            "the failed write recorded nothing"
+        );
         assert_eq!(buffered, 1, "the signal is kept once for the next poll");
         assert_eq!(row.status, "settled");
         assert_eq!(row.attempts, 0);
@@ -4452,7 +4465,4 @@ mod tests {
         assert!(!still_buffered, "a recorded signal leaves the buffer");
         assert_eq!(credits_after_duplicate, 4.5, "no second credit");
     }
-
-
-
 }
