@@ -1678,7 +1678,7 @@ impl HttpClient for LyingReceiptHttp {
     }
 }
 
-// Review of coasys/ad4m#1673 (Lal): `ViaStore` passes the store's `{record, receipt}` of
+// `ViaStore` passes the store's `{record, receipt}` of
 // `GET /v1/private/{scid}` through as `identity.record`, and `record::read` checks the
 // receipt before it trusts a field (`decrypt_record` → `verify_stored`): the store key the
 // phone trusts for signed heads vouches for this identity, version and envelope at the seq
@@ -2183,8 +2183,7 @@ async fn a_keystore_that_cannot_open_keeps_the_pre_join_ticket() {
 
 /// A `HttpClient` over the router that can swap the head of every log page for one identity
 /// (`foreign_head`), or serve one recorded log page for it (`replay`), as a store that lies
-/// about the log would. Tests of the head binding and the rollback checkpoint (review of
-/// coasys/ad4m#1673).
+/// about the log would. Tests of the head binding and the rollback checkpoint.
 struct LyingHttp {
     inner: RouterHttp,
     /// The log whose pages are tampered with, by SCID.
@@ -2285,10 +2284,10 @@ fn phone_with(
     ))
 }
 
-/// Review coasys/ad4m#1673 at 98211551e (Lal's P2): `log_from` checks only the head's
-/// signature, never that the head names the requested log, or the folded chain's seq and
-/// hash. A store can put the (validly signed) head of another log on the page, and the phone
-/// takes the events as confirmed under it. Fails at 98211551e.
+/// `log_from` checking only the head's signature is not enough: the head must also name the
+/// requested log, and the folded chain's seq and hash. Else a store can put the (validly
+/// signed) head of another log on the page, and the phone takes the events as confirmed under
+/// it.
 #[tokio::test]
 async fn a_signed_head_of_another_log_does_not_confirm_this_one() {
     let (router, _dir) = store();
@@ -2316,9 +2315,8 @@ async fn a_signed_head_of_another_log_does_not_confirm_this_one() {
     assert!(message.contains("head"), "{message}");
 }
 
-/// Review coasys/ad4m#1673 at 98211551e (Lal's P2): the phone keeps no checkpoint, so after it
-/// has seen the log at seq 1 a store can serve the (validly signed) page of seq 0 again and
-/// the phone goes back to the older history. Fails at 98211551e.
+/// Without a checkpoint, after the phone has seen the log at seq 1 a store could serve the
+/// (validly signed) page of seq 0 again and take the phone back to the older history.
 #[tokio::test]
 async fn a_lower_signed_head_after_a_newer_one_is_refused() {
     let (router, _dir) = store();
@@ -2380,13 +2378,12 @@ async fn a_lower_signed_head_after_a_newer_one_is_refused() {
     );
 }
 
-/// Review coasys/ad4m#1673 at 4c1de3a66 (Lal): `identity.log`, the path the flows read the log
-/// through (`request::log_of`), went through `log_from` alone: the head's signature and its
-/// SCID, but no binding to the folded log and no checkpoint. Here the store serves the seq-0
-/// events under the log's own (validly signed) seq-1 head: the read must fail, and at
-/// 4c1de3a66 it answered the events as confirmed. Then the checkpoint: after the holder read
-/// seq 1, the seq-0 page replayed is refused, until `identity.resetLog` names this identity
-/// (a reset of another identity changes nothing). Fails at 4c1de3a66.
+/// `identity.log`, the path the flows read the log through (`request::log_of`), needs more than
+/// `log_from`, which checks the head's signature and its SCID: also the binding to the folded
+/// log and the checkpoint. Here the store serves the seq-0 events under the log's own (validly
+/// signed) seq-1 head: the read must fail. Then the checkpoint: after the holder read seq 1,
+/// the seq-0 page replayed is refused, until `identity.resetLog` names this identity (a reset
+/// of another identity changes nothing).
 #[tokio::test]
 async fn identity_log_binds_the_head_to_the_events_and_keeps_the_checkpoint() {
     let (router, _dir) = store();
@@ -2546,11 +2543,11 @@ async fn an_index_answer_naming_another_identity_binds_nothing() {
     assert_eq!(status(&fresh).await["did"], json!(did_new));
 }
 
-/// Review coasys/ad4m#1673 at b3d9e7002 (Lal): `admitted` bound the signed head's seq and
-/// hash to the folded log, and `check_head` the head's `scid` label to the SCID read, but
-/// nothing compared the folded log's own, self-certifying SCID with the one read. A store
-/// whose signing key is compromised labels a genuine log that lists this device's key with
-/// another SCID (the head names it, signed). The folded log's SCID must be the one read.
+/// Binding the signed head's seq and hash to the folded log, and the head's `scid` label to the
+/// SCID read (`check_head`), does not compare the folded log's own, self-certifying SCID with
+/// the one read. A store whose signing key is compromised labels a genuine log that lists this
+/// device's key with another SCID (the head names it, signed). The folded log's SCID must be
+/// the one read.
 #[tokio::test]
 async fn a_genuine_log_relabelled_with_another_scid_is_refused() {
     let (router, _dir) = store();
@@ -2681,11 +2678,10 @@ fn fake_page(page: &Value, events: Value, head_seq: u64, head_hash: Option<Strin
     serde_json::to_vec(&page).unwrap()
 }
 
-/// Review coasys/ad4m#1673 (Lal P2): `log_from` pages until the served events pass the
-/// page's head seq — a store that signs a head its pages never reach keeps the client
-/// reading forever. The read is bounded now: a strictly advancing cursor, at most 64
-/// pages (the executor's `MAX_PAGES`), then the read is refused. Fails at 1bf063ca7, which
-/// paged forever (the fake store's own 100-page give-up answers here instead).
+/// `log_from` pages until the served events pass the page's head seq, so a store that signs a
+/// head its pages never reach could keep the client reading forever. The read is bounded: a
+/// strictly advancing cursor, at most 64 pages (the executor's `MAX_PAGES`), then the read is
+/// refused (before the fake store's own 100-page give-up).
 #[tokio::test]
 async fn a_log_whose_pages_never_reach_the_head_is_refused() {
     let (router, _dir) = store();
@@ -2716,9 +2712,9 @@ async fn a_log_whose_pages_never_reach_the_head_is_refused() {
     assert_eq!(served.get(), 64, "the read stops at the page cap");
 }
 
-/// Same review: the head a read checks at the end is the last page's — a store that moves
-/// it between pages (a different signature over another statement) is never caught. One
-/// read now wants one head across all pages.
+/// The head a read checks at the end is the last page's, so that check alone never catches a
+/// store that moves it between pages (a different signature over another statement). One read
+/// wants one head across all pages.
 #[tokio::test]
 async fn a_head_that_moves_between_pages_is_refused() {
     let (router, _dir) = store();
@@ -2757,7 +2753,7 @@ async fn a_head_that_moves_between_pages_is_refused() {
     );
 }
 
-/// Same review: a store that serves the same old events on every page never advances the
+/// A store that serves the same old events on every page never advances the
 /// read; the cursor must advance strictly.
 #[tokio::test]
 async fn a_log_page_that_does_not_advance_is_refused() {
@@ -2790,9 +2786,8 @@ async fn a_log_page_that_does_not_advance_is_refused() {
     );
 }
 
-/// Same review: a reply's size is bounded per page, but nothing bounded what a read holds
-/// over all its pages — the executor's 32 MiB (`MAX_STORE_LOG_BYTES`) now does, copies
-/// included.
+/// A reply's size is bounded per page; what a read holds over all its pages is bounded by the
+/// executor's 32 MiB (`MAX_STORE_LOG_BYTES`), copies included.
 #[tokio::test]
 async fn a_log_past_the_byte_budget_is_refused() {
     let (router, _dir) = store();
@@ -2923,9 +2918,8 @@ async fn an_oversized_error_reply_keeps_its_status() {
     assert_eq!(code(200).await, 400);
 }
 
-/// Review coasys/ad4m#1673 (Lal P3): a `HttpRequest` derives `Debug`, printing the signed
-/// `X-Coasys-*` headers and the body (claim secrets, sealed messages) into any log a
-/// transport writes.
+/// A derived `Debug` on `HttpRequest` would print the signed `X-Coasys-*` headers and the body
+/// (claim secrets, sealed messages) into any log a transport writes.
 #[test]
 fn a_request_debug_never_prints_headers_or_body() {
     let request = HttpRequest {
@@ -2942,10 +2936,9 @@ fn a_request_debug_never_prints_headers_or_body() {
     assert!(!debug.contains("the-claim-secret"), "{debug}");
 }
 
-/// Review coasys/ad4m#1673: `identity.keyOwner` maps a store `404` — a key in no log — to
-/// the error path instead of `null` (its documented contract), so a restore from words
-/// whose `m0` no identity has answers an RPC failure instead of `NotTheseWords`. Fails at
-/// 1bf063ca7.
+/// `identity.keyOwner` maps a store `404` — a key in no log — to `null` (its documented
+/// contract), not to the error path, so a restore from words whose `m0` no identity has answers
+/// `NotTheseWords` instead of an RPC failure.
 #[tokio::test]
 async fn a_key_in_no_log_answers_null_and_the_restore_not_these_words() {
     use ad4m_identity_client::flows::restore::RestoreFlow;
@@ -2979,10 +2972,10 @@ async fn a_key_in_no_log_answers_null_and_the_restore_not_these_words() {
     );
 }
 
-/// Review coasys/ad4m#1673: the accepted-head checkpoint lived in the `ViaStore`
-/// instance, so a restart (a new `ViaStore` over the same surface state) forgot it and a
-/// store could replay the older page again. The checkpoint is a caller-supplied port now:
-/// a persisting one keeps the refusal across `ViaStore`s.
+/// An accepted-head checkpoint held only in the `ViaStore` instance would be forgotten on a
+/// restart (a new `ViaStore` over the same surface state), and a store could replay the older
+/// page again. The checkpoint is a caller-supplied port: a persisting one keeps the refusal
+/// across `ViaStore`s.
 #[tokio::test]
 async fn a_checkpoint_kept_by_the_port_survives_a_new_via_store() {
     let (router, _dir) = store();
@@ -3051,8 +3044,8 @@ async fn a_checkpoint_kept_by_the_port_survives_a_new_via_store() {
 
 /// A checkpoint port whose storage fails (a persistent adapter's disk error): the phone fails
 /// closed, it admits no log it cannot hold to its checkpoint, and `identity.resetLog` reports
-/// the failure rather than pretending to forget. Lal's P3 on coasys/ad4m#1673, so WE's
-/// persistent adapter has an error channel before it is written.
+/// the failure rather than pretending to forget. The port returns errors so that a persistent
+/// adapter (as WE's) has a channel for them.
 struct BrokenCheckpoints;
 
 impl LogCheckpoints for BrokenCheckpoints {
