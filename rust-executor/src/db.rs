@@ -581,7 +581,7 @@ impl Ad4mDb {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_sends_proposal_hash ON pending_sends(proposal_action_hash)",
         )?;
 
-        // Unyt settlements (db/unyt_settlements.rs): every mHOT payment this executor
+        // Unyt settlements (db/unyt_settlements.rs): every HoloFuel (HF) payment this executor
         // settles, pending until credited — the durable queue and dedup guard for the
         // one-shot Accept/Receipt signals.
         unyt_settlements::create_table(&conn)?;
