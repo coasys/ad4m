@@ -99,10 +99,13 @@
 //! - **repair** ([`refresh_master`], on a vault that keeps the current master): a `MarkOwed`
 //!   note first takes a master key that still waits in the inbox (an acquisition cut off
 //!   before its ack). A note that stands released never marks. A note that has not landed
-//!   (open intents only, or a receipt for another index than the vault keeps) is cleared and
-//!   marks nothing, a removal pending or not. A note that has landed ([`CustodyNote::landed`])
-//!   is left as it is while a removal of the vault is pending (the vault's release, below);
-//!   else it marks this device. With no note, only a device that the
+//!   (open intents only, or a receipt for another index than the vault keeps) and holds no
+//!   intent for the kept index is cleared, a removal pending or not, and counts as no note.
+//!   A note that has landed ([`CustodyNote::landed`]), or holds such an intent, is left as it
+//!   is while a removal of the vault is pending (the vault's release, below). Else a landed
+//!   note marks this device. Such an intent owes the mark only where this device's own holder
+//!   fact says that it keeps none ("A lost key", below): it becomes a receipt. Else it is
+//!   cleared and counts as no note. With no note, only a device that the
 //!   record lists `holdsMaster: true` on this vault already, and whose own holder fact says that
 //!   it keeps a key in this vault ([`keeps_here`]), is re-attested or carried forward.
 //!   An entry on another vault, or without a vault id, is not carried. A device with
@@ -166,6 +169,14 @@
 //! the device so already ([`take_master`], [`repair_mark`]): a sweep that checked before the
 //! key was back meets a newer version, checks again and writes nothing, or lands first and the
 //! mark replaces it.
+//!
+//! A promote cut off before its receipt (a rotation's or a restore's too) wrote no mark, so a
+//! sweep that was on its way can land its `false` over the key now kept. The next
+//! [`refresh_master`] closes both orders ([`repair_mark`]). When the `false` landed first, the
+//! device's open intent for the kept index beside its own "keeps none" fact owes the mark. When
+//! it has not landed yet, a listed entry is carried to the kept index, and that newer version
+//! stops it. Where that write fails and the `false` lands after it, no intent is left and the
+//! entry stays `false`.
 //!
 //! Why a mark never outlives a release (a happens-before argument, not one atomic step): every
 //! holder mark reads the note again inside its record write, after the record version it
@@ -233,8 +244,8 @@ use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{InboxAddress, InboxError, MASTER_TTL_S};
 use ad4m_identity_core::link::may_keep_master;
 use ad4m_identity_core::record::{
-    claims_master, next_fact_n, DeviceEntry, HolderFact, HoldsMaster, PrivateRecord, RecordError,
-    VaultId,
+    claims_master, next_fact_n, own_fact, DeviceEntry, HolderFact, HoldsMaster, PrivateRecord,
+    RecordError, VaultId,
 };
 use ad4m_identity_core::{Event, KelChain, KeyId};
 use ad4m_ldk::identity::InboxWrite;
@@ -1585,8 +1596,9 @@ pub enum Refreshed {
     ///   written as the device, or as the master when the record's recovery pair is stale or
     ///   the note carries a recovery key the record lacks ([`CustodyNote::recovery_key`];
     ///   [`MasterUse::Record`], one unlock), while the note is still that one, then the
-    ///   receipt is cleared. A note with open intents only proves nothing: it is cleared and
-    ///   marks nothing;
+    ///   receipt is cleared. A note with open intents only proves nothing. One for the index the
+    ///   vault keeps owes the mark only beside this device's own holder fact that it keeps
+    ///   none, and becomes a receipt; else it is cleared and counts as no note;
     /// - no note, and the record lists this device `holdsMaster: true` already: its recovery
     ///   pair is stale (only the master re-attests it, and the write carries the entry to the
     ///   index the vault keeps), or its entry names an older index.
@@ -1658,7 +1670,8 @@ pub enum Refreshed {
 ///    key. Where another app promoted first, it goes as the device, or — when the record's
 ///    recovery pair went stale with the rotation — as the kept master; the receipt is
 ///    cleared once the mark meets it. A promote that fails
-///    otherwise leaves the open intent, which proves nothing: the next refresh clears it.
+///    otherwise leaves the open intent, which proves nothing: the next refresh judges it
+///    (step 2).
 /// 2. The vault keeps the current master: the mark this device owes, by its custody note
 ///    ([`repair_mark`]). A [`CustodyNote::MarkOwed`] note (an acquisition cut off after its
 ///    intent: before its store, before its mark lands, or before its ack) first takes a
@@ -1667,8 +1680,11 @@ pub enum Refreshed {
 ///    Else, when the note has landed ([`CustodyNote::landed`]: a receipt for the index the
 ///    vault keeps), it is marked now and cleared ([`Refreshed::Repaired`]), unless a removal of
 ///    the vault is pending, which leaves it ([`Refreshed::Current`]). When it has not
-///    (open intents only, or a receipt for another index), it is cleared and marks nothing
-///    ([`Refreshed::Current`]). A device without a note, which the record lists
+///    (open intents only, or a receipt for another index), it is cleared and counts as no
+///    note, unless it holds an intent for the index the vault keeps. That intent waits while
+///    a removal of the vault is pending; else it owes the mark where this device's own holder
+///    fact says that it keeps none, and is cleared where it does not. A device without a note,
+///    which the record lists
 ///    `holdsMaster: true` on this vault and whose own holder fact says so, is re-attested when
 ///    the pair is stale, or carried to the current index. A note that stands released, or no
 ///    note on a device not listed holding or without that fact, owes nothing:
@@ -1740,7 +1756,7 @@ pub async fn refresh_master<R: ExecutorRpc>(
                     return Err(crate::VaultError::NotFound.into());
                 }
                 // The promote may have landed, but nothing proves it: the open intent stays,
-                // marks nothing, and the next refresh clears it ([`repair_mark`]).
+                // marks nothing, and the next refresh judges it ([`repair_mark`]).
                 Err(e) => return Err(e.into()),
             };
             // A promote that another app made first is not this device's acquisition.
@@ -1973,8 +1989,14 @@ async fn retake_owed<R: ExecutorRpc>(
 ///
 /// - [`CustodyNote::Released`]: nothing, not even a record read — the copy was given up, and
 ///   a key in the shared vault since is another acquisition's to mark;
-/// - [`CustodyNote::MarkOwed`] that has not landed: cleared, nothing marked. One that has,
-///   while a removal of the vault is pending ([`vault_emptying`]): left as it is. Else, when the
+/// - [`CustodyNote::MarkOwed`] that has not landed, with no intent for `current`: cleared,
+///   then as no note;
+/// - one with such an intent: where the record carries this device's own holder fact that it
+///   keeps none, the intent becomes a receipt ([`commit_own`]) and is marked as below; else it
+///   is cleared, then as no note. A record that cannot be read leaves it;
+/// - a note that has landed, or holds such an intent, while a removal of the vault is pending
+///   ([`vault_emptying`]): left as it is;
+/// - a landed one: when the
 ///   record marks this device `holdsMaster:
 ///   true` with `current`, with the holder fact that proves it in this vault
 ///   ([`record::lacks_fact`]), and its
@@ -2014,20 +2036,39 @@ async fn repair_mark<R: ExecutorRpc>(
         let key_id = executor.status().await?.key_id.ok_or_else(|| {
             ClientError::Protocol("the executor's device key is in no log".into())
         })?;
-        let note = vault.custody_note(&scid, &key_id)?;
-        match &note {
-            Some(note) if note.standing() == Standing::Released => return Ok(None),
-            // Open intents only, or a receipt for another index than the one the vault keeps:
-            // no acquisition of this device proves the key the vault keeps (an intent cut off
-            // before its store or promote, or after it without its receipt; a later key that
-            // another app kept). It marks nothing and is cleared, unless it changed. An
-            // operation still in flight whose intent goes here puts its receipt on top when
-            // its store lands ([`commit_own`]).
-            Some(stale) if !stale.landed(vault, &scid)? => {
-                vault.swap_custody_note(&scid, &key_id, Some(stale), None)?;
-                return Ok(None);
+        let mut note = vault.custody_note(&scid, &key_id)?;
+        // Clears a note that proves nothing, unless it changed. An operation still in flight
+        // whose intent goes here puts its receipt on top when its store lands ([`commit_own`]).
+        let clear =
+            |stale: &CustodyNote| vault.swap_custody_note(&scid, &key_id, Some(stale), None);
+        // This device's intent for `current` in a note that has not landed: an acquisition cut
+        // off before its receipt, or one still in flight. The record read below judges it.
+        let mut cut_off = None;
+        if note
+            .as_ref()
+            .is_some_and(|note| note.standing() == Standing::Released)
+        {
+            return Ok(None);
+        }
+        // Open intents only, or a receipt for another index than the one the vault keeps: no
+        // acquisition of this device proves the key the vault keeps (an intent cut off before
+        // its store or promote, or after it without its receipt; a later key that another app
+        // kept). Without an intent for `current` the note goes now.
+        if let Some(stale) = note.clone() {
+            if !stale.landed(vault, &scid)? {
+                cut_off = stale.layers().into_iter().find(|layer| {
+                    matches!(
+                        layer,
+                        CustodyNote::MarkOwed { index, acquired: false, .. } if *index == current
+                    )
+                });
+                if cut_off.is_none() {
+                    if !clear(&stale)? {
+                        return Ok(None);
+                    }
+                    note = None;
+                }
             }
-            _ => {}
         }
         // A removal of this vault is pending: no mark may say `true` now, and the receipt that
         // removal puts on this note ([`owe_restore`]) must stay while its write may still
@@ -2046,9 +2087,34 @@ async fn repair_mark<R: ExecutorRpc>(
         .await
         {
             // No record key is wrapped for this device: the record does not list it.
-            Err(ClientError::Record(RecordError::NoEntry(_))) => return Ok(None),
+            Err(ClientError::Record(RecordError::NoEntry(_))) => {
+                if let (Some(_), Some(stale)) = (&cut_off, &note) {
+                    clear(stale)?;
+                }
+                return Ok(None);
+            }
             read => read?,
         };
+        // An intent proves nothing, but this device's own word that it keeps none is untrue
+        // where the vault keeps the key that the device set out to acquire: an unlisting that
+        // was on its way while the key came (module docs, "A lost key"). The intent then owes
+        // the mark, as a receipt.
+        if let (Some(intent), Some(stale)) = (&cut_off, &note) {
+            let keeps_none = opened
+                .as_ref()
+                .and_then(|o| o.record.devices.get(&key_id))
+                .and_then(|entry| own_fact(chain, &key_id, entry))
+                .is_some_and(|fact| !fact.holds_master);
+            if keeps_none {
+                commit_own(vault, &scid, &key_id, intent)?;
+                note = vault.custody_note(&scid, &key_id)?;
+            } else {
+                if !clear(stale)? {
+                    return Ok(None);
+                }
+                note = None;
+            }
+        }
         // A `create` kept the recovery key for the first record it could not write: only the
         // master installs it, on a record that has none.
         let install = note

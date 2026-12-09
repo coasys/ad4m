@@ -8015,7 +8015,7 @@ async fn a_pending_unlisting_never_lands_over_a_key_taken_again() {
             assert_eq!(note_of(&desk_vault, &scid, "d2"), None);
             release.send(()).unwrap();
         };
-        let (swept, ()) = tokio::join!(sweep, reacquire);
+        let (swept, ()) = raced(sweep, reacquire).await;
 
         assert!(matches!(swept, Ok(Refreshed::Unknown)), "{swept:?}");
         assert_eq!(desk_vault.master_index(&scid).unwrap(), Some(0));
@@ -8036,6 +8036,211 @@ async fn a_pending_unlisting_never_lands_over_a_key_taken_again() {
             desk_vault.unlocks()
         );
     }
+}
+
+/// A refresh that found no key is about to write `false` when a rotation on this computer
+/// stages and publishes the next master, and another run promotes it and fails before its
+/// receipt. In the end the record claims the master for the device that keeps it, whether that
+/// write goes out before the next refresh or after it. The store refuses the write on a record
+/// with a recovery pair, which the old master attested. On a record without one it takes the
+/// write that goes out before the next refresh.
+#[tokio::test]
+async fn an_unlisting_pending_over_a_cut_off_promote_does_not_last() {
+    for (paired, refreshed_first) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("paired: {paired}, refreshed first: {refreshed_first}");
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let shared = Arc::new(MemoryVault::new());
+        if !paired {
+            a.fake().refuse_record_puts.set(1);
+        }
+        let did = create(&a, &shared, 217).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        if !paired {
+            // The create's first write failed. The device lists itself with no recovery pair.
+            hold_mark(&a, &*shared, &did, &record::Reader::Executor, &OsRandom)
+                .await
+                .unwrap();
+            let note = shared.custody_note(&scid, "d1").unwrap();
+            assert!(shared
+                .swap_custody_note(&scid, "d1", note.as_ref(), None)
+                .unwrap());
+        }
+        let opened = record::read(&a, &*shared, &did).await.unwrap().unwrap();
+        assert_eq!(opened.recovery.is_some(), paired, "{case}");
+        lose_the_key(&shared, &scid);
+
+        let ((reached, on_put), (release, released)) = (oneshot::channel(), oneshot::channel());
+        let held = ViaExecutor::new(HeldRecordPut {
+            inner: a.rpc(),
+            reached: RefCell::new(Some(reached)),
+            released: RefCell::new(Some(released)),
+        });
+        let vault = SharedVault(shared.clone());
+        let sweep = refresh_master(&held, &vault, &did, &SystemClock, &OsRandom);
+        let promote = async {
+            on_put.await.expect("the refresh writes `false`");
+            let words = words::from_entropy(&[217; 16]);
+            let cut = ViaExecutor::new(CutOffAfterPublish {
+                inner: a.rpc(),
+                published: Cell::new(false),
+            });
+            tokio::select! {
+                rotated = rotate(&cut, &vault, &did, &words, &[], &SystemClock, &OsRandom) => {
+                    panic!("the rotation was not cut off: {rotated:?}")
+                }
+                _ = async {
+                    while !cut.rpc().published.get() {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+            let faulty = FaultVault::new(shared.clone());
+            faulty
+                .crash_after_promote
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(refresh_master(&a, &faulty, &did, &SystemClock, &OsRandom)
+                .await
+                .is_err());
+            assert_eq!(shared.master_index(&scid).unwrap(), Some(1), "promoted");
+            if refreshed_first {
+                refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+                    .await
+                    .unwrap();
+            }
+            release.send(()).unwrap();
+        };
+        let (swept, ()) = raced(sweep, promote).await;
+        assert_eq!(swept.is_err(), paired, "{case}: {swept:?}");
+
+        refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert_eq!(
+            custody_claim(&a, &*shared, &did, "d1").await,
+            (
+                HoldsMaster::Yes,
+                Some(shared.vault_id(&scid).unwrap()),
+                Some(true)
+            ),
+            "{case}"
+        );
+        let opened = record::read(&a, &*shared, &did).await.unwrap().unwrap();
+        assert_eq!(opened.record.devices["d1"].master_index, Some(1), "{case}");
+        assert_eq!(note_of(&*shared, &scid, "d1"), None, "{case}");
+        let puts = a.fake().record_puts.get();
+        refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert_eq!(a.fake().record_puts.get(), puts, "{case}: written once");
+    }
+}
+
+/// The vault keeps a key that this device's record entry denies. Only the device's own intent
+/// for that key makes a refresh mark it: not the vault alone, not an intent over the device's
+/// release, and not while a removal of the vault is pending.
+#[tokio::test]
+async fn a_cut_off_intent_marks_only_without_a_release_or_a_pending_removal() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let shared = Arc::new(MemoryVault::new());
+    let did = create(&a, &shared, 218).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    lose_the_key(&shared, &scid);
+    refresh_master(&a, &*shared, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let words = words::from_entropy(&[218; 16]);
+    let cut = ViaExecutor::new(CutOffAfterPublish {
+        inner: a.rpc(),
+        published: Cell::new(false),
+    });
+    let vault = SharedVault(shared.clone());
+    tokio::select! {
+        rotated = rotate(&cut, &vault, &did, &words, &[], &SystemClock, &OsRandom) => {
+            panic!("the rotation was not cut off: {rotated:?}")
+        }
+        _ = async {
+            while !cut.rpc().published.get() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    let faulty = FaultVault::new(shared.clone());
+    faulty
+        .crash_after_promote
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(refresh_master(&a, &faulty, &did, &SystemClock, &OsRandom)
+        .await
+        .is_err());
+    let intent = note_of(&*shared, &scid, "d1").expect("the open intent");
+    let denied = custody_claim(&a, &*shared, &did, "d1").await;
+    assert_eq!(denied, (HoldsMaster::No, None, Some(false)));
+    let epoch = shared.custody_epoch(&scid).unwrap();
+    let put_note = |slot: &str, note: Option<CustodyNote>| {
+        let now = note_of(&*shared, &scid, slot);
+        assert!(shared
+            .swap_custody_note(&scid, slot, now.as_ref(), note.as_ref())
+            .unwrap());
+    };
+    let puts = a.fake().record_puts.get();
+    let unlocks = shared.unlocks().len();
+    let released = CustodyNote::released(epoch, &OsRandom);
+    let cases = [
+        ("no note", None, None),
+        (
+            "over a release",
+            CustodyNote::stacked(vec![intent.clone(), released.clone()]),
+            None,
+        ),
+        (
+            "a removal pending",
+            Some(intent.clone()),
+            Some(released.clone()),
+        ),
+    ];
+    for (case, own, of_vault) in cases {
+        put_note("d1", own);
+        put_note(ad4m_identity_client::VAULT_NOTE, of_vault);
+        let refreshed = refresh_master(&a, &*shared, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert!(
+            matches!(refreshed, Refreshed::Current),
+            "{case}: {refreshed:?}"
+        );
+        assert_eq!(a.fake().record_puts.get(), puts, "{case}");
+        assert_eq!(shared.unlocks().len(), unlocks, "{case}");
+    }
+    assert_eq!(
+        note_of(&*shared, &scid, "d1"),
+        Some(intent),
+        "the intent waits for the removal"
+    );
+
+    put_note(ad4m_identity_client::VAULT_NOTE, None);
+    let refreshed = refresh_master(&a, &*shared, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            refreshed,
+            Refreshed::Repaired {
+                index: 1,
+                record: Ok(_)
+            }
+        ),
+        "{refreshed:?}"
+    );
+    assert_eq!(
+        custody_claim(&a, &*shared, &did, "d1").await,
+        (
+            HoldsMaster::Yes,
+            Some(shared.vault_id(&scid).unwrap()),
+            Some(true)
+        )
+    );
+    assert_eq!(note_of(&*shared, &scid, "d1"), None);
 }
 
 /// Nothing is unlisted while an acquisition of this device is open (an intent or a receipt on
