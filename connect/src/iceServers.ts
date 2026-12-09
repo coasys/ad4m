@@ -62,6 +62,9 @@ export function validateIceEntry(entry: unknown): { entry: Record<string, unknow
       return { entry: null, error: `"${k}" must be a string` };
     }
   }
+  // An empty secret is refused here and by the executor's config parsing, so the probe's
+  // truthiness check and Rust's `Some` agree on what an absent secret is.
+  if (e.secret === '') return { entry: null, error: '"secret" must not be empty' };
   return { entry: { ...e, urls: [...urls] }, error: null };
 }
 
