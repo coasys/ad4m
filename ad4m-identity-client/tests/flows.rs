@@ -8038,16 +8038,81 @@ async fn a_pending_unlisting_never_lands_over_a_key_taken_again() {
     }
 }
 
+/// The same pending `false`, and the take stops right after its store, so only its intent is
+/// left while the record still lists the device with this key from before the loss. The refresh
+/// that drops that intent writes a newer version first, so the pending `false` is refused as
+/// stale.
+#[tokio::test]
+async fn a_pending_unlisting_never_lands_over_a_key_stored_by_a_cut_off_take() {
+    let (a, desk, vault, desk_vault, did) = two_vaults(219).await;
+    let desk_vault = Arc::new(desk_vault);
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    lose_the_key(&desk_vault, &scid);
+
+    let ((reached, on_put), (release, released)) = (oneshot::channel(), oneshot::channel());
+    let held = ViaExecutor::new(HeldRecordPut {
+        inner: desk.rpc(),
+        reached: RefCell::new(Some(reached)),
+        released: RefCell::new(Some(released)),
+    });
+    let sweep = refresh_master(&held, &*desk_vault, &did, &SystemClock, &OsRandom);
+    let reacquire = async {
+        on_put.await.expect("the refresh writes `false`");
+        send_master(&a, &vault, &did, "d2", &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        let faulty = FaultVault::new(desk_vault.clone());
+        faulty
+            .crash_after_store
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(take_master(&desk, &faulty, &OsRandom).await.is_err());
+        let waiting = desk.take_master().await.unwrap().unwrap();
+        desk.inbox_ack(&waiting.message_id).await.unwrap();
+        assert_eq!(desk_vault.master_index(&scid).unwrap(), Some(0), "stored");
+        refresh_master(&desk, &*desk_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert_eq!(note_of(&*desk_vault, &scid, "d2"), None);
+        release.send(()).unwrap();
+    };
+    let (swept, ()) = raced(sweep, reacquire).await;
+
+    assert!(matches!(swept, Ok(Refreshed::Unknown)), "{swept:?}");
+    assert_eq!(
+        custody_claim(&a, &vault, &did, "d2").await,
+        (
+            HoldsMaster::Yes,
+            Some(desk_vault.vault_id(&scid).unwrap()),
+            Some(true)
+        )
+    );
+}
+
 /// A refresh that found no key is about to write `false` when a rotation on this computer
 /// stages and publishes the next master, and another run promotes it and fails before its
 /// receipt. In the end the record claims the master for the device that keeps it, whether that
-/// write goes out before the next refresh or after it. The store refuses the write on a record
-/// with a recovery pair, which the old master attested. On a record without one it takes the
-/// write that goes out before the next refresh.
+/// write goes out before the next refresh, after it, between that refresh's read and its write,
+/// or after that refresh's write failed. The store refuses the write on a record with a recovery
+/// pair, which the old master attested. On a record without one it takes the write unless a
+/// newer version is there.
 #[tokio::test]
 async fn an_unlisting_pending_over_a_cut_off_promote_does_not_last() {
-    for (paired, refreshed_first) in [(true, false), (false, false), (true, true), (false, true)] {
-        let case = format!("paired: {paired}, refreshed first: {refreshed_first}");
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Order {
+        Unlisted,
+        Refreshed,
+        UnlistedUnderRefresh,
+        UnlistedAfterFailedRefresh,
+    }
+    for (paired, order) in [
+        (true, Order::Unlisted),
+        (false, Order::Unlisted),
+        (true, Order::Refreshed),
+        (false, Order::Refreshed),
+        (false, Order::UnlistedUnderRefresh),
+        (false, Order::UnlistedAfterFailedRefresh),
+    ] {
+        let case = format!("paired: {paired}, order: {order:?}");
         let store = TestStore::new();
         let a = custody(&store, 1);
         let shared = Arc::new(MemoryVault::new());
@@ -8077,7 +8142,12 @@ async fn an_unlisting_pending_over_a_cut_off_promote_does_not_last() {
             released: RefCell::new(Some(released)),
         });
         let vault = SharedVault(shared.clone());
-        let sweep = refresh_master(&held, &vault, &did, &SystemClock, &OsRandom);
+        let (done, on_swept) = oneshot::channel();
+        let sweep = async {
+            let swept = refresh_master(&held, &vault, &did, &SystemClock, &OsRandom).await;
+            done.send(()).expect("the other side waits");
+            swept
+        };
         let promote = async {
             on_put.await.expect("the refresh writes `false`");
             let words = words::from_entropy(&[217; 16]);
@@ -8103,12 +8173,91 @@ async fn an_unlisting_pending_over_a_cut_off_promote_does_not_last() {
                 .await
                 .is_err());
             assert_eq!(shared.master_index(&scid).unwrap(), Some(1), "promoted");
-            if refreshed_first {
-                refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
-                    .await
-                    .unwrap();
+            match order {
+                Order::Unlisted => {
+                    release.send(()).unwrap();
+                    on_swept.await.unwrap();
+                }
+                Order::Refreshed => {
+                    let before = record::read(&a, &*shared, &did).await.unwrap().unwrap();
+                    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+                        .await
+                        .unwrap();
+                    let Refreshed::Repaired {
+                        index: 1,
+                        record: Ok(version),
+                    } = refreshed
+                    else {
+                        panic!("{case}: {refreshed:?}")
+                    };
+                    assert!(version > before.version, "{case}");
+                    let marked = record::read(&a, &*shared, &did).await.unwrap().unwrap();
+                    let entry = &marked.record.devices["d1"];
+                    assert_eq!(
+                        (marked.version, entry.holds_master, entry.master_index),
+                        (version, HoldsMaster::Yes, Some(1)),
+                        "{case}"
+                    );
+                    release.send(()).unwrap();
+                    on_swept.await.unwrap();
+                    let after = record::read(&a, &*shared, &did).await.unwrap().unwrap();
+                    assert_eq!(after.version, version, "{case}");
+                }
+                Order::UnlistedUnderRefresh => {
+                    let ((reached, on_mark), (go, going)) =
+                        (oneshot::channel(), oneshot::channel());
+                    let marking = ViaExecutor::new(HeldRecordPut {
+                        inner: a.rpc(),
+                        reached: RefCell::new(Some(reached)),
+                        released: RefCell::new(Some(going)),
+                    });
+                    let repair = refresh_master(&marking, &vault, &did, &SystemClock, &OsRandom);
+                    let unlist = async {
+                        on_mark.await.expect("the refresh writes the mark");
+                        release.send(()).unwrap();
+                        on_swept.await.unwrap();
+                        assert_eq!(
+                            custody_claim(&a, &*shared, &did, "d1").await.0,
+                            HoldsMaster::No,
+                            "{case}: the `false` landed under the repair"
+                        );
+                        go.send(()).unwrap();
+                    };
+                    let (repaired, ()) = raced(repair, unlist).await;
+                    assert!(
+                        matches!(
+                            repaired,
+                            Ok(Refreshed::Repaired {
+                                index: 1,
+                                record: Ok(_)
+                            })
+                        ),
+                        "{case}: {repaired:?}"
+                    );
+                    assert_eq!(
+                        custody_claim(&a, &*shared, &did, "d1").await.0,
+                        HoldsMaster::Yes,
+                        "{case}"
+                    );
+                }
+                Order::UnlistedAfterFailedRefresh => {
+                    a.fake().refuse_record_puts.set(1);
+                    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(refreshed, Refreshed::Repaired { record: Err(_), .. }),
+                        "{case}: {refreshed:?}"
+                    );
+                    release.send(()).unwrap();
+                    on_swept.await.unwrap();
+                    assert_eq!(
+                        custody_claim(&a, &*shared, &did, "d1").await.0,
+                        HoldsMaster::No,
+                        "{case}"
+                    );
+                }
             }
-            release.send(()).unwrap();
         };
         let (swept, ()) = raced(sweep, promote).await;
         assert_eq!(swept.is_err(), paired, "{case}: {swept:?}");
@@ -18912,8 +19061,18 @@ async fn a_removal_refused_after_a_stale_write_owes_no_mark() {
         did: did.clone(),
         fired: Cell::new(false),
     });
+    let puts = a.fake().record_puts.get();
     let refused = remove_master(&racing, &*shared, &did, &OsRandom).await;
     assert!(matches!(refused, Err(ClientError::OnlyCopy)), "{refused:?}");
+    assert!(
+        racing.rpc().fired.get(),
+        "the other holder removed its copy"
+    );
+    assert_eq!(
+        a.fake().record_puts.get(),
+        puts + 1,
+        "the stale write alone: no mark is written again"
+    );
     assert_eq!(note_of(&*shared, &scid, "d1"), None);
     assert_eq!(note_of(&*shared, &scid, &sibling), None);
 }

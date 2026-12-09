@@ -920,7 +920,13 @@ stands on a receipt for another index, proves nothing. When it holds no intent f
 vault keeps, the device clears it, a removal pending or not, and goes on as with no note. An
 intent for that index waits while a removal of the vault is pending. Else, when the device's own
 `holderFact` says that it keeps none, the intent becomes a receipt and the device writes the
-mark; without such a fact it clears the note and goes on as with no note. When the note stands released it never writes `true`; with no note it repairs
+mark. Without such a fact the intent proves nothing: a device that the record lists as holding
+the key on this vault carries its mark forward as with no note (below), also when the entry
+shows the mark already, and removes the intent only after that write. A device that the record
+does not list so removes the intent and writes nothing. A repair that finds the note, the
+custody or the entry changed at its write writes nothing and decides again. When the entry's
+`holderFact` has the same counter as the proof that the vault keeps, or a higher one, and says
+otherwise, the repair makes a new proof. When the note stands released it never writes `true`; with no note it repairs
 nothing, apart from a device the record already lists as holding the key on this vault (its
 entry names this vault's id) and whose own `holderFact` says that it keeps a key in this vault
 (of the index the vault keeps or an earlier one). Such a device re-attests a stale pair and
@@ -1327,8 +1333,9 @@ current master key:
   says `true` already: the `false` then builds on an old version, is refused and is checked
   again, or lands first and the mark replaces it. A promote cut off before its receipt writes no
   mark. The next refresh then marks from the device's intent when the `false` landed first, or
-  carries a listed entry forward, whose newer version stops a `false` still on its way. When that
-  write fails and the `false` lands after it, the entry stays `false`. A read that must not acquire a key or ask the
+  carries a listed entry forward, whose newer version stops a `false` still on its way. The
+  intent stays until that write lands, so a `false` that lands first is repaired from it. A
+  `false` written without a `holderFact` is the exception: the entry stays `false`. A read that must not acquire a key or ask the
   person for anything, such as a list of devices, does not run a refresh, which takes a master
   key that arrives in the inbox. It runs the loss-only operation (`unlist_lost_master`), which
   makes this write and nothing else. It reads no inbox, so it writes also while a key waits there,
