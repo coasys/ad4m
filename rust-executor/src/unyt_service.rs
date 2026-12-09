@@ -41,11 +41,12 @@ lazy_static! {
     static ref ALLIANCE_DNA_HASH: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     static ref INSTALL_ONCE: Arc<tokio::sync::Mutex<bool>> =
         Arc::new(tokio::sync::Mutex::new(false));
-    /// Held across every alliance zome call (`call_alliance_zome`). Unyt reaches the
-    /// dispatcher from Rust, not through a language runtime, so nothing else serializes it,
-    /// and since #1133 the dispatcher runs zome calls concurrently. Unyt's writes race each
-    /// other on one source chain: the per-signal `handle_signal` tasks and the poll loop
-    /// (`check_pending_payments` / `check_pending_sends`) both commit and accept.
+    /// Held across every alliance zome call that writes (`call_alliance_zome`). Unyt reaches
+    /// the dispatcher from Rust, not through a language runtime, so nothing else serializes
+    /// it, and since #1133 the dispatcher runs zome calls concurrently. Unyt's writes race
+    /// each other on one source chain: the per-signal `handle_signal` tasks and the poll loop
+    /// (`check_pending_payments` / `check_pending_sends`) both commit and accept. A read
+    /// (`call_zome_read`) takes no part in it.
     static ref ALLIANCE_CALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
     /// Why the last install of the alliance DNA failed. Cleared by a successful
     /// install and by a new membrane proof. Read by `runtime.unytVersionInfo`.
@@ -1069,13 +1070,41 @@ async fn running_holochain_service() -> Result<HolochainServiceInterface, AnyErr
 /// waits only for a conductor start in progress (`holochain_service_once_started`). Only
 /// the background install at start-up waits for the conductor without a limit.
 async fn call_zome(fn_name: &str, payload: Option<ExternIO>) -> Result<JsonValue, AnyError> {
+    call_zome_on(fn_name, payload, true).await
+}
+
+/// [`call_zome`] for a zome function that writes nothing to the source chain: it does not
+/// take `ALLIANCE_CALL_LOCK`. A cold read can take the conductor's whole dispatch timeout,
+/// and a background settlement retry stuck in one must not hold up the tracked-payment
+/// status check of the same poll behind the lock that serializes the writes.
+async fn call_zome_read(fn_name: &str, payload: Option<ExternIO>) -> Result<JsonValue, AnyError> {
+    call_zome_on(fn_name, payload, false).await
+}
+
+async fn call_zome_on(
+    fn_name: &str,
+    payload: Option<ExternIO>,
+    serialized: bool,
+) -> Result<JsonValue, AnyError> {
     // Before the install lock: an install in progress must not hold up a call that
     // can already see the conductor is gone.
     running_holochain_service().await?;
     ensure_installed().await?;
     let hc = running_holochain_service().await?;
 
-    let response = call_alliance_zome(&hc, fn_name, payload).await?;
+    let response = if serialized {
+        call_alliance_zome(&hc, fn_name, payload).await?
+    } else {
+        hc.call_zome_function(
+            UNYT_APP_ID.to_string(),
+            UNYT_CELL_NAME.to_string(),
+            UNYT_ZOME.to_string(),
+            fn_name.to_string(),
+            payload,
+            None,
+        )
+        .await?
+    };
 
     match response {
         ZomeCallResponse::Ok(extern_io) => {
@@ -1225,7 +1254,7 @@ async fn resolve_hf_unit_index_for(seed: &str) -> Result<String, AnyError> {
     {
         return Ok(index);
     }
-    let units = call_zome("get_global_units_details", None).await?;
+    let units = call_zome_read("get_global_units_details", None).await?;
     let index = hf_unit_index(&units).ok_or_else(|| HfUnitNotFound(units.clone()))?;
     if let Err(e) = crate::db_backend::db_backend().set_setting(&key, &index) {
         warn!("Failed to store the HF unit index: {}", e);
@@ -3184,6 +3213,128 @@ mod tests {
         );
 
         restore_conductor(running, was_installed).await;
+    }
+
+    /// A background settlement retry stalled in a cold HF lookup does not hold up the
+    /// tracked-payment status check of the same poll: the lookup is a read, and a read
+    /// takes no part in the lock that serializes the alliance cell's writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_hf_lookup_does_not_delay_the_tracked_status_check() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, did, wallet) = unyt_user(&tag);
+        let seed = set_joining_seed(&format!("unyt-priority-{tag}"));
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+
+        // The cold HF lookup of the retry stalls until the test releases it; a tracked
+        // request's status check answers at once.
+        let units = json!([
+            { "index": 0, "unit_symbol": "Z" },
+            { "index": 2, "unit_symbol": "HF" }
+        ]);
+        let completed = json!({ "status": "Completed" });
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release = Arc::new(StdMutex::new(Some(release_rx)));
+        let arrivals = Arc::new(StdMutex::new(0usize));
+        let seen = arrivals.clone();
+        tokio::spawn(async move {
+            // Like the real dispatch loop: every call is answered on its own task, so a
+            // call stalled in the conductor does not stop the next one from arriving.
+            while let Some(envelope) = receiver.recv().await {
+                let seen = seen.clone();
+                let release = release.clone();
+                let units = units.clone();
+                let completed = completed.clone();
+                tokio::spawn(async move {
+                    let HolochainServiceRequest::CallZomeFunction {
+                        fn_name, response, ..
+                    } = envelope.request
+                    else {
+                        panic!("unexpected request {}", envelope.request.name());
+                    };
+                    let result = match fn_name.as_str() {
+                        "get_global_units_details" => {
+                            let attempt = {
+                                let mut calls = seen.lock().unwrap();
+                                *calls += 1;
+                                *calls
+                            };
+                            if attempt == 1 {
+                                let gate = release.lock().unwrap().take();
+                                if let Some(gate) = gate {
+                                    let _ = gate.await;
+                                }
+                            }
+                            ZomeCallResponse::Ok(ExternIO::encode(&units).unwrap())
+                        }
+                        "get_status" => {
+                            ZomeCallResponse::Ok(ExternIO::encode(&completed).unwrap())
+                        }
+                        other => panic!("unexpected zome call {other}"),
+                    };
+                    let _ =
+                        response.send(HolochainServiceResponse::CallZomeFunction(Ok(result)));
+                });
+            }
+        });
+
+        // An ad-hoc settlement whose retry starts before this poll, and a tracked request
+        // the same poll must check.
+        let tx = json!({
+            "id": format!("adhoc-tx-{tag}"),
+            "proposal": format!("adhoc-proposal-{tag}"),
+            "tx_type": "Accept",
+            "amount": { "2": "12.5" },
+            "counterparty": [wallet]
+        });
+        let id = namespaced_settlement_id(&seed, &format!("adhoc-proposal-{tag}"));
+        let request_hash = "uhCkkdwAAuHr_AKFTzF2vjvVzlkWTOxdAhqZ00jcBe9GZQs77BSjQ";
+        let db = crate::db_backend::db_backend();
+        db.record_unyt_settlement(&id, &seed, &tx.to_string())
+            .unwrap();
+        Ad4mDb::with_global_instance(|db| {
+            db.create_payment_request(&did, "3.25", request_hash)
+                .unwrap();
+        });
+
+        // The poll answers while the retry's lookup is still stalled in the conductor.
+        let in_flight = retry_due_settlements().await;
+        wait_until("the retry's cold HF lookup to stall", || {
+            *arrivals.lock().unwrap() >= 1
+        })
+        .await;
+        let retries = tokio::time::timeout(Duration::from_secs(5), check_pending_payments())
+            .await
+            .expect("the tracked status check must not wait behind a stalled HF lookup");
+        let tracked_completed = db
+            .get_payment_request_by_hash(request_hash)
+            .unwrap()
+            .unwrap()
+            .status;
+        let credits_while_stalled = db.get_user_credits(&email).unwrap();
+        let lookup_still_stalled = *arrivals.lock().unwrap() == 1;
+
+        release_tx.send(()).unwrap();
+        for retry in in_flight.into_iter().chain(retries) {
+            retry.await.unwrap();
+        }
+        let settled = db.get_unyt_settlement(&id).unwrap().unwrap().status;
+        let credits_after_release = db.get_user_credits(&email).unwrap();
+
+        restore_conductor(running, was_installed).await;
+
+        assert!(lookup_still_stalled, "the retry is still in its lookup");
+        assert_eq!(tracked_completed, "completed");
+        assert_eq!(credits_while_stalled, 3.25, "only the tracked payment");
+        assert_eq!(settled, "settled");
+        assert_eq!(credits_after_release, 15.75);
     }
 
     /// A backlog of failing settlements holds up neither the tracked-payment checks of the
