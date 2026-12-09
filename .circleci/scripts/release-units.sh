@@ -820,9 +820,76 @@ PY
   rm -f "$json"
 }
 
+# ad4m-ldk's rlib and cdylib have no hash in the filename. A later compile in
+# this target (the identity-client test graph) overwrites those files, and
+# the executor unit from the earlier compile would then be archived with the
+# wrong output. `shelter` copies this compile's ldk outputs. `unshelter`
+# deletes ldk fingerprint and build directories the sheltered compile did not
+# have, then puts the copy back. The new fingerprint must not be archived
+# next to the restored rlib: Cargo would call that pair fresh.
+shelter() {
+  local dest=${1:?} f
+  rm -rf "$dest"
+  mkdir -p "$dest/deps" "$dest/fingerprint" "$dest/build"
+  for f in \
+    target/release/deps/libad4m_ldk.rlib \
+    target/release/deps/libad4m_ldk.so \
+    target/release/deps/libad4m_ldk.dylib \
+    target/release/deps/libad4m_ldk.rmeta \
+    target/release/deps/ad4m_ldk.d \
+    target/release/deps/libad4m_ldk.d
+  do
+    if [ -f "$f" ]; then
+      cp -a "$f" "$dest/deps/"
+    fi
+  done
+  for f in target/release/.fingerprint/ad4m-ldk-*; do
+    if [ -d "$f" ]; then
+      cp -a "$f" "$dest/fingerprint/"
+    fi
+  done
+  for f in target/release/build/ad4m-ldk-*; do
+    if [ -d "$f" ]; then
+      cp -a "$f" "$dest/build/"
+    fi
+  done
+}
+
+unshelter() {
+  local src=${1:?} f base
+  for f in target/release/.fingerprint/ad4m-ldk-*; do
+    if [ -d "$f" ]; then
+      base=$(basename "$f")
+      if [ ! -d "$src/fingerprint/$base" ]; then
+        rm -rf "$f"
+      fi
+    fi
+  done
+  for f in target/release/build/ad4m-ldk-*; do
+    if [ -d "$f" ]; then
+      base=$(basename "$f")
+      if [ ! -d "$src/build/$base" ]; then
+        rm -rf "$f"
+      fi
+    fi
+  done
+  mkdir -p target/release/.fingerprint target/release/deps target/release/build
+  if [ -d "$src/fingerprint" ]; then
+    cp -a "$src/fingerprint/." target/release/.fingerprint/
+  fi
+  if [ -d "$src/build" ]; then
+    cp -a "$src/build/." target/release/build/
+  fi
+  if [ -d "$src/deps" ]; then
+    cp -a "$src/deps/." target/release/deps/
+  fi
+}
+
 case "${1:-}" in
   save) save "${2:?}" ;;
   restore) restore "${2:?}" ;;
   record) record ;;
-  *) echo "usage: release-units.sh save|restore <tar> | record" >&2; exit 2 ;;
+  shelter) shelter "${2:?}" ;;
+  unshelter) unshelter "${2:?}" ;;
+  *) echo "usage: release-units.sh save|restore <tar> | record | shelter|unshelter <dir>" >&2; exit 2 ;;
 esac

@@ -447,6 +447,24 @@ commands:
               --message-format=json-render-diagnostics > "$units_json"
             bash .circleci/scripts/release-units.sh record < "$units_json"
             rm -f "$units_json"
+            # cargo test also links this crate's dev-dependencies, and that
+            # changes feature unification, so the registry hashes differ from
+            # the cargo build above. Record the test graph. It can overwrite
+            # ad4m-ldk's unhashed rlib, which the executor unit already
+            # linked. Shelter that output and put it back, and drop the ldk
+            # fingerprint this compile adds, so the archive does not pair the
+            # executor's rlib with the test graph's unit.
+            shelter=$(mktemp -d)
+            bash .circleci/scripts/release-units.sh shelter "$shelter"
+            units_json=$(mktemp)
+            cargo test --release -p ad4m-identity-client \
+              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-identity-client/store,ad4m-client/vendored \
+              --no-run \
+              --message-format=json-render-diagnostics > "$units_json"
+            bash .circleci/scripts/release-units.sh record < "$units_json"
+            rm -f "$units_json"
+            bash .circleci/scripts/release-units.sh unshelter "$shelter"
+            rm -rf "$shelter"
           no_output_timeout: 30m
 
   build_integration_inputs:

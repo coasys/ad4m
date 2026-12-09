@@ -95,9 +95,16 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   A slot this build did not compile and Cargo did not report is not archived,
   so a test whose feature set the build did not compile builds that unit from
   this checkout. The identity-client test passes
-  `ad4m-identity-client/ws,test-vault,store` and `ad4m-client/vendored`, and
-  the identity-store build records that same list, so that test does not
-  compile a second registry graph. `restore` still gives the archived files
+  `ad4m-identity-client/ws,test-vault,store` and `ad4m-client/vendored`.
+  `build` records that list twice: `cargo build` for the identity-store
+  binary and the holder example, then `cargo test --no-run` for the same
+  package. The test links dev-dependencies, and that feature unification is
+  a different registry hash from `cargo build`. The `--no-run` compile can
+  overwrite `deps/libad4m_ldk.rlib`. `shelter` / `unshelter` put the
+  executor's copy back and drop the ldk fingerprint that compile added, so
+  the cli test links the rlib the executor unit names and the identity-client
+  test rebuilds ldk instead of trusting the other graph's output.
+  `restore` still gives the archived files
   one mtime, after the test checkout, so the units this build did produce
   stay fresh. It is not part of `rust-tests`: nextest
   compiles rust-executor only as a cfg(test) harness, which these tests do
