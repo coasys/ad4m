@@ -5,7 +5,7 @@
 //   {op: 'boot', config, logLevel}   first message: start the core; `testFixture` (only the
 //                                    Node entry's test option sends it) also registers the
 //                                    fixture language of language-host.ts
-//   {op: 'connect', cid}             open connection `cid` for `token` (the socket URL's
+//   {op: 'connect', cid, token}     open connection `cid` for `token` (the socket URL's
 //                                    `?token=`; empty for the operator)
 //   {op: 'send', cid, text}          one client frame on it
 //   {op: 'close', cid}               the socket closed: end the connection
