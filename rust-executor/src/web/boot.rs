@@ -190,6 +190,11 @@ pub fn boot(config_json: &str) -> Result<(), String> {
         }
     });
 
+    // The perspectives the database kept (phase A2), as native `run()` opens them. Their
+    // links come from the database's `link` rows where any are left (the SPARQL migration);
+    // the Oxigraph stores themselves are in memory and are rebuilt from SQLite link rows at boot.
+    crate::perspectives::open_at_start();
+
     // The AI service, in the background — native `run()` awaits it, the page's first `ai.*`
     // call waits on `global_instance()` instead. The health loop follows it, as native.
     // `endpoints::config::apply` is not run: `Ad4mConfig::unprepared` names no AI settings
