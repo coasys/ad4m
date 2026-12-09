@@ -113,6 +113,9 @@ enum Domain {
     /// Print the executor log
     Log,
     /// Join the HoloFuel (Unyt) network through the AD4M hosting index
+    #[command(
+        long_about = "Join HoloFuel through the AD4M hosting index. Typical flow: host-signup -> verify-email -> join -> status. Existing account: login -> join. request-proof is an advanced/debug step."
+    )]
     Unyt {
         #[command(subcommand)]
         command: unyt::UnytFunctions,
@@ -153,6 +156,8 @@ async fn main() -> Result<()> {
     let args = ClapApp::parse();
 
     if let Domain::Unyt { command } = &args.domain {
+        command.preflight()?;
+        command.check_auth(args.admin_credential.as_deref(), args.no_capability)?;
         if command.index_only() {
             if let Domain::Unyt { command } = args.domain {
                 unyt::run(None, command).await?;

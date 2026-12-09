@@ -153,8 +153,7 @@ async fn holochain_signal_receiver() {
                             // it, whatever cell is routed by the time the task runs.
                             let source_dna_hash = cell_id.dna_hash().to_string();
                             tokio::spawn(async move {
-                                unyt_service::handle_signal(&source_dna_hash, &payload_json)
-                                    .await;
+                                unyt_service::handle_signal(&source_dna_hash, &payload_json).await;
                             });
                             continue;
                         }

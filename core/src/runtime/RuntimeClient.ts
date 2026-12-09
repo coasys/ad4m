@@ -255,7 +255,7 @@ export class RuntimeClient {
         return (await this.#apiClient.call('user.emailTest', { action: 'set-expiry', email, verificationType, expiresAt })) === true
     }
 
-    // ---- Unyt / mHOT methods ----
+    // ---- Unyt / HoloFuel (HF) methods ----
 
     async unytAgentKey(): Promise<string> {
         return this.#apiClient.call('runtime.unytAgentKey', {})
