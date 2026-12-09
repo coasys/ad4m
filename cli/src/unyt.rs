@@ -245,7 +245,12 @@ fn proof_path(session_file: &Path, session: &HostSession, key: &str) -> PathBuf 
         session.host_id,
         key
     );
-    let key_hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    // A fixed-length digest keeps the name under the 255-byte filename limit.
+    use sha2::Digest;
+    let key_hex: String = sha2::Sha256::digest(id.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let name = session_file
         .file_name()
         .unwrap_or_default()
@@ -1086,6 +1091,25 @@ mod tests {
             .to_string();
         assert!(err.contains("another account"), "{err}");
         request.assert_async().await;
+    }
+
+    #[test]
+    fn proof_cache_name_stays_short_for_real_identities() {
+        let s = HostSession {
+            index: DEFAULT_INDEX.into(),
+            host_id: "0f8fad5b-d9cb-469f-a165-70867728950e".into(),
+            auth_token: "t".into(),
+            email: "a@x".into(),
+        };
+        let key = format!("uhCAk{}", "x".repeat(48));
+        let p = proof_path(Path::new("/tmp/hosting-session.json"), &s, &key);
+        assert!(p.file_name().unwrap().len() < 255, "{}", p.display());
+        let mut other = s.clone();
+        other.host_id = "other".into();
+        assert_ne!(
+            p,
+            proof_path(Path::new("/tmp/hosting-session.json"), &other, &key)
+        );
     }
 
     #[test]
