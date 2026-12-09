@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::anyhow;
 use base64::Engine;
 use deno_core::error::AnyError;
 use holochain::prelude::{ExternIO, ZomeCallResponse};
