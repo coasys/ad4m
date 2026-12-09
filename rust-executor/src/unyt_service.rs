@@ -2274,7 +2274,7 @@ pub async fn check_pending_payments() -> Vec<tokio::task::JoinHandle<()>> {
             let generation = replacement_generation();
             let Some(network_id) = live_alliance_dna_hash().await else {
                 warn!("Cannot check payment requests: the alliance cell is not available");
-                return;
+                return retries;
             };
             let status = get_status(action_hash).await;
             if let Err(e) = ensure_live_cell_unchanged(&network_id, generation).await {
@@ -3578,7 +3578,7 @@ mod tests {
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
         let (email, did, wallet) = unyt_user(&tag);
-        let seed = set_joining_seed(&format!("unyt-priority-{tag}"));
+        let seed = set_installed_network(&format!("uhC0kUnytPriority{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
         // The cold HF lookup of the retry stalls until the test releases it; a tracked
@@ -4344,7 +4344,7 @@ mod tests {
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
         let (email, _did, wallet) = unyt_user(&tag);
-        let seed = set_joining_seed(&format!("unyt-first-write-{tag}"));
+        let installed = set_installed_network(&format!("uhC0kUnytFirstWrite{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
         let units = json!([
             { "index": 0, "unit_symbol": "Z" },
@@ -4381,12 +4381,12 @@ mod tests {
             "amount": { "2": "4.5" },
             "counterparty": [wallet]
         });
-        let id = namespaced_settlement_id(&seed, &format!("adhoc-proposal-{tag}"));
+        let id = namespaced_settlement_id(&installed, &format!("adhoc-proposal-{tag}"));
         let db = crate::db_backend::db_backend();
 
-        handle_signal(&transaction).await;
+        handle_signal(&installed, &transaction).await;
         // A redelivery while writes still fail is kept once, not twice.
-        handle_signal(&transaction).await;
+        handle_signal(&installed, &transaction).await;
         let credits_after_failure = db.get_user_credits(&email).unwrap();
         let row_after_failure = db.get_unyt_settlement(&id).unwrap();
         let buffered = UNRECORDED_SETTLEMENTS
@@ -4414,7 +4414,7 @@ mod tests {
             .contains(&id);
 
         // A redelivery and another poll add nothing.
-        handle_signal(&transaction).await;
+        handle_signal(&installed, &transaction).await;
         for retry in check_pending_payments().await {
             retry.await.unwrap();
         }
