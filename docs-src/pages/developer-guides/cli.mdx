@@ -186,22 +186,19 @@ ad4m perspectives repl <perspective-UUID>
 
 In the REPL, you can:
 ```
-# Add links
-add Alice knows Bob
+# Add a link (_ omits the status)
+add_link(user://alice, social://knows, _, user://bob)
 
-# Query with variables
-?Person knows Bob
+# Get links (_ matches any value)
+get_links(user://alice, _, _)
 
 # Create subjects
-new Person(alice)
-subject(alice)[name] = "Alice Smith"
-subject(alice)[interests] <= "coding"
+new Person(person://alice)
+subject(person://alice)[name] = Alice
+subject(person://alice)[interests] <= topic://coding
 
 # View subject data
-subject(alice)
-
-# Run Prolog queries
-friend(X, Y), hobby(Y, 'coding')
+subject(person://alice)
 ```
 
 ### Managing Languages

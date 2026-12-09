@@ -38,12 +38,12 @@ import sinon from 'sinon';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-describe("Prolog + Literals", () => {
+describe("Models + Literals", () => {
     let ad4m: Ad4mClient | null = null
     let executorProcess: ChildProcess | null = null
 
     const TEST_DIR = path.join(`${__dirname}/../tst-tmp`);
-    const appDataPath = path.join(TEST_DIR, "agents", "prolog-agent");
+    const appDataPath = path.join(TEST_DIR, "agents", "model-agent");
     const bootstrapSeedPath = path.join(`${__dirname}/../bootstrapSeed.json`);
     let apiPort: number;
     let hcAdminPort: number;
@@ -85,13 +85,7 @@ describe("Prolog + Literals", () => {
             //console.log("UUID: " + perspective.uuid)
         })
 
-        // NOTE: Legacy Subject proxy tests removed in SHACL migration PR.
-        // The Subject proxy API (Subject.init(), getSubjectProxy()) requires Prolog queries
-        // and has been superseded by the Ad4mModel API which is Prolog-free and SHACL-native.
-        // Production code (Flux) uses Ad4mModel exclusively.
-        // See "SDNA creation decorators" tests below for the modern API.
-
-        describe("SDNA creation decorators", () => {
+                describe("SDNA creation decorators", () => {
             @Model({
                 name: "Message"
             })
@@ -250,11 +244,7 @@ describe("Prolog + Literals", () => {
                 expect(await todos[0].state).to.equal("todo://done")
             })
 
-            // REMOVED: InstanceQuery(condition: ..) test - required Prolog-only allSelf method
-            // The InstanceQuery with condition parameter required Prolog inference.
-            // Future: Could be reimplemented with SHACL-based query conditions via SPARQL.
-
-            it("can deal with properties that resolve the URI and create Expressions", async () => {
+                        it("can deal with properties that resolve the URI and create Expressions", async () => {
                 let todos = await Todo.all(perspective!)
                 
                 // Guard: If no todos exist, create one for this test
@@ -317,11 +307,7 @@ describe("Prolog + Literals", () => {
                 expect((await perspective!.shapes()).map((c) => c.name)).to.deep.equal(["Test", "Todo"])
             })
 
-            // REMOVED: Custom getter prolog code test - required Prolog-based property getters
-            // The isLiked property used custom Prolog code for computed values.
-            // Future: Could be reimplemented with SHACL-based computed properties or SPARQL queries.
-
-            describe("with Message subject class registered", () => {
+                        describe("with Message subject class registered", () => {
                 before(async () => {
                     await Message.register(perspective!)
                 })
@@ -2023,7 +2009,7 @@ describe("Prolog + Literals", () => {
                         })
                         image: string = "";
                         //TODO: having json objects as properties in our new queries breaks the JSON
-                        // construction of Prolog query results.
+                        // construction of the query results.
                         // Need to find a way to make this work:
                         //image: { data_base64: string } = { data_base64: "" };
                     }
@@ -2203,12 +2189,7 @@ describe("Prolog + Literals", () => {
                         }
                     });
 
-                    // REMOVED: SPARQL vs Prolog parity test
-                    // This test compared SPARQL and Prolog subscription results.
-                    // With SHACL migration, SPARQL is now the primary query engine.
-                    // Prolog subscriptions are deprecated - no need for parity testing.
-
-                    it("should demonstrate subscription performance", async () => {
+                                        it("should demonstrate subscription performance", async () => {
                         // Measure latency of update
                         const subscriptionCallback = sinon.fake();
                         const live = TestModel.query(perspective, { where: { status: "perf-test" } });
@@ -2568,21 +2549,7 @@ describe("Prolog + Literals", () => {
                     }
 
                     
-                    // before(async () => {
-                    //     // Add a small delay to ensure Prolog engine is stable
-                    //     await sleep(2000);
-                        
-                    //     // Register the EmojiMessage class
-                    //     await EmojiMessage.register(perspective!);
-                        
-                    //     // Clear any existing EmojiMessage instances to start fresh
-                    //     const existingMessages = await EmojiMessage.findAll(perspective!);
-                    //     for (const msg of existingMessages) {
-                    //         await msg.delete();
-                    //     }
-                    // });
-
-                    beforeEach(async () => {
+                                        beforeEach(async () => {
                         // Register the EmojiMessage class
                         await EmojiMessage.register(perspective!);
                         // Clean up any messages from previous tests
@@ -2598,7 +2565,7 @@ describe("Prolog + Literals", () => {
                         emojiMessage.body = "<p>👋</p>";
                         await emojiMessage.save();
 
-                        // Retrieve using findAll to test the full Prolog → Ad4mModel pipeline
+                        // Retrieve using findAll to test the full Ad4mModel read path
                         const messages = await EmojiMessage.findAll(perspective!);
                         const retrievedMessage = messages.find((m: EmojiMessage) => m.body === "<p>👋</p>");
 
@@ -2648,24 +2615,7 @@ describe("Prolog + Literals", () => {
                         expect(mixedMsg!.body).to.equal("<p>Mixed: &lt;emoji&gt; 😊 &amp; &quot;quotes&quot; 🎉</p>");
                     });
 
-                    // it("should preserve UTF-8 byte sequences through Prolog query system", async () => {
-                    //     // Test edge case UTF-8 sequences that previously caused issues
-                    //     const utf8Message = new EmojiMessage(perspective!);
-                    //     utf8Message.body = "UTF-8 test: 🌍🌎🌏 💫⭐✨ 🔥💯🚀 with metadata: {\"tags\": [\"🏷️\", \"📝\"], \"priority\": \"🔴\"}";
-                    //     await utf8Message.save();
-
-                    //     // Query using findAll to test the exact pipeline that was broken
-                    //     const messages = await EmojiMessage.findAll(perspective!);
-                    //     const testMsg = messages.find((m: EmojiMessage) => m.body === "UTF-8 test: 🌍🌎🌏 💫⭐✨ 🔥💯🚀 with metadata: {\"tags\": [\"🏷️\", \"📝\"], \"priority\": \"🔴\"}");
-                        
-                    //     expect(testMsg).to.not.be.undefined;
-                    //     // These assertions test the exact issue that was fixed:
-                    //     // Previously these would return undefined due to Prolog URL decoding issues
-                    //     expect(testMsg!.body).to.not.be.undefined;
-                    //     expect(testMsg!.body).to.equal("UTF-8 test: 🌍🌎🌏 💫⭐✨ 🔥💯🚀 with metadata: {\"tags\": [\"🏷️\", \"📝\"], \"priority\": \"🔴\"}");
-                    // });
-
-                    it("should handle subscription-based queries with emoji content", async () => {
+                                        it("should handle subscription-based queries with emoji content", async () => {
                         // Clear any previous messages
                         let existingMessages = await EmojiMessage.findAll(perspective!);
                         for (const msg of existingMessages) await msg.delete();

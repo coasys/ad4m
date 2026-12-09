@@ -66,7 +66,7 @@ export type LinkStatus = "shared" | "local" | "SHARED" | "LOCAL"
  * - Work with Social DNA (subject classes and flows)
  * - Subscribe to real-time updates
  * - Share perspectives as Neighbourhoods
- * - Execute Prolog queries for complex graph patterns
+ * - Run SPARQL and model queries over the graph
  * 
  * 
  * @example
@@ -1095,14 +1095,6 @@ export class PerspectiveProxy {
             || await this.findClassByProperties(obj);
     }
 
-    async #className(subjectClass: unknown): Promise<string> {
-        const className = await this.#classNameOf(subjectClass);
-        if (!className) {
-            throw new Error("Could not resolve subject class name from object. Use a decorated class or pass a className string.");
-        }
-        return className;
-    }
-
     /**
      * Writes instances of subject classes with an ordered list of create, update and delete
      * ops, validated by the executor against each class's SHACL shape: the same check as the
@@ -1122,11 +1114,6 @@ export class PerspectiveProxy {
         options: { batch?: string, returns?: Returns } = {},
     ): Promise<PerspectiveMutateResult> {
         return this.#client.mutate(this.#handle.uuid, ops, options);
-    }
-
-    async getSubjectData<T>(subjectClass: T, exprAddr: string): Promise<T> {
-        const className = await this.#className(subjectClass);
-        return JSON.parse(await this.#client.getSubjectData(this.#handle.uuid, JSON.stringify({className}), exprAddr))
     }
 
     /** Checks if the given expression is a subject instance of the given subject class
@@ -1201,24 +1188,24 @@ export class PerspectiveProxy {
     /** Returns all subject instances of the given subject class.
      *  @param subjectClass The name of the subject class, a `@Model` class (its
      * instances come back loaded), or an object with the properties of the
-     * subject class (the first registered class that has them is used).
+     * subject class (the first registered class that has them is used). For a
+     * name or an object, the instances are the plain objects `modelQuery`
+     * answers.
      */
     async getAllSubjectInstances<T>(subjectClass: T): Promise<T[]> {
         const className = await this.#classNameOf(subjectClass)
         const requiredTriples = className ? await this.#requiredTriples(className) : null
         if (!requiredTriples) return []
+        if (typeof subjectClass !== "function") {
+            return (await this.modelQuery(className!, "{}")).instances
+        }
 
         const instances: T[] = []
         for (const base of await this.#findInstances(requiredTriples)) {
             try {
-                if (typeof subjectClass === "function") {
-                    const instance = new (subjectClass as any)(this, base);
-                    await instance.get();
-                    instances.push(instance);
-                } else {
-                    const data = JSON.parse(await this.#client.getSubjectData(this.#handle.uuid, JSON.stringify({ className }), base));
-                    instances.push({ id: base, ...data } as unknown as T);
-                }
+                const instance = new (subjectClass as any)(this, base);
+                await instance.get();
+                instances.push(instance);
             } catch (e) {
                 // A base the class's triples match but that does not load is skipped.
             }
@@ -1298,8 +1285,8 @@ export class PerspectiveProxy {
 
     /** A live SPARQL query. The first snapshot is the query's current rows;
      *  later ones follow each change. The handle opens at once: `first`
-     *  rejects when the open fails (the executor refuses a Prolog query with
-     *  a 400: Prolog live queries are not supported). Call `dispose()` when
+     *  rejects when the open fails (the executor refuses a query that is not
+     *  SPARQL with a 400). Call `dispose()` when
      *  done.
      *
      *  An ASK query gives a boolean, not rows: use `liveSparql<boolean>`.

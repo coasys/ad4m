@@ -9,7 +9,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 | File | Role |
 |---|---|
 | `mod.rs` | Global registry `PERSPECTIVES` (uuid → `PerspectiveInstance`), `add/update/remove_perspective`, `get_perspective(uuid)`, `all_perspectives()`, link-language signal routing (`handle_*_from_link_language`), telepresence publish, import/export |
-| `perspective_instance.rs` (7.6k) | **The** instance: link CRUD + batches, neighbourhood sync/commit loops, SDNA/SHACL registration, subject create/update/read, `execute_commands`, query subscriptions, notifications, telepresence signals, Prolog facade, auto-processor tick. One `impl`; being split into `perspective_instance/` |
+| `perspective_instance.rs` (7.6k) | **The** instance: link CRUD + batches, neighbourhood sync/commit loops, SDNA/SHACL registration, subject create/update/read, `execute_commands`, query subscriptions, notifications, telepresence signals, auto-processor tick. One `impl`; being split into `perspective_instance/` |
 | `sparql_store.rs` | Per-perspective oxigraph store. Links stored as reified triples. `add_link/remove_link`, `query_links`, `query_arbitrary` (read-only SPARQL from clients), custom SPARQL fns (`parse_literal`, `strip_html`), named-graph → reifier migration |
 | `write_log.rs` | The store's log of recent writes by generation: the links each one only added, or `Other` (`SparqlStore::additions_since`) |
 | `model_query/` | Typed queries over SHACL shapes: `shape.rs` loads `ModelShape` from SHACL triples → `sparql_builder.rs` → `SparqlStore` → `hydration.rs` → `filtering.rs` → `getters.rs`/`relations.rs`/`projection.rs`. Entry: `execute_model_query` (`query.rs`). `mod.rs` has the pipeline diagram |
@@ -17,7 +17,6 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 | `perspective_instance/shapes.rs` | Class registration: `register_shapes` (all-unchanged fast path over the cached registry link sets, otherwise a diff under `sdna_change_mutex`) and `shapes` / `class_names` over the cached registry |
 | `instances/` | Validated instance writes (create, update, remove, collection items) against a class's SHACL shape: the shared core of the MCP `instance_*` tools and the `perspective.mutate` RPC method. See `instances/AGENTS.md` |
 | `subject_classes_of.rs` | Which classes a URI conforms to (SPARQL) |
-| `sdna.rs` | Prolog fact generation from links. Only used when Prolog mode ≠ Disabled |
 | `flow_classes.rs`, `flow_evaluator.rs`, `flow_spawn.rs`, `flow_semantic_check.rs`, `flow_context/` | SHACLFlow state machines: hard-wired classes, deterministic transition evaluation, spawn candidates, LLM flow context. Moving to `agentic/` (spec item 7) |
 | `interpretation/` | LLM interpretation: text → typed subjects. `run.rs` orchestrates, `prompt.rs`, `parse.rs`, `dedup.rs`, `graph/{read,write}.rs`, `overlay/` (provenance + human accept). Depends on `ai_service::harness` |
 | `agent_session.rs` | `perspective.runAgent`: a conversation with a model in one perspective over the static MCP tools in `SESSION_READS`, plus the writes the caller names from `SESSION_WRITES`. Both lists are explicit and perspective-scoped (a tool joins only by being added there), and `perspective_id` is forced. Same harness as interpretation, neutral prompt. Tests with a scripted model in `agent_session_tests.rs` |
@@ -26,7 +25,6 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 | `hardwired_class.rs` | Registration of hard-wired subject classes (used by flows and overlay) |
 | `migration.rs` | rusqlite → SPARQL link migration and other one-shot data migrations |
 | `memory_diagnostics.rs` | Periodic memory stats |
-| `utils.rs` | Misnamed: Prolog `Term` → JSON marshalling only. Moving to `prolog_service/term_json.rs` (spec item 1) |
 | `*_e2e.rs`, `interpretation_test_support.rs` | Real-LLM e2e tests and their scaffolding. Not `#[ignore]`d yet |
 
 ## Invariants
@@ -34,9 +32,9 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 - Handle reads use `persisted.load()` (shared immutable value) or `persisted.snapshot()`
   (owned clone), never the writer mutex. Keep related fields on one snapshot. Handle writes
   use `persisted.update(...)`: its synchronous closure serializes mutations and ordered DB/cache
-  writes. Lock order: `batch_store` → handle writer. `prolog_update_mutex` write is held across
-  `PrologService` awaits on purpose.
-- Every link write goes: persist to `SparqlStore` → Prolog facts (no-op when disabled) →
+  writes. Lock order: `batch_store` → handle writer.
+- Every link write goes: persist to `SparqlStore` → `record_write` (notification and
+  live-query checks) →
   typed event (`Topic::LinkAdded/LinkRemoved/LinkUpdated`, one event to all owners via
   `publish_to_owners`, the main agent if unowned) → commit to
   link language if `LinkStatus::Shared`. Use the same sequence; a helper `apply_diff` is planned.
@@ -111,9 +109,6 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   empty without waiting or writing. A stored revision of it (an app's `@Model` copy, a
   newer executor's) is used as it is. The SDK's `@Model` copies (`FlowModels.ts`,
   `InterpretationModels.ts`) read them and are never registered by the SDK.
-- `get_subject_data` currently routes through Prolog and, while Prolog is disabled, returns only
-  `author`/`timestamp` with no other properties. Migrating it to `model_query` is planned (spec
-  item 1). Prefer `model_query` for reads.
 - `commit`: holds `commit_order` from its pending-queue check until the diff is sent or queued,
   so a commit whose language call fails is queued ahead of every later one. It sends directly
   only a diff of at most `MAX_COMMIT_BYTES` (or one link, `split_off_commit_batch` returns `None`);

@@ -356,7 +356,10 @@ await perspective.mutate([
 const isTodo = await perspective.isSubjectInstance("expression://123", "Todo");
 
 // Get subject data
-const todoData = await perspective.getSubjectData("Todo", "expression://123");
+const { instances: [todoData] } = await perspective.modelQuery(
+  "Todo",
+  JSON.stringify({ where: { id: "expression://123" }, limit: 1 }),
+);
 
 // Remove a subject (runs destructor if defined)
 await perspective.mutate([
@@ -365,9 +368,6 @@ await perspective.mutate([
 
 // Get all instances of a class
 const allTodos = await perspective.getAllSubjectInstances("Todo");
-
-// Get a proxy object
-const todo = await perspective.getSubjectProxy("expression://123", "Todo");
 ```
 
 While these methods are available, we recommend using the `Ad4mModel` system for most use cases. It provides a more maintainable and type-safe way to work with Subject Classes while handling all the low-level details automatically.
@@ -516,29 +516,6 @@ const stats = await perspective.querySparql(`
 
 **Note**: `Ad4mModel` uses the SPARQL engine internally for `findAll()` and the other model queries. See the [SPARQL Queries Guide](/developer-guides/sparql-queries) for comprehensive examples.
 
-### The Prolog Engine (Backward Compatibility)
-
-<Callout type="warning" emoji="⚠️">
-  The Prolog engine is maintained for backward compatibility. For new development,
-  use SPARQL queries or the `Ad4mModel` system (which uses SPARQL internally).
-</Callout>
-
-For custom logic programming and backward compatibility, AD4M includes a Prolog engine:
-
-#### Core Predicates
-```prolog
-// Basic graph predicates
-triple(Subject, Predicate, Object).      // Access raw triples
-link(Subject, Predicate, Object, Timestamp, Author).  // Access links with metadata
-
-// Graph traversal
-reachable(A, B).  // True if B can be reached from A through any predicates
-```
-
-**When to use which?**
-- **Use SPARQL** for: Fast queries, graph traversal, analytics (most use cases)
-- **Use Prolog** for: Complex logic rules, backward compatibility
-
 ## Using Social DNA in Your Space
 
 To add Social DNA to a Perspective:
@@ -596,8 +573,3 @@ const todos = await perspective.querySparql(`
    - Start with basic patterns
    - Add complexity gradually
    - Use the high-level Model Classes when possible
-
-5. **Prefer SHACL over Prolog**
-   - SHACL is the standard for subject class definitions
-   - Model Classes generate SHACL automatically
-   - Prolog is maintained for backward compatibility only

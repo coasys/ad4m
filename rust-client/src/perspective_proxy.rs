@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::{
-    subject_proxy::SubjectProxy,
+    instances::{mutate, MutateOp},
+    model::{CreateOptions, Model},
     types::{LinkExpression, LinkExpressionInput, LinkInput},
     ws_rpc::WsRpcClient,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{bail, Result};
 use chrono::naive::NaiveDateTime;
-use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 type DateTime = NaiveDateTime;
 
 pub struct PerspectiveProxy {
@@ -77,18 +77,6 @@ impl PerspectiveProxy {
             params["limit"] = serde_json::json!(v as i64);
         }
         self.ws.call("perspective.queryLinks", params).await
-    }
-
-    pub async fn infer(&self, prolog_query: String) -> Result<Value> {
-        self.ws
-            .call(
-                "perspective.queryProlog",
-                serde_json::json!({
-                    "uuid": self.perspective_uuid,
-                    "query": prolog_query,
-                }),
-            )
-            .await
     }
 
     pub async fn remove_link(&self, link: LinkExpression) -> Result<bool> {
@@ -186,150 +174,101 @@ impl PerspectiveProxy {
         Ok(class_keys(&self.shapes(None).await?))
     }
 
-    pub async fn subject_class_properties(&self, class: &String) -> Result<Vec<String>> {
-        let mut propertys = Vec::new();
-        if let Value::Array(propertys_results) = self
-            .infer(format!("subject_class(\"{}\", C), property(C, X)", class))
-            .await?
-        {
-            for property in propertys_results {
-                if let Some(Value::String(property_name)) = property.get("X") {
-                    propertys.push(property_name.clone());
-                }
-            }
-        }
-        Ok(propertys)
+    /// The classes the instance at `base` conforms to
+    /// (`perspective.subjectClassesOf`), most specific first. Empty when no
+    /// registered class matches.
+    pub async fn subject_classes_of(&self, base: &str) -> Result<Vec<String>> {
+        let mut classes: std::collections::HashMap<String, Vec<String>> = self
+            .ws
+            .call(
+                "perspective.subjectClassesOf",
+                serde_json::json!({ "uuid": self.perspective_uuid, "uris": [base] }),
+            )
+            .await?;
+        Ok(classes.remove(base).unwrap_or_default())
     }
 
-    pub async fn subject_class_collections(&self, class: &String) -> Result<Vec<String>> {
-        let mut collections = Vec::new();
-        if let Value::Array(collection_results) = self
-            .infer(format!("subject_class(\"{}\", C), collection(C, X)", class))
-            .await?
-        {
-            for colletion in collection_results {
-                if let Some(Value::String(collection_name)) = colletion.get("X") {
-                    collections.push(collection_name.clone());
-                }
-            }
-        }
-        Ok(collections)
-    }
-
-    pub async fn create_subject(&self, class: &String, base: &str) -> Result<()> {
-        if let Ok(Value::Array(results)) = self
-            .infer(format!(
-                "subject_class(\"{}\", C), constructor(C, Action)",
-                class
-            ))
-            .await
-        {
-            if let Some(Value::Object(action)) = results.first() {
-                if let Value::String(action_string) = action
-                    .get("Action")
-                    .ok_or(anyhow::anyhow!("Unbound variable Action is not set"))?
-                {
-                    self.execute_action(action_string, base, None).await?;
-                    return Ok(());
-                }
-            }
-        }
-        Err(anyhow::anyhow!("No constructor found for class: {}", class))
-    }
-
-    pub async fn is_subject_instance(&self, class: &String, base: &String) -> Result<bool> {
-        match self
-            .infer(format!(
-                r#"subject_class("{}", C), instance(C, "{}")"#,
-                class, base
-            ))
-            .await?
-        {
-            Value::Array(results) => {
-                if results.is_empty() {
-                    Ok(false)
-                } else {
-                    Ok(true)
-                }
-            }
-            Value::Bool(b) => Ok(b),
-            _ => Ok(false),
-        }
-    }
-
-    pub async fn get_subject(&self, class: &String, base: &String) -> Result<SubjectProxy<'_>> {
-        if self.is_subject_instance(class, base).await? {
-            Ok(SubjectProxy::new(self, class.clone(), base.clone()))
-        } else {
-            Err(anyhow!(
-                "Expression {} is not a subject instance of class: {}",
-                base,
-                class
-            ))
-        }
-    }
-
-    pub async fn get_subject_classes(&self, base: &String) -> Result<Vec<String>> {
-        let mut classes = Vec::new();
-        if let Value::Array(classes_results) = self
-            .infer(format!(
-                r#"instance(C, "{}"), subject_class(Classname, C)"#,
-                base
-            ))
-            .await?
-        {
-            for class in classes_results {
-                if let Some(Value::String(class_name)) = class.get("Classname") {
-                    classes.push(class_name.clone());
-                }
-            }
-        }
-        Ok(classes)
-    }
-
-    pub async fn execute_action(
-        &self,
-        action: &str,
-        base: &str,
-        params: Option<BTreeMap<&str, &String>>,
-    ) -> Result<()> {
-        let commands = parse_action(action)?;
-        for command in commands {
-            let mut command = command.replace("this", base);
-            if let Some(ref params) = params {
-                for (key, value) in params.iter() {
-                    command = command.replace(key, value);
-                }
-            }
-            match command.action.as_str() {
-                "addLink" => {
-                    self.add_link(
-                        command.source,
-                        command.target,
-                        command.predicate,
-                        command.status,
-                    )
-                    .await?;
-                }
-                "removeLink" => {
-                    unimplemented!();
-                }
-                "setSingleTarget" => {
-                    self.set_single_target(
-                        command.source,
-                        command
-                            .predicate
-                            .ok_or(anyhow::anyhow!("No predicate in set_single_target action"))?,
-                        command.target,
-                    )
-                    .await?;
-                }
-                _ => {
-                    return Err(anyhow::anyhow!("Unknown action: {}", command.action));
-                }
-            }
-        }
+    /// Creates an instance of `class` at `base` with the class's initial values.
+    pub async fn create_subject(&self, class: &str, base: &str) -> Result<()> {
+        self.model(class)
+            .create(
+                Map::new(),
+                CreateOptions {
+                    base_uri: Some(base.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
         Ok(())
+    }
+
+    /// The instance at `base` as each of its classes reads it:
+    /// `(class, instance)`, most specific class first.
+    pub async fn subject_instances(&self, base: &str) -> Result<Vec<(String, Value)>> {
+        let mut instances = Vec::new();
+        for class in self.subject_classes_of(base).await? {
+            if let Some(instance) = self.model(&class).get(base, None).await? {
+                instances.push((class, instance));
+            }
+        }
+        Ok(instances)
+    }
+
+    /// Sets `property` of the instance at `base`, through the first of its
+    /// classes that takes the write.
+    pub async fn set_subject_property(
+        &self,
+        base: &str,
+        property: &str,
+        value: &str,
+    ) -> Result<()> {
+        let set = Map::from_iter([(property.to_string(), Value::from(value))]);
+        self.update_subject(base, set, BTreeMap::new()).await
+    }
+
+    /// Adds `item` to `collection` of the instance at `base`, through the first
+    /// of its classes that takes the write.
+    pub async fn add_to_subject_collection(
+        &self,
+        base: &str,
+        collection: &str,
+        item: &str,
+    ) -> Result<()> {
+        let add = BTreeMap::from([(collection.to_string(), vec![item.to_string()])]);
+        self.update_subject(base, Map::new(), add).await
+    }
+
+    async fn update_subject(
+        &self,
+        base: &str,
+        set: Map<String, Value>,
+        add: BTreeMap<String, Vec<String>>,
+    ) -> Result<()> {
+        let mut refused = Vec::new();
+        for class in self.subject_classes_of(base).await? {
+            let op = MutateOp::Update {
+                class: class.clone(),
+                id: base.to_string(),
+                set: set.clone(),
+                add: add.clone(),
+                remove: BTreeMap::new(),
+            };
+            match mutate(&self.ws, &self.perspective_uuid, vec![op], None, None).await {
+                Ok(_) => return Ok(()),
+                Err(e) => refused.push(format!("{class}: {e:#}")),
+            }
+        }
+        if refused.is_empty() {
+            bail!("No subject found at: {base}");
+        }
+        bail!(
+            "No class of {base} takes the write:\n{}",
+            refused.join("\n")
+        )
+    }
+
+    fn model(&self, class: &str) -> Model {
+        Model::new(&self.ws, self.perspective_uuid.clone(), class)
     }
 
     pub async fn get_neighbourhood_author(&self) -> Result<Option<String>> {
@@ -339,69 +278,6 @@ impl PerspectiveProxy {
     pub async fn get_local_agent_did(&self) -> Result<String> {
         Ok("local_agent".to_string())
     }
-}
-
-#[derive(Debug)]
-struct Command {
-    pub action: String,
-    pub source: String,
-    pub predicate: Option<String>,
-    pub target: String,
-    pub status: Option<String>,
-}
-
-impl Command {
-    pub fn replace(&self, pattern: &str, replacement: &str) -> Command {
-        Command {
-            action: self.action.replace(pattern, replacement),
-            source: self.source.replace(pattern, replacement),
-            predicate: self
-                .predicate
-                .as_ref()
-                .map(|f| f.replace(pattern, replacement)),
-            target: self.target.replace(pattern, replacement),
-            status: self
-                .status
-                .as_ref()
-                .map(|f| f.replace(pattern, replacement)),
-        }
-    }
-}
-
-fn parse_action(action: &str) -> Result<Vec<Command>> {
-    let action_regex = Regex::new(r"\[(?P<command>\{.*})*\]")?;
-
-    let command_regex = Regex::new(
-        r#"\{(action:\s*"(?P<action>[\S--,]+)",?\s*)|(source:\s*"(?P<source>[\S--,]+)",?\s*)|(predicate:\s*"(?P<predicate>[\S--,]+)",?\s*)|(target:\s*"(?P<target>[\S--,]+)",?\s*)|(status:\s*"(?P<status>[\S--,]+)",?\s*)\}"#,
-    )?;
-
-    let mut commands = Vec::new();
-    for capture in action_regex.captures_iter(action) {
-        let mut action = None;
-        let mut source = None;
-        let mut predicate = None;
-        let mut target = None;
-        let mut status = None;
-        command_regex
-            .captures_iter(capture.name("command").unwrap().as_str())
-            .for_each(|capture| {
-                action = action.or(capture.name("action").map(|e| e.as_str()));
-                source = source.or(capture.name("source").map(|e| e.as_str()));
-                predicate = predicate.or(capture.name("predicate").map(|e| e.as_str()));
-                target = target.or(capture.name("target").map(|e| e.as_str()));
-                status = status.or(capture.name("status").map(|e| e.as_str()));
-            });
-
-        commands.push(Command {
-            action: action.ok_or(anyhow!("Comman without action"))?.into(),
-            source: source.ok_or(anyhow!("Comman without source"))?.into(),
-            predicate: predicate.map(|e| e.into()),
-            target: target.ok_or(anyhow!("Comman without target"))?.into(),
-            status: status.map(|e| e.into()),
-        });
-    }
-
-    Ok(commands)
 }
 
 /// Each class of `shapes` (`perspective.shapes` entries, sorted by name then
@@ -421,8 +297,93 @@ pub fn class_keys(shapes: &[Value]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::class_keys;
+    use super::{class_keys, PerspectiveProxy};
+    use crate::{testkit::FakeExecutor, ws_rpc::WsRpcClient};
     use serde_json::json;
+    use std::sync::Arc;
+
+    async fn proxy() -> (Arc<FakeExecutor>, PerspectiveProxy) {
+        let fake = FakeExecutor::start().await;
+        let ws = WsRpcClient::connect(fake.url(), "").await.unwrap();
+        (fake, PerspectiveProxy::new(Arc::new(ws), "p1".into()))
+    }
+
+    #[tokio::test]
+    async fn subject_instances_reads_the_instance_through_each_of_its_classes() {
+        let (fake, proxy) = proxy().await;
+        let call = tokio::spawn(async move { proxy.subject_instances("todo://1").await });
+
+        let req = fake.next_request().await;
+        assert_eq!(req["type"], "perspective.subjectClassesOf");
+        assert_eq!(req["params"], json!({"uuid": "p1", "uris": ["todo://1"]}));
+        fake.reply(&req, json!({"todo://1": ["Todo"]})).await;
+
+        let req = fake.next_request().await;
+        assert_eq!(req["type"], "perspective.modelQuery");
+        assert_eq!(req["params"]["class_name"], "Todo");
+        let query: serde_json::Value =
+            serde_json::from_str(req["params"]["query_json"].as_str().unwrap()).unwrap();
+        assert_eq!(query["where"], json!({"id": "todo://1"}));
+        fake.reply(
+            &req,
+            json!(json!({"instances": [{"id": "todo://1", "title": "Write"}]}).to_string()),
+        )
+        .await;
+
+        let instances = call.await.unwrap().unwrap();
+        assert_eq!(
+            instances,
+            vec![(
+                "Todo".to_string(),
+                json!({"id": "todo://1", "title": "Write"})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_property_write_goes_to_the_next_class_when_one_refuses_it() {
+        let (fake, proxy) = proxy().await;
+        let call = tokio::spawn(async move {
+            proxy
+                .set_subject_property("todo://1", "title", "Write")
+                .await
+        });
+
+        let req = fake.next_request().await;
+        fake.reply(&req, json!({"todo://1": ["Task", "Todo"]}))
+            .await;
+        for class in ["Task", "Todo"] {
+            let req = fake.next_request().await;
+            assert_eq!(req["type"], "perspective.mutate");
+            assert_eq!(
+                req["params"]["ops"],
+                json!([{"op": "update", "class": class, "id": "todo://1",
+                        "set": {"title": "Write"}}])
+            );
+            if class == "Task" {
+                fake.reply_error(&req, 400, "unknown property").await;
+            } else {
+                fake.reply(&req, json!({"ids": ["todo://1"]})).await;
+            }
+        }
+        call.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_collection_write_to_no_instance_is_an_error_and_writes_nothing() {
+        let (fake, proxy) = proxy().await;
+        let call = tokio::spawn(async move {
+            proxy
+                .add_to_subject_collection("todo://none", "tags", "tag://a")
+                .await
+        });
+
+        let req = fake.next_request().await;
+        fake.reply(&req, json!({})).await;
+
+        let error = call.await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "No subject found at: todo://none");
+    }
 
     #[test]
     fn class_keys_name_a_shared_name_by_iri() {

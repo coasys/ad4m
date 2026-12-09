@@ -218,14 +218,12 @@ pub(crate) async fn setup_perspective_no_llm(
     class_sdnas: &[(&str, &str)],
 ) -> (PerspectiveInstance, Vec<ModelShape>, AgentContext) {
     use crate::agent::AgentService;
-    use crate::prolog_service::init_prolog_service;
     use crate::test_utils::setup_wallet;
     use crate::types::{PerspectiveHandle, PerspectiveState};
 
     setup_wallet();
     ensure_db_init();
     AgentService::init_global_test_instance();
-    init_prolog_service().await;
 
     let mut perspective = PerspectiveInstance::new(
         PerspectiveHandle {
@@ -239,10 +237,6 @@ pub(crate) async fn setup_perspective_no_llm(
         None,
     );
     let ctx = AgentContext::main_agent();
-    perspective
-        .ensure_prolog_engine_pool_for_context(&ctx)
-        .await
-        .expect("prolog engine pool");
 
     for (_, sdna) in class_sdnas {
         perspective

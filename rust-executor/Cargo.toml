@@ -125,9 +125,6 @@ web-time = "1.1.0"
 # Dropped in favour of the direct crate. Data's PR #907 review LOW item.
 url2 = "0.0.6"
 
-# scryer-prolog = { path = "../../scryer-prolog", features = ["multi_thread"] }
-
-
 # rusqlite = { version = "0.29.0", git = "https://github.com/coasys/rusqlite.git", rev = "12ec1330bd4b46411ab9895364da4a3e172d0fbb", features = ["bundled"] }
 # Bumped from 0.34 to 0.40 to match coasys/deno v2.9.5's deno_cache which pins
 # rusqlite ^0.40. AD4M's rusqlite usage in src/db.rs is stable API only
@@ -140,7 +137,6 @@ sha2 = "0.10.8"
 regex = "1.5.4"
 json5 = "0.4"
 serde_yaml = "0.9"
-rayon = "1.7.0"  # For parallel processing in filtering optimization
 memchr = "2"     # String skipping in the perspective-import byte scan
 
 include_dir = "0.6.0"
@@ -253,8 +249,6 @@ holochain_types = { version = "0.7.2", git = "https://github.com/coasys/holochai
 # ^0.40, upstream lair 0.7.1 (also on rusqlite ^0.40) works cleanly.
 lair_keystore_api = "0.9.0"
 sodoken = "=0.1.0"
-scryer-prolog = { version = "0.10", git = "https://github.com/coasys/scryer-prolog", branch = "ad4m" }
-# scryer-prolog = { path = "../../scryer-prolog", features = ["multi_thread"] }
 
 ad4m-client = { path = "../rust-client", version="0.13.1-staging.26" }
 reqwest = { version = "0.11.20", features = ["json", "native-tls", "blocking", "stream", "multipart"] }
@@ -318,7 +312,7 @@ rcgen = "0.14"
 # `AppInfo.installed_at` in the per-language agent key mock-dispatch tests
 # (issue #1099, dispatch/tests.rs).
 holochain_timestamp = { version = "0.7.2", git = "https://github.com/coasys/holochain.git", branch = "0.7.2-space-override-coasys" }
-maplit = "1.0.2"
+rayon = "1.7.0"
 lazy_static = "1.4.0"
 itertools = "0.10.1"
 tower = { version = "0.5", features = ["util"] }

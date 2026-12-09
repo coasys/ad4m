@@ -8,16 +8,15 @@ The **web executor** is the wasm32 build of the executor crate (`ad4m-executor`,
 
 ## Parts
 - [Web executor boot](boot.md): in-memory start, `dispatch` of one RPC frame, and the six calls the smoke test makes.
-- [Web executor stubs](stubs.md): languages, identity, Prolog, AI, Holochain, the SFU and the other modules this build does not run.
+- [Web executor stubs](stubs.md): languages, identity, AI, Holochain, the SFU and the other modules this build does not run.
 
 <details><summary>How it works</summary>
 
-1. [rust-executor/Cargo.toml](../../../../rust-executor/Cargo.toml) splits dependencies by target. The wasm32 table has no `deno_core`, Holochain, the SFU, scryer-prolog or RocksDB. Oxigraph uses the `js` feature. Randomness comes from the JS host (`getrandom` with a JS feature). SQLite uses `rusqlite` with `fallible_uint`.
+1. [rust-executor/Cargo.toml](../../../../rust-executor/Cargo.toml) splits dependencies by target. The wasm32 table has no `deno_core`, Holochain, the SFU or RocksDB. Oxigraph uses the `js` feature. Randomness comes from the JS host (`getrandom` with a JS feature). SQLite uses `rusqlite` with `fallible_uint`.
 2. [build.rs](../../../../rust-executor/build.rs) returns at once on wasm32. It embeds no Deno snapshot, no dapp and no Holochain DNA.
 3. `lib_wasm.rs` declares the native modules it compiles, `rt`, `web`, and one stub per module it does not run. `crate::api` is [api/mod_wasm.rs](../../../../rust-executor/src/api/mod_wasm.rs): no HTTP server. The `agent` and `perspective` handlers are the native ones. Every other namespace registers no methods, so a call there answers 404.
-4. The crate takes the name `scryer_prolog` and re-exports `Term` and `LeafAnswer` from `web/scryer_types.rs`. No engine builds these values. `prolog_service` is the stub. A Prolog query on a perspective (`prolog_query_with_context`, `prolog_query_sdna`, `prolog_query_sdna_with_context`) returns empty matches when Prolog is disabled. It does not call the Prolog service.
-5. On wasm32, `SparqlStore::new(Some(path))` returns an error and `new(None)` opens an in-memory store. `flush` and `backup` are native-only. `SharedDb` and `SharedWallet` are native-only. `find_port` is native-only. jemalloc stats are zeros.
-6. [scripts/web-executor/check.sh](../../../../scripts/web-executor/check.sh) type-checks the crate for wasm32, links [web-executor-link-test](../../../../web-executor-link-test) as a cdylib, and prints the Wasm size. The export `ad4m_web_link_probe` opens an in-memory database and an in-memory store and builds the handler map. The script then runs that crate's tests under Node. A missing `wasm-bindgen-test-runner` fails the script. In-process boot and `dispatch` are [Web executor boot](boot.md).
+4. On wasm32, `SparqlStore::new(Some(path))` returns an error and `new(None)` opens an in-memory store. `flush` and `backup` are native-only. `SharedDb` and `SharedWallet` are native-only. `find_port` is native-only. jemalloc stats are zeros.
+5. [scripts/web-executor/check.sh](../../../../scripts/web-executor/check.sh) type-checks the crate for wasm32, links [web-executor-link-test](../../../../web-executor-link-test) as a cdylib, and prints the Wasm size. The export `ad4m_web_link_probe` opens an in-memory database and an in-memory store and builds the handler map. The script then runs that crate's tests under Node. A missing `wasm-bindgen-test-runner` fails the script. In-process boot and `dispatch` are [Web executor boot](boot.md).
 
 </details>
 
@@ -25,10 +24,9 @@ The **web executor** is the wasm32 build of the executor crate (`ad4m-executor`,
 
 - [rust-executor/src/lib.rs](../../../../rust-executor/src/lib.rs): the `include!` of the two crate roots.
 - [rust-executor/src/lib_wasm.rs](../../../../rust-executor/src/lib_wasm.rs): the wasm32 crate root.
-- [rust-executor/src/web/](../../../../rust-executor/src/web): `rt.rs`, `time.rs`, `fs.rs`, `boot.rs`, `eval_watchdog.rs`, `scryer_types.rs`, `prolog_service/`, `stubs/`. Its [AGENTS.md](../../../../rust-executor/src/web/AGENTS.md) lists the files.
+- [rust-executor/src/web/](../../../../rust-executor/src/web): `rt.rs`, `time.rs`, `fs.rs`, `boot.rs`, `eval_watchdog.rs`, `stubs/`. Its [AGENTS.md](../../../../rust-executor/src/web/AGENTS.md) lists the files.
 - [web-executor/](../../../../web-executor): the wasm-bindgen entry. [scripts/web-executor/build.sh](../../../../scripts/web-executor/build.sh) builds it.
 - [web-executor-link-test/src/lib.rs](../../../../web-executor-link-test/src/lib.rs): `ad4m_web_link_probe`. Empty on native.
 - [scripts/web-executor/census.py](../../../../scripts/web-executor/census.py): counts direct uses of `tokio::spawn`, std clocks and threads. A call through `crate::rt` is not counted.
-- [scripts/web-executor/check-prolog-stub.py](../../../../scripts/web-executor/check-prolog-stub.py): checks that every `prolog_service::` path and every `scryer_prolog::` path the shared source uses is in the stand-ins.
 
 </details>

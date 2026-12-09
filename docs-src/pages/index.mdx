@@ -234,26 +234,7 @@ const posts = await perspective.querySparql(`
 
 For detailed examples and graph traversal patterns, see the [SPARQL Queries Guide](/developer-guides/sparql-queries).
 
-#### Prolog: Logic Programming (Backward Compatibility)
-
-For backward compatibility and advanced logic programming, AD4M also includes Prolog, optimized for reasoning over relational data like the RDF triples in Perspectives.
-Prolog's declarative nature lets developers write rules as predicates:
-
-```prolog
-% Check if an agent is a member
-member(Agent, Neighbourhood) :-
-    link(Agent, "memberOf", Neighbourhood).
-
-% Validate a post by a member
-memberPost(Post, Agent, Neighbourhood) :-
-    link(Agent, "posted", Post),
-    member(Agent, Neighbourhood).
-
-% Query all member posts
-?- memberPost(Post, Agent, "neighbourhood://QmGroup789").
-```
-
-While these raw query engines are powerful, AD4M simplifies development with a higher-level abstraction.
+While raw SPARQL is powerful, AD4M simplifies development with a higher-level abstraction.
 
 ### Ad4mModel
 For app developers, writing queries directly is optional-AD4M's `Ad4mModel` class and its decorators handle the heavy lifting.
@@ -289,7 +270,7 @@ Behind this, `Ad4mModel`:
 
 For example, `Todo.findAll(perspective, { where: { state: "todo://done" } })` automatically generates and executes an optimized SPARQL query.
 
-Prolog is still supported for backward compatibility. See the [Model Classes Guide](/developer-guides/model-classes) and [SPARQL Queries Guide](/developer-guides/sparql-queries) for details.
+See the [Model Classes Guide](/developer-guides/model-classes) and [SPARQL Queries Guide](/developer-guides/sparql-queries) for details.
 
 You can use this model to work with Todo items in a type-safe way:
 ```typescript

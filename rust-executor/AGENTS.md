@@ -51,7 +51,6 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `perspectives/` | Perspective registry, `PerspectiveInstance`, SPARQL store, SHACL/model queries, flows, interpretation, auto-processor | `src/perspectives/AGENTS.md` |
 | `ai_service/` | AI through model servers (endpoints): LLM, embedding, transcription and speech models, AI tasks; `harness/` = tool-calling loop for interpretation, agent sessions (`perspectives/agent_session.rs`) and `ai_sessions/` | `src/ai_service/AGENTS.md` |
 | `ai_sessions/` | AI chat sessions (`ai.session*`): transcripts in `db/ai_sessions.rs` (`ai_sessions`/`ai_messages`, owner-DID scoped), one detached turn per session through `ai_service::harness`, `ai-session-changed` events | — |
-| `prolog_service/` | Scryer Prolog engine pools. **Disabled by default** (`PROLOG_MODE`), kept as an option | `src/prolog_service/AGENTS.md` |
 | `languages/` + `js_core/` | Language runtime: one Deno isolate per Language on its own thread; install, templates, expressions | `src/languages/AGENTS.md`, `src/js_core/AGENTS.md` |
 | `tool_bundles/` | Tool bundles: an app's JS for its agents' tools, one bare `JsRuntime` per bundle with two ops (random bytes, a log line); time limit on load and every call, memory cap on heap and ArrayBuffers. `builtin.rs` compiles in WE's template tools (`template_read` / `template_update` in `mcp/`), downloaded from a WE release by `build.rs` (version and sha256 pinned there) | `src/tool_bundles/AGENTS.md` |
 | `holochain_service/` | Embedded Holochain conductor behind an actor channel; signal fan-in | `src/holochain_service/AGENTS.md` |
@@ -107,8 +106,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   whole data folder).
   An executor on `--localhost false` without TLS has no loopback listener, so these calls
   answer on no listener there.
-- **Prolog is off.** `prolog_service::PROLOG_MODE` is `Disabled`; Prolog query paths return empty.
-  Subject classes, flows and model queries run on SHACL + SPARQL (`perspectives/model_query`).
+- **Subject classes, flows and model queries run on SHACL + SPARQL** (`perspectives/model_query`).
 - **Classes are registered with `perspective.registerShapes`** (`perspective_instance/shapes.rs`):
   one call for all of an app's shapes, matched by target class IRI, idempotent (an unchanged
   shape writes nothing), answered once the shape cache holds the new shapes. `perspective.shapes`

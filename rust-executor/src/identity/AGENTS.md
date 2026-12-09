@@ -485,7 +485,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   reifier IRI (`RECHECK_BATCH` rows): a key's links are read to the last page; the
   `cantCheck` pass reads one page per tick from `recheck_cursor` and wraps at the end, so
   links that stay unresolvable do not hide the ones after them. Rewritten links go through
-  `update_prolog_engines` like a remote diff: Prolog, notifications and live queries and
+  `record_write` like a remote diff: notifications and live queries and
   model subscriptions hear the new verdicts.
 - **Rollout.** The anchor is in the link's proof on the wire. A neighbourhood whose link
   language predates it (the old p-diff-sync DNA) drops `proof.anchor`, so an anchored link

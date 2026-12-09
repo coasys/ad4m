@@ -348,7 +348,7 @@ class Avatar extends Ad4mModel {
 - **Apply defaults at query time:** `coalesce(focus(), literal('default'))` instead of writing the default to every record.
 - **Cheap derived values:** prefixes, suffixes, joins — anything you'd otherwise compute in every consumer.
 
-Use a custom Prolog/SPARQL getter (`getter:`) instead when the transformation
+Use a custom SPARQL getter (`getter:`) instead when the transformation
 needs other links from the graph; transforms operate on the property's
 resolved value, not on the wider perspective.
 

@@ -135,7 +135,7 @@ export async function startAgent(
 
     // Prefer the REST `/runtime/quit` endpoint over a raw SIGTERM here.
     // `quitExecutor` matches the shutdown pattern that the other passing
-    // suites (prolog-and-literals, app, etc.) already use and falls back
+    // suites (model-and-literals, app, etc.) already use and falls back
     // to SIGTERM → SIGKILL on its own.
     try {
       await quitExecutor(executorProcess, apiPort, adminCredential);

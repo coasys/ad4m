@@ -52,11 +52,9 @@ pub mod ordering;
 pub mod perspective_instance;
 #[cfg(test)]
 mod read_back_round_trip_tests;
-pub mod sdna;
 pub mod shacl_parser;
 pub mod sparql_store;
 pub mod subject_classes_of;
-pub mod utils;
 pub(crate) mod write_log;
 use crate::types::{
     LinkQuery, LinkStatus, NeighbourhoodSignalFilter, PerspectiveEvent, PerspectiveExpression,

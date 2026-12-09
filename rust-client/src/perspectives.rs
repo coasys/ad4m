@@ -96,15 +96,6 @@ impl PerspectivesClient {
         self.ws.call("perspective.queryLinks", params).await
     }
 
-    pub async fn infer(&self, uuid: String, prolog_query: String) -> Result<Value> {
-        self.ws
-            .call(
-                "perspective.queryProlog",
-                serde_json::json!({ "uuid": uuid, "query": prolog_query }),
-            )
-            .await
-    }
-
     pub async fn snapshot(&self, uuid: String) -> Result<Perspective> {
         self.ws
             .call("perspective.snapshot", serde_json::json!({ "uuid": uuid }))

@@ -9,6 +9,5 @@ in nixpkgs.mkShell {
   packages = with nixpkgs; [
     binaryen
     nodejs-16_x
-    swiProlog
   ];
 }

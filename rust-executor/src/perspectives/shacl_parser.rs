@@ -202,7 +202,7 @@ pub struct PropertyShape {
 }
 
 // ============================================================================
-// SHACL Flow structures (state machines without Prolog)
+// SHACL Flow structures (state machines)
 // ============================================================================
 
 /// Link pattern for state detection

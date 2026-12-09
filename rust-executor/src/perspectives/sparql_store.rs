@@ -693,7 +693,7 @@ pub(crate) fn status_from_str(stored: &str) -> Option<LinkStatus> {
 /// Absence is not reachable from anything this store writes; it can only come
 /// from hand-seeded or foreign data, so it is answered fail-closed, the same way
 /// every consumer that branches on the field (`signed_by`, the `flow_evaluator`
-/// revocation filter, `get_sdna_facts`) reads an unverified link. Both SPARQL
+/// revocation filter) reads an unverified link. Both SPARQL
 /// read paths bind `?proofValid` through `OPTIONAL` and the solution accessors
 /// yield `""` for an unbound variable, so this is the shape absence arrives in.
 fn decode_proof_valid(s: &str) -> bool {

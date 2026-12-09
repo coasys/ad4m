@@ -21,7 +21,6 @@ pub mod metrics;
 pub mod perspective_snapshot;
 pub mod perspectives;
 pub mod presence;
-mod prolog_service;
 pub mod rt;
 pub mod runtime_service;
 pub mod secret;
@@ -58,7 +57,6 @@ use std::thread::JoinHandle;
 use deno_core::error::AnyError;
 use log::{debug, error, info, warn};
 
-use crate::prolog_service::init_prolog_service;
 use crate::{
     agent::AgentService, ai_service::AIService, dapp_server::serve_dapp, db::Ad4mDb,
     languages::LanguageController, runtime_service::RuntimeService, utils::find_port,
@@ -757,11 +755,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         warn!("║  Multi-user mode is refused: it needs an admin credential.   ║");
         warn!("║  This mode is intended for local testing ONLY.               ║");
         warn!("╚══════════════════════════════════════════════════════════════╝");
-    }
-
-    {
-        info!("Initializing Prolog service...");
-        init_prolog_service().await;
     }
 
     {

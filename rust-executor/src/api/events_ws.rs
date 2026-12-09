@@ -1353,7 +1353,6 @@ mod audience_matrix_tests {
         crate::test_utils::setup_wallet();
         crate::test_utils::setup_agent();
         database();
-        crate::prolog_service::init_prolog_service().await;
         let sessions = sessions();
         let mut streams = open_all(&sessions).await;
         let mut published = get_global_pubsub().await.subscribe_events();

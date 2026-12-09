@@ -896,9 +896,9 @@ impl FlowApi {
     /// `availableFlows` — the flow names `expr`'s classes qualify for: an
     /// empty `inputTypes` or one holding `"any"` matches anything; else at
     /// least one of the expression's subject-class URIs must appear.
-    /// `subject_classes` is the caller-supplied list of the expression's
-    /// registered class URIs (the Rust client has no `subjectClassesOf` —
-    /// see NOTES).
+    /// `expr_classes` is the caller-supplied list of the expression's
+    /// registered class URIs (`PerspectiveProxy::subject_classes_of` answers
+    /// class names, not URIs).
     pub async fn available_flows(&self, expr_classes: &[String]) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for name in self.sdna_flows().await? {

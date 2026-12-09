@@ -83,11 +83,11 @@ describe('perspective.liveSparql', () => {
   });
 
   it('leaves nothing re-opening when the first subscribe fails', async () => {
-    const subscribe = jest.fn().mockRejectedValue(new Error('Prolog live queries are not supported'));
+    const subscribe = jest.fn().mockRejectedValue(new Error('Live queries of this kind are not supported'));
     const { client, reconnects } = liveClient(subscribe);
     const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      const live = createProxy(client).liveSparql('a Prolog query');
+      const live = createProxy(client).liveSparql('a query that is not SPARQL');
       await expect(live.first).rejects.toThrow('not supported');
       // A reconnect must not open the failed query again.
       for (const reconnect of [...reconnects]) reconnect();
@@ -108,7 +108,8 @@ describe('PerspectiveProxy resolves a template object to a registered class', ()
   function proxyWithShapes(shapes: any[]) {
     const client: any = {
       shapes: jest.fn().mockResolvedValue(shapes),
-      getSubjectData: jest.fn().mockResolvedValue('{}'),
+      querySparql: jest.fn(),
+      modelQuery: jest.fn().mockResolvedValue({ instances: [{ id: 'expr://1', 'geo.title': 'A' }] }),
     };
     return { client, proxy: createProxy(client) };
   }
@@ -127,17 +128,20 @@ describe('PerspectiveProxy resolves a template object to a registered class', ()
       ]) },
     ]);
 
-    await proxy.getSubjectData({ 'geo.title': '', tags: [] }, 'expr://1');
+    const instances = await proxy.getAllSubjectInstances({ 'geo.title': '', tags: [] });
 
-    expect(client.getSubjectData).toHaveBeenCalledWith(
-      'test-uuid', JSON.stringify({ className: 'Post' }), 'expr://1');
+    // One model query on the matched class answers the instances.
+    expect(client.modelQuery).toHaveBeenCalledTimes(1);
+    expect(client.modelQuery.mock.calls[0].slice(0, 3)).toEqual(['test-uuid', 'Post', '{}']);
+    expect(instances).toEqual([{ id: 'expr://1', 'geo.title': 'A' }]);
+    expect(client.querySparql).not.toHaveBeenCalled();
   });
 
-  it('refuses a template object no registered class fits', async () => {
+  it('answers no instances for a template object no registered class fits', async () => {
     const { client, proxy } = proxyWithShapes([]);
 
-    await expect(proxy.getSubjectData({ title: '' }, 'expr://1')).rejects.toThrow('Could not resolve subject class name');
-    expect(client.getSubjectData).not.toHaveBeenCalled();
+    await expect(proxy.getAllSubjectInstances({ title: '' })).resolves.toEqual([]);
+    expect(client.modelQuery).not.toHaveBeenCalled();
   });
 });
 

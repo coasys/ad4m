@@ -529,7 +529,6 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("perspective.create", || json!({ "name": "n" })),
     // Guard::Owns on a perspective: the params beside `uuid`.
-    ("perspective.queryProlog", || json!({ "query": "true." })),
     ("perspective.querySparql", || json!({ "query": "ASK {}" })),
     (
         "perspective.subscribe",
@@ -542,10 +541,6 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     (
         "perspective.disposeQuery",
         || json!({ "subscriptionId": "s" }),
-    ),
-    (
-        "perspective.getSubjectData",
-        || json!({ "subjectClass": "C", "expressionAddress": "e" }),
     ),
     (
         "perspective.modelQuery",

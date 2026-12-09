@@ -189,7 +189,7 @@ ad4m expression get-raw <url>
 
 ## Interactive REPL
 
-AD4M provides an interactive REPL (Read-Eval-Print Loop) for working with perspectives. The REPL supports both Prolog-style queries and direct commands for managing subjects and links.
+AD4M provides an interactive REPL (Read-Eval-Print Loop) for working with perspectives. The REPL has commands for managing subjects and links.
 
 To enter the REPL for a perspective:
 ```bash
@@ -210,6 +210,7 @@ get_links(<source>, <predicate>, <target>)
 
 # Show all links (same as get_links())
 all-links
+```
 
 #### Subject Management
 ```
@@ -228,9 +229,6 @@ subject(<base>)
 
 #### Class Management
 ```
-# List all subject classes
-classes
-
 # Show the registered shape of a class (all classes without <class>)
 shapes <class>
 ```
@@ -248,21 +246,6 @@ version
 
 # Exit the REPL
 exit
-```
-
-#### Prolog Queries
-The REPL also functions as a Prolog shell where you can run any valid Prolog query against the perspective's knowledge base.
-
-Example queries:
-```prolog
-# Find all subjects of a class
-subject(X, 'Person')
-
-# Find properties of subjects
-hasProperty(Subject, 'name', Name)
-
-# Complex relationship queries
-friend(X, Y), hobby(Y, 'coding')
 ```
 
 ## Advanced Usage

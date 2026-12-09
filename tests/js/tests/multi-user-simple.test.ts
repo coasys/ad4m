@@ -1393,14 +1393,14 @@ describe("Multi-User Simple integration tests", () => {
             console.log("✅ Concurrent reorders converged across both agents");
         });
 
-        it("should use separate prolog pools for different users in shared neighbourhood", async () => {
+        it("should show every user the classes of a shared neighbourhood", async () => {
             // Create two users
-            const user1Result = await createTestUser("prolog1@example.com", "password1");
-            const user2Result = await createTestUser("prolog2@example.com", "password2");
+            const user1Result = await createTestUser("classes1@example.com", "password1");
+            const user2Result = await createTestUser("classes2@example.com", "password2");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("prolog1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("prolog2@example.com", "password2");
+            const token1 = await adminAd4mClient!.agent.loginUser("classes1@example.com", "password1");
+            const token2 = await adminAd4mClient!.agent.loginUser("classes2@example.com", "password2");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -1408,7 +1408,7 @@ describe("Multi-User Simple integration tests", () => {
             console.log("User 1 creates neighbourhood and adds initial SDNA...");
 
             // User 1 creates a perspective and shares it as a neighbourhood
-            const perspective1 = await client1.perspective.add("Prolog Pool Test");
+            const perspective1 = await client1.perspective.add("Shared Classes Test");
 
             @Model({
                 name: "User1Model"
@@ -1438,7 +1438,7 @@ describe("Multi-User Simple integration tests", () => {
             console.log("User 1 neighbourhood setup complete, User 2 joining...");
 
             // Clone link language and publish neighbourhood
-            const linkLanguage = await client1.languages.applyTemplateAndPublish(DIFF_SYNC_OFFICIAL, JSON.stringify({uid: uuidv4(), name: "Prolog Pool Test"}));
+            const linkLanguage = await client1.languages.applyTemplateAndPublish(DIFF_SYNC_OFFICIAL, JSON.stringify({uid: uuidv4(), name: "Shared Classes Test"}));
             const neighbourhoodUrl = await client1.neighbourhood.publishFromPerspective(
                 perspective1.uuid,
                 linkLanguage.address,
@@ -1474,7 +1474,7 @@ describe("Multi-User Simple integration tests", () => {
             await user2Model.save();
             console.log("User 2 model saved");
 
-            console.log("Testing prolog pool isolation...");
+            console.log("Testing that both users see both classes...");
 
             // Poll until both users see both SDNA classes (shared neighbourhood sync)
             await pollUntil(async () => (await classNames(perspective1)).length >= 2,
@@ -1483,7 +1483,7 @@ describe("Multi-User Simple integration tests", () => {
             expect(await classNames(perspective1)).to.deep.equal(["User1Model", "User2Model"]);
             expect(await classNames(user2SharedPerspective!)).to.deep.equal(["User1Model", "User2Model"]);
 
-            console.log("✅ Prolog pool working correctly - both users see shared SDNA classes");
+            console.log("✅ Both users see the shared SDNA classes");
         });
 
         it("should route neighbourhood signals locally between users on the same node", async () => {

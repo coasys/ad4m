@@ -148,7 +148,6 @@ import type { PerspectiveFlowProposalParams } from "./PerspectiveFlowProposalPar
 import type { PerspectiveFlowReceiptVerdict } from "./PerspectiveFlowReceiptVerdict";
 import type { PerspectiveFlowStatesParams } from "./PerspectiveFlowStatesParams";
 import type { PerspectiveFlowValidOutputsParams } from "./PerspectiveFlowValidOutputsParams";
-import type { PerspectiveGetSubjectDataParams } from "./PerspectiveGetSubjectDataParams";
 import type { PerspectiveHandle } from "./PerspectiveHandle";
 import type { PerspectiveLinkDiff } from "./PerspectiveLinkDiff";
 import type { PerspectiveLinkMutationsParams } from "./PerspectiveLinkMutationsParams";
@@ -159,7 +158,6 @@ import type { PerspectiveMutateParams } from "./PerspectiveMutateParams";
 import type { PerspectiveMutateResult } from "./PerspectiveMutateResult";
 import type { PerspectiveProposeFlowTransitionParams } from "./PerspectiveProposeFlowTransitionParams";
 import type { PerspectiveQueryLinksParams } from "./PerspectiveQueryLinksParams";
-import type { PerspectiveQueryParams } from "./PerspectiveQueryParams";
 import type { PerspectiveRegisterShapesParams } from "./PerspectiveRegisterShapesParams";
 import type { PerspectiveRejectFlowProposalResult } from "./PerspectiveRejectFlowProposalResult";
 import type { PerspectiveRemoveAutoProcessorParams } from "./PerspectiveRemoveAutoProcessorParams";
@@ -415,7 +413,6 @@ export interface RpcMethods {
   "perspective.flowStates": { params: PerspectiveFlowStatesParams; result: Array<FlowStateEntry> };
   "perspective.flowValidOutputs": { params: PerspectiveFlowValidOutputsParams; result: Array<ValidOutput> };
   "perspective.get": { params: PerspectiveUuidParams; result: PerspectiveHandle | null };
-  "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
   "perspective.interpretationOverlays": { params: InterpretationOverlaysParams; result: Array<OverlayView> };
   "perspective.linkMutations": { params: PerspectiveLinkMutationsParams; result: PerspectiveLinkDiff };
   "perspective.mintFlowReceipt": { params: PerspectiveMintFlowReceiptParams; result: PerspectiveMintFlowReceiptResult };
@@ -424,7 +421,6 @@ export interface RpcMethods {
   "perspective.proposeFlowTransition": { params: PerspectiveProposeFlowTransitionParams; result: ProposeOutcome };
   "perspective.publishSnapshot": { params: PerspectiveUuidParams; result: string };
   "perspective.queryLinks": { params: PerspectiveQueryLinksParams; result: Array<DecoratedLinkExpression> };
-  "perspective.queryProlog": { params: PerspectiveQueryParams; result: string };
   "perspective.querySparql": { params: PerspectiveSparqlParams; result: string };
   "perspective.registerShapes": { params: PerspectiveRegisterShapesParams; result: RegisterResult };
   "perspective.rejectFlowProposal": { params: PerspectiveFlowProposalParams; result: PerspectiveRejectFlowProposalResult };
@@ -587,11 +583,9 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.flowStates",
   "perspective.flowValidOutputs",
   "perspective.get",
-  "perspective.getSubjectData",
   "perspective.interpretationOverlays",
   "perspective.modelQuery",
   "perspective.queryLinks",
-  "perspective.queryProlog",
   "perspective.querySparql",
   "perspective.shapes",
   "perspective.snapshot",

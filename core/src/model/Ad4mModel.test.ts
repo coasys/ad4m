@@ -432,11 +432,10 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     ingredients: string[] = [];
   }
 
-  // Mock perspective with querySparql, modelQuery, and infer methods
+  // Mock perspective with querySparql and modelQuery methods
   const mockPerspective = {
     querySparql: jest.fn(),
     modelQuery: jest.fn(),
-    infer: jest.fn(),
     uuid: 'test-perspective-uuid',
   } as any;
 
@@ -455,7 +454,6 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     const results = await Recipe.findAll(mockPerspective);
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
     expect(results).toHaveLength(1);
     expect(results[0].name).toBe("Pasta");
   });
@@ -471,7 +469,6 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     const { results, totalCount } = await Recipe.findAllAndCount(mockPerspective, {});
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
     expect(results).toHaveLength(1);
     expect(totalCount).toBe(1);
   });
@@ -487,7 +484,6 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     const page = await Recipe.paginate(mockPerspective, 10, 1, {});
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
     expect(page.results).toHaveLength(1);
     expect(page.pageSize).toBe(10);
     expect(page.pageNumber).toBe(1);
@@ -503,7 +499,6 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     const count = await Recipe.count(mockPerspective, {});
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
     expect(count).toBe(5);
   });
 
@@ -531,7 +526,6 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     const results = await Recipe.findAll(mockPerspective, { where: { name: "Pasta" } });
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
     expect(results).toHaveLength(1);
     expect(results[0].name).toBe("Pasta");
   });
@@ -545,7 +539,6 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     const count = await Recipe.count(mockPerspective, { where: { rating: { gt: 4 } } });
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
     expect(count).toBe(3);
   });
 
@@ -560,7 +553,6 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     const page = await Recipe.paginate(mockPerspective, 10, 1, { where: { rating: { gt: 3 } } });
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
     expect(page.results).toHaveLength(1);
     expect(page.pageSize).toBe(10);
     expect(page.pageNumber).toBe(1);
@@ -677,7 +669,6 @@ describe("Ad4mModel.count() with advanced where conditions", () => {
   const mockPerspective = {
     querySparql: jest.fn(),
     modelQuery: jest.fn(),
-    infer: jest.fn(),
     uuid: 'test-perspective-uuid',
   } as any;
 
@@ -1767,7 +1758,6 @@ describe("IncludeProjection type guard and key splitting", () => {
   const mockPerspective = {
     querySparql: jest.fn(),
     modelQuery: jest.fn(),
-    infer: jest.fn(),
     uuid: "test-perspective-uuid",
   } as any;
 

@@ -910,7 +910,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_prolog_live_query_is_refused_and_not_registered() {
+    async fn a_non_sparql_live_query_is_refused_and_not_registered() {
         let (p, _, _) = setup_perspective_no_llm(&[]).await;
         let err = p
             .subscribe_and_query(
@@ -921,8 +921,8 @@ mod tests {
                 None,
             )
             .await
-            .expect_err("a Prolog live query is refused");
-        assert_eq!(err.to_string(), super::super::PROLOG_LIVE_QUERY_UNSUPPORTED);
+            .expect_err("a live query that is not SPARQL is refused");
+        assert_eq!(err.to_string(), super::super::LIVE_QUERY_NOT_SPARQL);
         assert!(p.subscribed_queries.lock().await.is_empty());
     }
 

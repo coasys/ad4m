@@ -511,14 +511,14 @@ function parentRef(scope: Scope, childCtor: Function): ParentRef {
  * @description
  * Ad4mModel provides the foundation for creating data models that are stored in AD4M perspectives.
  * Each model instance is represented as a subgraph in the perspective, with properties and relations
- * mapped to links in that graph. The class uses Prolog-based queries to efficiently search and filter
- * instances based on their properties and relationships.
+ * mapped to links in that graph. The class uses model queries, which the executor runs, to search and
+ * filter instances based on their properties and relationships.
  * 
  * Key concepts:
  * - Each model instance has a unique base expression that serves as its identifier
  * - Properties are stored as links with predicates defined by the `through` option
  * - Relations represent one-to-many relationships as sets of links
- * - Queries are translated to Prolog for efficient graph pattern matching
+ * - The executor translates a model query to SPARQL and returns the matched instances
  * - Changes are tracked through the perspective's subscription system
  * 
  * @example

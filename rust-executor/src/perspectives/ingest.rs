@@ -5,11 +5,11 @@
 //! passes every diff through [`retain_ingestible`] and then writes it with
 //! [`SparqlStore::add_remote_link`] / [`SparqlStore::remove_remote_link`],
 //! and decorates and publishes only what those applied, so no reader
-//! (model_query, Prolog, raw SPARQL, `query_links`, flows) sees what is
+//! (model_query, raw SPARQL, `query_links`, flows) sees what is
 //! dropped:
 //!
 //! ```text
-//! link language ─► dedup ─► retain_ingestible ─► add/remove_remote_link ─► prolog / pubsub
+//! link language ─► dedup ─► retain_ingestible ─► add/remove_remote_link ─► checks / pubsub
 //!                           └ addition: verdict   └ addition or removal: link not
 //!                             not `invalid`         stored as Local (checked and
 //!                                                   written under one store lock)

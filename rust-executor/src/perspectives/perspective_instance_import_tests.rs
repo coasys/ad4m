@@ -1,9 +1,7 @@
 //! What `PerspectiveInstance::import_links_file` leaves behind after the
 //! store write: the import publishes no diff, so the instance flags every
 //! derived state a real write would have invalidated — the notification
-//! and subscription checks and the whole-predicate rescan. Prolog engines
-//! rebuild lazily (`mark_prolog_engine_dirty` / dropping the pools), which
-//! leaves nothing observable in the `Disabled` mode these tests run under.
+//! and subscription checks and the whole-predicate rescan.
 
 use super::*;
 use crate::agent::signatures::TestSigner;

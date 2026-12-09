@@ -642,12 +642,6 @@ export class PerspectiveClient {
         return this.#wrote(uuid, this.#apiClient.call('perspective.mutate', { uuid, ops, ...options }))
     }
 
-    async getSubjectData(uuid: string, subjectClass: string, expressionAddress: string): Promise<string> {
-        return this.#apiClient.call(
-            'perspective.getSubjectData', { uuid, subjectClass, expressionAddress }
-        )
-    }
-
     // ExpressionClient functions, needed for Subjects:
     async getExpression(expressionURI: string): Promise<ExpressionRendered> {
         return await this.#expressionClient!.get(expressionURI)

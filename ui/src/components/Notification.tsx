@@ -131,7 +131,7 @@ const Notification = ({ notification }: { notification: NotificationType }) => {
                       </j-box>
                       <j-box pl="400" pt="200">
                         <j-text>
-                          Notification trigger Prolog code:
+                          Notification trigger query:
                         </j-text>
                         <j-text color="black">
                           {notification?.trigger}

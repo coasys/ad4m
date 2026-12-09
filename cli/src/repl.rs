@@ -1,5 +1,5 @@
 use ad4m_client::perspective_proxy::PerspectiveProxy;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use regex::Regex;
 use rustyline::Editor;
 use syntect::easy::HighlightLines;
@@ -7,7 +7,7 @@ use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 use syntect::util::{as_24_bit_terminal_escaped, LinesWithEndings};
 
-use crate::formatting::{print_link, print_prolog_results};
+use crate::formatting::{field_text, print_link};
 
 async fn add_link(perspective: &PerspectiveProxy, line: &str) -> bool {
     // add_link(source, predicate, target)
@@ -138,15 +138,6 @@ async fn help_command(_perspective: &PerspectiveProxy, line: &String) -> bool {
         println!("\x1b[90m    Display all properties and collections of a subject");
         println!();
 
-        println!("\x1b[36m🔍 Prolog Queries:");
-        println!("\x1b[97m  <prolog_query>");
-        println!("\x1b[90m    Run any valid Prolog query against the perspective");
-        println!("\x1b[90m    Examples:");
-        println!("\x1b[90m      subject(X, 'Person')");
-        println!("\x1b[90m      hasProperty(Subject, 'name', Name)");
-        println!("\x1b[90m      friend(X, Y), hobby(Y, 'coding')");
-        println!();
-
         println!("\x1b[36m🚪 System:");
         println!("\x1b[97m  help, ?");
         println!("\x1b[90m    Show this help message");
@@ -161,9 +152,6 @@ async fn help_command(_perspective: &PerspectiveProxy, line: &String) -> bool {
         println!("\x1b[90m    Exit the REPL");
         println!();
 
-        println!("\x1b[97m================");
-        println!("\x1b[90mTip: Use uppercase letters for variables in Prolog queries");
-        println!("\x1b[90mExample: ?Person knows Bob");
         println!("\x1b[97m================");
         true
     } else {
@@ -277,52 +265,14 @@ async fn subject_set_prop(perspective: &PerspectiveProxy, line: &str) -> Result<
     let subject_set_prop =
         Regex::new(r"subject\(\s*(?P<base>\S+)\s*\)\[(?P<name>\S+)\][\s--<]*=\s*(?P<value>\S+)")
             .expect("Error parsing subject_set_prop regex");
-    let caps = subject_set_prop.captures(line);
-
-    if let Some(caps) = caps {
-        let base = caps.name("base").unwrap().as_str().to_string();
-        let name = caps.name("name").unwrap().as_str().to_string();
-        let value = caps.name("value").unwrap().as_str().to_string();
-
-        let classes = perspective
-            .get_subject_classes(&base)
-            .await
-            .with_context(|| format!("Error getting subject classes at: {}", base))?;
-        if classes.is_empty() {
-            println!("\x1b[91mNo subject found at: \x1b[97m{}", base);
-            return Ok(true);
-        }
-        let mut done = false;
-        for class in &classes {
-            if let Ok(subject) = perspective.get_subject(class, &base).await {
-                if let Ok(()) = subject.set_property(&name, &value).await {
-                    done = true;
-                }
-            }
-        }
-        if !done {
-            println!("\x1b[91mNo subject class found at: '\x1b[97m{}\x1b[91m', that has a property named '{}'", base, name);
-            println!("Found classes:");
-            for class in &classes {
-                println!(
-                    "\t{} [{}]",
-                    class,
-                    perspective
-                        .subject_class_properties(class)
-                        .await
-                        .with_context(|| format!(
-                            "Getting subject class properties for class {}",
-                            class
-                        ))?
-                        .join(", ")
-                );
-            }
-        }
-        println!();
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    let Some(caps) = subject_set_prop.captures(line) else {
+        return Ok(false);
+    };
+    perspective
+        .set_subject_property(&caps["base"], &caps["name"], &caps["value"])
+        .await?;
+    println!();
+    Ok(true)
 }
 
 async fn subject_add_collection(perspective: &PerspectiveProxy, line: &str) -> Result<bool> {
@@ -330,104 +280,42 @@ async fn subject_add_collection(perspective: &PerspectiveProxy, line: &str) -> R
     let subject_add_collection =
         Regex::new(r"subject\(\s*(?P<base>\S+)\s*\)\[(?P<name>\S+)\]\s*<=\s*(?P<value>\S+)")
             .expect("Error parsing subject_add_collection regex");
-    let caps = subject_add_collection.captures(line);
-
-    if let Some(caps) = caps {
-        let base = caps.name("base").unwrap().as_str().to_string();
-        let name = caps.name("name").unwrap().as_str().to_string();
-        let value = caps.name("value").unwrap().as_str().to_string();
-
-        let classes = perspective
-            .get_subject_classes(&base)
-            .await
-            .with_context(|| format!("Getting subject classs for {}", base))?;
-        if classes.is_empty() {
-            println!("\x1b[91mNo subject found at: \x1b[97m{}", base);
-            return Ok(true);
-        }
-        let mut done = false;
-        for class in &classes {
-            if let Ok(subject) = perspective.get_subject(class, &base).await {
-                if let Ok(()) = subject.add_collection(&name, &value).await {
-                    done = true;
-                }
-            }
-        }
-        if !done {
-            println!("\x1b[91mNo subject class found at: '\x1b[97m{}\x1b[91m', that has a collection named '{}'", base, name);
-            println!("Found classes:");
-            for class in &classes {
-                println!(
-                    "\t{} [{}]",
-                    class,
-                    perspective
-                        .subject_class_properties(class)
-                        .await
-                        .with_context(|| format!(
-                            "Getting subject class properties for class {}",
-                            class
-                        ))?
-                        .join(", ")
-                );
-            }
-        }
-        println!();
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    let Some(caps) = subject_add_collection.captures(line) else {
+        return Ok(false);
+    };
+    perspective
+        .add_to_subject_collection(&caps["base"], &caps["name"], &caps["value"])
+        .await?;
+    println!();
+    Ok(true)
 }
 
 async fn subject_print(perspective: &PerspectiveProxy, line: &str) -> Result<bool> {
     // subject(<base>)
     let subject_print = Regex::new(r"^\s*subject\(\s*(?P<base>\S+)\s*\)\s*$")
         .expect("Error parsing subject_print regex");
-    let caps = subject_print.captures(line);
+    let Some(caps) = subject_print.captures(line) else {
+        return Ok(false);
+    };
+    let base = &caps["base"];
 
-    if let Some(caps) = caps {
-        let base = caps.name("base").unwrap().as_str().to_string();
-
-        let classes = perspective
-            .get_subject_classes(&base)
-            .await
-            .with_context(|| format!("Getting subject classes for {}", base))?;
-
-        if classes.is_empty() {
-            println!("\x1b[91mNo subject found at: \x1b[97m{}", base);
-            return Ok(true);
-        }
-        for class in classes {
-            match perspective.get_subject(&class, &base).await {
-                Ok(subject) => {
-                    let properties = subject
-                        .get_property_values()
-                        .await
-                        .with_context(|| format!("Getting property values of {}", base))?;
-                    let collections = subject
-                        .get_collection_values()
-                        .await
-                        .with_context(|| format!("Getting collection values of {}", base))?;
-                    println!("\x1b[90mSubject at:\n\x1b[95m{}\x1b[37m", base);
-                    println!("================");
-                    println!("\x1b[90mClass \x1b[36m{}:", class);
-                    for (key, value) in properties {
-                        println!("🧩\t \x1b[36m{}: \x1b[97m{}", key, value);
-                    }
-                    println!("================");
-                    for (key, value) in collections {
-                        println!("📦\t \x1b[36m{}: \x1b[97m{}", key, value.join(", "));
-                    }
-                }
-                Err(e) => {
-                    println!("\x1b[91m{}", e.root_cause());
-                }
-            }
-        }
-        println!();
-        Ok(true)
-    } else {
-        Ok(false)
+    let instances = perspective.subject_instances(base).await?;
+    if instances.is_empty() {
+        println!("\x1b[91mNo subject found at: \x1b[97m{}", base);
+        return Ok(true);
     }
+    for (class, instance) in instances {
+        println!("\x1b[90mSubject at:\n\x1b[95m{}\x1b[37m", base);
+        println!("================");
+        println!("\x1b[90mClass \x1b[36m{}:", class);
+        for (key, value) in instance.as_object().into_iter().flatten() {
+            let icon = if value.is_array() { "📦" } else { "🧩" };
+            println!("{}\t \x1b[36m{}: \x1b[97m{}", icon, key, field_text(value));
+        }
+        println!("================");
+    }
+    println!();
+    Ok(true)
 }
 
 pub async fn repl_loop(perspective: PerspectiveProxy) -> Result<()> {
@@ -505,13 +393,8 @@ pub async fn repl_loop(perspective: PerspectiveProxy) -> Result<()> {
             }
         }
 
-        match perspective.infer(line).await {
-            Ok(results) => {
-                print_prolog_results(results)?;
-            }
-            Err(e) => {
-                println!("\x1b[91m{}", e.root_cause());
-            }
+        if !line.is_empty() {
+            println!("\x1b[91mUnknown command. Type 'help' to see the commands.");
         }
     }
     Ok(())
