@@ -5,8 +5,7 @@
 //! types live in `ad4m-ldk/js/src/types.ts`. Events travel as opaque JSON
 //! objects: the store and the executor read each one with the identity
 //! core, the agent language never does. Hashes, key ids and multikeys are
-//! plain strings and a bot scope is plain JSON, so this crate does not
-//! depend on the identity core.
+//! plain strings, so this crate does not depend on the identity core.
 //!
 //! JSON field names are camelCase. An absent optional field is `null`,
 //! except on the signed offer and claim, whose absent fields are left out
@@ -41,8 +40,6 @@ pub struct LogPage {
     #[serde(default)]
     pub note: Option<VouchNote>,
     pub vouched: bool,
-    #[serde(default)]
-    pub pauses: Vec<PauseRecord>,
 }
 
 /// The most events a log page carries.
@@ -122,15 +119,9 @@ pub struct KeyIndexEntry {
     /// Seq of the unlink that stopped it signing anything new.
     #[serde(default)]
     pub unlinked: Option<u64>,
-    /// The bot scope in force at the head.
+    /// The key carries the bot mark.
     #[serde(default)]
-    pub bot: Option<serde_json::Value>,
-    /// The bot scope's expiry; `None` for a standing key or a master (only a bot key expires).
-    #[serde(default)]
-    pub expires: Option<u64>,
-    /// A bot key under a pause record in force; false for every other key.
-    #[serde(default)]
-    pub paused: bool,
+    pub bot: bool,
     /// The position the answer describes.
     pub head: SignedHead,
 }
@@ -232,31 +223,13 @@ pub struct VouchNote {
     pub sig: String,
 }
 
-/// The position of the key that signed an offer or a pause record.
+/// The position of the key that signed an offer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedBy {
     pub key_id: String,
     pub kel_seq: u64,
     pub kel_hash: String,
-}
-
-/// A bot key's pause record: the bot's owner stops the bot without revoking
-/// its key.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PauseRecord {
-    pub scid: String,
-    /// A bot key.
-    pub key_id: String,
-    pub paused: bool,
-    pub version: u64,
-    /// A non-bot device key of the owner, at the head.
-    pub by: SignedBy,
-    /// `coasys:pause`.
-    pub sig: String,
-    /// Set by the store, outside the signature.
-    pub stored_at: u64,
 }
 
 /// "node" = an executor.
@@ -282,9 +255,6 @@ pub struct Offer {
     /// A bound offer: only this signing key may claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
-    /// A bot offer's scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot: Option<serde_json::Value>,
 }
 
 /// `coasys:offer` over {offer, by}, by the current master key.
@@ -383,17 +353,17 @@ pub enum InboxAddress {
     Joined { scid: String, key_id: String },
 }
 
-/// The bound offer a pre-join write is for: only the holder that scanned the device string
-/// (it knows `r`) and holds the master key that opened the offer can write.
+/// The bound offer a pre-join write is for: only the holder of the master key that opened an
+/// offer bound to the device string's key writes. It carries no `r`: `r` is the secret the
+/// device string shares with the holder that scanned it, and it enters the seal, never the
+/// store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InboxBind {
     pub scid: String,
     pub offer_id: String,
     /// The device string's signing key, the offer's bound key.
     pub sign: String,
-    /// The device string's `r`.
-    pub r: String,
 }
 
 /// `PUT /v1/inbox/pre/{address}` (with `bind`) and `PUT /v1/inbox/{scid}/{keyId}` (without).
@@ -404,6 +374,11 @@ pub struct InboxWrite {
     pub sealed: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<InboxBind>,
+    /// Seconds the message lives, at least 1: the store cuts a longer one to the message's
+    /// normal life (pre-join: the offer's `expires`; joined: 30 days), which it also is
+    /// without `ttl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u64>,
 }
 
 /// The answer of an inbox write.
@@ -444,13 +419,13 @@ pub struct InboxMessage {
 }
 
 /// A pre-join read or acknowledgement: header `X-Coasys-Inbox` = base64url(JCS(PreInboxAuth)),
-/// signed by the device string's key under `coasys:inbox` over every field but `sig`.
+/// signed by the device string's key under `coasys:inbox-read` over every field but `sig`.
+/// It carries no `r`; the store serves the reader only the messages bound to its `sign`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreInboxAuth {
     pub address: String,
     pub sign: String,
-    pub r: String,
     /// did:key of the store the read is for, as a [`SignedRequest`]'s `store`: a store refuses
     /// a read for another (`403 store`).
     pub store: String,
@@ -478,6 +453,9 @@ pub struct SealedRecord {
     pub version: u64,
     /// Key id or `"recovery"` → the record key sealed to that reader.
     pub wrapped: std::collections::BTreeMap<String, String>,
+    /// sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds
+    /// another key.
+    pub key_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_key: Option<String>,
     /// The current master's attestation of `recovery_key`; present exactly when it is.
@@ -491,19 +469,23 @@ pub struct SealedRecord {
     pub sig: String,
 }
 
-/// A master key over `{scid, recoveryKey, keyId}` (`coasys:recovery-key`).
+/// A master key over `{scid, recoveryKey, keyId, n}` (`coasys:recovery-key`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryAttestation {
     /// The master key's id (`"m0"`).
     pub key_id: String,
+    /// The master's counter for its attestations; a reader refuses a lower one than it has seen.
+    pub n: u64,
     pub sig: String,
 }
 
 /// The store's word that it accepted a record write: its head key (`store`, a `did:key`) over
-/// `{scid, version, envelope, seq, store}` (`coasys:record-receipt`), where `envelope` is the
-/// hash of the signed envelope and `seq` the log's head the write was checked against. A reader
-/// checks the record's writer at `seq`, so a record outlives its writer's revocation.
+/// `{scid, version, envelope, seq, kelHash, time, store}` (`coasys:record-receipt`), where
+/// `envelope` is the hash of the signed envelope, `seq` and `kelHash` the log's head the write was
+/// checked against and `time` the store's clock then. A reader checks that its log holds `kelHash`
+/// at `seq` and the record's writer there, so a record outlives its writer's revocation unless the
+/// revoke's `since` is at or before `time`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordReceipt {
@@ -512,6 +494,10 @@ pub struct RecordReceipt {
     /// sha2-256 multihash of the signed envelope, base58btc.
     pub envelope: String,
     pub seq: u64,
+    /// sha2-256 multihash of the log's event at `seq`, base58btc.
+    pub kel_hash: String,
+    /// When the store accepted the write, in seconds since the Unix epoch.
+    pub time: u64,
     /// did:key of the store.
     pub store: String,
     pub sig: String,

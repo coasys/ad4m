@@ -1,0 +1,63 @@
+# web/stubs/ — agent guide
+
+The modules the web executor (wasm32) does not run, as hand-written stubs. `lib_wasm.rs`
+declares each by path at the crate root (`crate::languages`, `crate::ai_service`, ...), so
+ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` and
+`agent_session.rs` the same way, next to S7's native-only gates.
+
+| File | Real (native file by `#[path]`) | Stubbed |
+|---|---|---|
+| `languages/` | `capability`, `error`, `literal` | `LanguageController` (a call returns `LanguageError`, and `install_language` / `language_by_address` wrap it in `anyhow`; `call_stats` is an empty list, `is_language_loaded` is false, `global_instance` is the controller; `expression_create` / `get_expression` answer for `literal` — see the rule exception), `Language` (empty capability set: answers as native does for a language without the capability) |
+| `ai_service.rs` | — | `AIService` (never there), config AI keys as opaque JSON, `CreditGate`, `ProgressEvent`, `Backend`, three pure helpers |
+| `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
+| `identity.rs` | `types`, `verdict`; `check_signed*` verify for real (see below) | `service()` always 503, no `did:scid`, no anchor, no key map |
+| `runtime_service.rs` | `notification_access` | `RuntimeService` without a seed |
+| `holochain_service.rs`, `email_service.rs` | — | errors |
+| `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |
+| `mcp.rs` | `shacl` | — |
+| `interpretation.rs`, `agent_session.rs` | `interpretation/types.rs` | every run and overlay call an error; two pure helpers copied |
+| `mod.rs` | — | `NotAvailable` and `not_available()` (an `anyhow::Error` that holds that value) |
+
+Rules:
+- Only the items ring 2 names. Add an item when the wasm32 check asks for it, not before.
+- Same signatures as native. A stub returns an error or the native "absent" answer; it never
+  panics (no `unimplemented!`, `todo!`, `unwrap`). The message is the text of `NotAvailable`
+  ("... is not available in the web executor"). Language and Holochain put that text in
+  `LanguageError::RuntimeError`. Identity returns a `WsRpcError` with that text. A caller
+  cannot downcast those to `NotAvailable`. `not_available()` is the `anyhow::Error` that
+  holds one.
+  Exceptions — work the native path does in pure Rust, without the runtime being
+  stubbed, so an "absent" answer would invent behaviour native never had:
+  - `identity::check_signed*` do real work (they verify the signature) and so
+    return verdicts, not an "absent" answer.
+  - `LanguageController::expression_create` and `get_expression` for the literal
+    language: `literal` is a URL codec, not a language runtime, and the signature
+    is `crate::agent`'s (ring 2). The signed envelope is the stored value itself —
+    a model property with `resolveLanguage:"literal"` has no other form to store,
+    so a refusal breaks `resolve_property_value` outright. The stub shares
+    `literal::literal_create_signed_expression` and `literal_decode` with native
+    rather than copying or refusing them. `get_expression` also re-verifies the
+    decoded envelope on every read, as native `verify_expression_proof` does,
+    through `check_signed_own` — the stub's one check under which a signature
+    counts without a key map — and overwrites `proof.valid` / `proof.invalid`,
+    so a marker the URL carried never survives. Every other language address is
+    refused.
+
+## Link verdicts on wasm32 (`identity.rs`)
+
+Every signer's log is `SignerLog::Unknown` (the tab holds no key map):
+
+| Link | Verdict |
+|---|---|
+| bad, empty or non-hex signature; author not a `did:key` | `invalid:badSignature` (as native) |
+| good signature, no anchor, signed by one of this executor's agents in the write call (`check_signed_own`) | `valid`, `person: None` |
+| good signature, no anchor, any other signer or path (`check_signed`, `_entered`, `_import`, an `addLinkExpression` or import of a link signed elsewhere) | `cantCheck`, as native import judges a signer whose log it does not hold |
+| good signature, with anchor | `cantCheck`, permanently |
+
+**Merge condition for the language work:** revocation is not enforced in the tab. A link
+from another signer never counts (`cantCheck`), anchored links never count, and a link the
+tab's own agent signs counts with no revocation check. Before a neighbourhood syncs into a web
+executor, fetch signer logs from the identity store, so that peers' links can count.
+- A copied helper says which native function it copies; keep the two the same.
+
+Check: `bash scripts/web-executor/check.sh` (from the repo root).

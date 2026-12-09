@@ -148,14 +148,7 @@ impl HolochainService {
 
             tokio::task::block_in_place(|| {
                 rt.block_on(async move {
-                    let service = match HolochainService::new(local_config).await {
-                        Ok(service) => service,
-                        Err(e) => {
-                            let _ = response_sender
-                                .send(HolochainServiceResponse::InitComplete(Err(e)));
-                            return;
-                        }
-                    };
+                    let service = HolochainService::new(local_config).await.unwrap();
                     let conductor_clone = service.conductor.clone();
 
                     // Spawn a new task to forward items from the stream to the receiver
@@ -343,19 +336,20 @@ impl HolochainService {
         let passphrase_locked_array =
             sodoken::LockedArray::from(local_config.passphrase.as_bytes().to_vec());
         let passphrase = Arc::new(std::sync::Mutex::new(passphrase_locked_array));
-        // A wrong passphrase does not open the keystore: an error for the caller, which keeps
-        // the executor up without Holochain, not a panic that ends it.
         let conductor = ConductorBuilder::new()
             .config(config)
             .passphrase(Some(passphrase))
             .build()
-            .await
-            .map_err(|e| {
-                error!("Could not start holochain conductor: {e:#?}");
-                anyhow!("Could not start the Holochain conductor: {e}")
-            })?;
+            .await;
+
+        if let Err(e) = conductor {
+            info!("Could not start holochain conductor: {:#?}", e);
+            panic!("Could not start holochain conductor: {:#?}", e);
+        }
 
         info!("Started holochain conductor");
+
+        let conductor = conductor.unwrap();
 
         let interface = conductor
             .clone()
@@ -1017,23 +1011,22 @@ impl HolochainService {
 ///   2. explicit `relay_url` (from launcher config)          → use it
 ///   3. hard-coded default (public AD4M bootstrap relay)     → fallback
 ///
-/// # Path suffix
+/// # Base URL, no `/relay` suffix
 ///
-/// `kitsune2-bootstrap-srv` (>=0.4.0) serves the iroh relay at the
-/// `/relay` path on the *same* port as the bootstrap endpoints — verified
-/// against `kitsune2_bootstrap_srv-0.5.0/src/http.rs:525` and
-/// `src/lib.rs`. iroh dials the WebSocket upgrade at that exact path, so
-/// the URL we hand to `NetworkConfig.relay_url` MUST include `/relay`.
+/// `kitsune2-bootstrap-srv` serves the iroh relay at `/relay` and the
+/// relay probe at `/ping`, both at the root of the bootstrap port
+/// (`kitsune2_bootstrap_srv-0.5.4/src/http.rs:525-527`).
 ///
-/// Legacy launcher configs still carry `proxy_url` / `relay_url` values
-/// from the pre-0.7 days when the relay was hosted at the port root, so
-/// we defensively append `/relay` to any candidate that lacks it. If a
-/// self-hoster explicitly wants a different sub-path they can set it
-/// explicitly; leaving `/relay` absent produces silent 404s that only
-/// surface downstream as "cross-node discovery never completes", which
-/// is the exact multi-user failure mode we've been chasing on this PR.
-/// (Data's PR #907 review MED-2 — defaults disagreed; Nico confirmed
-/// the relay was folded into the same binary but is still at `/relay`.)
+/// The URL we hand to `NetworkConfig.relay_url` is iroh's relay BASE URL.
+/// iroh 1.5 (HC 0.7.2) adds a trailing slash, then joins `relay` (dial) and
+/// `ping` (net_report HTTPS probe) onto it as relative paths. A `/relay`
+/// suffix therefore gives `/relay/relay` and `/relay/ping`: both 404, iroh
+/// gets no home relay, kitsune2 never publishes agent infos, and nodes never
+/// meet (multi-node-holochain red on #2072). iroh 1.0.x set the dial path to
+/// `/relay` itself, so the old suffix did no harm there.
+///
+/// Configs and the old default still carry `.../relay`, so we strip it.
+/// (History: PR #907 appended `/relay`; this reverses that for iroh 1.5.)
 ///
 /// CodeRabbit review PR #907 finding #4.
 fn resolve_relay_url(local_config: &LocalConductorConfig) -> String {
@@ -1042,25 +1035,28 @@ fn resolve_relay_url(local_config: &LocalConductorConfig) -> String {
     } else if let Some(ref relay_url) = local_config.relay_url {
         relay_url.clone()
     } else {
-        "http://bootstrap.ad4m.dev:4433/relay".to_string()
+        "http://bootstrap.ad4m.dev:4433/".to_string()
     };
     let url = normalize_relay_scheme(&url);
-    ensure_relay_path(&url)
+    relay_base_url(&url)
 }
 
-/// Ensure the resolved relay URL carries the `/relay` path suffix that
-/// `kitsune2-bootstrap-srv` expects. Pre-0.7 AD4M launcher configs
-/// carry base URLs without a path (the old proxy server was hosted at
-/// the port root); the new kitsune2 relay lives at `/relay` on the
-/// same port as the bootstrap endpoints. Trailing slashes on the base
-/// are tolerated.
-fn ensure_relay_path(url: &str) -> String {
-    let trimmed = url.trim_end_matches('/');
-    if trimmed.ends_with("/relay") {
-        trimmed.to_string()
-    } else {
-        format!("{}/relay", trimmed)
-    }
+/// Turn a configured relay URL into the base URL iroh 1.5 expects: strip a
+/// trailing `/relay` path segment, end with exactly one `/`. See
+/// `resolve_relay_url` for why.
+///
+/// Only the path is normalized: a host named `relay` (`http://relay`) stays.
+/// An unparseable URL falls back to plain string trimming.
+fn relay_base_url(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        let trimmed = url.trim_end_matches('/');
+        return format!("{trimmed}/");
+    };
+    let path = parsed.path().trim_end_matches('/');
+    let path = path.strip_suffix("/relay").unwrap_or(path);
+    let path = format!("{}/", path.trim_end_matches('/'));
+    parsed.set_path(&path);
+    parsed.to_string()
 }
 
 /// Normalize a relay URL to the scheme iroh expects.
@@ -1087,6 +1083,56 @@ fn normalize_relay_scheme(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// iroh >= 1.5 joins `relay` (dial) and `ping` (net_report probe) onto
+    /// the relay URL as relative paths, so the URL must be the server's base
+    /// with a trailing slash. A `/relay` suffix makes the probe hit
+    /// `/relay/ping` (404 on kitsune2-bootstrap-srv), iroh gets no home relay,
+    /// kitsune2 never publishes agent infos, and nodes never meet.
+    #[test]
+    fn test_relay_base_url_strips_relay_suffix() {
+        for (input, want) in [
+            (
+                "http://bootstrap.ad4m.dev:4433/relay",
+                "http://bootstrap.ad4m.dev:4433/",
+            ),
+            ("http://127.0.0.1:39549/relay/", "http://127.0.0.1:39549/"),
+            ("http://127.0.0.1:39549", "http://127.0.0.1:39549/"),
+            ("http://127.0.0.1:39549/", "http://127.0.0.1:39549/"),
+            ("https://relay.example/sub", "https://relay.example/sub/"),
+            ("http://relay", "http://relay/"),
+            ("http://relay/", "http://relay/"),
+            ("http://relay:4433/relay", "http://relay:4433/"),
+            (
+                "https://use1-1.relay.n0.iroh-canary.iroh.link./",
+                "https://use1-1.relay.n0.iroh-canary.iroh.link./",
+            ),
+        ] {
+            assert_eq!(super::relay_base_url(input), want, "input {input}");
+        }
+    }
+
+    /// The URLs iroh 1.5 derives from the base must hit the routes
+    /// kitsune2-bootstrap-srv serves: `/relay` and `/ping` at the root.
+    /// iroh's `RelayUrl` adds a trailing slash to the path before it joins
+    /// (the executor log shows `relay_url=http://127.0.0.1:39549/relay/`), so
+    /// model that step too.
+    #[test]
+    fn test_relay_base_url_joins_to_server_routes() {
+        for input in ["http://127.0.0.1:39549/relay", "http://127.0.0.1:39549"] {
+            let mut base = url::Url::parse(&super::relay_base_url(input)).unwrap();
+            if !base.path().ends_with('/') {
+                let path = format!("{}/", base.path());
+                base.set_path(&path);
+            }
+            assert_eq!(
+                base.join("relay").unwrap().path(),
+                "/relay",
+                "input {input}"
+            );
+            assert_eq!(base.join("ping").unwrap().path(), "/ping", "input {input}");
+        }
+    }
+
     #[test]
     fn test_normalize_relay_scheme() {
         // Legacy websocket schemes from pre-0.7 proxy_url configs map to
@@ -1107,53 +1153,6 @@ mod tests {
         assert_eq!(
             super::normalize_relay_scheme("http://bootstrap.ad4m.dev:4433/relay"),
             "http://bootstrap.ad4m.dev:4433/relay"
-        );
-    }
-
-    /// A conductor whose keystore another passphrase made does not start: `new` answers an
-    /// error, where it used to panic and take the executor with it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_wrong_passphrase_is_an_error_not_a_panic() {
-        use super::*;
-        crate::test_utils::init_v8_platform();
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let tmp = tempfile::tempdir().unwrap();
-        let conductor_path = tmp.path().join("conductor");
-        std::fs::create_dir_all(&conductor_path).unwrap();
-        let config = |passphrase: &str| LocalConductorConfig {
-            passphrase: passphrase.into(),
-            conductor_path: conductor_path.to_string_lossy().into(),
-            data_path: tmp.path().to_string_lossy().into(),
-            use_bootstrap: false,
-            use_proxy: false,
-            use_local_proxy: false,
-            use_mdns: false,
-            proxy_url: "ws://localhost:4444".into(),
-            bootstrap_url: "http://localhost:4445".into(),
-            relay_url: None,
-            app_port: 0,
-        };
-        let first = HolochainService::new(config("the-right-passphrase"))
-            .await
-            .expect("the first start makes the keystore");
-        first
-            .conductor
-            .keystore()
-            .new_sign_keypair_random()
-            .await
-            .unwrap();
-        first.shutdown().await.unwrap();
-        drop(first);
-
-        let wrong = HolochainService::new(config("another-passphrase")).await;
-        let error = wrong
-            .err()
-            .expect("a wrong passphrase does not start the conductor");
-        assert!(
-            error
-                .to_string()
-                .starts_with("Could not start the Holochain conductor"),
-            "{error}"
         );
     }
 

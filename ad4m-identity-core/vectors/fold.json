@@ -203,7 +203,6 @@
           "add": [
             {
               "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
-              "expires": 1.5,
               "id": "d1",
               "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
             }
@@ -233,7 +232,7 @@
             }
           ],
           "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 0
+          "seq": 1.5
         }
       ],
       "name": "float",
@@ -250,7 +249,6 @@
           "add": [
             {
               "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
-              "expires": 9007199254740992,
               "id": "d1",
               "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
             }
@@ -280,7 +278,7 @@
             }
           ],
           "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 0
+          "seq": 9007199254740992
         }
       ],
       "name": "big integer",
@@ -482,81 +480,8 @@
     {
       "error": {
         "code": "policy",
-        "reason": "CanWithoutBotMark"
-      },
-      "events": [
-        {
-          "add": [
-            {
-              "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
-              "id": "d1",
-              "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
-            }
-          ],
-          "format": "coasys/1",
-          "kind": "human",
-          "master": "z6Mkpuq56j9kNo4YqZvGtWoxCzKZfbFK329q3zsYWQVjEqMq",
-          "next": "QmYGaczyoimbrQLjPtYTQYcQ4X6WvMuKQiWQ98jTuD3i6n",
-          "op": "incept",
-          "prev": null,
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "zqVps9BKyMJNaJpdGrKgQNy8jNqFE55nAgZYJX6prvxCnuqfvstwY11xB2A2puVaW3dQCVJbvA8CY3UXUM7498Fv",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            },
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z4p9rYrAi4wFuWPXbn2c3ujpvyk8EwEAu6baJHLzwac3k3JWvNfxSn89ELQPxBPzAPckfWj2YKHPzUe5qbnfbPi43",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#d1"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 0
-        },
-        {
-          "add": [
-            {
-              "can": [
-                "read"
-              ],
-              "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
-              "id": "d2",
-              "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
-            }
-          ],
-          "coSig": "z3coSig",
-          "format": "coasys/1",
-          "offer": "offer-1",
-          "op": "add",
-          "prev": "QmbuhcFbietSm6p3Q99nhBNodQnvyduqNLk68fEjCeKR71",
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z4EQCbmjaDWf9j3JFS9C81h6xPmus7LujeVCMrKS29ix52UtiDcTL7FxVBStoZSJMPoyKtcuaxPnyCLwvrB6z4maq",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 1
-        }
-      ],
-      "name": "can without bot mark",
-      "rule": "8"
-    },
-    {
-      "error": {
-        "code": "policy",
-        "reason": "ExpiresWithoutBotMark"
+        "format": "UnknownField",
+        "reason": "Format"
       },
       "events": [
         {
@@ -600,6 +525,7 @@
               "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
               "expires": 1800000000,
               "id": "d2",
+              "kind": "bot",
               "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
             }
           ],
@@ -622,53 +548,7 @@
           "seq": 1
         }
       ],
-      "name": "expires without bot mark",
-      "rule": "8"
-    },
-    {
-      "error": {
-        "code": "policy",
-        "reason": "ExpiresWithoutBotMark"
-      },
-      "events": [
-        {
-          "add": [
-            {
-              "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
-              "expires": 1800000000,
-              "id": "d1",
-              "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
-            }
-          ],
-          "format": "coasys/1",
-          "kind": "human",
-          "master": "z6Mkpuq56j9kNo4YqZvGtWoxCzKZfbFK329q3zsYWQVjEqMq",
-          "next": "QmYGaczyoimbrQLjPtYTQYcQ4X6WvMuKQiWQ98jTuD3i6n",
-          "op": "incept",
-          "prev": null,
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "zqVps9BKyMJNaJpdGrKgQNy8jNqFE55nAgZYJX6prvxCnuqfvstwY11xB2A2puVaW3dQCVJbvA8CY3UXUM7498Fv",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            },
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z4p9rYrAi4wFuWPXbn2c3ujpvyk8EwEAu6baJHLzwac3k3JWvNfxSn89ELQPxBPzAPckfWj2YKHPzUe5qbnfbPi43",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#d1"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 0
-        }
-      ],
-      "name": "expires without bot mark in incept",
+      "name": "a bot key carries no scope",
       "rule": "8"
     },
     {
@@ -1055,11 +935,7 @@
         {
           "add": [
             {
-              "can": [
-                "read"
-              ],
               "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
-              "expires": 10,
               "id": "d1",
               "kind": "bot",
               "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
@@ -1076,20 +952,20 @@
               "cryptosuite": "eddsa-jcs-2022",
               "domain": "coasys:kel",
               "proofPurpose": "assertionMethod",
-              "proofValue": "zcTXvuQKf3UGZv1jGCR84bTpsWXFPVQ5rC59touFChWuSjzjLfaVtPZTVU78bFEGcAbBwNAnivdf56xzmJo3LHtX",
+              "proofValue": "z3CHeo3EZi1WPys8DSv2r8mAMmwGocS1bMrZvKvCtnVoHUqBnYjvFpPxejjocPTrJDgrwMaGKVL542humJKY9hTrh",
               "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmUDbc6hg5TRBS68HEFTEPmPu2oDg6oeJmzx2bmvJLEjEY#m0"
+              "verificationMethod": "did:scid:coasys:1:QmPt87fPPjXGy6dp5KvF7Mn8JDumCW9UfBURCVq5J5yb5k#m0"
             },
             {
               "cryptosuite": "eddsa-jcs-2022",
               "domain": "coasys:kel",
               "proofPurpose": "assertionMethod",
-              "proofValue": "z5ymUC8FrEGaL3NggjFFS2zQ7EX5TaNajqpiLAHsbw3Y3cgP1EiBQLgMTARDNq7Qhr7Vfu27oGgyo8zJ12quqpEpq",
+              "proofValue": "zNZ1LYFnJaEndCVkmByPhqHHJmTYYU3metuvXpid4WYqfhVMjQ8kf5GD3J1d3XhmwMx2qgS4L6MByG9W3FQsJCg1",
               "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmUDbc6hg5TRBS68HEFTEPmPu2oDg6oeJmzx2bmvJLEjEY#d1"
+              "verificationMethod": "did:scid:coasys:1:QmPt87fPPjXGy6dp5KvF7Mn8JDumCW9UfBURCVq5J5yb5k#d1"
             }
           ],
-          "scid": "QmUDbc6hg5TRBS68HEFTEPmPu2oDg6oeJmzx2bmvJLEjEY",
+          "scid": "QmPt87fPPjXGy6dp5KvF7Mn8JDumCW9UfBURCVq5J5yb5k",
           "seq": 0
         }
       ],
@@ -1145,7 +1021,7 @@
               "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
             },
             {
-              "enc": "z6LSckrdiKrtfit19uPRwAK3WA7DLCaaUBrZGDLdTXkBSprp",
+              "enc": "z6LSckrdiKrtfit19uPRwAK3WA7DLCaaUBrZGDLdTXkBSppc",
               "id": "d3",
               "sign": "z6Mkmu4QQQajcBEcm7r2iumaUyNZ45t5tUuojTUUSzdX3kYr"
             }
@@ -1160,7 +1036,7 @@
               "cryptosuite": "eddsa-jcs-2022",
               "domain": "coasys:kel",
               "proofPurpose": "assertionMethod",
-              "proofValue": "z1fnhtz9hZtr83uh7CKkraaS4iWLJvBfWr7tU62A7mdBAeoMgF22y8qSKEEWhbSL3kV4fJKqQrLowXaY3MBBXx8k",
+              "proofValue": "z3JaUfLYva8kmpb5Bg3NHCLkCTQh9c7cfJfbe7KtYop7AjEa11EJU6yavuZe9GZWuJCVKfKnEwAk4NVefkM3FJD1M",
               "type": "DataIntegrityProof",
               "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
             }
@@ -1171,157 +1047,6 @@
       ],
       "name": "add with two keys",
       "rule": "4"
-    },
-    {
-      "error": {
-        "code": "policy",
-        "reason": "EmptyScope"
-      },
-      "events": [
-        {
-          "add": [
-            {
-              "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
-              "id": "d1",
-              "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
-            }
-          ],
-          "format": "coasys/1",
-          "kind": "human",
-          "master": "z6Mkpuq56j9kNo4YqZvGtWoxCzKZfbFK329q3zsYWQVjEqMq",
-          "next": "QmYGaczyoimbrQLjPtYTQYcQ4X6WvMuKQiWQ98jTuD3i6n",
-          "op": "incept",
-          "prev": null,
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "zqVps9BKyMJNaJpdGrKgQNy8jNqFE55nAgZYJX6prvxCnuqfvstwY11xB2A2puVaW3dQCVJbvA8CY3UXUM7498Fv",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            },
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z4p9rYrAi4wFuWPXbn2c3ujpvyk8EwEAu6baJHLzwac3k3JWvNfxSn89ELQPxBPzAPckfWj2YKHPzUe5qbnfbPi43",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#d1"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 0
-        },
-        {
-          "add": [
-            {
-              "can": [],
-              "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
-              "expires": 10,
-              "id": "d2",
-              "kind": "bot",
-              "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
-            }
-          ],
-          "coSig": "c",
-          "format": "coasys/1",
-          "offer": "o",
-          "op": "add",
-          "prev": "QmbuhcFbietSm6p3Q99nhBNodQnvyduqNLk68fEjCeKR71",
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z2BqZxUbQK8dpnymtpR7JYdJtLvbJSH1YPVL1ELwi9TdEzWTe964m6rGdJG6UfLMuvrppEeyYYZVrCUXVyWdjW6iZ",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 1
-        }
-      ],
-      "name": "bot with no action",
-      "rule": "8"
-    },
-    {
-      "error": {
-        "code": "policy",
-        "format": "UnknownAction",
-        "reason": "Format"
-      },
-      "events": [
-        {
-          "add": [
-            {
-              "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
-              "id": "d1",
-              "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
-            }
-          ],
-          "format": "coasys/1",
-          "kind": "human",
-          "master": "z6Mkpuq56j9kNo4YqZvGtWoxCzKZfbFK329q3zsYWQVjEqMq",
-          "next": "QmYGaczyoimbrQLjPtYTQYcQ4X6WvMuKQiWQ98jTuD3i6n",
-          "op": "incept",
-          "prev": null,
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "zqVps9BKyMJNaJpdGrKgQNy8jNqFE55nAgZYJX6prvxCnuqfvstwY11xB2A2puVaW3dQCVJbvA8CY3UXUM7498Fv",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            },
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z4p9rYrAi4wFuWPXbn2c3ujpvyk8EwEAu6baJHLzwac3k3JWvNfxSn89ELQPxBPzAPckfWj2YKHPzUe5qbnfbPi43",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#d1"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 0
-        },
-        {
-          "add": [
-            {
-              "can": [
-                "admin"
-              ],
-              "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
-              "expires": 10,
-              "id": "d2",
-              "kind": "bot",
-              "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
-            }
-          ],
-          "coSig": "c",
-          "format": "coasys/1",
-          "offer": "o",
-          "op": "add",
-          "prev": "QmbuhcFbietSm6p3Q99nhBNodQnvyduqNLk68fEjCeKR71",
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z2pFDckkN1d2JYYuB14VHCXrsnFN86J11zwNR7BhKiS97C4atkk7hbqRGzD46XBUJTqBW2x6Mn7XgYsizyP3DxhL2",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 1
-        }
-      ],
-      "name": "bot with an unknown action",
-      "rule": "8"
     },
     {
       "error": {
@@ -1369,7 +1094,7 @@
             {
               "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
               "id": "d2",
-              "sign": "z6LSixYycqAJJYxUrYWjYazT2LXmuN4Tekinjxuh1Yz13FzA"
+              "sign": "z6LSixYycqAJJYxUrYWjYazT2LXmuN4Tekinjxuh1Yz13Fwx"
             }
           ],
           "coSig": "c",
@@ -1382,7 +1107,7 @@
               "cryptosuite": "eddsa-jcs-2022",
               "domain": "coasys:kel",
               "proofPurpose": "assertionMethod",
-              "proofValue": "z3NY2hVBy8yieWmyYaGBakkzJAsbRjzGohNvrkYsSjSn59gycycXdxe3Kb7zirmUQeRwJAXVb3Enf9xpNvXw3goWB",
+              "proofValue": "z4LtH3iu2rX3EkokCrKWvs8SfUURB1Q6zDWJ2eaPfG3jw9iZx3fwUP61cHEq5KkX9rerVB3x3iiQtGi6vJXG37zW1",
               "type": "DataIntegrityProof",
               "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
             }
@@ -2350,269 +2075,6 @@
       ],
       "name": "unlink signed by another device",
       "rule": "16"
-    },
-    {
-      "error": {
-        "code": "policy",
-        "reason": "NotABot"
-      },
-      "events": [
-        {
-          "add": [
-            {
-              "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
-              "id": "d1",
-              "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
-            }
-          ],
-          "format": "coasys/1",
-          "kind": "human",
-          "master": "z6Mkpuq56j9kNo4YqZvGtWoxCzKZfbFK329q3zsYWQVjEqMq",
-          "next": "QmYGaczyoimbrQLjPtYTQYcQ4X6WvMuKQiWQ98jTuD3i6n",
-          "op": "incept",
-          "prev": null,
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "zqVps9BKyMJNaJpdGrKgQNy8jNqFE55nAgZYJX6prvxCnuqfvstwY11xB2A2puVaW3dQCVJbvA8CY3UXUM7498Fv",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            },
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z4p9rYrAi4wFuWPXbn2c3ujpvyk8EwEAu6baJHLzwac3k3JWvNfxSn89ELQPxBPzAPckfWj2YKHPzUe5qbnfbPi43",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#d1"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 0
-        },
-        {
-          "can": [
-            "read"
-          ],
-          "expires": 10,
-          "format": "coasys/1",
-          "key": "d1",
-          "op": "scope",
-          "prev": "QmbuhcFbietSm6p3Q99nhBNodQnvyduqNLk68fEjCeKR71",
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z4y1shbBSQAJveWv8VTAnWxmCqMCcwvDSYLbmFzRPRqQuGg5GvFGChUPwtyUL8sW6sjhVo5XGBvzjF3xzKWGFjNgm",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 1
-        }
-      ],
-      "name": "scope on a key without the bot mark",
-      "rule": "8"
-    },
-    {
-      "error": {
-        "code": "policy",
-        "reason": "EmptyScope"
-      },
-      "events": [
-        {
-          "add": [
-            {
-              "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
-              "id": "d1",
-              "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
-            }
-          ],
-          "format": "coasys/1",
-          "kind": "human",
-          "master": "z6Mkpuq56j9kNo4YqZvGtWoxCzKZfbFK329q3zsYWQVjEqMq",
-          "next": "QmYGaczyoimbrQLjPtYTQYcQ4X6WvMuKQiWQ98jTuD3i6n",
-          "op": "incept",
-          "prev": null,
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "zqVps9BKyMJNaJpdGrKgQNy8jNqFE55nAgZYJX6prvxCnuqfvstwY11xB2A2puVaW3dQCVJbvA8CY3UXUM7498Fv",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            },
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z4p9rYrAi4wFuWPXbn2c3ujpvyk8EwEAu6baJHLzwac3k3JWvNfxSn89ELQPxBPzAPckfWj2YKHPzUe5qbnfbPi43",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#d1"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 0
-        },
-        {
-          "add": [
-            {
-              "can": [
-                "read"
-              ],
-              "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
-              "expires": 10,
-              "id": "d2",
-              "kind": "bot",
-              "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
-            }
-          ],
-          "coSig": "z3coSig",
-          "format": "coasys/1",
-          "offer": "offer-1",
-          "op": "add",
-          "prev": "QmbuhcFbietSm6p3Q99nhBNodQnvyduqNLk68fEjCeKR71",
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "zhPx9mPT6ShCSAt8gLvCMkWPzjQccF4FEkzn2UcRvRNHXpHs7PJkf3ZX7Ho4dG1Za6CvYZqCwrje8Hi8QUXQP6ik",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 1
-        },
-        {
-          "can": [],
-          "expires": 20,
-          "format": "coasys/1",
-          "key": "d2",
-          "op": "scope",
-          "prev": "QmaaHoe9iAduGQCbMDMQCbmqadWomfU2fkta6wPp9hxXCa",
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z3p9FEffdmXbZFpvK8CUqCTDiYYsU8ufw9Fw7VGD4MavsHg24ry8Papz6D31qEZWoPvf7DRBYPN7hB5pMANkw3WRy",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 2
-        }
-      ],
-      "name": "scope with no action",
-      "rule": "8"
-    },
-    {
-      "error": {
-        "code": "policy",
-        "format": "UnknownAction",
-        "reason": "Format"
-      },
-      "events": [
-        {
-          "add": [
-            {
-              "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
-              "id": "d1",
-              "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
-            }
-          ],
-          "format": "coasys/1",
-          "kind": "human",
-          "master": "z6Mkpuq56j9kNo4YqZvGtWoxCzKZfbFK329q3zsYWQVjEqMq",
-          "next": "QmYGaczyoimbrQLjPtYTQYcQ4X6WvMuKQiWQ98jTuD3i6n",
-          "op": "incept",
-          "prev": null,
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "zqVps9BKyMJNaJpdGrKgQNy8jNqFE55nAgZYJX6prvxCnuqfvstwY11xB2A2puVaW3dQCVJbvA8CY3UXUM7498Fv",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            },
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z4p9rYrAi4wFuWPXbn2c3ujpvyk8EwEAu6baJHLzwac3k3JWvNfxSn89ELQPxBPzAPckfWj2YKHPzUe5qbnfbPi43",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#d1"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 0
-        },
-        {
-          "add": [
-            {
-              "can": [
-                "read"
-              ],
-              "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
-              "expires": 10,
-              "id": "d2",
-              "kind": "bot",
-              "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
-            }
-          ],
-          "coSig": "z3coSig",
-          "format": "coasys/1",
-          "offer": "offer-1",
-          "op": "add",
-          "prev": "QmbuhcFbietSm6p3Q99nhBNodQnvyduqNLk68fEjCeKR71",
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "zhPx9mPT6ShCSAt8gLvCMkWPzjQccF4FEkzn2UcRvRNHXpHs7PJkf3ZX7Ho4dG1Za6CvYZqCwrje8Hi8QUXQP6ik",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 1
-        },
-        {
-          "can": [
-            "read",
-            "admin"
-          ],
-          "expires": 20,
-          "format": "coasys/1",
-          "key": "d2",
-          "op": "scope",
-          "prev": "QmaaHoe9iAduGQCbMDMQCbmqadWomfU2fkta6wPp9hxXCa",
-          "proof": [
-            {
-              "cryptosuite": "eddsa-jcs-2022",
-              "domain": "coasys:kel",
-              "proofPurpose": "assertionMethod",
-              "proofValue": "z5syu1WfFVJU2eZYeqCBu8Lbap8GiTLGVAi14uRkwKp3EKgVj79PJmhVPSXCiLNCEF5trCkCEevcBFyK6VUtq8DCc",
-              "type": "DataIntegrityProof",
-              "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
-            }
-          ],
-          "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
-          "seq": 2
-        }
-      ],
-      "name": "scope with an unknown action",
-      "rule": "8"
     },
     {
       "error": {

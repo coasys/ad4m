@@ -513,7 +513,7 @@ async fn require_instance(
         Err(e) => Err(InstanceError::Failed {
             class_name: class_name.to_string(),
             step: WriteStep::ReadInstance,
-            error: deno_core::anyhow::anyhow!(e),
+            error: anyhow::anyhow!(e),
         }),
     }
 }
@@ -664,7 +664,7 @@ pub(crate) fn subject_class(class_name: &str) -> SubjectClassOption {
 
 /// The value inside a `literal:` URL, or the target unchanged when it is not one.
 pub(crate) fn resolve_literal_value(target: &str) -> String {
-    use ad4m_client::literal::Literal;
+    use ad4m_literal::Literal;
     if let Ok(literal) = Literal::from_url(target.to_string()) {
         match literal.get() {
             Ok(value) => value.to_string(),
@@ -678,7 +678,7 @@ pub(crate) fn resolve_literal_value(target: &str) -> String {
 /// Encode a string value as a `literal:string:` URL. Uses rust-client's `Literal` for proper
 /// URL encoding.
 pub(crate) fn encode_literal(value: &str) -> String {
-    use ad4m_client::literal::Literal;
+    use ad4m_literal::Literal;
     Literal::from_string(value.to_string())
         .to_url()
         .unwrap_or_else(|_| format!("literal:string:{}", value))
@@ -828,7 +828,7 @@ pub(crate) struct CascadeFailure {
     /// What the cascade was doing.
     pub step: CascadeStep,
     /// What failed.
-    pub error: deno_core::anyhow::Error,
+    pub error: anyhow::Error,
 }
 
 /// Remove every link that targets `uri`, in `batch_id` when given: what still points at a

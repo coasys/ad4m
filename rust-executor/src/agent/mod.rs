@@ -1,8 +1,8 @@
 use std::path;
 use std::sync::{Arc, Mutex};
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use serde::{Deserialize, Serialize};
 
 use crate::types::domain::Perspective;
@@ -233,6 +233,7 @@ fn did_document_without_secrets(did_document: &str) -> Option<String> {
 /// load-time private-key strip both go through it. It started as #1163's
 /// `try_save` write (0600, original mode kept, `sync_all`, rename) and adds the
 /// unique temp name, the cleanup on error and the directory sync.
+#[cfg(not(target_arch = "wasm32"))]
 fn write_json_atomically<T: Serialize>(path: &path::Path, value: &T) -> Result<(), AnyError> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -284,6 +285,28 @@ fn write_json_atomically<T: Serialize>(path: &path::Path, value: &T) -> Result<(
         );
     }
     Ok(())
+}
+
+/// The web executor's `write_json_atomically`: the file goes to `rt::fs`'s in-memory map in
+/// one step, so no reader sees half of it. No mode, no sync: nothing reaches a disk.
+#[cfg(target_arch = "wasm32")]
+fn write_json_atomically<T: Serialize>(path: &path::Path, value: &T) -> Result<(), AnyError> {
+    crate::rt::fs::write(path, serde_json::to_vec(value)?)?;
+    Ok(())
+}
+
+/// The agent profile file's bytes, from the filesystem the build writes it to: `std::fs` on
+/// native, `rt::fs`'s in-memory map on wasm32 (where `write_json_atomically` puts it).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_profile_file(path: &str) -> std::io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
+/// The web executor's [`read_profile_file`]: `rt::fs` keeps whole files in memory, so a read
+/// never sees a write cut short.
+#[cfg(target_arch = "wasm32")]
+fn read_profile_file(path: &str) -> std::io::Result<Vec<u8>> {
+    crate::rt::fs::read_to_string(path).map(String::into_bytes)
 }
 
 pub fn did_document_for_context(context: &AgentContext) -> Result<did_key::Document, AnyError> {
@@ -521,10 +544,6 @@ pub struct AgentService {
     /// rewrites it in the current one.
     #[serde(skip)]
     legacy_keystore: bool,
-    /// `agent.lock` locked the wallet in memory under a caller's passphrase: only that
-    /// passphrase unlocks it, not the keyring's.
-    #[serde(skip)]
-    locked_by_caller: bool,
 }
 
 lazy_static! {
@@ -624,7 +643,6 @@ impl AgentService {
             signing_key_id: None,
             passphrase: None,
             legacy_keystore: false,
-            locked_by_caller: false,
         });
 
         (*agent_instance).as_mut().unwrap().create_new_keys();
@@ -645,7 +663,6 @@ impl AgentService {
             signing_key_id: None,
             passphrase: None,
             legacy_keystore: false,
-            locked_by_caller: false,
         }
     }
 
@@ -680,7 +697,7 @@ impl AgentService {
     }
 
     pub fn is_initialized(&self) -> bool {
-        let is_initialized = path::Path::new(self.file.as_str()).exists();
+        let is_initialized = crate::rt::fs::exists(self.file.as_str()).unwrap_or(false);
         is_initialized
     }
 
@@ -872,9 +889,9 @@ impl AgentService {
     ) -> Result<(), AnyError> {
         let profile_path = self.user_profile_path(user_email)?;
         if let Some(user_profile_dir) = profile_path.parent() {
-            std::fs::create_dir_all(user_profile_dir)?;
+            crate::rt::fs::create_dir_all(user_profile_dir)?;
         }
-        std::fs::write(profile_path, serde_json::to_string(agent)?)?;
+        crate::rt::fs::write(profile_path, serde_json::to_string(agent)?)?;
         Ok(())
     }
 
@@ -938,7 +955,7 @@ impl AgentService {
             }
             // A hung publish must not stop the next agents or keep the publish lock: dropping
             // it at the deadline releases the lock.
-            match tokio::time::timeout(
+            match crate::rt::time::timeout(
                 MANAGED_PROFILE_PUBLISH_TIMEOUT,
                 publish(AgentContext::managed(did.clone())),
             )
@@ -1035,11 +1052,11 @@ impl AgentService {
     fn load_user_agent_profile(&self, user_email: &str) -> Result<Option<Agent>, AnyError> {
         let profile_path = self.user_profile_path(user_email)?;
 
-        if !profile_path.exists() {
+        if !crate::rt::fs::exists(&profile_path).unwrap_or(false) {
             return Ok(None);
         }
 
-        let profile_json = std::fs::read_to_string(profile_path)?;
+        let profile_json = crate::rt::fs::read_to_string(profile_path)?;
         let agent: Agent = serde_json::from_str(&profile_json)?;
         Ok(Some(agent))
     }
@@ -1167,59 +1184,7 @@ impl AgentService {
         Ok(())
     }
 
-    /// Unlocks the wallet. When the keyring gives the agent passphrase, the wallet opens with
-    /// it and `password` only undoes an `agent.lock` (it must be the passphrase that lock
-    /// used); a wallet already unlocked stays so. Otherwise `password` must open the wallet
-    /// file, and the keyring then holds it, so later starts unlock without it.
     pub fn unlock(&mut self, password: String) -> Result<(), AnyError> {
-        let keys = crate::at_rest::agent_passphrase::keys();
-        self.unlock_with_keys(password, keys.as_deref())
-    }
-
-    /// [`Self::unlock`] with the keyring `keys` (tests give their own).
-    pub fn unlock_with_keys(
-        &mut self,
-        password: String,
-        keys: Option<&crate::at_rest::DataKeys>,
-    ) -> Result<(), AnyError> {
-        use crate::at_rest::agent_passphrase;
-        if let Some(held) = agent_passphrase::from_keyring(keys) {
-            let backend = wallet_backend();
-            if backend.is_unlocked() {
-                return self.finish_unlock(held.to_string());
-            }
-            if self.locked_by_caller {
-                backend.unlock(&password)?;
-                return self.finish_unlock(held.to_string());
-            }
-            return self.open_wallet(held.to_string());
-        }
-        let was_unlocked = wallet_backend().is_unlocked();
-        self.open_wallet(password.clone())?;
-        // Held only once it opens the wallet file itself: a passphrase that only undoes an
-        // `agent.lock` in memory is not the agent's.
-        if !was_unlocked && !self.locked_by_caller && self.file_opens_with(&password) {
-            agent_passphrase::capture(keys, &password);
-        }
-        Ok(())
-    }
-
-    /// Whether `password` opens the keystore in the agent file.
-    fn file_opens_with(&self, password: &str) -> bool {
-        let Ok(text) = std::fs::read_to_string(&self.file) else {
-            return false;
-        };
-        let Ok(store) = serde_json::from_str::<AgentStore>(&text) else {
-            return false;
-        };
-        let scratch = crate::wallet::LocalWallet::new();
-        scratch.load(&store.keystore);
-        scratch.unlock(password).is_ok()
-    }
-
-    /// Opens the wallet with `password`, the passphrase of the agent file: the keystore in
-    /// memory, else (on a locked executor) the legacy backup.
-    fn open_wallet(&mut self, password: String) -> Result<(), AnyError> {
         let backend = wallet_backend();
         // An unlocked executor never falls back: the backup's keys would replace keys in
         // memory that the executor may not have saved yet.
@@ -1244,66 +1209,59 @@ impl AgentService {
         {
             result = Ok(());
         }
-        result?;
-        // Best effort: an executor on a read-only or full disk still unlocks, and its keystore
-        // stays in the legacy format until a later save succeeds. No rewrite without a
-        // backup of the legacy file, see `legacy_backup_file`.
-        if self.legacy_keystore {
-            // Synced before the rewrite: after a power loss the backup must hold the
-            // legacy file whenever the agent file holds the new one.
-            match std::fs::copy(&self.file, self.legacy_backup_file())
-                .and_then(|_| std::fs::File::open(self.legacy_backup_file())?.sync_all())
-                .map_err(AnyError::from)
-                .and_then(|_| self.try_save(&password))
-            {
-                Ok(()) => {
-                    self.legacy_keystore = false;
-                    log::info!("🔑 Rewrote the keystore in the current format.");
+        if result.is_ok() {
+            // Best effort: an executor on a read-only or full disk still unlocks, and its keystore
+            // stays in the legacy format until a later save succeeds. No rewrite without a
+            // backup of the legacy file, see `legacy_backup_file`.
+            if self.legacy_keystore {
+                // Synced before the rewrite: after a power loss the backup must hold the
+                // legacy file whenever the agent file holds the new one.
+                match std::fs::copy(&self.file, self.legacy_backup_file())
+                    .and_then(|_| std::fs::File::open(self.legacy_backup_file())?.sync_all())
+                    .map_err(AnyError::from)
+                    .and_then(|_| self.try_save(&password))
+                {
+                    Ok(()) => {
+                        self.legacy_keystore = false;
+                        log::info!("🔑 Rewrote the keystore in the current format.");
+                    }
+                    Err(e) => log::warn!(
+                        "🔑 Could not rewrite the keystore in the current format; it stays in the \
+                         legacy format until the next save: {}",
+                        e
+                    ),
                 }
-                Err(e) => log::warn!(
-                    "🔑 Could not rewrite the keystore in the current format; it stays in the \
-                     legacy format until the next save: {}",
-                    e
-                ),
+            }
+            // The unlocked keystore replaces the keys in memory: resolve names afresh.
+            forget_managed_key_names();
+            warn_users_without_an_agent_key();
+            self.passphrase = Some(password);
+            let key_count = backend.list_key_names().len();
+            log::debug!("🔑 Wallet unlocked. {} key(s) present.", key_count);
+
+            // Ensure the shared signing key exists (may have been created by
+            // another executor; create only if missing).
+            //
+            // Same TOCTOU note as `create_new_keys` above: safe because the
+            // Worker's key-creation endpoint is idempotent by name and
+            // racing executors converge on the same key.
+            let signing_name = crate::config::get_global_config().signing_key_name();
+            if signing_name != crate::wallet::KEY_NAME_MAIN && !backend.key_exists(&signing_name) {
+                backend.generate_keypair(&signing_name).map_err(|e| {
+                    anyhow!(
+                        "Failed to create signing key '{}' during unlock: {}",
+                        signing_name,
+                        e
+                    )
+                })?;
+                log::info!("Created shared signing key '{}'", signing_name);
             }
             // An unlink the executor left half done (a key still fenced, its secret still in
             // the wallet) is finished now that the wallet can sign and be saved. Runs on its
             // own task: it takes this service's lock itself.
             crate::identity::resume_pending_unlinks();
         }
-        self.finish_unlock(password)
-    }
-
-    /// What follows an open wallet: `passphrase` (the agent file's) kept for the saves, and
-    /// the shared signing key made if missing.
-    fn finish_unlock(&mut self, passphrase: String) -> Result<(), AnyError> {
-        let backend = wallet_backend();
-        // The unlocked keystore replaces the keys in memory: resolve names afresh.
-        forget_managed_key_names();
-        warn_users_without_an_agent_key();
-        self.passphrase = Some(passphrase);
-        self.locked_by_caller = false;
-        let key_count = backend.list_key_names().len();
-        log::debug!("🔑 Wallet unlocked. {} key(s) present.", key_count);
-
-        // Ensure the shared signing key exists (may have been created by
-        // another executor; create only if missing).
-        //
-        // Same TOCTOU note as `create_new_keys` above: safe because the
-        // Worker's key-creation endpoint is idempotent by name and
-        // racing executors converge on the same key.
-        let signing_name = crate::config::get_global_config().signing_key_name();
-        if signing_name != crate::wallet::KEY_NAME_MAIN && !backend.key_exists(&signing_name) {
-            backend.generate_keypair(&signing_name).map_err(|e| {
-                anyhow!(
-                    "Failed to create signing key '{}' during unlock: {}",
-                    signing_name,
-                    e
-                )
-            })?;
-            log::info!("Created shared signing key '{}'", signing_name);
-        }
-        Ok(())
+        result
     }
 
     pub fn lock(&mut self, password: String) {
@@ -1317,7 +1275,6 @@ impl AgentService {
 
         // Clear the stored passphrase after locking
         self.passphrase = None;
-        self.locked_by_caller = true;
     }
 
     pub fn save(&self, password: String) {
@@ -1382,7 +1339,8 @@ impl AgentService {
             return;
         }
 
-        let file = std::fs::read_to_string(self.file.as_str()).expect("Failed to read agent file");
+        let file =
+            crate::rt::fs::read_to_string(self.file.as_str()).expect("Failed to read agent file");
         let mut dump: AgentStore = serde_json::from_str(&file).unwrap();
         Self::strip_private_keys_from_stored_document(&self.file, &mut dump);
 
@@ -1413,7 +1371,8 @@ impl AgentService {
             backend.load(&dump.keystore);
         }
 
-        let profile_file_exists = std::path::Path::new(self.file_profile.as_str()).exists();
+        let profile_file_exists =
+            crate::rt::fs::exists(self.file_profile.as_str()).unwrap_or(false);
         // A profile file that is there but cannot be read (a permission or I/O error) may hold
         // a profile newer than the agent file's: it is left alone, and the agent file's profile
         // serves in memory. Only a file that reads but does not parse is rewritten below.
@@ -1421,7 +1380,7 @@ impl AgentService {
         let file_profile: Option<Agent> = profile_file_exists
             .then(|| {
                 // Bytes, not a string: a write cut inside a multi-byte character is not UTF-8.
-                let bytes = match std::fs::read(self.file_profile.as_str()) {
+                let bytes = match read_profile_file(self.file_profile.as_str()) {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         log::warn!("Could not read the agent profile file: {e}: using the agent file's profile");

@@ -217,9 +217,7 @@ pub fn verify_posted(request: &BoxedRequest, chain: &KelChain) -> Result<(), Req
         .keys
         .get(&request.by)
         .filter(|r| {
-            r.scopes.is_empty()
-                && state.key_valid_at(&r.id, req.kel_seq)
-                && state.key_valid_at(&r.id, head.seq)
+            !r.bot && state.key_valid_at(&r.id, req.kel_seq) && state.key_valid_at(&r.id, head.seq)
         })
         .ok_or_else(|| RequestError::Signer(request.by.clone()))?;
     let sig = decode_proof_value(&request.signed.sig).ok_or(RequestError::Signature)?;

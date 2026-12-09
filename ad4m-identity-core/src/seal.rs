@@ -28,7 +28,7 @@ const TAG_LEN: usize = 16;
 /// "does not open".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SealError {
-    /// The recipient is not an X25519 multikey.
+    /// The recipient is not an X25519 multikey ([`decode_x25519_multikey`]).
     Recipient,
     /// Not base64url, too short, or the AEAD refuses it (wrong key, wrong `info`, tampered).
     Open,
@@ -169,6 +169,15 @@ mod tests {
         assert_eq!(open(&secret, b"a\0b", "short"), Err(SealError::Open));
         assert_eq!(
             seal("z6Mknot", b"", b"", &mut Counter(0)),
+            Err(SealError::Recipient)
+        );
+        // The recipient's key with the top bit set: X25519 reads the same key, HPKE would not
+        // open a seal made to these bytes.
+        let mut bytes = decode_x25519_multikey(&to).unwrap();
+        bytes[31] |= 0x80;
+        let twin = crate::keys::encode_x25519_multikey(&bytes);
+        assert_eq!(
+            seal(&twin, b"", b"p", &mut Counter(0)),
             Err(SealError::Recipient)
         );
     }

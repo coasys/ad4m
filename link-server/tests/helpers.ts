@@ -4,19 +4,11 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as ed from "@noble/ed25519";
-import { gcm } from "@noble/ciphers/aes.js";
 import WebSocket from "ws";
 import { hashMessageForVerify, publicKeyToDid, signHex } from "../src/auth.js";
 import { generateRoomKey, roomKeyCommitment, sealToDid } from "./sealed-box.js";
 import { buildServer, type ServerOptions } from "../src/server.js";
-import {
-  canonicalLinkPayload,
-  isEncryptedLinkData,
-  linkHash as computeLinkHash,
-  sha256Hex,
-  type LinkData,
-  type LinkExpression,
-} from "../src/types.js";
+import { xorInto, type BatchCommit, type LogEntry } from "../src/types.js";
 
 
 /** Everything needed to act as an AD4M agent in tests: identity + signing key. */
@@ -40,47 +32,51 @@ export async function signChallenge(agent: TestAgent, challenge: string): Promis
   return signHex(agent.privateKey, hashed);
 }
 
-/** The room key the helpers encrypt links with, for tests that do not rotate their own. The server never sees it. */
-export const TEST_ROOM_KEY = generateRoomKey();
+/** The room's revision when `hashes` are its live links: their XOR. */
+export function revisionOf(hashes: string[]): string {
+  const revision = Buffer.alloc(32);
+  for (const hash of hashes) xorInto(revision, Buffer.from(hash, "hex"));
+  return revision.toString("hex");
+}
 
-/** A LinkExpression as an agent holds it, before encryption or after `openLink`. */
-export type PlainLink = LinkExpression & { data: LinkData };
+/** What a commit answers: no sequence for a commit that changed nothing. */
+export interface CommitReply {
+  sequence?: number;
+  revision?: string;
+  error?: string;
+}
+
+/** One `/sync` page: the log after `since`, and the room's head sequence. */
+export interface SyncReply {
+  entries: LogEntry[];
+  sequence: number;
+  next: number | null;
+}
+
+/** One `/render` page: the live entries in `(after, upto]`, and the revision at `upto`. */
+export interface RenderReply {
+  entries: LogEntry[];
+  upto: number;
+  revision: string;
+  next: number | null;
+}
+
+/** A random link hash: the server cannot tell it from a real one, as it never opens a batch. */
+export function randomLinkHash(): string {
+  return randomBytes(32).toString("hex");
+}
 
 /**
- * Builds a signed LinkExpression and encrypts it for the wire, as the server link language does
- * (`encryptLinkForWire`): the server receives only `{data: {ciphertext, nonce}, link_hash, key_version}`,
- * where `link_hash` is the SHA-256 of the canonical plaintext fields. Open it with `openLink`.
+ * A batch commit naming `added` and `removed`, with a batch of `bytes` random
+ * ciphertext bytes. The server never opens a batch, so its content does not
+ * matter here; the language's tests commit real ones.
  */
-export async function createSignedLink(
-  agent: TestAgent,
-  data: LinkData,
-  timestamp: string = new Date().toISOString(),
-  roomKey: Uint8Array = TEST_ROOM_KEY,
-  keyVersion = 1
-): Promise<LinkExpression> {
-  const unsigned: PlainLink = { author: agent.did, timestamp, data };
-  const payload = canonicalLinkPayload(unsigned);
-  const signature = await signHex(agent.privateKey, payload);
-  const signed: PlainLink = { ...unsigned, proof: { signature, key: `${agent.did}#primary` } };
-  const nonce = new Uint8Array(randomBytes(12));
-  const ciphertext = gcm(roomKey, nonce).encrypt(new TextEncoder().encode(JSON.stringify(signed)));
+export function makeBatchCommit(added: string[], removed: string[] = [], bytes = 64): BatchCommit {
   return {
-    data: { ciphertext: Buffer.from(ciphertext).toString("base64"), nonce: Buffer.from(nonce).toString("base64") },
-    link_hash: sha256Hex(payload),
-    key_version: keyVersion,
+    batch: { ciphertext: randomBytes(bytes).toString("base64"), nonce: randomBytes(12).toString("base64"), key_version: 1 },
+    added,
+    removed,
   };
-}
-
-/** Decrypts a wire link `createSignedLink` built back to the signed LinkExpression. */
-export function openLink(link: LinkExpression, roomKey: Uint8Array = TEST_ROOM_KEY): PlainLink {
-  if (!isEncryptedLinkData(link.data)) throw new Error("openLink: not an encrypted link");
-  const nonce = new Uint8Array(Buffer.from(link.data.nonce, "base64"));
-  const plaintext = gcm(roomKey, nonce).decrypt(new Uint8Array(Buffer.from(link.data.ciphertext, "base64")));
-  return JSON.parse(new TextDecoder().decode(plaintext)) as PlainLink;
-}
-
-export function linkHashOf(link: LinkExpression): string {
-  return computeLinkHash(link);
 }
 
 type Built = Awaited<ReturnType<typeof buildServer>>;

@@ -2,7 +2,7 @@
 //! put its key into the log.
 //!
 //! The holder opens an [`Offer`] (a commit of a 32-byte secret `s`, an expiry, an optional bound
-//! key or bot scope) and signs it with the current master key ([`sign_offer`], domain
+//! key) and signs it with the current master key ([`sign_offer`], domain
 //! `coasys:offer`). It hands the device an offer string that carries `s` ([`OfferString`]). The
 //! device makes a [`Claim`]: its signing key, its X25519 key, `s`, and a co-signature over
 //! [`ClaimBody`] (domain `coasys:claim`). Both sides show the [`match_code`]; the holder checks
@@ -18,9 +18,10 @@ use ad4m_hash_chain::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 use crate::domain::{signing_bytes, verify_signed, DomainError};
-use crate::event::{BotScope, Event, KeyLife, Op, BOT_ACTIONS};
+use crate::event::{Event, KeyLife, Op};
 use crate::keys::{is_ed25519_multikey, is_x25519_multikey};
 use crate::{KelChain, KeyId, KeyState};
 
@@ -94,9 +95,6 @@ pub struct Offer {
     /// A bound offer: only this signing key may claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<Multikey>,
-    /// A bot offer names the actions and expiry the holder will add.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot: Option<BotScope>,
 }
 
 /// The log position of the master key that signed an offer.
@@ -261,9 +259,16 @@ fn b58_exact(text: &str, len: usize, text_max: usize) -> Option<Vec<u8>> {
         .filter(|bytes| bytes.len() == len)
 }
 
-/// The secret `s` from its base58btc text, if it is 32 bytes.
-pub fn decode_secret(s: &str) -> Option<[u8; SECRET_LEN]> {
-    b58_exact(s, SECRET_LEN, SECRET_TEXT_MAX).and_then(|b| b.try_into().ok())
+/// The secret `s` from its base58btc text, if it is 32 bytes. Decoded straight into a buffer
+/// that is wiped when dropped: the same text form carries a master key in the inbox.
+pub fn decode_secret(s: &str) -> Option<Zeroizing<[u8; SECRET_LEN]>> {
+    if s.len() > SECRET_TEXT_MAX {
+        return None;
+    }
+    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+    // `onto` a slice refuses a longer value; a shorter one gives a smaller count.
+    let len = bs58::decode(s).onto(&mut secret[..]).ok()?;
+    (len == SECRET_LEN).then_some(secret)
 }
 
 /// The offer commit: `multihash_b58(sha256("coasys:offer" ‖ s))`.
@@ -304,17 +309,7 @@ pub fn claim_view(claim: &Claim, claimed_at: u64) -> ClaimView {
     }
 }
 
-fn check_bot_scope(scope: &BotScope) -> Result<(), LinkError> {
-    if scope.can.is_empty() || scope.can.iter().any(|a| !BOT_ACTIONS.contains(&a.as_str())) {
-        return Err(malformed("a bot scope names read, write or join"));
-    }
-    if scope.expires > ad4m_hash_chain::MAX_SAFE_INTEGER {
-        return Err(malformed("bot expires is not a safe integer"));
-    }
-    Ok(())
-}
-
-/// The shape of an offer: ids and keys well formed, `bot` set exactly for a bot offer.
+/// The shape of an offer: ids and keys well formed.
 pub fn check_offer_shape(offer: &Offer) -> Result<(), LinkError> {
     if b58_exact(&offer.offer_id, OFFER_ID_LEN, ID_TEXT_MAX).is_none() {
         return Err(malformed("offerId is 16 bytes of base58btc"));
@@ -330,12 +325,7 @@ pub fn check_offer_shape(offer: &Offer) -> Result<(), LinkError> {
             return Err(malformed("deviceKey is an Ed25519 multikey"));
         }
     }
-    match (offer.kind, &offer.bot) {
-        (OfferKind::Bot, Some(scope)) => check_bot_scope(scope),
-        (OfferKind::Bot, None) => Err(malformed("a bot offer carries its bot scope")),
-        (_, Some(_)) => Err(malformed("only a bot offer carries a bot scope")),
-        (_, None) => Ok(()),
-    }
+    Ok(())
 }
 
 /// Signs `offer` at the position `by` with the current master key.
@@ -530,23 +520,33 @@ pub fn check_secret(offer: &Offer, c: &Claim) -> bool {
     decode_secret(&c.s).is_some_and(|s| offer_commit(&s) == offer.commit)
 }
 
-/// The bytes the match code hashes: `JCS({scid, offerId, deviceKey, domain: "coasys:match"})`.
-pub fn match_input(scid: &str, offer_id: &str, device_key: &str) -> Vec<u8> {
-    let value = json!({
+/// The bytes the match code hashes: `JCS({scid, offerId, deviceKey, domain: "coasys:match"})`,
+/// with `r` added on the device-string path. On that path the sender of a ticket picks `scid`
+/// and `offerId` after it has seen the device key, so without a secret it could grind a code
+/// equal to the one the person's other device shows. `r` is the device string's secret, which
+/// the holder has from the QR code and the store never sees, so only a holder that scanned the
+/// code can compute the code. The offer-string path (the device scans the holder's offer, so the
+/// offer id is fixed first) passes `None`.
+pub fn match_input(scid: &str, offer_id: &str, device_key: &str, r: Option<&str>) -> Vec<u8> {
+    let mut value = json!({
         "scid": scid,
         "offerId": offer_id,
         "deviceKey": device_key,
         "domain": MATCH_LABEL,
     });
+    if let Some(r) = r {
+        value["r"] = json!(r);
+    }
     canonical_json(&value)
         .expect("an object of strings has a canonical form")
         .into_bytes()
 }
 
 /// The match code both devices show: the first 6 characters of base32 (RFC 4648, no padding) of
-/// `sha256(match_input)`, as two groups of three (`"R7K Q2M"`, 30 bits).
-pub fn match_code(scid: &str, offer_id: &str, device_key: &str) -> String {
-    let digest = sha256(&match_input(scid, offer_id, device_key));
+/// `sha256(match_input)`, as two groups of three (`"R7K Q2M"`, 30 bits). `r` is the device
+/// string's `r` on the device-string path ([`match_input`]).
+pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: Option<&str>) -> String {
+    let digest = sha256(&match_input(scid, offer_id, device_key, r));
     let code = base32(&digest[..4]);
     format!("{} {}", &code[0..3], &code[3..6])
 }
@@ -611,12 +611,11 @@ pub fn check_add(
     if key.sign != claim.device_key || key.enc != claim.enc_key || co_sig != &claim.co_sig {
         return Err(LinkError::Claim("the key is not the claimed key"));
     }
-    match (offer.offer.kind, &key.life) {
-        (OfferKind::Bot, KeyLife::Bot(scope)) if Some(scope) == offer.offer.bot.as_ref() => Ok(()),
-        (OfferKind::Bot, _) => Err(LinkError::Claim(
-            "a bot offer adds a bot key with the offer's scope",
-        )),
-        (_, KeyLife::Bot(_)) => Err(LinkError::Claim("only a bot offer adds a bot key")),
+    match (offer.offer.kind, key.life) {
+        (OfferKind::Bot, KeyLife::Standing) => Err(LinkError::Claim("a bot offer adds a bot key")),
+        (OfferKind::Device | OfferKind::Node, KeyLife::Bot) => {
+            Err(LinkError::Claim("only a bot offer adds a bot key"))
+        }
         _ => Ok(()),
     }
 }
@@ -783,14 +782,14 @@ mod tests {
 
     #[test]
     fn match_code_is_two_groups_of_three() {
-        let code = match_code("QmScid", "offer", "z6MkKey");
+        let code = match_code("QmScid", "offer", "z6MkKey", None);
         assert_eq!(code.len(), 7);
         assert_eq!(&code[3..4], " ");
         assert!(code
             .chars()
             .filter(|c| *c != ' ')
             .all(|c| BASE32.contains(&(c as u8))));
-        assert_ne!(code, match_code("QmScid", "offer", "z6MkOther"));
+        assert_ne!(code, match_code("QmScid", "offer", "z6MkOther", None));
     }
 
     #[test]

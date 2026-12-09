@@ -2,10 +2,8 @@
 //! function of the folded state at one seq. It reads no clock and does no I/O, so every
 //! resolver (executor, host, browser) derives the same document from the same log.
 //!
-//! The document is time-free. A bot scope's `expires` is a property of the bot's verification
-//! method (`coasys:bot`), never a filter: the document lists every key that
-//! [`KeyState::key_valid_at`] gives at the seq, and a verifier compares the expiry with its own
-//! trusted time.
+//! The document is time-free: it lists every key that [`KeyState::key_valid_at`] gives at the
+//! seq.
 //!
 //! The mapping:
 //!
@@ -13,7 +11,7 @@
 //!   a key that is not a bot's also has a `Multikey` method `#<keyId>-enc` (its X25519 key)
 //!   listed in `keyAgreement`, where messages to the person are sealed;
 //! - a standing key is listed in `authentication` and `assertionMethod`;
-//! - a bot key is listed only in `capabilityInvocation`, with the scope in force at the seq,
+//! - a bot key carries `coasys:bot: true` and is listed only in `capabilityInvocation`,
 //!   so a generic verifier never takes a bot's signature as the person's;
 //! - master keys are absent: they control the log, not the subject's statements;
 //! - a revoked, replaced or ended key is absent from the seq that ended it;
@@ -22,7 +20,6 @@
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
-use crate::event::BotScope;
 use crate::state::KeyRecord;
 use crate::{KelChain, KeyState};
 
@@ -66,8 +63,8 @@ pub struct VerificationMethod {
     pub type_: &'static str,
     pub controller: String,
     pub public_key_multibase: String,
-    /// `coasys:bot`: the bot scope in force at the document's seq.
-    pub bot: Option<BotScope>,
+    /// `coasys:bot`: the signing key of a bot.
+    pub bot: bool,
 }
 
 /// DID Core document metadata. `versionId` and `nextVersionId` are seqs, written as decimal
@@ -142,30 +139,28 @@ fn document_at(state: &KeyState, seq: u64, also_known_as: &[String]) -> DidDocum
     keys.sort_by_key(|r| (device_number(&r.id), r.id.clone()));
     for record in keys {
         let id = format!("#{}", record.id);
-        let bot = state.bot_scope_at(&record.id, seq).cloned();
-        let is_bot = !record.scopes.is_empty();
         doc.verification_method.push(VerificationMethod {
             id: id.clone(),
             type_: MULTIKEY,
             controller: did.clone(),
             public_key_multibase: record.sign.clone(),
-            bot,
+            bot: record.bot,
         });
-        if is_bot {
+        if record.bot {
             doc.capability_invocation.push(id);
         } else {
             doc.authentication.push(id.clone());
             doc.assertion_method.push(id);
         }
         // A bot has no inbox: `keyAgreement` names where to seal messages to the person.
-        if let Some(enc) = record.enc.as_ref().filter(|_| !is_bot) {
+        if let Some(enc) = record.enc.as_ref().filter(|_| !record.bot) {
             let enc_id = format!("#{}{ENC_SUFFIX}", record.id);
             doc.verification_method.push(VerificationMethod {
                 id: enc_id.clone(),
                 type_: MULTIKEY,
                 controller: did.clone(),
                 public_key_multibase: enc.clone(),
-                bot: None,
+                bot: false,
             });
             doc.key_agreement.push(enc_id);
         }
@@ -204,8 +199,8 @@ impl Serialize for VerificationMethod {
         map.serialize_entry("type", self.type_)?;
         map.serialize_entry("controller", &self.controller)?;
         map.serialize_entry("publicKeyMultibase", &self.public_key_multibase)?;
-        if let Some(bot) = &self.bot {
-            map.serialize_entry("coasys:bot", bot)?;
+        if self.bot {
+            map.serialize_entry("coasys:bot", &true)?;
         }
         map.end()
     }

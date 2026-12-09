@@ -22,8 +22,8 @@
 //! - "local" (default): [`LocalDb`]
 //! - "shared": [`SharedDb`]
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use serde_json::Value;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -33,9 +33,8 @@ use tokio::sync::OnceCell;
 
 use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
-    Ad4mDb, Ad4mDbResult, BotActivityRow, BotGrantRow, BotRow, ComputeLogEntry,
-    FlowReplicaStateRow, GrantRow, JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow,
-    OperatorSetBy, PaymentRequest,
+    Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, JoinAccept, JoinAdded,
+    JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, PaymentRequest,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -297,18 +296,6 @@ macro_rules! ad4m_db_methods {
             fn get_all_perspectives(&self) -> Ad4mDbResult<Vec<PerspectiveHandle>>;
             fn update_perspective(&self, perspective: &PerspectiveHandle) -> Ad4mDbResult<()>;
             fn remove_perspective(&self, uuid: &str) -> Ad4mDbResult<()>;
-            fn destroy_perspective_store(&self, uuid: &str) -> Ad4mDbResult<()>;
-            fn perspective_stores_without_handle(&self) -> Ad4mDbResult<Vec<String>>;
-            fn delete_person_rows(&self, did: &str) -> Ad4mDbResult<usize>;
-            fn reseal_store_values(
-                &self,
-                store: &crate::at_rest::keyring_file::StoreId
-            ) -> Ad4mDbResult<crate::db::sealed::ResealReport>;
-            fn count_store_values_not_under(
-                &self,
-                store: &crate::at_rest::keyring_file::StoreId,
-                version: ad4m_keyring::KeyVersion
-            ) -> Ad4mDbResult<usize>;
             fn add_owner_to_neighbourhood(
                 &self,
                 neighbourhood_url: &str,
@@ -403,8 +390,10 @@ macro_rules! ad4m_db_methods {
                 max_bytes: usize,
                 initial_count: Option<usize>
             ) -> Ad4mDbResult<(PerspectiveDiff, Vec<u64>)>;
+            fn pending_diff_ids(&self, perspective_uuid: &str, max_count: usize) -> Ad4mDbResult<Vec<u64>>;
             fn get_pending_diffs_among(&self, perspective_uuid: &str, ids: &[u64]) -> Ad4mDbResult<PerspectiveDiff>;
             fn clear_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
+            fn replace_pending_diff(&self, perspective_uuid: &str, id: u64, diff: &PerspectiveDiff) -> Ad4mDbResult<()>;
             fn park_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
             fn get_unsent_additions(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkExpression>>;
 
@@ -422,21 +411,12 @@ macro_rules! ad4m_db_methods {
             fn join(&self, offer_id: &str) -> Ad4mDbResult<Option<JoinRow>>;
             fn set_join_accept(&self, offer_id: &str, accept: JoinAccept) -> Ad4mDbResult<bool>;
             fn cancel_join(&self, offer_id: &str, agent_did: &str) -> Ad4mDbResult<JoinCancel>;
+            fn accepted_joins(&self) -> Ad4mDbResult<Vec<(String, String)>>;
             // The pending unlinks of local agents' device keys (`identity.unlinkSelf`)
             fn set_unlink_intent(&self, agent_did: &str, scid: &str, set_at: u64) -> Ad4mDbResult<()>;
             fn unlink_intent(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;
             fn unlink_intents(&self) -> Ad4mDbResult<Vec<(String, String)>>;
             fn clear_unlink_intent(&self, agent_did: &str) -> Ad4mDbResult<()>;
-
-            // Bots: the bot agents, their grants and their activity log (`db/bots.rs`)
-            fn add_bot(&self, bot: &BotRow) -> Ad4mDbResult<()>;
-            fn bot(&self, did: &str) -> Ad4mDbResult<Option<BotRow>>;
-            fn bots(&self) -> Ad4mDbResult<Vec<BotRow>>;
-            fn set_bot_grant(&self, did: &str, grant: &BotGrantRow, read_version: u64) -> Ad4mDbResult<bool>;
-            fn add_bot_activity(&self, entry: &BotActivityRow, keep: usize) -> Ad4mDbResult<i64>;
-            fn set_bot_activity_outcome(&self, id: i64, outcome: &str) -> Ad4mDbResult<bool>;
-            fn bot_activity(&self, did: &str, before: Option<i64>, limit: usize) -> Ad4mDbResult<Vec<BotActivityRow>>;
-            fn sweep_bot_activity(&self, cutoff: u64) -> Ad4mDbResult<usize>;
 
             // Re-key of the main agent: the rows that move to its new DID (`db/rekey.rs`)
             fn move_notification_owner(&self, old: &str, new: &str) -> Ad4mDbResult<usize>;
@@ -502,7 +482,7 @@ macro_rules! ad4m_db_methods {
             fn interrupt_running_ai_messages(
                 &self,
                 session_id: Option<&str>
-            ) -> Result<u64, rusqlite::Error>;
+            ) -> Result<(u64, Vec<AiSessionMessage>), rusqlite::Error>;
 
             // Expression cache
             fn _add_expression(&self, url: &str, expression: &Expression<Value>) -> Ad4mDbResult<()>;
@@ -788,6 +768,7 @@ impl DbBackend for LocalDb {
 /// method runs on the executor's SQLite database through `local`: the Worker holds only the
 /// records that executors share (users and perspective metadata, written and read through
 /// the key-value methods).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct SharedDb {
     base_url: String,
     token: String,
@@ -796,6 +777,7 @@ pub struct SharedDb {
     local: LocalDb,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const SHARED_DB_CACHE_TTL_SECS: u64 = 30;
 
 /// Cached single-row read from the platform DB.
@@ -813,11 +795,13 @@ const SHARED_DB_CACHE_TTL_SECS: u64 = 30;
 /// or add a shared invalidation channel (Worker-side write notifications).
 /// Do not simply raise the TTL; stale-read bugs of the form "data doesn't
 /// update until the user reconnects" are the failure mode.
+#[cfg(not(target_arch = "wasm32"))]
 struct CachedRow {
     data: Value,
-    fetched_at: std::time::Instant,
+    fetched_at: crate::rt::time::Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SharedDb {
     pub fn new(base_url: String, token: String) -> Self {
         SharedDb {
@@ -841,6 +825,7 @@ impl SharedDb {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DbBackend for SharedDb {
     ad4m_db_methods!(run_on_local_db);
 
@@ -922,7 +907,7 @@ impl DbBackend for SharedDb {
                 key,
                 CachedRow {
                     data: data.clone(),
-                    fetched_at: std::time::Instant::now(),
+                    fetched_at: crate::rt::time::Instant::now(),
                 },
             );
         }

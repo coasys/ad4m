@@ -71,10 +71,10 @@ Promise (backed by `#[op2(async)]` ops or by `fetch`).
 | `emitTelepresenceSignal(payload, recipientDid?)` | SYNC | `LANGUAGE_CONTROLLER.telepresenceSignalReceived` |
 | `emitSignal(data)` | SYNC | `LANGUAGE_CONTROLLER.ad4mSignalEmitted` |
 | **Language controller — KV storage** | | |
-| `storageGet(key)` | SYNC | `host.js` in-isolate Map; persists through the File I/O extension |
-| `storagePut(key, value)` | SYNC | same |
-| `storageDelete(key)` | SYNC | same |
-| `storageListKeys(prefix?)` | SYNC | same |
+| `storageGet(key)` | SYNC | `LANGUAGE_CONTROLLER.storageGet` |
+| `storagePut(key, value)` | SYNC | `LANGUAGE_CONTROLLER.storagePut` |
+| `storageDelete(key)` | SYNC | `LANGUAGE_CONTROLLER.storageDelete` |
+| `storageListKeys(prefix?)` | SYNC | `LANGUAGE_CONTROLLER.storageListKeys` (`prefix` defaults to `""`) |
 | **Utils / hash** | | |
 | `hash(data)` | SYNC | `UTILS.hash` |
 | **HTTP fetch** | | |
@@ -171,6 +171,19 @@ installed before any language is loaded.
 | `languageAddress()` | SYNC | `() => string` | Returns the content-addressed hash that identifies this language. |
 | `languageSettings()` | SYNC | `() => string` | Returns a JSON string of language-specific settings, or empty string. |
 
+#### Key-value storage (Spec section 7.4)
+
+| Method | Mode | Signature | Description |
+|--------|------|-----------|-------------|
+| `storageGet(key)` | SYNC | `(string) => string \| null` | The value stored under `key`, or `null`. |
+| `storagePut(key, value)` | SYNC | `(string, string) => void` | Stores `value` under `key`, durably before it returns. Throws if the write fails. |
+| `storageDelete(key)` | SYNC | `(string) => void` | Removes `key`; no error when it is absent. Throws if the write fails. |
+| `storageListKeys(prefix)` | SYNC | `(string) => string[]` | Every key that starts with `prefix`, in key order. |
+
+The store belongs to the language the runtime runs: no other language
+sees its keys. Each method throws on a key, value or prefix that is not
+well-formed UTF-16. See "Storage KV" below.
+
 #### Event dispatch (Spec section 7.5)
 
 | Method | Mode | Signature | Description |
@@ -188,15 +201,13 @@ installed before any language is loaded.
 
 ### Notes
 
-- The methods above are **all pure data passing** — no I/O. Any
-  filesystem-like operations belong to the optional Storage File I/O
+- Apart from the key-value storage methods, the methods above are
+  **pure data passing** — no I/O. Filesystem-like operations at
+  paths the language chooses belong to the optional Storage File I/O
   extension (see below), not the core contract.
-- The KV store (`storageGet` / `storagePut` / etc. on `ad4m:host`) is
-  core. In the reference implementation it *reuses* the File I/O
-  extension methods for persistence when available, but degrades
-  gracefully to in-memory-only if the extension is not installed —
-  so a runtime can ship a working (non-persistent) KV with no
-  filesystem at all.
+- The KV store is core and does not depend on the File I/O
+  extension: a runtime with no file system still provides it (in a
+  browser, on its own storage).
 
 ## `globalThis.UTILS`
 
@@ -211,7 +222,7 @@ Expression addresses.
 
 | Method | Mode | Signature | Description |
 |--------|------|-----------|-------------|
-| `hash(data)` | SYNC | `(string) => string` | Canonical AD4M content-address hash. Computes **SHA-256 multihash → CIDv1 with codec `0x00` → base58btc multibase** (which starts with `z`), then prefixes the result with `"Qm"`, so addresses start with `Qmz`. The comment in `utils_extension.rs` says DAG-Protobuf, but DAG-Protobuf is codec `0x70`; the code uses `0x00`. Runtimes MUST implement this identically — two runtimes must produce the same address for the same content, or Expression URLs become non-portable. |
+| `hash(data)` | SYNC | `(string) => string` | Canonical AD4M content-address hash. Computes **SHA-256 multihash → CIDv1 with the raw codec `0x55` → base32-lower multibase**, so addresses start with `bafk`. Runtimes MUST implement this identically — two runtimes must produce the same address for the same content, or Expression URLs become non-portable. |
 
 Legacy log helpers (`consoleLog`, `consoleDebug`, `consoleError`,
 `consoleWarn`) also live on `UTILS` in the reference implementation
@@ -226,8 +237,12 @@ but are not part of the public contract; new Languages should use
 - `hash()` is SYNC, so a browser runtime needs a synchronous SHA-256 —
   a JS/Wasm implementation plus a CIDv1 encoder; Web Crypto's `digest`
   returns a Promise and cannot back it. Node.js runtimes use `crypto` +
-  `multiformats`. The output format (base58btc CIDv1 Qm-prefixed) is
+  `multiformats`. The output format (base32-lower CIDv1 `bafk…`) is
   the contract, not the library.
+- Addresses computed before the CIDv1 switch are
+  **`ad4m-legacy-hash-v0`**: `"Qm"` + base58btc multibase of a CIDv1
+  with codec `0x00` over the same SHA-256 multihash (they start `Qmz`).
+  Verification keeps accepting them; new addresses come from `hash()`.
 
 # Core functions implemented inside `ad4m:host`
 
@@ -270,28 +285,38 @@ see the central-backends table in the web-executor notes.
 ## Storage KV — `storageGet` / `storagePut` / `storageDelete` / `storageListKeys` — SYNC
 
 Per-language key/value storage, always available (spec §7.4). `host.js`
-keeps it in an in-isolate `Map` (`host.js:409-530`):
+passes each call to the `LANGUAGE_CONTROLLER` storage methods the
+runtime installs. The contract:
 
-- Every key is namespaced `languageAddress() + "::" + key`, so two
-  languages cannot see each other's values. `storageListKeys` strips
-  the namespace before returning.
-- Persistence is best-effort: the first storage call loads
-  `<languageStorageDirectory>/ad4m-language-kv.json` through the File
-  I/O extension, and a put/delete schedules one full-file rewrite at
-  the end of the turn. If the extension is absent the KV silently runs
-  in-memory-only — that is normal, not an error (`host.js:435-439`). A
-  missing file is likewise normal. It logs a warning only when a load
-  fails for another reason (`:450-459`) or when a flush fails
-  (`:476-484`).
+- The store belongs to one language. Two languages never see each
+  other's keys, so keys carry no language prefix.
+- A put or delete is durable when it returns: a restart of the
+  runtime finds it. A write that fails throws to the language; there
+  is no in-memory fallback.
+- Reads go per key: the host does not load the whole store into the
+  isolate.
 - `storageGet` returns `null` (not `undefined`) for a missing key.
+- `storageListKeys(prefix)` returns every key with the prefix, in key
+  order, in one array (no paging).
+- Keys, values and prefixes are well-formed UTF-16. A string with a lone
+  surrogate throws a `TypeError` and changes nothing: converted to
+  UTF-8 it would become U+FFFD, and two different strings would be one.
+
+The Deno executor keeps each language's store in one SQLite file,
+`<languageStorageDirectory>/language-kv.sqlite`
+(`rust-executor/src/js_core/language_kv.rs`), behind four ops. One file
+per language, not one table with a language column: the language's
+folder is its scope, removing the language removes its data, and a
+bulk write in one language never waits on another. Every put and
+delete is its own transaction in WAL mode with `synchronous = NORMAL`:
+it survives a crash of the process; a power loss can lose the last
+writes but never corrupts the file.
 
 A browser host that wants a persistent KV has to work within the SYNC
-contract: IndexedDB is asynchronous and cannot back the SYNC File I/O
-methods directly. The options are a preloaded in-memory file cache
-filled during startup, with an explicit durability policy for when
-cached writes are flushed back, or — inside a Worker — prepared OPFS
-synchronous access handles for the served paths. With no extension at
-all the KV still works for the isolate's lifetime.
+contract: IndexedDB is asynchronous and cannot back SYNC methods
+directly. The options are a store preloaded into memory during startup
+with a stated durability policy, or — inside a Worker — SQLite on OPFS
+synchronous access handles.
 
 # Optional extensions
 
@@ -359,7 +384,6 @@ the two methods once, alongside the core `LANGUAGE_CONTROLLER` setup.
 This extension exists for languages that need storage semantics the
 KV API can't express:
 - Custom storage layouts (one file per expression, nested dirs, …)
-- Large blobs where the KV's full-rewrite-on-put model is a problem
 - Shared paths outside the per-language storage scope (e.g. test
   fixtures storing language bundles in a directory that must survive
   across agents)
@@ -371,8 +395,8 @@ languages that explicitly opt into filesystem-like semantics.
 
 | Method | Mode | Signature | Description |
 |--------|------|-----------|-------------|
-| `readStorageFile(path)` | SYNC | `(string) => string` | Reads a file/blob at `path` as a UTF-8 string. Throws if not found (error message should contain "NotFound" or "No such file" for the KV layer to handle gracefully). |
-| `writeStorageFile(path, content)` | SYNC | `(string, string) => void` | Writes a file/blob at `path` with the given UTF-8 content. Creating parent directories as needed is a host recommendation; the Deno reference calls `Deno.writeTextFileSync` directly (`language_bootstrap.js:75-77`) and does not create them. |
+| `readStorageFile(path)` | SYNC | `(string) => string` | Reads a file/blob at `path` as a UTF-8 string. Throws if not found (the error message should contain "NotFound" or "No such file", so a language can tell a missing file from a failed read). |
+| `writeStorageFile(path, content)` | SYNC | `(string, string) => void` | Replaces the file/blob at `path` with the given UTF-8 content, atomically: a reader sees the old content or the new, never part of it. Throws if the write fails. Creating parent directories as needed is a host recommendation; the Deno reference does not create them (`language_bootstrap.js`). |
 
 ### `ad4m:host` exports (call-side)
 
@@ -382,48 +406,12 @@ languages that explicitly opt into filesystem-like semantics.
 Both throw `"[ad4m:host] Storage File I/O extension is not installed …"`
 on runtimes that don't install the methods.
 
-### The Deno executor's storage contract
-
-The Deno executor implements both methods with its own storage calls,
-not with Deno's file API, and seals what a language keeps:
-
-- **Where.** A relative path is inside the language's storage folder
-  (`languageStorageDirectory()`); an absolute path inside that folder is
-  the same file. Sub-folders are made as needed. A path with `..`, the
-  folder itself, and the executor's own files at the top of the folder
-  (`bundle.js`, `meta.json`, `settings.json`) are refused.
-- **Sealed.** Once the executor's storage is unlocked, every file a
-  language writes in its folder is stored encrypted under a key the
-  executor holds: the key of the neighbourhood's perspective for the
-  neighbourhood's link language, the executor's own key for every other
-  language. The file on disk starts with `AD4MSEAL`; its content is
-  XChaCha20-Poly1305 ciphertext bound to the language's address, the
-  file's path inside the folder and the key's store. A file copied into
-  another language's folder, or renamed, does not open. A language reads
-  and writes plain strings; the sealing is invisible to it.
-- **Atomic.** A write replaces the whole file at once: a reader sees the
-  old content or the new, never part of either.
-- **Missing files.** Reading a file that does not exist throws an error
-  whose message starts `NotFound: No such file`.
-- **No direct file access.** A non-system language's isolate has no
-  filesystem permission: `Deno.readTextFileSync`,
-  `Deno.writeTextFileSync` and every other file API fail with a
-  permission error, its own storage folder included. Use
-  `readStorageFile` / `writeStorageFile` or the KV store.
-- **System languages** (the bootstrap set) may also name absolute paths
-  under the executor's working directory. Those files are written in the
-  clear (the executor logs a warning once per language), and these
-  languages keep Deno read/write permission on their storage folder and
-  the working directory.
-- **From older executors.** Plaintext files already in a storage folder
-  are sealed in place when the executor starts. Until every one is
-  sealed, a plaintext file a language reads is accepted and sealed on
-  the spot; after that, a plaintext file in a storage folder is refused.
-- **Deleting a neighbourhood** destroys its perspective's key, and with
-  it the link language's sealed files.
-
 ### Notes
 
+- Deno executor: `Deno.readTextFileSync`, and for a write
+  `Deno.writeTextFileSync` to a temporary file beside `path` then
+  `Deno.renameSync` over it (sandboxed by Deno's filesystem permission
+  allow-list).
 - These methods are SYNC, so browser storage APIs that return Promises
   cannot back them directly. IndexedDB is asynchronous; an HTTP wrapper
   would hand `JSON.parse` a Promise on load, and its unawaited writes
@@ -434,10 +422,8 @@ not with Deno's file API, and seals what a language keeps:
 - The paths passed in must be reachable by the runtime's permission
   model. Languages that pick a path outside the language's allowed
   scope will get a permission error, not a contract violation.
-- The KV store (`storageGet` / `storagePut` / etc.) is deliberately
-  decoupled from this extension: it *uses* the same methods when
-  available, but falls back to an in-memory-only mode when they are
-  not, so a runtime can ship a functional KV without implementing
+- The KV store (`storageGet` / `storagePut` / etc.) does not use this
+  extension, so a runtime can ship a durable KV without implementing
   File I/O at all.
 
 ## Globals outside the contract
@@ -485,8 +471,9 @@ The host must register the `ad4m:host` module so that
 
 ## Initialization order
 
-1. Host installs `globalThis.AGENT`, `globalThis.LANGUAGE_CONTROLLER`,
-   and `globalThis.UTILS` with the core methods. If the host supports
+1. Host installs `globalThis.AGENT`, `globalThis.LANGUAGE_CONTROLLER`
+   (with the key-value storage methods), and `globalThis.UTILS` with
+   the core methods. If the host supports
    the File I/O extension, it also attaches `readStorageFile` /
    `writeStorageFile` to `LANGUAGE_CONTROLLER` at this step.
 2. Host registers the `ad4m:host` module.
@@ -511,16 +498,26 @@ globalThis.AGENT = {
 };
 
 // 2. Install LANGUAGE_CONTROLLER (core methods)
+const kvPrefix = "ad4m-kv:" + langAddr + ":";
 globalThis.LANGUAGE_CONTROLLER = {
     languageStorageDirectory: () => "/lang-storage/" + langAddr,
     languageAddress: () => langAddr,
     languageSettings: () => settingsJson,
 
-    // OPTIONAL: File I/O extension. This sketch is tab-only —
-    // localStorage does not exist inside Workers (a Worker needs a
-    // preloaded cache or OPFS sync handles instead). Omit these
-    // entirely if this runtime doesn't support raw file I/O — the KV
-    // will work in-memory-only and languages importing
+    // Key-value storage (core). This sketch is tab-only — localStorage
+    // does not exist inside Workers (a Worker needs a preloaded store
+    // or OPFS sync handles instead). The prefix scopes it to one
+    // language; localStorage.setItem throws when it fails, as a put must.
+    storageGet: (key) => localStorage.getItem(kvPrefix + key),
+    storagePut: (key, value) => localStorage.setItem(kvPrefix + key, value),
+    storageDelete: (key) => localStorage.removeItem(kvPrefix + key),
+    storageListKeys: (prefix) => Object.keys(localStorage)
+        .filter((k) => k.startsWith(kvPrefix + prefix))
+        .map((k) => k.slice(kvPrefix.length))
+        .sort(),
+
+    // OPTIONAL: File I/O extension. Omit these entirely if this
+    // runtime doesn't support raw file I/O — languages importing
     // readStorageFile will throw a clear error on call.
     readStorageFile: (path) => {
         const data = localStorage.getItem("ad4m-storage:" + path);
@@ -540,11 +537,11 @@ globalThis.LANGUAGE_CONTROLLER = {
 };
 
 // 3. Install UTILS (canonical content-address hash)
-//    Output must be the AD4M-canonical format: SHA-256 -> CIDv1 -> base58btc,
-//    prefixed with "Qm". hash() is SYNC, so this needs a synchronous
-//    SHA-256 (JS or Wasm) — Web Crypto's digest is async.
+//    Output must be the AD4M-canonical format: SHA-256 -> CIDv1 (raw codec)
+//    -> base32-lower multibase ("bafk..."). hash() is SYNC, so this needs a
+//    synchronous SHA-256 (JS or Wasm) — Web Crypto's digest is async.
 globalThis.UTILS = {
-    hash: (data) => canonicalAd4mHash(data),  // SHA-256 -> CIDv1 -> "Qm..."
+    hash: (data) => canonicalAd4mHash(data),  // SHA-256 -> CIDv1 -> "bafk..."
 };
 
 // 4. Register the ad4m:host module (bundler alias, custom module

@@ -198,15 +198,16 @@ not support an extension refuses to load a Language targeting its world.
 The core KV (`storageGet` / `storagePut` / `storageDelete` /
 `storageListKeys`) is the portable way to persist per-Language data:
 
-- It never throws — on runtimes without a persistent backend it
-  degrades to in-memory-only within an isolate.
-- It is namespace-scoped by `languageAddress()` automatically: two
-  Language instances cannot read each other's keys.
-- It works unchanged on Deno, in a browser with IndexedDB, behind an
-  HTTP API to a remote store, etc.
+- Each Language has its own store: two Languages cannot read each
+  other's keys.
+- A put or delete that returns is durable across restarts; one that
+  fails throws. Reads go per key, so a large store costs no isolate
+  memory. The Deno executor keeps it in one SQLite file per Language.
+- It works unchanged on Deno, in a browser, behind an HTTP API to a
+  remote store, etc.
 
 The File I/O extension is for the cases the KV genuinely cannot
-express: custom storage layouts, very large blobs, or shared paths
+express: custom storage layouts or shared paths
 outside per-Language scope (the two test-fixture persistence
 Languages use it, because they need to share a path across agents).
 Every other Language should use the KV.
@@ -657,15 +658,12 @@ template update when the migration lands on `main`.
 
 Languages run in per-instance Deno isolates, mutually sandboxed.
 
-**Filesystem.** A Language has no direct filesystem access: Deno's
-file APIs fail with a permission error. It keeps data through the KV
-store (`storageGet` / `storagePut`) or `readStorageFile` /
-`writeStorageFile`, which reach only its own storage directory
-(typically `{app_data}/ad4m/languages/{hash}/`) and which the executor
-stores encrypted under its keys. System Languages (the bootstrap set)
-additionally get read/write access to their storage directory and the
-executor's working directory, so they can read bundle paths passed in
-via `languagePublish`. Everything else is off-limits.
+**Filesystem.** Each isolate has a permission allow-list scoped to its
+own storage directory (typically `{app_data}/ad4m/languages/{hash}/`).
+System Languages (the bootstrap set) additionally get read/write
+access to the executor's working directory so they can read bundle
+paths passed in via `languagePublish`. Everything outside those paths
+is off-limits and fails with a permission error.
 
 **Network.** Languages can call `httpFetch` and reach Holochain; this
 is necessary because most Languages are network protocols. A future

@@ -1,6 +1,8 @@
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
+use crate::identity::resolver::ImportSigners;
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
 use crate::languages::literal::RFC3986_COMPONENT_ENCODE;
+use crate::rt::time::Instant;
 use crate::types::LinkStatus;
 use crate::types::{
     DecoratedExpressionProof, DecoratedLinkExpression, ExpressionProof, Link, LinkExpression,
@@ -9,13 +11,16 @@ use anyhow::{anyhow, Error};
 use chrono::DateTime as ChronoDateTime;
 use oxigraph::model::*;
 use oxigraph::sparql::{QueryResults, SparqlEvaluator};
+#[cfg(not(target_arch = "wasm32"))]
 use oxigraph::store::{Store, StoreOptions, Transaction};
+#[cfg(target_arch = "wasm32")]
+use oxigraph::store::{Store, Transaction};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `StopInfo::kind`: how the evaluation carrying the stop ended, for the error
 /// it reports. `0` while it may still run; written once, first writer wins.
@@ -132,7 +137,7 @@ impl EvalStop {
         }
         let until_stopped = async {
             loop {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                crate::rt::time::sleep(Duration::from_millis(25)).await;
                 if let Some(err) = self.stopped_err(what) {
                     return err;
                 }
@@ -224,10 +229,12 @@ impl Drop for EvalGate {
 
 /// Fires an eval's stop on its deadline or on the bridged request cancel.
 /// One short thread per gate; it ends the moment the gate drops (`done`).
+#[cfg(not(target_arch = "wasm32"))]
 struct Watchdog {
     done: std::sync::mpsc::SyncSender<()>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Watchdog {
     fn arm(
         stop: EvalStop,
@@ -271,11 +278,19 @@ impl Watchdog {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Watchdog {
     fn drop(&mut self) {
         let _ = self.done.send(());
     }
 }
+
+// The web executor has no threads: its watchdog is a task on the JS event loop.
+#[cfg(target_arch = "wasm32")]
+#[path = "../web/eval_watchdog.rs"]
+mod eval_watchdog;
+#[cfg(target_arch = "wasm32")]
+use eval_watchdog::Watchdog;
 
 /// The deadline one request-driven evaluation runs under, from the executor
 /// config (`query_deadline_secs`, default 30s). 0 would fail every query, so
@@ -350,8 +365,7 @@ pub(crate) fn one_line(text: &str) -> String {
 /// not: `RUST_LOG=query_timing=debug`, or `log_config: {"query_timing": "debug"}`. The text is
 /// formatted only when the log is on. Every SPARQL evaluation of the store goes through it.
 fn timed<T>(text: &str, run: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-    let started =
-        log::log_enabled!(target: "query_timing", log::Level::Debug).then(std::time::Instant::now);
+    let started = log::log_enabled!(target: "query_timing", log::Level::Debug).then(Instant::now);
     let result = run();
     if let Some(started) = started {
         crate::call_diag::emit(
@@ -421,20 +435,6 @@ const ONT_PERSON: &str = "ad4m://ontology/person";
 /// `"true"` when a valid link's signer is a bot key of [`ONT_PERSON`]'s log (the person is
 /// the bot's owner); absent otherwise. This executor's index only, like the person.
 const ONT_BY_BOT: &str = "ad4m://ontology/byBot";
-/// The version of the rules a row's judgement (verdict, person, byBot) was computed with:
-/// [`JUDGEMENT_VERSION`]. A row without one, or with a lower one, was judged by earlier
-/// rules — links a bot key signed before the bot mark and the scope check — and the
-/// periodic re-check judges it again.
-const ONT_JUDGEMENT_VERSION: &str = "ad4m://ontology/judgementVersion";
-/// The judgement rules now in force: `1` is the first versioned judgement. A store written
-/// before it has rows with no version at all.
-pub(crate) const JUDGEMENT_VERSION: u64 = 1;
-/// Whether a stored judgement is older than the rules now in force (the version annotation
-/// missing or lower): it is judged again, and until then a read presents its signer
-/// unclassified.
-pub(crate) fn judgement_stale(version: &str, signature: &str) -> bool {
-    !signature.is_empty() && version.parse::<u64>().unwrap_or(0) < JUDGEMENT_VERSION
-}
 /// When this executor first received a signed statement (unix ms), on its receipt node in
 /// [`RECEIPTS_GRAPH`]. Set once, never changed, never removed. The judge reads it against a
 /// revoke's `since`. This executor's index only; the link never carries it.
@@ -715,10 +715,6 @@ fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
 
 /// A stored link's decorated parts: the proof (with `valid` from the verdict), the verdict, the
 /// person (kept only for a valid link) and the bot mark (kept only with the person).
-/// A signed link judged before the current rules ([`judgement_stale`]) may carry a person
-/// without the bot mark the rules now give its signer: a read presents it unclassified — no
-/// person, no byBot — until the re-check rejudges it. An unsigned or legacy row keeps what
-/// it stored.
 fn decode_proof(
     key: String,
     signature: String,
@@ -727,7 +723,6 @@ fn decode_proof(
     proof_valid: &str,
     person: &str,
     by_bot: &str,
-    judgement_version: &str,
 ) -> (
     DecoratedExpressionProof,
     LinkVerdict,
@@ -736,8 +731,7 @@ fn decode_proof(
 ) {
     let verdict = decode_verdict(verdict, proof_valid);
     let valid = verdict.counts();
-    let stale = judgement_stale(judgement_version, &signature);
-    let person = (valid && !stale && !person.is_empty()).then(|| person.to_string());
+    let person = (valid && !person.is_empty()).then(|| person.to_string());
     let by_bot = (person.is_some() && by_bot == "true").then_some(true);
     let proof = DecoratedExpressionProof {
         key,
@@ -1233,11 +1227,8 @@ struct LinkWrite {
 /// and the signer's key log, never from the caller. `valid` is what
 /// `proofValid` records, `verdict` the stored verdict, `person` the person
 /// the signer stands for, `by_bot` whether that signer is a bot key of the
-/// person's log. A judgement is written with the version of the rules now in force
-/// ([`JUDGEMENT_VERSION`]). `keep`: the reifier's stored judgement stays
-/// (a `valid` is not replaced by `cantCheck`), so none is written; the bot mark and the
-/// judgement version stay as stored too, and a stale stored `valid` stays stale, so the
-/// re-check judges it again once the log is known.
+/// person. `keep`: the reifier's stored judgement stays (a `valid` is not
+/// replaced by `cantCheck`), so none is written.
 struct Judgement {
     valid: bool,
     verdict: String,
@@ -1294,7 +1285,6 @@ fn link_quads(
         (ONT_TIMESTAMP, Some(&link.timestamp)),
         (ONT_STATUS, Some(status_str(status))),
     ];
-    let version_str = JUDGEMENT_VERSION.to_string();
     let judged = if judgement.keep {
         vec![]
     } else {
@@ -1303,7 +1293,6 @@ fn link_quads(
             (ONT_LINK_VERDICT, Some(judgement.verdict.as_str())),
             (ONT_PERSON, judgement.person.as_deref()),
             (ONT_BY_BOT, judgement.by_bot.then_some("true")),
-            (ONT_JUDGEMENT_VERSION, Some(version_str.as_str())),
         ]
     };
     match write {
@@ -1350,6 +1339,24 @@ fn link_quads(
         reifier: reifier_iri,
         quads,
         clears,
+    })
+}
+
+/// The status `link` is stored with. The caller decides it; it is not
+/// defaulted here. A silent `None => Shared` fallback would let any write path
+/// that forgot to set it mislabel a local link as shared — the kind of quiet
+/// conflation that never surfaces in tests. Every production path
+/// (add/update/batch, link-language ingest, migration, boot rebuild) assigns
+/// status at its own boundary; a `None` reaching the store is a bug, and
+/// refusing the insert makes it fail loudly.
+fn explicit_status(link: &LinkExpression) -> Result<&LinkStatus, Error> {
+    link.status.as_ref().ok_or_else(|| {
+        anyhow!(
+            "Refusing to store link without an explicit local/shared status: {} -[{}]-> {}",
+            link.data.source,
+            link.data.predicate.as_deref().unwrap_or(""),
+            link.data.target
+        )
     })
 }
 
@@ -1549,7 +1556,7 @@ fn signed_link_of(
     // A signature verifies against the author's DID whatever key it names,
     // so the key the link was stored with is the one naming the author. The
     // candidate is chosen by its signature alone: the verdict (revocation
-    // order, freshness, expiry) is judged afterwards from the restored proof,
+    // order, freshness) is judged afterwards from the restored proof,
     // and a genuine proof whose verdict does not count is still the one.
     keys.sort_by_key(|key| !key.starts_with(author.as_str()));
     let verified = targets.iter().find_map(|target| {
@@ -1668,7 +1675,7 @@ pub struct SparqlStore {
 pub(crate) fn decorated_links_query(source_constraint: &str, filter: &str) -> String {
     format!(
         r#"PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?byBot ?judgementVersion ?status WHERE {{
+SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?byBot ?status WHERE {{
     {source_constraint}
     ?source ?predicate ?target .
     ?reifier rdf:reifies <<( ?source ?predicate ?target )>> .
@@ -1682,7 +1689,6 @@ SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proo
     OPTIONAL {{ ?reifier <ad4m://ontology/linkVerdict> ?linkVerdict . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/person> ?person . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/byBot> ?byBot . }}
-    OPTIONAL {{ ?reifier <ad4m://ontology/judgementVersion> ?judgementVersion . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/status> ?status . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
 }}"#
@@ -2167,6 +2173,56 @@ fn segment_elements(
     }
 }
 
+fn open_import_file(path: &std::path::Path) -> Result<std::io::BufReader<std::fs::File>, Error> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow!("Failed to open perspective import file {:?}: {}", path, e))?;
+    Ok(std::io::BufReader::with_capacity(1 << 20, file))
+}
+
+/// The distinct `(did:key, anchor)` pairs of an export file whose signature holds: the signers
+/// whose logs the import reads before it judges the links
+/// ([`crate::identity::resolver::Resolver::read_import_signers`]). Streams the file as the load
+/// does, and checks one signature per pair. An element that does not parse is left to the load,
+/// which refuses the file.
+pub fn import_file_signers(path: &std::path::Path) -> Result<Vec<(String, Option<u64>)>, Error> {
+    /// What names an element's signer, read without building the link.
+    #[derive(serde::Deserialize)]
+    struct Signed {
+        author: String,
+        proof: Anchored,
+    }
+    #[derive(serde::Deserialize)]
+    struct Anchored {
+        anchor: Option<u64>,
+    }
+
+    let file = open_import_file(path)?;
+    let (seg_tx, seg_rx) = std::sync::mpsc::sync_channel::<LinkSegment>(1);
+    std::thread::scope(|scope| {
+        let scanner = scope.spawn(move || segment_elements(file, seg_tx));
+        let mut found = HashSet::new();
+        for segment in seg_rx {
+            for &(start, end) in &segment.elements {
+                let element = &segment.bytes[start as usize..end as usize];
+                let Ok(signed) = serde_json::from_slice::<Signed>(element) else {
+                    continue;
+                };
+                if found.contains(&(signed.author, signed.proof.anchor)) {
+                    continue;
+                }
+                let Ok(link) = serde_json::from_slice::<DecoratedLinkExpression>(element) else {
+                    continue;
+                };
+                found.extend(crate::identity::signers_to_prepare(&[link.into()]));
+            }
+        }
+        scanner
+            .join()
+            .map_err(|_| anyhow!("Perspective import: the file scanner panicked"))??;
+        Ok(found.into_iter().collect())
+    })
+}
+
 /// One worker's share of the load: per element, what the loader thread
 /// does with it ([`ImportElement`]). The loader consumes segments as
 /// they arrive — the import's checks are order-independent.
@@ -2224,6 +2280,7 @@ enum ImportKind {
 fn build_segment_quads(
     store: &SparqlStore,
     ends_keys: &HashSet<u64>,
+    signers: &ImportSigners,
     segment: &LinkSegment,
 ) -> Result<SegmentQuads, Error> {
     let mut out = Vec::with_capacity(segment.elements.len());
@@ -2293,10 +2350,10 @@ fn build_segment_quads(
                 let status = link.status.clone().unwrap();
                 // Judged as `write_link_quads_proof` judges a link that arrives already
                 // signed (never `own`), for a reifier the store does not hold: no stored
-                // `valid` to keep, so no entry order is known. One difference: the import
-                // is offline and prepares no signers, so a signer whose log the key map
-                // does not hold leaves an unanchored link `cantCheck`
-                // ([`LinkExpression::check_imported`]), for the periodic re-check to judge.
+                // `valid` to keep, so no entry order is known. The signers were read before
+                // the load; a signer that reading got no answer for leaves an unanchored
+                // link `cantCheck` ([`LinkExpression::check_imported`]), for the periodic
+                // re-check to judge.
                 // The receipt is the statement's, held or new, and a new one is loaded
                 // with the link.
                 let (received_at, receipt) = match store.received_at(&link)? {
@@ -2307,7 +2364,7 @@ fn build_segment_quads(
                     }
                     None => (None, None),
                 };
-                let checked = link.check_imported(received_at);
+                let checked = link.check_imported(signers, received_at);
                 let judgement = Judgement {
                     valid: checked.verdict.counts(),
                     verdict: checked.verdict.stored(),
@@ -2426,28 +2483,18 @@ impl SparqlStore {
     /// If `data_path` is `None`, creates an in-memory store (useful for tests).
     pub fn new(data_path: Option<&str>) -> Result<Self, Error> {
         let store = match data_path {
+            #[cfg(not(target_arch = "wasm32"))]
             Some(path) => {
-                if !crate::at_rest::stores_may_open(crate::at_rest::gate().map(|g| &**g)) {
-                    return Err(anyhow!(
-                        "{}: a perspective's SPARQL store opens only once the storage is \
-                         unlocked",
-                        crate::at_rest::SEALED
-                    ));
-                }
                 let store_path = std::path::PathBuf::from(path).join("sparql_store");
-                // 0700, also for a folder an older executor made: RocksDB makes its files
-                // with the process umask, and the folder keeps others out of them.
-                crate::at_rest::files::create_private_dir_all(&store_path)
-                    .and_then(|()| crate::at_rest::files::restrict(&store_path))
-                    .map_err(|e| {
-                        anyhow!(
-                            "Failed to create SPARQL store directory {:?}: {}",
-                            store_path,
-                            e
-                        )
-                    })?;
+                std::fs::create_dir_all(&store_path).map_err(|e| {
+                    anyhow!(
+                        "Failed to create SPARQL store directory {:?}: {}",
+                        store_path,
+                        e
+                    )
+                })?;
                 log::info!("Opening persistent SPARQL store at {:?}", store_path);
-                let store = Store::open_with_options(
+                Store::open_with_options(
                     &store_path,
                     StoreOptions::default().with_max_open_files(SPARQL_STORE_MAX_OPEN_FILES),
                 )
@@ -2457,18 +2504,14 @@ impl SparqlStore {
                         store_path,
                         e
                     )
-                })?;
-                // Each file 0600, each folder 0700: the ones RocksDB just made and any an
-                // older executor left with the default mode. The executor's private umask
-                // keeps the files RocksDB makes later 0600 too.
-                crate::at_rest::files::restrict_tree(&store_path).map_err(|e| {
-                    anyhow!(
-                        "Failed to make the SPARQL store at {:?} private: {}",
-                        store_path,
-                        e
-                    )
-                })?;
-                store
+                })?
+            }
+            #[cfg(target_arch = "wasm32")]
+            Some(path) => {
+                return Err(anyhow!(
+                    "A persistent SPARQL store is not available in the web executor (path {})",
+                    path
+                ))
             }
             None => Store::new()?,
         };
@@ -2562,21 +2605,7 @@ impl SparqlStore {
         skip_local: bool,
         own: bool,
     ) -> Result<bool, Error> {
-        // Status must be decided by the caller, not defaulted here. A silent
-        // `None => Shared` fallback would let any write path that forgot to
-        // set it mislabel a local link as shared — the kind of quiet
-        // conflation that never surfaces in tests. Every production path
-        // (add/update/batch, link-language ingest, migration, boot rebuild)
-        // assigns status at its own boundary; a `None` reaching this point is
-        // a bug, and refusing the insert makes it fail loudly.
-        let status = link.status.as_ref().ok_or_else(|| {
-            anyhow!(
-                "Refusing to store link without an explicit local/shared status: {} -[{}]-> {}",
-                link.data.source,
-                link.data.predicate.as_deref().unwrap_or(""),
-                link.data.target
-            )
-        })?;
+        let status = explicit_status(link)?;
         refuse_link_metadata(link)?;
         let _writer = self
             .writer
@@ -2668,17 +2697,6 @@ impl SparqlStore {
     #[cfg(test)]
     pub(crate) fn remove_wire_target_annotation(&self, link: &LinkExpression) -> Result<(), Error> {
         self.remove_reifier_annotation(link, ONT_WIRE_TARGET)
-    }
-
-    /// Drop the `byBot` and `judgementVersion` quads from a link's reifier, so
-    /// the store looks like one an earlier revision wrote: a bot's valid link
-    /// without the bot mark or a judgement version.
-    #[cfg(test)]
-    pub(crate) fn remove_bot_mark_and_version(&self, link: &LinkExpression) -> Result<(), Error> {
-        // A link whose judgement wrote no mark (a `cantCheck`, a `notInScope`) loses only
-        // what it has.
-        let _ = self.remove_reifier_annotation(link, ONT_BY_BOT);
-        self.remove_reifier_annotation(link, ONT_JUDGEMENT_VERSION)
     }
 
     #[cfg(test)]
@@ -2882,60 +2900,6 @@ impl SparqlStore {
             ),
         );
         self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
-    }
-
-    /// The links a re-check judges again: stored `cantCheck`, or judged before the rules
-    /// now in force (a `judgementVersion` older than [`JUDGEMENT_VERSION`], or none), a
-    /// page of at most `limit` in reifier order after the reifier `after` ([`reifier_of`]
-    /// of the last link of the previous page). Only a signed row can be stale
-    /// ([`judgement_stale`]): an unsigned row without a version would never be rewritten,
-    /// and would hold a place in every batch. Each link carries whether it is stale: a
-    /// stale row is rewritten even when its verdict and person come out the same, so its
-    /// judgement gains the version.
-    pub fn links_to_rejudge(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<(DecoratedLinkExpression, bool)>, Error> {
-        let query = decorated_links_query(
-            "",
-            &after_reifier(
-                &format!(
-                    "?linkVerdict = {} || (BOUND(?proofSig) && STRLEN(?proofSig) > 0 && \
-                     (!BOUND(?judgementVersion) || \
-                     <http://www.w3.org/2001/XMLSchema#integer>(?judgementVersion) < {}))",
-                    sparql_string(&LinkVerdict::CantCheck.stored()),
-                    JUDGEMENT_VERSION,
-                ),
-                after,
-            ),
-        );
-        let results = self
-            .sparql_evaluator(&EvalStop::none())
-            .parse_query(&format!("{query} {}", page_order(limit)))
-            .map_err(|e| anyhow!("Failed to parse link query: {}", e))?
-            .on_store(&self.store)
-            .execute()
-            .map_err(|e| anyhow!("link query failed: {}", e))?;
-        let mut links = Vec::new();
-        let QueryResults::Solutions(solutions) = results else {
-            return Ok(links);
-        };
-        for solution in solutions {
-            let solution = solution?;
-            let version = match solution.get("judgementVersion") {
-                Some(Term::Literal(l)) => l.value().to_string(),
-                _ => String::new(),
-            };
-            let signature = match solution.get("proofSig") {
-                Some(Term::Literal(l)) => l.value().to_string(),
-                _ => String::new(),
-            };
-            if let Some(link) = self.link_from_solution(&solution) {
-                links.push((link, judgement_stale(&version, &signature)));
-            }
-        }
-        Ok(links)
     }
 
     /// The links stored with a person (a valid link whose signer a key log lists): a page of at
@@ -3300,7 +3264,6 @@ impl SparqlStore {
                 let mut verdict_str = String::new();
                 let mut person = String::new();
                 let mut by_bot = String::new();
-                let mut judgement_version = String::new();
                 let mut status_val = String::new();
                 let mut wire_target = None;
                 for ann_quad in self.store.quads_for_pattern(
@@ -3325,7 +3288,6 @@ impl SparqlStore {
                         ONT_LINK_VERDICT => verdict_str = value,
                         ONT_PERSON => person = value,
                         ONT_BY_BOT => by_bot = value,
-                        ONT_JUDGEMENT_VERSION => judgement_version = value,
                         ONT_STATUS => status_val = value,
                         ONT_WIRE_TARGET => wire_target = Some(value),
                         _ => {}
@@ -3384,7 +3346,6 @@ impl SparqlStore {
                     &proof_valid_str,
                     &person,
                     &by_bot,
-                    &judgement_version,
                 );
                 let status = status_from_str(&status_val);
 
@@ -3472,6 +3433,17 @@ impl SparqlStore {
             NamedNodeRef::new_unchecked(source),
             NamedNodeRef::new_unchecked(predicate),
             target.as_ref(),
+            GraphNameRef::DefaultGraph,
+        ))?)
+    }
+
+    /// Whether the store holds `link` (by its reifier) as `Shared`. One index
+    /// lookup on the reifier's status, without a query.
+    pub(crate) fn holds_shared(&self, link: &LinkExpression) -> Result<bool, Error> {
+        Ok(self.store.contains(QuadRef::new(
+            make_reifier_iri(link).as_ref(),
+            NamedNodeRef::new_unchecked(ONT_STATUS),
+            literal(status_str(&LinkStatus::Shared)).as_ref(),
             GraphNameRef::DefaultGraph,
         ))?)
     }
@@ -3608,7 +3580,6 @@ impl SparqlStore {
             &get_str("proofValid"),
             &get_str("person"),
             &get_str("byBot"),
-            &get_str("judgementVersion"),
         );
         let status = status_from_str(&get_str("status"));
 
@@ -3785,8 +3756,8 @@ impl SparqlStore {
         let query = query_string.to_string();
         // The phase is recorded here, on the awaiting side: the blocking pool's thread is not
         // in the call's task, so `call_diag::phase` would find no call there.
-        let started = std::time::Instant::now();
-        let result = tokio::task::spawn_blocking(move || store.query(&stop, &query))
+        let started = crate::rt::time::Instant::now();
+        let result = crate::rt::spawn_blocking(move || store.query(&stop, &query))
             .await
             .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?;
         crate::call_diag::phase("sparql", started.elapsed());
@@ -3817,7 +3788,7 @@ impl SparqlStore {
         // external ?target/?t bindings into AD4M's internal literal:*: wire
         // format, which callers of an ad-hoc query string have no reason to
         // expect (CodeRabbit review, PR #855).
-        tokio::task::spawn_blocking(move || store.query_arbitrary(&stop, &query))
+        crate::rt::spawn_blocking(move || store.query_arbitrary(&stop, &query))
             .await
             .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
     }
@@ -3838,6 +3809,7 @@ impl SparqlStore {
     /// Flush pending writes to disk.
     /// This ensures RocksDB memtable data is written to SST files,
     /// allowing the memtable memory to be reclaimed.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn flush(&self) -> Result<(), Error> {
         self.store
             .flush()
@@ -3849,14 +3821,24 @@ impl SparqlStore {
     /// hard-linked when `target` is on the same filesystem. Copying the live
     /// store directory instead can capture files that do not belong together,
     /// because writes and compaction keep changing it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn backup(&self, target: &std::path::Path) -> Result<(), Error> {
         self.store
             .backup(target)
             .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))
     }
 
-    /// Clear the store and bulk-insert all provided links, except those in
-    /// the store's own metadata vocabulary, which no store keeps.
+    /// Replace every link in the store with `links`, except those in the
+    /// store's own metadata vocabulary, which no store keeps. The receipts
+    /// stay, as in [`Self::clear`]. The clear and the rewrite are one
+    /// transaction under the writer lock: a read in one SPARQL query or one
+    /// store call sees the old links or the new ones, never an empty or partly
+    /// written store. A read that makes several store calls, such as the scan
+    /// in `for_each_matched_link`, takes a snapshot per call and can still
+    /// see both sides, as it can with any write. A reload that
+    /// fails (a link without a status) leaves the store as it was. The bulk
+    /// loader of [`Self::import_links_file`] only adds quads, so it cannot
+    /// do this.
     ///
     /// `reload` is for import and recovery only. Its one production caller
     /// is boot rebuilding an empty store from the persisted link list, and
@@ -3868,19 +3850,30 @@ impl SparqlStore {
     /// store before. Do not reach for it to reorder or re-admit links in a
     /// live store.
     pub fn reload(&self, links: Vec<LinkExpression>) -> Result<(), Error> {
-        self.clear()?;
-        for link in &links {
-            if refuse_link_metadata(link).is_err() {
-                log::warn!(
-                    "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
-                    link.data.source,
-                    link.data.predicate.as_deref().unwrap_or(""),
-                    link.data.target
-                );
-                continue;
+        {
+            let _writer = self
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            let mut tx = self.store.start_transaction()?;
+            tx.clear_graph(GraphNameRef::DefaultGraph)?;
+            for link in &links {
+                if refuse_link_metadata(link).is_err() {
+                    log::warn!(
+                        "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
+                        link.data.source,
+                        link.data.predicate.as_deref().unwrap_or(""),
+                        link.data.target
+                    );
+                    continue;
+                }
+                write_link_quads(&mut tx, link, explicit_status(link)?, false)?;
             }
-            self.insert_link_triples(link, false)?;
+            tx.commit()?;
+            self.note_write(WriteDelta::Other);
         }
+        // wasm32 stores are in memory: there is no flush and nothing to flush.
+        #[cfg(not(target_arch = "wasm32"))]
         self.flush()?;
         Ok(())
     }
@@ -3910,15 +3903,14 @@ impl SparqlStore {
     /// not written — as `ended_by_stored` decides; a link without a
     /// status imports as [`LinkStatus::Shared`]; and each link's verdict
     /// is computed from its signature as [`write_link_quads_proof`] does — a
-    /// forged file cannot import a `true` verdict. One difference: the import
-    /// is offline and, unlike a received diff, prepares none of its signers
-    /// (no log fetched, no signer held pending). A link whose signer's key log
-    /// the key map does not hold would be judged `valid` if unanchored (the
-    /// live path fetches the log first, so it never is, unseen); the import
-    /// stores it `cantCheck` ([`LinkExpression::check_imported`]), and the
-    /// periodic re-check ([`PerspectiveInstance::recheck_links`], scope
-    /// `CantCheck`) fetches the log and judges it. A tombstone
-    /// that ends nothing bulk-loads like any link.
+    /// forged file cannot import a `true` verdict. The load itself reads no
+    /// key log: the caller reads the file's signers first
+    /// ([`import_file_signers`]) and hands in the answers as `signers`. A link
+    /// whose signer has no answer there or in the key map is stored `cantCheck`
+    /// if unanchored ([`LinkExpression::check_imported`]), and the periodic
+    /// re-check ([`PerspectiveInstance::recheck_links`], scope `CantCheck`)
+    /// reads the log and judges it. A tombstone that ends nothing bulk-loads
+    /// like any link.
     ///
     /// A refusal of the file's content is an [`ImportRefused`] error (the
     /// RPC answers 400); a failure of the load itself (disk, worker,
@@ -3939,12 +3931,16 @@ impl SparqlStore {
     /// exactly a `{"links":[…]}` document (another top-level member, a
     /// non-object element, a stray comma, an unclosed array, trailing
     /// garbage, a truncated file) fails, and nothing of it is committed.
-    pub fn import_links_file(&self, path: &std::path::Path) -> Result<LinkImportStats, Error> {
+    pub fn import_links_file(
+        &self,
+        path: &std::path::Path,
+        signers: &ImportSigners,
+    ) -> Result<LinkImportStats, Error> {
         let _writer = self
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let stats = self.import_segmented(path)?;
+        let stats = self.import_segmented(path, signers)?;
         if stats.imported > 0 {
             // The load wrote no diff: the generation moves here, under the writer lock, so a
             // reader keyed on it (the auto-processor's transcript rows) reads the new links.
@@ -3958,7 +3954,11 @@ impl SparqlStore {
     /// A segment lost to a dead worker is caught by counting: the scanner
     /// reports how many it sent and this thread counts how many it
     /// consumed.
-    fn import_segmented(&self, path: &std::path::Path) -> Result<LinkImportStats, Error> {
+    fn import_segmented(
+        &self,
+        path: &std::path::Path,
+        signers: &ImportSigners,
+    ) -> Result<LinkImportStats, Error> {
         // The signature check is the load's one CPU-bound step; quad
         // building and element parsing ride along on the same workers.
         let n_workers = std::thread::available_parallelism()
@@ -3973,13 +3973,10 @@ impl SparqlStore {
         // check is a set lookup instead of a `query_links` per link.
         let ends_keys = Arc::new(crate::perspectives::monotonic::stored_tombstone_keys(self)?);
 
-        let file = std::fs::File::open(path)
-            .map_err(|e| anyhow!("Failed to open perspective import file {:?}: {}", path, e))?;
+        let file = open_import_file(path)?;
 
         std::thread::scope(|scope| -> Result<LinkImportStats, Error> {
-            let parser = scope.spawn(move || {
-                segment_elements(std::io::BufReader::with_capacity(1 << 20, file), seg_tx)
-            });
+            let parser = scope.spawn(move || segment_elements(file, seg_tx));
             for _ in 0..n_workers {
                 let seg_rx = Arc::clone(&seg_rx);
                 let quad_tx = quad_tx.clone();
@@ -3992,7 +3989,7 @@ impl SparqlStore {
                     };
                     let Ok(segment) = segment else { return };
                     if quad_tx
-                        .send(build_segment_quads(store, &ends_keys, &segment))
+                        .send(build_segment_quads(store, &ends_keys, signers, &segment))
                         .is_err()
                     {
                         return;
@@ -4752,10 +4749,9 @@ mod tests {
             GraphName::NamedNode(NamedNode::new_unchecked(RECEIPTS_GRAPH))
         );
 
-        // Should have: 1 direct triple + 1 reifier + 8 metadata (no anchor, no person for
-        // a link without an anchor whose key no log lists; the judgement version always
-        // writes) = 10 quads
-        assert_eq!(linked.len(), 10, "Expected 10 quads in the default graph");
+        // Should have: 1 direct triple + 1 reifier + 7 metadata (no anchor, no person for a
+        // link without an anchor whose key no log lists) = 9 quads
+        assert_eq!(linked.len(), 9, "Expected 9 quads in the default graph");
     }
 
     /// The canonical storage model needs no migration: a `literal:*` wire target
@@ -5208,6 +5204,98 @@ mod tests {
         assert_eq!(all.len(), 3);
     }
 
+    /// A reload is one transaction: one that fails part way (here on a link
+    /// without a status, which the store refuses) leaves the store as it was.
+    #[test]
+    fn a_reload_that_fails_leaves_the_old_contents() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let old = make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://t");
+        svc.add_link(&old).unwrap();
+
+        let new = make_link(&signer, "ad4m://new", "ad4m://p", "ad4m://t");
+        let mut no_status = make_link(&signer, "ad4m://bad", "ad4m://p", "ad4m://t");
+        no_status.status = None;
+        assert!(svc.reload(vec![new, no_status]).is_err());
+
+        let sources: Vec<String> = svc
+            .get_all_links(&EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.source)
+            .collect();
+        assert_eq!(sources, vec!["ad4m://old".to_string()]);
+    }
+
+    /// A reader running beside a reload sees the links from before it or the
+    /// links after it, never an empty or partly written store.
+    #[test]
+    fn a_reader_never_sees_a_reload_half_done() {
+        const OLD: usize = 50;
+        const NEW: usize = 1000;
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        for i in 0..OLD {
+            svc.add_link(&make_link(
+                &signer,
+                &format!("ad4m://old/{i}"),
+                "ad4m://p",
+                "ad4m://t",
+            ))
+            .unwrap();
+        }
+        let new: Vec<LinkExpression> = (0..NEW)
+            .map(|i| make_link(&signer, &format!("ad4m://new/{i}"), "ad4m://p", "ad4m://t"))
+            .collect();
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (looked, first_look) = std::sync::mpsc::channel();
+        let reader = {
+            let svc = svc.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    seen.push(svc.get_all_links(&EvalStop::none()).unwrap().len());
+                    // The receiver takes the first one only.
+                    let _ = looked.send(());
+                }
+                seen
+            })
+        };
+        // The reader's first look comes before the reload.
+        first_look.recv().unwrap();
+        svc.reload(new).unwrap();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let seen = reader.join().unwrap();
+
+        assert!(!seen.is_empty());
+        let torn: Vec<usize> = seen
+            .into_iter()
+            .filter(|n| *n != OLD && *n != NEW)
+            .collect();
+        assert!(
+            torn.is_empty(),
+            "a reader saw a reload half done: link counts {torn:?}"
+        );
+        assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), NEW);
+    }
+
+    /// A reload replaces the links, not the receipts: as after `clear`, a
+    /// statement keeps the time it was first received.
+    #[test]
+    fn a_reload_keeps_the_receipts() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let link = make_link(&signer, "ad4m://a", "ad4m://p", "ad4m://t");
+        svc.add_link(&link).unwrap();
+        let first = svc.received_at(&link).unwrap().expect("a receipt");
+
+        svc.reload(vec![]).unwrap();
+
+        assert_eq!(svc.received_at(&link).unwrap(), Some(first));
+    }
+
     #[test]
     fn the_first_received_time_is_set_once_and_never_changed() {
         let signer = TestSigner::generate();
@@ -5393,8 +5481,8 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(
             svc.quad_count(),
-            10,
-            "direct triple, rdf:reifies, 8 annotations (the judgement version among them)"
+            9,
+            "direct triple, rdf:reifies, 7 annotations"
         );
 
         svc.remove_link(&link).unwrap();
@@ -5441,30 +5529,6 @@ mod tests {
             "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
         );
         assert_eq!(results[0].author, signer.did);
-    }
-
-    /// Only a signed row can carry a stale judgement: an unsigned row stored before the
-    /// judgement version is never rejudged into anything else, so it must not take a place in
-    /// the re-check's batch (it would come back on every tick and keep the stale signed rows
-    /// behind it out).
-    #[test]
-    fn an_unsigned_row_without_a_judgement_version_is_not_rejudged() {
-        let signer = TestSigner::generate();
-        let svc = new_service();
-        let signed = make_link(&signer, "s://a", "p://x", "t://signed");
-        let mut unsigned = make_link(&signer, "s://a", "p://x", "t://unsigned");
-        unsigned.proof.signature = String::new();
-        for link in [&signed, &unsigned] {
-            svc.add_link(link).unwrap();
-            svc.remove_bot_mark_and_version(link).unwrap();
-        }
-        let targets: Vec<String> = svc
-            .links_to_rejudge(None, 10)
-            .unwrap()
-            .into_iter()
-            .map(|(link, _)| link.data.target)
-            .collect();
-        assert_eq!(targets, vec!["t://signed".to_string()]);
     }
 
     // ── Validate readonly ──
@@ -6369,68 +6433,6 @@ mod tests {
         {
             let store = SparqlStore::new(Some(path)).unwrap();
             assert!(store.has_data());
-        }
-    }
-
-    /// The store's folder is the owner's only, also one an older executor made open.
-    #[cfg(unix)]
-    #[test]
-    fn the_sparql_store_folder_is_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let fresh = dir.path().join("fresh");
-        drop(SparqlStore::new(Some(fresh.to_str().unwrap())).unwrap());
-        assert_eq!(mode(&fresh.join("sparql_store")), 0o700);
-        assert_eq!(mode(&fresh), 0o700, "a missing parent is made private too");
-
-        let old = dir.path().join("old").join("sparql_store");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
-        drop(SparqlStore::new(Some(dir.path().join("old").to_str().unwrap())).unwrap());
-        assert_eq!(mode(&old), 0o700);
-    }
-
-    /// Every file RocksDB makes in a store is 0600 and every folder 0700, under the default
-    /// umask an embedder may run with, and in a store an older executor left open.
-    #[cfg(unix)]
-    #[test]
-    fn every_file_in_a_sparql_store_is_private() {
-        use std::os::unix::fs::PermissionsExt;
-        fn walk(path: &std::path::Path, seen: &mut Vec<(std::path::PathBuf, u32)>) {
-            let mode = std::fs::symlink_metadata(path)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            seen.push((path.to_path_buf(), mode));
-            if path.is_dir() {
-                for entry in std::fs::read_dir(path).unwrap() {
-                    walk(&entry.unwrap().path(), seen);
-                }
-            }
-        }
-        let before = unsafe { libc::umask(0o022) };
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
-        let store = SparqlStore::new(Some(path)).unwrap();
-        let signer = TestSigner::generate();
-        store
-            .add_link(&make_link(&signer, "ad4m://a", "ad4m://p", "ad4m://b"))
-            .unwrap();
-        drop(store);
-        // Opened again, as at the next start, after a file was left open.
-        let current = dir.path().join("sparql_store").join("CURRENT");
-        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o644)).unwrap();
-        drop(SparqlStore::new(Some(path)).unwrap());
-        unsafe { libc::umask(before) };
-
-        let mut seen = Vec::new();
-        walk(&dir.path().join("sparql_store"), &mut seen);
-        assert!(seen.len() > 2, "RocksDB made files: {seen:?}");
-        for (path, mode) in seen {
-            let want = if path.is_dir() { 0o700 } else { 0o600 };
-            assert_eq!(mode, want, "{}", path.display());
         }
     }
 
@@ -8588,6 +8590,42 @@ mod tests {
         );
     }
 
+    /// `holds_shared` finds a stored Shared link, also as read back from the
+    /// store (a JSON target in another spelling), and not a Local or a
+    /// removed one.
+    #[test]
+    fn holds_shared_answers_by_the_links_reifier() {
+        let signer = TestSigner::generate();
+        let store = new_service();
+        let json = make_link(
+            &signer,
+            "ad4m://s",
+            "test://pred",
+            "literal:json:{\"b\": 1, \"a\": 2}",
+        );
+        let local = LinkExpression {
+            status: Some(LinkStatus::Local),
+            ..make_link(&signer, "ad4m://s", "test://pred", "test://local")
+        };
+        let removed = make_link(&signer, "ad4m://s", "test://pred", "test://removed");
+        for link in [&json, &local, &removed] {
+            store.add_link(link).unwrap();
+        }
+        store.remove_link(&removed).unwrap();
+
+        let read_back = store
+            .get_all_links(&EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .find(|l| l.data.target.starts_with("literal:json:"))
+            .map(LinkExpression::from)
+            .unwrap();
+        assert!(store.holds_shared(&json).unwrap());
+        assert!(store.holds_shared(&read_back).unwrap());
+        assert!(!store.holds_shared(&local).unwrap());
+        assert!(!store.holds_shared(&removed).unwrap());
+    }
+
     #[tokio::test]
     async fn gate_deadline_stops_slow_query_store_level() {
         let svc = new_service();
@@ -8679,7 +8717,9 @@ mod tests {
         let file = export_file(svc.get_all_links(&EvalStop::none()).unwrap());
 
         let fresh = new_service();
-        let stats = fresh.import_links_file(file.path()).unwrap();
+        let stats = fresh
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (links.len(), 0));
 
         let mut expected = svc.get_all_links(&EvalStop::none()).unwrap();
@@ -8723,7 +8763,9 @@ mod tests {
         let file = export_file(vec![genuine, forged]);
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (2, 0));
         let mut links = svc.get_all_links(&EvalStop::none()).unwrap();
         links.sort_by_key(|l| l.data.target.clone());
@@ -8755,7 +8797,9 @@ mod tests {
         );
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (1, 2));
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
@@ -8774,7 +8818,8 @@ mod tests {
         let file = export_file(vec![decorated]);
 
         let svc = new_service();
-        svc.import_links_file(file.path()).unwrap();
+        svc.import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         let links = svc.get_all_links(&EvalStop::none()).unwrap();
         assert_eq!(links[0].status, Some(LinkStatus::Shared));
     }
@@ -8802,7 +8847,9 @@ mod tests {
 
             let file = export_file(vec![(link.clone(), LinkStatus::Shared).into()]);
             let bulk_store = new_service();
-            bulk_store.import_links_file(file.path()).unwrap();
+            bulk_store
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap();
 
             // Each store stamps its own receipt time (the moment it first saw the
             // statement), so the receipt is compared by its node, not its time.
@@ -8832,7 +8879,9 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "{\"links\": [not json").unwrap();
         let svc = new_service();
-        assert!(svc.import_links_file(file.path()).is_err());
+        assert!(svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .is_err());
     }
 
     /// A document that is not an export — `links` not an array, an
@@ -8843,7 +8892,10 @@ mod tests {
             let file = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(file.path(), input).unwrap();
             let svc = new_service();
-            let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+            let err = svc
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("is not a perspective export"),
                 "{input}: {err}"
@@ -8874,7 +8926,12 @@ mod tests {
         )
         .unwrap();
         let svc = new_service();
-        assert_eq!(svc.import_links_file(escaped.path()).unwrap().imported, 1);
+        assert_eq!(
+            svc.import_links_file(escaped.path(), &ImportSigners::default())
+                .unwrap()
+                .imported,
+            1
+        );
 
         for spelling in [
             "\"l\\inks\"",
@@ -8885,7 +8942,8 @@ mod tests {
             std::fs::write(bad.path(), json.replacen("\"links\"", spelling, 1)).unwrap();
             let svc = new_service();
             assert!(
-                svc.import_links_file(bad.path()).is_err(),
+                svc.import_links_file(bad.path(), &ImportSigners::default())
+                    .is_err(),
                 "{spelling} was taken for links"
             );
             assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 0);
@@ -8914,7 +8972,12 @@ mod tests {
             LinkStatus::Shared,
         )
             .into()]);
-        assert_eq!(svc.import_links_file(file.path()).unwrap().imported, 1);
+        assert_eq!(
+            svc.import_links_file(file.path(), &ImportSigners::default())
+                .unwrap()
+                .imported,
+            1
+        );
         assert_eq!(svc.write_generation(), before + 1);
         assert!(
             svc.additions_since(before, before + 1).is_none(),
@@ -8923,7 +8986,12 @@ mod tests {
 
         let empty = export_file(vec![]);
         let now = svc.write_generation();
-        assert_eq!(svc.import_links_file(empty.path()).unwrap().imported, 0);
+        assert_eq!(
+            svc.import_links_file(empty.path(), &ImportSigners::default())
+                .unwrap()
+                .imported,
+            0
+        );
         assert_eq!(svc.write_generation(), now);
     }
 
@@ -8950,7 +9018,10 @@ mod tests {
             (other.clone(), LinkStatus::Shared).into(),
             (fact.clone(), LinkStatus::Shared).into(),
         ]);
-        let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+        let err = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("repeats a reifier the file already used"),
             "{err}"
@@ -9008,7 +9079,7 @@ mod tests {
 
             let imported = new_service();
             let err = imported
-                .import_links_file(file.path())
+                .import_links_file(file.path(), &ImportSigners::default())
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -9052,7 +9123,7 @@ mod tests {
         imported.add_link(&stored).unwrap();
         let before = quads_of(&imported);
         let err = imported
-            .import_links_file(file.path())
+            .import_links_file(file.path(), &ImportSigners::default())
             .unwrap_err()
             .to_string();
         assert!(err.contains("repeats a reifier"), "{err}");
@@ -9111,7 +9182,9 @@ mod tests {
                 (fact.clone(), LinkStatus::Shared).into(),
                 (other.clone(), LinkStatus::Shared).into(),
             ]);
-            let stats = svc.import_links_file(file.path()).unwrap();
+            let stats = svc
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap();
             assert_eq!(
                 (stats.imported, stats.covered, stats.skipped),
                 (1, 1, 0),
@@ -9172,7 +9245,10 @@ mod tests {
             );
 
             let svc = new_service();
-            let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+            let err = svc
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("ends"), "{err}");
             assert!(
                 svc.get_all_links(&EvalStop::none()).unwrap().is_empty(),
@@ -9207,7 +9283,10 @@ mod tests {
         let svc = new_service();
         svc.add_link(&fact).unwrap();
         let before = quads_of(&svc);
-        let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+        let err = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("ends a link the store already holds"), "{err}");
         assert_eq!(quads_of(&svc), before, "a refused file commits nothing");
     }
@@ -9237,7 +9316,9 @@ mod tests {
         );
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.covered, stats.skipped), (2, 0, 0));
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 2);
     }
@@ -9273,7 +9354,8 @@ mod tests {
             std::fs::write(file.path(), &input).unwrap();
             let svc = new_service();
             assert!(
-                svc.import_links_file(file.path()).is_err(),
+                svc.import_links_file(file.path(), &ImportSigners::default())
+                    .is_err(),
                 "{input:?} must refuse"
             );
             assert_eq!(
@@ -9386,7 +9468,9 @@ mod tests {
         std::fs::write(file.path(), serde_json::to_string(&snapshot).unwrap()).unwrap();
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (1, 0));
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
@@ -9440,7 +9524,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let svc = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
         let t = Instant::now();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         let elapsed = t.elapsed();
         eprintln!(
             "imported {} (skipped {}, covered {}) in {:?} — {:.0} links/s",

@@ -36,10 +36,11 @@ function repoRoot(): string {
  * Every scenario gets its own run directory,
  * `<tmpdir>/ad4m-sfu-test-<id>-XXXXXX` (passed as `ctx.tmpDirBase`), and
  * its executor a port the OS hands out, so two runs on one host share
- * neither.  Executor and cascade-node logs go in the run directory.  It is
- * removed when the scenario passes or is skipped; on a failure the logs
- * stay there (data dirs are removed) for CI's `/tmp/ad4m-sfu-test-*`
- * artifact collection.
+ * neither.  Executor and cascade-node logs go in the run directory.  T21
+ * starts its own executors and writes one log per node into that same
+ * directory.  The directory is removed when the scenario passes or is
+ * skipped, unless `SFU_KEEP_LOGS` is set; on a failure the logs stay there
+ * (data dirs are removed) for CI's `/tmp/ad4m-sfu-test-*` artifact collection.
  */
 export function sfuScenario(
   scenario: Scenario,

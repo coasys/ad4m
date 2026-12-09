@@ -12,8 +12,10 @@ before you work there.
 |---|---|
 | `rust-executor/` | `rust-executor/AGENTS.md` (the runtime; the biggest package) |
 | `cli/`, `rust-client/` | `ad4m` CLI binary; Rust client for the executor's WS RPC |
+| `ad4m-literal/` | `Literal`, the `literal:` URL codec; pure Rust, builds for wasm32; `ad4m-client` re-exports it |
+| `web-executor-link-test/` | a cdylib that proves the web executor links; `scripts/web-executor/check.sh` builds it. Empty on native |
+| `web-executor/` | the web executor: `ad4m-executor` for wasm32 behind `boot`, `dispatch`, `on_event`; build `scripts/web-executor/build.sh`, smoke `node tests/web-executor/smoke.mjs`. Empty on native |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
-| `ad4m-keyring/` | `ad4m-keyring/AGENTS.md` (symmetric keys for data at rest and room keys) |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
 | `connect/` | `@coasys/ad4m-connect`, browser/Node connection helper |
@@ -65,6 +67,11 @@ There is no `executor/` package any more: ignore references to it in older docs.
     PR numbers or history. Relative links to code, no line numbers.
   - Use the terms in `mental-models/GLOSSARY.md`; add a term there when a page
     needs a new ADAM term (general technical terms get no entry).
+  - Before you add a sentence to a page, search `mental-models/` for the fact. A
+    fact belongs to the owner page of its concept (`mental-models/README.md`
+    Index): change it there, and on any other page write at most one clause with
+    a link. A fact the PR adds goes on that owner page; the parent's Parts entry
+    may summarise a new component in one line with a link.
   - Before pushing, check that every relative link in the changed pages resolves.
 - **RPC contracts are generated.** Every executor method registers
   `map.method::<Params, Result>(name, handler)` (`.read()`, `.long()`). After
@@ -111,21 +118,32 @@ There is no `executor/` package any more: ignore references to it in older docs.
 - **Commit only the change.** No review-reply notes, scratch files, logs or
   local planning files. Design docs go to `planning/` (rule above).
 - `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24.
-- Run `cargo fmt --all` (and push) from the worktree's own top level. In the
-  main checkout it exits 0 and changes nothing in a linked worktree, so CI
-  fails `fmt --check`.
+- Run `scripts/fmt.sh` (and push) from the worktree's own top level, and
+  `scripts/fmt.sh --check` before a push. Not `cargo fmt --all` alone:
+  `rust-executor/src/lib.rs` pulls its crate roots in with `include!`, which
+  rustfmt does not follow, so `cargo fmt` skips every executor module and
+  still exits 0. In the main checkout the script changes nothing in a linked
+  worktree, so CI fails `fmt --check`.
 
 ## PR rules
 
 - A change the TS client can see needs integration tests under `tests/js` and
   docs, not only Rust tests.
 - Zero unresolved CodeRabbit threads before the PR goes to a human reviewer.
+- **Run the nightly suites of the area you change before the merge.** The PR
+  pipeline does not run the nightly jobs, so a regression in them shows only
+  the night after the merge. A PR that changes code a nightly job covers runs
+  that job's suite on its head, updates the suite when the change alters what
+  it measures, and puts the result in the PR's test plan: pass or fail, and
+  the job's perf numbers next to the last nightly values. The map from code
+  to job and the commands are in `.circleci/AGENTS.md` ("Nightly suites
+  before a merge").
 - Bot commits and PRs carry no `Co-Authored-By: Claude` trailer and no
   "Generated with" line.
 
 ## Where the detail lives
 
-- Integration suites, test lanes, port conflicts, rebuild requirements, AI and agent-scale wind tunnels: `tests/js/AGENTS.md`
+- Integration suites, test lanes, port conflicts, rebuild requirements, AI, agent-scale and link-scale wind tunnels: `tests/js/AGENTS.md`
 - SFU wind tunnel (e2e, browsers, cascade), and the mesh signalling and presence
   rules of `core/src/neighbourhood/` it pins: `tests/js/helpers/sfu/AGENTS.md`
 - CI, nightly `nightly-llm-e2e`, runner failures, K2 bootstrap-srv install: `.circleci/AGENTS.md`

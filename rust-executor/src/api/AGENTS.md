@@ -12,15 +12,17 @@ REST/WS shim. Split plan: spec item 6.
 | `GET /metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
 | `/v1/*`, `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
 
+Every connection the API accepts, cleartext or TLS, has `TCP_NODELAY` set. The socket writes
+small frames back to back, and with Nagle's algorithm on, the second frame waits for the
+client's delayed ACK (about 40 ms on Linux). A new listener must set it too.
+
 ## Handler modules
 
 `*_ws.rs`, one per RPC namespace: `agent`, `ai`, `expressions`, `hosting`,
 `languages`, `neighbourhoods`, `perspectives` (largest; also SHACL + interpretation
 handlers), `runtime`, `config` (`runtime.config`, `runtime.setConfig`), `users`, `identity`,
 `key_login` (login with a device key and the calls of key sessions; the work is in
-`identity::key_login`), `storage` (`storage.unlock`, `storage.keys`, `runtime.storageStatus`,
-`storage.rotateSecret`, `storage.rotatePersonKey`, `storage.reencrypt`; the work is in
-`at_rest`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`:
+`identity::key_login`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`:
 an ordered list of validated instance writes over `perspectives/instances/`, the same
 functions as the MCP `instance_*` tools; a refused write is a `WsRpcError` with the
 `InstanceError` plus the failing op's `opIndex` as `data`: 422 for a shape violation, see the
@@ -82,11 +84,8 @@ map.method::<AiIdParams, bool>("ai.removeTask", remove_task)
 `Guard::perspective(cap)` builds `Guard::Owns { owner: Perspective }` on the `uuid` param.
 
 `HandlerMap::dispatch` runs, in order: find the method (404) → params deserialize into `P`
-(400) → for a session on a bot's agent, the bot's grant (`bots::admit`: 403 `bot-grant`,
-`bot-paused`, `not-in-can`, ...; see `src/bots/AGENTS.md`) → the guard's capability (403) →
-the guard's rule (403, or 404 for a resource) → the handler. `HandlerMap::admit` runs the
-steps before the handler alone and writes nothing to the bot's activity log; `dispatch`
-writes it, and so does `bots::admit_watch` (a refused `events.watch`).
+(400) → the guard's capability (403) → the guard's rule (403, or 404 for a resource) → the
+handler. `HandlerMap::admit` runs the steps before the handler alone.
 
 | Guard | Rule after the capability |
 |---|---|
@@ -94,7 +93,7 @@ writes it, and so does `bots::admit_watch` (a refused `events.watch`).
 | `Operator` | no capability; `ctx.is_operator()` (the admin credential, or no token on a loopback listener of an executor without one), else 403 "Admin credential required" (`guards::OPERATOR_ONLY`), whatever the caller's capabilities |
 | `Cap(cap)` | none: any caller holding `cap`. An anonymous caller holds only the anonymous set (request a capability, redeem it, sign up, log in, verify an email); the handler acts on `ctx.acts_as()` |
 | `Executor(cap)` | the operator or a grant on the main agent: 403 naming the method to a session on a managed agent, whatever its capabilities, and to an anonymous caller. A grant on the main agent passes (D5): WE web administers a local executor with an app token holding `*` |
-| `UserOrOperator(cap)` | the operator, or a session on a managed agent (a user, or an app the user approved): 403 "<method> for the main agent needs the admin credential" to a grant on the main agent, whatever its capabilities, and to an anonymous caller. For calls that bind the caller's agent for good (`identity.cosignIncept`, `identity.publish`) or speak for this device to its identity's other devices (`identity.postRequest`, `identity.deleteRequest`): every app holds their capabilities by default |
+| `UserOrOperator(cap)` | the operator, or a session on a managed agent (a user, or an app the user approved): 403 "<method> for the main agent needs the admin credential" to a grant on the main agent, whatever its capabilities, and to an anonymous caller. For calls that bind the caller's agent for good (`identity.cosignIncept`, `identity.publish`) or speak for this device to its identity's other devices (`identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`): every app holds their capabilities by default |
 | `UserLoginOrOperator(cap)` | the operator, or a user's own session on a managed agent (`LiveGrant::is_login`: a password login, which answers no capability request, or a key session, whose key binding is not delegated): 403 "<method> may not be called by an app, a user must call it" to an app the user approved, though it holds the capability; 403 "<method> for the main agent needs the admin credential" to a grant on the main agent and to an anonymous caller. For a call that ends the device's key for good (`identity.unlinkSelf`) |
 | `Owns { cap, id, owner }` | the resource `id` reads from the params exists and the operator or the session's agent owns it (`guards::owns`), else 404, missing or not |
 
@@ -126,16 +125,6 @@ without that check. A guard runs before the handler's own checks. A handler chec
 part of the guard (compute credits, param validation beyond the contract type) runs after the
 access check: a call that fails both gets the access answer.
 
-**Sealed storage.** Until the operator secret unlocks the keyring (`at_rest::StorageGate`), only
-`runtime.storageStatus` and `storage.unlock` answer (`at_rest::ANSWERED_WHILE_GATED`); every
-other method gets 503 `storage-sealed` from `HandlerMap::check_gate`, before its guard, in
-dispatch and admission alike. `events.watch` is not gated, so a client can wait for
-`storage-state-changed` (operator audience). The same holds while the gate is `Migrating`
-(plaintext data moving under its keys right after the unlock), which publishes
-`storage-migration-progress` (operator audience). While sealed, the admin credential and an empty
-token open a session; a JWT is refused (close 1013 on the socket, 503 on REST), since checking
-it needs the stores. `/health` answers throughout.
-
 **Local only.** A method flagged `.local_only()` (`MethodFlags::local_only`) answers only the
 operator on this machine (`Session::is_operator_on_this_machine`: the admin credential, or no
 token on an executor without one, on a loopback listener). The dispatcher checks it after the
@@ -151,7 +140,7 @@ move the whole data folder. `agent.import` is not local only either — but it i
 implemented: its handler answers "Agent import not yet implemented". The guard table marks
 the local-only methods "local only". `runtime.setConfig` is not local only as a whole: it refuses each `machine` key to a caller
 off this machine (`config_rpc`). `identity.custodyStatus`, `identity.inboxSealed` (the
-joined inbox still sealed to the custody service's key), the custody key in
+joined inbox still sealed to the custody service's key), `identity.signHolderFact`, the custody key in
 `identity.claimOffer` and `identity.prepareDevice` (when they carry a custody key), and, with the
 channel on, `identity.inboxAck` add the
 custody channel's own check (`identity::custody::admit`: the custody credential on a loopback
@@ -223,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-263 methods: Cap 90, CapAnyPointer 1, Executor 48, Open 10, Operator 44, Owns 64, UserLoginOrOperator 1, UserOrOperator 5. Local only (the operator on this machine): 17.
+253 methods: Cap 87, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 9. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -289,11 +278,6 @@ the guard checked:
 | `ai.updateEndpoint` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateModel` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateTask` | `Owns(Task task.taskId, artificial intelligence:CREATE)` |
-| `bot.createAgent` | `Executor(agent:UPDATE)` |
-| `bot.grant` | `Executor(agent:READ)` |
-| `bot.list` | `Executor(agent:READ)` |
-| `bot.log` | `Executor(agent:READ)` |
-| `bot.setGrant` | `Executor(agent:UPDATE)` |
 | `expression.create` | `Cap(expression:CREATE)` |
 | `expression.get` | `Cap(expression:READ)` |
 | `expression.getMany` | `Cap(expression:READ)` |
@@ -308,7 +292,7 @@ the guard checked:
 | `identity.acceptJoin` | `Operator`, local only |
 | `identity.attachNote` | `UserOrOperator(agent:UPDATE)` |
 | `identity.cancelJoin` | `Operator`, local only |
-| `identity.claimOffer` | `Operator` |
+| `identity.claimOffer` | `UserOrOperator(agent:UPDATE)` |
 | `identity.cosignIncept` | `UserOrOperator(agent:SIGN)` |
 | `identity.custodyStatus` | `Operator`, local only |
 | `identity.deleteRequest` | `UserOrOperator(agent:UPDATE)` |
@@ -327,12 +311,13 @@ the guard checked:
 | `identity.powParams` | `Cap(agent:READ)` |
 | `identity.prepareDevice` | `Operator`, local only |
 | `identity.publish` | `UserOrOperator(agent:UPDATE)` |
-| `identity.record` | `Cap(agent:READ)` |
-| `identity.recordPut` | `Cap(agent:UPDATE)` |
+| `identity.record` | `UserOrOperator(agent:READ)` |
+| `identity.recordPut` | `UserOrOperator(agent:UPDATE)` |
 | `identity.rekey` | `Operator`, local only |
-| `identity.requests` | `Cap(agent:READ)` |
+| `identity.requests` | `UserOrOperator(agent:READ)` |
 | `identity.resetLog` | `Operator` |
 | `identity.resolve` | `Cap(agent:READ)` |
+| `identity.signHolderFact` | `Operator`, local only |
 | `identity.status` | `Cap(agent:READ)` |
 | `identity.unlinkSelf` | `UserLoginOrOperator(agent:UPDATE)` |
 | `identity.unwrapRecordKey` | `Operator`, local only |
@@ -436,7 +421,6 @@ the guard checked:
 | `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
 | `runtime.setUnytMembraneProof` | `Operator` |
-| `runtime.storageStatus` | `Open` |
 | `runtime.tlsDomain` | `Open` |
 | `runtime.unytAgentKey` | `Operator` |
 | `runtime.unytHotAgentPubkey` | `Operator` |
@@ -467,11 +451,6 @@ the guard checked:
 | `sfu.startRoom` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.status` | `Cap(neighbourhood:READ)` |
 | `sfu.stopRoom` | `Cap(neighbourhood:UPDATE)` |
-| `storage.keys` | `Operator` |
-| `storage.reencrypt` | `Operator`, local only |
-| `storage.rotatePersonKey` | `Operator` |
-| `storage.rotateSecret` | `Operator`, local only |
-| `storage.unlock` | `Operator`, local only |
 | `user.create` | `Cap(runtime.user_management:CREATE)` |
 | `user.credits` | `Operator` |
 | `user.currentSession` | `Open` |
