@@ -738,7 +738,10 @@ fn backfill_installed_network_seed(seed: Option<String>) {
     }
     match seed.filter(|seed| !seed.is_empty()) {
         Some(seed) => {
-            info!("Recording the installed Unyt cell's network seed {:?}", seed);
+            info!(
+                "Recording the installed Unyt cell's network seed {:?}",
+                seed
+            );
             if let Err(e) = db.set_setting(INSTALLED_NETWORK_SEED_KEY, &seed) {
                 warn!("Failed to store the installed Unyt network seed: {}", e);
             }
@@ -1906,7 +1909,10 @@ async fn process_settlement(id: &str, tx: &JsonValue, driver: SettlementDriver) 
     let network_id = match crate::db_backend::db_backend().get_unyt_settlement(id) {
         Ok(Some(row)) => row.network_id,
         Ok(None) => {
-            warn!("Unyt settlement {} has no recorded row; not processing it", id);
+            warn!(
+                "Unyt settlement {} has no recorded row; not processing it",
+                id
+            );
             return;
         }
         Err(e) => {
@@ -1954,7 +1960,9 @@ const SETTLEMENT_RETRY_BATCH: i64 = 10;
 /// [`SETTLEMENT_RETRY_BATCH`] of them. Each retry runs as its own task under its claim,
 /// so one stalled conductor lookup holds up neither the other retries nor this poll.
 async fn retry_due_settlements() {
-    let due = match crate::db_backend::db_backend().due_unyt_settlements(&installed_network_seed(), SETTLEMENT_RETRY_BATCH) {
+    let due = match crate::db_backend::db_backend()
+        .due_unyt_settlements(&installed_network_seed(), SETTLEMENT_RETRY_BATCH)
+    {
         Ok(due) => due,
         Err(e) => {
             warn!("Failed to list pending Unyt settlements: {}", e);
@@ -3102,8 +3110,10 @@ mod tests {
             "counterparty": [wallet]
         });
         Ad4mDb::with_global_instance(|db| {
-            db.create_payment_request(&did, "3.25", request_hash).unwrap();
-            db.record_unyt_settlement(&id, &seed, &tx.to_string()).unwrap();
+            db.create_payment_request(&did, "3.25", request_hash)
+                .unwrap();
+            db.record_unyt_settlement(&id, &seed, &tx.to_string())
+                .unwrap();
         });
         // The snapshot: request pending, row pending, no balance.
         let snapshot = Ad4mDb::with_global_instance(|db| db.export_all_to_json().unwrap());
@@ -3125,7 +3135,9 @@ mod tests {
         // The restore lands while the settlement is in flight.
         Ad4mDb::with_global_instance(|db| db.import_from_json(snapshot, None).unwrap());
         assert_eq!(
-            crate::db_backend::db_backend().get_user_credits(&email).unwrap(),
+            crate::db_backend::db_backend()
+                .get_user_credits(&email)
+                .unwrap(),
             0.0
         );
 
@@ -3142,7 +3154,9 @@ mod tests {
         .await;
         // Settled only together with its credit.
         assert_eq!(
-            crate::db_backend::db_backend().get_user_credits(&email).unwrap(),
+            crate::db_backend::db_backend()
+                .get_user_credits(&email)
+                .unwrap(),
             3.25,
             "the restored pending row is never closed without its credit"
         );
@@ -3152,10 +3166,20 @@ mod tests {
         retry_due_settlements().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let db = crate::db_backend::db_backend();
-        assert_eq!(db.get_user_credits(&email).unwrap(), 3.25, "credited exactly once");
-        assert_eq!(db.get_unyt_settlement(&id).unwrap().unwrap().status, "settled");
         assert_eq!(
-            db.get_payment_request_by_hash(request_hash).unwrap().unwrap().status,
+            db.get_user_credits(&email).unwrap(),
+            3.25,
+            "credited exactly once"
+        );
+        assert_eq!(
+            db.get_unyt_settlement(&id).unwrap().unwrap().status,
+            "settled"
+        );
+        assert_eq!(
+            db.get_payment_request_by_hash(request_hash)
+                .unwrap()
+                .unwrap()
+                .status,
             "completed"
         );
 
@@ -3269,14 +3293,15 @@ mod tests {
 
     /// A mock conductor that answers nothing but counts the requests it gets: a test whose
     /// HF unit index is stored must make no conductor call at all.
-    fn count_conductor_calls(mut receiver: mpsc::UnboundedReceiver<Envelope>) -> Arc<StdMutex<usize>> {
+    fn count_conductor_calls(
+        mut receiver: mpsc::UnboundedReceiver<Envelope>,
+    ) -> Arc<StdMutex<usize>> {
         let calls = Arc::new(StdMutex::new(0usize));
         let counted = calls.clone();
         tokio::spawn(async move {
             while let Some(envelope) = receiver.recv().await {
                 *counted.lock().unwrap() += 1;
-                if let HolochainServiceRequest::CallZomeFunction { response, .. } =
-                    envelope.request
+                if let HolochainServiceRequest::CallZomeFunction { response, .. } = envelope.request
                 {
                     let _ = response.send(HolochainServiceResponse::CallZomeFunction(Err(
                         deno_core::anyhow::anyhow!("no conductor call expected"),
@@ -3305,7 +3330,9 @@ mod tests {
         let id = namespaced_settlement_id(&other, "proposal-x");
         let tx = json!({ "proposal": "proposal-x", "tx_type": "Accept",
             "amount": { "2": "1" }, "counterparty": ["x"] });
-        assert!(db.record_unyt_settlement(&id, &other, &tx.to_string()).unwrap());
+        assert!(db
+            .record_unyt_settlement(&id, &other, &tx.to_string())
+            .unwrap());
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap().unwrap();
         assert_eq!(row.status, "pending");
@@ -3342,7 +3369,10 @@ mod tests {
         });
         handle_signal(&first).await;
         let first_id = namespaced_settlement_id(&seed, &format!("proposal-first-{tag}"));
-        assert_eq!(db.get_unyt_settlement(&first_id).unwrap().unwrap().status, "settled");
+        assert_eq!(
+            db.get_unyt_settlement(&first_id).unwrap().unwrap().status,
+            "settled"
+        );
 
         for n in 1..2000 {
             let id = namespaced_settlement_id(&seed, &format!("bulk-{n}-{tag}"));
@@ -3383,7 +3413,8 @@ mod tests {
         let installed = format!("unyt-installed-{tag}");
         let next = format!("unyt-next-{tag}");
         let db = crate::db_backend::db_backend();
-        db.set_setting(INSTALLED_NETWORK_SEED_KEY, &installed).unwrap();
+        db.set_setting(INSTALLED_NETWORK_SEED_KEY, &installed)
+            .unwrap();
         db.set_setting(&format!("unyt_hf_unit_index:{installed}"), "2")
             .unwrap();
         // The next network uses another HF index; reading under it would credit 999.
@@ -3424,7 +3455,10 @@ mod tests {
             ))
             .unwrap();
         let foreign_row = db
-            .get_unyt_settlement(&namespaced_settlement_id(&next, &format!("proposal-new-{tag}")))
+            .get_unyt_settlement(&namespaced_settlement_id(
+                &next,
+                &format!("proposal-new-{tag}"),
+            ))
             .unwrap();
 
         check_pending_payments().await;
@@ -3435,8 +3469,14 @@ mod tests {
         let signal_row = signal_row.expect("the signal is recorded under the installed network");
         assert_eq!(signal_row.network_id, installed);
         assert_eq!(signal_row.status, "settled");
-        assert!(foreign_row.is_none(), "nothing is recorded under the next network");
-        assert_eq!(pending_status, "settled", "the poll retries the installed network's row");
+        assert!(
+            foreign_row.is_none(),
+            "nothing is recorded under the next network"
+        );
+        assert_eq!(
+            pending_status, "settled",
+            "the poll retries the installed network's row"
+        );
         assert_eq!(db.get_user_credits(&email).unwrap(), 8.0);
         assert_eq!(*calls.lock().unwrap(), 0);
     }
@@ -3483,10 +3523,16 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let db = crate::db_backend::db_backend();
-        assert_eq!(installed_network_seed(), JoiningConfig::mainnet().network_seed);
+        assert_eq!(
+            installed_network_seed(),
+            JoiningConfig::mainnet().network_seed
+        );
 
         backfill_installed_network_seed(None);
-        assert!(db.get_setting(INSTALLED_NETWORK_SEED_KEY).unwrap().is_none());
+        assert!(db
+            .get_setting(INSTALLED_NETWORK_SEED_KEY)
+            .unwrap()
+            .is_none());
 
         backfill_installed_network_seed(Some("unyt-test-net-0-61".into()));
         assert_eq!(installed_network_seed(), "unyt-test-net-0-61");
@@ -3494,5 +3540,4 @@ mod tests {
         backfill_installed_network_seed(Some("prod-1-0-0".into()));
         assert_eq!(installed_network_seed(), "unyt-test-net-0-61");
     }
-
 }

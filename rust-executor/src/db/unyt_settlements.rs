@@ -357,11 +357,17 @@ impl Ad4mDb {
             let tx_json = row["tx_json"]
                 .as_str()
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("unyt_settlement {} without tx_json in import", id))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!("unyt_settlement {} without tx_json in import", id)
+                })?;
             // The poll parses tx_json as JSON and ignores a row that fails; reject it here,
             // before the commit, so the obligation is not silently dropped.
             serde_json::from_str::<serde_json::Value>(tx_json).map_err(|e| {
-                anyhow::anyhow!("unyt_settlement {} has invalid tx_json in import: {}", id, e)
+                anyhow::anyhow!(
+                    "unyt_settlement {} has invalid tx_json in import: {}",
+                    id,
+                    e
+                )
             })?;
             let network_id = row["network_id"]
                 .as_str()
@@ -652,7 +658,9 @@ mod tests {
         let target = db();
         user(&target, "host@t");
         target.set_user_credits("host@t", 7.0).unwrap();
-        target.record_unyt_settlement("net:local", "net", "{}").unwrap();
+        target
+            .record_unyt_settlement("net:local", "net", "{}")
+            .unwrap();
 
         let snapshot = serde_json::json!({
             "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
@@ -673,7 +681,6 @@ mod tests {
         assert_eq!(target.get_user_credits("host@t").unwrap(), 1.0);
         assert!(target.get_unyt_settlement("net:local").unwrap().is_none());
     }
-
 
     /// A settlement row without its network or transaction could never be retried, so it
     /// fails the import and rolls the billing state back.
@@ -703,14 +710,23 @@ mod tests {
         let target = db();
         user(&target, "host@t");
         target.set_user_credits("host@t", 7.0).unwrap();
-        target.record_unyt_settlement("net:local", "net", "{}").unwrap();
-        for bad in [serde_json::json!("12"), serde_json::json!(true), serde_json::json!({})] {
+        target
+            .record_unyt_settlement("net:local", "net", "{}")
+            .unwrap();
+        for bad in [
+            serde_json::json!("12"),
+            serde_json::json!(true),
+            serde_json::json!({}),
+        ] {
             let snapshot = serde_json::json!({
                 "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
                            "password_hash": "x", "remaining_credits": bad}],
                 "unyt_settlements": [],
             });
-            assert!(target.import_from_json(snapshot, None).is_err(), "{bad} must fail");
+            assert!(
+                target.import_from_json(snapshot, None).is_err(),
+                "{bad} must fail"
+            );
             assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
             assert!(target.get_unyt_settlement("net:local").unwrap().is_some());
         }
@@ -731,9 +747,11 @@ mod tests {
         let db = db();
         db.add_user("payer@t", "did:key:payer", "hash").unwrap();
         db.set_user_credits("payer@t", 0.0).unwrap();
-        db.create_payment_request("did:key:payer", "4", "uhCkkC").unwrap();
+        db.create_payment_request("did:key:payer", "4", "uhCkkC")
+            .unwrap();
         db.complete_payment_request("uhCkkC").unwrap();
-        db.record_unyt_settlement("net:uhCkkC", "net", "{}").unwrap();
+        db.record_unyt_settlement("net:uhCkkC", "net", "{}")
+            .unwrap();
         assert_eq!(
             db.settle_incoming_payment("net:uhCkkC", "payer@t", 4.0, Some("uhCkkC"))
                 .unwrap(),
@@ -753,7 +771,10 @@ mod tests {
     }
 
     fn request_status(db: &Ad4mDb, hash: &str) -> String {
-        db.get_payment_request_by_hash(hash).unwrap().unwrap().status
+        db.get_payment_request_by_hash(hash)
+            .unwrap()
+            .unwrap()
+            .status
     }
 
     /// A full rollback restores the tracked request with the balance and the ledger: the
@@ -768,7 +789,8 @@ mod tests {
             db.set_user_credits("payer@t", B).unwrap();
             db.create_payment_request("did:key:payer", "4", "uhCkkR")
                 .unwrap();
-            db.record_unyt_settlement("net:uhCkkR", "net", "{}").unwrap();
+            db.record_unyt_settlement("net:uhCkkR", "net", "{}")
+                .unwrap();
         };
         let old = db();
         setup(&old);
@@ -802,11 +824,15 @@ mod tests {
         target
             .create_payment_request("did:key:payer", "4", "uhCkkR")
             .unwrap();
-        target.record_unyt_settlement("net:uhCkkR", "net", "{}").unwrap();
+        target
+            .record_unyt_settlement("net:uhCkkR", "net", "{}")
+            .unwrap();
         target
             .settle_incoming_payment_for_did("net:uhCkkR", "did:key:payer", 4.0, Some("uhCkkR"))
             .unwrap();
-        target.record_unyt_settlement("net:local", "net", "{}").unwrap();
+        target
+            .record_unyt_settlement("net:local", "net", "{}")
+            .unwrap();
 
         for bad_user in [
             serde_json::json!({"did": "did:key:x", "remaining_credits": 1.0}),
@@ -836,7 +862,8 @@ mod tests {
         let db = db();
         db.add_user("payer@t", "did:key:payer", "hash").unwrap();
         db.set_user_credits("payer@t", 7.0).unwrap();
-        db.create_payment_request("did:key:payer", "4", "uhCkkZ").unwrap();
+        db.create_payment_request("did:key:payer", "4", "uhCkkZ")
+            .unwrap();
         db.record_unyt_settlement("net:keep", "net", "{}").unwrap();
 
         let snapshot = serde_json::json!({
@@ -857,8 +884,10 @@ mod tests {
         let db = db();
         db.add_user("payer@t", "did:key:payer", "hash").unwrap();
         db.set_user_credits("payer@t", 0.0).unwrap();
-        db.create_payment_request("did:key:payer", "4", "uhCkkp").unwrap();
-        db.record_unyt_settlement("net:uhCkkp", "net", "{}").unwrap();
+        db.create_payment_request("did:key:payer", "4", "uhCkkp")
+            .unwrap();
+        db.record_unyt_settlement("net:uhCkkp", "net", "{}")
+            .unwrap();
 
         // An import replaces payer@t with another agent; the payer now has a new name.
         db.import_from_json(
@@ -889,7 +918,6 @@ mod tests {
             .is_err());
     }
 
-
     /// The due query seeks the pending index by network and needs no sort.
     #[test]
     fn the_due_query_uses_the_pending_network_index() {
@@ -914,5 +942,4 @@ mod tests {
         );
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
-
 }
