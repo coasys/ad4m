@@ -4367,7 +4367,9 @@ impl SparqlStore {
                     };
                     let Ok(segment) = segment else { return };
                     if quad_tx
-                        .send(build_segment_quads(store, &ends_keys, signers, &ready, &segment))
+                        .send(build_segment_quads(
+                            store, &ends_keys, signers, &ready, &segment,
+                        ))
                         .is_err()
                     {
                         return;
