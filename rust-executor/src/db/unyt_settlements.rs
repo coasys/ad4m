@@ -342,7 +342,12 @@ impl Ad4mDb {
             let id = row["id"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("unyt_settlement without an id in import"))?;
-            let status = row["status"].as_str().unwrap_or("pending");
+            // The status decides whether the poll may still pay this row, so it must be
+            // there and be one this table knows: a row imported as `pending` under a
+            // balance that already contains its payment would be credited again.
+            let status = row["status"].as_str().ok_or_else(|| {
+                anyhow::anyhow!("unyt_settlement {} has no status string in import", id)
+            })?;
             if !matches!(status, "pending" | "settled" | "ignored") {
                 return Err(anyhow::anyhow!(
                     "unyt_settlement {} has unknown status {:?} in import",
@@ -698,6 +703,37 @@ mod tests {
             });
             assert!(target.import_from_json(snapshot, None).is_err());
             assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
+        }
+    }
+
+    /// A row whose status is missing or is not a string is refused: importing it as
+    /// `pending` under a balance that already contains its payment would let the poll
+    /// credit that payment again.
+    #[test]
+    fn a_settlement_row_without_a_status_string_fails_the_import() {
+        let target = db();
+        user(&target, "host@t");
+        target.set_user_credits("host@t", 7.0).unwrap();
+        target
+            .record_unyt_settlement("net:local", "net", "{}")
+            .unwrap();
+        for bad in [
+            serde_json::json!({"id": "net:x", "tx_json": "{}", "network_id": "net"}),
+            serde_json::json!({"id": "net:x", "status": null, "tx_json": "{}", "network_id": "net"}),
+            serde_json::json!({"id": "net:x", "status": 1, "tx_json": "{}", "network_id": "net"}),
+            serde_json::json!({"id": "net:x", "status": true, "tx_json": "{}", "network_id": "net"}),
+        ] {
+            let snapshot = serde_json::json!({
+                "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                           "password_hash": "x", "remaining_credits": 1.0}],
+                "unyt_settlements": [bad],
+            });
+            assert!(
+                target.import_from_json(snapshot, None).is_err(),
+                "{bad} must fail"
+            );
+            assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
+            assert_eq!(settlement(&target, "net:local").status, "pending");
         }
     }
 
