@@ -2674,12 +2674,23 @@ mod tests {
         let db = crate::db_backend::db_backend();
         db.set_setting(crate::unyt_join::PROVISION_SETTING, "")
             .unwrap();
-        db.set_setting(
-            "unyt_joining_config",
-            &serde_json::to_string(&JoiningConfig::mainnet()).unwrap(),
-        )
-        .unwrap();
         forget_bootstrap_auth();
+    }
+
+    /// Stores `config` the only way the executor reads it: as the stored provision.
+    fn store_test_joining_config(config: &JoiningConfig) {
+        let provision = crate::unyt_join::StoredProvision {
+            config: config.clone(),
+            membrane_proof: String::new(),
+            dna_hash: String::new(),
+            agent_key: String::new(),
+        };
+        crate::db_backend::db_backend()
+            .set_setting(
+                crate::unyt_join::PROVISION_SETTING,
+                &serde_json::to_string(&provision).unwrap(),
+            )
+            .unwrap();
     }
 
     /// The bootstrap-auth tests share the global settings table: run them one at a time.
@@ -2772,12 +2783,7 @@ mod tests {
         let mut next = old.clone();
         next.auth_server_url = "https://auth-B.test".into();
         next.bootstrap_url = "https://bootstrap-B.test".into();
-        crate::db_backend::db_backend()
-            .set_setting(
-                "unyt_joining_config",
-                &serde_json::to_string(&next).unwrap(),
-            )
-            .unwrap();
+        store_test_joining_config(&next);
         assert_eq!(snapshot.0, old);
         assert_eq!(snapshot.1.as_deref(), Some("material-A"));
         assert_eq!(space_override_snapshot("cell"), (next, None));
@@ -2839,12 +2845,7 @@ mod tests {
         let mut next = old.clone();
         next.auth_server_url = "https://different-auth.test".into();
         next.bootstrap_url = "https://different-bootstrap.test".into();
-        crate::db_backend::db_backend()
-            .set_setting(
-                "unyt_joining_config",
-                &serde_json::to_string(&next).unwrap(),
-            )
-            .unwrap();
+        store_test_joining_config(&next);
         setup_bootstrap_auth_with(&fake).await.unwrap();
         assert_eq!(
             *fake.created_for.lock().unwrap(),
@@ -2855,12 +2856,7 @@ mod tests {
         assert!(bound_auth_material_for("same-cell", &next.auth_server_url).is_some());
         // Bootstrap/relay changes must also reapply even when the credential is reusable.
         next.relay_url = "https://different-relay.test".into();
-        crate::db_backend::db_backend()
-            .set_setting(
-                "unyt_joining_config",
-                &serde_json::to_string(&next).unwrap(),
-            )
-            .unwrap();
+        store_test_joining_config(&next);
         setup_bootstrap_auth_with(&fake).await.unwrap();
         assert_eq!(fake.created_for.lock().unwrap().len(), 2);
         assert_eq!(*fake.restarts.lock().unwrap(), 3);
