@@ -11139,8 +11139,7 @@ async fn a_take_of_an_older_master_keeps_the_newer_one() {
         "the take reports the index the vault keeps, not the taken key's"
     );
     // #2 is the other app's acquisition, not this take's: the take's own store answered
-    // `AlreadyNewer`, so it has no receipt, and its mark does not say this device holds #2
-    // (Lal's review of #1673, P2a).
+    // `AlreadyNewer`, so it has no receipt, and its mark does not say this device holds #2.
     let opened = record::read(&desk, &SharedVault(shared.clone()), &did)
         .await
         .unwrap()
@@ -11749,8 +11748,7 @@ async fn a_promote_never_replaces_a_newer_kept_key() {
         "the newer kept key survives the older key's promotion"
     );
     // #2 is the other app's acquisition: the promote kept nothing of its own, so it writes no
-    // receipt and its mark leaves d1 as the record had it, never `true` for #2 (Lal's review
-    // of #1673, P2a).
+    // receipt and its mark leaves d1 as the record had it, never `true` for #2.
     let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
     assert_eq!(
         opened.record.devices["d1"].master_index,
@@ -12867,7 +12865,7 @@ impl Vault for CancelRecordUnlock<'_> {
     }
 }
 
-/// Lal's finding on the take's owed mark, (a): the completion's unlock is cancelled, so the
+/// The take's owed mark: the completion's unlock is cancelled, so the
 /// mark stays owed with nothing in memory or in the inbox to recall it — only the desk's
 /// `MarkOwed` custody note, written before the store. The next `refresh_master` makes the mark
 /// from that note and clears it: the record lists the desk holding #1 and its recovery key is
@@ -12950,7 +12948,7 @@ async fn a_cancelled_completion_of_a_pending_take_is_repaired_by_the_next_refres
     assert_eq!(w.b_vault.unlocks().len(), unlocks);
 }
 
-/// (b): the completion's record put fails once (the store is down); the note stays. The next
+/// The completion's record put fails once (the store is down); the note stays. The next
 /// refresh repairs the mark from it and clears it.
 #[tokio::test]
 async fn a_failed_put_of_a_pending_take_is_repaired_by_the_next_refresh() {
@@ -13276,7 +13274,7 @@ fn note_of(vault: &dyn Vault, scid: &str, key_id: &str) -> Option<CustodyNote> {
     vault.custody_note(scid, key_id).unwrap()
 }
 
-/// Lal's finding (1) at 08973ff97. B's take stores #1, but its mark is refused while the
+/// B's take stores #1, but its mark is refused while the
 /// recovery pair is stale, its completion never runs, and the message leaves the inbox. A then re-attests with #1:
 /// the pair is current, and B's entry still says `false`, so nothing in the record says B owes
 /// a mark. B's custody note does: B's next refresh enrols B as the device (no prompt) and clears
@@ -13323,7 +13321,7 @@ async fn a_failed_take_is_enrolled_by_its_refresh_after_another_device_reatteste
     assert_eq!(note_of(&w.b_vault, &w.scid, &w.d2), None, "the note is met");
 }
 
-/// Lal's finding (2) at 08973ff97. Two apps share one vault on a computer: A (`d1`, the
+/// Two apps share one vault on a computer: A (`d1`, the
 /// creator) and B (`d2`); a third app keeps #0 on a vault of its own. B took #0 and then
 /// removed it (its note says released; the shared
 /// vault forgot the key). A rotates to #1 with the words; its hand-over write fails, so the
@@ -13615,7 +13613,7 @@ impl ExecutorRpc for RemovalBeforeRecordPut<'_> {
     }
 }
 
-/// Lal's P3 at 08973ff97: B's removal runs between a refresh's re-mark decision and its put.
+/// B's removal runs between a refresh's re-mark decision and its put.
 /// A (`d1`) and C both hold #0; A's entry was lost and a duplicate take on A's shared vault
 /// noted the mark owed (its own mark failed). A's refresh decides the repair, reads the record
 /// and checks the note; another app on the same vault and device then removes the key —
@@ -15161,7 +15159,7 @@ impl ExecutorRpc for RemovalBeforeHandOver<'_> {
     }
 }
 
-/// Lal's P2 (hand_over asserts holding though a release won). A rotates to #1 on a vault it
+/// `hand_over` must not assert holding when a release won. A rotates to #1 on a vault it
 /// shares with another app; at the hand-over the other app removes A's copy (C keeps #1, so
 /// the check passes): released, `false` written, stopped before its forget. The hand-over's
 /// mark then goes through the note gate: under the release it writes `holdsMaster: false`,
@@ -15286,7 +15284,7 @@ impl ExecutorRpc for Phased<'_> {
     }
 }
 
-/// Lal's P2 (a rollback undoes a second, identical release). A's note is an owed mark; two
+/// A rollback must not undo a second, identical release. A's note is an owed mark; two
 /// apps on A's device remove A's copy at once and read the same custody epoch, so their
 /// releases look alike but for their tokens. The first fails after the second wrote its
 /// `false`: its rollback must leave the second's release in place. A refresh then owes
@@ -15452,8 +15450,8 @@ async fn assert_take_converged(
     );
 }
 
-/// Lal's P2 (a crash after the store, before the note). B's take stores the key and stops
-/// there (no note in the old order, no ack, no mark). The intent written before the store
+/// A crash after the store, before the note. B's take stores the key and stops
+/// there (no ack, no mark). The intent written before the store
 /// owes the mark: the restart's refresh takes the waiting message again and marks B.
 #[tokio::test]
 async fn a_take_cut_off_after_its_store_is_marked_by_the_restart() {
@@ -15517,8 +15515,7 @@ async fn a_stale_intent_marks_nothing_and_is_cleared() {
     assert_eq!(note_of(&vault, &scid, "d1"), None);
 }
 
-/// Lal's P2 (a crash after the promote, before the note), changed by the review of #1673
-/// (P2b): an intent proves no acquisition. A rotation on A (whose entry says `false`) is cut
+/// A crash after the promote, before the note: an intent proves no acquisition. A rotation on A (whose entry says `false`) is cut
 /// off after its publish; the refresh promotes the staged #1 and stops before its receipt. The
 /// next refresh cannot tell this promote from another app's on the shared vault: it clears
 /// the open intent and marks nothing. The key stays kept; A stays unmarked (an under-claim,
@@ -15620,7 +15617,7 @@ impl ExecutorRpc for TakeAt<'_> {
     }
 }
 
-/// Lal's P3 (a `Forgot::Kept` rollback erases a later take). A's removal releases its copy;
+/// A `Forgot::Kept` rollback must not erase a later take. A's removal releases its copy;
 /// before its `false` lands, another app on A's device takes the key again (stored, marked
 /// `true`, its receipt and the release below it cleared, acked). The removal finds its
 /// release gone and stops ([`ClientError::CustodyNoteMoved`]): it released nothing, and the
@@ -15669,7 +15666,7 @@ async fn a_removal_that_kept_a_later_take_leaves_it_marked() {
     );
 }
 
-/// Lal's P3 (the owed mark's epoch read after the store). Another app's custody change lands
+/// The owed mark's epoch is not one read after the store. Another app's custody change lands
 /// right after B's store; the intent B noted names the epoch read before its store, never the
 /// later change.
 #[tokio::test]
@@ -15719,7 +15716,7 @@ async fn mark_of<R: ExecutorRpc>(
     (entry.holds_master, entry.master_index)
 }
 
-/// Lal's P2a (an intent certifies another app's acquisition). A's entry says `false`; a
+/// An intent must not certify another app's acquisition. A's entry says `false`; a
 /// rotation on A is cut off after its publish (#1 staged). A's refresh writes its intent and
 /// stops before its promote. Another app on the same vault, with another device key, then
 /// promotes #1. A's next refresh must not mark A holding #1 from its own intent: A never
@@ -15787,7 +15784,7 @@ async fn an_intent_never_certifies_another_apps_acquisition() {
     );
 }
 
-/// Lal's P2b, schedule 1 (an uncommitted intent opens the custody gate). C holds #0, and #0
+/// An uncommitted intent must not open the custody gate. C holds #0, and #0
 /// waits in A's inbox. R removes A's copy: released, `false` written, stopped before its
 /// forget. T takes the waiting key: its intent replaces R's release, then T stops before its
 /// store. H, a mark that was delayed, writes now. It must not write `true`: R's forget then
@@ -15911,7 +15908,7 @@ impl ExecutorRpc for RemovalAfterPublish<'_> {
     }
 }
 
-/// Lal's P2b, schedule 2 (the already-promoted fallback replaces a release). A's rotation
+/// The already-promoted fallback must not replace a release. A's rotation
 /// writes its intent over R's release; its acquisition finds #1 promoted by another app and
 /// moves no epoch. The hand-over's mark must not write `true`: R's forget still lands, and
 /// C's removal would delete the only copy.
@@ -15978,7 +15975,7 @@ async fn an_already_promoted_acquisition_never_opens_a_release() {
     assert_eq!(c_vault.master_index(&scid).unwrap(), Some(1));
 }
 
-/// Lal's P3a (r6 F5). R reads the custody epoch and stops before its release. Another app on
+/// R reads the custody epoch and stops before its release. Another app on
 /// A's device completes a take of the same key meanwhile (stored, its note cleared, its mark
 /// `true` in the record already). R then releases, writes `false` and forgets at the epoch it
 /// read. The record must end true to the vault: `holdsMaster: true` exactly when the vault
@@ -16068,7 +16065,7 @@ impl ExecutorRpc for Nested<'_> {
     }
 }
 
-/// Lal's P3b (nested rollback). A owes its mark for #0 (a take whose mark failed: note O).
+/// Nested rollback. A owes its mark for #0 (a take whose mark failed: note O).
 /// R1 releases over O; R2 releases over R1's release. R1 fails, then R2 fails. Nothing was
 /// released, so O must come back, and the next refresh marks A holding #0.
 #[tokio::test]
@@ -16176,7 +16173,7 @@ fn assert_round_trips(note: &CustodyNote) {
     assert_eq!(&back, note);
 }
 
-/// Lal's P3 (releases never retired). A removal on a vault that is already empty (a retry after
+/// Releases are retired. A removal on a vault that is already empty (a retry after
 /// an uncertain answer, the person pressing remove again) passes the another-copy check, and its
 /// release stays. The release of the earlier removal below it is retired, so the note stays one
 /// layer deep however many times the removal runs, and its JSON stays decodable.
@@ -16340,7 +16337,7 @@ async fn holding_of(
     (entry.holds_master, entry.master_index, entry.vault)
 }
 
-/// Lal's root cause 1 (one deletable copy counted twice). Two apps on one computer speak
+/// One deletable copy is not counted twice. Two apps on one computer speak
 /// through two executors (two device keys) and share one vault. Both take the master key and
 /// both are marked `holdsMaster: true`, each with the vault's id. They are one physical copy:
 /// a removal through either app is refused as the only copy, and the vault keeps the key.
@@ -16938,8 +16935,7 @@ impl ExecutorRpc for MarkThenRemoveAfterRemovalWrite<'_> {
     }
 }
 
-/// Lal's P1 at f7d898a53: a sibling's outstanding mark re-advertises a vault that a removal is
-/// about to empty. Device keys A and B are on vault V; C keeps the copy on vault W; all hold
+/// A sibling's outstanding mark must not re-advertise a vault that a removal is about to empty. Device keys A and B are on vault V; C keeps the copy on vault W; all hold
 /// master #0.
 ///
 /// 1. B's take of #0 on V landed: its receipt is in B's note. Its mark has not landed.
@@ -17102,8 +17098,8 @@ impl ExecutorRpc for StoreAroundRemovalWrite<'_> {
     }
 }
 
-/// Lal's P3 at f7d898a53: an acquisition after the removal check left the other holders on the
-/// kept vault `false`. Device keys A, B and D are on vault V and listed `true` with #0, their
+/// An acquisition after the removal check must not leave the other holders on the kept vault
+/// `false`. Device keys A, B and D are on vault V and listed `true` with #0, their
 /// receipts cleared; C keeps #0 on vault W. A's removal passes its check; then D stores #0 on V
 /// again (the custody epoch moves); A's write marks every entry on V `false`; D's own mark
 /// lands. A's forget finds the key installed since and keeps it.
@@ -17478,7 +17474,7 @@ async fn one_copy_left(
     }
 }
 
-/// Lal's P1 at bd396608c, first variant: B's mark reads the custody epoch e, its receipt for
+/// A whole removal inside a mark: B's mark reads the custody epoch e, its receipt for
 /// #0, no removal of V pending and #0 kept; then A runs a whole removal of V (V is empty, at a
 /// later epoch, and A's release is off V's note again); then B's record write; then C removes W
 /// before B's check after its write.
@@ -17565,7 +17561,7 @@ async fn a_mark_that_read_custody_before_a_whole_removal_of_its_vault_writes_no_
     one_copy_left(&c, &shared, &c_vault, &did, &removed, &c_removed).await;
 }
 
-/// Lal's P1 at bd396608c, second variant: B's mark reads epoch e, its receipt for #0, no removal
+/// A removal started after a new store, inside a mark: B's mark reads epoch e, its receipt for #0, no removal
 /// of V pending and #0 kept; then another app stores #0 on V again (epoch e+1) and A's removal
 /// of V starts at e+1 (its release on V's note reads e+1) and writes its `false`; then B's
 /// record write; then C removes W before B's check after its write; then A forgets V.
@@ -17725,7 +17721,7 @@ impl ExecutorRpc for EmptiedUnderMarkAgain<'_> {
     }
 }
 
-/// Lal's P1 at bd396608c, on the re-mark after a kept forget: it reads the custody epoch, the
+/// A whole removal inside the re-mark after a kept forget: the re-mark reads the custody epoch, the
 /// key V keeps and no removal of V pending; then D removes V whole (V is empty, at a later
 /// epoch, and D's release is off V's note again); then its record write; then C removes W before
 /// its check after the write.
@@ -19320,7 +19316,7 @@ async fn a_kept_forget_skips_every_remarked_sibling_at_once() {
     assert!(racing.rpc().done.get());
 }
 
-/// Lal's P3 at bd396608c: a removal cut off after its write leaves its release on A's note and
+/// A removal cut off after its write leaves its release on A's note and
 /// on the note of vault V. A's next take clears A's note, so the next removal does not find
 /// that release below its own, and the release on V's note lost its last reference. Each
 /// cut-off-and-take cycle must not add a layer to V's note for good: a removal's release on V's
