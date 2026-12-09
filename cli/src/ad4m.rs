@@ -114,7 +114,7 @@ enum Domain {
     Log,
     /// Join the HoloFuel (Unyt) network through the AD4M hosting index
     #[command(
-        long_about = "Join HoloFuel through the AD4M hosting index. Typical flow: host-signup -> verify-email -> join -> status. Existing account: login -> join. request-proof is an advanced/debug step."
+        long_about = "Join HoloFuel through the AD4M hosting index. Typical flow: host-signup -> verify-email -> join -> status. Existing account: login -> join. request-proof is an advanced/debug step.\n\nsignup, login, verify-email and delete-host talk only to the index. join and the wallet reads need the executor's admin credential, and join must run on the executor machine:\n  ad4m unyt host-signup --email you@example.org\n  ad4m unyt verify-email --code 123456\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status"
     )]
     Unyt {
         #[command(subcommand)]
@@ -158,6 +158,14 @@ async fn main() -> Result<()> {
     if let Domain::Unyt { command } = &args.domain {
         command.preflight()?;
         command.check_auth(args.admin_credential.as_deref(), args.no_capability)?;
+        if command.needs_local_executor() {
+            // unytJoin is local-only: refuse before the index registers a key and issues a proof.
+            let url = match &args.executor_url {
+                Some(url) => url.clone(),
+                None => crate::startup::get_executor_url()?,
+            };
+            unyt::require_loopback_executor(&url)?;
+        }
         if command.index_only() {
             if let Domain::Unyt { command } = args.domain {
                 unyt::run(None, command).await?;
