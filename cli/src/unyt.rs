@@ -106,6 +106,17 @@ impl UnytFunctions {
         Ok(())
     }
 
+    /// Index-flow joins call the local-only `runtime.unytJoin` after requesting a proof.
+    pub fn needs_local_executor(&self) -> bool {
+        matches!(
+            self,
+            Self::Join {
+                provision_file: None,
+                ..
+            }
+        )
+    }
+
     /// Commands that only talk to the index: no executor connection needed.
     pub fn index_only(&self) -> bool {
         matches!(
@@ -159,6 +170,35 @@ fn save_private_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// Remove the session only if it is still the one whose host was deleted: a `login`
+/// that saved another account meanwhile keeps its session.
+fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) {
+    if load_session(path).ok().as_ref() == Some(deleted) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Export a raw provision for `join --provision-file` without replacing any existing
+/// file, such as the session or the bound retry cache.
+fn export_no_clobber(path: &Path, value: &impl Serialize) -> Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(&serde_json::to_vec_pretty(value)?)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path).map_err(|e| {
+        anyhow!(
+            "{}: {} (refusing to overwrite an existing file)",
+            path.display(),
+            e.error
+        )
+    })?;
+    Ok(())
+}
+
 pub fn load_session(path: &Path) -> Result<HostSession> {
     let bytes = std::fs::read(path).with_context(|| {
         format!(
@@ -180,9 +220,32 @@ struct SavedProof {
     provision: Value,
 }
 
-fn proof_path(session_file: &Path, key: &str) -> PathBuf {
-    // Encode rather than interpolate an untrusted key as a path component.
-    let key_hex: String = key.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+/// `runtime.unytJoin` is local-only, so a join through a non-loopback executor URL would
+/// spend a proof request and then fail with 403. Refuse it before contacting the index.
+pub fn require_loopback_executor(executor_url: &str) -> Result<()> {
+    let url = reqwest::Url::parse(executor_url).context("invalid executor URL")?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !loopback {
+        bail!("unyt join must run on the executor machine (runtime.unytJoin is local-only); {executor_url} is not a loopback address. Run it there, or use request-proof --out and join --provision-file locally");
+    }
+    Ok(())
+}
+
+fn proof_path(session_file: &Path, session: &HostSession, key: &str) -> PathBuf {
+    // One cache entry per index, host account and executor key; encode rather than
+    // interpolate untrusted values as a path component. Reads still check all three.
+    let id = format!(
+        "{}\n{}\n{}",
+        session.index.trim_end_matches('/'),
+        session.host_id,
+        key
+    );
+    let key_hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     let name = session_file
         .file_name()
         .unwrap_or_default()
@@ -252,9 +315,18 @@ impl IndexClient {
         Ok(IndexClient {
             base: base.as_str().trim_end_matches('/').to_string(),
             // Never forward a password/body or bearer token across a redirect.
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            http: {
+                let builder =
+                    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+                // Plain HTTP is allowed only on loopback: never route it (and its password or
+                // token) through a system proxy from HTTP_PROXY.
+                if base.scheme() == "http" {
+                    builder.no_proxy()
+                } else {
+                    builder
+                }
+                .build()?
+            },
         })
     }
 
@@ -455,7 +527,7 @@ async fn proof_for_key(
     session_file: &Path,
     key: &str,
 ) -> Result<Value> {
-    let path = proof_path(session_file, key);
+    let path = proof_path(session_file, session, key);
     match std::fs::read(&path) {
         Ok(bytes) => {
             // Corrupt/mismatched caches are not silently replaced by another proof request.
@@ -473,12 +545,31 @@ async fn proof_for_key(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    // Catch predictable storage failures before the index issues a proof.
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    tempfile::NamedTempFile::new_in(dir).with_context(|| {
+        format!(
+            "cannot write the provision cache in {}; fix local storage before requesting a proof",
+            dir.display()
+        )
+    })?;
     eprintln!("Requesting a provision from the hosting index for this agent key...");
     let provision = index.request_proof(session, key).await?;
-    save_private_json(&path, &SavedProof {
-        index: session.index.clone(), host_id: session.host_id.clone(),
-        agent_key: key.to_string(), provision: provision.clone(),
-    }).with_context(|| "could not save the fetched provision; do not request another proof until local storage is repaired")?;
+    let saved = SavedProof {
+        index: session.index.clone(),
+        host_id: session.host_id.clone(),
+        agent_key: key.to_string(),
+        provision: provision.clone(),
+    };
+    if let Err(e) = save_private_json(&path, &saved) {
+        // Keep the only copy: print it so it can be used with `join --provision-file`.
+        println!("{}", serde_json::to_string_pretty(&provision)?);
+        bail!("could not save the fetched provision at {} ({e}); it was printed above. Save it to a private file and run `join --provision-file <file>` instead of requesting another proof", path.display());
+    }
     eprintln!("Saved provision at {} before installation.", path.display());
     Ok(provision)
 }
@@ -487,7 +578,7 @@ async fn require_verified(index: &IndexClient, session: &HostSession) -> Result<
     eprintln!("Checking host email verification...");
     let me = index.me(session).await?;
     if me.get("emailVerified").and_then(Value::as_bool) != Some(true) {
-        bail!("host email is not verified; run `ad4m unyt verify-email --code <code>` (or `ad4m unyt verify-email --resend`), then `ad4m unyt join`");
+        bail!("host email is not verified; run `ad4m unyt verify-email --code <code>` (or `ad4m unyt verify-email --resend`), then `ad4m --admin-credential <credential> unyt join`");
     }
     Ok(())
 }
@@ -538,7 +629,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let password = read_password()?;
             let s = IndexClient::new(&index)?.login(&email, &password).await?;
             save_session(&path, &s)?;
-            println!("Logged in as host {} on {}. Next: `ad4m unyt join` (verify the email first if requested).", s.host_id, s.index);
+            println!("Logged in as host {} on {}. Next, on the executor machine: `ad4m --admin-credential <credential> unyt join` (verify the email first if requested).", s.host_id, s.index);
         }
         UnytFunctions::VerifyEmail { code, resend } => {
             let s = load_session(&path)?;
@@ -548,13 +639,13 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 println!("A new code was sent to {}.", s.email);
             } else if let Some(code) = code {
                 index.verify_email(&s, &code).await?;
-                println!("Email verified. Next: `ad4m unyt join`.");
+                println!("Email verified. Next, on the executor machine: `ad4m --admin-credential <credential> unyt join`.");
             }
         }
         UnytFunctions::DeleteHost => {
             let s = load_session(&path)?;
             IndexClient::new(&s.index)?.delete_host(&s).await?;
-            let _ = std::fs::remove_file(&path);
+            remove_session_if_unchanged(&path, &s);
             println!("Deleted host {} on {}.", s.host_id, s.index);
         }
         UnytFunctions::AgentKey => {
@@ -575,7 +666,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let provision = proof_for_key(&index, &s, &path, &key).await?;
             let text = serde_json::to_string_pretty(&provision)?;
             if let Some(out) = out {
-                save_private_json(&out, &provision)?;
+                export_no_clobber(&out, &provision)?;
             }
             println!("{text}");
         }
@@ -612,7 +703,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 .await?
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
-            println!("Installing in the background: run `ad4m unyt status`.");
+            println!("Installing in the background: run `ad4m --admin-credential <credential> unyt status`.");
         }
         UnytFunctions::Status => {
             if let Ok(s) = load_session(&path) {
@@ -910,7 +1001,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.json");
         save_session(&path, &session(&server)).unwrap();
-        let cache = proof_path(&path, "uhCAkMe");
+        let cache = proof_path(&path, &session(&server), "uhCAkMe");
         let cache_ref = &cache;
         let err = join_with(
             &path,
@@ -962,7 +1053,7 @@ mod tests {
         let path = dir.path().join("session.json");
         let s = session(&server);
         save_private_json(
-            &proof_path(&path, "key-a"),
+            &proof_path(&path, &s, "key-a"),
             &SavedProof {
                 index: s.index.clone(),
                 host_id: s.host_id.clone(),
@@ -978,12 +1069,76 @@ mod tests {
         );
         let mut other = s.clone();
         other.host_id = "other".into();
+        // Each account has its own cache entry...
+        assert_ne!(
+            proof_path(&path, &s, "key-b"),
+            proof_path(&path, &other, "key-b")
+        );
+        // ...and a record misplaced into another account's entry still fails closed.
+        std::fs::copy(
+            proof_path(&path, &s, "key-b"),
+            proof_path(&path, &other, "key-b"),
+        )
+        .unwrap();
         let err = proof_for_key(&index, &other, &path, "key-b")
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("another account"), "{err}");
         request.assert_async().await;
+    }
+
+    #[test]
+    fn delete_host_keeps_a_session_saved_by_a_concurrent_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let a = HostSession {
+            index: "https://hosting.ad4m.dev".into(),
+            host_id: "a".into(),
+            auth_token: "ta".into(),
+            email: "a@x".into(),
+        };
+        let mut b = a.clone();
+        b.host_id = "b".into();
+        save_session(&path, &b).unwrap();
+        remove_session_if_unchanged(&path, &a);
+        assert_eq!(load_session(&path).unwrap(), b);
+        remove_session_if_unchanged(&path, &b);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn proof_export_never_overwrites_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("session.json");
+        std::fs::write(&existing, b"session").unwrap();
+        assert!(export_no_clobber(&existing, &provision()).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"session");
+        let out = dir.path().join("provision.json");
+        export_no_clobber(&out, &provision()).unwrap();
+        let read: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(read, provision());
+    }
+
+    #[test]
+    fn index_join_requires_a_loopback_executor() {
+        assert!(require_loopback_executor("ws://127.0.0.1:12000/graphql").is_ok());
+        assert!(require_loopback_executor("ws://localhost:12000/graphql").is_ok());
+        assert!(require_loopback_executor("ws://[::1]:12000/graphql").is_ok());
+        let err = require_loopback_executor("wss://exec.example.org/graphql")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("local-only"), "{err}");
+        assert!(UnytFunctions::Join {
+            provision_file: None,
+            replace: false
+        }
+        .needs_local_executor());
+        assert!(!UnytFunctions::Join {
+            provision_file: Some("p.json".into()),
+            replace: false
+        }
+        .needs_local_executor());
     }
 
     #[tokio::test]

@@ -446,6 +446,15 @@ async fn reconcile_failed_install(
         .transpose()?;
     match failed_install_state(previous_provision.as_ref(), new_hash, live.as_deref())? {
         FailedInstallState::PreviousCell => restore_provision(previous),
+        FailedInstallState::NewCell
+            if previous_provision
+                .as_ref()
+                .is_some_and(|p| p.dna_hash == new_hash) =>
+        {
+            // Same DNA kept: only the network configuration failed; the wallet was never removed.
+            crate::unyt_service::capture_dna_hash().await?;
+            Err(anyhow!("network configuration of the kept wallet cell failed; its source chain is intact and the new provision is retained. Retry join/status to finish network setup"))
+        }
         FailedInstallState::NewCell => {
             // Do not remove a partially enabled wallet: it may already have a source chain.
             // Keep its authenticated provision and capture its actual override key for retry.
@@ -492,7 +501,8 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
     .await?;
 
     // The installed hash from the conductor, not from the setting (that one is best-effort).
-    let app_present = crate::unyt_service::app_installed().await;
+    // An unreadable app info fails the join: treating it as absent could store B over A.
+    let app_present = crate::unyt_service::app_installed_checked().await?;
     let installed_hash = if app_present {
         crate::unyt_service::get_alliance_dna_hash_b64().await
     } else {

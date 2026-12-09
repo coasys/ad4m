@@ -72,9 +72,15 @@ pub fn record_install_error(error: String) {
 
 /// Whether the conductor has the Unyt app installed.
 pub async fn app_installed() -> bool {
+    matches!(app_installed_checked().await, Ok(true))
+}
+
+/// Like [`app_installed`], but an unreadable app info is an error, not "absent":
+/// a join must not plan a fresh install over a cell it could not inspect.
+pub async fn app_installed_checked() -> Result<bool, AnyError> {
     match maybe_get_holochain_service().await {
-        Some(hc) => matches!(hc.get_app_info(UNYT_APP_ID.to_string()).await, Ok(Some(_))),
-        None => false,
+        Some(hc) => Ok(hc.get_app_info(UNYT_APP_ID.to_string()).await?.is_some()),
+        None => Ok(false),
     }
 }
 
@@ -539,7 +545,20 @@ async fn reinstall_inner() -> Result<(), AnyError> {
     // Uninstall existing
     info!("Uninstalling old Unyt alliance DNA...");
     if let Err(e) = hc.remove_app(UNYT_APP_ID.to_string()).await {
-        warn!("Failed to uninstall old Unyt DNA (may not exist): {}", e);
+        // Installing over a surviving app id would re-enable the old cell, not the new DNA.
+        match hc.get_app_info(UNYT_APP_ID.to_string()).await {
+            Ok(None) => warn!("Failed to uninstall old Unyt DNA (not installed): {}", e),
+            Ok(Some(_)) => {
+                return Err(anyhow!(
+                    "could not remove the old Unyt app; it is still installed, replacement stopped: {e}"
+                ))
+            }
+            Err(info) => {
+                return Err(anyhow!(
+                    "could not remove the old Unyt app ({e}) nor confirm it is gone ({info}); replacement stopped"
+                ))
+            }
+        }
     }
 
     // Reset install flag
