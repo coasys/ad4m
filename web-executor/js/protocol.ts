@@ -5,10 +5,12 @@
 //   {op: 'boot', config, logLevel}   first message: start the core; `testFixture` (only the
 //                                    Node entry's test option sends it) also registers the
 //                                    fixture language of language-host.ts
-//   {op: 'connect', cid}             open connection `cid` (operator, no token)
+//   {op: 'connect', cid}             open connection `cid` for `token` (the socket URL's
+//                                    `?token=`; empty for the operator)
 //   {op: 'send', cid, text}          one client frame on it
 //   {op: 'close', cid}               the socket closed: end the connection
-//   {op: 'panic-for-test', message}  only for tests/web-executor/worker-death.test.mjs
+//   {op: 'panic-for-test', message}  test builds only (feature test-hooks, pkg/node-test):
+//                                    a release core has no panic_for_test and ignores it
 //   {op: 'call', id, call, args}     a worker op the Worker's local-language surface answers
 //                                    (`localLanguage.load`, `linkLanguage.attach`, ...);
 //                                    `id` matches its `reply`
@@ -22,7 +24,7 @@
 
 export type ToWorker =
   | { op: 'boot'; config: string; logLevel?: string; testFixture?: boolean }
-  | { op: 'connect'; cid: number }
+  | { op: 'connect'; cid: number; token: string }
   | { op: 'send'; cid: number; text: string }
   | { op: 'close'; cid: number }
   | { op: 'panic-for-test'; message: string }
@@ -39,6 +41,10 @@ export type FromWorker =
 export const CLOSE_DEAD = 1011
 
 /** `reason` cut to the 123 bytes of a WebSocket close reason, on a character boundary. */
+/** Close code and reason of a session whose token expired or was revoked (native `token_ended_frame`). */
+export const CLOSE_TOKEN_ENDED = 1008
+export const TOKEN_ENDED_REASON = 'Unauthorized access: the token expired or was revoked'
+
 export function closeReason(reason: string): string {
   const bytes = new TextEncoder().encode(reason)
   if (bytes.length <= 123) return reason

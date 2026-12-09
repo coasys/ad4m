@@ -1451,7 +1451,7 @@ fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
     // A device's own fact put into another device's entry.
     assert_eq!(held(&log, "d2", own.clone()), None);
     // Signed by d1 about another identity.
-    let mut elsewhere = HolderFact::unsigned("another-scid", "d1", Some(0), 1);
+    let mut elsewhere = HolderFact::unsigned("another-scid", "d1", Some((0, VAULT)), 1);
     elsewhere.sig = ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
         &dev(1),
         &elsewhere.signing_bytes().unwrap(),
@@ -1479,6 +1479,10 @@ fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
     let mut changed = holder_fact(&log, 1, Some(0), 1, &dev(1));
     changed.master_index = Some(1);
     assert_eq!(held(&log, "d1", changed), None);
+    // The vault is signed too: a writer cannot make one vault look like two.
+    let mut moved = holder_fact(&log, 1, Some(0), 1, &dev(1));
+    moved.vault = Some(VaultId([8; 16]));
+    assert_eq!(held(&log, "d1", moved), None);
     // The counter is signed too: a writer cannot make an old fact look newer.
     let mut raised = holder_fact(&log, 1, Some(0), 1, &dev(1));
     raised.n = 2;
@@ -1489,6 +1493,39 @@ fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
     assert_eq!(held(&log, "d2", d2.clone()), Some(1));
     log.revoke(&["d2"]);
     assert_eq!(held(&log, "d2", d2), None);
+}
+
+/// The record claims a master key for a device whose entry says `true`, or says `false` beside
+/// the device's own fact that it keeps one. An offer, a `false` with no fact, a "keeps none"
+/// fact and a fact another key signed claim none.
+#[test]
+fn a_record_claims_a_master_by_the_entry_or_the_devices_own_fact() {
+    let log = devices_log();
+    let entry = |holds: HoldsMaster, fact: Option<HolderFact>| {
+        let mut entry = record_fixture().devices.remove("d1").unwrap();
+        entry.holds_master = holds;
+        entry.holder_fact = fact;
+        entry
+    };
+    let keeps = holder_fact(&log, 1, Some(0), 1, &dev(1));
+    for (holds, fact, claims) in [
+        (HoldsMaster::Yes, None, true),
+        (HoldsMaster::No, Some(keeps.clone()), true),
+        (HoldsMaster::No, None, false),
+        (
+            HoldsMaster::No,
+            Some(holder_fact(&log, 1, None, 2, &dev(1))),
+            false,
+        ),
+        (
+            HoldsMaster::No,
+            Some(holder_fact(&log, 1, Some(0), 1, &dev(2))),
+            false,
+        ),
+        (HoldsMaster::Offered, Some(keeps), false),
+    ] {
+        assert_eq!(claims_master(&log.chain, "d1", &entry(holds, fact)), claims);
+    }
 }
 
 /// The device key signs on after the device removed the master, so its signature alone keeps no
@@ -1589,9 +1626,9 @@ fn a_holder_fact_above_the_highest_safe_integer_does_not_count() {
     // The signed text written out by hand: canonical JSON refuses to make it above `max`.
     let signed = |n: u64| {
         let text = format!(
-            r#"{{"domain":"coasys:holder-fact","holdsMaster":true,"keyId":"d1","masterIndex":0,"n":{n},"scid":"{scid}"}}"#
+            r#"{{"domain":"coasys:holder-fact","holdsMaster":true,"keyId":"d1","masterIndex":0,"n":{n},"scid":"{scid}","vault":"{VAULT}"}}"#
         );
-        let mut fact = HolderFact::unsigned(&scid, "d1", Some(0), n);
+        let mut fact = HolderFact::unsigned(&scid, "d1", Some((0, VAULT)), n);
         let sign = |key: SigningKey| {
             ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
                 &key,
@@ -1661,6 +1698,50 @@ fn a_device_entry_names_the_master_index_it_holds() {
     let read: PrivateRecord = serde_json::from_value(older).unwrap();
     assert_eq!(read.devices["d1"].master_index, None);
     assert_eq!(read.devices["d1"].holds_master, HoldsMaster::Yes);
+}
+
+/// A holder's entry names the physical vault that keeps its copy (`vault`, base58btc of 16
+/// bytes); an entry without one reads as `None` and is written back without the field.
+#[test]
+fn a_device_entry_names_the_vault_that_keeps_its_copy() {
+    let mut record = record_fixture();
+    let entry = record.devices.get_mut("d1").unwrap();
+    assert_eq!(entry.vault, None);
+    let value = serde_json::to_value(&*entry).unwrap();
+    assert!(value.get("vault").is_none(), "{value}");
+    let id = VaultId([7; 16]);
+    entry.master_index = Some(2);
+    entry.vault = Some(id);
+    let value = serde_json::to_value(&record).unwrap();
+    assert_eq!(
+        value["devices"]["d1"]["vault"],
+        json!(bs58::encode([7u8; 16]).into_string())
+    );
+    assert_eq!(
+        serde_json::from_value::<PrivateRecord>(value.clone()).unwrap(),
+        record
+    );
+    let mut without = value.clone();
+    without["devices"]["d1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("vault");
+    let read: PrivateRecord = serde_json::from_value(without).unwrap();
+    assert_eq!(read.devices["d1"].vault, None);
+    assert_eq!(read.devices["d1"].master_index, Some(2));
+    // Only 16 bytes of base58btc are a vault id.
+    for bad in [
+        json!(bs58::encode([7u8; 15]).into_string()),
+        json!("0OIl"),
+        json!(7),
+    ] {
+        let mut wrong = value.clone();
+        wrong["devices"]["d1"]["vault"] = bad.clone();
+        assert!(
+            serde_json::from_value::<PrivateRecord>(wrong).is_err(),
+            "{bad} read as a vault id"
+        );
+    }
 }
 
 #[test]

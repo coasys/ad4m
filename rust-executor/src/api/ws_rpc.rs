@@ -33,7 +33,9 @@ use crate::secret::Secret;
 use crate::types::RequestContext;
 
 use super::auth::AppState;
-use super::rpc_session::{caller_label, serve, ConnStats, Connection, EventStream, PONG};
+#[cfg(test)]
+use super::rpc_session::PONG;
+use super::rpc_session::{caller_label, serve, ConnStats, Connection, Written};
 use super::ws_handler::HandlerMap;
 
 // ── Auth query param ────────────────────────────────────────────────────────
@@ -269,20 +271,6 @@ async fn handle_ws(
     let mut conn = Connection::new(handler_map, ctx.clone(), tx);
     conn.origin = origin;
     let stats = conn.stats.clone();
-    // An anonymous socket (no token, for example on an executor that has an admin credential)
-    // gets no events: a stream that never yields. The stream carries the updates of the live
-    // queries this connection opens, watched or not.
-    let events: EventStream = if ctx.session.is_authenticated() {
-        super::events_ws::build_event_stream(
-            ctx.session.clone(),
-            conn.interest(),
-            ctx.connection_id.clone(),
-        )
-        .await
-    } else {
-        Box::pin(futures::stream::pending())
-    };
-
     // ── Writer task ─────────────────────────────────────────────────────
     let liveness = Arc::new(std::sync::Mutex::new(Liveness::new(Instant::now())));
     let session_over = conn.session_over.clone();
@@ -331,7 +319,7 @@ async fn handle_ws(
                 _ => None,
             })
         });
-    serve(conn, incoming, events).await;
+    serve(conn, incoming).await;
 
     // The writer ends once calls still in flight drop their senders and what
     // they queued is sent. A client that went silent takes nothing, and the
@@ -495,15 +483,11 @@ async fn write_to<S>(
                     let Some(msg) = msg else { break };
                     // Count a reply that leaves during shutdown the same way as
                     // one that left before it. A failed send is not counted.
-                    let len = msg.len();
-                    let pong = msg == PONG;
+                    let written = Written::of(&msg);
                     if sink.send(Message::Text(msg.into())).await.is_err() {
                         return;
                     }
-                    if pong {
-                        diag.stats.pong_left(diag.ctx.as_deref(), rx.len());
-                    }
-                    diag.stats.sent(len);
+                    diag.stats.wrote(written, diag.ctx.as_deref(), rx.len());
                 }
                 let _ = sink.send(Message::Close(Some(token_ended_frame()))).await;
                 return;
@@ -518,16 +502,12 @@ async fn write_to<S>(
             }
             msg = rx.recv() => match msg {
                 Some(msg) => {
-                    let len = msg.len();
-                    let pong = msg == PONG;
-                    liveness.lock().unwrap().wrote(len, Instant::now());
+                    liveness.lock().unwrap().wrote(msg.len(), Instant::now());
+                    let written = Written::of(&msg);
                     if sink.send(Message::Text(msg.into())).await.is_err() {
                         return;
                     }
-                    if pong {
-                        diag.stats.pong_left(diag.ctx.as_deref(), rx.len());
-                    }
-                    diag.stats.sent(len);
+                    diag.stats.wrote(written, diag.ctx.as_deref(), rx.len());
                 }
                 None => return,
             },

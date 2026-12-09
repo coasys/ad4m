@@ -50,16 +50,18 @@ references:
 # No CI runs on a draft PR: every job of the PR pipeline starts with a gate and halts green
 # at once (.circleci/scripts/should-run-heavy.sh). The light jobs (build, clippy,
 # rust-crate-tests, fmt, js-unit-tests, plugin-ad4m-tests, deploy-scripts,
-# publish-executor) use `draft_gate`: they halt on a draft only. rust-crate-tests
+# publish-executor) use `draft_gate`: they halt on a draft or a branch with no PR. rust-crate-tests
 # is still on coasys/marvin: a miss on the restored release units compiles Rust.
 # The heavy jobs (rust-tests, rust-client-tests, the integration suites) use `heavy_gate`: they
-# also halt on a PR whose base is not dev, or a branch with no PR. The full-ci label or [full-ci]
-# in the commit message runs everything anyway; a branch with no PR runs the light jobs. A new
+# also halt on a ready PR whose base is not dev. The full-ci label or [full-ci]
+# in the commit message runs everything anyway. A push comes before its PR, so the first
+# pipeline of a new branch halts. A new
 # job of the PR pipeline starts with one of the two gates. The GitHub workflow heavy-suites.yml
 # shows a halt as the pending status ci/heavy-suites; it turns success only once a pipeline of
 # the commit runs the heavy jobs, and starts one when the PR gets ready, is retargeted to dev or
-# gets the full-ci label without a push (it also starts one for a ready PR whose draft pipeline
-# halted the light jobs, so the light jobs run when a draft turns ready).
+# gets the full-ci label without a push (it also starts one for a ready PR whose earlier
+# pipeline halted the light jobs, so the light jobs run when a PR is opened ready or a draft
+# turns ready).
 
 commands:
   free_disk:
@@ -295,12 +297,12 @@ commands:
           command: bash .circleci/scripts/dev-red.sh green "$CIRCLE_JOB" "<< parameters.workflow >>"
 
   draft_gate:
-    description: "Halt a light job (green) on a draft PR"
+    description: "Halt a light job (green) on a draft PR or a branch with no PR"
     steps:
       - run:
           # No CI on a draft PR. The same script and the same one lookup as heavy_gate (the
-          # `light` question), so a workflow's jobs agree. Only a draft halts: a PR whose base
-          # is not dev and a branch with no PR still run these jobs. Fails open like
+          # `light` question), so a workflow's jobs agree. A draft and a branch with no PR
+          # halt; a ready PR whose base is not dev still runs these jobs. Fails open like
           # heavy_gate. The step name starts with "Draft gate", not "Stack gate", so that
           # heavy-suites-pr.sh does not take a light job for a heavy one; it finds a halted
           # `build` by this name (its last step), so keep both.
@@ -1123,7 +1125,7 @@ jobs:
               cargo test --release -p ad4m
             bash .circleci/scripts/with-release-root.sh \
               cargo test --release -p ad4m-identity-client \
-              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-client/vendored
+              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-identity-client/store,ad4m-client/vendored
           no_output_timeout: 30m
       - run:
           # The other identity crates: one run per crate, because each tests its own feature set.

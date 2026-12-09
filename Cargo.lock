@@ -154,7 +154,7 @@ dependencies = [
  "rocket",
  "rusqlite",
  "rust-embed",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pemfile 2.2.0",
  "schemars 1.2.2",
  "scryer-prolog",
@@ -602,7 +602,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -1116,18 +1116,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
-name = "attohttpc"
-version = "0.30.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16e2cdb6d5ed835199484bb92bb8b3edd526effe995c61732580439c1a67e2e9"
-dependencies = [
- "base64 0.22.1",
- "http 1.5.0",
- "log",
- "url",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1251,7 +1239,7 @@ dependencies = [
  "hyper 1.11.0",
  "hyper-util",
  "pin-project-lite",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pemfile 2.2.0",
  "rustls-pki-types",
  "tokio",
@@ -1410,7 +1398,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
- "itertools 0.10.5",
+ "itertools 0.13.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -1430,7 +1418,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
- "itertools 0.10.5",
+ "itertools 0.13.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -1450,7 +1438,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
- "itertools 0.10.5",
+ "itertools 0.13.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -2264,7 +2252,7 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
- "unicode-width 0.1.14",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
@@ -2316,7 +2304,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3502,7 +3490,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -3624,7 +3612,7 @@ dependencies = [
 [[package]]
 name = "deno_bundle_runtime"
 version = "0.44.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-trait",
  "deno_core",
@@ -3637,7 +3625,7 @@ dependencies = [
 [[package]]
 name = "deno_cache"
 version = "0.190.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -3663,7 +3651,7 @@ dependencies = [
 [[package]]
 name = "deno_cache_dir"
 version = "0.49.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3689,7 +3677,7 @@ dependencies = [
 [[package]]
 name = "deno_canvas"
 version = "0.119.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "bytemuck",
  "deno_core",
@@ -3704,7 +3692,7 @@ dependencies = [
 [[package]]
 name = "deno_config"
 version = "0.107.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "boxed_error",
  "capacity_builder",
@@ -3730,7 +3718,7 @@ dependencies = [
 [[package]]
 name = "deno_core"
 version = "0.410.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "anyhow",
  "az",
@@ -3773,7 +3761,7 @@ dependencies = [
 [[package]]
 name = "deno_cron"
 version = "0.137.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3790,7 +3778,7 @@ dependencies = [
 [[package]]
 name = "deno_crypto"
 version = "0.271.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "aes 0.8.3",
  "aes-gcm",
@@ -3835,7 +3823,7 @@ dependencies = [
 [[package]]
 name = "deno_crypto_provider"
 version = "0.51.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "aws-lc-sys 0.40.0",
 ]
@@ -3843,7 +3831,7 @@ dependencies = [
 [[package]]
 name = "deno_dotenv"
 version = "0.26.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_path_util",
  "sys_traits",
@@ -3878,7 +3866,7 @@ dependencies = [
 [[package]]
 name = "deno_features"
 version = "0.54.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
 ]
@@ -3886,7 +3874,7 @@ dependencies = [
 [[package]]
 name = "deno_fetch"
 version = "0.281.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-compression",
  "base64 0.22.1",
@@ -3901,7 +3889,7 @@ dependencies = [
  "deno_tls",
  "error_reporter",
  "h2 0.4.18",
- "hickory-resolver 0.25.2",
+ "hickory-resolver",
  "http 1.5.0",
  "http-body-util",
  "hyper 1.11.0",
@@ -3924,7 +3912,7 @@ dependencies = [
 [[package]]
 name = "deno_ffi"
 version = "0.244.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "cranelift",
  "cranelift-native",
@@ -3947,7 +3935,7 @@ dependencies = [
 [[package]]
 name = "deno_fs"
 version = "0.167.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-trait",
  "boxed_error",
@@ -4005,7 +3993,7 @@ dependencies = [
 [[package]]
 name = "deno_http"
 version = "0.255.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -4044,7 +4032,7 @@ dependencies = [
 [[package]]
 name = "deno_http_h1"
 version = "0.8.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "httparse",
  "memchr",
@@ -4055,7 +4043,7 @@ dependencies = [
 [[package]]
 name = "deno_image"
 version = "0.33.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "bytemuck",
  "deno_core",
@@ -4069,7 +4057,7 @@ dependencies = [
 [[package]]
 name = "deno_inspector_server"
 version = "0.31.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4087,7 +4075,7 @@ dependencies = [
 [[package]]
 name = "deno_io"
 version = "0.167.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-trait",
  "deno_core",
@@ -4110,7 +4098,7 @@ dependencies = [
 [[package]]
 name = "deno_kv"
 version = "0.165.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4146,7 +4134,7 @@ dependencies = [
 [[package]]
 name = "deno_lib"
 version = "0.75.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -4184,7 +4172,7 @@ dependencies = [
 [[package]]
 name = "deno_lockfile"
 version = "0.59.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-trait",
  "deno_semver",
@@ -4196,7 +4184,7 @@ dependencies = [
 [[package]]
 name = "deno_maybe_sync"
 version = "0.44.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "dashmap 5.5.3",
  "rustc-hash 2.1.3",
@@ -4217,7 +4205,7 @@ dependencies = [
 [[package]]
 name = "deno_napi"
 version = "0.188.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4250,7 +4238,7 @@ dependencies = [
 [[package]]
 name = "deno_net"
 version = "0.249.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4259,8 +4247,8 @@ dependencies = [
  "deno_signals",
  "deno_tls",
  "deno_tunnel",
- "hickory-proto 0.25.2",
- "hickory-resolver 0.25.2",
+ "hickory-proto",
+ "hickory-resolver",
  "libc",
  "log",
  "pin-project",
@@ -4280,7 +4268,7 @@ dependencies = [
 [[package]]
 name = "deno_node"
 version = "0.195.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "base64 0.22.1",
  "boxed_error",
@@ -4337,7 +4325,7 @@ dependencies = [
 [[package]]
 name = "deno_node_crypto"
 version = "0.27.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "aead-gcm-stream",
  "aes 0.8.3",
@@ -4400,7 +4388,7 @@ dependencies = [
 [[package]]
 name = "deno_node_sqlite"
 version = "0.27.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4412,7 +4400,7 @@ dependencies = [
 [[package]]
 name = "deno_npm"
 version = "0.69.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "arrayref",
  "async-trait",
@@ -4437,7 +4425,7 @@ dependencies = [
 [[package]]
 name = "deno_npm_cache"
 version = "0.76.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -4470,7 +4458,7 @@ dependencies = [
 [[package]]
 name = "deno_npm_installer"
 version = "0.52.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "anyhow",
  "async-once-cell",
@@ -4512,7 +4500,7 @@ dependencies = [
 [[package]]
 name = "deno_npmrc"
 version = "0.18.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "log",
  "monch",
@@ -4524,7 +4512,7 @@ dependencies = [
 [[package]]
 name = "deno_ops"
 version = "0.286.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "indexmap 2.14.0",
  "proc-macro2",
@@ -4540,7 +4528,7 @@ dependencies = [
 [[package]]
 name = "deno_os"
 version = "0.74.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4557,7 +4545,7 @@ dependencies = [
 [[package]]
 name = "deno_package_json"
 version = "0.59.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "boxed_error",
  "capacity_builder",
@@ -4589,7 +4577,7 @@ dependencies = [
 [[package]]
 name = "deno_permissions"
 version = "0.116.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "capacity_builder",
  "chrono",
@@ -4618,7 +4606,7 @@ dependencies = [
 [[package]]
 name = "deno_process"
 version = "0.72.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4645,7 +4633,7 @@ dependencies = [
 [[package]]
 name = "deno_resolver"
 version = "0.88.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "anyhow",
  "async-once-cell",
@@ -4693,7 +4681,7 @@ dependencies = [
 [[package]]
 name = "deno_runtime"
 version = "0.265.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4785,7 +4773,7 @@ dependencies = [
 [[package]]
 name = "deno_signals"
 version = "0.48.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "libc",
  "signal-hook",
@@ -4797,7 +4785,7 @@ dependencies = [
 [[package]]
 name = "deno_snapshots"
 version = "0.72.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_runtime",
 ]
@@ -4805,7 +4793,7 @@ dependencies = [
 [[package]]
 name = "deno_subprocess_windows"
 version = "0.52.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "futures-channel",
  "libc",
@@ -4816,7 +4804,7 @@ dependencies = [
 [[package]]
 name = "deno_telemetry"
 version = "0.79.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-trait",
  "deno_core",
@@ -4861,13 +4849,13 @@ dependencies = [
 [[package]]
 name = "deno_tls"
 version = "0.244.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
  "deno_error",
  "deno_native_certs",
  "log",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pemfile 2.2.0",
  "rustls-tokio-stream",
  "rustls-webpki 0.103.14",
@@ -4907,7 +4895,7 @@ dependencies = [
 [[package]]
 name = "deno_v8"
 version = "0.2.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "v8",
  "v8x",
@@ -4916,7 +4904,7 @@ dependencies = [
 [[package]]
 name = "deno_web"
 version = "0.288.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "async-trait",
  "brotli 6.0.0",
@@ -4938,7 +4926,7 @@ dependencies = [
 [[package]]
 name = "deno_webgpu"
 version = "0.224.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4956,7 +4944,7 @@ dependencies = [
 [[package]]
 name = "deno_webidl"
 version = "0.257.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
 ]
@@ -4964,7 +4952,7 @@ dependencies = [
 [[package]]
 name = "deno_websocket"
 version = "0.262.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "bytes",
  "deno_core",
@@ -4987,7 +4975,7 @@ dependencies = [
 [[package]]
 name = "deno_webstorage"
 version = "0.252.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -5075,7 +5063,7 @@ dependencies = [
 [[package]]
 name = "denort_helper"
 version = "0.55.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_error",
  "deno_path_util",
@@ -5558,7 +5546,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5607,7 +5595,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.7.4",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -6230,7 +6218,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6534,8 +6522,8 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "fixt"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "holochain_serialized_bytes",
  "lazy_static",
@@ -7322,7 +7310,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.20",
- "windows 0.58.0",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -7595,8 +7583,8 @@ dependencies = [
 
 [[package]]
 name = "hc_seed_bundle"
-version = "0.7.1"
-source = "git+https://github.com/coasys/lair.git?branch=0.7.1-coasys-rusqlite-0.40#aa34e2536a4ad50009c4891d5f581b6257bd5864"
+version = "0.9.0"
+source = "git+https://github.com/coasys/lair.git?branch=0.9.0-coasys-rusqlite-0.40#fcccc1c07e6ec26885fa0480977b64c7d44dce32"
 dependencies = [
  "futures",
  "one_err",
@@ -7610,8 +7598,8 @@ dependencies = [
 
 [[package]]
 name = "hdi"
-version = "0.8.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.8.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "getrandom 0.3.4",
  "hdk_derive",
@@ -7629,8 +7617,8 @@ dependencies = [
 
 [[package]]
 name = "hdk"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "getrandom 0.3.4",
  "hdi",
@@ -7646,8 +7634,8 @@ dependencies = [
 
 [[package]]
 name = "hdk_derive"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "darling 0.21.3",
  "heck 0.5.0",
@@ -7772,35 +7760,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
-name = "hickory-net"
-version = "0.26.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2295ed2f9c31e471e1428a8f88a3f0e1f4b27c15049592138d1eebe9c35b183"
-dependencies = [
- "async-trait",
- "bytes",
- "cfg-if",
- "data-encoding",
- "futures-channel",
- "futures-io",
- "futures-util",
- "h2 0.4.18",
- "hickory-proto 0.26.1",
- "http 1.5.0",
- "idna",
- "ipnet",
- "jni 0.22.4",
- "rand 0.10.2",
- "rustls 0.23.40",
- "thiserror 2.0.20",
- "tinyvec",
- "tokio",
- "tokio-rustls 0.26.4",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "hickory-proto"
 version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7827,26 +7786,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hickory-proto"
-version = "0.26.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bab31817bfb44672a252e97fe81cd0c18d1b2cf892108922f6818820df8c643"
-dependencies = [
- "data-encoding",
- "idna",
- "ipnet",
- "jni 0.22.4",
- "once_cell",
- "prefix-trie",
- "rand 0.10.2",
- "ring 0.17.14",
- "thiserror 2.0.20",
- "tinyvec",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "hickory-resolver"
 version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7854,7 +7793,7 @@ checksum = "dc62a9a99b0bfb44d2ab95a7208ac952d31060efc16241c87eaf36406fecf87a"
 dependencies = [
  "cfg-if",
  "futures-util",
- "hickory-proto 0.25.2",
+ "hickory-proto",
  "ipconfig",
  "moka",
  "once_cell",
@@ -7865,34 +7804,6 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.20",
  "tokio",
- "tracing",
-]
-
-[[package]]
-name = "hickory-resolver"
-version = "0.26.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0d58d28879ceecde6607729660c2667a081ccdc082e082675042793960f178c"
-dependencies = [
- "cfg-if",
- "futures-util",
- "hickory-net",
- "hickory-proto 0.26.1",
- "ipconfig",
- "ipnet",
- "jni 0.22.4",
- "moka",
- "ndk-context",
- "once_cell",
- "parking_lot",
- "rand 0.10.2",
- "resolv-conf",
- "rustls 0.23.40",
- "smallvec",
- "system-configuration 0.7.0",
- "thiserror 2.0.20",
- "tokio",
- "tokio-rustls 0.26.4",
  "tracing",
 ]
 
@@ -7986,8 +7897,8 @@ dependencies = [
 
 [[package]]
 name = "holo_hash"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "base64 0.22.1",
  "blake2b_simd",
@@ -8012,8 +7923,8 @@ dependencies = [
 
 [[package]]
 name = "holochain"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8069,7 +7980,7 @@ dependencies = [
  "parking_lot",
  "rand 0.9.5",
  "rand-utf8",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "schemars 0.9.0",
  "sd-notify",
  "serde",
@@ -8097,8 +8008,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_cascade"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "async-trait",
  "fixt",
@@ -8122,8 +8033,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_cli_bundle"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "anyhow",
  "clap",
@@ -8140,8 +8051,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_conductor_api"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "derive_more 2.1.1",
  "holo_hash",
@@ -8171,8 +8082,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_conductor_config"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "ansi_term",
  "anyhow",
@@ -8189,8 +8100,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_data"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -8213,8 +8124,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_integrity_types"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "derive_builder",
  "holo_hash",
@@ -8234,8 +8145,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_keystore"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -8265,8 +8176,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_metrics"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "digest 0.10.7",
  "dirs 6.0.0",
@@ -8290,8 +8201,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_nonce"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "getrandom 0.3.4",
  "holochain_secure_primitive",
@@ -8301,8 +8212,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_p2p"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -8344,8 +8255,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_secure_primitive"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "paste",
  "serde",
@@ -8382,8 +8293,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_state"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "async-recursion",
  "base64 0.22.1",
@@ -8417,8 +8328,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_state_types"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "holo_hash",
  "holochain_integrity_types",
@@ -8427,8 +8338,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_test_wasm_common"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "hdk",
  "holochain_serialized_bytes",
@@ -8437,8 +8348,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_timestamp"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "chrono",
  "serde",
@@ -8446,8 +8357,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_trace"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "chrono",
  "derive_more 2.1.1",
@@ -8462,8 +8373,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_types"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "anyhow",
  "backtrace",
@@ -8509,8 +8420,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_util"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "backtrace",
  "cfg-if",
@@ -8526,8 +8437,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_wasm_test_utils"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "holochain_types",
  "strum 0.27.2",
@@ -8538,9 +8449,9 @@ dependencies = [
 
 [[package]]
 name = "holochain_wasmer_common"
-version = "0.0.103"
+version = "0.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a93124f0a5de9d23b1af395b508dee7423c4f66090033fdef461ec4a39603b17"
+checksum = "3edc24c5b93b0e51ec891cf7a0064d2c8b39fffc0ce89470c81e4b38d430feff"
 dependencies = [
  "holochain_serialized_bytes",
  "serde",
@@ -8550,9 +8461,9 @@ dependencies = [
 
 [[package]]
 name = "holochain_wasmer_guest"
-version = "0.0.103"
+version = "0.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61240928f47ade6f74289c9a07c0ff0bad95d6d3ea92a34edaee1cd7f5cb9246"
+checksum = "20b89d6213424ffddf558064eac5f2a30c67388ec7d448338e61485f46335c30"
 dependencies = [
  "holochain_serialized_bytes",
  "holochain_wasmer_common",
@@ -8563,9 +8474,9 @@ dependencies = [
 
 [[package]]
 name = "holochain_wasmer_host"
-version = "0.0.103"
+version = "0.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b001f44c15dfe13c3306d40f4652e6513303c2051a5a63586a68c97751a3808b"
+checksum = "93d938d217ce8a8879d56883bf283a0734c22342d7572aeec5c33f9d1dacc460"
 dependencies = [
  "bimap",
  "bytes",
@@ -8582,8 +8493,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_websocket"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8600,8 +8511,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_zome_types"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "derive_builder",
  "derive_more 2.1.1",
@@ -8822,7 +8733,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "socket2 0.4.10",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -8860,7 +8771,7 @@ dependencies = [
  "http 1.5.0",
  "hyper 1.11.0",
  "hyper-util",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "tokio",
  "tokio-rustls 0.26.4",
  "tower-service",
@@ -8897,7 +8808,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "system-configuration 0.7.0",
  "tokio",
  "tower-service",
@@ -9131,11 +9042,10 @@ checksum = "cd62e6b5e86ea8eeeb8db1de02880a6abc01a397b2ebb64b5d74ac255318f5cb"
 
 [[package]]
 name = "igd-next"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de7238d487a9aff61f81b5ab41c0a841532a115a398b5fa92a2fadd0885e2581"
+checksum = "c71312255fdc5364bff7eec0adf68146bc4e72aba85075261af40d234c11be99"
 dependencies = [
- "attohttpc",
  "bytes",
  "futures",
  "http 1.5.0",
@@ -9144,8 +9054,10 @@ dependencies = [
  "hyper-util",
  "log",
  "rand 0.10.2",
+ "thiserror 2.0.20",
  "tokio",
  "url",
+ "xml-rs",
  "xmltree",
 ]
 
@@ -9407,15 +9319,12 @@ name = "ipnet"
 version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a756c3fac73139e83f14c2d742155dd2b78d3ee56597b419a0579b7bdd6dd78"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "iroh"
-version = "1.0.3"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "460de6bc52163b41b1646931f2897e5ab986f0966ade444467fec25024751a72"
+checksum = "40ac5d8330439176254581b6db4bc6f1d947d7cc741fda4e04b96d758addf1db"
 dependencies = [
  "backon",
  "blake3",
@@ -9427,7 +9336,6 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "futures-util",
  "getrandom 0.4.3",
- "hickory-resolver 0.26.1",
  "http 1.5.0",
  "ipnet",
  "iroh-base",
@@ -9448,7 +9356,7 @@ dependencies = [
  "rand 0.10.2",
  "reqwest 0.13.4",
  "rustc-hash 2.1.3",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "serde",
  "smallvec",
@@ -9464,9 +9372,9 @@ dependencies = [
 
 [[package]]
 name = "iroh-base"
-version = "1.0.3"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6be73e16ee21c923aca9b3121aaa0db936f7c7ecc156ff47b8dac944c68d59a8"
+checksum = "0129286688a3e9430d7c57fd7e9804e02132b1cb4df3d28f70c465aaf569b5a6"
 dependencies = [
  "curve25519-dalek 5.0.0",
  "data-encoding",
@@ -9477,27 +9385,27 @@ dependencies = [
  "n0-error",
  "rand 0.10.2",
  "serde",
+ "tracing",
  "url",
  "zeroize",
 ]
 
 [[package]]
 name = "iroh-dns"
-version = "1.0.3"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46f6a9b39d18e6345f5c151afd299f2488e2cb5c520fe41b107b6bd3dc4c3349"
+checksum = "2f8e73718589963ca7b990c12607742b3c49898acd76daa2a0d601e492c575ab"
 dependencies = [
  "arc-swap",
  "cfg_aliases 0.2.2",
  "derive_more 2.1.1",
- "hickory-resolver 0.26.1",
  "iroh-base",
+ "n0-dns-resolver",
  "n0-error",
  "n0-future",
- "ndk-context",
  "portable-atomic",
  "rand 0.10.2",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "simple-dns",
  "strum 0.28.0",
  "tokio",
@@ -9507,9 +9415,9 @@ dependencies = [
 
 [[package]]
 name = "iroh-metrics"
-version = "1.0.1"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "291065721ad7c477b972e581bbc528df031dc8eb5e39fe1ff3300ae5dfb157ef"
+checksum = "e136dab0f56d67ae1e8e4de75f84e271b6b2ccf0cdbed1be79936783247c1590"
 dependencies = [
  "http-body-util",
  "hyper 1.11.0",
@@ -9519,7 +9427,7 @@ dependencies = [
  "n0-error",
  "portable-atomic",
  "reqwest 0.13.4",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-platform-verifier",
  "ryu",
  "serde",
@@ -9542,9 +9450,9 @@ dependencies = [
 
 [[package]]
 name = "iroh-relay"
-version = "1.0.3"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24bd586cf927f7b700f56ec3639b53cb5fa901ce284784051ff71092bfbf8193"
+checksum = "aef6e9c979c78b0dadf6a2aac4ff629c4ffb91ec34586275673524248dc72f55"
 dependencies = [
  "blake3",
  "bytes",
@@ -9554,7 +9462,6 @@ dependencies = [
  "data-encoding",
  "derive_more 2.1.1",
  "getrandom 0.4.3",
- "hickory-resolver 0.26.1",
  "http 1.5.0",
  "http-body-util",
  "hyper 1.11.0",
@@ -9562,19 +9469,20 @@ dependencies = [
  "iroh-base",
  "iroh-dns",
  "iroh-metrics",
- "lru 0.18.2",
+ "lru 0.19.2",
  "n0-error",
  "n0-future",
  "noq",
  "noq-proto",
  "num_enum",
+ "percent-encoding",
  "pin-project",
  "postcard",
  "rand 0.10.2",
  "rcgen",
  "reloadable-state",
  "reqwest 0.13.4",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-cert-file-reader",
  "rustls-cert-reloadable-resolver",
  "rustls-pki-types",
@@ -9640,7 +9548,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi 0.5.2",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10069,9 +9977,9 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kitsune2"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d7d36e37fa43ab9c1929f7696f25ff24cb5f2a7a0bf9af89755111bc9a8efee"
+checksum = "be0f2084b28dc6e7d0717afbed8def52fdc07998119ea8985fc5373eddd0b991"
 dependencies = [
  "bytes",
  "kitsune2_api",
@@ -10083,9 +9991,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_api"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5d3591317c71d8f51d19f693acbc277b9b3e9fbc46f33c3827fefc953b1b9f2"
+checksum = "4f13d960f3d6b88d1f8e719c63892da9d7cbbd39eaeec4dca6e62a7e97e36760"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -10115,9 +10023,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_bootstrap_srv"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d87ece6c9e394a355fd4170fa2935087c4eaf71ce7e3b7aa26b06d16d6b3ac9"
+checksum = "f1ca083fe9ad7f0b86d562e9a1d783ea2f8b7c2e4a332dc69bb92f9bedeaadb8"
 dependencies = [
  "async-channel",
  "axum",
@@ -10138,7 +10046,7 @@ dependencies = [
  "opentelemetry_sdk 0.30.0",
  "rand 0.8.5",
  "rcgen",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pemfile 2.2.0",
  "serde",
  "serde_json",
@@ -10152,9 +10060,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_core"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ec85ef7191e2229c2c44cc47b6fb3ce2429fae4b92b2d406e63a7e0a1fb4b6d"
+checksum = "d37941f6d1616fb6b8ded0791dcd300614e552042e29f3f1ae959d96f547d124"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -10185,9 +10093,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_gossip"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01bd4f31c1112b7352386b7b7775e37075c80004aeeb374cc4c71e42407dab79"
+checksum = "cb2e21a2c114a1d237cce94b5774d3f7361a0d01f724267a52db1a96839a0746"
 dependencies = [
  "bytes",
  "futures",
@@ -10206,9 +10114,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_transport_iroh"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90c962f108997f98f9b62eabb21de809b5853c9866242c02cfb267068603acba"
+checksum = "5ed4e981fef4a74931e500f217e18dc251500a6762c9147e929a588769bda0fa"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -10245,8 +10153,8 @@ dependencies = [
 
 [[package]]
 name = "lair_keystore"
-version = "0.7.1"
-source = "git+https://github.com/coasys/lair.git?branch=0.7.1-coasys-rusqlite-0.40#aa34e2536a4ad50009c4891d5f581b6257bd5864"
+version = "0.9.0"
+source = "git+https://github.com/coasys/lair.git?branch=0.9.0-coasys-rusqlite-0.40#fcccc1c07e6ec26885fa0480977b64c7d44dce32"
 dependencies = [
  "clap",
  "lair_keystore_api",
@@ -10254,14 +10162,13 @@ dependencies = [
  "rpassword",
  "rusqlite",
  "sqlformat",
- "sysinfo 0.38.4",
  "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
 name = "lair_keystore_api"
-version = "0.7.1"
-source = "git+https://github.com/coasys/lair.git?branch=0.7.1-coasys-rusqlite-0.40#aa34e2536a4ad50009c4891d5f581b6257bd5864"
+version = "0.9.0"
+source = "git+https://github.com/coasys/lair.git?branch=0.9.0-coasys-rusqlite-0.40#fcccc1c07e6ec26885fa0480977b64c7d44dce32"
 dependencies = [
  "base64 0.22.1",
  "dunce",
@@ -10886,6 +10793,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lru"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
+dependencies = [
+ "hashbrown 0.17.1",
+]
+
+[[package]]
 name = "lru-slab"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11262,7 +11178,7 @@ checksum = "90820618712cab19cfc46b274c6c22546a82affcb3c3bdf0f29e3db8e1bb92c0"
 dependencies = [
  "assert-json-diff",
  "bytes",
- "colored 2.2.0",
+ "colored 3.1.1",
  "futures-core",
  "http 1.5.0",
  "http-body 1.1.0",
@@ -11323,8 +11239,8 @@ dependencies = [
 
 [[package]]
 name = "mr_bundle"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "bytes",
  "dunce",
@@ -11489,6 +11405,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "n0-dns-resolver"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bab01a5201f728edcdbd7cd33120f0e71367d34025074396b836f8a76080c33a"
+dependencies = [
+ "derive_more 2.1.1",
+ "ipconfig",
+ "jni 0.22.4",
+ "lru 0.18.2",
+ "n0-error",
+ "n0-future",
+ "ndk-context",
+ "rand 0.10.2",
+ "reqwest 0.13.4",
+ "rustc-hash 2.1.3",
+ "rustls 0.23.48",
+ "simple-dns",
+ "system-configuration 0.8.0",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tracing",
+ "webpki-roots 1.0.9",
+]
+
+[[package]]
 name = "n0-error"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11589,7 +11530,7 @@ dependencies = [
 [[package]]
 name = "napi_sym"
 version = "0.187.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "quote",
  "serde",
@@ -11659,9 +11600,9 @@ dependencies = [
 
 [[package]]
 name = "netdev"
-version = "0.45.0"
+version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "569dfbdd2efd771b24ec9bb57f956e04d4fbfc72f62b2f11961723f9b3f4b020"
+checksum = "f5d2d03a8549713c9017d647eeb25c7e472c3fdb5ee35da3c2060c1b604b8ae8"
 dependencies = [
  "block2",
  "dispatch2",
@@ -11674,10 +11615,7 @@ dependencies = [
  "netlink-packet-core",
  "netlink-packet-route",
  "netlink-sys",
- "objc2",
  "objc2-core-foundation",
- "objc2-core-wlan",
- "objc2-foundation",
  "objc2-system-configuration",
  "once_cell",
  "plist",
@@ -11696,30 +11634,28 @@ dependencies = [
 
 [[package]]
 name = "netlink-packet-core"
-version = "0.8.2"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b897d7bd4f0af82e68d40d0344cf37e97f9c97ddf74a098de3e4da05e96ca395"
-dependencies = [
- "paste",
-]
+checksum = "2d6e2daf9a8c2e21302714706860a0e6be02e03d17294ecc66b354ea7d4059dd"
 
 [[package]]
 name = "netlink-packet-route"
-version = "0.31.0"
+version = "0.33.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2288fcb784eb3defd5fb16f4c4160d5f477de192eac730f43e1d11c24d9a007"
+checksum = "59d48ffc8b73a506e1ff0878528c72668f2bfbc3d875b6be890a96be5d0d5576"
 dependencies = [
  "bitflags 2.13.1",
  "libc",
  "log",
  "netlink-packet-core",
+ "zerocopy 0.8.56",
 ]
 
 [[package]]
 name = "netlink-proto"
-version = "0.12.2"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93af8261786086024cd5e96e0a991dd65ced07bbf7c233a487bbc96b971d5539"
+checksum = "97e03ae6247c6cdb499e8f14e98c72b83954d85822b687056e3a21150b438f2b"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -11732,9 +11668,9 @@ dependencies = [
 
 [[package]]
 name = "netlink-sys"
-version = "0.8.8"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd6c30ed10fa69cc491d491b85cc971f6bdeb8e7367b7cde2ee6cc878d583fae"
+checksum = "c99d38e00b420df49e940fe0826e667c3dad82ac68eb4c2bbf754c1c14a83a10"
 dependencies = [
  "bytes",
  "futures-util",
@@ -11745,13 +11681,14 @@ dependencies = [
 
 [[package]]
 name = "netwatch"
-version = "0.19.1"
+version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d9cbe01741347ef750d743d6690603f5eed8341e679fb51c8e629337aa11976"
+checksum = "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18"
 dependencies = [
  "atomic-waker",
  "bytes",
  "cfg_aliases 0.2.2",
+ "chrono",
  "derive_more 2.1.1",
  "ipnet",
  "js-sys",
@@ -11770,7 +11707,6 @@ dependencies = [
  "pin-project-lite",
  "serde",
  "socket2 0.6.3",
- "time",
  "tokio",
  "tokio-util",
  "tracing",
@@ -11882,7 +11818,7 @@ dependencies = [
 [[package]]
 name = "node_resolver"
 version = "0.95.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11914,7 +11850,7 @@ dependencies = [
 [[package]]
 name = "node_shim"
 version = "0.32.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "serde_json",
  "url",
@@ -11941,9 +11877,9 @@ dependencies = [
 
 [[package]]
 name = "noq"
-version = "1.1.1"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e4bb6601fa543c110d8957813267d5a8d775a0f8fbaccf1f615d06ba9b10da"
+checksum = "916613ad7057fd36e8a120f720b61c72e3680b78e7be614c09a89149129833b6"
 dependencies = [
  "bytes",
  "cfg_aliases 0.2.2",
@@ -11952,8 +11888,8 @@ dependencies = [
  "noq-udp",
  "pin-project-lite",
  "rustc-hash 2.1.3",
- "rustls 0.23.40",
- "socket2 0.5.10",
+ "rustls 0.23.48",
+ "socket2 0.6.3",
  "thiserror 2.0.20",
  "tokio",
  "tokio-stream",
@@ -11963,9 +11899,9 @@ dependencies = [
 
 [[package]]
 name = "noq-proto"
-version = "1.1.1"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa7b5ccd819a9c68a0d955e67a881032d09b1a17219b1f90b0997a0888e1a15"
+checksum = "caa60875afd25ee7507525f76707a88aa2c2d05a0da0bd06f53d82317847450a"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -11979,11 +11915,10 @@ dependencies = [
  "rand_pcg",
  "ring 0.17.14",
  "rustc-hash 2.1.3",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "rustls-platform-verifier",
  "slab",
- "sorted-index-buffer",
  "thiserror 2.0.20",
  "tinyvec",
  "tracing",
@@ -11992,13 +11927,13 @@ dependencies = [
 
 [[package]]
 name = "noq-udp"
-version = "1.1.1"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02bba20e097a5a16cd0ad14ec882fae1e80a092a124e9422fc4dddd92e96a647"
+checksum = "347908018c1d53a09dc2ba512d74414e030f45c791467b69dae6b1aead2160dc"
 dependencies = [
  "cfg_aliases 0.2.2",
  "libc",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -12059,7 +11994,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12211,7 +12146,7 @@ version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
 dependencies = [
- "proc-macro-crate 2.0.0",
+ "proc-macro-crate 3.5.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -12330,20 +12265,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-core-wlan"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c71e34919aba0d701380d911702455038a8a3587467fe0141d6a71501e7ffe48"
-dependencies = [
- "bitflags 2.13.1",
- "objc2",
- "objc2-core-foundation",
- "objc2-foundation",
- "objc2-security",
- "objc2-security-foundation",
-]
-
-[[package]]
 name = "objc2-encode"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12438,16 +12359,6 @@ dependencies = [
  "bitflags 2.13.1",
  "objc2",
  "objc2-core-foundation",
-]
-
-[[package]]
-name = "objc2-security-foundation"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef76382e9cedd18123099f17638715cc3d81dba3637d4c0d39ab69df2ef345a5"
-dependencies = [
- "objc2",
- "objc2-foundation",
 ]
 
 [[package]]
@@ -13064,7 +12975,7 @@ version = "0.5.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b993c12c391a7733c93171f9d07fbd80e4b99060ce3e4c76e0875cb3e63d0a8"
 dependencies = [
- "dashmap 5.5.3",
+ "dashmap 6.2.1",
  "getrandom 0.3.4",
  "js-sys",
  "libc",
@@ -13075,7 +12986,7 @@ dependencies = [
  "oxsdatatypes",
  "rand 0.9.5",
  "rustc-hash 2.1.3",
- "siphasher 0.3.11",
+ "siphasher 1.0.3",
  "sparesults",
  "spareval",
  "spargebra",
@@ -13121,7 +13032,7 @@ dependencies = [
  "oxiri",
  "oxsdatatypes",
  "rand 0.9.5",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "thiserror 2.0.20",
 ]
 
@@ -13157,7 +13068,7 @@ version = "0.5.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b3ab00e254d81066a73af8f26dcfd1acb76c9b4cc51d7d239e3ab37c3065fb4f"
 dependencies = [
- "bindgen 0.71.1",
+ "bindgen 0.72.1",
  "cc",
 ]
 
@@ -13497,6 +13408,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
 dependencies = [
  "base64 0.22.1",
+ "serde_core",
+]
+
+[[package]]
+name = "pem"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+dependencies = [
+ "base64 0.23.1",
  "serde_core",
 ]
 
@@ -13927,11 +13848,10 @@ dependencies = [
 
 [[package]]
 name = "portmapper"
-version = "0.19.1"
+version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb3713e4977408279158444a18c1a01ac9bf2e7eaf1fbfd1a19ac9cd18d90721"
+checksum = "22ed50a148a024a1a11b0e3162ac9ddb5fd540fa43f6cc67ec21fb698dbb154a"
 dependencies = [
- "base64 0.22.1",
  "bytes",
  "derive_more 2.1.1",
  "hyper-util",
@@ -13946,10 +13866,8 @@ dependencies = [
  "serde",
  "smallvec",
  "socket2 0.6.3",
- "time",
  "tokio",
  "tokio-util",
- "tower-layer",
  "tracing",
  "url",
 ]
@@ -14049,17 +13967,6 @@ checksum = "d0de1b847b39c8131db0467e9df1ff60e6d0562ab8e9a16e568ad0fdb372e2f2"
 dependencies = [
  "predicates-core",
  "termtree",
-]
-
-[[package]]
-name = "prefix-trie"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cf6e3177f0684016a5c209b00882e15f8bdd3f3bb48f0491df10cd102d0c6e7"
-dependencies = [
- "either",
- "ipnet",
- "num-traits",
 ]
 
 [[package]]
@@ -14273,7 +14180,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -14286,7 +14193,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -14414,8 +14321,8 @@ dependencies = [
  "quinn-proto",
  "quinn-udp",
  "rustc-hash 2.1.3",
- "rustls 0.23.40",
- "socket2 0.5.10",
+ "rustls 0.23.48",
+ "socket2 0.6.3",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -14436,7 +14343,7 @@ dependencies = [
  "rand 0.9.5",
  "ring 0.17.14",
  "rustc-hash 2.1.3",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "slab",
  "thiserror 2.0.20",
@@ -14454,9 +14361,9 @@ dependencies = [
  "cfg_aliases 0.2.2",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -15015,7 +14922,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "quinn",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -15057,7 +14964,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "quinn",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
@@ -15593,7 +15500,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -15612,9 +15519,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.40"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef86cd5876211988985292b91c96a8f2d298df24e75989a43a3c73f2d4d8168b"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -15655,7 +15562,7 @@ checksum = "fe1baa8a3a1f05eaa9fc55aed4342867f70e5c170ea3bfed1b38c51a4857c0c8"
 dependencies = [
  "futures-util",
  "reloadable-state",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-cert-read",
  "thiserror 2.0.20",
 ]
@@ -15724,14 +15631,14 @@ dependencies = [
  "jni 0.22.4",
  "log",
  "once_cell",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-native-certs 0.8.4",
  "rustls-platform-verifier-android",
  "rustls-webpki 0.103.14",
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs 1.0.9",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -15748,7 +15655,7 @@ checksum = "0560d12c0d8c672f849197de91b9ee61f5bf9aa024c97aaeeb112ec2f6c347fd"
 dependencies = [
  "derive-io",
  "futures",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "socket2 0.5.10",
  "tokio",
 ]
@@ -16264,7 +16171,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -16526,7 +16433,7 @@ dependencies = [
 [[package]]
 name = "serde_v8"
 version = "0.319.0"
-source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-4#eecea7fa7011ca5ac170f7a37b759f9017f9a83b"
+source = "git+https://github.com/coasys/deno.git?tag=v2.9.5-coasys-5#95e2de23cc940f5c5a13e6f6c335b5a3d9e8c97e"
 dependencies = [
  "deno_error",
  "deno_v8",
@@ -16873,9 +16780,9 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "simple-dns"
-version = "0.11.3"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a75cbde1bf934313596a004973e462f9a82caa814dcf1a5f507bdf51597eeb4"
+checksum = "8aea2b78df6bbe38fb98d2c8140ada65fb63a314246a0c38626140dd21c69ff7"
 dependencies = [
  "bitflags 2.13.1",
 ]
@@ -17023,12 +16930,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sorted-index-buffer"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea06cc588e43c632923a55450401b8f25e628131571d4e1baea1bdfdb2b5ed06"
-
-[[package]]
 name = "soup3"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -17093,15 +16994,15 @@ checksum = "072b1b44c9003e54a7b0817b65ce156d94ab46250dcefe0f24a9b3cc4020c1c6"
 dependencies = [
  "hex",
  "json-event-parser",
- "md-5 0.10.6",
+ "md-5 0.11.0",
  "oxiri",
  "oxrdf",
  "oxsdatatypes",
  "rand 0.9.5",
  "regex",
  "rustc-hash 2.1.3",
- "sha1 0.10.7",
- "sha2 0.10.9",
+ "sha1 0.11.0",
+ "sha2 0.11.0",
  "sparesults",
  "spargebra",
  "sparopt",
@@ -18315,6 +18216,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-configuration"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+dependencies = [
+ "bitflags 2.13.1",
+ "core-foundation 0.10.1",
+ "system-configuration-sys 0.6.0",
+]
+
+[[package]]
 name = "system-configuration-sys"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -18793,7 +18705,7 @@ dependencies = [
  "osakit",
  "percent-encoding",
  "reqwest 0.13.4",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "semver",
  "serde",
  "serde_json",
@@ -18891,7 +18803,7 @@ dependencies = [
  "serde_with",
  "swift-rs",
  "thiserror 2.0.20",
- "toml 0.9.12+spec-1.1.0",
+ "toml 1.1.4+spec-1.1.0",
  "url",
  "urlpattern 0.3.0",
  "uuid 1.24.1",
@@ -18930,7 +18842,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -19003,7 +18915,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.4",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -19307,28 +19219,27 @@ version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61"
 dependencies = [
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "tokio",
 ]
 
 [[package]]
 name = "tokio-rustls-acme"
-version = "0.9.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1af8573b15fdad8d66da116198cd8fd8d87ff62a67c1c6c3df7f62da1170793f"
+checksum = "14303ebe76ff697adc251341c800c56e7a6a15c53dcd6e45986dbc291e2ae9a4"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
- "chrono",
+ "base64 0.23.1",
  "futures",
  "log",
  "num-bigint",
- "pem 3.0.6",
+ "pem 4.0.0",
  "proc-macro2",
  "rcgen",
  "reqwest 0.13.4",
  "ring 0.17.14",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -20215,7 +20126,7 @@ dependencies = [
  "base64 0.22.1",
  "log",
  "once_cell",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "socks",
  "url",
@@ -20232,7 +20143,7 @@ dependencies = [
  "flate2",
  "log",
  "percent-encoding",
- "rustls 0.23.40",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "ureq-proto",
  "utf8-zero",
@@ -21424,7 +21335,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
