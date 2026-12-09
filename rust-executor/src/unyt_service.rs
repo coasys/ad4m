@@ -3285,13 +3285,10 @@ mod tests {
                             }
                             ZomeCallResponse::Ok(ExternIO::encode(&units).unwrap())
                         }
-                        "get_status" => {
-                            ZomeCallResponse::Ok(ExternIO::encode(&completed).unwrap())
-                        }
+                        "get_status" => ZomeCallResponse::Ok(ExternIO::encode(&completed).unwrap()),
                         other => panic!("unexpected zome call {other}"),
                     };
-                    let _ =
-                        response.send(HolochainServiceResponse::CallZomeFunction(Ok(result)));
+                    let _ = response.send(HolochainServiceResponse::CallZomeFunction(Ok(result)));
                 });
             }
         });
@@ -3722,11 +3719,7 @@ mod tests {
         }
         let row = db.get_unyt_settlement(&id).unwrap().expect("recorded");
         let credits_after_poll = db.get_user_credits(&email).unwrap();
-        let still_buffered = UNRECORDED_SETTLEMENTS
-            .lock()
-            .unwrap()
-            .ids
-            .contains(&id);
+        let still_buffered = UNRECORDED_SETTLEMENTS.lock().unwrap().ids.contains(&id);
 
         // A redelivery and another poll add nothing.
         handle_signal(&transaction).await;
@@ -3738,7 +3731,10 @@ mod tests {
         restore_conductor(running, was_installed).await;
 
         assert_eq!(credits_after_failure, 0.0, "nothing is credited unrecorded");
-        assert!(row_after_failure.is_none(), "the failed write recorded nothing");
+        assert!(
+            row_after_failure.is_none(),
+            "the failed write recorded nothing"
+        );
         assert_eq!(buffered, 1, "the signal is kept once for the next poll");
         assert_eq!(row.status, "settled");
         assert_eq!(row.attempts, 0);
