@@ -793,8 +793,18 @@ async fn a_new_log_with_no_note_needs_a_proof_that_meets_the_bits() {
     t.set_now(T0);
     assert_eq!(t.count("logs"), 0);
     // A proof for another SCID over a good challenge: 403 pow.
+    // Bob's proof also meets Alice's 8 bits once in 256 SCIDs: take one that does not.
     let bob = Person::new("bob");
-    let wrong = t.pow_for(&bob.scid());
+    let bob_challenge = t.store.pow_challenge().nonce;
+    let mut start = 0u128;
+    let wrong = loop {
+        let p = pow::solve_range(&bob.scid(), &bob_challenge, 8, start, 1 << 24)
+            .expect("an 8-bit proof");
+        if !pow::check(&alice.scid(), &p, 8) {
+            break p;
+        }
+        start = nonce_after(&p);
+    };
     let reply = t
         .post(&path, &json!({ "events": events, "pow": wrong }))
         .await;
@@ -810,12 +820,7 @@ async fn a_new_log_with_no_note_needs_a_proof_that_meets_the_bits() {
         if !pow::check(&alice.scid(), &p, 8) {
             break p;
         }
-        let bytes: [u8; 16] = bs58::decode(&p.nonce)
-            .into_vec()
-            .unwrap()
-            .try_into()
-            .unwrap();
-        start = u128::from_be_bytes(bytes) + 1;
+        start = nonce_after(&p);
     };
     let reply = t
         .post(&path, &json!({ "events": events, "pow": weak }))
@@ -870,6 +875,16 @@ async fn a_new_log_with_no_note_needs_a_proof_that_meets_the_bits() {
 
     let pow_params = t.get("/v1/pow").await.body;
     assert_eq!(pow_params["bits"], 8);
+}
+
+/// The nonce after `p`'s: where `pow::solve_range` goes on searching.
+fn nonce_after(p: &pow::Pow) -> u128 {
+    let bytes: [u8; 16] = bs58::decode(&p.nonce)
+        .into_vec()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    u128::from_be_bytes(bytes) + 1
 }
 
 #[tokio::test]
