@@ -84,7 +84,7 @@
 //! `Builder::new_current_thread` runtime), with no tokio multi-thread runtime and no `Send`
 //! bound.
 
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -546,6 +546,9 @@ struct Prepared {
 /// the person chose this identity.
 #[derive(Clone)]
 struct Join {
+    /// Which claim this is. A claim made again after a cancel is another one, though it has
+    /// the same offer id and identity: the person has not seen it.
+    number: u64,
     scid: String,
     accepted: bool,
     /// When the claim is dropped if nobody accepted it (unix seconds, by `clock`).
@@ -585,6 +588,8 @@ pub struct ViaStore {
     /// offer id → the claim this device made of it. Only an accepted one can bind. Read it
     /// through [`ViaStore::joins`], which drops what expired.
     joins: RefCell<BTreeMap<String, Join>>,
+    /// The `number` of the next claim.
+    claims_made: Cell<u64>,
     /// The pre-join inbox `identity.prepareDevice` opened, until its device string expires.
     prepared: RefCell<Option<Prepared>>,
     /// Per identity, the head this phone last accepted: a store that serves a lower seq,
@@ -618,6 +623,7 @@ impl ViaStore {
             can_keep_master: true,
             identity: RefCell::new(identity),
             joins: RefCell::new(BTreeMap::new()),
+            claims_made: Cell::new(0),
             prepared: RefCell::new(None),
             checkpoints: Box::new(MemoryCheckpoints::default()),
         }
@@ -1359,6 +1365,7 @@ impl ViaStore {
             .joins()
             .entry(offer.offer_id.clone())
             .or_insert_with(|| Join {
+                number: self.claims_made.replace(self.claims_made.get() + 1),
                 scid: offer.scid.clone(),
                 accepted: false,
                 until: self.clock.now().saturating_add(HELD_CLAIM_TTL_S),
@@ -1379,7 +1386,7 @@ impl ViaStore {
     /// `spent` of an accepted one the log lists the key and `identity` settles. A claim
     /// cancelled while the store answered is `404`.
     async fn join_status(&self, params: &Value) -> Result<Value, RpcError> {
-        let (offer_id, Join { scid, .. }) = self.join_of(params)?;
+        let (offer_id, Join { number, scid, .. }) = self.join_of(params)?;
         let progress = self
             .fetch(
                 "GET",
@@ -1391,7 +1398,7 @@ impl ViaStore {
                 Auth::None,
             )
             .await?;
-        let accepted = self.join_still_held(params, &scid)?.accepted;
+        let accepted = self.join_still_held(params, number)?.accepted;
         let state = match progress["state"].as_str() {
             Some("claimed" | "spent") if !accepted => json!("awaiting-accept"),
             _ => progress["state"].clone(),
@@ -1404,7 +1411,7 @@ impl ViaStore {
         });
         if state == "spent" {
             let (chain, _head) = self.chain(&scid).await?;
-            self.join_still_held(params, &scid)?;
+            self.join_still_held(params, number)?;
             if self.bind(&scid, &chain).as_ref() == Some(&scid) {
                 if let Some(key_id) = chain.state().device_key_id_of(&self.device.key()) {
                     out["keyId"] = json!(key_id);
@@ -1423,11 +1430,11 @@ impl ViaStore {
         Ok((offer_id.to_string(), join))
     }
 
-    /// The claim of `scid` that `params.offerId` still names, asked again after an await: `404`
-    /// when it was cancelled or dropped meanwhile.
-    fn join_still_held(&self, params: &Value, scid: &str) -> Result<Join, RpcError> {
+    /// The claim `number` under `params.offerId`, asked again after an await: `404` when it
+    /// was cancelled or dropped meanwhile, also when the same offer was claimed again.
+    fn join_still_held(&self, params: &Value, number: u64) -> Result<Join, RpcError> {
         let (_, join) = self.join_of(params)?;
-        if join.scid != scid {
+        if join.number != number {
             return Err(no_claim());
         }
         Ok(join)
@@ -1446,7 +1453,7 @@ impl ViaStore {
             // A cancel that ended during the log read is final: nothing is accepted.
             let accepted = Join {
                 accepted: true,
-                ..self.join_still_held(params, &join.scid)?
+                ..self.join_still_held(params, join.number)?
             };
             *self.joins() = BTreeMap::from([(offer_id, accepted)]);
             self.prepared.take();

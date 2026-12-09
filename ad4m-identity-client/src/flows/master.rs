@@ -163,12 +163,19 @@
 //! of the custody service writes the fact. A device that can no longer sign writes nothing: it
 //! counts until the log revokes it.
 //!
-//! That `false` never lands over a key acquired again. [`sweep_emptied`] checks the vault and
-//! the note on the version its write builds on, and the store takes only that version plus one.
-//! So an acquisition writes its mark before it clears its receipt, even when the record lists
-//! the device so already ([`take_master`], [`repair_mark`]): a sweep that checked before the
-//! key was back meets a newer version, checks again and writes nothing, or lands first and the
-//! mark replaces it.
+//! That `false` never lands over a key acquired again. [`sweep_emptied`] checks the vault on the
+//! version its write builds on, and the store takes only that version plus one. So an
+//! acquisition writes its mark before it clears its receipt, even when the record lists the
+//! device so already ([`take_master`], [`repair_mark`]): a sweep that checked before the key
+//! was back meets a newer version, checks again and writes nothing, or lands first and the mark
+//! replaces it.
+//!
+//! The device's custody note does not stop a sweep. An intent or a receipt can stay on it for
+//! good: its take stopped, or its mark failed, and then the vault lost the key. Nothing in the
+//! vault tells such a layer from one of an acquisition still running, since a store is bound to
+//! no custody epoch. A guard on the note would not order the two either: a sweep that read the
+//! note just before the intent can put its `false` at any later time, so the version rule above
+//! and the repair below must hold for it already. The sweep leaves the note as it is.
 //!
 //! A promote cut off before its receipt (a rotation's or a restore's too) wrote no mark, so a
 //! sweep that was on its way can land its `false` over the key now kept. The next
@@ -1880,7 +1887,7 @@ pub async fn refresh_master<R: ExecutorRpc>(
 /// key, whose promote or discard is [`refresh_master`]'s; or this device's key is not valid at
 /// the head; or the record does not say that this device keeps a key (`claims_master`; for a
 /// `false` beside its positive fact, only a caller that gets facts writes); or the vault cannot
-/// say that it keeps none; or an acquisition of this device or a removal of the vault is open
+/// say that it keeps none; or a removal of the vault is open
 /// ([`sweep_emptied`] checks the last three on the version its write builds on).
 ///
 /// A read or write that fails is the error, and the next call tries again.
@@ -2742,9 +2749,9 @@ async fn mark_kept_again<R: ExecutorRpc>(
 ///   custody service gets no fact ([`ViaExecutor::sign_holder_fact`]), so its write leaves the
 ///   device's older fact that it keeps a key beside the `false`. Written for that state too,
 ///   once the executor signs this caller a fact, and only then. Not while the
-///   vault cannot say that it keeps none ([`Vault::keeps_master`]), while an acquisition is on
-///   the device's custody note, or while a removal of the vault is pending
-///   ([`vault_emptying`]).
+///   vault cannot say that it keeps none ([`Vault::keeps_master`]), or while a removal of the
+///   vault is pending ([`vault_emptying`]). The device's custody note stops nothing (module
+///   docs, "A lost key").
 async fn sweep_emptied<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -2775,11 +2782,6 @@ async fn sweep_emptied<R: ExecutorRpc>(
                         claims && (!unsigned || signs.get())
                     })
                     && !vault.keeps_master(scid)?
-                    && !vault.custody_note(scid, own)?.is_some_and(|note| {
-                        note.layers()
-                            .iter()
-                            .any(|layer| matches!(layer, CustodyNote::MarkOwed { .. }))
-                    })
                     && !vault_emptying(vault, scid, vault.custody_epoch(scid)?)?
             }
         };

@@ -8243,10 +8243,9 @@ async fn a_cut_off_intent_marks_only_without_a_release_or_a_pending_removal() {
     assert_eq!(note_of(&*shared, &scid, "d1"), None);
 }
 
-/// Nothing is unlisted while an acquisition of this device is open (an intent or a receipt on
-/// its custody note) or while a removal of the vault is pending.
+/// Nothing is unlisted while a removal of the vault is pending.
 #[tokio::test]
-async fn a_refresh_unlists_nothing_during_a_take_or_a_removal() {
+async fn a_refresh_unlists_nothing_during_a_removal() {
     let (a, desk, vault, desk_vault, did) = two_vaults(212).await;
     let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
     lose_the_key(&desk_vault, &scid);
@@ -8255,32 +8254,21 @@ async fn a_refresh_unlists_nothing_during_a_take_or_a_removal() {
     let puts = desk.fake().record_puts.get();
     let epoch = desk_vault.custody_epoch(&scid).unwrap();
 
-    let intent = CustodyNote::owed(0, epoch, &OsRandom);
-    let mut receipt = CustodyNote::owed(0, epoch, &OsRandom);
-    if let CustodyNote::MarkOwed { acquired, .. } = &mut receipt {
-        *acquired = true;
-    }
     let release = CustodyNote::released(epoch, &OsRandom);
-    let pending = [
-        ("d2", intent),
-        ("d2", receipt),
-        (ad4m_identity_client::VAULT_NOTE, release),
-    ];
-    for (slot, note) in pending {
-        assert!(desk_vault
-            .swap_custody_note(&scid, slot, None, Some(&note))
-            .unwrap());
-        let refreshed = refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
-            .await
-            .unwrap();
-        assert!(matches!(refreshed, Refreshed::Unknown), "{refreshed:?}");
-        assert_eq!(desk.fake().record_puts.get(), puts, "{note:?}");
-        assert!(desk_vault
-            .swap_custody_note(&scid, slot, Some(&note), None)
-            .unwrap());
-    }
+    let slot = ad4m_identity_client::VAULT_NOTE;
+    assert!(desk_vault
+        .swap_custody_note(&scid, slot, None, Some(&release))
+        .unwrap());
+    let refreshed = refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(matches!(refreshed, Refreshed::Unknown), "{refreshed:?}");
+    assert_eq!(desk.fake().record_puts.get(), puts);
     assert_eq!(custody_claim(&a, &vault, &did, "d2").await, listed);
 
+    assert!(desk_vault
+        .swap_custody_note(&scid, slot, Some(&release), None)
+        .unwrap());
     refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
         .await
         .unwrap();
@@ -8288,6 +8276,66 @@ async fn a_refresh_unlists_nothing_during_a_take_or_a_removal() {
         custody_claim(&a, &vault, &did, "d2").await.0,
         HoldsMaster::No
     );
+}
+
+/// An acquisition left open on the device's custody note (a receipt whose mark never landed, or
+/// an intent whose take stopped before its store) does not keep a lost key listed: the vault
+/// keeps none, so the refresh and the loss-only operation unlist the device. The layer stays for
+/// the acquisition that wrote it, and a key taken again is marked.
+#[tokio::test]
+async fn an_open_acquisition_does_not_keep_a_lost_key_listed() {
+    for (acquired, loss_only) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("acquired: {acquired}, loss only: {loss_only}");
+        let (a, desk, vault, desk_vault, did) = two_vaults(212).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        lose_the_key(&desk_vault, &scid);
+        assert_eq!(
+            custody_claim(&a, &vault, &did, "d2").await.0,
+            HoldsMaster::Yes
+        );
+        let epoch = desk_vault.custody_epoch(&scid).unwrap();
+        let mut layer = CustodyNote::owed(0, epoch, &OsRandom);
+        if let CustodyNote::MarkOwed { acquired: kept, .. } = &mut layer {
+            *kept = acquired;
+        }
+        let before = note_of(&desk_vault, &scid, "d2");
+        assert!(desk_vault
+            .swap_custody_note(&scid, "d2", before.as_ref(), Some(&layer))
+            .unwrap());
+
+        if loss_only {
+            let wrote = unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
+                .await
+                .unwrap();
+            assert!(wrote, "{case}");
+        } else {
+            refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            custody_claim(&a, &vault, &did, "d2").await,
+            (HoldsMaster::No, None, Some(false)),
+            "{case}"
+        );
+        assert_eq!(note_of(&desk_vault, &scid, "d2"), Some(layer), "{case}");
+
+        send_master(&a, &vault, &did, "d2", &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        let taken = take_master(&desk, &desk_vault, &OsRandom)
+            .await
+            .unwrap()
+            .expect("the pushed master key waits in the inbox");
+        taken.record.unwrap();
+        assert_eq!(
+            custody_claim(&a, &vault, &did, "d2").await.0,
+            HoldsMaster::Yes,
+            "{case}"
+        );
+        assert_eq!(note_of(&desk_vault, &scid, "d2"), None, "{case}");
+    }
 }
 
 /// The refresh of a lost vault writes this device's entry and the entries on this vault, never
@@ -8550,8 +8598,8 @@ async fn unlist_lost_master_leaves_a_waiting_master_key() {
 }
 
 /// Nothing is written while the vault keeps a key (its index known or not) or a staged one,
-/// while an acquisition or a removal is open, or once no master is current. The staged key
-/// stays: its promote or discard is the refresh's.
+/// while a removal is open, or once no master is current. The staged key stays: its promote
+/// or discard is the refresh's.
 #[tokio::test]
 async fn unlist_lost_master_writes_nothing_unless_a_current_key_is_lost() {
     let (a, desk, vault, desk_vault, did) = two_vaults(219).await;
@@ -8588,24 +8636,17 @@ async fn unlist_lost_master_writes_nothing_unless_a_current_key_is_lost() {
     }
 
     let epoch = desk_vault.custody_epoch(&scid).unwrap();
-    let pending = [
-        ("d2", CustodyNote::owed(0, epoch, &OsRandom)),
-        (
-            ad4m_identity_client::VAULT_NOTE,
-            CustodyNote::released(epoch, &OsRandom),
-        ),
-    ];
-    for (slot, note) in pending {
-        assert!(desk_vault
-            .swap_custody_note(&scid, slot, None, Some(&note))
-            .unwrap());
-        assert!(!unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
-            .await
-            .unwrap());
-        assert!(desk_vault
-            .swap_custody_note(&scid, slot, Some(&note), None)
-            .unwrap());
-    }
+    let removal = CustodyNote::released(epoch, &OsRandom);
+    let slot = ad4m_identity_client::VAULT_NOTE;
+    assert!(desk_vault
+        .swap_custody_note(&scid, slot, None, Some(&removal))
+        .unwrap());
+    assert!(!unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
+        .await
+        .unwrap());
+    assert!(desk_vault
+        .swap_custody_note(&scid, slot, Some(&removal), None)
+        .unwrap());
     assert_eq!(desk.fake().record_puts.get(), puts);
     assert_eq!(custody_claim(&a, &vault, &did, "d2").await, listed);
 
@@ -18846,17 +18887,24 @@ async fn a_removal_refused_after_a_stale_write_owes_no_mark() {
     let c_vault = MemoryVault::new();
     let did = create(&a, &shared, 205).await;
     let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
-    for (app, vault, name) in [(&b, &*shared, "Other app"), (&c, &c_vault, "Desk")] {
-        holding_app(
-            &a,
-            &shared,
-            &did,
-            app,
-            vault,
-            entry(name, DeviceKind::DesktopApp),
-        )
-        .await;
-    }
+    let sibling = holding_app(
+        &a,
+        &shared,
+        &did,
+        &b,
+        &shared,
+        entry("Other app", DeviceKind::DesktopApp),
+    )
+    .await;
+    holding_app(
+        &a,
+        &shared,
+        &did,
+        &c,
+        &c_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
     let racing = ViaExecutor::new(LastOtherGoes {
         inner: a.rpc(),
         other: &c,
@@ -18867,6 +18915,7 @@ async fn a_removal_refused_after_a_stale_write_owes_no_mark() {
     let refused = remove_master(&racing, &*shared, &did, &OsRandom).await;
     assert!(matches!(refused, Err(ClientError::OnlyCopy)), "{refused:?}");
     assert_eq!(note_of(&*shared, &scid, "d1"), None);
+    assert_eq!(note_of(&*shared, &scid, &sibling), None);
 }
 
 /// Right after a removal's record write: the same master is stored in the vault again (another
@@ -19051,8 +19100,8 @@ async fn a_release_whose_epoch_cannot_be_read_again_is_taken_out() {
 }
 
 /// A take whose note cannot be cleared after its mark landed still answers the take (the key
-/// is kept, the message acknowledged), with the failure as the record's outcome; the receipt
-/// stays for the next refresh.
+/// is kept), with the failure as the record's outcome. The message stays unacknowledged and
+/// the receipt stays for the next refresh.
 #[tokio::test]
 async fn a_take_whose_note_cannot_be_cleared_still_answers_the_take() {
     let store = TestStore::new();
@@ -19067,6 +19116,8 @@ async fn a_take_whose_note_cannot_be_cleared_still_answers_the_take() {
         matches!(taken.record, Err(ClientError::Vault(_))),
         "{taken:?}"
     );
+    assert!(taken.ack.is_none(), "{taken:?}");
+    assert_eq!(b.waiting_masters().await.unwrap().len(), 1);
     assert_eq!(mark_of(&b, &vault.0, &did, &b_id).await.0, HoldsMaster::Yes);
     assert!(note_of(&vault.0, &scid, &b_id).is_some());
     refresh_master(&b, &vault.0, &did, &SystemClock, &OsRandom)
@@ -19603,6 +19654,7 @@ async fn the_custody_adapter_answers_no_json_form_of_a_key() {
         .await
         .unwrap();
 
+    let before = desk.fake().methods().len();
     let answer = desk.rpc().call("identity.takeMaster", json!({})).await;
     assert!(answer.is_err(), "the master key was answered as JSON");
     let stored = desk
@@ -19617,6 +19669,14 @@ async fn the_custody_adapter_answers_no_json_form_of_a_key() {
         .call("identity.unwrapRecordKey", json!({ "wrapped": wrapped }))
         .await;
     assert!(answer.is_err(), "the record key was answered as JSON");
+    // The adapter refuses both itself: neither is passed on to the executor.
+    let reached = desk.fake().methods()[before..].to_vec();
+    assert!(
+        !reached
+            .iter()
+            .any(|m| m == "identity.takeMaster" || m == "identity.unwrapRecordKey"),
+        "{reached:?}"
+    );
 
     // The typed calls the flows use still carry both.
     let desk_vault = MemoryVault::new();
@@ -25215,6 +25275,18 @@ async fn a_rotation_whose_epoch_read_fails_after_the_promote_still_stands() {
         .unwrap()
         .did;
     let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    // Another holder with a vault of its own: a rotation that went on would send it the key.
+    let b = custody(&store, 2);
+    let b_vault = MemoryVault::new();
+    holding_app(
+        &a,
+        &vault.0,
+        &did,
+        &b,
+        &b_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
     let words = words::from_entropy(&[117; 16]);
     let rotated = rotate(&a, &vault, &did, &words, &[], &SystemClock, &OsRandom)
         .await
@@ -25222,6 +25294,7 @@ async fn a_rotation_whose_epoch_read_fails_after_the_promote_still_stands() {
     assert_eq!(rotated.index, 1);
     assert_eq!(vault.0.master_index(&scid).unwrap(), Some(1));
     assert!(rotated.pushes.is_empty(), "{:?}", rotated.pushes);
+    assert!(b.waiting_masters().await.unwrap().is_empty());
     assert!(
         matches!(rotated.record, Err(ClientError::Vault(_))),
         "{:?}",

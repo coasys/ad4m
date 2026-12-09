@@ -6,7 +6,7 @@
 //! is the `HttpClient` a phone's surface implements.
 #![cfg(not(target_arch = "wasm32"))]
 
-use ad4m_hash_chain::Multikey;
+use ad4m_hash_chain::{Head, Multikey};
 use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
 use ad4m_identity_client::flows::link::LinkFlow;
 use ad4m_identity_client::flows::master::{refresh_master, remove_master, take_master, Refreshed};
@@ -28,9 +28,9 @@ use ad4m_identity_core::inbox::{
 };
 use ad4m_identity_core::link::{match_code, DeviceString, OfferKind, CONFIRM_GRACE_S, OFFER_TTL_S};
 use ad4m_identity_core::record::{
-    DeviceEntry, DeviceKind, HoldsMaster, RecordError, RECORD_KEY_LEN,
+    DeviceEntry, DeviceKind, HoldsMaster, RecordError, RecordReceipt, RECORD_KEY_LEN,
 };
-use ad4m_identity_core::words;
+use ad4m_identity_core::{event_hash, words};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::Request;
@@ -44,9 +44,11 @@ use identity_store::{router, system_clock, Settings, Store, StoreKey};
 use rand_core::OsRng;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::oneshot;
 use tower::ServiceExt;
 
@@ -546,8 +548,8 @@ struct Held {
 
 impl Gate {
     /// Holds the next request whose URL has `url_part`: `(reached, release)`. The store gets
-    /// it after the release.
-    fn hold(&self, url_part: &'static str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    /// it after the release. `reached` fails the test when no such request comes.
+    fn hold(&self, url_part: &'static str) -> (impl Future<Output = ()>, oneshot::Sender<()>) {
         let (reached, on_reached) = oneshot::channel();
         let (release, on_release) = oneshot::channel();
         *self.0.borrow_mut() = Some(Held {
@@ -555,7 +557,13 @@ impl Gate {
             reached,
             release: on_release,
         });
-        (on_reached, release)
+        let reached = async move {
+            tokio::time::timeout(Duration::from_secs(60), on_reached)
+                .await
+                .unwrap_or_else(|_| panic!("no request for {url_part} reached the gate"))
+                .unwrap();
+        };
+        (reached, release)
     }
 }
 
@@ -661,7 +669,7 @@ async fn a_claim_cancelled_during_the_log_read_does_not_bind() {
 
     let (reached, release) = gate.hold("/v1/logs/");
     let (answer, ()) = tokio::join!(status(&phone_rpc), async {
-        reached.await.unwrap();
+        reached.await;
         cancel(&phone_rpc, &claimed["offerId"]).await;
         confirm(&flow).await;
         release.send(()).unwrap();
@@ -691,7 +699,7 @@ async fn a_claim_cancelled_during_join_status_is_not_answered_as_joined() {
             json!({ "offerId": claimed["offerId"] })
         ),
         async {
-            reached.await.unwrap();
+            reached.await;
             cancel(&phone_rpc, &claimed["offerId"]).await;
             confirm(&flow).await;
             release.send(()).unwrap();
@@ -725,7 +733,7 @@ async fn a_claim_cancelled_during_its_accept_stays_cancelled() {
     let (accepted, ()) = tokio::join!(
         phone_rpc.accept_join(later["offerId"].as_str().unwrap()),
         async {
-            reached.await.unwrap();
+            reached.await;
             cancel(&phone_rpc, &later["offerId"]).await;
             release.send(()).unwrap();
         }
@@ -735,6 +743,50 @@ async fn a_claim_cancelled_during_its_accept_stays_cancelled() {
     confirm(&second).await;
     assert_unbound(&phone_rpc).await;
     assert_no_claim(&phone_rpc, &later["offerId"]).await;
+}
+
+// An accept is for the claim the person saw: one cancelled and made again while the accept
+// waited is another claim, which nobody accepted.
+#[tokio::test]
+async fn an_accept_does_not_reach_a_claim_made_again_while_it_waited() {
+    let (router, _dir) = store();
+    let person = phone(&router, 1, None);
+    let person_vault = MemoryVault::new();
+    let did = create(&person, &person_vault, 147).await;
+    let other = phone(&router, 2, None);
+    let other_vault = MemoryVault::new();
+    let other_did = create(&other, &other_vault, 148).await;
+    let first = open_offer(&person, &person_vault, &did, &OsRandom).await;
+    let second = open_offer(&other, &other_vault, &other_did, &OsRandom).await;
+    let (phone_rpc, gate) = gated_phone(&router, 3);
+    let earlier = claim(&phone_rpc, &first.offer_string(), None).await;
+    accept(&phone_rpc, &earlier["offerId"]).await;
+    let later = claim(&phone_rpc, &second.offer_string(), None).await;
+
+    let (reached, release) = gate.hold("/v1/logs/");
+    let (accepted, ()) = tokio::join!(
+        phone_rpc.accept_join(later["offerId"].as_str().unwrap()),
+        async {
+            reached.await;
+            cancel(&phone_rpc, &later["offerId"]).await;
+            let again = claim(&phone_rpc, &second.offer_string(), None).await;
+            assert_eq!(again["needsAccept"], true, "{again}");
+            release.send(()).unwrap();
+        }
+    );
+
+    assert!(accepted.is_err(), "the new claim was accepted");
+    confirm(&second).await;
+    assert_unbound(&phone_rpc).await;
+    let answer = phone_rpc
+        .rpc()
+        .call(
+            "identity.joinStatus",
+            json!({ "offerId": later["offerId"] }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["state"], "awaiting-accept", "{answer}");
 }
 
 // A claim nobody accepted is dropped once the store can no longer take its offer's `add`; an
@@ -1678,13 +1730,23 @@ impl HttpClient for LyingReceiptHttp {
     }
 }
 
+/// `receipt` with `change` applied, signed again with the store key of `secret`.
+fn resign(receipt: &mut Value, secret: [u8; 32], change: impl FnOnce(&mut RecordReceipt)) {
+    let mut said: RecordReceipt = serde_json::from_value(receipt.clone()).unwrap();
+    change(&mut said);
+    let signer = SigningKey::from_bytes(&secret);
+    let sig = ed25519_dalek::Signer::sign(&signer, &said.signing_bytes().unwrap());
+    said.sig = ad4m_hash_chain::encode_proof_value(&sig.to_bytes());
+    *receipt = serde_json::to_value(said).unwrap();
+}
+
 // `ViaStore` passes the store's `{record, receipt}` of
 // `GET /v1/private/{scid}` through as `identity.record`, and `record::read` checks the
 // receipt before it trusts a field (`decrypt_record` → `verify_stored`): the store key the
 // phone trusts for signed heads vouches for this identity, version and envelope at the seq
 // it accepted it. A record served under a receipt that is not for it — the envelope of
-// another record, or a key that is no trusted store key — is refused; the honest store
-// reads.
+// another record, or a key that is no trusted store key — is refused, though the signature
+// over the receipt holds; the honest store reads.
 #[tokio::test]
 async fn a_record_served_under_a_receipt_that_is_not_for_it_is_refused() {
     let (router, _dir) = store();
@@ -1708,7 +1770,9 @@ async fn a_record_served_under_a_receipt_that_is_not_for_it_is_refused() {
                 router: router.clone(),
             },
             tamper: Rc::new(move |receipt: &mut Value| {
-                receipt["envelope"] = json!(foreign);
+                resign(receipt, STORE_SECRET, |said| {
+                    said.envelope = foreign.clone()
+                });
             }),
         },
         1,
@@ -1716,7 +1780,7 @@ async fn a_record_served_under_a_receipt_that_is_not_for_it_is_refused() {
     );
     let refused = record::read(&lying, &MemoryVault::new(), &did).await;
     assert!(
-        matches!(refused, Err(ClientError::Record(RecordError::Receipt(_)))),
+        matches!(&refused, Err(ClientError::Record(RecordError::Receipt(why))) if why.contains("envelope")),
         "a receipt of another envelope passed: {refused:?}"
     );
 
@@ -1728,7 +1792,7 @@ async fn a_record_served_under_a_receipt_that_is_not_for_it_is_refused() {
                 router: router.clone(),
             },
             tamper: Rc::new(move |receipt: &mut Value| {
-                receipt["store"] = json!(not_the_store);
+                resign(receipt, [9; 32], |said| said.store = not_the_store.clone());
             }),
         },
         1,
@@ -1736,7 +1800,7 @@ async fn a_record_served_under_a_receipt_that_is_not_for_it_is_refused() {
     );
     let refused = record::read(&lying, &MemoryVault::new(), &did).await;
     assert!(
-        matches!(refused, Err(ClientError::Record(RecordError::Receipt(_)))),
+        matches!(&refused, Err(ClientError::Record(RecordError::Receipt(why))) if why.contains("not a trusted store")),
         "a receipt of an untrusted store key passed: {refused:?}"
     );
 }
@@ -2285,9 +2349,8 @@ fn phone_with(
 }
 
 /// `log_from` checking only the head's signature is not enough: the head must also name the
-/// requested log, and the folded chain's seq and hash. Else a store can put the (validly
-/// signed) head of another log on the page, and the phone takes the events as confirmed under
-/// it.
+/// requested log. Else a store can sign a head under another log's SCID with this log's seq
+/// and hash, and the phone takes the events as confirmed under it.
 #[tokio::test]
 async fn a_signed_head_of_another_log_does_not_confirm_this_one() {
     let (router, _dir) = store();
@@ -2295,14 +2358,20 @@ async fn a_signed_head_of_another_log_does_not_confirm_this_one() {
     let did_a = create(&a, &MemoryVault::new(), 61).await;
     let b = phone(&router, 2, None);
     let did_b = create(&b, &MemoryVault::new(), 62).await;
-    let page_b: Value = serde_json::from_slice(&log_page(&router, scid(&did_b)).await).unwrap();
+    let page_a: Value = serde_json::from_slice(&log_page(&router, scid(&did_a)).await).unwrap();
+    let foreign = StoreKey::from_secret(STORE_SECRET).sign_head(
+        scid(&did_b),
+        page_a["head"]["seq"].as_u64().unwrap(),
+        page_a["head"]["hash"].as_str().unwrap(),
+        page_a["head"]["time"].as_u64().unwrap(),
+    );
 
     let lying = LyingHttp {
         inner: RouterHttp {
             router: router.clone(),
         },
         scid: Rc::new(RefCell::new(scid(&did_a).to_string())),
-        foreign_head: Rc::new(RefCell::new(Some(page_b["head"].clone()))),
+        foreign_head: Rc::new(RefCell::new(Some(serde_json::to_value(foreign).unwrap()))),
         replay: Rc::new(RefCell::new(None)),
     };
     let fooled = phone_over(lying, 1, Some(scid(&did_a).to_string()));
@@ -2312,7 +2381,7 @@ async fn a_signed_head_of_another_log_does_not_confirm_this_one() {
         "a head of another log confirmed this one: {answer:?}"
     );
     let message = answer.unwrap_err().message;
-    assert!(message.contains("head"), "{message}");
+    assert!(message.contains("names another log"), "{message}");
 }
 
 /// Without a checkpoint, after the phone has seen the log at seq 1 a store could serve the
@@ -3062,6 +3131,23 @@ impl LogCheckpoints for BrokenCheckpoints {
     }
 }
 
+/// A checkpoint port that holds nothing for a log and cannot write one.
+struct UnwritableCheckpoints;
+
+impl LogCheckpoints for UnwritableCheckpoints {
+    fn get(&self, _scid: &str) -> Result<Option<Checkpoint>, CheckpointError> {
+        Ok(None)
+    }
+
+    fn set(&self, _scid: &str, _checkpoint: Checkpoint) -> Result<(), CheckpointError> {
+        Err(CheckpointError("the disk is full".into()))
+    }
+
+    fn forget(&self, _scid: &str) -> Result<(), CheckpointError> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn a_checkpoint_port_that_fails_closes_the_read() {
     let (router, _dir) = store();
@@ -3085,6 +3171,16 @@ async fn a_checkpoint_port_that_fails_closes_the_read() {
     assert!(
         matches!(&reset, Err(e) if e.code == 503 && e.message.contains("checkpoints")),
         "{reset:?}"
+    );
+    // A log that folds and whose checkpoint cannot be written is not admitted either.
+    let unwritable = phone_over_checkpoints(http(), 1, None, UnwritableCheckpoints);
+    let read = unwritable
+        .rpc()
+        .call("identity.log", json!({ "did": did, "from": 0 }))
+        .await;
+    assert!(
+        matches!(&read, Err(e) if e.code == 503 && e.message.contains("checkpoints")),
+        "{read:?}"
     );
     // The same phone over a working port reads fine: the failure was the port's.
     let working = phone_over_checkpoints(http(), 1, None, MemoryCheckpoints::default());
@@ -3285,6 +3381,16 @@ async fn a_rotation_refused_with_an_oversized_reply_is_not_sent_again() {
         "{refused}"
     );
     assert_eq!(vault.staged_index(scid(&did)).unwrap(), None);
+    let kept = vault
+        .pending_publish(scid(&did))
+        .unwrap()
+        .expect("the refused rotation stays kept");
+    let place = Head {
+        seq: kept.seq,
+        hash: event_hash(&kept).unwrap(),
+    };
+    assert_eq!(place.seq, 1);
+    assert!(vault.publish_refused(scid(&did), &place).unwrap());
 
     // A link's `add` would first send what the master still keeps to send. It sends nothing:
     // the kept rotation is marked refused, and its seq stays used, as after any `400`.
@@ -3349,7 +3455,7 @@ async fn a_claim_cancelled_during_the_spent_log_read_is_not_answered() {
             json!({ "offerId": claimed["offerId"] })
         ),
         async {
-            reached.await.unwrap();
+            reached.await;
             fault.set(Fault::Offline);
             cancel(&phone_rpc, &claimed["offerId"]).await;
             fault.set(Fault::None);

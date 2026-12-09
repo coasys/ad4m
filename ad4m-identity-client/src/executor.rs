@@ -454,8 +454,8 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
     /// the master of index `kept.0` in the vault `kept.1`, or none, as its fact number `n`.
     /// The executor takes the identity and the key id from the device,
     /// and signs for the custody service only: `None` when it answers 403 (this caller is not
-    /// custody), so the entry carries no fact, which gets the device no master key and counts
-    /// as no copy.
+    /// custody), so the entry carries no fact: a rotation does not send such a device the new
+    /// master key by itself, and it counts as no copy.
     pub async fn sign_holder_fact(
         &self,
         kept: Option<(u32, VaultId)>,
