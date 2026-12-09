@@ -163,7 +163,7 @@ struct Parts<'a> {
     required: Vec<Required<'a>>,
     filters: Vec<&'a Expression>,
     /// The `BIND`s: each variable with the expression it is bound to.
-    binds: Vec<(&'a Variable, &'a Expression)>,
+    extends: Vec<(&'a Variable, &'a Expression)>,
     /// The `UNION`s, not read into.
     unions: Vec<&'a GraphPattern>,
     /// Whether an `OPTIONAL` is among the joins.
@@ -200,7 +200,7 @@ fn collect<'a>(
             variable,
             expression,
         } => {
-            parts.binds.push((variable, expression));
+            parts.extends.push((variable, expression));
             collect(inner, graph, parts)
         }
         GraphPattern::LeftJoin { left, .. } => {
@@ -509,12 +509,12 @@ fn members(
     // be the member's time in the index then.
     // A `BIND` from the reifier or the time is the same restriction under another name.
     let mut own = vec![reifier.as_str(), time.as_str()];
-    let binds: Vec<&(&Variable, &Expression)> = parts
-        .binds
+    let extends: Vec<&(&Variable, &Expression)> = parts
+        .extends
         .iter()
-        .chain(branch_parts.iter().flat_map(|b| b.binds.iter()))
+        .chain(branch_parts.iter().flat_map(|b| b.extends.iter()))
         .collect();
-    while let Some((alias, _)) = binds
+    while let Some((alias, _)) = extends
         .iter()
         .find(|(alias, expr)| !own.contains(&alias.as_str()) && filter_mentions(expr, &own))
     {
