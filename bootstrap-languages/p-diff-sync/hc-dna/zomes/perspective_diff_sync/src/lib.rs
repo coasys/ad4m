@@ -2,7 +2,7 @@
 extern crate lazy_static;
 
 use hdk::prelude::*;
-use inputs::PullArguments;
+use inputs::{ConfirmRevisionInput, PullArguments, PullOutput};
 use lazy_static::lazy_static;
 
 use perspective_diff_sync_integrity::{
@@ -82,13 +82,33 @@ pub fn sync(my_did: String) -> ExternResult<Option<Hash>> {
 }
 
 #[hdk_extern]
-pub fn pull(args: PullArguments) -> ExternResult<PullResult> {
+pub fn pull(args: PullArguments) -> ExternResult<PullOutput> {
     debug!("pull");
-    let pull_result =
-        link_adapter::pull::pull::<retriever::HolochainRetreiver>(true, args.hash, args.is_scribe)
-            .map_err(|error| utils::err(&format!("{}", error)));
-    //debug!("pull_result: {:?}", pull_result);
-    pull_result
+    let base_revision =
+        link_adapter::revisions::current_revision::<retriever::HolochainRetreiver>()
+            .map_err(|error| utils::err(&format!("{}", error)))?
+            .map(|val| val.hash);
+    let PullResult {
+        diff,
+        current_revision,
+    } = link_adapter::pull::pull::<retriever::HolochainRetreiver>(false, args.hash, args.is_scribe)
+        .map_err(|error| utils::err(&format!("{}", error)))?;
+    Ok(PullOutput {
+        diff,
+        current_revision,
+        base_revision,
+    })
+}
+
+/// Moves `current_revision` after the caller has stored a pull's links
+/// (`link_adapter::pull::confirm_revision`).
+#[hdk_extern]
+pub fn confirm_revision(input: ConfirmRevisionInput) -> ExternResult<bool> {
+    link_adapter::pull::confirm_revision::<retriever::HolochainRetreiver>(
+        input.base,
+        input.revision,
+    )
+    .map_err(|error| utils::err(&format!("{}", error)))
 }
 
 #[hdk_extern]
