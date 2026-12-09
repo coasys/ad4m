@@ -2779,9 +2779,9 @@ impl Ad4mDb {
         log::debug!("Importing {} payment_requests", rows.len());
         for req in rows {
             let field = |name: &str| {
-                req[name].as_str().ok_or_else(|| {
-                    anyhow::anyhow!("payment_request without {} in import", name)
-                })
+                req[name]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("payment_request without {} in import", name))
             };
             let status = field("status")?;
             if !matches!(status, "pending" | "completed" | "rejected") {

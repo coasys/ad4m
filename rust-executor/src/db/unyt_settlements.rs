@@ -339,9 +339,9 @@ impl Ad4mDb {
             let id = row["id"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("unyt_settlement without an id in import"))?;
-            let status = row["status"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("unyt_settlement {} without status in import", id))?;
+            let status = row["status"].as_str().ok_or_else(|| {
+                anyhow::anyhow!("unyt_settlement {} without status in import", id)
+            })?;
             if !matches!(status, "pending" | "settled" | "ignored") {
                 return Err(anyhow::anyhow!(
                     "unyt_settlement {} has unknown status {:?} in import",
@@ -372,9 +372,9 @@ impl Ad4mDb {
                 .ok_or_else(|| {
                     anyhow::anyhow!("unyt_settlement {} without network_id in import", id)
                 })?;
-            let attempts = row["attempts"]
-                .as_i64()
-                .ok_or_else(|| anyhow::anyhow!("unyt_settlement {} without attempts in import", id))?;
+            let attempts = row["attempts"].as_i64().ok_or_else(|| {
+                anyhow::anyhow!("unyt_settlement {} without attempts in import", id)
+            })?;
             let created_at = row["created_at"].as_str().ok_or_else(|| {
                 anyhow::anyhow!("unyt_settlement {} without created_at in import", id)
             })?;
@@ -688,7 +688,6 @@ mod tests {
         assert!(target.get_unyt_settlement("net:local").unwrap().is_none());
     }
 
-
     /// Every exported field is required: a settlement or request row that lacks one (or
     /// has an empty network or transaction) fails the import and rolls the billing state
     /// back. No field gets a default.
@@ -704,17 +703,34 @@ mod tests {
             "amount_hot": "4", "proposal_action_hash": "uhCkkX", "status": "pending",
             "created_at": "2026-01-01 00:00:00", "completed_at": null});
         let mut bad = Vec::new();
-        for field in ["id", "status", "tx_json", "network_id", "attempts", "created_at", "updated_at"] {
+        for field in [
+            "id",
+            "status",
+            "tx_json",
+            "network_id",
+            "attempts",
+            "created_at",
+            "updated_at",
+        ] {
             let mut r = row.clone();
             r.as_object_mut().unwrap().remove(field);
             bad.push((r, request.clone()));
         }
-        for (field, empty) in [("network_id", serde_json::json!("")), ("tx_json", serde_json::json!(""))] {
+        for (field, empty) in [
+            ("network_id", serde_json::json!("")),
+            ("tx_json", serde_json::json!("")),
+        ] {
             let mut r = row.clone();
             r[field] = empty;
             bad.push((r, request.clone()));
         }
-        for field in ["agent_did", "amount_hot", "proposal_action_hash", "status", "created_at"] {
+        for field in [
+            "agent_did",
+            "amount_hot",
+            "proposal_action_hash",
+            "status",
+            "created_at",
+        ] {
             let mut q = request.clone();
             q.as_object_mut().unwrap().remove(field);
             bad.push((row.clone(), q));
