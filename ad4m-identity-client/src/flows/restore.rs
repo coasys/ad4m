@@ -61,7 +61,7 @@ use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::link::{Claimed, LinkFlow};
-use crate::flows::master::{commit_own, note_owed, settle, unanswered};
+use crate::flows::master::{abandon, commit_own, note_owed, settle, unanswered};
 use crate::flows::revoke::{chain_head, check_since, publish_pending, unfinished, PendingRevoke};
 use crate::flows::rotate::{
     current_index, hand_over, keep, master_of, publish_rotation, recovery_key_of, ThisDevice,
@@ -504,7 +504,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             Ok((_, installed)) => installed,
             Err(e) => {
                 if let Some(key_id) = &listed {
-                    settle(self.vault, &scid, key_id, &owed, false)?;
+                    abandon(self.vault, &scid, key_id, &owed)?;
                 }
                 return Err(e);
             }

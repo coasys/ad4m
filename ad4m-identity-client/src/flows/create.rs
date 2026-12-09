@@ -345,7 +345,7 @@ fn install(
         Ok(Stored::Stored { epoch }) => Some(epoch),
         Ok(Stored::AlreadyNewer { .. }) => None,
         Err(e) => {
-            master::settle(vault, scid, key_id, &owed, false)?;
+            master::abandon(vault, scid, key_id, &owed)?;
             return Err(e.into());
         }
     };

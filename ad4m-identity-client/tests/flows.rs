@@ -8069,6 +8069,18 @@ async fn a_pending_unlisting_never_lands_over_a_key_stored_by_a_cut_off_take() {
         let waiting = desk.take_master().await.unwrap().unwrap();
         desk.inbox_ack(&waiting.message_id).await.unwrap();
         assert_eq!(desk_vault.master_index(&scid).unwrap(), Some(0), "stored");
+        let note = note_of(&*desk_vault, &scid, "d2");
+        assert!(
+            matches!(
+                note,
+                Some(CustodyNote::MarkOwed {
+                    index: 0,
+                    acquired: false,
+                    ..
+                })
+            ),
+            "only the open intent is left: {note:?}"
+        );
         refresh_master(&desk, &*desk_vault, &did, &SystemClock, &OsRandom)
             .await
             .unwrap();
@@ -8283,6 +8295,229 @@ async fn an_unlisting_pending_over_a_cut_off_promote_does_not_last() {
             .unwrap();
         assert_eq!(a.fake().record_puts.get(), puts, "{case}: written once");
     }
+}
+
+/// A rotation to #1 is cut off after its publish, and the next refresh promotes the staged key
+/// and stops before its receipt: device `d1` keeps #1 with an open intent, and its entry still
+/// says #0.
+async fn cut_off_promote(
+    a: &ViaExecutor<WithEncKey<TestExecutor>>,
+    shared: &Arc<MemoryVault>,
+    did: &str,
+    entropy: u8,
+) {
+    let words = words::from_entropy(&[entropy; 16]);
+    let cut = ViaExecutor::new(CutOffAfterPublish {
+        inner: a.rpc(),
+        published: Cell::new(false),
+    });
+    let vault = SharedVault(shared.clone());
+    tokio::select! {
+        rotated = rotate(&cut, &vault, did, &words, &[], &SystemClock, &OsRandom) => {
+            panic!("the rotation was not cut off: {rotated:?}")
+        }
+        _ = async {
+            while !cut.rpc().published.get() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    let faulty = FaultVault::new(shared.clone());
+    faulty
+        .crash_after_promote
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(refresh_master(a, &faulty, did, &SystemClock, &OsRandom)
+        .await
+        .is_err());
+}
+
+/// A refresh carries a listed holder past an open intent, and another app on the vault keeps
+/// its own holder fact in place of this device's before the write reads it. The version says
+/// `true` with no proof for #1, so the intent stays, and the next refresh proves it.
+#[tokio::test]
+async fn a_carry_whose_fact_another_app_replaces_keeps_the_intent() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = Arc::new(MemoryVault::new());
+    let did = create(&a, vault.as_ref(), 225).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    holding_app(
+        &a,
+        vault.as_ref(),
+        &did,
+        &b,
+        vault.as_ref(),
+        entry("Other app", DeviceKind::DesktopApp),
+    )
+    .await;
+    cut_off_promote(&a, &vault, &did, 225).await;
+    complete_pending_mark(&b, vault.as_ref(), &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let theirs = vault.holder_fact(&scid).unwrap().unwrap();
+    assert_ne!(theirs.key_id, "d1");
+
+    let racing = FaultVault::new(vault.clone());
+    *racing.fact_after_keep.lock().unwrap() = Some(theirs);
+    refresh_master(&a, &racing, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_ne!(proven_index(&a, vault.as_ref(), &did, "d1").await, Some(1));
+    let note = note_of(vault.as_ref(), &scid, "d1");
+    assert!(
+        matches!(
+            note,
+            Some(CustodyNote::MarkOwed {
+                index: 1,
+                acquired: false,
+                ..
+            })
+        ),
+        "the intent stays: {note:?}"
+    );
+
+    refresh_master(&a, vault.as_ref(), &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(proven_index(&a, vault.as_ref(), &did, "d1").await, Some(1));
+    assert_eq!(note_of(vault.as_ref(), &scid, "d1"), None);
+}
+
+/// A carry whose proof the vault refuses, because custody moved while the master was in hand,
+/// does not list the kept key as `false`: it decides again and proves at the new epoch.
+#[tokio::test]
+async fn a_carry_whose_proof_is_refused_does_not_unlist_the_holder() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let shared = Arc::new(MemoryVault::new());
+    let did = create(&a, &shared, 226).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    cut_off_promote(&a, &shared, &did, 226).await;
+
+    let moving = FaultVault::new(shared.clone());
+    moving
+        .move_before_keep
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    refresh_master(&a, &moving, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(
+        custody_claim(&a, &*shared, &did, "d1").await,
+        (
+            HoldsMaster::Yes,
+            Some(shared.vault_id(&scid).unwrap()),
+            Some(true)
+        )
+    );
+    assert_eq!(proven_index(&a, &*shared, &did, "d1").await, Some(1));
+    assert_eq!(note_of(&*shared, &scid, "d1"), None);
+}
+
+/// A rotation's own promote lands and answers an error, and its record write fails, while a
+/// `false` of a refresh that found no key is still on its way. The error proves nothing about
+/// the promote, so the intent stays, and the next refresh lists the key the vault keeps.
+#[tokio::test]
+async fn an_unlisting_pending_over_a_failed_rotation_promote_does_not_last() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let shared = Arc::new(MemoryVault::new());
+    // No recovery pair: the store takes the held `false` after the rotation.
+    a.fake().refuse_record_puts.set(1);
+    let did = create(&a, &shared, 227).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    hold_mark(&a, &*shared, &did, &record::Reader::Executor, &OsRandom)
+        .await
+        .unwrap();
+    let note = shared.custody_note(&scid, "d1").unwrap();
+    assert!(shared
+        .swap_custody_note(&scid, "d1", note.as_ref(), None)
+        .unwrap());
+    lose_the_key(&shared, &scid);
+
+    let ((reached, on_put), (release, released)) = (oneshot::channel(), oneshot::channel());
+    let held = ViaExecutor::new(HeldRecordPut {
+        inner: a.rpc(),
+        reached: RefCell::new(Some(reached)),
+        released: RefCell::new(Some(released)),
+    });
+    let vault = SharedVault(shared.clone());
+    let sweep = refresh_master(&held, &vault, &did, &SystemClock, &OsRandom);
+    let rotation = async {
+        on_put.await.expect("the refresh writes `false`");
+        let faulty = FaultVault::new(shared.clone());
+        faulty
+            .crash_after_promote
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        a.fake().refuse_record_puts.set(1);
+        let words = words::from_entropy(&[227; 16]);
+        let rotated = rotate(&a, &faulty, &did, &words, &[], &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert!(rotated.kept.is_err(), "{:?}", rotated.kept);
+        assert!(rotated.record.is_err(), "{:?}", rotated.record);
+        assert_eq!(shared.master_index(&scid).unwrap(), Some(1), "promoted");
+        release.send(()).unwrap();
+    };
+    let (swept, ()) = raced(sweep, rotation).await;
+    swept.unwrap();
+    assert_eq!(
+        custody_claim(&a, &*shared, &did, "d1").await.0,
+        HoldsMaster::No,
+        "the held `false` landed"
+    );
+
+    refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(
+        custody_claim(&a, &*shared, &did, "d1").await,
+        (
+            HoldsMaster::Yes,
+            Some(shared.vault_id(&scid).unwrap()),
+            Some(true)
+        )
+    );
+    assert_eq!(note_of(&*shared, &scid, "d1"), None);
+}
+
+/// An open intent of a `create` carries the recovery key. A carry over it, on a record with no
+/// recovery pair, still ends it: only a receipt installs the key, so an intent kept for it would
+/// make every refresh write again.
+#[tokio::test]
+async fn a_carried_intent_with_a_recovery_key_goes_with_its_proven_write() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    a.fake().refuse_record_puts.set(1);
+    let did = create(&a, &vault, 228).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    hold_mark(&a, &vault, &did, &record::Reader::Executor, &OsRandom)
+        .await
+        .unwrap();
+    let receipt = vault.custody_note(&scid, "d1").unwrap().unwrap();
+    let mut intent = receipt.clone();
+    let CustodyNote::MarkOwed {
+        acquired, recovery, ..
+    } = &mut intent
+    else {
+        panic!("the create's receipt: {receipt:?}");
+    };
+    assert!(recovery.is_some());
+    *acquired = false;
+    assert!(vault
+        .swap_custody_note(&scid, "d1", Some(&receipt), Some(&intent))
+        .unwrap());
+
+    refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(note_of(&vault, &scid, "d1"), None);
+    let puts = a.fake().record_puts.get();
+    refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(a.fake().record_puts.get(), puts, "written once");
 }
 
 /// The vault keeps a key that this device's record entry denies. Only the device's own intent
@@ -14987,6 +15222,9 @@ struct FaultVault {
     /// Kept right after the next holder fact: the vault keeps one fact, so another app on it
     /// replaces this app's with its own, and the custody epoch stays.
     fact_after_keep: std::sync::Mutex<Option<record_core::HolderFact>>,
+    /// Right before the next holder fact is kept, the custody epoch moves, so the vault
+    /// refuses it.
+    move_before_keep: std::sync::atomic::AtomicBool,
     /// Right before the next receipt is written, another app's removal on the same device
     /// reserves and puts its release on the device's note and the vault's.
     release_before_receipt: std::sync::atomic::AtomicBool,
@@ -15010,6 +15248,7 @@ impl FaultVault {
             again_after_store: false.into(),
             store_before_release: std::sync::Mutex::new(None),
             fact_after_keep: std::sync::Mutex::new(None),
+            move_before_keep: false.into(),
             release_before_receipt: false.into(),
             forget_before_receipt: false.into(),
             intents: std::sync::Mutex::new(Vec::new()),
@@ -15130,6 +15369,12 @@ impl Vault for FaultVault {
         fact: &record_core::HolderFact,
         epoch: u64,
     ) -> Result<bool, ad4m_identity_client::VaultError> {
+        if self
+            .move_before_keep
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.inner.reserve_removal(&fact.scid)?;
+        }
         let kept = self.inner.keep_holder_fact(fact, epoch)?;
         if let Some(other) = self.fact_after_keep.lock().unwrap().take() {
             assert!(self.inner.keep_holder_fact(&other, epoch)?);

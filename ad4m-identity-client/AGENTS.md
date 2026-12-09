@@ -60,8 +60,10 @@ master key for the person.
     A `create`'s receipt also carries the words' recovery key, attested by master #0
     (`recovery`). The `create` pushes its intent before its store and settles it right after,
     before it keeps or publishes the incept (`create::install`): a vault that cannot keep the
-    note publishes nothing, and after a failed store it tries to take the intent out (an intent
-    left when that also fails is only an intent: it proves no store and makes no mark). A vault that cannot read
+    note publishes nothing. After a store or promote that errored, a `create`, `rotate` or
+    `restore` takes its intent out only where the vault does not keep its index (`abandon`): the
+    error can follow a store that landed, and that intent is what a later refresh carries. A
+    take and a refresh's promote leave it. An intent proves no store and makes no mark. A vault that cannot read
     the epoch gives the intent epoch 0, so its receipt takes out no release written over it.
     When the first record write, or a step before it, fails, or `resume` finished the publish,
     the repair or `complete_pending_mark` installs it with a master-signed write, so the words open the record it makes. The key is
@@ -135,10 +137,15 @@ master key for the person.
   holder fact that it keeps none becomes a receipt and is marked, unless the note stands
   released or a removal of the vault is pending (which leaves the intent). That is the repair
   for a `sweep_emptied` write still on its way over a promote cut off before its receipt.
-  **Such an intent is dropped only after a mark of this repair, or where the record does not
-  list the device `true` on this vault.** Until then a listed entry is carried forward as with
-  no note (`Gate::Carry`), also when it shows the mark already: the newer version stops the
-  `false`. When the carry fails, or the `false` lands under it, the intent is still there for
+  **Such an intent is dropped only after a proven mark of this repair, or where the record does
+  not list the device `true` on this vault.** Until then a listed entry is carried forward as
+  with no note (`Gate::Carry`), also when it shows the mark already: the newer version stops the
+  `false`. The carry has the condition of the no-note case (`keeps_here`, below): an entry that
+  lists this vault without the device's own fact for it gets no new version, so a pending
+  `false` can still land; the intent stays. A carry whose proof the vault refuses writes
+  nothing, never `false`. A mark clears a layer only through `clear_own` on `Marked::met`, which
+  is set only for a `true` that carries the proof of the kept index. So when the carry fails,
+  lands unbacked, or the `false` lands under it, the intent is still there for
   the next decision. A refused repair (`CustodyNoteMoved`) decides again in the same call. A
   `false` signed before the repair's proof has the same fact counter as the proof, so the
   repair proves again (`proof_spent`), with a second unlock where it had unlocked already.

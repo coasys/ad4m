@@ -887,7 +887,9 @@ removals owed other devices; see the removal below). There are three kinds of la
 
 - `MarkOwed {index, epoch, token, acquired: false}` is an intent. The device reads the vault's
   custody epoch, writes the intent, and only then stores or promotes the key. An intent proves
-  nothing: the store can fail, or another app on the same vault can install the key.
+  nothing: the store can fail, or another app on the same vault can install the key. After a
+  store or promote that answered an error, the operation removes its intent only when the vault
+  does not keep the key of that index.
 - `MarkOwed {…, acquired: true}` is a receipt. The operation writes it only when its own store
   or promote answered that it installed the key. Then it acknowledges the inbox and writes
   the mark. It clears the receipt, and the layers below it, once a mark has met it: the entry
@@ -921,8 +923,10 @@ vault keeps, the device clears it, a removal pending or not, and goes on as with
 intent for that index waits while a removal of the vault is pending. Else, when the device's own
 `holderFact` says that it keeps none, the intent becomes a receipt and the device writes the
 mark. Without such a fact the intent proves nothing: a device that the record lists as holding
-the key on this vault carries its mark forward as with no note (below), also when the entry
-shows the mark already, and removes the intent only after that write. A device that the record
+the key on this vault carries its mark forward as with no note (below, with the same conditions
+on its `holderFact`), also when the entry shows the mark already, and removes the intent only
+after a write that carries its proof. When the vault refuses that proof, the device writes
+nothing: it never lists a key that it keeps as `false`. A device that the record
 does not list so removes the intent and writes nothing. A repair that finds the note, the
 custody or the entry changed at its write writes nothing and decides again. When the entry's
 `holderFact` has the same counter as the proof that the vault keeps, or a higher one, and says
@@ -1334,7 +1338,8 @@ current master key:
   again, or lands first and the mark replaces it. A promote cut off before its receipt writes no
   mark. The next refresh then marks from the device's intent when the `false` landed first, or
   carries a listed entry forward, whose newer version stops a `false` still on its way. The
-  intent stays until that write lands, so a `false` that lands first is repaired from it. A
+  intent stays until that write lands with its proof, so a `false` that lands first is repaired
+  from it. A
   `false` written without a `holderFact` is the exception: the entry stays `false`. A read that must not acquire a key or ask the
   person for anything, such as a list of devices, does not run a refresh, which takes a master
   key that arrives in the inbox. It runs the loss-only operation (`unlist_lost_master`), which

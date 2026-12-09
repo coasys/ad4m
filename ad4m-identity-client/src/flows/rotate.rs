@@ -672,8 +672,9 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
             master::note_owed(vault, &scid, &own, &note).map(|_| note)
         });
     // Settled right after: a receipt only for this rotation's own promote or store. A promote
-    // that another app made first, a newer key kept, or a failed acquisition take the intent
-    // out, so nothing here says this device holds a key it did not install.
+    // that another app made first, or a newer key kept, takes the intent out, so nothing here
+    // says this device holds a key it did not install. So does a failed acquisition, where the
+    // vault does not keep the index ([`master::abandon`]).
     let (kept, installed, owed) = match owed {
         Ok(owed) => match keep(vault, &scid, &seed, index, before) {
             Ok((kept, installed)) => (
@@ -682,7 +683,7 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
                 Some(owed),
             ),
             Err(e) => (
-                master::settle(vault, &scid, &own, &owed, false).and(Err(e)),
+                master::abandon(vault, &scid, &own, &owed).and(Err(e)),
                 None,
                 Some(owed),
             ),
