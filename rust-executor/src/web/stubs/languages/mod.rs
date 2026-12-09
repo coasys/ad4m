@@ -1,13 +1,20 @@
-//! `crate::languages` on wasm32: no language runtime (Deno) in the web executor.
+//! `crate::languages` on wasm32: the languages the page's host serves, through
+//! the host channel (`crate::language_host`).
 //!
 //! Real: `capability`, `error`, `literal` (pure Rust, the native files by path).
-//! Stubbed: `LanguageController` (every call is a [`LanguageError`] naming the web
-//! executor — except `literal`, a URL codec the stub shares with native:
-//! `expression_create` signs and encodes, `get_expression` decodes and re-verifies
-//! the proof, as native does on every read), `Language`
-//! (an empty capability set, so every call answers as native does for a
-//! language without that capability).
+//! Channel-backed: `LanguageController` (a registered language takes calls; an
+//! unregistered one, or no host at all, answers `NotAvailable`/`NotFound` as
+//! native does for a language that is not there), `Language` (the host-reported
+//! capability set: `has()` for what the language advertised, the native absent
+//! answer for the rest). Install-by-address and the system-language load live
+//! in `crate::language_host::install` — `language_by_ref`, `install_language`
+//! and `load_core_system_languages` delegate to it. Still absent: the icon
+//! eval (`get_language_icons` answers `None`s) and the settings writes.
+//! `literal` is a URL codec shared with native: `expression_create` signs and encodes,
+//! `get_expression` decodes and re-verifies the proof, as native does on every read.
 
+#[path = "../../../languages/byte_array.rs"]
+pub mod byte_array;
 #[path = "../../../languages/capability.rs"]
 pub mod capability;
 #[path = "../../../languages/error.rs"]
@@ -53,7 +60,9 @@ pub struct SystemLanguageAddresses {
     pub perspective_language: Option<String>,
 }
 
-/// `LanguageController` without runtimes: it loads nothing and every call is an error.
+/// `LanguageController` over the host channel: registered languages take calls,
+/// everything else keeps the "not available" answers. The host itself is in
+/// `crate::language_host`; this holds no JS value.
 #[derive(Clone, Default)]
 pub struct LanguageController;
 
@@ -67,47 +76,120 @@ impl LanguageController {
         LanguageController
     }
 
-    /// `Ok(())`: there are no system languages to load in the web executor, so loading all of
-    /// them succeeds at once. The one stub that answers `Ok` instead of an error: `agent.generate`
-    /// and `agent.unlock` load them after the keys are made, and an error here would put a
-    /// standing `agent.error` on every web agent. A language that is asked for later still
-    /// answers "not available" (`language_by_address`, `install_language`, ...).
+    /// `language_language_only` scopes the system load to the language
+    /// language; the rest waits on the same records install-by-address
+    /// fills (`language_host::install`).
     pub async fn load_core_system_languages(
         &self,
-        _language_language_only: bool,
+        language_language_only: bool,
     ) -> Result<(), LanguageError> {
-        Ok(())
+        if language_language_only {
+            // The flag's callers only need the language language: the
+            // record for it alone.
+            let seed = crate::web::boot::seed();
+            match seed {
+                Some(seed) => crate::language_host::install::wait_language_language(&seed)
+                    .await
+                    .map_err(|message| LanguageError::LoadError {
+                        address: "language_language".to_string(),
+                        message,
+                    }),
+                None => Ok(()),
+            }
+        } else {
+            crate::language_host::install::wait_system_languages()
+                .await
+                .map_err(|message| LanguageError::LoadError {
+                    address: "system languages".to_string(),
+                    message,
+                })
+        }
     }
 
-    /// No language is ever loaded.
-    pub async fn is_language_loaded(&self, _language_address: &str) -> bool {
-        false
+    /// Whether `language_address` is a language the host serves calls on:
+    /// registered and not mid-install. The loader registers a bundle
+    /// before `init` runs — an init-time emit must route — so an address
+    /// whose install record is still `Running` answers `is_registered`
+    /// while its init is pending; native's answer (the runtime enters
+    /// `runtimes` only once init completed) is `false` for it.
+    pub async fn is_language_loaded(&self, language_address: &str) -> bool {
+        crate::language_host::is_registered(language_address)
+            && !crate::language_host::install::install_running(language_address)
     }
 
+    /// `language_by_ref` on native: installs the address under the
+    /// trusted-author rules when the host does not serve it yet, and
+    /// answers the language when it does.
     pub async fn language_by_ref(&self, address: &str) -> Result<Language, LanguageError> {
-        Err(unavailable(address))
+        crate::language_host::install::language_by_address(address)
+            .await
+            .map_err(|message| LanguageError::LoadError {
+                address: address.to_string(),
+                message,
+            })?;
+        Ok(Language::new(address.to_string()))
     }
 
+    /// `install_language` on native: fetch the source through the language
+    /// language, verify it hashes to the address, load it. Joins and the
+    /// seed's pins come in this way.
     pub async fn install_language(language: Address) -> Result<(), AnyError> {
-        Err(unavailable(&language).into())
+        crate::language_host::install::install_language(&language)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
     }
 
+    /// `Some` for a loaded language — registered and not mid-install, as
+    /// `is_language_loaded` answers it — `None` while its install still
+    /// runs or when the host serves none under the address (native's
+    /// answer for a language not loaded).
     pub async fn language_by_address(address: Address) -> Result<Option<Language>, AnyError> {
+        if crate::language_host::is_registered(&address)
+            && !crate::language_host::install::install_running(&address)
+        {
+            return Ok(Some(Language::new(address)));
+        }
+        if crate::language_host::host_registered() {
+            return Ok(None);
+        }
         Err(unavailable(&address).into())
     }
 
+    /// The parser of native `LanguageController::parse_expr_url`
+    /// (src/languages/mod.rs), unchanged: it is pure.
     pub fn parse_expr_url(url: &str) -> Result<(String, String), LanguageError> {
-        Err(unavailable(url))
+        if let Some(rest) = url.strip_prefix("literal://") {
+            return Ok(("literal".to_string(), rest.to_string()));
+        }
+        if let Some(rest) = url.strip_prefix("literal:") {
+            return Ok(("literal".to_string(), rest.to_string()));
+        }
+
+        // DID URLs: "did:key:z6Mk..." -> language alias "did", expression address is the full DID
+        if url.starts_with("did:") {
+            return Ok(("did".to_string(), url.to_string()));
+        }
+
+        match url.find("://") {
+            Some(idx) => {
+                let scheme = &url[..idx];
+                let path = &url[idx + 3..];
+                Ok((scheme.to_string(), path.to_string()))
+            }
+            None => Err(LanguageError::InvalidBundle {
+                message: format!("Invalid expression URL (missing ://): {}", url),
+            }),
+        }
     }
 
     pub async fn get_agent_language(&self) -> Result<Language, LanguageError> {
         Err(unavailable("agent language"))
     }
 
-    /// `literal` decodes its expression part and then re-verifies the proof, as
-    /// native `get_expression` does on every read: `proof.valid` / `proof.invalid`
-    /// come from the check, never from what the URL carried. Every other language
-    /// is refused.
+    /// `expressionGet` on a registered language. `literal` decodes its expression part and
+    /// re-verifies the proof, as native `get_expression` does on every read: `proof.valid` /
+    /// `proof.invalid` come from the check, never from what the URL carried. An unregistered
+    /// language stays unavailable.
     pub async fn get_expression(
         &self,
         lang_address: &str,
@@ -118,7 +200,10 @@ impl LanguageController {
             Self::verify_literal_proof(&mut expression);
             return Ok(Some(expression));
         }
-        Err(unavailable(lang_address))
+        if !crate::language_host::is_registered(lang_address) {
+            return Err(unavailable(lang_address));
+        }
+        crate::language_host::language::expression_get(lang_address, expression_address).await
     }
 
     /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native
@@ -147,9 +232,9 @@ impl LanguageController {
         }
     }
 
-    /// `literal` signs and encodes without a language runtime — the same shared
-    /// path native takes, so a `resolveLanguage:"literal"` property stores its
-    /// signed envelope. Every other language is refused.
+    /// `expressionCreate` on a registered language; `literal` signs and encodes without a
+    /// language runtime, the same shared path native takes. An unregistered language stays
+    /// unavailable.
     pub async fn expression_create(
         &self,
         lang_address: &str,
@@ -159,7 +244,96 @@ impl LanguageController {
         if lang_address == "literal" {
             return literal::literal_create_signed_expression(content, agent_context);
         }
-        Err(unavailable(lang_address))
+        if !crate::language_host::is_registered(lang_address) {
+            return Err(unavailable(lang_address));
+        }
+        crate::language_host::language::expression_create(lang_address, content).await
+    }
+
+    /// `create_neighbourhood_with_context` on native: a signed `Neighbourhood`
+    /// expression through the seed's neighbourhood language; its address.
+    pub async fn create_neighbourhood_with_context(
+        neighbourhood: crate::types::Neighbourhood,
+        context: &AgentContext,
+    ) -> Result<Address, AnyError> {
+        let language = crate::language_host::install::neighbourhood_language()
+            .ok_or_else(|| anyhow::anyhow!("Neighbourhood language not loaded"))?;
+        let content = serde_json::to_value(&neighbourhood)?;
+        let result = Self::global_instance()
+            .expression_create(&language, content, context)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to create neighbourhood: {}", e))?;
+        // `expressionCreate` answers the full `lang://expr` URL; the
+        // neighbourhood's address is the part after it, as native strips it.
+        let expr_addr = match result.find("://") {
+            Some(idx) => result[idx + 3..].to_string(),
+            None => result,
+        };
+        Ok(expr_addr)
+    }
+
+    /// `get_neighbourhood` on native: the expression the neighbourhood
+    /// language serves under `address`, or `None`.
+    pub async fn get_neighbourhood(
+        address: Address,
+    ) -> Result<Option<crate::types::DecoratedNeighbourhoodExpression>, AnyError> {
+        let language = crate::language_host::install::neighbourhood_language()
+            .ok_or_else(|| anyhow::anyhow!("Neighbourhood language not loaded"))?;
+        match Self::global_instance()
+            .get_expression(&language, &address)
+            .await
+        {
+            Ok(Some(expr_json)) => {
+                let neighbourhood: Option<crate::types::DecoratedNeighbourhoodExpression> =
+                    serde_json::from_value(expr_json)?;
+                Ok(neighbourhood)
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("Failed to get neighbourhood: {}", e)),
+        }
+    }
+
+    /// `get_language_name` on native: the name the bundle's module declared
+    /// or an install's meta overrode (`""` for a language without one).
+    pub async fn get_language_name(&self, address: &str) -> String {
+        crate::language_host::language_name(address).unwrap_or_default()
+    }
+
+    /// `set_language_name` on native.
+    pub async fn set_language_name(&self, address: &str, name: &str) {
+        crate::language_host::set_language_name(address, name);
+    }
+
+    /// `get_settings_public` on native: the seed's `languageSettings[address]`,
+    /// `null` when the seed names none.
+    pub async fn get_settings_public(&self, language_address: &str) -> JsonValue {
+        crate::web::boot::language_settings(language_address).unwrap_or(JsonValue::Null)
+    }
+
+    /// `get_language_icons` on native. The web host has no script eval for
+    /// the icon functions, and the flat-export table does not dispatch
+    /// them: all three are `None`.
+    pub async fn get_language_icons(
+        &self,
+        _address: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        (None, None, None)
+    }
+
+    /// `get_language_expression` on native: the meta the language language
+    /// serves for `address`.
+    pub async fn get_language_expression(
+        &self,
+        address: &str,
+    ) -> Result<Option<JsonValue>, LanguageError> {
+        let language_language =
+            crate::language_host::install::language_language().ok_or_else(|| {
+                LanguageError::LoadError {
+                    address: address.to_string(),
+                    message: "Language language not loaded".to_string(),
+                }
+            })?;
+        self.get_expression(&language_language, address).await
     }
 }
 

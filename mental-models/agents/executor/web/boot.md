@@ -8,11 +8,11 @@ The [web executor](README.md) starts in memory. The crate `web-executor` exports
 
 <details><summary>How it works</summary>
 
-1. `boot(config_json)` reads a JSON object. Every key is optional. Unknown keys are refused. `{}` is the default. `languageLanguageOnly` is stored and has no effect: no system language loads. A second boot fails.
+1. `boot(config_json)` reads a JSON object. Every key is optional. Unknown keys are refused. `{}` is the default. `seed` is the network seed (`BootSeed`): the native `BootstrapSeed` keys plus `languageSettings`. `languageLanguageOnly` limits the system-language load to the language language. A second boot fails.
 2. The core sets `Ad4mConfig::unprepared()` with no app data path, Holochain off and the dapp server off. SQLite is `:memory:`. The wallet is a `LocalWallet`. The agent service uses the path prefix `/ad4m-web`, which is only a key in [rt::fs](../runtime.md). Each perspective's store is in memory.
 3. The operator context is `RequestContext::open` with an empty token and `ListenerReach::Loopback`.
 4. There is no one-frame entry: tests use `connect` as a page does.
-5. `load_core_system_languages` returns `Ok(())`. There is no system language to load. A later request for a language still answers that the language runtime is not available. `agent.generate` and `agent.unlock` call this after the keys are made.
+5. `load_core_system_languages` evaluates the seed's `languageLanguageBundle` and installs the seed's system languages and `knownLinkLanguages` by address through it ([Web language host](languages.md)). With no seed there is no system language to load. `agent.generate` and `agent.unlock` call this after the keys are made.
 6. The SPARQL eval watchdog is a task ([eval_watchdog.rs](../../../../rust-executor/src/web/eval_watchdog.rs)), not a thread. `spawn_blocking` runs the eval on the caller's stack before that task is polled, so the watchdog does not stop an eval that is already running. It marks the stop on the deadline or on cancel, and an eval that starts after that mark sees the stop.
 7. The smoke test calls `agent.generate`, `agent.status`, `perspective.create`, `perspective.addLink`, `perspective.queryLinks` and `perspective.querySparql`.
 

@@ -12,6 +12,7 @@ pub mod billing;
 pub mod call_diag;
 pub mod config;
 pub mod config_file;
+pub mod content_hash;
 pub mod db;
 pub mod db_backend;
 mod events;
@@ -21,6 +22,7 @@ pub mod log_files;
 pub mod log_filter;
 pub mod logging;
 pub mod metrics;
+pub mod neighbourhoods;
 pub mod perspectives;
 pub mod presence;
 // Public on wasm32 so web-executor-link-test can call the stub. Native keeps this private.
@@ -55,6 +57,10 @@ pub mod holochain_service;
 pub mod identity;
 #[path = "web/stubs/languages/mod.rs"]
 pub mod languages;
+// The language host channel (S13): typed language/export/args calls the page's
+// language host answers. `crate::languages` dispatches through it.
+#[path = "web/languages/mod.rs"]
+pub mod language_host;
 #[path = "web/stubs/mcp.rs"]
 pub mod mcp;
 #[path = "web/stubs/runtime_service.rs"]

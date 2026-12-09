@@ -17,14 +17,31 @@ fn sqlite_and_oxigraph_open_in_memory() {
 fn the_handler_map_serves_the_ring_2_namespaces_only() {
     let map = build_handler_map();
     let methods: Vec<&str> = map.guards().into_iter().map(|(name, _)| name).collect();
-    // agent_ws, perspectives_ws and perspective_instances_ws register; every other handler
-    // module registers nothing on wasm32 (api/mod_wasm.rs).
+    // agent_ws, perspectives_ws and perspective_instances_ws register ring 2;
+    // languages_ws registers `language.get` and neighbourhoods_ws the
+    // `neighbourhood.*` handlers (S13 install-by-address and join); every
+    // other handler module registers nothing on wasm32 (api/mod_wasm.rs).
     let outside: Vec<&&str> = methods
         .iter()
-        .filter(|m| !m.starts_with("agent.") && !m.starts_with("perspective."))
+        .filter(|m| {
+            !m.starts_with("agent.")
+                && !m.starts_with("perspective.")
+                && !m.starts_with("language.")
+                && !m.starts_with("neighbourhood.")
+        })
         .collect();
-    assert!(outside.is_empty(), "methods outside ring 2: {outside:?}");
-    // The calls the in-memory boot (S9) answers first.
+    assert!(
+        outside.is_empty(),
+        "methods outside the web set: {outside:?}"
+    );
+    // Only `language.get` registered of `language.*`: publish, templates,
+    // settings writes and removal have no web path this slice.
+    let languages: Vec<&&str> = methods
+        .iter()
+        .filter(|m| m.starts_with("language."))
+        .collect();
+    assert_eq!(languages, [&"language.get"]);
+    // The calls the in-memory boot (S9) answers first, and the S13 installs.
     for method in [
         "agent.generate",
         "agent.status",
@@ -32,6 +49,9 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
         "perspective.addLink",
         "perspective.queryLinks",
         "perspective.querySparql",
+        "language.get",
+        "neighbourhood.publish",
+        "neighbourhood.join",
     ] {
         assert!(methods.contains(&method), "{method} is not registered");
     }

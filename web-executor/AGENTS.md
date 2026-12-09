@@ -12,13 +12,64 @@ JS calls and sends the core's `log` records to the console.
   `on_panic(callback)` (the panic message, before the module aborts). Feature `test-hooks`
   only (`build.sh node test`, glue in `pkg/node-test`): `panic_for_test`. A release build
   has no test-only export.
+  The language host channel: `register_language_host(call)` (the page's host, once),
+  `register_language_loader(call)` (the install path's loader — `local-language.ts`'s
+  `loadFetchedLanguage`), `registerLanguage(address, exports)` and
+  `isLanguageRegistered(address)` (synchronous host functions a language callback may
+  re-enter mid-call).
 - `js/` (erasable TypeScript: Node runs it as it is; a bundler builds the browser side):
   `WorkerSocket.ts` (`WorkerHost`, and the WebSocket surface `ApiClient` uses: each socket is
   one connection), `worker.ts` (the Worker's side), `node.ts` + `node-worker.ts`
   (`worker_threads`), `browser.ts` + `browser-worker.ts` (a module Worker), `protocol.ts`
-  (the messages). `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
-- A panic aborts the module: the Worker catches the `RuntimeError`, posts `dead` with the panic
-  message, and every socket closes 1011 with it; later sockets close at once the same way.
+  (the messages), `language-host.ts` (the page's languages behind the fixed export table;
+  `serveCore` registers the host at boot, and the one test fixture only when the boot
+  message's `testFixture` asks for it — `node.ts`'s test option, never a production boot),
+  `local-language.ts` (the `ad4m:host` implementation every loaded bundle calls, plus
+  `loadLocalLanguage`/`loadFetchedLanguage` — the loader `register_language_loader` points
+  at), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
+  rewritten to; `?key=<address>` keys the host lookup and gives each address its own cached
+  shim). `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
+- The boot seed (`config.seed`, `BootSeed` in `rust-executor/src/web/boot.rs`): the same
+  keys as the native `BootstrapSeed` plus `languageSettings` (per-language settings by
+  address, what the `languageSettings()` host call answers — `{"storagePath": "<dir>"}`
+  gives a store language its shared dir). `languageLanguageBundle` is the trust root,
+  evaluated directly at the system-language load and never fetched; the seed's system
+  addresses (`agentLanguage`, `neighbourhoodLanguage`, `perspectiveLanguage`) and
+  `knownLinkLanguages` install by address through it at boot. `agent.generate` waits out
+  the system load; `languageLanguageOnly` scopes it to the language language alone. A boot
+  with no seed: no system languages, and install-by-address errors when asked.
+- The web RPC surface (`rust-executor/src/api/mod_wasm.rs`): `agent.*`, `perspective.*`,
+  `language.get` (the only `language.*`: install-by-address — `languages_ws` points at
+  `languages_ws_wasm.rs` there) and the native `neighbourhood.*` set (`join`, `publish`
+  and the telepresence family). The modules `no_handlers!` lists register nothing, so
+  their methods answer method-not-found; calls into a language itself (`expressionGet`,
+  commits) are host-channel calls, not RPCs.
+- Install-by-address (`rust-executor/src/web/languages/install.rs`, native
+  `languages/mod.rs`): two trust paths. Hash-only (`install_language`: joins, the seed's
+  pins, `knownLinkLanguages`) checks only that the fetched source hashes to the requested
+  address — the CID is the pin. The trusted path (`language.get` → `language_by_address`)
+  needs a meta expression whose proof verifies and whose author is trusted (the seed's
+  `trustedAgents`, the runtime's trusted agents, or the executor's own DID), or a
+  templated meta whose template source a trusted author signed and whose applied params
+  produce the requested address; the meta must name the requested address and on both
+  paths the fetched bytes must hash to it — a store that answers a request for A with B's
+  valid meta+bundle is refused. One install record per address dedups concurrent
+  installs, a `Failed` one re-runs on the next caller, and a `get` that lands while the
+  record is `Running` waits it out: the loader registers a bundle before `init` runs
+  (init-time emits must route), so `is_registered` is not "loaded". Every attempt imports
+  under its own `data:` specifier, so a retry after a failed init gets a fresh module —
+  the failed one sits in the ESM cache for good.
+- Storage file IO (`readStorageFile`/`writeStorageFile` in `local-language.ts`): scoped
+  to the language's own directory — the `storagePath` the seed's `languageSettings`
+  names (the operator's grant, never the bundle's words). A path that resolves outside
+  it, absolute or through `..`, is refused; a language whose settings name no
+  `storagePath` gets no file IO at all. The calls are synchronous in the host contract,
+  so they need a synchronous fs — Node's builtin under `worker_threads` and the test
+  harness; where `process.getBuiltinModule` is absent they throw the not-available
+  error, and a store language runs on its in-memory KV mode.
+- A panic aborts the module: the Worker catches the `RuntimeError`, posts `dead` with the
+  panic message, and every socket closes 1011 with it; later sockets close at once the
+  same way.
 - Build: `bash scripts/web-executor/build.sh [node|web]` (release, wasm-bindgen CLI of the
   lockfile's version, `wasm-opt -Oz` when installed). Glue in `pkg/` (not committed).
 - Node tests need Node >= 22.18 (default TypeScript stripping; `node.ts` refuses older).
@@ -26,7 +77,12 @@ JS calls and sends the core's `log` records to the console.
   (six calls, `6/6 ok`; `SMOKE_IDLE_MS=10000` counts timer wake-ups),
   `client.test.mjs` (`Ad4mClient` through the Worker, `7 passed`), `worker-death.test.mjs`
   (needs `build.sh node test`), `worker-socket.test.mjs` (the WebSocket surface
-  `ApiClient` uses, no Wasm: `7 passed`).
+  `ApiClient` uses, no Wasm: `7 passed`),
+  `language-host.test.mjs` (the host contract: registration, the export table, the
+  storage-path scoping), and — it also needs `cd link-server && npm run build` —
+  `language-install.test.mjs` (install by address, the trust refusals, pending-init and
+  failed-init semantics, neighbourhood publish/join and link sync over the repo's
+  link-server).
 - In memory only: a reload starts with no agent and no perspectives. A socket's
   token (`?token=` in its URL) selects its session, as on native; an empty token is the
   operator, so a script on the page without a token can call anything.

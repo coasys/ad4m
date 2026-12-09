@@ -1,5 +1,5 @@
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use uuid::Uuid;
 
 use crate::agent::{did_for_context, AgentContext};
@@ -138,7 +138,7 @@ fn register_owners_in_background(
     perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
 ) {
     let perspective = perspective.clone();
-    tokio::spawn(async move { perspective.update_local_agents().await });
+    crate::rt::spawn(async move { perspective.update_local_agents().await });
 }
 
 pub async fn install_neighbourhood_with_context(

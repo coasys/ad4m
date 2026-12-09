@@ -19,8 +19,13 @@ ad4m-executor = { path = "../rust-executor" }
 # wasm-bindgen-test-runner cargo test -p web-executor-link-test --target wasm32-unknown-unknown
 # `.cargo/config.toml` passes that Node the V8 flags that stop it hanging on exit (tests/node_flags.rs).
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-wasm-bindgen = "0.2"
 wasm-bindgen-test = "0.3"
 futures = "0.3"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 serde_json = "1"
+# The language host test drives a JS-side host through the channel: its
+# function, Promise and Closure are these crates' types (the lockfile's
+# versions, as the executor's own wasm32 table).
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"

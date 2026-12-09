@@ -26,12 +26,21 @@ export interface WebExecutorOptions {
   glue?: string
   /** Drop the core's console output (its panic message included). */
   quiet?: boolean
+  /** Register the fixture language at boot (tests only; the browser entry never sets it). */
+  testFixture?: boolean
 }
 
 export interface WebExecutor {
   WorkerSocket: WorkerHost['WorkerSocket']
   /** Resolves with the reason once the Worker is dead. */
   dead: Promise<string>
+  /**
+   * A worker op outside the socket protocol: `localLanguage.load`,
+   * `localLanguage.unload`, `linkLanguage.attach`, `linkLanguage.detach`.
+   */
+  call(name: string, args?: unknown): Promise<unknown>
+  /** Panics in the core (worker-death test only). */
+  panicForTest(message: string): void
   terminate(): Promise<void>
   worker: Worker
 }
@@ -46,7 +55,7 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   worker.on('error', (error) => host.died(`web executor Worker failed: ${error.message}`))
   worker.on('exit', (code) => host.died(`web executor Worker exited with code ${code}`))
   try {
-    host.boot(options.config ?? {}, options.logLevel)
+    host.boot(options.config ?? {}, options.logLevel, options.testFixture)
     await host.ready
   } catch (error) {
     // The caller gets no handle to a Worker that did not boot: stop it here.
@@ -56,6 +65,8 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   return {
     WorkerSocket: host.WorkerSocket,
     dead: host.dead,
+    call: (name, args) => host.call(name, args),
+    panicForTest: (message) => host._post({ op: 'panic-for-test', message }),
     terminate: async () => {
       host.shutDown()
       await worker.terminate()
