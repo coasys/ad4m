@@ -87,11 +87,19 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   it compiles, and `target/release/.release-units-keep`, the artifact hashes
   Cargo reported for that build, including a unit it reused. `save` archives
   those slots and any slot newer than the marker, then the deps those units
-  link, including a dep this build reused. A slot this build did not compile
-  and Cargo did not report is not archived, so a test whose feature set the
-  build did not compile builds that unit from this checkout. `restore`
-  still gives the archived files one mtime, after the test checkout, so the
-  units this build did produce stay fresh. It is not part of `rust-tests`: nextest
+  link, including a dep this build reused. ad4m-ldk is `cdylib` and `rlib`,
+  so its library filenames have no hash. A reused unit of that kind is older
+  than the marker and is not in the keep file. `save` still packs
+  `deps/libad4m_ldk.rlib` and `.so` with the fingerprint the executor's unit
+  names. Without them Cargo misses the output and rebuilds the executor.
+  A slot this build did not compile and Cargo did not report is not archived,
+  so a test whose feature set the build did not compile builds that unit from
+  this checkout. The identity-client test passes
+  `ad4m-identity-client/ws,test-vault,store` and `ad4m-client/vendored`, and
+  the identity-store build records that same list, so that test does not
+  compile a second registry graph. `restore` still gives the archived files
+  one mtime, after the test checkout, so the units this build did produce
+  stay fresh. It is not part of `rust-tests`: nextest
   compiles rust-executor only as a cfg(test) harness, which these tests do
   not link, and that job is already the long one. `draft_gate`, so a PR
   whose base is not dev still runs them.

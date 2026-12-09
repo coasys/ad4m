@@ -60,7 +60,12 @@
 # stamp, Cargo's mtime check (source mtime <= dep-info mtime) treats it as
 # fresh and does not rebuild. Stable Cargo does not hash source contents
 # here, so leaving the stamp off would mark every path crate dirty: the
-# test job checks out before it restores. `build` writes
+# test job checks out before it restores. A cdylib+rlib crate writes
+# `deps/lib<name>.rlib` with no hash in the name. A reused unit of that
+# kind is older than the marker, and `record` cannot see a hash in the
+# filename, so the closure is what reaches it. `save` packs those unhashed
+# files with that unit. Without them Cargo misses the output, rebuilds the
+# unit, and rebuilds every crate that links it. `build` writes
 # `target/release/.release-units-since` before it compiles (and
 # `RELEASE_UNITS_SINCE`, that same instant at sub-second precision, for a
 # later step). `save` keeps a unit file when `find -newer` says it is
@@ -270,9 +275,11 @@ collect() {
       find "target/release/build/$pkg-$hash" -type f -print
     fi
     # cdylib+rlib crates (ad4m-ldk) emit unhashed artifacts. The fingerprint
-    # hash is not in the filename, so the glob above misses them. Restoring
-    # the fingerprint without the rlib makes Cargo treat the unit as fresh
-    # and rustc then fails with "can't find crate".
+    # hash is not in the filename, so the glob above misses them. The same
+    # names are packed again when the closure reaches a reused unit of this
+    # kind: its fingerprint is older than the marker and not in the keep
+    # file, and restoring that fingerprint without the rlib makes Cargo
+    # rebuild the unit and every crate that links it.
     slot_name=${key#*:}
     case "$slot_name" in
       lib-*)
@@ -370,6 +377,46 @@ def hashes_in(path):
             prev = data[-16:]
     return found
 
+def meta_of(dirname):
+    if len(dirname) >= 17 and dirname[-17] == "-" and all(c in hexdigits for c in dirname[-16:]):
+        return dirname[-16:]
+    return None
+
+def add_unhashed_lib(dirname, extras):
+    # cdylib+rlib path crates (ad4m-ldk) omit the metadata hash from
+    # deps/ filenames. The fingerprint dir is still named with that hash,
+    # so the walk above finds the dir and would otherwise pack the
+    # fingerprint without the rlib and .so. Cargo then treats the unit as
+    # missing its output and recompiles every crate that links it.
+    # A unit that already has a hashed deps file does not need these.
+    digest = meta_of(dirname)
+    if digest and deps_by_hash.get(digest):
+        return
+    directory = os.path.join(fp_root, dirname)
+    try:
+        filenames = os.listdir(directory)
+    except OSError:
+        return
+    for filename in filenames:
+        if not filename.startswith("lib-") or "." in filename:
+            continue
+        crate = filename[len("lib-"):]
+        if not crate:
+            continue
+        for extra in (
+            f"lib{crate}.rlib",
+            f"lib{crate}.so",
+            f"lib{crate}.dylib",
+            f"lib{crate}.rmeta",
+            f"{crate}.d",
+            f"lib{crate}.d",
+        ):
+            rel = os.path.join(deps, extra)
+            if rel in seen or not os.path.isfile(rel):
+                continue
+            seen.add(rel)
+            extras.append(rel)
+
 def add_tree(root, name, extras):
     base = os.path.join(root, name)
     if not os.path.isdir(base):
@@ -380,6 +427,8 @@ def add_tree(root, name, extras):
             if rel not in seen:
                 seen.add(rel)
                 extras.append(rel)
+    if root == fp_root:
+        add_unhashed_lib(name, extras)
 
 extras = []
 queued = []
@@ -436,11 +485,6 @@ def unit_u64(path):
     if any(c not in hexdigits for c in text):
         return None
     return int.from_bytes(bytes.fromhex(text), "little")
-
-def meta_of(dirname):
-    if len(dirname) >= 17 and dirname[-17] == "-" and all(c in hexdigits for c in dirname[-16:]):
-        return dirname[-16:]
-    return None
 
 by_u64 = {}
 if os.path.isdir(fp_root):

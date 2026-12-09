@@ -431,8 +431,10 @@ commands:
           no_output_timeout: 30m
       - run:
           # The identity suite's tools: the integration runners compile no Rust.
-          # One invocation with `ad4m`: the holder reaches the executor through rust-client,
-          # whose TLS needs OpenSSL, and only `ad4m`'s graph vendors it (no system OpenSSL here).
+          # One invocation with `ad4m`: the holder reaches the executor through rust-client.
+          # There is no system OpenSSL here, so this passes `ad4m-client/vendored`,
+          # the same feature list as the identity-client test. A different list
+          # is a second registry graph and the test compiles it from scratch.
           # The JSON on stdout is the artifact list. Diagnostics stay on stderr.
           # Different features from the cli build, so this graph is recorded too.
           name: Build identity-store and the identity test holder
@@ -441,7 +443,7 @@ commands:
             units_json=$(mktemp)
             cargo build --release -p ad4m -p identity-store -p ad4m-identity-client \
               --bin identity-store --example holder \
-              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault \
+              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-identity-client/store,ad4m-client/vendored \
               --message-format=json-render-diagnostics > "$units_json"
             bash .circleci/scripts/release-units.sh record < "$units_json"
             rm -f "$units_json"
@@ -1121,9 +1123,12 @@ jobs:
           name: cli and identity client tests
           when: always
           command: |
-            bash .circleci/scripts/with-release-root.sh \
+            # fingerprint=info names the dirty reason when a restored unit is rebuilt.
+            CARGO_LOG=cargo::core::compiler::fingerprint=info \
+              bash .circleci/scripts/with-release-root.sh \
               cargo test --release -p ad4m
-            bash .circleci/scripts/with-release-root.sh \
+            CARGO_LOG=cargo::core::compiler::fingerprint=info \
+              bash .circleci/scripts/with-release-root.sh \
               cargo test --release -p ad4m-identity-client \
               --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-identity-client/store,ad4m-client/vendored
           no_output_timeout: 30m

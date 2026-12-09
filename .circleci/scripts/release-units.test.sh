@@ -597,4 +597,64 @@ if [ "$clear_at" -ge "$first_record" ]; then
   exit 1
 fi
 
+# The identity-client test and the build that records its units pass one
+# feature list. A shorter list on the build is a second registry graph.
+feats='ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-identity-client/store,ad4m-client/vendored'
+feat_n=$(grep -c -F "$feats" "$cfg" || true)
+if [ "$feat_n" -ne 2 ]; then
+  echo "expected the identity build and the cli test to pass the same features, found $feat_n" >&2
+  exit 1
+fi
+
+# A reused cdylib+rlib unit is older than the marker and its rlib has no
+# hash in the filename, so record cannot keep it. The executor this build
+# compiled names that unit. The unhashed library is archived with it. An
+# older unreferenced slot of the same package is not.
+unhashed=$TMP/unhashed
+mkdir -p "$unhashed/target/release/.fingerprint/ad4m-ldk-aaaaaaaaaaaaaaaa" \
+  "$unhashed/target/release/.fingerprint/ad4m-ldk-ffffffffffffffff" \
+  "$unhashed/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$unhashed/target/release/deps"
+printf '%s' 0123456789abcdef \
+  > "$unhashed/target/release/.fingerprint/ad4m-ldk-aaaaaaaaaaaaaaaa/lib-ad4m_ldk"
+printf '%s' fedcba9876543210 \
+  > "$unhashed/target/release/.fingerprint/ad4m-ldk-ffffffffffffffff/lib-ad4m_ldk"
+printf '%s' bbbbbbbbbbbbbbbb \
+  > "$unhashed/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor"
+echo LDKRLIB > "$unhashed/target/release/deps/libad4m_ldk.rlib"
+echo LDKSO > "$unhashed/target/release/deps/libad4m_ldk.so"
+echo EXEC > "$unhashed/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+ldk_u64=$(python3 -c 'print(int.from_bytes(bytes.fromhex("0123456789abcdef"), "little"))')
+printf '%s\n' "{\"deps\":[[1,\"ad4m_ldk\",false,${ldk_u64}]]}" \
+  > "$unhashed/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor.json"
+touch -d '2020-01-01' \
+  "$unhashed/target/release/.fingerprint/ad4m-ldk-aaaaaaaaaaaaaaaa/lib-ad4m_ldk" \
+  "$unhashed/target/release/.fingerprint/ad4m-ldk-ffffffffffffffff/lib-ad4m_ldk" \
+  "$unhashed/target/release/deps/libad4m_ldk.rlib" \
+  "$unhashed/target/release/deps/libad4m_ldk.so"
+touch -d '2020-06-01' "$unhashed/target/release/.release-units-since"
+touch -d '2020-07-01' \
+  "$unhashed/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor" \
+  "$unhashed/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor.json" \
+  "$unhashed/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+[ ! -e "$unhashed/target/release/.release-units-keep" ]
+( cd "$unhashed" && env -u RELEASE_UNITS_SINCE bash "$SCRIPT" save "$TMP/unhashed.tar" )
+tar -tf "$TMP/unhashed.tar" > "$TMP/unhashed.list"
+grep -q 'libad4m_ldk.rlib$' "$TMP/unhashed.list" || {
+  echo "reused cdylib rlib was not archived" >&2
+  exit 1
+}
+grep -q 'libad4m_ldk.so$' "$TMP/unhashed.list" || {
+  echo "reused cdylib so was not archived" >&2
+  exit 1
+}
+grep -q 'ad4m-ldk-aaaaaaaaaaaaaaaa/' "$TMP/unhashed.list" || {
+  echo "the ldk unit the executor links was not archived" >&2
+  exit 1
+}
+if grep -q 'ffffffffffffffff' "$TMP/unhashed.list"; then
+  echo "an unreferenced ldk slot was archived" >&2
+  exit 1
+fi
+
 echo "release-units tests: passed"
