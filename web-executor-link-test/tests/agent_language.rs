@@ -33,7 +33,7 @@ async fn the_agent_language_is_the_seed_pin() {
                 "agentLanguage": AGENT_LANGUAGE,
                 "identityStore": {
                     "url": "https://store.test",
-                    "keys": ["z6MkTestStoreKey"]
+                    "keys": ["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"]
                 },
                 "languageSettings": {
                     AGENT_LANGUAGE: { "storeUrl": "https://stale.test", "other": 1 },
@@ -58,7 +58,10 @@ async fn the_agent_language_is_the_seed_pin() {
     // `write_agent_language_settings` wins on native; other fields stay.
     let settings = controller.get_settings_public(AGENT_LANGUAGE).await;
     assert_eq!(settings["storeUrl"], "https://store.test");
-    assert_eq!(settings["storeKeys"], json!(["z6MkTestStoreKey"]));
+    assert_eq!(
+        settings["storeKeys"],
+        json!(["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"])
+    );
     assert_eq!(settings["other"], 1);
 
     // An address that is not the agent language keeps its own settings.

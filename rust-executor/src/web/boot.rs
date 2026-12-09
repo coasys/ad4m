@@ -206,6 +206,11 @@ pub fn boot(config_json: &str) -> Result<(), String> {
             .as_ref()
             .and_then(|seed| seed.identity_store.as_ref()),
     );
+    // As native start: a bad store URL or key (an empty seed `identityStore.url`, a malformed
+    // key) stops the boot, before the cache opens or any task starts.
+    identity_settings
+        .check()
+        .map_err(|e| format!("identity settings: {e}"))?;
     crate::identity::init(&kel_path, &identity_settings).map_err(|e| format!("identity: {e}"))?;
     // The local identities' logs load on the event loop (it reads the cache,
     // which an empty database answers empty): `identity::init`'s STARTED is
