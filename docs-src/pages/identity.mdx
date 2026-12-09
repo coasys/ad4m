@@ -10,22 +10,22 @@ This page describes the foundations. Other features, such as apps that act throu
 
 **Key log.** The key log is an append-only list of signed events. It says which keys speak for the person. Its first event fixes the identifier, so the DID never changes. Any executor can check every event.
 
-**Master key and the 12 words.** The master key signs every change to the key log. The 12 words derive each master key in turn, so the person can replace a master key and keep the identity. The master key lives only in a vault on the devices the person chooses. It never reaches an executor.
+**Master key and the 12 words.** The master key signs the changes to the key log. The 12 words derive each master key in turn, so the person can replace a master key and keep the identity. The master key rests only in a vault on the devices the person chooses.
 
 **Device keys.** Each device or executor has its own key. The master key adds it to the log. A device key speaks for the person until the log ends it. It can sign one change to the log: ending itself.
 
-**Identity store.** The identity store keeps the key logs and checks each new event. Executors read the log from it, so every executor judges a key against the same log.
-
-**Private record.** The private record is an encrypted description of the person's devices. It lists device names and which devices hold the master key. The identity store keeps it but cannot read it. The key log holds none of this.
+**Identity store.** The identity store keeps the key logs and checks each new event. Executors read the log from it, so every executor judges a key against the same log. It also holds what a person's devices leave for each other: the device inboxes, the private record and the request box.
 
 ## What a person can do
 
-- **Create an identity.** The first event of the log names the master key and the first device keys.
-- **Link a device.** A new device or executor offers its key. A device that holds the master key confirms it, and the log adds the key.
-- **Revoke a device key.** The master key signs a revoke. The key stops speaking for the person from that event on. For a lost or stolen key, the person can also mark the time from which its signatures are not trusted.
-- **Rotate the master key.** The next key from the 12 words takes over. The same event can end device keys.
-- **Restore from the 12 words.** On a new computer, the words give back the master key. The restore rotates the master key, ends the device keys the person picks, and links that computer.
-- **Remove the master key from a device.** A device gives up its copy. This works only while another device still holds one.
+- **Create an identity.** The first event of the log names the master key and the first device keys. An app that keeps custody does this, on a computer or a phone.
+- **Link a device.** A device that holds the master key offers a place. A new device or executor claims it, and the log adds its key.
+- **Unlink a device key.** The key stops speaking for the person. What it signed before stays valid.
+- **Revoke a device key.** For a lost or stolen key. The person can also mark the time from which its signatures are not trusted.
+- **Rotate the master key.** The next key from the 12 words takes over. The same step can end device keys.
+- **Restore from the 12 words.** On a new device, the words give back the identity.
+- **Remove the master key from a device.** A device gives up its copy.
+- **Add a bot.** A bot gets a key of its own in the log, marked as a bot.
 
 ![Events on the key log](/images/identity-lifecycle.svg)
 
@@ -39,6 +39,91 @@ So a thief who copies the current master key cannot take over the identity. To r
 
 The limit: whoever holds the 12 words holds every future master key. To the log, they are the owner.
 
+## Linking a device
+
+A device joins in two halves. A device that holds the master key (the **holder**) opens an **offer**. The new device **claims** it. Neither half is enough alone, so a key cannot join without the consent of both.
+
+![Linking a device](/images/identity-linking.svg)
+
+The offer reaches the new device in one of two ways:
+
+- **A link.** The holder shows an offer link or its QR code, and the new device opens it.
+- **A scan.** The new device shows its own code as a QR code or text. The holder scans it and sends a sealed offer to that device alone.
+
+An offer works once and expires after a short time. Both screens then show the same **match code**. The person compares the two codes, and only then confirms on the holder. The log adds the key.
+
+Some devices also ask for an accept on the new side: a phone, and a desktop app on its first run. A server accepts the first link of its own agent only for the identity that its operator names (`ad4m-executor init --operator`).
+
+## Messages between devices
+
+The identity store keeps three things for a person's devices. None of them changes the key log.
+
+- **Device inbox.** A sealed message for one device, signed by a master key. It carries an offer for a device to claim, or a master key for a device that keeps one. Only that device can open it. The store only passes it on.
+- **Private record.** The encrypted list of the person's devices: their names, their kind, and which of them hold the master key. The person's devices can read it, and so can the 12 words. The identity store cannot.
+- **Request box.** A short request from one device to the others. A device without the master key cannot revoke a key, so it asks. It can also ask for the master key. A holder acts only when the person says yes. To also rotate the master key, the person enters the 12 words.
+
+## The master key and custody
+
+**Custody** is the part of an app that keeps the master key and signs with it. The executor is not that part.
+
+| Where | What keeps the master key |
+| --- | --- |
+| Desktop app (macOS, Linux) | The macOS Keychain, or a copy sealed with a passphrase in the Linux Secret Service or in a file |
+| Phone (Android) | A file sealed by the phone's key store, opened with a biometric check |
+| Server or other headless executor | Nothing. It never keeps a master key |
+
+- **What leaves the vault.** Signatures. The key itself leaves only sealed to a device that the person gave it to, through that device's inbox.
+- **What the executor sees.** The sealed text, which it passes on. It holds device keys, not master keys.
+- **The 12 words.** No device stores them. The person writes them down and types them when a step needs them.
+- **The limit on a computer.** The key that opens a delivered master key has no unlock of its own. A program that runs as the same user can often read it, the executor and its Languages included. It can then open a master key while one waits in the inbox. A stored master key stays behind the keychain unlock or the passphrase.
+
+### Giving a second device the master key
+
+At a link, the person can choose to give the new device the master key. Only a desktop app or a phone can keep it. The holder seals the key to that device and leaves it in its inbox. The new device takes it into its own vault.
+
+### Rotation
+
+The person types the 12 words, and the next master key takes over. The old key ends from that event on. The same step can end device keys. The holder then sends the new key to the other devices that keep a copy.
+
+### Restore
+
+On a new device, the person types the 12 words. The words find the identity and open the private record, so the person sees their devices. The person picks the devices to lock out; at first all are picked. Then the master key rotates, the picked keys end, and the new device joins. A lock-out can also name the time from which a device is not trusted.
+
+### Removing the master key from a device
+
+A device can give up its copy only while another device is recorded as holding one. The record cannot prove that the other copy still exists. The 12 words remain the way back.
+
+## Logging in with a device key
+
+A device key can open a session on an executor. The app needs no password and no admin credential.
+
+1. The app asks the executor for a **challenge**. A challenge works once, for a short time.
+2. The app signs a statement with the device key. The statement names the challenge, the executor and the origin that the app connects to. So it opens a session on that executor only.
+3. The executor checks the signature, and checks in the log that the key is a valid device key.
+4. The executor answers with a **grant** and a token. The grant lasts one hour. The app **renews** it with a new challenge.
+
+The identity of the key decides the session. The operator's identity gets the operator's session. An identity that has an agent on the executor gets a session as that agent, with the capabilities the app asks for. Any other identity is refused.
+
+The session ends with its grant, at logout, or when the key stops being valid. After a revoke, an unlink or a lock-out, the executor ends the session as soon as it learns of it. It also checks each session every few minutes. An app that the person approves in such a session loses its access with the same key. The person can also end all sessions of the identity on that executor. A session also ends when the executor cannot read the log for an hour. A bot key cannot log in. An executor that is reachable over a network needs configured public origins before it accepts key logins.
+
+## Bots
+
+A **bot** is a device key with a bot mark in the log. It joins and leaves the log like a device, through an offer and a claim.
+
+- It does not speak for the person. It has no profile for them and cannot log in.
+- It has no inbox and cannot read the private record.
+- A link it signs names the person and says that the bot made it.
+- In a vote, a bot counts as itself, not as the person.
+- A revoke removes it.
+
+## A phone
+
+A phone has no executor. The phone app is a device of its own and talks to the identity store directly. It keeps its keys on the phone, checks each log itself, and signs with its device key. Without a computer it can create an identity, restore one from the 12 words and rotate the master key. It can link other devices by scanning their codes, revoke them, answer their requests and log in to an executor.
+
+## The executor
+
+An executor holds device keys, checks key logs and judges links. It holds no master key. A desktop app starts and watches its executor. It gives its custody part a credential of its own, apart from the admin credential. Accepting a join or showing a device code works only for the operator on that machine and for custody.
+
 ## How it compares with KERI
 
 [KERI](https://trustoverip.github.io/tswg-keri-specification/) (Key Event Receipt Infrastructure) introduced pre-rotation and the signed key event log. The Coasys key log uses KERI's rules: a current key, a committed next key, and a log that any party can replay. It writes them in the encodings the web already reads, from [did:webvh](https://identity.foundation/didwebvh/): JCS, SHA-256 multihashes, multikeys and Data Integrity proofs.
@@ -46,9 +131,9 @@ The limit: whoever holds the 12 words holds every future master key. To the log,
 The differences, and why:
 
 - **Encoding.** KERI uses its own encoding (CESR). The Coasys log uses JSON (JCS), multikeys and Data Integrity proofs, so standard DID and web tools can read and check it.
-- **Next key.** A KERI controller keeps its next key, often as a key pair made in advance. Here the 12 words make the next key when it is needed, and no device stores it. So the words alone restore the identity and every future key.
+- **Next key.** A KERI controller keeps its next key, often as a key pair made in advance. Here the 12 words make the next key when it is needed, and no device stores it before then. So the words alone restore the identity and every future key.
 - **Controlling keys.** KERI allows several controlling keys with a signing threshold. Here one master key controls the log at a time, because an identity belongs to one person.
-- **Who signs content.** In KERI the controlling keys sign. Here only device keys sign content. A master key signs log events and device offers, never content, so it stays out of daily use.
+- **Who signs content.** In KERI the controlling keys sign. Here only device keys sign content. A master key signs log events, device offers and messages between devices, never content, so it stays out of daily use.
 - **Several devices.** KERI has no device keys: each device needs its own identifier, or one delegated from the person's. Here each device key sits in the person's one log, added by an offer and a claim that the new device co-signs. So the person has one identity on all devices, and a device joins only with its holder's consent.
 - **Forks.** KERI uses witnesses, which sign a receipt for each event, and watchers, which compare them. Here there are no witnesses. The identity store sees every append, so it detects a fork itself, keeps it as evidence and freezes the identity until a `rotate`. Every executor still checks every event.
 - **Lost or stolen devices.** Both can revoke a key. Here a revoke can also name the time from which the key's signatures are not trusted, because a person often learns of a theft after it happened.
@@ -63,10 +148,12 @@ The executor judges the link at its anchor:
 
 - The key was a device key at that point: the link counts.
 - The key was not added yet, or was already revoked or unlinked: the link does not count.
-- The executor has not read the log that far yet: the link waits, and the executor checks it again later.
-- The key was revoked after the anchor: the link counts if this executor already counted it before the revoke. Otherwise it is flagged, because the executor cannot tell which came first.
+- The executor has not read the log that far yet, or cannot confirm that its copy is current: the link waits, and the executor checks it again later.
+- The key was revoked after the anchor: the link stays counted if this executor counted it before it learned of the revoke. Otherwise it is flagged, because the executor cannot tell which came first. A link that arrives after the time that a revoke names is also flagged.
 
 A link signed by a master key never counts. A link with an anchor whose key no log lists never counts.
+
+A [web executor](https://github.com/coasys/ad4m/blob/dev/mental-models/agents/executor/web/stubs.md) keeps no key logs. It counts only the links that its own agents sign.
 
 ## Without an identity (guest mode)
 
