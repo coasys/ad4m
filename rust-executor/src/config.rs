@@ -292,6 +292,9 @@ pub struct Ad4mConfig {
     #[serde(serialize_with = "crate::secret::serialize_redacted")]
     pub internal_api_token: Option<Secret>,
 
+    /// The config file's `host` section, seeded into the host policy at start.
+    #[serde(default)]
+    pub host: Option<crate::hosting::policy::HostConfigSection>,
     /// Seconds one request-driven SPARQL evaluation may run before it is
     /// stopped (default 30). Covers `perspective.querySparql`,
     /// `perspective.modelQuery`, live-query opening and their re-checks.
@@ -876,6 +879,7 @@ impl Ad4mConfig {
             db_backend_url: None,
             snapshot_interval_secs: None,
             internal_api_token: None,
+            host: None,
         }
     }
 }

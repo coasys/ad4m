@@ -148,6 +148,10 @@ pub fn event_specs() -> Vec<EventSpec> {
         EventSpec::of::<crate::config_rpc::ConfigChanged>(ConfigChanged, false),
         EventSpec::of::<crate::identity::types::LinkTicketEvent>(LinkTicket, false),
         EventSpec::of::<crate::identity::types::InboxMessageEvent>(InboxMessage, false),
+        EventSpec::of::<crate::hosting::TenantUsageChangedEvent>(TenantUsageChanged, false),
+        EventSpec::of::<crate::hosting::TenantJoinedEvent>(TenantJoined, false),
+        EventSpec::of::<crate::hosting::TenantLeftEvent>(TenantLeft, false),
+        EventSpec::of::<crate::hosting::policy::HostPolicyView>(HostPolicyChanged, false),
     ]
 }
 
@@ -284,7 +288,11 @@ fn payload_key(topic: Topic) -> Option<&'static str> {
         | Topic::IdentityFork
         | Topic::ConfigChanged
         | Topic::LinkTicket
-        | Topic::InboxMessage => None,
+        | Topic::InboxMessage
+        | Topic::TenantUsageChanged
+        | Topic::TenantJoined
+        | Topic::TenantLeft
+        | Topic::HostPolicyChanged => None,
     }
 }
 
@@ -2470,6 +2478,39 @@ mod event_spec_tests {
             (
                 Topic::InboxMessage,
                 serde_json::to_value(crate::identity::types::InboxMessageEvent { id: "m".into() }),
+            ),
+            (
+                Topic::TenantJoined,
+                serde_json::to_value(crate::hosting::TenantJoinedEvent {
+                    tenant_id: "t".into(),
+                    did_scid: "did:scid:coasys:1:Qm".into(),
+                    route: "anyone".into(),
+                }),
+            ),
+            (
+                Topic::TenantLeft,
+                serde_json::to_value(crate::hosting::TenantLeftEvent {
+                    tenant_id: "t".into(),
+                    did_scid: "did:scid:coasys:1:Qm".into(),
+                    kept: true,
+                    cause: "leave".into(),
+                }),
+            ),
+            (
+                Topic::TenantUsageChanged,
+                serde_json::to_value(crate::hosting::TenantUsageChangedEvent {
+                    tenant_id: "t".into(),
+                }),
+            ),
+            (
+                Topic::HostPolicyChanged,
+                serde_json::to_value(crate::hosting::policy::HostPolicyView {
+                    signup: crate::hosting::policy::SignupPolicy::NoOne,
+                    max_tenants: None,
+                    display: Default::default(),
+                    pinned: vec![],
+                    choice_needed: true,
+                }),
             ),
         ];
         let unscoped: BTreeSet<&str> = event_specs()

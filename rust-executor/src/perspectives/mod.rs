@@ -582,10 +582,7 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
             .await;
 
         // Clean up the per-perspective SPARQL (Oxigraph/RocksDB) directory
-        if let Some(data_path) = get_app_data_path() {
-            let db_path = std::path::Path::new(&data_path)
-                .join("perspectives")
-                .join(uuid);
+        if let Some(db_path) = perspective_dir(uuid) {
             if db_path.exists() {
                 if let Err(e) = std::fs::remove_dir_all(&db_path) {
                     log::warn!(
@@ -611,6 +608,16 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
     }
 
     removed_instance
+}
+
+/// The folder of perspective `uuid`'s files (its SPARQL store) under the data folder, when a
+/// data folder is set.
+pub(crate) fn perspective_dir(uuid: &str) -> Option<std::path::PathBuf> {
+    get_app_data_path().map(|data_path| {
+        std::path::Path::new(&data_path)
+            .join("perspectives")
+            .join(uuid)
+    })
 }
 
 pub fn handle_perspective_diff_from_link_language(diff: PerspectiveDiff, language_address: String) {

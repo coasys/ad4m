@@ -297,6 +297,8 @@ struct Entry {
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     result: Check,
     guard: Option<Guard>,
+    /// [`MethodFlags::read`]: a `Held` tenant's session may call it.
+    read: bool,
     /// [`MethodFlags::or_null`]: answer `null` where the method would answer 404.
     or_null: bool,
     /// [`MethodFlags::local_only`]: only the operator on this machine may call it.
@@ -314,8 +316,11 @@ pub struct MethodFlags<'a> {
 }
 
 impl MethodFlags<'_> {
-    pub fn read(self) -> Self {
+    pub fn read(mut self) -> Self {
         self.spec.read = true;
+        if let Some(entry) = self.entry.as_mut() {
+            entry.read = true;
+        }
         self
     }
     pub fn long(self) -> Self {
@@ -443,6 +448,7 @@ impl HandlerMap {
             params: check::<P>,
             result: check::<R>,
             guard: None,
+            read: false,
             or_null: false,
             local_only: false,
             opens: false,
@@ -580,6 +586,11 @@ impl HandlerMap {
                 crate::identity::custody::admit_call(msg_type, &ctx.session)
             }
             Some(guard) => {
+                // A `Held` tenant's session is limited to reads, exports, its usage and
+                // leaving (AR-05 R64). The one place a session is admitted.
+                if let Some(did) = ctx.session.managed_did() {
+                    crate::hosting::tenants::admit_call(did, msg_type, entry.read)?;
+                }
                 guard.admit(msg_type, params, ctx).await?;
                 if entry.local_only && !ctx.session.is_operator_on_this_machine() {
                     return Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY));
@@ -639,6 +650,8 @@ pub fn build_handler_map() -> HandlerMap {
     super::neighbourhoods_ws::register_ws_handlers(&mut map);
     super::users_ws::register_ws_handlers(&mut map);
     super::hosting_ws::register_ws_handlers(&mut map);
+    super::host_ws::register_ws_handlers(&mut map);
+    super::data_ws::register_ws_handlers(&mut map);
     super::sfu_ws::register_ws_handlers(&mut map);
     super::identity_ws::register_ws_handlers(&mut map);
     super::key_login_ws::register_ws_handlers(&mut map);

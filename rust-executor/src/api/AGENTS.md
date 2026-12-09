@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-253 methods: Cap 87, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 9. Local only (the operator on this machine): 15.
+270 methods: Cap 92, CapAnyPointer 3, Executor 43, Open 12, Operator 46, Owns 64, UserLoginOrOperator 1, UserOrOperator 9. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -278,12 +278,29 @@ the guard checked:
 | `ai.updateEndpoint` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateModel` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateTask` | `Owns(Task task.taskId, artificial intelligence:CREATE)` |
+| `data.exportChunk` | `CapAnyPointer(perspective:READ)` |
+| `data.exportPrepare` | `CapAnyPointer(perspective:READ)` |
+| `data.importBegin` | `Cap(perspective:CREATE)` |
+| `data.importChunk` | `Cap(perspective:CREATE)` |
+| `data.importCommit` | `Cap(perspective:CREATE)` |
 | `expression.create` | `Cap(expression:CREATE)` |
 | `expression.get` | `Cap(expression:READ)` |
 | `expression.getMany` | `Cap(expression:READ)` |
 | `expression.getRaw` | `Cap(expression:READ)` |
 | `expression.interact` | `Cap(expression:UPDATE)` |
 | `expression.interactions` | `Cap(expression:READ)` |
+| `host.createInvite` | `Operator` |
+| `host.info` | `Open` |
+| `host.join` | `Open` |
+| `host.joinStatus` | `Open` |
+| `host.leave` | `Cap(runtime.hosting:UPDATE)` |
+| `host.listInvites` | `Operator` |
+| `host.policy` | `Operator` |
+| `host.removeTenant` | `Operator` |
+| `host.revokeInvite` | `Operator` |
+| `host.setPolicy` | `Operator` |
+| `host.tenants` | `Operator` |
+| `host.usage` | `Cap(runtime.hosting:READ)` |
 | `hosting.info` | `Cap(runtime.hosting:READ)` |
 | `hosting.requestPayment` | `Cap(agent:UPDATE)` |
 | `hosting.setHotWallet` | `Cap(agent:UPDATE)` |
