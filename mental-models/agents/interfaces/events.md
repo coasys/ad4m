@@ -35,7 +35,7 @@ socket: /api/v1/ws (the only event socket)
 | `ai-session-changed` | the session's owner |
 | `ai-endpoint-status` | the main agent |
 | `ai-local-progress`, `config-changed` | the operator |
-| `identity-fork` | the local agents that speak for the identity ([Person identity](../identity/person-identity/README.md)) |
+| `identity-fork` | the local agents bound to the identity, bots included ([Person identity](../identity/person-identity/README.md)) |
 | `link-ticket`, `inbox-message` ([Person identity](../identity/person-identity/README.md)) | the operator on this machine, and the custody service |
 | `model-status`, other exceptions | everyone |
 
