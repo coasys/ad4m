@@ -60,13 +60,13 @@ use ad4m_ldk::identity::SignedHead;
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::master::{self, unanswered, Sealer};
 use crate::flows::revoke::check_keys;
-use crate::record::{self, Change, Reader};
+use crate::record::{self, Change, Reader, RecoveryWrite};
 use crate::request::{
     chain_of, mark_published, master_log_for, master_log_of, publish_by_master, scid_of, Ending,
     Publishing,
 };
 use crate::secret::Secret;
-use crate::vault::{KeySigner, MasterSigner, StageToken, Stored, Vault, VaultError};
+use crate::vault::{CustodyNote, KeySigner, MasterSigner, StageToken, Stored, Vault, VaultError};
 use crate::{fold, ClientError, Clock, Random};
 
 /// Rotations built and published before [`ClientError::LogBusy`]: the first, and a rebuild on
@@ -150,7 +150,8 @@ pub(crate) fn stage(
 /// already (a `NotFound` while the vault keeps master `index` or a later one), or kept a later
 /// rotation's key before this one's promotion ran ([`Stored::AlreadyNewer`]). Answers the
 /// index the vault keeps and, when this call installed `index`, the custody epoch it moved
-/// to; `Err` when the vault keeps no master at `index` or later.
+/// to: only then is the key this device's acquisition. `Err` when the vault keeps no master at
+/// `index` or later.
 pub(crate) fn promote(
     vault: &dyn Vault,
     scid: &str,
@@ -405,11 +406,14 @@ pub(crate) struct ThisDevice {
 /// among them — is refused [`ClientError::RecoveryNeedsReattest`] rather than seal the record
 /// without it. Where the flow installed the new master (`this.installed`), `signer` proves
 /// this device's holder fact before that write ([`master::prove_custody`]). The write marks
-/// `this` as the vault's custody, fenced by the custody epoch ([`master::write_custody`]); where
-/// the vault refused the proof and keeps the key with none, it lists `this` as holding none.
-/// Then master `signer` (now current) to every kept holder of the log and record read after
-/// that write, then the pushes' marks. Answers the pushes and the last record write; a read that
-/// fails sends nothing and is that answer.
+/// `this` as the vault's custody through the custody gate ([`master::mark_this`]): the index
+/// the vault keeps, fenced by the custody epoch and this device's custody note, so a removal
+/// that released the copy since leaves it `holdsMaster: false`; where the vault refused the
+/// proof and keeps the key with none, it lists `this` as holding none. `owed` is the caller's
+/// intent ([`CustodyNote::MarkOwed`], written before its store or promote): cleared once the
+/// mark lands under it. Then master `signer` (now current) to every kept holder of the log and
+/// record read after that write, then the pushes' marks. Answers the pushes and the last record
+/// write; a read that fails sends nothing and is that answer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hand_over<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -418,6 +422,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
     signer: &KeySigner,
     reader: &Reader<'_>,
     this: ThisDevice,
+    owed: Option<CustodyNote>,
     recovery_key: &Multikey,
     exclude: &[KeyId],
     clock: &dyn Clock,
@@ -437,6 +442,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         installed,
     } = this;
     let mut unproven = None;
+    let mut uncleared = None;
     if let Some(epoch) = installed {
         // While the master is in hand. Custody that moved on since keeps nothing, and the
         // mark below follows the vault.
@@ -449,27 +455,31 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
     // The master-signed write comes before the pushes: it re-attests the recovery key with
     // the new master — while the stored pair is stale, a device that took the key could not
     // write the record at all — and it lists `this` device.
-    let listed: Vec<Change> = entry
-        .map(|entry| Change::Device {
-            key_id: own.clone(),
-            entry,
-        })
-        .into_iter()
-        .collect();
-    let written = master::write_custody(
+    let written = match master::mark_this(
         executor,
         vault,
         did,
         &scid,
         &own,
         reader,
-        &listed,
-        Some(recovery_key),
+        entry.as_ref(),
+        RecoveryWrite::Replace(recovery_key),
         unproven,
         random,
     )
     .await
-    .map(|(version, _)| version);
+    {
+        // Met when written under the caller's own intent; a note written since is its
+        // writer's. The mark landed but its note could not be cleared: the pushes go on, and
+        // the answer names the failure.
+        Ok(marked) => {
+            if let Some(owed) = &owed {
+                uncleared = master::clear_own(vault, &scid, &own, owed.token(), &marked).err();
+            }
+            Ok(marked.version)
+        }
+        Err(e) => Err(e),
+    };
     if written.is_err() {
         return (Vec::new(), written);
     }
@@ -537,7 +547,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         )
         .await
     };
-    (pushes, record)
+    (pushes, uncleared.map_or(record, Err))
 }
 
 /// Rotates the master key of `did`, the executor's identity, with the 12 `words`, dropping the
@@ -648,12 +658,40 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
     .await?;
     let index = published.signer.index();
     // The rotation is public from here: what fails after it is reported, not returned.
-    let (kept, installed) = match keep(vault, &scid, &seed, index, before) {
-        Ok((kept, installed)) => (Ok(kept), installed),
-        Err(e) => (Err(e), None),
+    // The vault keeps the new master ([`keep`]); `kept` names the index it keeps. The
+    // intent before the promote or store, with the epoch read before it: a crash right
+    // after them leaves the note that says this device owes its mark, and a release of this
+    // device's copy written after it wins over it ([`master::note_owed`]). A vault whose
+    // epoch does not read, or that refuses the note, acquires nothing; the new master is
+    // handed over all the same.
+    let owed = vault
+        .custody_epoch(&scid)
+        .map_err(ClientError::from)
+        .and_then(|epoch| {
+            let note = CustodyNote::owed(index, epoch, random);
+            master::note_owed(vault, &scid, &own, &note).map(|_| note)
+        });
+    // Settled right after: a receipt only for this rotation's own promote or store. A promote
+    // that another app made first, or a newer key kept, takes the intent out, so nothing here
+    // says this device holds a key it did not install. So does a failed acquisition, where the
+    // vault does not keep the index ([`master::abandon`]).
+    let (kept, installed, owed) = match owed {
+        Ok(owed) => match keep(vault, &scid, &seed, index, before) {
+            Ok((kept, installed)) => (
+                master::settle(vault, &scid, &own, &owed, installed.is_some()).map(|()| kept),
+                installed,
+                Some(owed),
+            ),
+            Err(e) => (
+                master::abandon(vault, &scid, &own, &owed).and(Err(e)),
+                None,
+                Some(owed),
+            ),
+        },
+        Err(e) => (Err(e), None, None),
     };
     // The record's rewrite is the new master's: it re-attests the recovery key, which a
-    // device-signed write cannot install.
+    // device-signed write cannot install, and marks this device through the custody gate.
     let secret = words::recovery_secret(&seed);
     let reader = Reader::Recovery {
         secret: &secret,
@@ -671,6 +709,7 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
             entry: None,
             installed,
         },
+        owed,
         &recovery_key_of(&seed),
         exclude,
         clock,

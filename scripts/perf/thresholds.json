@@ -14,9 +14,11 @@
     { "job": "integration-tests-sfu-capacity", "metric": "sfu_capacity.loop_iterations_per_s", "factor": 1.2, "min_delta": 25 },
 
     { "job": "llm-e2e", "metric": "suite.*", "min_delta": 120 },
-    { "job": "llm-e2e", "metric": "test.*", "factor": 2.0, "min_delta": 30 },
+    { "job": "llm-e2e", "metric": "test.*", "factor": 4, "min_delta": 30, "_factor": "A test here waits on the model, so its few slowest calls decide its time. Between nightly runs with no change in the code that sends the prompts, one test took 13.1 to 86.9 s (the Rust suite made the same 30 model calls in both runs, at a p90 latency of 11.4 s against 18.6 s), and eight more moved 2.2 to 4.2 times. The llm.* rules judge the model calls themselves." },
     { "job": "llm-e2e", "metric": "llm.*.latency_ms*", "min_delta": 1000 },
+    { "job": "llm-e2e", "metric": "llm.*.latency_ms.p90", "factor": 2.5, "_factor": "The slowest 1 to 3 calls of a series (14 to 30 calls a run) decide a p90. On one shared model server it moved 1.8 times (js_model) and 1.4 times (rust) against its baseline between runs with no change in the code that sends the prompts." },
     { "job": "llm-e2e", "metric": "llm.*.latency_ms.max", "factor": 3, "_factor": "One call decides a maximum: it differed 2.4 times between passing runs while the median and p90 held." },
+    { "job": "llm-e2e", "metric": "llm.js_integration.*", "factor": 3, "_factor": "5 calls a run, so its median and p90 are one or two calls. Its latency and output rate moved 2 to 2.5 times against the baseline (output rate 11 to 33 tokens a second) between runs with no change in the code that sends the prompts. The calls and failures rules below keep their own factor." },
     { "job": "llm-e2e", "metric": "llm.*.calls", "factor": 2.0, "min_delta": 20 },
     { "job": "llm-e2e", "metric": "llm.*.failures", "factor": 2.0, "min_delta": 3, "ceiling": 5, "_ceiling": "Passing runs fail 0 prompts (the median is 0, so the factor never fires): more than 5 is a broken model or GPU (the out-of-memory runs failed 130 to 140). A few are tolerated: interpretation retries a failed prompt." },
     { "job": "llm-e2e", "metric": "llm.*.output_tokens_per_s*", "min_delta": 2 },

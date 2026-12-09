@@ -539,7 +539,7 @@ impl Ad4mDb {
             )",
         )?;
 
-        // Payment requests table for tracking mHOT payment proposals
+        // Payment requests table for tracking HoloFuel (HF) payment proposals
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS payment_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -581,7 +581,7 @@ impl Ad4mDb {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_sends_proposal_hash ON pending_sends(proposal_action_hash)",
         )?;
 
-        // Unyt settlements (db/unyt_settlements.rs): every mHOT payment this executor
+        // Unyt settlements (db/unyt_settlements.rs): every HoloFuel (HF) payment this executor
         // settles, pending until credited — the durable queue and dedup guard for the
         // one-shot Accept/Receipt signals.
         unyt_settlements::create_table(&conn)?;
@@ -2701,6 +2701,123 @@ impl Ad4mDb {
         Ok(serde_json::Value::Object(export_data))
     }
 
+    /// The billing half of [`Ad4mDb::import_from_json`]: users (with balances), the
+    /// settlement ledger and the tracked payment requests. The caller runs it inside one
+    /// transaction; every error returns, so the caller drops the transaction and nothing
+    /// of the three is changed.
+    fn import_billing(
+        &self,
+        data: &serde_json::Map<String, serde_json::Value>,
+        result: &mut ImportResult,
+    ) -> Ad4mDbResult<()> {
+        // A missing ledger is not an empty one. An export from before the table existed
+        // carries balances and no dedup rows: replacing the ledger with nothing would let a
+        // redelivered signal credit a payment the restored balance already contains. Only
+        // an explicit array replaces payment history, and an empty one is an empty ledger.
+        let settlements = data
+            .get("unyt_settlements")
+            .filter(|rows| rows.is_array())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Import without an unyt_settlements ledger: the balances and the \
+                     settlement records must come from the same snapshot"
+                )
+            })?;
+        if let Some(users) = data.get("users") {
+            let users = serde_json::from_value::<Vec<serde_json::Value>>(users.clone())
+                .map_err(|e| anyhow::anyhow!("Failed to parse users: {}", e))?;
+            result.users.total = users.len() as i32;
+            log::debug!("Importing {} users", users.len());
+            for user in users {
+                let username = user["username"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("User without a username in import"))?;
+                let did = user["did"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("User {} without a did in import", username))?;
+                // A balance is a number or null (no balance yet); anything else is a
+                // corrupt snapshot and fails the whole import, never a silent NULL.
+                let remaining_credits = match &user["remaining_credits"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::Number(n) => Some(n.as_f64().ok_or_else(|| {
+                        anyhow::anyhow!("User {} has an invalid remaining_credits", username)
+                    })?),
+                    other => {
+                        return Err(anyhow::anyhow!(
+                            "User {} has a non-numeric remaining_credits {} in import",
+                            username,
+                            other
+                        ))
+                    }
+                };
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO users (username, did, password_hash, last_seen, remaining_credits, hot_wallet_address, free_access)
+                            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            username,
+                            did,
+                            user["password_hash"].as_str().unwrap_or(""),
+                            user["last_seen"].as_i64(),
+                            remaining_credits,
+                            user["hot_wallet_address"].as_str(),
+                            user["free_access"].as_bool()
+                        ],
+                    )
+                    .map_err(|e| anyhow::anyhow!("Failed to import user {}: {}", username, e))?;
+                result.users.imported += 1;
+            }
+        }
+        self.replace_unyt_settlements(settlements)?;
+        self.replace_payment_requests(data.get("payment_requests"))?;
+        Ok(())
+    }
+
+    /// Replaces every tracked payment request with the snapshot's rows (`None`: none).
+    /// Part of the billing restore, so a request's status always matches the balance and
+    /// the settlement ledger it was exported with. A row that cannot be stored fails the
+    /// restore.
+    fn replace_payment_requests(&self, rows: Option<&serde_json::Value>) -> Ad4mDbResult<()> {
+        let rows: Vec<serde_json::Value> = match rows {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(rows) => serde_json::from_value(rows.clone())
+                .map_err(|e| anyhow::anyhow!("Invalid payment_requests in import: {}", e))?,
+        };
+        self.conn.execute("DELETE FROM payment_requests", [])?;
+        log::debug!("Importing {} payment_requests", rows.len());
+        for req in rows {
+            let status = req["status"].as_str().unwrap_or("pending");
+            if !matches!(status, "pending" | "completed" | "rejected") {
+                return Err(anyhow::anyhow!(
+                    "payment_request has unknown status {:?} in import",
+                    status
+                ));
+            }
+            self.conn.execute(
+                // Exports from before agents were keyed by DID name the user by email;
+                // `users` was imported above, so it resolves to the agent. A row whose
+                // agent cannot be resolved has no user to credit and is not stored.
+                "INSERT INTO payment_requests (agent_did, amount_hot, proposal_action_hash, status, created_at, completed_at)
+                 SELECT did, ?2, ?3, ?4, ?5, ?6 FROM (
+                     SELECT ?1 AS did WHERE ?1 IS NOT NULL
+                     UNION ALL
+                     SELECT NULLIF(did, '') FROM users WHERE ?1 IS NULL AND username = ?7
+                 ) WHERE did IS NOT NULL",
+                params![
+                    req["agent_did"].as_str(),
+                    req["amount_hot"].as_str().unwrap_or("0"),
+                    req["proposal_action_hash"].as_str(),
+                    status,
+                    req["created_at"].as_str().unwrap_or(""),
+                    req["completed_at"].as_str(),
+                    req["user_email"].as_str()
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn import_from_json(
         &self,
         data: serde_json::Value,
@@ -2712,6 +2829,26 @@ impl Ad4mDb {
             .ok_or_else(|| anyhow::anyhow!("Invalid JSON data"))?;
 
         let mut result = ImportResult::new();
+
+        // Billing restore policy (first, before any other section writes, so a failed
+        // billing restore leaves the whole database untouched): the users' balances, the `unyt_settlements` dedup
+        // ledger and the tracked `payment_requests` come from the same snapshot, in one
+        // transaction. A snapshot that carries any of them replaces all three: the
+        // existing settlement and request rows are deleted and the snapshot's rows are
+        // inserted. Mixing a restored balance with the target's own rows loses or doubles
+        // credits: a local `settled` row or a local `completed` request over an older
+        // balance blocks the missing credit, and a local `pending` row under a balance
+        // that already includes the payment credits it twice. Any failure in this block (a
+        // snapshot without a settlement ledger, a user row that cannot be parsed or stored,
+        // a bad settlement or request row) fails the import and rolls all three back.
+        let restores_billing = data.contains_key("users")
+            || data.contains_key("unyt_settlements")
+            || data.contains_key("payment_requests");
+        if restores_billing {
+            let tx = self.conn.unchecked_transaction()?;
+            self.import_billing(data, &mut result)?;
+            tx.commit()?;
+        }
 
         // Import perspectives first since other items may depend on them
         if let Some(perspectives) = data.get("perspectives") {
@@ -3107,50 +3244,6 @@ impl Ad4mDb {
         //     }
         // }
 
-        // Import users
-        if let Some(users) = data.get("users") {
-            match serde_json::from_value::<Vec<serde_json::Value>>(users.clone()) {
-                Ok(users) => {
-                    result.users.total = users.len() as i32;
-                    log::debug!("Importing {} users", users.len());
-                    for user in users {
-                        let username = user["username"].as_str().unwrap_or("<unknown>");
-                        match self.conn.execute(
-                            "INSERT OR REPLACE INTO users (username, did, password_hash, last_seen, remaining_credits, hot_wallet_address, free_access) 
-                                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                            params![
-                                user["username"].as_str().unwrap_or(""),
-                                user["did"].as_str().unwrap_or(""),
-                                user["password_hash"].as_str().unwrap_or(""),
-                                user["last_seen"].as_i64(),
-                                user["remaining_credits"].as_f64(),
-                                user["hot_wallet_address"].as_str(),
-                                user["free_access"].as_bool()
-                            ],
-                        ) {
-                            Ok(_) => result.users.imported += 1,
-                            Err(e) => {
-                                result.users.failed += 1;
-                                result.users.errors.push(format!(
-                                    "Failed to import user {}: {}",
-                                    username, e
-                                ));
-                                log::warn!("Failed to import user {}: {}", username, e)
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    result.users.failed = 1;
-                    result
-                        .users
-                        .errors
-                        .push(format!("Failed to parse users: {}", e));
-                    log::warn!("Failed to parse users: {}", e)
-                }
-            }
-        }
-
         // Import notifications (after users: older exports name their owner by email)
         if let Some(notifications) = data.get("notifications") {
             match serde_json::from_value::<Vec<serde_json::Value>>(notifications.clone()) {
@@ -3344,38 +3437,6 @@ impl Ad4mDb {
             }
         }
 
-        // Import payment_requests
-        if let Some(payment_requests) = data.get("payment_requests") {
-            if let Ok(requests) =
-                serde_json::from_value::<Vec<serde_json::Value>>(payment_requests.clone())
-            {
-                log::debug!("Importing {} payment_requests", requests.len());
-                for req in requests {
-                    if let Err(e) = self.conn.execute(
-                        // Exports from before agents were keyed by DID name the user by
-                        // email; `users` was imported above, so it resolves to the agent.
-                        "INSERT OR IGNORE INTO payment_requests (agent_did, amount_hot, proposal_action_hash, status, created_at, completed_at)
-                         SELECT did, ?2, ?3, ?4, ?5, ?6 FROM (
-                             SELECT ?1 AS did WHERE ?1 IS NOT NULL
-                             UNION ALL
-                             SELECT NULLIF(did, '') FROM users WHERE ?1 IS NULL AND username = ?7
-                         ) WHERE did IS NOT NULL",
-                        params![
-                            req["agent_did"].as_str(),
-                            req["amount_hot"].as_str().unwrap_or("0"),
-                            req["proposal_action_hash"].as_str(),
-                            req["status"].as_str().unwrap_or("pending"),
-                            req["created_at"].as_str().unwrap_or(""),
-                            req["completed_at"].as_str(),
-                            req["user_email"].as_str()
-                        ],
-                    ) {
-                        log::warn!("Failed to import payment_request: {}", e);
-                    }
-                }
-            }
-        }
-
         // Import pending_sends
         if let Some(pending_sends) = data.get("pending_sends") {
             if let Ok(sends) =
@@ -3395,21 +3456,6 @@ impl Ad4mDb {
                         ],
                     ) {
                         log::warn!("Failed to import pending_send: {}", e);
-                    }
-                }
-            }
-        }
-
-        // Import unyt_settlements: the dedup guard moves with the data, so a payment
-        // settled on the old executor cannot be settled twice on the new one.
-        if let Some(unyt_settlements) = data.get("unyt_settlements") {
-            if let Ok(rows) =
-                serde_json::from_value::<Vec<serde_json::Value>>(unyt_settlements.clone())
-            {
-                log::debug!("Importing {} unyt_settlements", rows.len());
-                for row in rows {
-                    if let Err(e) = self.import_unyt_settlement(&row) {
-                        log::warn!("Failed to import unyt_settlement: {}", e);
                     }
                 }
             }
@@ -4128,7 +4174,7 @@ impl Ad4mDb {
         Ok(requests)
     }
 
-    /// The account whose mHOT wallet is `address`: its email and its agent's DID.
+    /// The account whose HoloFuel wallet is `address`: its email and its agent's DID.
     pub fn get_user_by_hot_wallet_address(
         &self,
         address: &str,
@@ -5321,6 +5367,7 @@ mod tests {
         };
         let data = serde_json::json!({
             "users": [{ "username": "alice@test", "did": "did:key:alice", "password_hash": "x" }],
+            "unyt_settlements": [],
             "notifications": [
                 notification("current", serde_json::json!({ "owner_did": "did:key:bob" })),
                 notification("alice", serde_json::json!({ "user_email": "alice@test" })),

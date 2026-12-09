@@ -373,6 +373,11 @@ impl HolochainService {
         if install_app_payload.installed_app_id.is_none() {
             return Err(anyhow!("App id is required"));
         }
+        // Held for the whole install: every caller (Unyt service, conductor extension,
+        // native paths) passes here, so none can skip the alliance generation.
+        let _alliance_mutation = AllianceMutation::begin(
+            install_app_payload.installed_app_id.as_deref().unwrap_or_default(),
+        );
 
         let mut app_id = install_app_payload.installed_app_id.clone().unwrap();
 
@@ -670,6 +675,7 @@ impl HolochainService {
     }
 
     pub async fn remove_app(&self, app_id: String) -> Result<(), AnyError> {
+        let _alliance_mutation = AllianceMutation::begin(&app_id);
         //Check that the app exists on the conductor
         let app_info = self.conductor.get_app_info(&app_id).await?;
 
@@ -1552,5 +1558,65 @@ mod tests {
         assert_eq!(key_a3.get_raw_39().len(), 39);
 
         iface.shutdown().await.expect("Failed to shutdown");
+    }
+}
+
+/// Counts every install or removal of the alliance app (in memory). A before/after
+/// comparison of the DNA hash cannot see an A→B→A replacement spanning a role-addressed
+/// call; a changed generation can.
+static ALLIANCE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The alliance generation: read it before a role-addressed call, compare after.
+pub fn alliance_generation() -> u64 {
+    ALLIANCE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Advances the generation. Called by [`AllianceMutation`]; tests use it to simulate a switch.
+pub(crate) fn bump_alliance_generation() {
+    ALLIANCE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Brackets one install or removal of the alliance app: the generation moves when it
+/// starts and again when it ends (also on failure or cancellation), so a call overlapping
+/// any part of the mutation sees a changed generation.
+pub(crate) struct AllianceMutation(bool);
+
+impl AllianceMutation {
+    pub(crate) fn begin(app_id: &str) -> Self {
+        let alliance = app_id == crate::unyt_service::UNYT_APP_ID;
+        if alliance {
+            bump_alliance_generation();
+        }
+        AllianceMutation(alliance)
+    }
+}
+
+impl Drop for AllianceMutation {
+    fn drop(&mut self) {
+        if self.0 {
+            bump_alliance_generation();
+        }
+    }
+}
+
+#[cfg(test)]
+mod alliance_generation_tests {
+    use super::*;
+
+    #[test]
+    fn an_alliance_install_or_removal_moves_the_generation_at_start_and_end() {
+        let before = alliance_generation();
+        {
+            let _m = AllianceMutation::begin(crate::unyt_service::UNYT_APP_ID);
+            assert_eq!(alliance_generation(), before + 1);
+        }
+        assert_eq!(alliance_generation(), before + 2);
+    }
+
+    #[test]
+    fn another_app_leaves_the_generation_alone() {
+        let before = alliance_generation();
+        drop(AllianceMutation::begin("some-other-app"));
+        assert_eq!(alliance_generation(), before);
     }
 }

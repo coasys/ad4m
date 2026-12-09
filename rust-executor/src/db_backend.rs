@@ -145,7 +145,7 @@ macro_rules! ad4m_db_methods {
             fn get_pending_sends(&self) -> Ad4mDbResult<Vec<(String, String, String)>>;
 
             // Unyt settlements (db/unyt_settlements.rs): the durable queue and dedup
-            // guard for mHOT Accept/Receipt payments.
+            // guard for HoloFuel (HF) Accept/Receipt payments.
             fn record_unyt_settlement(
                 &self,
                 id: &str,
@@ -153,7 +153,7 @@ macro_rules! ad4m_db_methods {
                 tx_json: &str
             ) -> Ad4mDbResult<bool>;
             fn get_unyt_settlement(&self, id: &str) -> Ad4mDbResult<Option<UnytSettlement>>;
-            fn due_unyt_settlements(&self, limit: i64) -> Ad4mDbResult<Vec<UnytSettlement>>;
+            fn due_unyt_settlements(&self, network_id: &str, limit: i64) -> Ad4mDbResult<Vec<UnytSettlement>>;
             fn settle_incoming_payment(
                 &self,
                 id: &str,
@@ -161,7 +161,13 @@ macro_rules! ad4m_db_methods {
                 amount: f64,
                 request_hash: Option<&str>
             ) -> Ad4mDbResult<bool>;
-            fn mark_unyt_settlement_settled(&self, id: &str) -> Ad4mDbResult<()>;
+            fn settle_incoming_payment_for_did(
+                &self,
+                id: &str,
+                did: &str,
+                amount: f64,
+                request_hash: Option<&str>
+            ) -> Ad4mDbResult<Option<String>>;
             fn ignore_unyt_settlement(&self, id: &str) -> Ad4mDbResult<()>;
             fn note_unyt_settlement_attempt(&self, id: &str) -> Ad4mDbResult<()>;
 
