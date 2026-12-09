@@ -458,7 +458,7 @@ cargo test -p identity-store
 cargo clippy -p identity-store --all-targets -- -D warnings
 cargo fmt -p identity-store --check
 # the agent language suites start this store and drive examples/test_agent.rs:
-cd bootstrap-languages/centralized-agent-language && pnpm test
+(cd bootstrap-languages/centralized-agent-language && pnpm test)
 # the same tests inside the image's build stage (what the image workflow runs first):
 docker build -f identity-store/Dockerfile --target test .
 ```
