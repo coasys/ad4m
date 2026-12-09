@@ -1318,7 +1318,12 @@ current master key:
   record version the write builds on. So that such a `false` never lands over a key the device
   got again, a device removes a receipt only after a record write of its own, also when its entry
   says `true` already: the `false` then builds on an old version, is refused and is checked
-  again, or lands first and the mark replaces it.
+  again, or lands first and the mark replaces it. A read that must not acquire a key or ask the
+  person for anything, such as a list of devices, does not run a refresh, which takes a master
+  key that arrives in the inbox. It runs the loss-only operation (`unlist_lost_master`), which
+  makes this write and nothing else. It reads no inbox, so it writes also while a key waits there,
+  and that key stays for a later take. It writes nothing while the vault has a staged key, which
+  is for a refresh to promote or discard.
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
   `vault` id of the vault that keeps master #0 and its `holderFact`, so it

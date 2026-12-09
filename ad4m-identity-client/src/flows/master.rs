@@ -153,8 +153,10 @@
 //! **A lost key.** A vault can lose its key with no removal: it is wiped, or the app is
 //! installed again and the device key survives. The record then still lists the device holding,
 //! and another holder's removal counts that entry. So a [`refresh_master`] that finds no key
-//! lists its own device `false`, with its "keeps none" fact ([`sweep_emptied`]). A caller that
-//! is not the custody service writes the `false` without the fact, and the next such refresh
+//! lists its own device `false`, with its "keeps none" fact ([`sweep_emptied`]). A read that
+//! must not acquire a key or prompt (a device list) calls [`unlist_lost_master`], which makes
+//! that write and nothing else: a refresh takes a master key that waits in the inbox. A caller
+//! that is not the custody service writes the `false` without the fact, and the next such call
 //! of the custody service writes the fact. A device that can no longer sign writes nothing: it
 //! counts until the log revokes it.
 //!
@@ -1841,16 +1843,66 @@ pub async fn refresh_master<R: ExecutorRpc>(
         // No key, or one whose index the vault cannot tell. With none, a record that still
         // lists this device holding is corrected: another holder's removal counts that entry.
         None => {
-            let head = chain.head().seq;
-            let own = executor.status().await?.key_id;
-            if let Some(own) = own.filter(|own| state.key_valid_at(own, head)) {
-                let here = vault.vault_id(&scid)?;
-                sweep_emptied(executor, vault, did, &scid, here, Some(&own), random).await?;
-            }
+            sweep_own(executor, vault, did, &chain, random).await?;
             Ok(Refreshed::Unknown)
         }
         _ => Ok(Refreshed::Unknown),
     }
+}
+
+/// Takes this device off the list of holders when its vault lost the current master key: what
+/// [`refresh_master`] does for a vault that keeps no key, and nothing else. For a read that must
+/// not acquire a key or ask the person for anything, such as a device list. It reads no inbox, so
+/// a master key that waits there stays for [`take_master`] or [`refresh_master`]. It takes,
+/// promotes, stages, discards, forgets and unlocks nothing, and posts no request.
+///
+/// `true`: it wrote the record. This device is listed `holdsMaster: false`, with its "keeps
+/// none" fact when the executor signs this caller one, and so are the other entries that name
+/// this vault.
+///
+/// `false`: nothing to write. No master is current; or the vault keeps a key; or it has a staged
+/// key, whose promote or discard is [`refresh_master`]'s; or this device's key is not valid at
+/// the head; or the record does not say that this device keeps a key (`claims_master`; for a
+/// `false` beside its positive fact, only a caller that gets facts writes); or the vault cannot
+/// say that it keeps none; or an acquisition of this device or a removal of the vault is open
+/// ([`sweep_emptied`] checks the last three on the version its write builds on).
+///
+/// A read or write that fails is the error, and the next call tries again.
+pub async fn unlist_lost_master<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    random: &dyn Random,
+) -> Result<bool, ClientError> {
+    let scid = scid_of(did)?;
+    let chain = chain_of(executor, did).await?;
+    if chain.state().current_master().is_none()
+        || vault.staged_index(&scid)?.is_some()
+        || vault.master_index(&scid)?.is_some()
+    {
+        return Ok(false);
+    }
+    sweep_own(executor, vault, did, &chain, random).await
+}
+
+/// [`sweep_emptied`] for the executor's own device, while its key is valid at the head of
+/// `chain`, whose master is current. Answers whether it wrote.
+async fn sweep_own<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    chain: &KelChain,
+    random: &dyn Random,
+) -> Result<bool, ClientError> {
+    let head = chain.head().seq;
+    let own = executor.status().await?.key_id;
+    let Some(own) = own.filter(|own| chain.state().key_valid_at(own, head)) else {
+        return Ok(false);
+    };
+    let scid = scid_of(did)?;
+    let here = vault.vault_id(&scid)?;
+    let written = sweep_emptied(executor, vault, did, &scid, here, Some(&own), random).await?;
+    Ok(written.is_some())
 }
 
 /// The executor's device key id in the log of its identity.
@@ -2618,8 +2670,8 @@ async fn mark_kept_again<R: ExecutorRpc>(
 /// is followed by its own mark, which this write never overwrites. `None`: nothing written.
 ///
 /// - `own: None`, after a removal forgot the key: written when an entry names `here`.
-/// - `own: Some`, a [`refresh_master`] that found no key: written while the record lists that
-///   device, the executor's own, `holdsMaster: true`. Its entry goes `false` whichever vault it
+/// - `own: Some`, a [`refresh_master`] or an [`unlist_lost_master`] that found no key: written
+///   while the record lists that device, the executor's own, `holdsMaster: true`. Its entry goes `false` whichever vault it
 ///   names (a wiped vault draws a new id), with its "keeps none" fact. A caller that is not the
 ///   custody service gets no fact ([`ViaExecutor::sign_holder_fact`]), so its write leaves the
 ///   device's older fact that it keeps a key beside the `false`. Written for that state too,

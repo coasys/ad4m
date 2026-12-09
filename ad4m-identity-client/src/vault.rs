@@ -274,8 +274,9 @@ pub trait Vault: Send + Sync {
     fn master_index(&self, scid: &str) -> Result<Option<u32>, VaultError>;
     /// Whether the vault keeps a master key for `scid`, also one whose index it cannot tell.
     /// `Ok(false)` only when the vault looked and keeps none (never kept, forgotten, lost or
-    /// wiped): [`crate::flows::master::refresh_master`] then says in the private record that
-    /// this device keeps no copy. A vault that cannot look (locked, unreadable) answers an
+    /// wiped): [`crate::flows::master::refresh_master`] and
+    /// [`crate::flows::master::unlist_lost_master`] then say in the private record that this
+    /// device keeps no copy. A vault that cannot look (locked, unreadable) answers an
     /// error, never `false`. A key that does not open or verify still counts as kept. Reads no
     /// secret, so it needs no unlock.
     fn keeps_master(&self, scid: &str) -> Result<bool, VaultError>;

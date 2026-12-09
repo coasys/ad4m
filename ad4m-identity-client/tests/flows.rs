@@ -15,7 +15,7 @@ use ad4m_identity_client::flows::create::{resume, CreateFlow, CreateScreen};
 use ad4m_identity_client::flows::link::{Claimed, LinkFlow};
 use ad4m_identity_client::flows::master::{
     complete_pending_mark, complete_taken, hold_mark, reattest_recovery, refresh_master,
-    remove_master, retry_pushes, send_master, take_master, Refreshed, Taken,
+    remove_master, retry_pushes, send_master, take_master, unlist_lost_master, Refreshed, Taken,
 };
 use ad4m_identity_client::flows::requests::{
     answer, answer_with_words, ask_confirm_revoke, ask_for_master, check_poster, finish_answer,
@@ -8257,6 +8257,163 @@ async fn a_refused_refresh_writes_a_lost_key_once() {
         custody_claim(&a, &vault, &did, "d2").await.0,
         HoldsMaster::Offered
     );
+}
+
+/// The loss-only operation says what a refresh says of a lost key: this device is listed `false`
+/// in its own signed word, once. A write that fails is the answer.
+#[tokio::test]
+async fn unlist_lost_master_unlists_a_device_whose_vault_lost_the_key() {
+    for wiped in [false, true] {
+        let (a, desk, vault, desk_vault, did) = two_vaults(217).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        let desk_vault = if wiped {
+            MemoryVault::new()
+        } else {
+            lose_the_key(&desk_vault, &scid);
+            desk_vault
+        };
+
+        desk.fake().refuse_record_put.set(true);
+        let failed = unlist_lost_master(&desk, &desk_vault, &did, &OsRandom).await;
+        assert!(failed.is_err(), "wiped: {wiped}: {failed:?}");
+        desk.fake().refuse_record_put.set(false);
+
+        let wrote = unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
+            .await
+            .unwrap();
+
+        assert!(wrote, "wiped: {wiped}");
+        assert_eq!(
+            custody_claim(&a, &vault, &did, "d2").await,
+            (HoldsMaster::No, None, Some(false)),
+            "wiped: {wiped}"
+        );
+        let puts = desk.fake().record_puts.get();
+        let again = unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
+            .await
+            .unwrap();
+        assert!(!again, "wiped: {wiped}");
+        assert_eq!(desk.fake().record_puts.get(), puts, "written once");
+        assert!(desk_vault.unlocks().is_empty());
+    }
+}
+
+/// A master-key message that waits is not the loss-only operation's to take: the vault stays
+/// empty and the message stays, and the refresh that follows takes it.
+#[tokio::test]
+async fn unlist_lost_master_leaves_a_waiting_master_key() {
+    let (a, desk, vault, desk_vault, did) = two_vaults(218).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    lose_the_key(&desk_vault, &scid);
+    let sent = send_master(&a, &vault, &did, "d2", &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(
+        desk.waiting_masters().await.unwrap(),
+        std::slice::from_ref(&sent.message_id)
+    );
+    let epoch = desk_vault.custody_epoch(&scid).unwrap();
+
+    let wrote = unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
+        .await
+        .unwrap();
+
+    assert!(wrote);
+    assert!(!desk_vault.keeps_master(&scid).unwrap());
+    assert_eq!(desk_vault.custody_epoch(&scid).unwrap(), epoch, "no store");
+    assert_eq!(note_of(&desk_vault, &scid, "d2"), None);
+    assert_eq!(
+        desk.waiting_masters().await.unwrap(),
+        std::slice::from_ref(&sent.message_id)
+    );
+    assert_eq!(
+        custody_claim(&a, &vault, &did, "d2").await,
+        (HoldsMaster::No, None, Some(false))
+    );
+
+    let refreshed = refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+
+    assert!(matches!(refreshed, Refreshed::Taken(_)), "{refreshed:?}");
+    assert_eq!(desk_vault.master_index(&scid).unwrap(), Some(0));
+    assert!(desk.waiting_masters().await.unwrap().is_empty());
+    assert_eq!(
+        custody_claim(&a, &vault, &did, "d2").await.0,
+        HoldsMaster::Yes
+    );
+}
+
+/// Nothing is written while the vault keeps a key (its index known or not) or a staged one,
+/// while an acquisition or a removal is open, or once no master is current. The staged key
+/// stays: its promote or discard is the refresh's.
+#[tokio::test]
+async fn unlist_lost_master_writes_nothing_unless_a_current_key_is_lost() {
+    let (a, desk, vault, desk_vault, did) = two_vaults(219).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let listed = custody_claim(&a, &vault, &did, "d2").await;
+    assert_eq!(listed.0, HoldsMaster::Yes);
+    let puts = desk.fake().record_puts.get();
+
+    assert!(!unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
+        .await
+        .unwrap());
+    let unsure = RefusingVault(desk_vault, &["unknown_index"]);
+    assert!(!unlist_lost_master(&desk, &unsure, &did, &OsRandom)
+        .await
+        .unwrap());
+    let desk_vault = unsure.0;
+    lose_the_key(&desk_vault, &scid);
+
+    // At the log's current master #0 and ahead of it: each can still become the key.
+    for staged in [0, 1] {
+        desk_vault
+            .stage_master(
+                &scid,
+                staged,
+                ad4m_identity_client::Secret::new([8; 32]),
+                &StageToken::new(&OsRandom),
+            )
+            .unwrap();
+        assert!(!unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
+            .await
+            .unwrap());
+        assert_eq!(desk_vault.staged_index(&scid).unwrap(), Some(staged));
+        desk_vault.discard_staged(&scid, staged, None).unwrap();
+    }
+
+    let epoch = desk_vault.custody_epoch(&scid).unwrap();
+    let pending = [
+        ("d2", CustodyNote::owed(0, epoch, &OsRandom)),
+        (
+            ad4m_identity_client::VAULT_NOTE,
+            CustodyNote::released(epoch, &OsRandom),
+        ),
+    ];
+    for (slot, note) in pending {
+        assert!(desk_vault
+            .swap_custody_note(&scid, slot, None, Some(&note))
+            .unwrap());
+        assert!(!unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
+            .await
+            .unwrap());
+        assert!(desk_vault
+            .swap_custody_note(&scid, slot, Some(&note), None)
+            .unwrap());
+    }
+    assert_eq!(desk.fake().record_puts.get(), puts);
+    assert_eq!(custody_claim(&a, &vault, &did, "d2").await, listed);
+
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let seed = words::seed(&words::from_entropy(&[219; 16]));
+    let (_, salt) = words::next_commitment(&seed, 1).unwrap();
+    let master = words::master_key(&seed, 1).unwrap();
+    let ending = build::rotate(&chain, &master, &salt, None, &[]).unwrap();
+    a.publish(&[ending]).await.unwrap();
+    assert!(!unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
+        .await
+        .unwrap());
+    assert_eq!(desk.fake().record_puts.get(), puts);
 }
 
 /// The master index that the entry of `key_id` proves it holds, by its own holder fact.
