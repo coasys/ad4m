@@ -48,7 +48,7 @@ pub async fn unlink_self<R: ExecutorRpc>(
 ) -> Result<SelfUnlinked, ClientError> {
     let chain = chain_of(executor, did).await?;
     let event = unlink_self_event(&chain, key_id, signer)?;
-    let head = executor.publish(std::slice::from_ref(&event)).await?;
+    let head = executor.publish(std::slice::from_ref(&event), None).await?;
     Ok(SelfUnlinked {
         head,
         destroy_key: key_id.clone(),

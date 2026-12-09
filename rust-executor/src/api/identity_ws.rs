@@ -16,15 +16,15 @@ use crate::agent::capabilities::{
 };
 use crate::agent::AgentContext;
 use crate::identity::types::{
-    AcceptJoinParams, CancelJoinParams, ClaimOfferParams, ClaimOfferResult, CosignInceptParams,
-    DeleteRequestParams, DeviceKeys, DeviceRequest, DeviceView, DidResolutionResult,
-    EndPreparedParams, HolderFact, IdentityLog, IdentityStatus, InboxAckParams, InboxEntry,
-    InboxPutParams, InboxStored, JoinAccepted, JoinCancelled, JoinStatus, JoinStatusParams,
-    KeyOwner, KeyOwnerParams, LogParams, OfferListing, OfferOpened, OffersParams, OpenOfferParams,
-    PostRequestParams, PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams,
-    RecordKey, RecordParams, RecordPutParams, RecordStored, RequestPosted, RequestsParams,
-    ResetLogParams, ResolveParams, SealedInboxMessage, SignHolderFactParams, SignedHead,
-    StoredRecord, UnwrapRecordKeyParams,
+    AcceptJoinParams, AttachNoteParams, CancelJoinParams, ClaimOfferParams, ClaimOfferResult,
+    CosignInceptParams, DeleteRequestParams, DeviceKeys, DeviceRequest, DeviceView,
+    DidResolutionResult, EndPreparedParams, HolderFact, IdentityLog, IdentityStatus,
+    InboxAckParams, InboxEntry, InboxPutParams, InboxStored, JoinAccepted, JoinCancelled,
+    JoinStatus, JoinStatusParams, KeyOwner, KeyOwnerParams, LogParams, OfferListing, OfferOpened,
+    OffersParams, OpenOfferParams, PostRequestParams, PowParams, PrepareDeviceParams,
+    PreparedDevice, PreparedEnded, PublishParams, RecordKey, RecordParams, RecordPutParams,
+    RecordStored, RequestPosted, RequestsParams, ResetLogParams, ResolveParams, SealedInboxMessage,
+    SignHolderFactParams, SignedHead, StoredRecord, UnwrapRecordKeyParams, VouchNote,
 };
 use crate::types::RequestContext;
 
@@ -135,6 +135,19 @@ async fn publish(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpc
     answer(
         crate::identity::service()?
             .publish(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+async fn pow_params(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    answer(crate::identity::service()?.pow_params().await?)
+}
+
+async fn attach_note(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: AttachNoteParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .attach_note(&ctx.acts_as(), &p)
             .await?,
     )
 }
@@ -412,6 +425,14 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::UserOrOperator(AGENT_SIGN_CAPABILITY.clone()));
     map.method::<PublishParams, SignedHead>("identity.publish", publish)
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    // The cost of the proof of work a new log without a note needs: public, as `GET /v1/pow`.
+    map.method::<NoParams, PowParams>("identity.powParams", pow_params)
+        .read()
+        .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
+    // Speaks for the identity with the agent's own device key (the store keeps the note for
+    // good, and the token is spent): the guard of publish.
+    map.method::<AttachNoteParams, VouchNote>("identity.attachNote", attach_note)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     // The device leaves the identity with its own key, no master key, and the key is dead for
     // good: for the main agent the operator, as `identity.publish`; for a managed agent only
     // the user's own login, never an app the user approved.
@@ -583,11 +604,12 @@ mod tests {
         .is_none());
     }
 
-    /// Each call carries its guard: reads the agent read capability; co-signing, publishing and
-    /// every call on the private record and the request box the agent capabilities, and for the
-    /// main agent the operator (unlinking, a user's login or the operator, no app); other
-    /// writes the agent update capability; a claim the agent capability, for the main agent the
-    /// operator; a log reset, a rekey and
+    /// Each call carries its guard: reads (including `identity.powParams`) the agent read
+    /// capability; co-signing, publishing, attaching a vouching note and every call on the
+    /// private record and the request box the agent capabilities, and for the main agent the
+    /// operator (unlinking, a user's login or the operator, no app); other writes the agent
+    /// update capability; a claim the agent capability, for the main agent the operator; a log
+    /// reset, a rekey and
     /// the main agent's record key (`identity.unwrapRecordKey`) the operator.
     #[test]
     fn every_identity_call_has_its_guard() {
@@ -597,6 +619,10 @@ mod tests {
         let user_or_operator = |c: &Capability| format!("{:?}", Guard::UserOrOperator(c.clone()));
         let expected = [
             ("identity.acceptJoin", format!("{:?}", Guard::Operator)),
+            (
+                "identity.attachNote",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             ("identity.cancelJoin", format!("{:?}", Guard::Operator)),
             (
                 "identity.claimOffer",
@@ -626,6 +652,7 @@ mod tests {
                 "identity.postRequest",
                 user_or_operator(&AGENT_UPDATE_CAPABILITY),
             ),
+            ("identity.powParams", cap(&AGENT_READ_CAPABILITY)),
             ("identity.prepareDevice", format!("{:?}", Guard::Operator)),
             (
                 "identity.publish",
@@ -688,6 +715,7 @@ mod tests {
                 serde_json::json!({ "body": { "kind": "send-master" } }),
             ),
             ("identity.deleteRequest", serde_json::json!({ "id": "r" })),
+            ("identity.attachNote", serde_json::json!({ "token": "t" })),
             ("identity.requests", serde_json::json!({})),
             ("identity.record", serde_json::json!({})),
             (
@@ -735,6 +763,7 @@ mod tests {
                 "identity.keyOwner",
                 "identity.log",
                 "identity.offers",
+                "identity.powParams",
                 "identity.record",
                 "identity.requests",
                 "identity.resolve",

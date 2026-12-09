@@ -52,6 +52,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Bootstrap seed** (`BootstrapSeed`, `mainnet_seed.json`): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
+**Brake** (`identity-store/src/brake.rs`): The identity store's limit on new key logs that carry no vouching note: a proof of work, a token bucket per sender address and one for the whole store. Example: "The brake refuses a fourth new log from one address in a day." [Log admission](agents/identity/person-identity/log-admission.md)
+
 **Broadcast** (`PerspectiveInstance::send_broadcast`, `neighbourhood.sendBroadcast`): A signed payload that the link language sends to all agents of a neighbourhood and does not store. Example: "A device sends a `beat` as a broadcast every 20 s." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
 
 **Call** (SDK `Session` in `core/src/neighbourhood/Session.ts`, `createSession`, `SessionTopology`): An audio and video connection among members of a neighbourhood. Media goes directly between the participants (mesh) or through the executor's SFU. In RPC pages, "method call" names a request to an RPC method. Example: "Three members join the call through the SFU." [Neighbourhood calls](perspectives/neighbourhoods/calls.md)
@@ -299,6 +301,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Vault id** (`VaultId`, `Vault::vault_id`): The random value that names one physical vault for one person identity. A private record entry that holds the master key names it, so copies are counted by vault. Example: "Two apps on one vault have the same vault id." [Copies](agents/identity/person-identity/master-key/copies.md)
 
 **ViaStore** (`ad4m-identity-client/src/store.rs`): The part of the client library that answers the `identity.*` calls from the identity store, for a device without an executor. Example: "The phone runs the take flow through ViaStore." [ViaStore](agents/identity/person-identity/client-flows/via-store.md)
+
+**Vouching note** (`VouchNote`, `identity.attachNote`): The note that the platform's vouching service redeemed for a key log, kept beside the log in the identity store. A log with one skips the brake. Example: "The store serves the vouching note with the log's last page." [Log admission](agents/identity/person-identity/log-admission.md)
 
 **Wallet** (`WalletBackend`, `LocalWallet`, `SharedWallet`): The executor's store of all its Ed25519 keys, by name, which the operator's passphrase locks. The keystore is its encrypted form in a file. Example: "The wallet holds the main key and the key of each managed agent." [Wallet and keys](agents/identity/wallet-and-keys.md)
 

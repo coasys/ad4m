@@ -23,7 +23,7 @@ identity each local agent's device key speaks for, the key logs it checked, and 
 | `unlink.rs` | `identity.unlinkSelf` (`UserLoginOrOperator(agent:UPDATE)`: the operator or a user's own login, no app token): the device key unlinks itself from its identity, signed with its own wallet key (the core's `build::unlink_self`), no master key; then the key is dead here: the main agent re-keys (`rekey::rekey_main`), a managed agent's key is retired (`AgentService::retire_managed_key`) and its grants revoked, and in both cases the retired key's secret is deleted (`AgentService::destroy_retired_key` → `Wallet::destroy_secret`; the public key stays, so what it signed still verifies). Before the publish an intent is stored (`db/identity.rs` `identity_unlinks`) and the key is fenced (`agent/fence.rs`: `sign_for_context` refuses it; only the `unlink` signs through `sign_for_context_unfenced`). The device seed also derives the key's X25519 key, so the deletion destroys that too: anything sealed only to the old `did:key` cannot be opened on this executor afterwards. The deletion also removes the legacy keystore backup (`agent.json.legacy`), which holds the secret otherwise; when that fails the intent stays and the resume tries again. A sure refusal clears both only when the store said so (400, 403, key-taken, or a check before the append; `publish_classified`/`PublishFailure::refused`), the log read afresh shows no `unlink`, and this call made the intent; a refusal on top of an intent an earlier call left, a refusal whose log read fails, and every ambiguous failure (transport, 429, 5xx, a cache error after the append) keep both; a retry, startup (`load_local_identities`) and wallet unlock finish a pending intent (`resume_pending`), and a retry on a key the log shows unlinked or revoked whose secret is still here cleans it up instead of answering `key-dead`. Refused with 409 `no-identity`, `not-listed`, `key-dead` (already ended and cleaned up) or `cannot-retire-key` (a shared wallet). One at a time; the cleanup runs on its own task. `end_sessions_of`: when the cache learns that a key of an agent here was unlinked or revoked in its log (by another device, with the master key), that agent is ended the same way: grants end, the key is retired and its secret deleted (the main agent re-keys); an agent with a pending intent is left to its own cleanup. While the wallet is locked a key cannot be told live from absent, so the end is recorded as an intent and the key fenced, and the unlock's `resume_pending` finishes it (an intent whose key is no longer in the wallet is only cleaned up: grants, retired secret, intent). Reacts to the live `VerdictChange`s and to the keys found at start; on a lag, and after the held logs load, `sweep_dead_keys` checks every local agent against its own trusted log |
 | `person.rs` | the person's profile: `person_record` (the agent record under the `did:scid` and its signed request, by the device key at the trusted head), `IdentityService::publish_person_profile` |
 | `claim.rs` | `ClaimService::claim` (any agent of this executor, with its wallet key: `already-linked`, the main agent's first-link rule; `canKeepMaster` as the caller says, which only the custody channel may: `custody::admit` on the RPC path, the channel itself on the ticket path; a repeated claim keeps the offer's row: 409 `cancelled`, 409 `offer-conflict`), `join_status` (the asking agent's claims only; `awaiting-accept`, `cancelled`), `accept_join` (`identity.acceptJoin`), `cancel_join` (`identity.cancelJoin`) |
-| `service.rs` | `IdentityService`: status (`revoked` and `unlinked` of the device key), log, resetLog, cosignIncept, publish, openOffer, offers, devices, keyOwner (`identity.keyOwner`: the store's key index for a key, `null` when no log lists it; `agent:READ` like the logs); error mapping |
+| `service.rs` | `IdentityService`: status (`revoked` and `unlinked` of the device key, and `vouched`), log, resetLog, cosignIncept, publish (passes `pow` to the store unchanged), powParams (the store's `GET /v1/pow`), attachNote (a vouching token redeemed for the agent's identity, the store request signed by its device key), openOffer, offers, devices, keyOwner (`identity.keyOwner`: the store's key index for a key, `null` when no log lists it; `agent:READ` like the logs); error mapping |
 | `types.rs` | the RPC contracts (ts-rs) mirroring `ad4m_ldk::identity`'s JSON, `IdentityForkEvent`, `AgentWithIdentity`; the key session contracts (`KeyStatement`, `SignedKeyStatement`, `SessionChallenge`, `KeySessionResult`, `SessionInfo`, ...) |
 
 Rows in `db/identity.rs`, reached through `db_backend()` (`service::db`): `operator_record`, `identity_agents` (agent `did:key` → SCID),
@@ -241,14 +241,25 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   the main agent only the operator (the admin credential; the custody credential reaches them
   through `CUSTODY_METHODS`, acting as the main agent), never an
   app token on the main agent; a user's session (or an app the user approved) for its own
-  managed agent. `record`, `recordPut`, `requests`, `postRequest` and
-  `deleteRequest` take the same guard: a post, and any of the others without a
+  managed agent. `record`, `recordPut`, `requests`, `postRequest`,
+  `deleteRequest` and `attachNote` take the same guard: a post, and any of the others without a
   given request, are signed by the agent's device key alone, so they speak for this device to the identity's other devices
   (and read its request box and sealed record). `unlinkSelf` ends the device key for good, so its guard is
   `Guard::UserLoginOrOperator`: the operator, or a user's login on a managed agent
   (`LiveGrant::is_login`: a password login, whose `request_id` is its own id, or a key
   session, whose key binding is not delegated), never an app the user approved, though it
   holds `agent:UPDATE`.
+- **The executor never builds event #0 and never solves a proof of work.** The party that
+  builds #0 (the custody service, an app through `ad4m-identity-client`) reads the cost with
+  `identity.powParams` (public, `agent:READ`), solves the proof for the incept's SCID, and
+  sends it as `pow` of `identity.publish`; the executor passes it to the agent language and the
+  store unchanged (`null` for every other append). The store refuses a new log with no note
+  and no proof (`403 pow`). A resumed create resends the same #0 and the same proof (the
+  solve is deterministic), and the store answers `409` with the head.
+- `identity.status.vouched` is the `vouched` of the head page of the cache's last read of the
+  log (`KelCache::vouched`); `attachNote` sets it at once when the store keeps the note. A
+  second note is `409 already-vouched`, a token the vouching service refuses `403 vouch`, a
+  store with no vouching service `503`.
 - The store's URL and keys (`IdentitySettings`) reach the agent language only through
   `write_agent_language_settings` (atomic: temp file + rename), as its `storeUrl` and
   `storeKeys` settings, on every start: no store or no keys removes the setting, so an earlier

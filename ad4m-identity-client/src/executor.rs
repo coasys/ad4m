@@ -12,8 +12,8 @@ use ad4m_identity_core::record::{
 };
 use ad4m_identity_core::Event;
 use ad4m_ldk::identity::{
-    DeviceRequest, DeviceRequestBody, InboxStored, InboxWrite, OfferListing, OfferOpened,
-    SignedHead, SignedOffer, SignedRequest,
+    DeviceRequest, DeviceRequestBody, InboxStored, InboxWrite, OfferListing, OfferOpened, Pow,
+    PowParams, SignedHead, SignedOffer, SignedRequest, VouchNote,
 };
 use zeroize::Zeroize;
 
@@ -29,6 +29,11 @@ use serde_json::{json, Value};
 pub struct RpcError {
     pub code: u16,
     pub message: String,
+    /// The refusal as data: what the executor sent as `error.data` (`{"error": "rate-limited",
+    /// "scope", "retryAfter"}`, `{"error": "forbidden", "reason": "pow"}`, `{"error":
+    /// "already-vouched"}`, `{"error": "no-identity"}`), or what the store's own refusal body
+    /// was when the transport is the store. A caller reads this, never `message`'s English.
+    pub data: Option<Value>,
 }
 
 /// One executor RPC call: `method` with `params`, answering the result JSON.
@@ -56,6 +61,7 @@ pub trait KeyCalls: ExecutorRpc {
             message:
                 "not-found: an executor takes no master key; the adapter with the enc key does"
                     .into(),
+            data: None,
         })
     }
 
@@ -90,6 +96,9 @@ pub struct IdentityStatus {
     /// The identity store the executor uses (its config's, else its network seed's) and whether
     /// it trusts a key for it; `None` without a store.
     pub store: Option<StoreInfo>,
+    /// The store keeps a vouching note for the identity (`LogPage.vouched` at the executor's
+    /// last read of the log, or a note this executor attached); false with no identity.
+    pub vouched: bool,
 }
 
 /// The executor's identity store (`identity.status.store`): its base URL, and whether the
@@ -201,6 +210,7 @@ impl std::fmt::Debug for TakenMaster {
 /// 32 bytes of base58btc in `value[field]`, taken out of the JSON and wiped there.
 fn take_secret(value: &mut Value, method: &str, field: &str) -> Result<Secret<[u8; 32]>, RpcError> {
     let bad = || RpcError {
+        data: None,
         code: 502,
         message: format!("{method} answered no 32-byte {field}"),
     };
@@ -230,6 +240,7 @@ pub struct ViaExecutor<R: ExecutorRpc> {
 
 fn read<T: DeserializeOwned>(method: &str, value: Value) -> Result<T, RpcError> {
     serde_json::from_value(value).map_err(|e| RpcError {
+        data: None,
         code: 502,
         message: format!("{method} answered {e}"),
     })
@@ -237,6 +248,7 @@ fn read<T: DeserializeOwned>(method: &str, value: Value) -> Result<T, RpcError> 
 
 fn json_of<T: Serialize>(value: &T) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|e| RpcError {
+        data: None,
         code: 400,
         message: e.to_string(),
     })
@@ -276,6 +288,7 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
             .map(Event::from_json)
             .collect::<Result<_, _>>()
             .map_err(|e| RpcError {
+                data: None,
                 code: 502,
                 message: format!("identity.log served an event that does not parse: {e}"),
             })
@@ -290,15 +303,39 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
             )
             .await?;
         Event::from_json(&value).map_err(|e| RpcError {
+            data: None,
             code: 502,
             message: format!("identity.cosignIncept answered an event that does not parse: {e}"),
         })
     }
 
-    /// Appends signed events through the executor (no vouching token or proof of work:
-    /// the store has no brake yet and admits a new log without one).
-    pub async fn publish(&self, events: &[Event]) -> Result<SignedHead, RpcError> {
-        self.call("identity.publish", json!({ "events": json_of(&events)? }))
+    /// Appends signed events through the executor. `pow` is the proof of work for events that
+    /// start a log (`crate::pow::solve_for`): the store refuses a new log without one, `403
+    /// pow`. The executor gives it to the store unchanged. `None` for every later event.
+    pub async fn publish(
+        &self,
+        events: &[Event],
+        pow: Option<&Pow>,
+    ) -> Result<SignedHead, RpcError> {
+        self.call(
+            "identity.publish",
+            json!({ "events": json_of(&events)?, "pow": json_of(&pow)? }),
+        )
+        .await
+    }
+
+    /// `identity.powParams`: the cost of a proof of work the executor's store asks for now.
+    pub async fn pow_params(&self) -> Result<PowParams, RpcError> {
+        self.call("identity.powParams", json!({})).await
+    }
+
+    /// `identity.attachNote`: redeems a vouching token for the executor's identity. The
+    /// executor's device key signs the store request; the store redeems the token with the
+    /// vouching service and keeps the note beside the log, so `identity.status` says
+    /// `vouched: true`. `409 already-vouched` when the log has a note, `403` for a spent or
+    /// unknown token, `409 no-identity` while the executor speaks for no identity.
+    pub async fn attach_note(&self, token: &str) -> Result<VouchNote, RpcError> {
+        self.call("identity.attachNote", json!({ "token": token }))
             .await
     }
 
@@ -497,6 +534,7 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         }
         let posted: Value = self.call("identity.postRequest", params).await?;
         posted["id"].as_str().map(str::to_string).ok_or(RpcError {
+            data: None,
             code: 502,
             message: "identity.postRequest answered no id".into(),
         })
@@ -518,20 +556,21 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
 mod ws {
     use super::*;
 
-    /// "RPC error 403: message" (the WebSocket client's error text) as its code and message;
-    /// any other failure (a closed socket) is 503.
-    pub(crate) fn rpc_error(text: String) -> RpcError {
-        let parsed = text.strip_prefix("RPC error ").and_then(|rest| {
-            let (code, message) = rest.split_once(": ")?;
-            Some(RpcError {
-                code: code.parse().ok()?,
-                message: message.to_string(),
-            })
-        });
-        parsed.unwrap_or(RpcError {
-            code: 503,
-            message: text,
-        })
+    /// The executor's error reply (`RpcCallError`: code, message and `error.data`) as an
+    /// [`RpcError`]; any other failure (a closed socket) is 503.
+    pub(crate) fn rpc_error(e: &(dyn std::error::Error + 'static)) -> RpcError {
+        match e.downcast_ref::<ad4m_client::ws_rpc::RpcCallError>() {
+            Some(reply) => RpcError {
+                code: u16::try_from(reply.code).unwrap_or(503),
+                message: reply.message.clone(),
+                data: reply.data.clone(),
+            },
+            None => RpcError {
+                code: 503,
+                message: e.to_string(),
+                data: None,
+            },
+        }
     }
 
     #[async_trait(?Send)]
@@ -542,7 +581,7 @@ mod ws {
         async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
             ad4m_client::ws_rpc::WsRpcClient::call::<Value>(self, method, params)
                 .await
-                .map_err(|e| rpc_error(e.to_string()))
+                .map_err(|e| rpc_error(e.as_ref()))
         }
 
         fn keys(&self) -> &dyn KeyCalls {
@@ -555,10 +594,20 @@ mod ws {
         use super::*;
 
         #[test]
-        fn the_ws_clients_error_text_gives_the_code() {
-            let e = rpc_error("RPC error 403: first-link: no".into());
-            assert_eq!((e.code, e.message.as_str()), (403, "first-link: no"));
-            assert_eq!(rpc_error("closed".into()).code, 503);
+        fn the_ws_clients_error_reply_gives_code_message_and_data() {
+            let data = json!({"error": "rate-limited", "scope": "address", "retryAfter": 7});
+            let reply = ad4m_client::ws_rpc::RpcCallError {
+                code: 429,
+                message: "rate-limited: address, retry after 7 s".into(),
+                data: Some(data.clone()),
+            };
+            let e = rpc_error(&reply);
+            assert_eq!(
+                (e.code, e.message.as_str(), e.data),
+                (429, "rate-limited: address, retry after 7 s", Some(data))
+            );
+            let closed = rpc_error(&std::io::Error::other("closed"));
+            assert_eq!((closed.code, closed.data), (503, None));
         }
     }
 }

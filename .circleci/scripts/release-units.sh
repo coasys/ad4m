@@ -298,7 +298,7 @@ collect() {
   fi
 
   local bin path
-  for bin in ad4m ad4m-executor identity-store examples/holder; do
+  for bin in ad4m ad4m-executor identity-store examples/holder examples/vouch_service; do
     path=target/release/$bin
     if [ -e "$path" ] && { unit_is_current "$path" || bin_hash_kept "$path"; }; then
       echo "$path"

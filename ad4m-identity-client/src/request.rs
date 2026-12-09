@@ -431,7 +431,7 @@ async fn publish_marking_refusal<R: ExecutorRpc>(
     event: &Event,
     place: &Head,
 ) -> Result<SignedHead, RpcError> {
-    let sent = executor.publish(std::slice::from_ref(event)).await;
+    let sent = executor.publish(std::slice::from_ref(event), None).await;
     if matches!(&sent, Err(e) if e.code == 400) {
         let _ = vault.mark_publish_refused(&event.scid, place);
     }
@@ -458,7 +458,7 @@ pub(crate) async fn publish_by_master<R: ExecutorRpc>(
     let place = place_of(event)?;
     let narrows = matches!(event.op, Op::Revoke { .. } | Op::Unlink { .. });
     if narrows && passes_a_taken_rotate(vault, chain)? {
-        return Ok(executor.publish(std::slice::from_ref(event)).await?);
+        return Ok(executor.publish(std::slice::from_ref(event), None).await?);
     }
     match vault.keep_publish(event, replaces) {
         Ok(true) => {}
