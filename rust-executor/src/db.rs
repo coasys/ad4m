@@ -1864,6 +1864,9 @@ impl Ad4mDb {
         }
         for row in additions {
             let own = row.own || Self::stored_own(&tx, perspective_uuid, row)?;
+            // A canonical row of another proof this addition displaces keeps its receipt,
+            // as a removal's does: that proof may arrive again after a restart.
+            Self::keep_displaced_receipt(&tx, perspective_uuid, row)?;
             Self::delete_link_row(&tx, perspective_uuid, &row.key())?;
             Self::insert_link_row(&tx, perspective_uuid, row, own)?;
         }
@@ -1939,7 +1942,32 @@ impl Ad4mDb {
         Ok(())
     }
 
-    /// The receipt times the perspective's removed links kept (`(proof key, signature,
+    /// Keeps the receipt time of the row `row` displaces (same link, another proof) in
+    /// `link_receipt`, in the addition's transaction. The same proof stored again keeps its
+    /// receipt on the row itself.
+    fn keep_displaced_receipt(
+        tx: &rusqlite::Transaction<'_>,
+        perspective_uuid: &str,
+        row: &LinkRow,
+    ) -> Ad4mDbResult<()> {
+        let key = row.key();
+        tx.execute(
+            LINK_RECEIPT_KEEP_DISPLACED_SQL,
+            params![
+                perspective_uuid,
+                key.source,
+                key.predicate,
+                key.author,
+                key.timestamp,
+                key.target_key,
+                row.link.proof.key,
+                row.link.proof.signature,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The receipt times the perspective's removed (or displaced) links kept (`(proof key, signature,
     /// received_at)`); a live row's receipt is on the row itself.
     pub fn get_link_receipts(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkReceipt>> {
         let mut stmt = self.conn.prepare(
@@ -4790,6 +4818,12 @@ const LINK_ROW_OWN_SQL: &str = "SELECT own FROM link WHERE perspective = ?1 AND 
 const LINK_RECEIPT_KEEP_SQL: &str = "INSERT OR IGNORE INTO link_receipt (perspective, key, signature, received_at)
    SELECT perspective, key, signature, received_at FROM link WHERE perspective = ?1 AND source = ?2 AND predicate = ?3
    AND author = ?4 AND timestamp = ?5 AND COALESCE(target_key, target) = ?6 AND received_at IS NOT NULL";
+/// [`LINK_RECEIPT_KEEP_SQL`] for a row an addition displaces: only when its proof (`?7` key,
+/// `?8` signature) differs from the addition's.
+const LINK_RECEIPT_KEEP_DISPLACED_SQL: &str = "INSERT OR IGNORE INTO link_receipt (perspective, key, signature, received_at)
+   SELECT perspective, key, signature, received_at FROM link WHERE perspective = ?1 AND source = ?2 AND predicate = ?3
+   AND author = ?4 AND timestamp = ?5 AND COALESCE(target_key, target) = ?6 AND received_at IS NOT NULL
+   AND (key IS NOT ?7 OR signature IS NOT ?8)";
 /// [`LINK_RECEIPT_KEEP_SQL`] for every row of a perspective (an import replaces them all).
 const LINK_RECEIPT_KEEP_ALL_SQL: &str = "INSERT OR IGNORE INTO link_receipt (perspective, key, signature, received_at)
    SELECT perspective, key, signature, received_at FROM link WHERE perspective = ?1 AND received_at IS NOT NULL";
@@ -4943,6 +4977,62 @@ mod tests {
         assert!(db.get_link_receipts("p2").unwrap().is_empty());
         db.remove_perspective("p1").unwrap();
         assert!(db.get_link_receipts("p1").unwrap().is_empty());
+    }
+
+    /// Proof A is stored, proof B of the same link displaces its row; after a restart A
+    /// arrives again and must be judged against its first receipt, so the displacing write
+    /// keeps A's receipt in `link_receipt`. B's own receipt stays on its row.
+    ///
+    /// Turns red on: an addition replacing the canonical row dropping the displaced proof's
+    /// `received_at`.
+    #[test]
+    fn a_displaced_proof_keeps_its_receipt_time() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let link = construct_dummy_link_expression(LinkStatus::Shared);
+        let a = LinkRow {
+            link: link.clone(),
+            target_key: link.data.target.clone(),
+            own: false,
+            verdict: Some("valid@2".into()),
+            received_at: Some(1_234),
+        };
+        let mut b_link = link.clone();
+        b_link.proof.signature = format!("{}-b", link.proof.signature);
+        let b = LinkRow {
+            link: b_link.clone(),
+            received_at: Some(5_678),
+            ..a.clone()
+        };
+        db.apply_link_rows("p1", &[], std::slice::from_ref(&a))
+            .unwrap();
+        // The same proof written again is no displacement.
+        db.apply_link_rows("p1", &[], std::slice::from_ref(&a))
+            .unwrap();
+        assert!(db.get_link_receipts("p1").unwrap().is_empty());
+        db.apply_link_rows("p1", &[], std::slice::from_ref(&b))
+            .unwrap();
+        let kept_a = LinkReceipt {
+            key: link.proof.key.clone(),
+            signature: link.proof.signature.clone(),
+            received_at: 1_234,
+        };
+        // "Restart": what a reload reads back.
+        assert_eq!(db.get_link_receipts("p1").unwrap(), vec![kept_a.clone()]);
+        let rows = db.get_link_rows("p1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].link.proof.signature, b_link.proof.signature);
+        assert_eq!(rows[0].received_at, Some(5_678));
+        // A arrives again (a later clock): its first receipt stays kept, set once.
+        let a_again = LinkRow {
+            received_at: Some(9_999),
+            ..a.clone()
+        };
+        db.apply_link_rows("p1", &[], &[a_again]).unwrap();
+        let receipts = db.get_link_receipts("p1").unwrap();
+        assert!(receipts.contains(&kept_a), "{receipts:?}");
+        assert!(!receipts
+            .iter()
+            .any(|r| r.signature == link.proof.signature && r.received_at != 1_234));
     }
 
     #[test]
