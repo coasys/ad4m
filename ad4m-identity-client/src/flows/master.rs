@@ -2214,7 +2214,7 @@ async fn mark_gated<R: ExecutorRpc>(
 /// Removes the master key of `did`, its executor's identity, from this device. Refused with
 /// [`ClientError::OnlyCopy`] unless the record lists another device valid at the head as holding
 /// the current master key ([`another_copy`]). A listing proves no live copy: a device counts
-/// while the record keeps a qualifying positive holder fact of it (a rename keeps the old fact).
+/// while the record keeps a qualifying positive holder fact of it (a rename keeps the old fact, a rotation ends it).
 /// A device whose vault lost the key writes a fact that it keeps none at its next
 /// [`refresh_master`]; a device that can no longer sign counts until it is revoked. The record
 /// lists it as `holdsMaster: true` with the log's current master index, its own holder fact

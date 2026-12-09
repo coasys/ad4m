@@ -1235,7 +1235,7 @@ current master key:
 - *Removes the master key from a device* only while the record lists another copy of the
   current master key in another vault, signed earlier by that device and the master key. This
   does not prove that the copy still exists. A device counts while the record keeps a
-  qualifying positive holder fact of it (a rename keeps the old fact). A device whose vault lost
+  qualifying positive holder fact of it (a rename keeps the old fact, a rotation ends it). A device whose vault lost
   the key writes a fact that it keeps none at its next refresh (below); a device that can no
   longer sign counts until it is revoked. A rolled-back store can show a removed copy. The
   recovery words remain the way back. A listed copy is another device valid at the head that
