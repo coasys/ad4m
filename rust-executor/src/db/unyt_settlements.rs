@@ -23,7 +23,7 @@ pub struct UnytSettlement {
     /// The Accept/Receipt JSON as the signal carried it; a poll-recorded row of a tracked
     /// request keeps the status answer that completed it.
     pub tx_json: String,
-    /// The network seed at receive time. A retry under another network never reinterprets
+    /// The DNA hash of the cell the payment arrived from. A retry under another network never reinterprets
     /// the amount under that network's HF unit index: the row stays pending.
     pub network_id: String,
     pub attempts: i64,
@@ -344,7 +344,9 @@ impl Ad4mDb {
             let id = row["id"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("unyt_settlement without an id in import"))?;
-            let status = row["status"].as_str().unwrap_or("pending");
+            let status = row["status"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("unyt_settlement {} without status in import", id))?;
             if !matches!(status, "pending" | "settled" | "ignored") {
                 return Err(anyhow::anyhow!(
                     "unyt_settlement {} has unknown status {:?} in import",
@@ -369,19 +371,28 @@ impl Ad4mDb {
                 .ok_or_else(|| {
                     anyhow::anyhow!("unyt_settlement {} without network_id in import", id)
                 })?;
+            let attempts = row["attempts"]
+                .as_i64()
+                .ok_or_else(|| anyhow::anyhow!("unyt_settlement {} without attempts in import", id))?;
+            let created_at = row["created_at"].as_str().ok_or_else(|| {
+                anyhow::anyhow!("unyt_settlement {} without created_at in import", id)
+            })?;
+            let updated_at = row["updated_at"].as_str().ok_or_else(|| {
+                anyhow::anyhow!("unyt_settlement {} without updated_at in import", id)
+            })?;
             self.conn.execute(
                 "INSERT INTO unyt_settlements
                  (id, status, tx_json, network_id, attempts, next_attempt_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, datetime('now')), COALESCE(?8, datetime('now')))",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     id,
                     status,
                     tx_json,
                     network_id,
-                    row["attempts"].as_i64().unwrap_or(0),
+                    attempts,
                     row["next_attempt_at"].as_str(),
-                    row["created_at"].as_str(),
-                    row["updated_at"].as_str()
+                    created_at,
+                    updated_at
                 ],
             )?;
         }
@@ -675,24 +686,53 @@ mod tests {
     }
 
 
-    /// A settlement row without its network or transaction could never be retried, so it
-    /// fails the import and rolls the billing state back.
+    /// Every exported field is required: a settlement or request row that lacks one (or
+    /// has an empty network or transaction) fails the import and rolls the billing state
+    /// back. No field gets a default.
     #[test]
-    fn a_settlement_row_without_network_or_tx_fails_the_import() {
+    fn a_row_missing_a_required_field_fails_the_import() {
         let target = db();
         user(&target, "host@t");
         target.set_user_credits("host@t", 7.0).unwrap();
-        for bad in [
-            serde_json::json!({"id": "net:x", "status": "pending", "tx_json": "{}", "network_id": null}),
-            serde_json::json!({"id": "net:x", "status": "pending", "tx_json": "", "network_id": "net"}),
-        ] {
+        let row = serde_json::json!({"id": "net:x", "status": "pending", "tx_json": "{}",
+            "network_id": "net", "attempts": 0, "next_attempt_at": null,
+            "created_at": "2026-01-01 00:00:00", "updated_at": "2026-01-01 00:00:00"});
+        let request = serde_json::json!({"agent_did": "did:key:unyt-settle-test",
+            "amount_hot": "4", "proposal_action_hash": "uhCkkX", "status": "pending",
+            "created_at": "2026-01-01 00:00:00", "completed_at": null});
+        let mut bad = Vec::new();
+        for field in ["id", "status", "tx_json", "network_id", "attempts", "created_at", "updated_at"] {
+            let mut r = row.clone();
+            r.as_object_mut().unwrap().remove(field);
+            bad.push((r, request.clone()));
+        }
+        for (field, empty) in [("network_id", serde_json::json!("")), ("tx_json", serde_json::json!(""))] {
+            let mut r = row.clone();
+            r[field] = empty;
+            bad.push((r, request.clone()));
+        }
+        for field in ["agent_did", "amount_hot", "proposal_action_hash", "status", "created_at"] {
+            let mut q = request.clone();
+            q.as_object_mut().unwrap().remove(field);
+            bad.push((row.clone(), q));
+        }
+        // The complete rows import.
+        let snapshot = serde_json::json!({
+            "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                       "password_hash": "x", "remaining_credits": 7.0}],
+            "unyt_settlements": [row], "payment_requests": [request],
+        });
+        target.import_from_json(snapshot, None).unwrap();
+        for (bad_row, bad_request) in bad {
             let snapshot = serde_json::json!({
                 "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
                            "password_hash": "x", "remaining_credits": 1.0}],
-                "unyt_settlements": [bad],
+                "unyt_settlements": [bad_row],
+                "payment_requests": [bad_request],
             });
             assert!(target.import_from_json(snapshot, None).is_err());
             assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
+            assert_eq!(settlement(&target, "net:x").status, "pending");
         }
     }
 
@@ -865,7 +905,9 @@ mod tests {
             serde_json::json!({ "users": [
                 {"username": "payer@t", "did": "did:key:other", "password_hash": "x", "remaining_credits": 0.0},
                 {"username": "renamed@t", "did": "did:key:payer", "password_hash": "x", "remaining_credits": 0.0},
-            ], "unyt_settlements": [{"id": "net:uhCkkp", "status": "pending", "tx_json": "{}", "network_id": "net"}] }),
+            ], "unyt_settlements": [{"id": "net:uhCkkp", "status": "pending", "tx_json": "{}", "network_id": "net",
+                "attempts": 0, "next_attempt_at": null,
+                "created_at": "2026-01-01 00:00:00", "updated_at": "2026-01-01 00:00:00"}] }),
             None,
         )
         .unwrap();

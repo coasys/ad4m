@@ -545,21 +545,12 @@ impl Ad4mDb {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 agent_did TEXT NOT NULL,
                 amount_hot TEXT NOT NULL,
-                proposal_action_hash TEXT UNIQUE,
+                proposal_action_hash TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 completed_at TEXT
             )",
         )?;
-        // Dedup before creating unique index to handle legacy duplicate rows
-        conn.execute_batch(
-            "DELETE FROM payment_requests WHERE id NOT IN (SELECT MIN(id) FROM payment_requests WHERE proposal_action_hash IS NOT NULL GROUP BY proposal_action_hash) AND proposal_action_hash IS NOT NULL",
-        )?;
-        // Add unique index for existing databases that already created the table without UNIQUE
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_requests_proposal_hash ON payment_requests(proposal_action_hash) WHERE proposal_action_hash IS NOT NULL",
-        )?;
-
         // Pending outgoing sends (proposals we created to send funds)
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS pending_sends (
@@ -2659,7 +2650,7 @@ impl Ad4mDb {
                     "id": row.get::<_, i64>(0)?,
                     "agent_did": row.get::<_, String>(1)?,
                     "amount_hot": row.get::<_, String>(2)?,
-                    "proposal_action_hash": row.get::<_, Option<String>>(3)?,
+                    "proposal_action_hash": row.get::<_, String>(3)?,
                     "status": row.get::<_, String>(4)?,
                     "created_at": row.get::<_, String>(5)?,
                     "completed_at": row.get::<_, Option<String>>(6)?
@@ -2774,7 +2765,12 @@ impl Ad4mDb {
         self.conn.execute("DELETE FROM payment_requests", [])?;
         log::debug!("Importing {} payment_requests", rows.len());
         for req in rows {
-            let status = req["status"].as_str().unwrap_or("pending");
+            let field = |name: &str| {
+                req[name].as_str().ok_or_else(|| {
+                    anyhow::anyhow!("payment_request without {} in import", name)
+                })
+            };
+            let status = field("status")?;
             if !matches!(status, "pending" | "completed" | "rejected") {
                 return Err(anyhow::anyhow!(
                     "payment_request has unknown status {:?} in import",
@@ -2782,23 +2778,15 @@ impl Ad4mDb {
                 ));
             }
             self.conn.execute(
-                // Exports from before agents were keyed by DID name the user by email;
-                // `users` was imported above, so it resolves to the agent. A row whose
-                // agent cannot be resolved has no user to credit and is not stored.
                 "INSERT INTO payment_requests (agent_did, amount_hot, proposal_action_hash, status, created_at, completed_at)
-                 SELECT did, ?2, ?3, ?4, ?5, ?6 FROM (
-                     SELECT ?1 AS did WHERE ?1 IS NOT NULL
-                     UNION ALL
-                     SELECT NULLIF(did, '') FROM users WHERE ?1 IS NULL AND username = ?7
-                 ) WHERE did IS NOT NULL",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
-                    req["agent_did"].as_str(),
-                    req["amount_hot"].as_str().unwrap_or("0"),
-                    req["proposal_action_hash"].as_str(),
+                    field("agent_did")?,
+                    field("amount_hot")?,
+                    field("proposal_action_hash")?,
                     status,
-                    req["created_at"].as_str().unwrap_or(""),
-                    req["completed_at"].as_str(),
-                    req["user_email"].as_str()
+                    field("created_at")?,
+                    req["completed_at"].as_str()
                 ],
             )?;
         }

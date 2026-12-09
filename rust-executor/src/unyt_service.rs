@@ -626,7 +626,7 @@ pub const MAINNET_JOINING_URL: &str = "https://1-0-0-joining.unyt.co/v1";
 
 /// The network the alliance DNA joins: its DNA modifiers and its network services. It comes
 /// from the joining service (the provision of a join, `GET /v1/join/{session}/provision`, or
-/// `GET /v1/info`), stored by [`set_joining_response`]. Until one is stored, the MainNet values
+/// `GET /v1/info`), stored with the provision by `runtime.unytJoin`. Until one is stored, the MainNet values
 /// the joining service published for v1.0.1 ([`JoiningConfig::mainnet`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoiningConfig {
@@ -813,38 +813,13 @@ async fn ensure_live_cell(dna_hash: &str) -> Result<(), AnyError> {
     }
 }
 
-/// The stored joining config, or MainNet when none is stored. It names the network of the
-/// NEXT install; the installed cell's network is [`installed_network_dna_hash`].
+/// The joining config of the stored provision, or MainNet when none is stored. It names
+/// the network of the NEXT install; the installed cell's network is
+/// [`installed_network_dna_hash`].
 pub fn joining_config() -> JoiningConfig {
-    if let Some(provision) = crate::unyt_join::stored_provision() {
-        return provision.config;
-    }
-    crate::db_backend::db_backend()
-        .get_setting("unyt_joining_config")
-        .ok()
-        .flatten()
-        .and_then(|json| serde_json::from_str(&json).ok())
+    crate::unyt_join::stored_provision()
+        .map(|provision| provision.config)
         .unwrap_or_else(JoiningConfig::mainnet)
-}
-
-/// Stores the network a joining-service response names ([`JoiningConfig::from_response`]),
-/// and the alliance role's membrane proof when it carries one. The next install uses both.
-pub fn set_joining_response(response: &JsonValue) -> Result<JoiningConfig, AnyError> {
-    let config = JoiningConfig::from_response(response)?;
-    crate::db_backend::db_backend()
-        .set_setting("unyt_joining_config", &serde_json::to_string(&config)?)?;
-    if let Some(proof) = response
-        .pointer(&format!("/roles/{UNYT_CELL_NAME}/membrane_proof"))
-        .and_then(JsonValue::as_str)
-    {
-        set_membrane_proof(proof)?;
-    }
-    set_install_error(None);
-    info!(
-        "Stored Unyt joining config: seed {}, bootstrap {}",
-        config.network_seed, config.bootstrap_url
-    );
-    Ok(config)
 }
 
 /// Fetch a challenge from the hc-auth `/now` endpoint, sign it with the unyt
@@ -940,8 +915,7 @@ async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError>
     Ok(auth_material)
 }
 
-/// One value: "<binding>\n<material>". The older keys `unyt_auth_material` (plain) and
-/// `unyt_auth_material_for` are ignored, so material from before counts as absent.
+/// One value: "<binding>\n<material>".
 const AUTH_MATERIAL_KEY: &str = "unyt_auth_bound";
 
 /// A settings value, with an empty string read as absent (there is no delete).
@@ -959,8 +933,7 @@ fn auth_binding(dna_hash: &str, auth_server_url: &str) -> String {
 }
 
 /// Auth material stored for the space of `dna_hash` and the current auth server.
-/// Material without a binding (stored before it existed), for another DNA hash or from
-/// another auth server counts as absent.
+/// Material for another DNA hash or from another auth server counts as absent.
 pub fn bound_auth_material(dna_hash: &str) -> Option<String> {
     let expected = auth_binding(dna_hash, &joining_config().auth_server_url);
     let stored = non_empty_setting(AUTH_MATERIAL_KEY)?;
@@ -2630,10 +2603,14 @@ mod tests {
             Ad4mDb::init_global_instance(":memory:").unwrap();
         }
         let db = crate::db_backend::db_backend();
-        // Old node: material from the old test-net auth server, old DNA hash.
-        db.set_setting("unyt_auth_material", "old-testnet-material")
-            .unwrap();
+        // Material bound to the old DNA hash.
         db.set_setting("unyt_dna_hash", "uhC0kOLDTESTNET").unwrap();
+        store_bound_auth_material(
+            "uhC0kOLDTESTNET",
+            &joining_config().auth_server_url,
+            "old-material",
+        )
+        .unwrap();
         // The replace-join path, as reinstall() runs it.
         forget_bootstrap_auth();
         db.set_setting("unyt_dna_hash", "uhC0kMAINNET").unwrap();
@@ -2651,18 +2628,17 @@ mod tests {
         assert_eq!(bound_auth_material("uhC0kOLDTESTNET"), None);
     }
 
-    /// Material stored without a binding (before this fix), or bound to another DNA
-    /// hash, does not count: an upgraded node renews it even without reinstall().
+    /// Material bound to another DNA hash does not count: the node renews it even
+    /// without reinstall().
     #[tokio::test]
-    async fn unbound_or_foreign_auth_material_is_renewed() {
+    async fn foreign_auth_material_is_renewed() {
         let _guard = AUTH_TEST_LOCK.lock().await;
         if Ad4mDb::global_instance().lock().unwrap().is_none() {
             Ad4mDb::init_global_instance(":memory:").unwrap();
         }
         let db = crate::db_backend::db_backend();
-        db.set_setting("unyt_auth_material", "old-testnet-material")
+        store_bound_auth_material("uhC0kOTHER", &joining_config().auth_server_url, "other")
             .unwrap();
-        db.set_setting(AUTH_MATERIAL_KEY, "").unwrap();
         db.set_setting("unyt_dna_hash", "uhC0kMAINNET").unwrap();
         assert_eq!(bound_auth_material("uhC0kMAINNET"), None);
 
@@ -2906,17 +2882,18 @@ mod tests {
         dna_hash.to_owned()
     }
 
-    /// Stores a joining config whose network seed is `seed`: the network of the NEXT
+    /// Stores a provision whose network seed is `seed`: the network of the NEXT
     /// install, which no test here installs.
     fn set_joining_seed(seed: &str) -> String {
-        let mut joining = JoiningConfig::mainnet();
-        joining.network_seed = seed.to_owned();
-        crate::db_backend::db_backend()
-            .set_setting(
-                "unyt_joining_config",
-                &serde_json::to_string(&joining).unwrap(),
-            )
-            .unwrap();
+        let mut config = JoiningConfig::mainnet();
+        config.network_seed = seed.to_owned();
+        crate::unyt_join::store_provision(&crate::unyt_join::StoredProvision {
+            config,
+            membrane_proof: "cHJvb2Y=".into(),
+            dna_hash: format!("uhC0kNext{seed}"),
+            agent_key: "uhCAkNext".into(),
+        })
+        .unwrap();
         seed.to_owned()
     }
 
