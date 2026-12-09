@@ -2191,7 +2191,7 @@ async fn mark_gated<R: ExecutorRpc>(
 /// [`ClientError::OnlyCopy`] unless the record lists another device valid at the head as holding
 /// the current master key ([`another_copy`]). A listing proves no live copy: a lost or wiped
 /// device counts while the record keeps a qualifying positive holder fact of it (a rename keeps
-/// the old fact; a landed write of a fact that it keeps none, a revoke or a rotation ends it). The record lists it as `holdsMaster: true` with the log's current
+/// the old fact; a landed write without that fact, a revoke or a rotation ends it). The record lists it as `holdsMaster: true` with the log's current
 /// master index, its own holder fact says the same, and the log lets it keep the master key
 /// ([`may_keep_master`]; the record's device kind grants nothing, any linked device can write
 /// the record). The check runs on the
