@@ -539,7 +539,7 @@ impl Ad4mDb {
             )",
         )?;
 
-        // Payment requests table for tracking mHOT payment proposals
+        // Payment requests table for tracking HoloFuel (HF) payment proposals
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS payment_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -581,7 +581,7 @@ impl Ad4mDb {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_sends_proposal_hash ON pending_sends(proposal_action_hash)",
         )?;
 
-        // Unyt settlements (db/unyt_settlements.rs): every mHOT payment this executor
+        // Unyt settlements (db/unyt_settlements.rs): every HoloFuel (HF) payment this executor
         // settles, pending until credited — the durable queue and dedup guard for the
         // one-shot Accept/Receipt signals.
         unyt_settlements::create_table(&conn)?;
@@ -2710,6 +2710,19 @@ impl Ad4mDb {
         data: &serde_json::Map<String, serde_json::Value>,
         result: &mut ImportResult,
     ) -> Ad4mDbResult<()> {
+        // A missing ledger is not an empty one. An export from before the table existed
+        // carries balances and no dedup rows: replacing the ledger with nothing would let a
+        // redelivered signal credit a payment the restored balance already contains. Only
+        // an explicit array replaces payment history, and an empty one is an empty ledger.
+        let settlements = data
+            .get("unyt_settlements")
+            .filter(|rows| rows.is_array())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Import without an unyt_settlements ledger: the balances and the \
+                     settlement records must come from the same snapshot"
+                )
+            })?;
         if let Some(users) = data.get("users") {
             let users = serde_json::from_value::<Vec<serde_json::Value>>(users.clone())
                 .map_err(|e| anyhow::anyhow!("Failed to parse users: {}", e))?;
@@ -2756,7 +2769,7 @@ impl Ad4mDb {
                 result.users.imported += 1;
             }
         }
-        self.replace_unyt_settlements(data.get("unyt_settlements"))?;
+        self.replace_unyt_settlements(settlements)?;
         self.replace_payment_requests(data.get("payment_requests"))?;
         Ok(())
     }
@@ -2821,13 +2834,13 @@ impl Ad4mDb {
         // billing restore leaves the whole database untouched): the users' balances, the `unyt_settlements` dedup
         // ledger and the tracked `payment_requests` come from the same snapshot, in one
         // transaction. A snapshot that carries any of them replaces all three: the
-        // existing settlement and request rows are deleted and the snapshot's rows (none
-        // for an export without the table) are inserted. Mixing a restored balance with
-        // the target's own rows loses or doubles credits: a local `settled` row or a local
-        // `completed` request over an older balance blocks the missing credit, and a local
-        // `pending` row under a balance that already includes the payment credits it
-        // twice. Any failure in this block (a user row that cannot be parsed or stored, a
-        // bad settlement or request row) fails the import and rolls all three back.
+        // existing settlement and request rows are deleted and the snapshot's rows are
+        // inserted. Mixing a restored balance with the target's own rows loses or doubles
+        // credits: a local `settled` row or a local `completed` request over an older
+        // balance blocks the missing credit, and a local `pending` row under a balance
+        // that already includes the payment credits it twice. Any failure in this block (a
+        // snapshot without a settlement ledger, a user row that cannot be parsed or stored,
+        // a bad settlement or request row) fails the import and rolls all three back.
         let restores_billing = data.contains_key("users")
             || data.contains_key("unyt_settlements")
             || data.contains_key("payment_requests");
@@ -4161,7 +4174,7 @@ impl Ad4mDb {
         Ok(requests)
     }
 
-    /// The account whose mHOT wallet is `address`: its email and its agent's DID.
+    /// The account whose HoloFuel wallet is `address`: its email and its agent's DID.
     pub fn get_user_by_hot_wallet_address(
         &self,
         address: &str,
@@ -5354,6 +5367,7 @@ mod tests {
         };
         let data = serde_json::json!({
             "users": [{ "username": "alice@test", "did": "did:key:alice", "password_hash": "x" }],
+            "unyt_settlements": [],
             "notifications": [
                 notification("current", serde_json::json!({ "owner_did": "did:key:bob" })),
                 notification("alice", serde_json::json!({ "user_email": "alice@test" })),

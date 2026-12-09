@@ -404,7 +404,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   and the paths through them — `check_signed_own`, the store's `own` write), so local links
   count offline, and a link already counted. Every write of a link that arrives already
   signed is judged as a peer's is — `addLinkExpression`, `import_perspective`, the
-  rusqlite migration and the boot rebuild, a link language's diff, a re-check — whichever
+  rusqlite migration, a link language's diff, a re-check — whichever
   key signed it: the same key, copied and revoked, may have signed it elsewhere. The bulk
   import (`runtime.importData`) reads its file's signers before the load, under no lock
   (`import_file_signers`: each `(did:key, anchor)` whose signature holds;
@@ -688,9 +688,9 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   wallet (`coasys:private-record`) before the put; a signed envelope (a master-signed write)
   passes unchanged. The answer (`RecordStored`) is the store's `{version, receipt}` with the
   stored envelope's `sig`, so the writer can check the receipt for what the store holds.
-- **`identity.signHolderFact`** `{masterIndex?, n}` (custody channel, `custody::admit`) signs the
+- **`identity.signHolderFact`** `{masterIndex?, vault?, n}` (custody channel, `custody::admit`) signs the
   main agent's holder fact in the wallet (`coasys:holder-fact`): which master key this device
-  keeps, or none without the index, and the fact's counter `n`. The caller picks `n`, above
+  keeps and in which vault (both or neither, else 400), or none, and the fact's counter `n`. The caller picks `n`, above
   every fact of this device it has seen; the executor keeps no counter and signs it as given.
   The executor holds no master key: a fact that names one counts only once the app adds that
   master's `masterSig` (`HolderFact::prove`).

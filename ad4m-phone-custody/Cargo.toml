@@ -1,0 +1,84 @@
+# The phone's device keys: an Ed25519 signing key and an X25519 encryption key, made on the phone,
+# kept only as seeds sealed by a key the platform holds (on Android, a non-exportable Keystore
+# AES-GCM key), and used here and nowhere else. The phone app's `DeviceKey` plugin is the only
+# caller, through uniffi; what crosses into JavaScript is public keys and signatures.
+#
+# Nothing on the desktop links it. It does not depend on `ad4m-custody`, which keeps master keys on a computer. The phone
+# keeps a master key too, behind a second, biometric-gated Keystore key, and runs
+# `ad4m-identity-client`'s flows against the identity store directly through `ViaStore` (the phone
+# has no executor of its own): see `AGENTS.md`. With no
+# computer at all, it makes an identity from new words, restores one from its 12 words and replaces
+# the master key with them (`src/steps.rs`, over the steps `ad4m-identity-steps` shares with the
+# desktop). It sends no proof of work: the store requires none, and when it gets a brake the proof
+# goes into ad4m's `ViaStore` and the executor together.
+[package]
+name = "ad4m-phone-custody"
+version = "0.1.0"
+edition = "2021"
+description = "The phone's sealed device keys, exported to the phone app through uniffi"
+publish = false
+
+[lib]
+name = "ad4m_phone_custody"
+# cdylib: the `.so` the Android app loads through JNA. staticlib: what an iOS XCFramework would
+# wrap. lib: the tests.
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+default = []
+# `uniffi-bindgen`, run on the build host to write the Kotlin bindings.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+required-features = ["bindgen"]
+
+[dependencies]
+uniffi = "0.32"
+# The flows (take the master key, ask for it, answer a request, link a scanned device, revoke,
+# the private record), run over the store by `ViaStore` (feature `store`), the ports of which this
+# crate supplies (`ports.rs`).
+ad4m-identity-client = { path = "../ad4m-identity-client", features = ["store"] }
+# The claim on an offer (`link::make_claim`, `OfferString`, `match_code`), `signing_bytes`, the
+# device string and the record's types; `words`: the 12 words a make shows and a restore or a
+# rotation reads.
+ad4m-identity-core = { path = "../ad4m-identity-core", features = ["build", "words"] }
+# Make, restore and rotate-with-words, the steps the desktop's custody service (`ad4m-custody`)
+# runs too, so the phone says and decides what the desktop does.
+ad4m-identity-steps = { path = "../ad4m-identity-steps" }
+# `encode_proof_value` (a signature as `z` + base58btc) and the Ed25519 multikey.
+ad4m-hash-chain = { path = "../ad4m-hash-chain" }
+# The request box's types (`DeviceRequest`, `DeviceRequestBody`).
+ad4m-ldk = { path = "../ad4m-ldk/rust" }
+# `HttpClient` is an `async_trait(?Send)`; the flows are driven on the calling thread by
+# `futures-executor`'s `block_on` (a current-thread executor, no tokio runtime on the phone).
+async-trait = "0.1"
+futures-executor = "0.3"
+ed25519-dalek = { version = "2.2", features = ["zeroize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+bs58 = "0.5"
+zeroize = "1.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+thiserror = "2"
+# What the identity steps (`steps.rs`) did and why a step stopped, never a word or a key. The
+# facade only: the app installs no logger, so nothing is written unless one is.
+log = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+# `flock(2)` for the vault's folder lock: `std::fs::File::lock` has no implementation for
+# `target_os = "android"` in the pinned toolchain.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+# The tests run the flows against a real identity store, its router in process (as
+# `ad4m-identity-client/tests/store.rs` does), with a holder whose master key is in a `MemoryVault`.
+ad4m-identity-client = { path = "../ad4m-identity-client", features = ["store", "test-vault"] }
+ad4m-identity-core = { path = "../ad4m-identity-core", features = ["build", "words"] }
+identity-store = { path = "../identity-store" }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }

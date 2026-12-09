@@ -6,6 +6,9 @@ members = [
     "ad4m-identity-core",
     "ad4m-identity-client",
     "identity-store",
+    "ad4m-identity-steps",
+    "ad4m-custody",
+    "ad4m-phone-custody",
     "cli",
     "rust-client",
     "rust-executor",
@@ -98,3 +101,13 @@ sqlx-sqlite = { git = "https://github.com/coasys/sqlx.git", branch = "sqlite-lib
 # Without this, the test binary is too large for the linker on Apple Silicon.
 [profile.test]
 opt-level = 1
+
+# The phone's `libad4m_phone_custody.so` ships inside the APK twice (arm64 and x86_64): small and
+# stripped. Build it with `--profile phone-release`; the other release builds are unchanged.
+[profile.phone-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"
