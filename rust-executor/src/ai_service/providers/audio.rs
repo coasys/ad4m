@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use url::Url;
 
-use super::http::{credentialed_http, is_transport_safe, read_capped, versioned_endpoint};
+use super::http::{credentialed_client, is_transport_safe, read_capped, versioned_endpoint};
 use super::http::{UpstreamStatus, CLEARTEXT_KEY_REFUSAL, MAX_BODY_BYTES};
 use crate::ai_service::endpoints::{request_slot, request_timeout};
 use crate::types::{AiCapability, Endpoint, ModelApiType};
@@ -88,7 +88,7 @@ pub fn require_transcription(endpoint: &Endpoint) -> Result<()> {
 }
 
 pub struct OpenAiTranscribe {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     api_key: String,
     /// Fully resolved, e.g. `http://127.0.0.1:8000/v1/audio/transcriptions`.
     endpoint: String,
@@ -122,9 +122,7 @@ impl OpenAiTranscribe {
     ) -> Self {
         Self {
             // `expect`: the default client follows redirects, and would take the key along.
-            http: credentialed_http(timeout)
-                .build()
-                .expect("the HTTP client builds"),
+            http: credentialed_client(timeout),
             api_key: api_key.to_string(),
             endpoint: versioned_endpoint(base_url, "audio/transcriptions"),
             streaming: AtomicU8::new(streaming::UNKNOWN),
@@ -247,7 +245,9 @@ impl OpenAiTranscribe {
             |form, (name, value)| form.text(name, value),
         );
 
-        let mut request = self.http.post(&self.endpoint).multipart(form);
+        let mut request = super::http::usable(&self.http)?
+            .post(&self.endpoint)
+            .multipart(form);
         // A local server takes no key, and some refuse an empty `Bearer `.
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);

@@ -57,6 +57,20 @@ pub fn credentialed_http(timeout: Duration) -> reqwest::ClientBuilder {
     builder
 }
 
+/// The credentialed client, or why none can be built. On wasm32 this is the install failure
+/// of the redirect guard. Providers keep the `Result` and surface it from each call
+/// ([`usable`]), so a failed install is an error the caller sees and never a panic.
+pub fn credentialed_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    credentialed_http(timeout)
+        .build()
+        .map_err(|e| format!("credentialed HTTP client unavailable: {e}"))
+}
+
+/// The client behind a [`credentialed_client`] result, as an error the caller can return.
+pub fn usable(client: &Result<reqwest::Client, String>) -> anyhow::Result<&reqwest::Client> {
+    client.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// wasm32's redirect refusal for credentialed requests.
 ///
 /// reqwest's fetch backend builds a `Request` with fetch's default `redirect: 'follow'`

@@ -35,7 +35,7 @@ use super::model_selector::Resolved;
 use crate::ai_service::endpoints::{after_failed_request, request_slot, request_timeout};
 use crate::ai_service::estimate_token_count;
 use crate::ai_service::providers::http::{
-    credentialed_http, is_transport_safe, read_json, versioned_endpoint, UpstreamStatus,
+    credentialed_client, is_transport_safe, read_json, versioned_endpoint, UpstreamStatus,
     UpstreamUnreachable, CLEARTEXT_KEY_REFUSAL,
 };
 use crate::billing::{affordable_ai_units, check_compute_credits};
@@ -51,9 +51,7 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(3600);
 lazy_static! {
     /// One connection pool for every forwarded request. Follows no redirects
     /// (`credentialed_http`): a key goes only to the endpoint it was set for.
-    static ref HTTP: reqwest::Client = credentialed_http(CLIENT_TIMEOUT)
-        .build()
-        .expect("the HTTP client builds");
+    static ref HTTP: Result<reqwest::Client, String> = credentialed_client(CLIENT_TIMEOUT);
 }
 
 /// An upstream route `/v1` forwards to.
@@ -231,7 +229,12 @@ async fn send(
         .await
         .map_err(|_| timed_out("while queued for a slot"))?;
 
-    let mut request = HTTP.post(&url).json(body);
+    // A failed redirect-guard install is an error answer, never a panic.
+    let http = HTTP.as_ref().map_err(|reason| {
+        log::error!("AI endpoint {:?}: {reason}", endpoint.name);
+        OpenAIError::internal(reason)
+    })?;
+    let mut request = http.post(&url).json(body);
     if !stream {
         request = request.timeout(deadline.saturating_duration_since(Instant::now()));
     }
