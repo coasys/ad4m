@@ -460,7 +460,10 @@ async fn do_install(
         restore_from_dht: false,
     };
 
-    match hc.install_app(payload).await {
+    bump_replacement_generation();
+    let installed = hc.install_app(payload).await;
+    bump_replacement_generation();
+    match installed {
         Ok(app_info) => {
             info!(
                 "Unyt alliance DNA installed successfully: {:?}",
@@ -508,6 +511,7 @@ pub async fn reinstall() -> Result<(), AnyError> {
 
     // Uninstall existing
     info!("Uninstalling old Unyt alliance DNA...");
+    bump_replacement_generation();
     if let Err(e) = hc.remove_app(UNYT_APP_ID.to_string()).await {
         warn!("Failed to uninstall old Unyt DNA (may not exist): {}", e);
     }
@@ -756,6 +760,47 @@ async fn live_alliance_dna_hash() -> Option<String> {
         .unwrap()
         .clone()
         .or_else(installed_network_dna_hash)
+}
+
+/// Counts every install or replacement of the alliance cell (in memory). A before/after
+/// comparison of the DNA hash cannot see an A→B→A replacement spanning a role-addressed
+/// call; a changed generation can.
+static REPLACEMENT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn replacement_generation() -> u64 {
+    REPLACEMENT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn bump_replacement_generation() {
+    REPLACEMENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A role-addressed call spanned a cell replacement (the hash or the generation moved);
+/// its answer is discarded. This is not a failed attempt.
+#[derive(Debug)]
+struct CellSwitched(String);
+
+impl std::fmt::Display for CellSwitched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for CellSwitched {}
+
+/// Like [`ensure_live_cell`], and the replacement generation must still be `generation`
+/// (read before the hash was first checked). Fails with [`CellSwitched`] on any change.
+async fn ensure_live_cell_unchanged(dna_hash: &str, generation: u64) -> Result<(), AnyError> {
+    if let Err(e) = ensure_live_cell(dna_hash).await {
+        return Err(CellSwitched(e.to_string()).into());
+    }
+    if replacement_generation() != generation {
+        return Err(CellSwitched(format!(
+            "the alliance cell of network {dna_hash} was replaced during the call"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Fails unless the conductor's alliance cell is the one with `dna_hash`. A settlement of
@@ -1340,9 +1385,12 @@ async fn resolve_hf_unit_index_for(dna_hash: &str) -> Result<String, AnyError> {
     // The zome call goes to the app's alliance role, not to a cell id: check that the role
     // is this network's cell before and after the call, so an answer of a replacement cell
     // is never cached or used under this network.
-    ensure_live_cell(dna_hash).await?;
+    // The generation is read before the cell is checked, and both must be unchanged after
+    // the call: an A→B→A replacement keeps the hash but not the generation.
+    let generation = replacement_generation();
+    ensure_live_cell_unchanged(dna_hash, generation).await?;
     let units = call_zome("get_global_units_details", None).await?;
-    ensure_live_cell(dna_hash).await?;
+    ensure_live_cell_unchanged(dna_hash, generation).await?;
     let index = hf_unit_index(&units).ok_or_else(|| HfUnitNotFound(units.clone()))?;
     if let Err(e) = crate::db_backend::db_backend().set_setting(&key, &index) {
         warn!("Failed to store the HF unit index: {}", e);
@@ -1777,6 +1825,9 @@ enum IncomingPaymentOutcome {
     Retry,
     /// The transaction cannot pay a local user; do not retry it indefinitely.
     Ignored,
+    /// The alliance cell was replaced around a lookup: the row stays pending and no
+    /// attempt is counted, like the initial cell gate.
+    Switched,
 }
 
 /// Which path drives one settlement attempt. A signal's own failed attempt leaves the row
@@ -1943,6 +1994,8 @@ async fn process_incoming_payment(
             warn!("Unyt signal: could not resolve the HF unit index: {}", e);
             return if e.is::<HfUnitNotFound>() {
                 IncomingPaymentOutcome::Ignored
+            } else if e.is::<CellSwitched>() {
+                IncomingPaymentOutcome::Switched
             } else {
                 IncomingPaymentOutcome::Retry
             };
@@ -2089,6 +2142,9 @@ async fn process_settlement(id: &str, tx: &JsonValue, driver: SettlementDriver) 
                 }
             }
         }
+        IncomingPaymentOutcome::Switched => {
+            // Left pending, no attempt counted (as at the initial gate).
+        }
         IncomingPaymentOutcome::Ignored => {
             if let Err(e) = crate::db_backend::db_backend().ignore_unyt_settlement(id) {
                 warn!("Failed to ignore Unyt settlement {}: {}", id, e);
@@ -2183,12 +2239,13 @@ pub async fn check_pending_payments() {
         if let Some(ref action_hash) = request.proposal_action_hash {
             // The status is the answer of the cell running now; it settles under that
             // cell's network only if no replacement happened around the call.
+            let generation = replacement_generation();
             let Some(network_id) = live_alliance_dna_hash().await else {
                 warn!("Cannot check payment requests: the alliance cell is not available");
                 return;
             };
             let status = get_status(action_hash).await;
-            if let Err(e) = ensure_live_cell(&network_id).await {
+            if let Err(e) = ensure_live_cell_unchanged(&network_id, generation).await {
                 warn!("Payment request {}: {}; checking it on the next poll", action_hash, e);
                 continue;
             }
@@ -3582,8 +3639,13 @@ mod tests {
     struct LiveCell;
     impl LiveCell {
         fn set(dna_hash: &str) -> Self {
-            *LIVE_DNA_HASH_OVERRIDE.lock().unwrap() = Some(dna_hash.to_owned());
+            Self::switch(dna_hash);
             LiveCell
+        }
+        /// An authorized replacement: the live cell becomes `dna_hash`.
+        fn switch(dna_hash: &str) {
+            *LIVE_DNA_HASH_OVERRIDE.lock().unwrap() = Some(dna_hash.to_owned());
+            bump_replacement_generation();
         }
     }
     impl Drop for LiveCell {
@@ -3646,6 +3708,114 @@ mod tests {
         assert_eq!(new_row.status, "settled");
         assert_eq!(credits_after_new, 1.5, "credited under another network's unit index");
         assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    /// Lal's ABA P2 on #2075: an authorized A→B→A replacement spans the role-addressed HF
+    /// lookup. The hash is A before and after, yet B answered: nothing is cached or
+    /// credited, the row stays pending and no attempt is counted.
+    #[tokio::test]
+    async fn an_a_b_a_replacement_during_the_hf_lookup_caches_and_credits_nothing() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, _did, wallet) = unyt_user(&tag);
+        let cell_a = set_installed_network(&format!("uhC0kAbaA{tag}"));
+        let cell_b = format!("uhC0kAbaB{tag}");
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let live = LiveCell::set(&cell_a);
+
+        // B's units: HF is index 9. The swap A→B→A happens while the call is in flight.
+        let b_units = json!([{ "index": 9, "unit_symbol": "HF" }]);
+        let swapped_to = cell_b.clone();
+        let back_to = cell_a.clone();
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                let HolochainServiceRequest::CallZomeFunction {
+                    fn_name, response, ..
+                } = envelope.request
+                else {
+                    panic!("unexpected request {}", envelope.request.name());
+                };
+                assert_eq!(fn_name, "get_global_units_details");
+                LiveCell::switch(&swapped_to);
+                LiveCell::switch(&back_to);
+                let _ = response.send(HolochainServiceResponse::CallZomeFunction(Ok(
+                    ZomeCallResponse::Ok(ExternIO::encode(&b_units).unwrap()),
+                )));
+            }
+        });
+
+        let tx = json!({ "id": format!("aba-tx-{tag}"), "proposal": format!("aba-{tag}"),
+            "tx_type": "Accept", "amount": { "9": "4", "2": "40" }, "counterparty": [wallet] });
+        let id = namespaced_settlement_id(&cell_a, &format!("aba-{tag}"));
+        let db = crate::db_backend::db_backend();
+        db.record_unyt_settlement(&id, &cell_a, &tx.to_string()).unwrap();
+        process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
+        let row = db.get_unyt_settlement(&id).unwrap().unwrap();
+        let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
+        let credits = db.get_user_credits(&email).unwrap();
+        drop(live);
+        restore_conductor(running, was_installed).await;
+
+        assert_eq!(cached, None, "B's HF index was cached under A");
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.attempts, 0, "a switch must not count as an attempt");
+        assert_eq!(credits, 0.0);
+    }
+
+    /// The same ABA replacement around a tracked request's `get_status`: its Completed
+    /// answer (B's) is discarded, the request stays pending and nothing is credited.
+    #[tokio::test]
+    async fn an_a_b_a_replacement_during_tracked_status_sampling_credits_nothing() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, did, _wallet) = unyt_user(&tag);
+        let cell_a = set_installed_network(&format!("uhC0kAbaStA{tag}"));
+        let cell_b = format!("uhC0kAbaStB{tag}");
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let live = LiveCell::set(&cell_a);
+
+        let completed = json!({ "status": "Completed" });
+        let (to_b, back_a) = (cell_b.clone(), cell_a.clone());
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                let HolochainServiceRequest::CallZomeFunction {
+                    fn_name, response, ..
+                } = envelope.request
+                else {
+                    panic!("unexpected request {}", envelope.request.name());
+                };
+                assert_eq!(fn_name, "get_status");
+                LiveCell::switch(&to_b);
+                LiveCell::switch(&back_a);
+                let _ = response.send(HolochainServiceResponse::CallZomeFunction(Ok(
+                    ZomeCallResponse::Ok(ExternIO::encode(&completed).unwrap()),
+                )));
+            }
+        });
+
+        let request_hash = "uhCkkdwAAuHr_AKFTzF2vjvVzlkWTOxdAhqZ00jcBe9GZQs77BSjQ";
+        let db = crate::db_backend::db_backend();
+        Ad4mDb::with_global_instance(|d| d.create_payment_request(&did, "2.5", request_hash).unwrap());
+        check_pending_payments().await;
+        let pending = db.get_pending_payment_requests().unwrap();
+        let credits = db.get_user_credits(&email).unwrap();
+        drop(live);
+        restore_conductor(running, was_installed).await;
+
+        assert_eq!(pending.len(), 1, "the request was completed from B's answer");
+        assert_eq!(credits, 0.0);
     }
 
     /// A signal keeps the cell it came from across a delayed dispatch: the cell is swapped
