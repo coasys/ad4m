@@ -9,8 +9,10 @@
 //! A row holds the link as the store kept it ([`SparqlStore::kept_link`]): the proof the
 //! store accepted (a resubmission with another proof does not replace a kept one), the signed
 //! target bytes, the status, the proof's anchor, whether the write that stored that proof
-//! signed it (`own`, never downgraded by a later write of the same proof), and the verdict
-//! the store last kept for it, versioned with the judge that wrote it
+//! signed it (`own`, never downgraded by a later write of the same proof), when the store
+//! first received the proof (`received_at`: the time a revoke's `since` is judged against;
+//! a legacy row without it restores as "time unknown", never as the restart's clock — see
+//! [`crate::perspectives::sparql_store::RowReceipt`]), and the verdict the store last kept for it, versioned with the judge that wrote it
 //! ([`crate::identity::verdict::VERIFIER_VERSION`]). A row is keyed on the target as the
 //! store normalises it, so a removal by any spelling of the target finds it. The rebuild
 //! trusts the persisted verdict — it is the store's own judgement of that proof — so
@@ -95,6 +97,7 @@ fn row(
         verdict: store
             .kept_verdict(&kept)?
             .map(|v| crate::identity::verdict::LinkVerdict::versioned(&v)),
+        received_at: store.received_at(&kept)?,
         link: kept,
     }))
 }
@@ -220,7 +223,13 @@ pub fn restore(
         if verdict.is_none() {
             rejudged.push((row.link.clone(), row.own));
         }
-        reloads.push((row.link, row.own, verdict));
+        // The receipt the row kept goes back with it; a legacy row's is unknown, never the
+        // restart's clock (a revoke's `since` would then flag what was received long before).
+        let receipt = match row.received_at {
+            Some(at) => crate::perspectives::sparql_store::RowReceipt::At(at),
+            None => crate::perspectives::sparql_store::RowReceipt::Unknown,
+        };
+        reloads.push((row.link, row.own, verdict, receipt));
     }
     let phase = progress_label.map(|label| format!("perspective {label}"));
     if let Some(phase) = &phase {
