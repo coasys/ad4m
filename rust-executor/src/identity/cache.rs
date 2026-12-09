@@ -150,12 +150,26 @@ pub struct KeyMap {
 pub struct PendingHold {
     map: Option<Arc<KeyMap>>,
     keys: Vec<String>,
+    /// The people (DIDs) whose due refresh from the configured store failed in the prepare
+    /// that made this hold: their links were judged on the cached log.
+    refresh_failed: Vec<String>,
 }
 
 impl PendingHold {
     /// A hold of no key.
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// Records that the due refresh of `person`'s log failed.
+    pub(crate) fn note_refresh_failed(&mut self, person: String) {
+        self.refresh_failed.push(person);
+    }
+
+    /// The people whose due refresh failed: a sweep that must see their current logs is
+    /// not done ([`crate::perspectives::Recheck::Logged`] runs again).
+    pub fn refresh_failures(&self) -> &[String] {
+        &self.refresh_failed
     }
 }
 
@@ -402,6 +416,7 @@ impl KeyMap {
         PendingHold {
             map: Some(self.clone()),
             keys,
+            refresh_failed: Vec::new(),
         }
     }
 

@@ -1237,7 +1237,7 @@ impl Resolver {
         let map = self.cache.key_map();
         // Held from the start: the batch's own record of what it asked about, which the
         // bounded, aging pending marks below cannot take back before its links are judged.
-        let hold = map.hold(
+        let mut hold = map.hold(
             signers
                 .iter()
                 .filter_map(|(did, _)| multikey_of(did))
@@ -1294,6 +1294,9 @@ impl Resolver {
                 {
                     log::info!("identity: refresh of {} failed ({e})", did_of(&scid));
                     self.cache.note_refreshed(&scid, now);
+                    // Its links are judged on the cached log; a sweep that must see the
+                    // current one (`Recheck::Logged`) answers failure and runs again.
+                    hold.note_refresh_failed(did_of(&scid));
                 }
                 if let Err(e) = self.cache.trusted(&scid).await {
                     log::warn!("identity: the cached log of {scid} is unreadable: {e}");
