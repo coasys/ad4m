@@ -347,6 +347,7 @@ const cases = [
       await context.close();
     }
   }],
+
   ['early peek answers before boot; restore reads the store under the storage lock', async () => {
     const context = await diskContext();
     try {
@@ -379,6 +380,7 @@ const cases = [
       await context.close();
     }
   }],
+
   ['two tabs: follower writes through leader, takes over on close', async () => {
     const context = await diskContext();
     try {
@@ -426,6 +428,7 @@ const cases = [
       await context.close();
     }
   }],
+
   ['storage lock is never stolen: a boot that cannot get it fails, it does not run beside the holder', async () => {
     const context = await diskContext();
     try {
@@ -446,6 +449,7 @@ const cases = [
       await context.close();
     }
   }],
+
   ['held OPFS: the boot waits for the handles, then fails loudly; never a memory database', async () => {
     const context = await diskContext();
     try {
@@ -478,6 +482,7 @@ const cases = [
       await context.close();
     }
   }],
+
   ['blocked leader: a frozen tab is flagged, stolen and demoted; usable <10 s, data intact', async () => {
     const context = await diskContext();
     try {
@@ -546,6 +551,7 @@ const cases = [
       await context.close();
     }
   }],
+
   ['second browser context: its own executor', async () => {
     const ctxA = await browser.newContext();
     const ctxB = await browser.newContext();
@@ -571,6 +577,7 @@ const cases = [
       await ctxB.close();
     }
   }],
+
   ['two executor names on one origin: two databases; one name: one', async () => {
     // P2-2: the executor's name derives its Web Lock, IndexedDB and OPFS pool. Before, every
     // name shared the fixed pool ad4m-executor-db, so the second executor fell back to memory.
@@ -608,6 +615,7 @@ const cases = [
       await context.close();
     }
   }],
+
   ['neighbourhood: two contexts sync through a local link-server', async () => {
     if (!existsSync(path.join(root, 'link-server/dist/index.js'))) {
       throw new Skip('link-server/dist missing (cd link-server && npm ci && npm run build)');
@@ -682,6 +690,7 @@ const cases = [
       await linkServer.close();
     }
   }],
+
   ['call: a mesh session between two contexts, media forced over a TURN relay', async () => {
     // The Nico↔Josh diagnosis end-to-end: two web executors join one call over
     // telepresence signalling (the link-server), and `iceTransportPolicy:
@@ -796,6 +805,7 @@ const cases = [
       try { turn?.stop(); } catch { /* never started */ }
     }
   }],
+
   ['connect: run ADAM in this browser, reload, unlock, same DID', async () => {
     if (!existsSync(path.join(out, 'connect.js'))) {
       throw new Skip("connect/ deps missing (pnpm install at the root): Connect's page was not built");
@@ -899,6 +909,7 @@ const cases = [
       await context.close();
     }
   }],
+
   ['connect: a warm reload boots from the asset cache — the cold/warm timeline', async () => {
     if (!existsSync(path.join(out, 'connect-pinned.js'))) throw new Skip("connect/ deps missing: Connect's page was not built");
     const tgz = await readFile(path.join(out, 'executor.tgz'));
@@ -970,6 +981,7 @@ const cases = [
       await context.close();
     }
   }],
+
   // The AI surface end to end in a real browser: the page registers an OpenAI-compatible
   // endpoint + models over `ai.add*` RPCs, an `ai.prompt` runs chat/completions, and a
   // transcription stream's utterance feed (`ai.transcriptionFeed` worker op — the web
