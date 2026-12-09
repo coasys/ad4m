@@ -1168,6 +1168,9 @@ jobs:
             # The web executor's own tests (link verdicts, JWT, probes) through boot and dispatch.
             CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
               cargo test -p web-executor-link-test --target wasm32-unknown-unknown
+            # The identity core's wasm exports and the new device's link steps (the shared vectors).
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
+              cargo test -p ad4m-identity-core --target wasm32-unknown-unknown --features wasm,build
           no_output_timeout: 30m
       - run:
           # ad4m-literal (moved out of ad4m-client, which re-exports it): its tests, and the
@@ -1542,7 +1545,8 @@ jobs:
           destination: test-logs
 
   # Identity end to end: a real identity-store and three executors (create, link,
-  # first-link refusal, revoke, a store restored behind the cache, cache after restart).
+  # first-link refusal, revoke, a store restored behind the cache, cache after restart),
+  # then the web login suite (a browser key held in JS, a fake app registry, the code and PKCE).
   # No Holochain. The suite builds identity-store and the holder example with cargo.
   integration-tests-identity:
     machine: true

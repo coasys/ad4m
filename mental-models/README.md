@@ -47,7 +47,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
 
 - [rust-executor/](../rust-executor/): the executor: agents, sessions, the language runtime, perspectives, executor services, the RPC and MCP servers. Start with its [AGENTS.md](../rust-executor/AGENTS.md).
 - [core/](../core/): the TypeScript SDK `@coasys/ad4m`: `Ad4mClient`, `PerspectiveProxy`, model classes, generated RPC contracts; [ad4m-hooks/](../ad4m-hooks/) holds its React and Vue hooks.
-- [connect/](../connect/): `@coasys/ad4m-connect`, which finds an executor and gets an app its token.
+- [connect-lib/](../connect-lib/): `@coasys/connect`, the app's side of Coasys Connect on the web.
 - [cli/](../cli/): the `ad4m` client and the `ad4m-executor` binary; [rust-client/](../rust-client/) is the Rust client they use; [ad4m-literal/](../ad4m-literal/) is the shared `Literal` type for `literal:` URLs.
 - [bootstrap-languages/](../bootstrap-languages/): the languages that ship with ADAM (language, agent, neighbourhood, link and file languages); [ad4m-ldk/](../ad4m-ldk/) is the kit to write new ones.
 - [link-server/](../link-server/): the self-hosted server behind the server link language.
@@ -106,7 +106,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [Events](agents/interfaces/events.md)
       - [MCP server](agents/interfaces/mcp-server.md)
       - [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
-        - [ad4m-connect](agents/interfaces/typescript-sdk/ad4m-connect.md)
+        - [Connect](agents/interfaces/typescript-sdk/connect.md)
         - [Model classes](agents/interfaces/typescript-sdk/model-classes.md)
         - [Client data mirror](agents/interfaces/typescript-sdk/client-mirror.md)
       - [Rust client and CLI](agents/interfaces/rust-client-and-cli.md)

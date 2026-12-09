@@ -52,6 +52,5 @@ With `auto_permit_cap_requests`, `agent.requestCapability` permits a request for
 - [rust-executor/src/api/agent_ws.rs](../../../rust-executor/src/api/agent_ws.rs): `agent.requestCapability`, `agent.permitCapability`, `agent.generateJwt`, `agent.getApps`, `agent.revokeToken`, `agent.removeApp`.
 - [rust-executor/src/api/users_ws.rs](../../../rust-executor/src/api/users_ws.rs): `user.logout`, `user.revokeAllSessions`.
 - [rust-executor/src/mcp/tools/auth.rs](../../../rust-executor/src/mcp/tools/auth.rs): the same flow as MCP tools (`request_capability`, `generate_jwt`).
-- [connect/src/core.ts](../../../connect/src/core.ts): `requestCapability`, `verifyLocalAd4mCode`.
 
 </details>

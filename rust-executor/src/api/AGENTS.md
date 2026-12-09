@@ -213,7 +213,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-274 methods: Cap 92, CapAnyPointer 3, Executor 43, Open 12, Operator 50, Owns 64, UserLoginOrOperator 1, UserOrOperator 9. Local only (the operator on this machine): 15.
+275 methods: Cap 93, CapAnyPointer 3, Executor 43, Open 12, Operator 50, Owns 64, UserLoginOrOperator 1, UserOrOperator 9. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -484,6 +484,7 @@ the guard checked:
 | `user.loginWithKey` | `Cap(agent:AUTHENTICATE)` |
 | `user.logout` | `Open` |
 | `user.multiUserEnabled` | `Cap(runtime.user_management[enabled]:READ)` |
+| `user.redeemCode` | `Cap(agent:AUTHENTICATE)` |
 | `user.renewSession` | `Open` |
 | `user.requestVerification` | `Cap(runtime.user_management:VERIFY)` |
 | `user.revokeAllSessions` | `Cap(agent:UPDATE)` |

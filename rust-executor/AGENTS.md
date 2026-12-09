@@ -181,11 +181,15 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   it carries the approving session's binding and grant id (`pending::Approval`): `revoke_key`,
   `revoke_identity` and `revoke_agent_except` first drop the approvals they would end
   (`PendingRequests::drop_*`, same selection as the grants, `keep`/`before` on the approval's
-  time), and select and end the grants (in memory) under the lock an approval and a redemption
-  take, so a redemption lands before the selection (its grant is in it) or finds the approver ended. The selection takes
+  time), under the lock a redemption mints under: a redemption lands before (its grant is
+  in the selection) or finds no request, or finds its approving grant ended. The selection takes
   expired grants too: a renewal writes its later expiry before it publishes it, so a grant
   whose old expiry passed is still ended, and the renewal then finds it ended. `generate_capability_token` also refuses an
   approval whose session's grant no longer holds. An approval from a session with no key binding (the admin credential) carries none and stays. An approval from a key-bound session, a key-login operator included, carries that binding and drops with the grant.
+- **Web key login** (`identity/connect.rs`): a statement with `client: web` answers a one-time
+  code (60 s, single use, bound to a PKCE S256 `codeChallenge`), and `user.redeemCode` gives the
+  session for the verifier. The app registry (`identity.registryUrl`, `--identity-registry-url`,
+  `AD4M_IDENTITY_REGISTRY_URL`) decides the origin and the operator role: `src/identity/AGENTS.md`.
 - **Managed agents' wallet keys** are named by the DID (`KEY_NAME_MAIN` for the main agent):
   `AgentService::create_managed_agent_key` creates one under its DID,
   `AgentService::wallet_key_for_did` finds it (cached). A shared wallet cannot name keys, so there

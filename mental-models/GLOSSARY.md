@@ -8,8 +8,6 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Action** (`AD4MAction`, `Command`): A JSON list of commands that a subject class stores for its constructor, its destructor, or the setter, adder or remover of a property. Example: "The constructor action of the class writes one `ad4m://type` link." [Subject classes](perspectives/social-dna/subject-classes.md)
 
-**ad4m-connect** (`@coasys/ad4m-connect`, `connect/`): The browser and Node library that finds an executor, runs a login flow and gives an app an authenticated `Ad4mClient`. Example: "The app gets its `Ad4mClient` from ad4m-connect." [ad4m-connect](agents/interfaces/typescript-sdk/ad4m-connect.md)
-
 **ad4m:host** (`rust-executor/src/js_core/host.js`): The ES module that every language imports to call the executor: agent, Holochain, HTTP, hash, context, emit and storage functions. Example: "The language reads its agent DID through `ad4m:host`." [Language isolates](languages/runtime/isolates.md)
 
 **Admin credential** (`Ad4mConfig.admin_credential`, `is_admin_credential_token_on`, `insecure_no_admin_credential`): The static secret token that makes a caller the operator. `run` does not start the executor without one, unless the config sets `insecure_no_admin_credential`. Example: "The launcher holds the admin credential." [Operator and main agent](agents/access/operator-and-main-agent.md)
@@ -65,6 +63,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Capability** (`Capability { with: Resource, can }` in `agent/capabilities/types.rs`): A domain, a list of pointers and a list of verbs that together name one kind of action a caller may take. For languages, see Language capability. Example: "The capability `perspective` `QUERY` on `*` lets a caller query any perspective that it owns." [Capabilities](agents/access/capabilities.md)
 
 **Capability request** (`agent.requestCapability`, `agent.permitCapability`, `agent.generateJwt`): An app's request for a set of capabilities on one agent. The operator, or a session of that agent with `agent/PERMIT`, approves it, and the app redeems it with a six-digit code. Example: "The app sends a capability request and shows the six-digit code." [App grants](agents/access/app-grants.md)
+
+**Connect** (`@coasys/connect`, `connect-lib/`): The app's side of Coasys Connect on the web. It opens the Connect frame, redeems a one-time code with a PKCE verifier, and keeps the token in memory. Example: "The app gets its `Ad4mClient` from Connect." [Connect](agents/interfaces/typescript-sdk/connect.md)
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
 
