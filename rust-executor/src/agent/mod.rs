@@ -233,6 +233,7 @@ fn did_document_without_secrets(did_document: &str) -> Option<String> {
 /// load-time private-key strip both go through it. It started as #1163's
 /// `try_save` write (0600, original mode kept, `sync_all`, rename) and adds the
 /// unique temp name, the cleanup on error and the directory sync.
+#[cfg(not(target_arch = "wasm32"))]
 fn write_json_atomically<T: Serialize>(path: &path::Path, value: &T) -> Result<(), AnyError> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -284,6 +285,28 @@ fn write_json_atomically<T: Serialize>(path: &path::Path, value: &T) -> Result<(
         );
     }
     Ok(())
+}
+
+/// The web executor's `write_json_atomically`: the file goes to `rt::fs`'s in-memory map in
+/// one step, so no reader sees half of it. No mode, no sync: nothing reaches a disk.
+#[cfg(target_arch = "wasm32")]
+fn write_json_atomically<T: Serialize>(path: &path::Path, value: &T) -> Result<(), AnyError> {
+    crate::rt::fs::write(path, serde_json::to_vec(value)?)?;
+    Ok(())
+}
+
+/// The agent profile file's bytes, from the filesystem the build writes it to: `std::fs` on
+/// native, `rt::fs`'s in-memory map on wasm32 (where `write_json_atomically` puts it).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_profile_file(path: &str) -> std::io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
+/// The web executor's [`read_profile_file`]: `rt::fs` keeps whole files in memory, so a read
+/// never sees a write cut short.
+#[cfg(target_arch = "wasm32")]
+fn read_profile_file(path: &str) -> std::io::Result<Vec<u8>> {
+    crate::rt::fs::read_to_string(path).map(String::into_bytes)
 }
 
 pub fn did_document_for_context(context: &AgentContext) -> Result<did_key::Document, AnyError> {
@@ -674,7 +697,7 @@ impl AgentService {
     }
 
     pub fn is_initialized(&self) -> bool {
-        let is_initialized = path::Path::new(self.file.as_str()).exists();
+        let is_initialized = crate::rt::fs::exists(self.file.as_str()).unwrap_or(false);
         is_initialized
     }
 
@@ -866,9 +889,9 @@ impl AgentService {
     ) -> Result<(), AnyError> {
         let profile_path = self.user_profile_path(user_email)?;
         if let Some(user_profile_dir) = profile_path.parent() {
-            std::fs::create_dir_all(user_profile_dir)?;
+            crate::rt::fs::create_dir_all(user_profile_dir)?;
         }
-        std::fs::write(profile_path, serde_json::to_string(agent)?)?;
+        crate::rt::fs::write(profile_path, serde_json::to_string(agent)?)?;
         Ok(())
     }
 
@@ -1029,11 +1052,11 @@ impl AgentService {
     fn load_user_agent_profile(&self, user_email: &str) -> Result<Option<Agent>, AnyError> {
         let profile_path = self.user_profile_path(user_email)?;
 
-        if !profile_path.exists() {
+        if !crate::rt::fs::exists(&profile_path).unwrap_or(false) {
             return Ok(None);
         }
 
-        let profile_json = std::fs::read_to_string(profile_path)?;
+        let profile_json = crate::rt::fs::read_to_string(profile_path)?;
         let agent: Agent = serde_json::from_str(&profile_json)?;
         Ok(Some(agent))
     }
@@ -1316,7 +1339,8 @@ impl AgentService {
             return;
         }
 
-        let file = std::fs::read_to_string(self.file.as_str()).expect("Failed to read agent file");
+        let file =
+            crate::rt::fs::read_to_string(self.file.as_str()).expect("Failed to read agent file");
         let mut dump: AgentStore = serde_json::from_str(&file).unwrap();
         Self::strip_private_keys_from_stored_document(&self.file, &mut dump);
 
@@ -1347,7 +1371,8 @@ impl AgentService {
             backend.load(&dump.keystore);
         }
 
-        let profile_file_exists = std::path::Path::new(self.file_profile.as_str()).exists();
+        let profile_file_exists =
+            crate::rt::fs::exists(self.file_profile.as_str()).unwrap_or(false);
         // A profile file that is there but cannot be read (a permission or I/O error) may hold
         // a profile newer than the agent file's: it is left alone, and the agent file's profile
         // serves in memory. Only a file that reads but does not parse is rewritten below.
@@ -1355,7 +1380,7 @@ impl AgentService {
         let file_profile: Option<Agent> = profile_file_exists
             .then(|| {
                 // Bytes, not a string: a write cut inside a multi-byte character is not UTF-8.
-                let bytes = match std::fs::read(self.file_profile.as_str()) {
+                let bytes = match read_profile_file(self.file_profile.as_str()) {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         log::warn!("Could not read the agent profile file: {e}: using the agent file's profile");

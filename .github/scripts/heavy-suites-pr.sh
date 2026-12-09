@@ -2,11 +2,12 @@
 # The GitHub side of CircleCI's heavy_gate (.circleci/scripts/should-run-heavy.sh),
 # run by .github/workflows/heavy-suites.yml on pull_request events.
 #
-# CircleCI runs no CI on a draft PR: every job halts green (draft_gate for the
-# light jobs, heavy_gate for the heavy suites, which also halt on a stacked PR
-# (base not dev) or a branch with no PR). CircleCI starts a pipeline on a push, not when a
-# PR gets ready, is retargeted to dev, is reopened or gets the full-ci label, so
-# such a PR kept green checks for suites that never ran. This script:
+# CircleCI runs no CI on a draft PR or a branch with no PR: every job halts
+# green (draft_gate for the light jobs, heavy_gate for the heavy suites, which
+# also halt on a ready stacked PR, base not dev). CircleCI starts a pipeline on a
+# push, not when a PR is opened, gets ready, is retargeted to dev, is reopened
+# or gets the full-ci label, so such a PR kept green checks for suites that
+# never ran. This script:
 #
 # - asks the same should-run-heavy.sh the same question. Skip: the commit
 #   status `ci/heavy-suites` goes pending at once. A PR that is ready but

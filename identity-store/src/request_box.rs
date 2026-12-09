@@ -59,7 +59,7 @@ impl Store {
         // for, so a key revoked since cannot post on an old position and one added since cannot
         // post on a position before it existed.
         let device = state.keys.get(by).is_some_and(|r| {
-            r.scopes.is_empty()
+            !r.bot
                 && state.key_valid_at(by, chain.head().seq)
                 && state.key_valid_at(by, signed.req.kel_seq)
         });

@@ -35,7 +35,7 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   is below the median ÷ `factor` or below `floor`; the factor rule also needs the
   value at least `min_delta` worse than the median. `factor`
   (default 1.5), `min_delta` (default 0), `ceiling` and `floor` are per job and
-  metric, and live only in `scripts/perf/thresholds.json`; a ceiling or floor
+  metric (a rule with `params` narrows to those series), and live only in `scripts/perf/thresholds.json`; a ceiling or floor
   fails at any history. With fewer than 3 earlier runs, the factor rule only
   reports. Values with different `params` (such as another LLM
   model) never compare. A regressed run stays out of later baselines.
@@ -84,7 +84,7 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   into `$PERF_RESULTS_DIR`. Wrap the job's tests in `perf_setup` and
   `perf_finish` (`.circleci/config.yml`).
 - **Tests**: run `pnpm run test-perf-unit` in `tests/js`. It runs mocha for
-  `sfu-perf.unit.test.ts`, `sfu-renegotiation.unit.test.ts`, `agent-scale.unit.test.ts` and `throttle-proxy.unit.test.ts`, and `node --test 'scripts/perf/*.test.mjs'`. The git
+  `sfu-perf.unit.test.ts`, `sfu-renegotiation.unit.test.ts`, `agent-scale.unit.test.ts`, `throttle-proxy.unit.test.ts` and `sfu-t21-logs.unit.test.ts`, and `node --test 'scripts/perf/*.test.mjs'`. The git
   tests push only to bare repos in a temp directory. The `js-unit-tests` CI job
   runs them.
 

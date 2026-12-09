@@ -193,7 +193,7 @@ async fn claim_offer(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     answer(
         crate::identity::service()?
             .claims()
-            .claim_for_main(&offer, p.enc.as_deref(), p.hint)
+            .claim(&ctx.acts_as(), &offer, p.enc.as_deref(), p.hint)
             .await?,
     )
 }
@@ -422,11 +422,12 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<OffersParams, Vec<OfferListing>>("identity.offers", offers)
         .read()
         .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
-    // Claims for the main agent with its wallet key: the operator only. The first-link rule
-    // runs inside `claim_for_main`, so it never depends on this guard.
+    // Claims with the acting agent's wallet key: for the main agent the operator only, a user
+    // for their own agent. The first-link rule runs inside `claim`, so it never depends on
+    // this guard.
     map.method::<ClaimOfferParams, ClaimOfferResult>("identity.claimOffer", claim_offer)
-        .guard(Guard::Operator);
-    // A write, though it answers a state: on `spent` it binds the main agent to the identity
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    // A write, though it answers a state: on `spent` it binds the claiming agent to the identity
     // and may record the operator, so a client does not replay it as a read.
     map.method::<JoinStatusParams, JoinStatus>("identity.joinStatus", join_status)
         .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
@@ -585,7 +586,8 @@ mod tests {
     /// Each call carries its guard: reads the agent read capability; co-signing, publishing and
     /// every call on the private record and the request box the agent capabilities, and for the
     /// main agent the operator (unlinking, a user's login or the operator, no app); other
-    /// writes the agent update capability; a claim for the main agent, a log reset, a rekey and
+    /// writes the agent update capability; a claim the agent capability, for the main agent the
+    /// operator; a log reset, a rekey and
     /// the main agent's record key (`identity.unwrapRecordKey`) the operator.
     #[test]
     fn every_identity_call_has_its_guard() {
@@ -596,7 +598,10 @@ mod tests {
         let expected = [
             ("identity.acceptJoin", format!("{:?}", Guard::Operator)),
             ("identity.cancelJoin", format!("{:?}", Guard::Operator)),
-            ("identity.claimOffer", format!("{:?}", Guard::Operator)),
+            (
+                "identity.claimOffer",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             (
                 "identity.cosignIncept",
                 format!("{:?}", Guard::UserOrOperator(AGENT_SIGN_CAPABILITY.clone())),
@@ -932,7 +937,7 @@ mod tests {
         let call = |ctx: RequestContext| {
             map.dispatch(
                 "identity.signHolderFact",
-                serde_json::json!({ "masterIndex": 0, "n": 1 }),
+                serde_json::json!({ "masterIndex": 0, "vault": "1111111111111111", "n": 1 }),
                 Arc::new(ctx),
             )
         };

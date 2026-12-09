@@ -1,6 +1,10 @@
 //! The private details record: device names, kinds, addresses, which devices hold the master
 //! key, and pending revocations, kept beside the log and never in it (spec section 17).
 //!
+//! A holder entry names its master key's index and the physical vault that keeps it
+//! ([`VaultId`]). Copies are vaults: two device keys on one shared vault are one copy, so the
+//! only-copy check counts distinct vault ids, and a `true` without a vault id proves no copy.
+//!
 //! A [`PrivateRecord`] is encrypted with XChaCha20-Poly1305 under a fresh 32-byte record key
 //! for every version, whose hash the envelope names (`keyHash`), so every reader of one envelope
 //! opens it with the same key; the record key is sealed with HPKE to the `enc` key of every valid device
@@ -52,9 +56,10 @@
 //! last writer said. Whether a device keeps the master key is also that device's own word, signed
 //! with its device key and, as proof that it has the key, with the master it names
 //! ([`HolderFact`], domain `coasys:holder-fact`): [`held_master`] reads it, so another writer
-//! cannot make a device look like a holder, and nor can a device key without the master. Each
-//! fact of a device takes a higher `n`, so a reader that saw a newer one refuses a writer that
-//! puts an older one back.
+//! cannot make a device look like a holder, and nor can a device key without the master. The
+//! fact names the vault of the copy, so another writer cannot move it to another vault either.
+//! Each fact of a device takes a higher `n`, so a reader that saw a newer one refuses a writer
+//! that puts an older one back.
 //!
 //! Pure functions: no I/O, no clock, and the caller's RNG for the record key and the nonce.
 
@@ -324,7 +329,8 @@ impl RecordReceipt {
 }
 
 /// A recovery key with its attestation, as a writer passes it to [`seal_record`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Recovery {
     pub key: Multikey,
     pub attestation: RecoveryAttestation,
@@ -375,6 +381,15 @@ pub struct DeviceEntry {
     /// without it) is unknown: no proof that the device holds the current master key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_index: Option<u32>,
+    /// With `holdsMaster: true`: the id of the physical vault that keeps the copy
+    /// ([`VaultId`]), written by the device together with `masterIndex`. Several device keys
+    /// can use one vault (two apps on one computer), so two entries can name one copy. The
+    /// only-copy check counts distinct vault ids, never entries. Any record writer can write this
+    /// field, so the check believes it only where the device's own fact names the same id
+    /// ([`HolderFact::vault`]). A `true` without a vault id proves no copy, as a `true` without
+    /// `masterIndex`. Absent with `false` and `"offered"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultId>,
     /// For an executor: who operates it, as a bare did:scid, when known. A record with anything
     /// else here is not sealed and does not open.
     #[serde(default)]
@@ -386,9 +401,9 @@ pub struct DeviceEntry {
 }
 
 /// A device's own word on whether it keeps the master key of identity `scid`: `sig` is device
-/// `keyId` over `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`,
-/// and `masterSig` is master `masterIndex` over the same bytes. The device key alone does not show
-/// that the device has that master (it keeps signing after the master is removed), so a fact
+/// `keyId` over `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, vault,
+/// n})`, and `masterSig` is master `masterIndex` over the same bytes. The device key alone does not
+/// show that the device has that master (it keeps signing after the master is removed), so a fact
 /// without a valid `masterSig` keeps no master ([`held_master`]). The device writes it into its
 /// entry when what it keeps changes; other writers copy it. Each new fact of a device takes a
 /// higher `n`, and a reader refuses one lower than it has seen ([`Seen::check_facts`]).
@@ -401,6 +416,10 @@ pub struct HolderFact {
     /// With `holdsMaster: true`: the index *n* of the master key the device keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_index: Option<u32>,
+    /// With `holdsMaster: true`: the id of the vault that keeps the copy, so that no other
+    /// writer can make one vault count as two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultId>,
     /// The counter of this device's facts: each new one takes a higher `n`.
     pub n: u64,
     /// The device key's signature, base58btc (`z…`).
@@ -411,16 +430,17 @@ pub struct HolderFact {
 }
 
 impl HolderFact {
-    /// The fact number `n` of device `key_id` of identity `scid`: it keeps master `kept`
-    /// (`None`: keeps none). Not yet signed: `sig` is empty and there is no `masterSig`. The
-    /// device key signs [`HolderFact::signing_bytes`], and so does master `kept`
-    /// ([`HolderFact::prove`]).
-    pub fn unsigned(scid: &str, key_id: &str, kept: Option<u32>, n: u64) -> Self {
+    /// The fact number `n` of device `key_id` of identity `scid`: it keeps the master of index
+    /// `kept.0` in the vault `kept.1` (`None`: keeps none). Not yet signed: `sig` is empty and
+    /// there is no `masterSig`. The device key signs [`HolderFact::signing_bytes`], and so does
+    /// master `kept.0` ([`HolderFact::prove`]).
+    pub fn unsigned(scid: &str, key_id: &str, kept: Option<(u32, VaultId)>, n: u64) -> Self {
         HolderFact {
             scid: scid.to_string(),
             key_id: key_id.to_string(),
             holds_master: kept.is_some(),
-            master_index: kept,
+            master_index: kept.map(|(index, _)| index),
+            vault: kept.map(|(_, vault)| vault),
             n,
             sig: String::new(),
             master_sig: None,
@@ -435,9 +455,9 @@ impl HolderFact {
         Ok(())
     }
 
-    /// The bytes the device key and the named master sign:
-    /// `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`,
-    /// `masterIndex` left out when the device keeps none.
+    /// The bytes the device key and the named master sign: `signing_bytes("coasys:holder-fact",
+    /// {scid, keyId, holdsMaster, masterIndex, vault, n})`, `masterIndex` and `vault` left out
+    /// when the device keeps none.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, RecordError> {
         signing_bytes(HOLDER_FACT_DOMAIN, &self.statement()).map_err(|e| malformed(e.to_string()))
     }
@@ -451,6 +471,9 @@ impl HolderFact {
         });
         if let Some(index) = self.master_index {
             statement["masterIndex"] = json!(index);
+        }
+        if let Some(vault) = self.vault {
+            statement["vault"] = json!(vault);
         }
         statement
     }
@@ -483,13 +506,24 @@ pub fn own_fact<'a>(
     let device = state.keys.get(key_id)?;
     if fact.scid != *chain.id()
         || fact.key_id != key_id
-        || !device.scopes.is_empty()
+        || device.bot
         || !state.key_valid_at(key_id, head)
     {
         return None;
     }
     let sig = decode_proof_value(&fact.sig)?;
     verify_signed(HOLDER_FACT_DOMAIN, &fact.statement(), &device.sign, &sig).then_some(fact)
+}
+
+/// Whether the record still says that device `key_id` of `chain` keeps a master key: its
+/// `entry` says `holdsMaster: true`, or says `false` beside the device's own fact
+/// ([`own_fact`]) that it keeps one. A device whose vault keeps none corrects both.
+pub fn claims_master(chain: &KelChain, key_id: &str, entry: &DeviceEntry) -> bool {
+    match entry.holds_master {
+        HoldsMaster::Yes => true,
+        HoldsMaster::No => own_fact(chain, key_id, entry).is_some_and(|fact| fact.holds_master),
+        HoldsMaster::Offered => false,
+    }
 }
 
 /// The index of the master key that device `key_id` of `chain` keeps, by the fact in its
@@ -502,6 +536,48 @@ pub fn held_master(chain: &KelChain, key_id: &str, entry: &DeviceEntry) -> Optio
     let master = chain.state().masters.get(usize::try_from(index).ok()?)?;
     let proof = decode_proof_value(fact.master_sig.as_deref()?)?;
     verify_signed(HOLDER_FACT_DOMAIN, &fact.statement(), &master.sign, &proof).then_some(index)
+}
+
+/// The id of one physical vault for one identity: 16 random bytes that the vault draws the
+/// first time it is asked for that identity and keeps. Every device key that uses the vault
+/// gets the same id for the same identity; two identities on one vault get two unrelated ids,
+/// so the record of one identity never links it to another. Not secret. Wire: base58btc of
+/// the 16 bytes, no multibase prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VaultId(pub [u8; 16]);
+
+impl std::fmt::Display for VaultId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&bs58::encode(self.0).into_string())
+    }
+}
+
+impl std::str::FromStr for VaultId {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bytes = bs58::decode(s)
+            .into_vec()
+            .map_err(|e| format!("a vault id is base58btc: {e}"))?;
+        let bytes: [u8; 16] = bytes
+            .try_into()
+            .map_err(|b: Vec<u8>| format!("a vault id is 16 bytes, not {}", b.len()))?;
+        Ok(VaultId(bytes))
+    }
+}
+
+impl Serialize for VaultId {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for VaultId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -859,7 +935,7 @@ fn writer_at<'a>(
         return Ok((Writer::Master(m.id.clone()), &m.sign));
     }
     match state.keys.get(signer) {
-        Some(r) if r.scopes.is_empty() && state.key_valid_at(&r.id, seq) => {
+        Some(r) if !r.bot && state.key_valid_at(&r.id, seq) => {
             Ok((Writer::Device(r.id.clone()), &r.sign))
         }
         _ => Err(RecordError::Signer(signer.to_string())),
@@ -1037,7 +1113,7 @@ pub fn readers(
     let mut out: BTreeMap<String, Multikey> = state
         .keys
         .values()
-        .filter(|r| r.scopes.is_empty() && state.key_valid_at(&r.id, head_seq))
+        .filter(|r| !r.bot && state.key_valid_at(&r.id, head_seq))
         .filter_map(|r| r.enc.clone().map(|enc| (r.id.clone(), enc)))
         .collect();
     if let Some(key) = recovery_key {

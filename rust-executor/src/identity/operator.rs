@@ -4,7 +4,7 @@
 //! <did:scid>` sets it while it is empty, and a different value never replaces it (only the
 //! recorded operator may change it, through a `runtime.setOperator` call that does not exist
 //! yet). A claim for the main agent while its key is in no valid log runs
-//! [`first_link_check`] (in `ClaimService::claim_for_main`): only an offer of the recorded
+//! [`first_link_check`] (in `ClaimService::claim`): only an offer of the recorded
 //! identity passes. The one exception is a desktop app's executor at its first run
 //! (`--custody-channel`, no record, the main agent of no identity yet): the desktop never runs
 //! `init --operator` and does not know its person before the first offer arrives, so it may claim

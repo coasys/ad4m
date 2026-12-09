@@ -1,6 +1,6 @@
 [package]
 name = "ad4m-executor"
-version = "0.13.1-staging.25"
+version = "0.13.1-staging.27"
 edition = "2021"
 authors = ["Nicolas Luck <nicolas.luck@coasys.org>"]
 description = "Runtime implementation of AD4M as library - https://ad4m.dev"
@@ -39,7 +39,7 @@ generate_snapshot = []  # Feature flag for snapshot generation mode
 
 [dependencies]
 # Literal (literal: URLs); its own crate because ad4m-client does not build for wasm32.
-ad4m-literal = { path = "../ad4m-literal", version="0.13.1-staging.24" }
+ad4m-literal = { path = "../ad4m-literal", version="0.13.1-staging.27" }
 arc-swap = "1.9.2"
 url = "2.3.1"
 urlencoding = "2.1"
@@ -109,8 +109,6 @@ sysinfo = { version = "0.38", default-features = false, features = ["system", "d
 libloading = "0.8"
 
 
-jsonwebtoken = "8.3.0"
-
 webbrowser = "0.8.12"
 web-time = "1.1.0"
 
@@ -166,6 +164,8 @@ tower-service = "0.3"
 # Crates that do not build for wasm32 (the web executor). Versions and features
 # are the native ones; the wasm32 table below has the web executor's choices.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Signs with ring 0.16 (C), which does not link for wasm32; wasm32 has its own line below.
+jsonwebtoken = "8.3.0"
 # coasys/deno v2.9.5-coasys-1 folds deno_core + rusty_v8 into the monorepo
 # (libs/core/, libs/deno_v8/). All deno-family crates now come from a single
 # coasys/deno tag. Underlying v8 pulled from coasys/rusty_v8 v150.4.0-coasys
@@ -203,13 +203,13 @@ tower-service = "0.3"
 # Direct dep on deno_v8 (real crate name, not aliased) with v8 feature
 # explicitly enabled. Aliasing as `v8` locally competed with deno's own
 # workspace-alias and broke feature chaining through deno_core::v8 = ["v8/v8"].
-deno_v8 = { version = "0.2.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-4", features = ["v8"] }
-deno_core = { version = "0.410.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-4", features = ["v8", "reactor-tokio", "v8_use_custom_libcxx"] }
-deno_runtime = { version = "0.265.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-4", features = ["transpile", "snapshot"] }
-deno_resolver = { version = "0.88.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-4" }
-deno_fs = { version = "0.167.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-4" }
-deno_lib = { version = "0.75.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-4" }
-deno_snapshots = { version = "0.72.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-4" }
+deno_v8 = { version = "0.2.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-5", features = ["v8"] }
+deno_core = { version = "0.410.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-5", features = ["v8", "reactor-tokio", "v8_use_custom_libcxx"] }
+deno_runtime = { version = "0.265.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-5", features = ["transpile", "snapshot"] }
+deno_resolver = { version = "0.88.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-5" }
+deno_fs = { version = "0.167.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-5" }
+deno_lib = { version = "0.75.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-5" }
+deno_snapshots = { version = "0.72.0", git = "https://github.com/coasys/deno.git", tag = "v2.9.5-coasys-5" }
 # Bumped from =0.1.9 to match what coasys/deno v2.9.5-coasys-1 pins in its
 # workspace root (0.1.28). The =0.1.9 exact-pin was set for the old
 # deno_core 0.347 world and is now incompatible with the deno v2.9.5
@@ -238,24 +238,25 @@ rocket = "0.5.0"
 # Features updated for 0.7.0 stable naming: sqlite-encrypted → encryption,
 # wasmer_sys → wasmer-sys-cranelift, transport-iroh dropped (not a feature
 # on 0.7.0 stable).
-# Bumped to HC 0.7.1 (coasys fork branch 0.7.1-space-override-coasys =
-# upstream holochain-0.7.1 + our space-override / network-readiness
-# commits) so AD4M can share cells with stock 0.7.1 conductors such as the
-# Acorn desktop app (0.7.1 changed the CapGrant shape).
-holochain = { version = "0.7.1", default-features = false, features = ["test_utils", "encryption", "schema", "wasmer-sys-cranelift"], git = "https://github.com/coasys/holochain.git", branch = "0.7.1-space-override-coasys" }
-holochain_cli_bundle = { version = "0.7.1", git = "https://github.com/coasys/holochain.git", branch = "0.7.1-space-override-coasys" }
-holochain_types = { version = "0.7.1", git = "https://github.com/coasys/holochain.git", branch = "0.7.1-space-override-coasys" }
-# Bumped from 0.6.3 to 0.7.1 to match HC 0.7.0 stable (which pins lair 0.7.1).
+# Bumped to HC 0.7.1 so AD4M can share cells with stock 0.7.1 conductors such
+# as the Acorn desktop app (0.7.1 changed the CapGrant shape), then to 0.7.2
+# (memory-leak and warrant fixes): coasys fork branch 0.7.2-space-override-coasys
+# = upstream holochain-0.7.2 + our space-override / network-readiness commits.
+holochain = { version = "0.7.2", default-features = false, features = ["test_utils", "encryption", "schema", "wasmer-sys-cranelift"], git = "https://github.com/coasys/holochain.git", branch = "0.7.2-space-override-coasys" }
+holochain_cli_bundle = { version = "0.7.2", git = "https://github.com/coasys/holochain.git", branch = "0.7.2-space-override-coasys" }
+holochain_types = { version = "0.7.2", git = "https://github.com/coasys/holochain.git", branch = "0.7.2-space-override-coasys" }
+# Bumped from 0.6.3 to 0.7.1 to match HC 0.7.0 stable (which pins lair 0.7.1), then to
+# 0.9.0 for HC 0.7.2 (patched to coasys 0.9.0-coasys-rusqlite-0.40 in the root Cargo.toml).
 # Using upstream lair 0.7.1 directly — no fork needed anymore. The old
 # coasys/lair 0.7.1-coasys fork existed only to downgrade rusqlite to 0.34
 # for compat with the OLD coasys/deno. Now that deno v2.9.5 uses rusqlite
 # ^0.40, upstream lair 0.7.1 (also on rusqlite ^0.40) works cleanly.
-lair_keystore_api = "0.7.1"
+lair_keystore_api = "0.9.0"
 sodoken = "=0.1.0"
 scryer-prolog = { version = "0.10", git = "https://github.com/coasys/scryer-prolog", branch = "ad4m" }
 # scryer-prolog = { path = "../../scryer-prolog", features = ["multi_thread"] }
 
-ad4m-client = { path = "../rust-client", version="0.13.1-staging.25" }
+ad4m-client = { path = "../rust-client", version="0.13.1-staging.27" }
 reqwest = { version = "0.11.20", features = ["json", "native-tls", "blocking", "stream", "multipart"] }
 # reqwest 0.11's DNS `Name` (the identity resolver's public-address-only `dns_resolver`).
 hyper_014 = { package = "hyper", version = "0.14.21", default-features = false, features = ["tcp", "client"] }
@@ -288,14 +289,20 @@ getrandom01 = { package = "getrandom", version = "0.1", features = ["wasm-bindge
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 wasm-bindgen-futures = "0.4"
-# Timers on setTimeout with tokio's API (src/web/time.rs).
-wasmtimer = "0.4"
+# setTimeout and its callbacks for the timers (src/web/time.rs). Already in the tree through
+# wasm-bindgen-futures; the version is the lockfile's.
+wasm-bindgen = "0.2"
+js-sys = "0.3"
 # Utc::now / Local::now from the JS Date.
 chrono = { version = "0.4.6", features = ["serde", "wasmbind"] }
 # Features native gets from other crates (deno: fallible_uint; elliptic-curve: zeroize):
 # u64 values in SQLite rows (db.rs), Zeroizing over a digest (agent/sealed_box.rs).
 rusqlite = { version = "0.40.0", features = ["fallible_uint"] }
 generic-array = { version = "0.14", features = ["zeroize"] }
+# JWTs (HS256, agent/capabilities/token.rs) on RustCrypto: native's jsonwebtoken 8 uses
+# ring 0.16, whose P-256/P-384 C is built only for x86 and ARM, so it does not link for
+# wasm32. Same API for the calls the executor makes.
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 
 [target.'cfg(all(not(target_env = "msvc"), not(target_arch = "wasm32")))'.dependencies]
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
@@ -310,7 +317,7 @@ rcgen = "0.14"
 # reachable through `holochain::prelude`, needed directly for the canned
 # `AppInfo.installed_at` in the per-language agent key mock-dispatch tests
 # (issue #1099, dispatch/tests.rs).
-holochain_timestamp = { version = "0.7.1", git = "https://github.com/coasys/holochain.git", branch = "0.7.1-space-override-coasys" }
+holochain_timestamp = { version = "0.7.2", git = "https://github.com/coasys/holochain.git", branch = "0.7.2-space-override-coasys" }
 maplit = "1.0.2"
 lazy_static = "1.4.0"
 itertools = "0.10.1"
@@ -322,11 +329,8 @@ mockito = "1"
 tokio-tungstenite = "0.29"
 
 # The web executor's tests run under Node with wasm-bindgen-test (src/web/AGENTS.md).
-# `tokio-test-util` is wasmtimer's paused clock. The tests in src/web/time.rs
-# advance it. Cargo turns the feature on for those tests only.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
-wasmtimer = { version = "0.4", features = ["tokio-test-util"] }
 
 [build-dependencies]
 fs_extra = "1.3.0"

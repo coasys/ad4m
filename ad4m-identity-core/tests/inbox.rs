@@ -264,7 +264,7 @@ fn a_replaced_master_is_stale() {
 fn bound_offer(log: &Log, bound: Option<String>) -> Offer {
     Offer {
         device_key: bound,
-        ..link_offer(log, OfferKind::Device, None)
+        ..link_offer(log, OfferKind::Device)
     }
 }
 
@@ -336,7 +336,7 @@ fn a_ticket_whose_offer_is_another_offer_is_refused() {
     ));
     assert_eq!(
         offer_commit(&link_secret()),
-        link_offer(&log, OfferKind::Device, None).commit
+        link_offer(&log, OfferKind::Device).commit
     );
 }
 
@@ -347,7 +347,7 @@ fn a_payload_with_an_unknown_field_or_type_does_not_parse() {
     value["extra"] = 1.into();
     assert!(serde_json::from_value::<InboxPayload>(value).is_err());
     let mut value = serde_json::to_value(master_payload(&log, 1, 0)).unwrap();
-    value["body"]["type"] = "pause".into();
+    value["body"]["type"] = "unknown".into();
     assert!(serde_json::from_value::<InboxPayload>(value).is_err());
     let mut value = serde_json::to_value(master_payload(&log, 1, 0)).unwrap();
     value["body"]["extra"] = 1.into();
@@ -435,7 +435,7 @@ fn the_store_refuses_a_text_too_short_to_be_a_seal() {
 #[test]
 fn debug_prints_neither_an_offer_secret_nor_a_master_secret() {
     let log = devices_log();
-    let offer = link_offer(&log, OfferKind::Device, None);
+    let offer = link_offer(&log, OfferKind::Device);
     let s = bs58::encode(link_secret()).into_string();
     let ticket = OfferTicket {
         store: "https://store.example".into(),

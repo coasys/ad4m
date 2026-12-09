@@ -1113,22 +1113,25 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         const scid = did.split(":").pop();
         // Neither the admin credential (an app's window may hold it) nor a caller without a
         // credential speaks for whether this device holds the master key.
-        expect(await refused(desk.client.identity.signHolderFact(1, 0))).to.contain("no-custody-channel");
+        // A vault id is base58btc of 16 bytes; these are zeros.
+        const vault = "1111111111111111";
+        expect(await refused(desk.client.identity.signHolderFact(1, 0, vault))).to.contain("no-custody-channel");
         const stranger = new Ad4mClient(baseUrl(desk.ports[0]));
-        expect(await refused(stranger.identity.signHolderFact(1, 0))).to.match(/Admin credential required|403/);
+        expect(await refused(stranger.identity.signHolderFact(1, 0, vault))).to.match(/Admin credential required|403/);
         // The plain holder is not the custody service, so d1's entry carries no fact.
         expect((await holder.send({ cmd: "record", did })).record.devices.d1).to.not.have.property("holderFact");
 
         const service = new Ad4mClient(baseUrl(desk.ports[0]), CUSTODY);
         // The caller picks the counter `n`; it is part of what the device signs.
-        const kept = await service.identity.signHolderFact(1, 0);
-        expect(kept).to.include({ scid, keyId: "d2", holdsMaster: true, masterIndex: 0, n: 1 });
+        const kept = await service.identity.signHolderFact(1, 0, vault);
+        expect(kept).to.include({ scid, keyId: "d2", holdsMaster: true, masterIndex: 0, vault, n: 1 });
         expect(kept.sig).to.match(/^z/);
         // The executor has no master key to prove the claim with.
         expect(kept).to.not.have.property("masterSig");
         const none = await service.identity.signHolderFact(2);
         expect(none).to.include({ scid, keyId: "d2", holdsMaster: false, n: 2 });
         expect(none).to.not.have.property("masterIndex");
+        expect(none).to.not.have.property("vault");
         expect(none.sig).to.not.equal(kept.sig);
     });
 
@@ -1232,5 +1235,118 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         } finally {
             await restorer.stop();
         }
+    });
+});
+
+describe("Identity: a bot is a device key with the bot mark", function () {
+    this.timeout(600_000);
+    const CREDENTIAL = "bots-admin-credential";
+
+    let store: IdentityStore;
+    let holder: Holder;
+    const nodes: Node[] = [];
+    let desk: Node;
+    let did = "";
+    // A managed user of `desk`: the agent that becomes the bot.
+    let bot: Ad4mClient;
+    let space = "";
+
+    async function start(name: string, credential?: string): Promise<Node> {
+        const ports = await getFreePorts(3);
+        registerPorts(ports);
+        const dataPath = path.join(TEST_DIR, "agents", `identity-${name}`);
+        fs.mkdirSync(path.dirname(dataPath), { recursive: true });
+        const process = await startExecutor(
+            dataPath, SEED_PATH, ports[0], ports[1], ports[2],
+            false, credential, undefined, undefined, undefined, false, undefined, undefined,
+            false,          // runHolochain
+            true,           // sharedStores
+            store.executorEnv(),
+        );
+        const client = new Ad4mClient(baseUrl(ports[0]), credential);
+        await client.agent.generate("passphrase");
+        const node = { name, dataPath, ports, process, client };
+        nodes.push(node);
+        return node;
+    }
+
+    const note = (n: number) => new Link({ source: "ad4m://self", predicate: "test://note", target: `literal://string:note-${n}` });
+    const notes = () => bot.perspective.queryLinks(space, new LinkQuery({ predicate: "test://note" }));
+
+    before(async () => {
+        if (!fs.existsSync(TEST_DIR)) throw Error("run prepare-test-local before the identity suite");
+        writeIdentitySeed();
+        buildIdentityTools();
+        const [storePort] = await getFreePorts(1);
+        registerPorts([storePort]);
+        store = await IdentityStore.start(path.join(TEST_DIR, "identity-store-bots"), storePort);
+        const home = await start("bots-home");
+        holder = new Holder();
+        await holder.send({ cmd: "connect", url: baseUrl(home.ports[0]), token: "" });
+        ({ did } = await holder.send({ cmd: "create" }));
+        desk = await start("bots-desk", CREDENTIAL);
+        await desk.client.runtime.setMultiUserEnabled(true);
+        await desk.client.agent.createUser("gardener@example.org", "password");
+        bot = new Ad4mClient(baseUrl(desk.ports[0]), await desk.client.agent.loginUser("gardener@example.org", "password"));
+    });
+
+    after(async () => {
+        bot?.close();
+        await holder?.stop();
+        for (const node of nodes) {
+            node.client.close();
+            if (node.process) await quitExecutor(node.process, node.ports[0]);
+            deregisterPorts(node.ports);
+        }
+        await store?.stop();
+        if (store) deregisterPorts([store.port]);
+    });
+
+    it("joins a managed agent by a bot offer: its links count for the owner, marked byBot, and it does not speak as the owner", async () => {
+        const opened = await holder.send({ cmd: "open", did, store: store.url, bot: true });
+        const claim = await bot.identity.claimOffer(opened.offerString, "Gardener");
+        expect(claim).to.include({ did, offerId: opened.offerId, kind: "bot", needsAccept: false });
+        const claimed = await holder.send({ cmd: "waitClaim" });
+        expect(claimed.matchCode).to.equal(claim.matchCode);
+        expect(claimed.hint).to.equal("Gardener");
+        const confirmed = await holder.send({ cmd: "confirm" });
+        expect(confirmed.keyId).to.equal("d2");
+        await pollUntil(
+            async () => (await bot.identity.joinStatus(opened.offerId)).state === "spent",
+            { timeoutMs: 60_000, intervalMs: 100, label: "the bot's claim is spent" },
+        );
+
+        const status = await bot.agent.status();
+        expect(status.identity).to.not.exist;
+
+        space = (await bot.perspective.add("garden")).uuid;
+        await bot.perspective.addLink(space, note(1));
+        const [link] = await notes();
+        expect(link.author).to.equal(status.did);
+        expect(link.person).to.equal(did);
+        expect(link.byBot).to.equal(true);
+        expect(link.verdict).to.deep.equal({ kind: "valid" });
+    });
+
+    it("revokes the bot as any device: the executor takes the key out of use, and the earlier link still counts", async () => {
+        await holder.send({ cmd: "revoke", did, keyIds: ["d2"] });
+        // The bot's executor learns of the revocation when it reads the log again.
+        await desk.client.identity.log(did, undefined, true);
+        let written = 1;
+        await pollUntil(
+            async () => {
+                try {
+                    await bot.perspective.addLink(space, note(++written));
+                    return false;
+                } catch {
+                    return true;
+                }
+            },
+            { timeoutMs: 60_000, intervalMs: 100, label: "the revoked bot can no longer write" },
+        );
+        const [first] = await desk.client.perspective.queryLinks(space, new LinkQuery({ target: note(1).target }));
+        expect(first.person).to.equal(did);
+        expect(first.byBot).to.equal(true);
+        expect(first.verdict).to.deep.equal({ kind: "valid" });
     });
 });
