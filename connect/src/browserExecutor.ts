@@ -365,7 +365,9 @@ export function writeIceServers(servers: unknown[]): void {
   const v = validateIceServers(servers);
   if (v.error !== null) throw new Error(v.error);
   servers = v.servers;
-  withStorage(undefined, () => localStorage.setItem(ICE_SERVERS_KEY, JSON.stringify(servers)));
+  // Not through `withStorage`: a failed write must reach the caller, or the page reports a
+  // save that never happened.
+  localStorage.setItem(ICE_SERVERS_KEY, JSON.stringify(servers));
 }
 
 /** Forget the "Calls" setting: the app's `config.iceServers` (or none) applies again. */

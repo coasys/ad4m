@@ -9,13 +9,6 @@
  * would have asked.
  */
 
-/** The headers of `init` as one lower-case record (`Headers` normalises them). */
-function requestHeaders(init: RequestInit | undefined): Record<string, string> {
-    const out: Record<string, string> = {};
-    new Headers(init?.headers).forEach((value, key) => { out[key] = value; });
-    return out;
-}
-
 export function makeBrowserFetch(
     call: (name: string, args?: unknown) => Promise<unknown>,
 ): typeof fetch {
@@ -24,7 +17,7 @@ export function makeBrowserFetch(
         if (!url.endsWith('/api/v1/ai/transcription/feed')) {
             return fetch(input, init);
         }
-        const streamIds = requestHeaders(init)['x-stream-ids']
+        const streamIds = new Headers(init?.headers).get('x-stream-ids')
             ?.split(',')
             .map((id) => id.trim())
             .filter(Boolean) ?? [];

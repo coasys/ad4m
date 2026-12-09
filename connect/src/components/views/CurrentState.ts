@@ -59,6 +59,10 @@ export class CurrentState extends LitElement {
   @property({ type: String }) iceServersSource: "override" | "default" | "none" = "none";
   /** What the in-tab executor reports (see `browserStatus()`), for the ADAM status panel. */
   @property({ attribute: false }) adamStatus: BrowserStatus | null = null;
+  /** This tab follows another one, read locally from the tab's role (a frozen leader never answers the status call). */
+  @property({ type: Boolean }) follower = false;
+  /** The error of the last "Save" the page could not store (storage full or blocked). */
+  @property({ type: String }) iceSaveError = "";
   /** A status refresh is being answered. */
   @property({ type: Boolean }) adamRefreshing = false;
   /** "Copy diagnostics" feedback: 'idle' | 'busy' | 'copied' | 'failed'. */
@@ -647,6 +651,7 @@ export class CurrentState extends LitElement {
           aria-label="ICE servers, as a JSON array"
           placeholder='[{"urls": ["turn:…"], "username": "…", "credential": "…"}]'
           .value=${this.iceServers}></textarea>
+        ${this.iceSaveError ? html`<p class="hint error" data-testid="ice-save-error">${this.iceSaveError}</p>` : ''}
         ${this.iceServersError ? html`<p class="hint error" data-testid="ice-servers-error">${this.iceServersError}</p>` : ''}
         <div class="row">
           <button class="secondary" @click=${this.saveIceServers}>Save</button>
@@ -678,7 +683,7 @@ export class CurrentState extends LitElement {
 
   private renderAdvanced() {
     const s = this.browserStorage;
-    const follower = !!this.adamStatus && !this.adamStatus.leader;
+    const follower = this.follower || (!!this.adamStatus && !this.adamStatus.leader);
     return html`
       <div class="box" data-testid="advanced">
         <div class="box-header">
