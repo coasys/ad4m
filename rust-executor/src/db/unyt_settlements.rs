@@ -325,20 +325,18 @@ impl Ad4mDb {
         Ok(rows)
     }
 
-    /// Replaces the whole settlement ledger with a snapshot's rows (`None`: the snapshot
-    /// has none). Runs inside the import's billing transaction ([`Ad4mDb::import_from_json`]),
-    /// so the ledger and the users' balances always come from the same snapshot. A row that
-    /// cannot be stored as it was exported fails the restore instead of being skipped: a
-    /// missing dedup row could credit a settled payment again.
+    /// Replaces the whole settlement ledger with a snapshot's rows. Runs inside the
+    /// import's billing transaction ([`Ad4mDb::import_from_json`]), so the ledger and the
+    /// users' balances always come from the same snapshot; the caller refuses a snapshot
+    /// that carries no ledger at all. A row that cannot be stored as it was exported fails
+    /// the restore instead of being skipped: a missing dedup row could credit a settled
+    /// payment again.
     pub(super) fn replace_unyt_settlements(
         &self,
-        rows: Option<&serde_json::Value>,
+        rows: &serde_json::Value,
     ) -> Ad4mDbResult<()> {
-        let rows: Vec<serde_json::Value> = match rows {
-            None | Some(serde_json::Value::Null) => Vec::new(),
-            Some(rows) => serde_json::from_value(rows.clone())
-                .map_err(|e| anyhow::anyhow!("Invalid unyt_settlements in import: {}", e))?,
-        };
+        let rows: Vec<serde_json::Value> = serde_json::from_value(rows.clone())
+            .map_err(|e| anyhow::anyhow!("Invalid unyt_settlements in import: {}", e))?;
         self.conn.execute("DELETE FROM unyt_settlements", [])?;
         for row in rows {
             let id = row["id"]
@@ -700,6 +698,47 @@ mod tests {
             });
             assert!(target.import_from_json(snapshot, None).is_err());
             assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
+        }
+    }
+
+    /// An import that carries balances but no settlement ledger is refused, and nothing is
+    /// written: an export from before the table existed would otherwise restore a balance
+    /// that already contains a payment and delete the dedup row that keeps a redelivery
+    /// from crediting it again. An explicit empty ledger still replaces the ledger.
+    #[test]
+    fn an_import_without_a_ledger_keeps_the_settlement_history() {
+        const B: f64 = 10.0;
+        const X: f64 = 2.5;
+        let target = db();
+        user(&target, "host@t");
+        target.set_user_credits("host@t", B).unwrap();
+        target.record_unyt_settlement("net:x", "net", "{}").unwrap();
+        assert!(target
+            .settle_incoming_payment("net:x", "host@t", X, None)
+            .unwrap());
+        assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
+
+        // The older export: the balance that already contains the payment, no ledger.
+        for no_ledger in [
+            serde_json::json!({
+                "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                           "password_hash": "x", "remaining_credits": B + X}],
+            }),
+            serde_json::json!({
+                "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                           "password_hash": "x", "remaining_credits": B + X}],
+                "unyt_settlements": null,
+            }),
+        ] {
+            assert!(target.import_from_json(no_ledger, None).is_err());
+            assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
+            assert_eq!(settlement(&target, "net:x").status, "settled");
+            // The dedup guard still holds: a redelivery pays nothing.
+            assert!(!target.record_unyt_settlement("net:x", "net", "{}").unwrap());
+            assert!(!target
+                .settle_incoming_payment("net:x", "host@t", X, None)
+                .unwrap());
+            assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
         }
     }
 

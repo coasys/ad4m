@@ -522,7 +522,8 @@ async fn online_agents_on_a_blocked_language_is_unknown_not_a_local_only_roster(
                     "did": user,
                     "password_hash": "x",
                     "last_seen": now,
-                }]
+                }],
+                "unyt_settlements": [],
             }),
             None,
         )
