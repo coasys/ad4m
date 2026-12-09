@@ -455,6 +455,7 @@ commands:
             # fingerprint this compile adds, so the archive does not pair the
             # executor's rlib with the test graph's unit.
             shelter=$(mktemp -d)
+            trap 'rm -rf "$shelter"' EXIT
             bash .circleci/scripts/release-units.sh shelter "$shelter"
             units_json=$(mktemp)
             cargo test --release -p ad4m-identity-client \
@@ -464,7 +465,6 @@ commands:
             bash .circleci/scripts/release-units.sh record < "$units_json"
             rm -f "$units_json"
             bash .circleci/scripts/release-units.sh unshelter "$shelter"
-            rm -rf "$shelter"
           no_output_timeout: 30m
 
   build_integration_inputs:
@@ -812,6 +812,12 @@ jobs:
           # restore moves their mtimes forward without writing into target/.
           name: Test release-units.sh
           command: bash .circleci/scripts/release-units.test.sh
+      - run:
+          # Tiny crate in a temp git repo, no network. Copies cli/build.rs.
+          # An edit, an empty commit, and a packed ref rerun the script; an
+          # untracked file does not, and a deleted tracked file reruns once.
+          name: Test cli/build.rs reruns when git metadata changes
+          command: bash .circleci/scripts/cli-build-rerun.test.sh
       - run:
           # Tiny crates, no network. A function body changes between two builds
           # on one target; the stale unit must not be what the test runs.

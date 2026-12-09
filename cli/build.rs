@@ -54,6 +54,20 @@ fn main() {
             rerun_if_file(&path);
         }
     }
+    // A packed branch has no loose file, so the loop above does not watch it.
+    // The next commit creates that file and does not rewrite HEAD, the index,
+    // or packed-refs. refs/heads exists in both states, and a new file there
+    // changes the directory.
+    if let Some(path) = git_output(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "refs/heads",
+    ]) {
+        if std::path::Path::new(&path).is_dir() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
 
     // Any explicit rerun path replaces Cargo's default "any file in the
     // package" scan. `git diff --quiet` is the whole worktree, so an edit
@@ -72,8 +86,10 @@ fn watch_worktree() {
     let Some(toplevel) = git_output(&["rev-parse", "--show-toplevel"]) else {
         return;
     };
+    // `git ls-files` from this package only lists `cli/`. `git diff --quiet`
+    // sees the whole worktree, so list from the toplevel.
     let Ok(output) = Command::new("git")
-        .args(["ls-files", "-z", "--full-name"])
+        .args(["-C", &toplevel, "ls-files", "-z", "--full-name"])
         .output()
     else {
         return;
@@ -93,6 +109,12 @@ fn watch_worktree() {
             continue;
         };
         let abs = root.join(rel);
+        // A deleted tracked file is still in the index. Emitting a path that
+        // is not there makes Cargo treat the script as stale on every later
+        // build. The build that still lists the old path reruns once.
+        if !abs.exists() {
+            continue;
+        }
         if let Ok(local) = abs.strip_prefix(&pkg) {
             if !local.as_os_str().is_empty() {
                 println!("cargo:rerun-if-changed={}", local.display());
