@@ -1,4 +1,3 @@
-import "reflect-metadata";
 import { Ad4mModel } from "./Ad4mModel";
 import { Flag, HasMany, Model, Property } from "./decorators";
 import { toWireQuery } from "./query-common";
