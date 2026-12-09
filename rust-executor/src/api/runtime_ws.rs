@@ -826,7 +826,12 @@ async fn unyt_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value,
     let setting = |k: &str| settings.get_setting(k).ok().flatten();
     let provision = crate::unyt_join::stored_provision();
     let config = crate::unyt_service::joining_config();
-    let dna_hash = setting("unyt_dna_hash");
+    let cell = crate::unyt_service::live_alliance_cell().await;
+    let dna_hash = cell
+        .as_ref()
+        .ok()
+        .map(|c| c.dna_hash().to_string())
+        .or_else(|| setting("unyt_dna_hash"));
     let (installed, bundled) = crate::unyt_service::version_info();
 
     let mut peers: Option<u32> = None;
@@ -855,8 +860,8 @@ async fn unyt_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value,
             }
         }
     }
-    let (ledger, ledger_error) = if dna_hash.is_some() {
-        match crate::unyt_service::get_ledger().await {
+    let (ledger, ledger_error) = if let Ok(cell) = cell {
+        match crate::unyt_service::get_ledger_for_cell(cell).await {
             Ok(l) => (Some(l), None),
             Err(e) => (None, Some(e.to_string())),
         }

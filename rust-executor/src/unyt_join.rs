@@ -14,6 +14,35 @@
 //!
 //! Only then is the provision stored, in one setting ([`PROVISION_SETTING`]), so config and
 //! proof can never disagree.
+//!
+//! Process boundaries (the index is not the executor):
+//! ```text
+//! CLIENT (CLI / WE UI)       HOSTING INDEX                 UNYT JOINING SERVICE
+//!                          hosting.ad4m.dev               1-0-0-joining.unyt.co
+//! signup + email code ---> account + verification
+//! executor agent key ----> partner key held here --------> delegated_verification
+//! provision <------------- provision <------------------- signed membrane proof
+//!   roles.alliance.{membrane_proof,dna_modifiers} + network_config
+//!
+//! CLIENT                    EXECUTOR                      CONDUCTOR
+//! runtime.unytJoin -------> verify pinned signer,
+//!                           signature, agent key, DNA
+//!                           store unyt_joining_provision
+//!                           background install ----------> alliance app
+//!                           conductor start -------------> per-space override:
+//!                                                         bootstrap/relay + hc-auth
+//!                                                         for this Unyt DNA only
+//! ```
+//! The CLI saves the provision before submitting it and reuses it on retry for the same
+//! account, index and agent key. The index alone talks to the joining service using its
+//! partner credential; the client and executor never receive that credential. The executor
+//! independently authenticates the proof. Network URLs are not signed by the proof and are
+//! pinned locally, not trusted merely because they appear in `network_config`.
+//!
+//! Joining starts the alliance install in the background, not a transfer of funds. Once
+//! ready, the service automatically handles payment signals and polls tracked payments and
+//! pending settlements. The atomic credit-and-complete transaction deduplicates settlement
+//! retries; joining alone does not send a payment or enable paid hosting.
 
 use base64::Engine;
 use deno_core::anyhow::anyhow;
@@ -268,6 +297,7 @@ where
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("the provision has no roles.alliance.membrane_proof"))?
+        .trim()
         .to_string();
     let dna_hash = dna_hash_for(config.clone()).await?;
     verify_proof(&proof, &config.joining_server_signer, agent_key, &dna_hash)?;
@@ -362,25 +392,24 @@ pub fn plan_install(
     })
 }
 
-/// Runs `install`; when it fails, `restore` gets the provision that was stored before the
-/// join (`None`: there was none), so a failed join leaves the old wallet config in force.
-pub async fn install_or_roll_back<P, F, R>(
+/// Run install, then reconcile failure against the live conductor before choosing settings.
+/// Reconciliation errors are part of status: restoring a setting does not restore a wallet.
+pub async fn install_or_roll_back<P, F, R, RF>(
     previous: Option<P>,
     install: F,
     restore: R,
 ) -> Result<(), AnyError>
 where
     F: std::future::Future<Output = Result<(), AnyError>>,
-    R: FnOnce(Option<P>) -> Result<(), AnyError>,
+    R: FnOnce(Option<P>) -> RF,
+    RF: std::future::Future<Output = Result<(), AnyError>>,
 {
     match install.await {
         Ok(()) => Ok(()),
-        Err(e) => {
-            if let Err(r) = restore(previous) {
-                log::error!("Unyt join: could not restore the previous provision: {r}");
-            }
-            Err(e)
-        }
+        Err(e) => match restore(previous).await {
+            Ok(()) => Err(e),
+            Err(r) => Err(anyhow!("{e}; reconciliation: {r}")),
+        },
     }
 }
 
@@ -391,13 +420,76 @@ fn restore_provision(previous: Option<String>) -> Result<(), AnyError> {
     Ok(())
 }
 
+/// Configuration follows the cell that actually survived a failed install, not the plan.
+#[derive(Debug, PartialEq, Eq)]
+enum FailedInstallState {
+    PreviousCell,
+    NewCell,
+    NoCell,
+}
+
+fn failed_install_state(
+    previous: Option<&StoredProvision>,
+    new_hash: &str,
+    live: Option<&str>,
+) -> Result<FailedInstallState, AnyError> {
+    match live {
+        Some(hash) if hash == new_hash => Ok(FailedInstallState::NewCell),
+        Some(hash) if previous.is_some_and(|p| p.dna_hash == hash) => {
+            Ok(FailedInstallState::PreviousCell)
+        }
+        None => Ok(FailedInstallState::NoCell),
+        Some(_) => Err(anyhow!(
+            "failed install left an unknown alliance cell; refusing to restore mismatched settings"
+        )),
+    }
+}
+
+async fn reconcile_failed_install(
+    previous: Option<String>,
+    new_hash: &str,
+) -> Result<(), AnyError> {
+    let hc = crate::holochain_service::holochain_service_once_started().await
+        .ok_or_else(|| anyhow!("cannot inspect conductor after failed install; previous wallet has not been restored"))?;
+    let app = hc
+        .get_app_info(crate::unyt_service::UNYT_APP_ID.to_string())
+        .await?;
+    let live = if app.is_some() {
+        Some(
+            crate::unyt_service::live_alliance_cell()
+                .await?
+                .dna_hash()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let previous_provision = previous
+        .as_deref()
+        .map(serde_json::from_str::<StoredProvision>)
+        .transpose()?;
+    match failed_install_state(previous_provision.as_ref(), new_hash, live.as_deref())? {
+        FailedInstallState::PreviousCell => restore_provision(previous),
+        FailedInstallState::NewCell => {
+            // Do not remove a partially enabled wallet: it may already have a source chain.
+            // Keep its authenticated provision and capture its actual override key for retry.
+            crate::unyt_service::capture_dna_hash().await?;
+            Err(anyhow!("replacement cell remains installed; retained its matching provision. Previous wallet was not restored; retry join/status to finish network setup"))
+        }
+        FailedInstallState::NoCell => {
+            Err(anyhow!("no alliance cell remains installed; retained requested provision for retry. Previous wallet was not restored"))
+        }
+    }
+}
+
 static JOIN_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
 
 /// Authenticates a provision and decides what to do with the installed cell
 /// ([`plan_install`]: a cell for another or an unknown DNA is only removed with `replace`).
-/// Then it stores the provision and installs in the background; if the install fails, the
-/// previous provision is put back. `runtime.unytStatus` reports the outcome.
+/// Stores the provision and applies it in the background. Failed installs are reconciled
+/// against the actual remaining cell before restoring any settings. Status reports failure;
+/// restoring settings never claims to restore a removed wallet source chain.
 pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult, AnyError> {
     // Shape first: a malformed provision is refused before the conductor is needed.
     JoiningConfig::from_response(response)?;
@@ -446,24 +538,31 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
     store_provision(&provision)?;
     crate::unyt_service::clear_install_error();
 
-    if plan != InstallPlan::Keep {
-        tokio::spawn(async move {
-            let _join_guard = join_guard;
-            let install = async {
-                match plan {
-                    InstallPlan::Replace => crate::unyt_service::reinstall().await,
-                    _ => crate::unyt_service::ensure_installed().await,
+    let new_hash = provision.dna_hash.clone();
+    tokio::spawn(async move {
+        let _join_guard = join_guard;
+        let install = async {
+            match plan {
+                InstallPlan::Replace => crate::unyt_service::reinstall().await,
+                InstallPlan::Keep => {
+                    crate::unyt_service::apply_joining_network_config(&new_hash).await
                 }
-            };
-            match install_or_roll_back(previous, install, restore_provision).await {
-                Ok(()) => log::info!("Unyt alliance DNA installed after join"),
-                Err(e) => {
-                    log::error!("Unyt install after join failed: {e}");
-                    crate::unyt_service::record_install_error(e.to_string());
-                }
+                InstallPlan::Install => crate::unyt_service::ensure_installed().await,
             }
-        });
-    }
+        };
+        let reconcile_hash = new_hash.clone();
+        match install_or_roll_back(previous, install, |previous| async move {
+            reconcile_failed_install(previous, &reconcile_hash).await
+        })
+        .await
+        {
+            Ok(()) => log::info!("Unyt alliance DNA and network configuration ready after join"),
+            Err(e) => {
+                log::error!("Unyt install after join failed: {e}");
+                crate::unyt_service::record_install_error(e.to_string());
+            }
+        }
+    });
     Ok(UnytJoinResult {
         agent_key,
         network_seed: provision.config.network_seed,
@@ -782,7 +881,7 @@ mod tests {
             async { Err(anyhow!("genesis failed")) },
             |p| {
                 restored.lock().unwrap().push(p);
-                Ok(())
+                std::future::ready(Ok(()))
             },
         )
         .await;
@@ -792,10 +891,44 @@ mod tests {
         restored.lock().unwrap().clear();
         let r = install_or_roll_back(previous, async { Ok(()) }, |p| {
             restored.lock().unwrap().push(p);
-            Ok(())
+            std::future::ready(Ok(()))
         })
         .await;
         assert!(r.is_ok());
         assert!(restored.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn authenticated_whitespace_proof_is_stored_in_the_decoded_representation() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        let response = index_response(&f, &format!(" {proof}\n"), &f.signer);
+        let stored = auth(&f, &response, &[f.signer.clone()]).await.unwrap();
+        assert_eq!(stored.membrane_proof, proof);
+        assert!(base64::engine::general_purpose::STANDARD
+            .decode(&stored.membrane_proof)
+            .is_ok());
+    }
+
+    #[test]
+    fn partial_enable_failure_retains_the_provision_of_the_actual_cell() {
+        let previous = StoredProvision {
+            config: JoiningConfig::mainnet(),
+            membrane_proof: "proof".into(),
+            dna_hash: "A".into(),
+            agent_key: "agent".into(),
+        };
+        assert_eq!(
+            failed_install_state(Some(&previous), "B", Some("B")).unwrap(),
+            FailedInstallState::NewCell
+        );
+        assert_eq!(
+            failed_install_state(Some(&previous), "B", Some("A")).unwrap(),
+            FailedInstallState::PreviousCell
+        );
+        assert_eq!(
+            failed_install_state(Some(&previous), "B", None).unwrap(),
+            FailedInstallState::NoCell
+        );
+        assert!(failed_install_state(Some(&previous), "B", Some("unknown")).is_err());
     }
 }

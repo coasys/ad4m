@@ -23,9 +23,15 @@ const SESSION_ENV: &str = "AD4M_HOSTING_SESSION";
 pub enum UnytFunctions {
     /// Register as a host on the hosting index. The password is read from
     /// AD4M_HOSTING_PASSWORD or stdin, never from the command line.
+    #[command(
+        long_about = "Register on the hosting index. Read the beta terms and accept with --accept-terms or the interactive y/N prompt. Then run verify-email --code <code>, followed by join. Password: AD4M_HOSTING_PASSWORD or stdin."
+    )]
     HostSignup {
         #[arg(long)]
         email: String,
+        /// Accept the displayed beta terms without an interactive prompt.
+        #[arg(long)]
+        accept_terms: bool,
         #[arg(long, default_value = DEFAULT_INDEX)]
         index: String,
     },
@@ -43,13 +49,19 @@ pub enum UnytFunctions {
         #[arg(long, default_value = DEFAULT_INDEX)]
         index: String,
     },
-    /// Ask the index for a membrane proof for this executor's Unyt agent key; print it.
+    /// Advanced/debug: fetch and save a provision, then print it. Normally use join.
+    #[command(
+        long_about = "Advanced/debug step: fetch a provision for this executor and save it locally before printing it. Reuses the saved provision for the same host, index and agent key. Normally use join, which also installs it."
+    )]
     RequestProof {
         /// Also write the provision to this file.
         #[arg(long)]
         out: Option<PathBuf>,
     },
     /// Request a proof (or read one with --provision-file) and join HoloFuel with it.
+    #[command(
+        long_about = "Join in one step after host-signup (or login) and verify-email. Checks email verification, obtains and saves a provision for this executor, then starts installation. Retries reuse the saved proof rather than registering the key again. --provision-file bypasses the index flow; --replace destroys the previous cell source chain."
+    )]
     Join {
         #[arg(long)]
         provision_file: Option<PathBuf>,
@@ -67,6 +79,33 @@ pub enum UnytFunctions {
 }
 
 impl UnytFunctions {
+    /// Check local prerequisites before trying to connect to the executor.
+    pub fn preflight(&self) -> Result<()> {
+        if matches!(
+            self,
+            Self::Join {
+                provision_file: None,
+                ..
+            }
+        ) {
+            load_session(&session_path())?;
+        }
+        Ok(())
+    }
+
+    pub fn check_auth(&self, admin: Option<&str>, tokenless: bool) -> Result<()> {
+        if self.index_only() || admin.is_some_and(|s| !s.is_empty()) {
+            return Ok(());
+        }
+        if matches!(self, Self::Join { .. }) {
+            bail!("unyt join needs the local admin credential: use --admin-credential <credential>; an app capability cannot join the wallet");
+        }
+        if !tokenless {
+            bail!("Unyt wallet commands are operator-only: use --admin-credential <credential>, or explicitly --no-capability for reads on a tokenless loopback executor; app capabilities do not grant wallet access");
+        }
+        Ok(())
+    }
+
     /// Commands that only talk to the index: no executor connection needed.
     pub fn index_only(&self) -> bool {
         matches!(
@@ -100,41 +139,24 @@ pub fn session_path() -> PathBuf {
 }
 
 pub fn save_session(path: &Path, session: &HostSession) -> Result<()> {
+    save_private_json(path, session)
+}
+
+/// Atomic private write shared by sessions and bearer-like membrane provisions.
+fn save_private_json(path: &Path, value: &impl Serialize) -> Result<()> {
     use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    // A leftover from an interrupted write: remove it (a symlink is removed, not followed).
-    match std::fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // 0600 from the open on, and never through a symlink.
-        options.mode(0o600).custom_flags(libc_o_nofollow());
-    }
-    let mut file = options.open(&tmp)?;
-    file.write_all(&serde_json::to_vec_pretty(session)?)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    // NamedTempFile exclusively creates a unique 0600 file in the destination directory.
+    // Only this invocation owns the inode it later renames; no shared .tmp path is unlinked.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(&serde_json::to_vec_pretty(value)?)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn libc_o_nofollow() -> i32 {
-    0o400000
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn libc_o_nofollow() -> i32 {
-    0x0100
 }
 
 pub fn load_session(path: &Path) -> Result<HostSession> {
@@ -144,7 +166,34 @@ pub fn load_session(path: &Path) -> Result<HostSession> {
             path.display()
         )
     })?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let session: HostSession = serde_json::from_slice(&bytes)?;
+    validate_index_url(&session.index)?;
+    Ok(session)
+}
+
+/// A provision is bound to the exact index, account and executor key that obtained it.
+#[derive(Serialize, Deserialize)]
+struct SavedProof {
+    index: String,
+    host_id: String,
+    agent_key: String,
+    provision: Value,
+}
+
+fn proof_path(session_file: &Path, key: &str) -> PathBuf {
+    // Encode rather than interpolate an untrusted key as a path component.
+    let key_hex: String = key.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let name = session_file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    session_file.with_file_name(format!("{name}.proof-{key_hex}.json"))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BetaTerms {
+    pub version: String,
+    pub text: String,
 }
 
 /// HTTP client for the hosting index.
@@ -177,23 +226,71 @@ async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
     ))
 }
 
+fn validate_index_url(base: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(base).context("invalid hosting index URL")?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("hosting index must be HTTPS (HTTP is allowed only on loopback), without credentials, query or fragment");
+    }
+    Ok(url)
+}
+
 impl IndexClient {
-    pub fn new(base: &str) -> Self {
-        IndexClient {
-            base: base.trim_end_matches('/').to_string(),
-            http: reqwest::Client::new(),
-        }
+    pub fn new(base: &str) -> Result<Self> {
+        let base = validate_index_url(base)?;
+        Ok(IndexClient {
+            base: base.as_str().trim_end_matches('/').to_string(),
+            // Never forward a password/body or bearer token across a redirect.
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+        })
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base, path)
     }
 
-    pub async fn register(&self, email: &str, password: &str) -> Result<HostSession> {
+    /// Only a 404 means an older index. Network/503/malformed terms fail closed.
+    pub async fn terms(&self) -> Result<Option<BetaTerms>> {
+        let res = self.http.get(self.url("/terms")).send().await?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body = json_or_error(res, "beta terms").await?;
+        let terms: BetaTerms = serde_json::from_value(body).context("invalid beta terms")?;
+        if terms.version.trim().is_empty() || terms.text.trim().is_empty() {
+            bail!("index returned empty beta terms");
+        }
+        Ok(Some(terms))
+    }
+
+    pub async fn register(
+        &self,
+        email: &str,
+        password: &str,
+        accepted: Option<&BetaTerms>,
+    ) -> Result<HostSession> {
+        let mut payload = json!({ "email": email, "password": password });
+        if let Some(terms) = accepted {
+            payload["acceptTerms"] = json!(true);
+            payload["termsVersion"] = json!(terms.version);
+        }
         let res = self
             .http
             .post(self.url("/hosts/register"))
-            .json(&json!({ "email": email, "password": password }))
+            .json(&payload)
             .send()
             .await?;
         let body = json_or_error(res, "register").await?;
@@ -334,21 +431,83 @@ fn read_line_no_echo() -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-/// Request a proof for the executor's agent key and hand it to the executor.
-pub async fn join_with<A, AF, J, JF>(
+fn accept_beta_terms(terms: &BetaTerms, accept_flag: bool) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    println!("Beta terms ({}):\n{}", terms.version, terms.text);
+    if accept_flag {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("beta terms not accepted; read the terms, then pass --accept-terms");
+    }
+    print!("Accept these beta terms? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        bail!("beta terms not accepted; no account was registered");
+    }
+    Ok(())
+}
+
+async fn proof_for_key(
     index: &IndexClient,
     session: &HostSession,
-    agent_key: A,
-    join: J,
-) -> Result<Value>
+    session_file: &Path,
+    key: &str,
+) -> Result<Value> {
+    let path = proof_path(session_file, key);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            // Corrupt/mismatched caches are not silently replaced by another proof request.
+            let saved: SavedProof = serde_json::from_slice(&bytes)
+                .with_context(|| format!("invalid saved proof at {}", path.display()))?;
+            if saved.agent_key != key
+                || saved.index != session.index
+                || saved.host_id != session.host_id
+            {
+                bail!("saved proof at {} belongs to another account or index; preserve it and select the original session before retrying", path.display());
+            }
+            eprintln!("Reusing saved provision at {}.", path.display());
+            return Ok(saved.provision);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    eprintln!("Requesting a provision from the hosting index for this agent key...");
+    let provision = index.request_proof(session, key).await?;
+    save_private_json(&path, &SavedProof {
+        index: session.index.clone(), host_id: session.host_id.clone(),
+        agent_key: key.to_string(), provision: provision.clone(),
+    }).with_context(|| "could not save the fetched provision; do not request another proof until local storage is repaired")?;
+    eprintln!("Saved provision at {} before installation.", path.display());
+    Ok(provision)
+}
+
+async fn require_verified(index: &IndexClient, session: &HostSession) -> Result<()> {
+    eprintln!("Checking host email verification...");
+    let me = index.me(session).await?;
+    if me.get("emailVerified").and_then(Value::as_bool) != Some(true) {
+        bail!("host email is not verified; run `ad4m unyt verify-email --code <code>` (or `ad4m unyt verify-email --resend`), then `ad4m unyt join`");
+    }
+    Ok(())
+}
+
+/// Save the proof before handing it to the executor; installation failure keeps it for retry.
+pub async fn join_with<A, AF, J, JF>(session_file: &Path, agent_key: A, join: J) -> Result<Value>
 where
     A: FnOnce() -> AF,
     AF: Future<Output = Result<String>>,
     J: FnOnce(Value) -> JF,
     JF: Future<Output = Result<Value>>,
 {
+    let session = load_session(session_file)?;
+    let index = IndexClient::new(&session.index)?;
+    require_verified(&index, &session).await?;
+    eprintln!("Reading the executor Unyt agent key...");
     let key = agent_key().await?;
-    let provision = index.request_proof(session, &key).await?;
+    let provision = proof_for_key(&index, &session, session_file, &key).await?;
+    eprintln!("Submitting the provision to the executor for verification and installation...");
     join(provision).await
 }
 
@@ -360,9 +519,20 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             .ok_or_else(|| anyhow!("no executor connection"))
     };
     match command {
-        UnytFunctions::HostSignup { email, index } => {
+        UnytFunctions::HostSignup {
+            email,
+            index,
+            accept_terms,
+        } => {
+            let index = IndexClient::new(&index)?;
+            let terms = index.terms().await?;
+            if let Some(terms) = &terms {
+                accept_beta_terms(terms, accept_terms)?;
+            } else {
+                println!("This index has no /terms endpoint (404); continuing with legacy signup.");
+            }
             let password = read_password()?;
-            let s = IndexClient::new(&index).register(&email, &password).await?;
+            let s = index.register(&email, &password, terms.as_ref()).await?;
             save_session(&path, &s)?;
             println!(
                 "Registered host {} on {}. A 6-digit code was sent to {}: run `ad4m unyt verify-email --code <code>`.",
@@ -371,24 +541,24 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         }
         UnytFunctions::Login { email, index } => {
             let password = read_password()?;
-            let s = IndexClient::new(&index).login(&email, &password).await?;
+            let s = IndexClient::new(&index)?.login(&email, &password).await?;
             save_session(&path, &s)?;
-            println!("Logged in as host {} on {}.", s.host_id, s.index);
+            println!("Logged in as host {} on {}. Next: `ad4m unyt join` (verify the email first if requested).", s.host_id, s.index);
         }
         UnytFunctions::VerifyEmail { code, resend } => {
             let s = load_session(&path)?;
-            let index = IndexClient::new(&s.index);
+            let index = IndexClient::new(&s.index)?;
             if resend {
                 index.resend_verification(&s).await?;
                 println!("A new code was sent to {}.", s.email);
             } else if let Some(code) = code {
                 index.verify_email(&s, &code).await?;
-                println!("Email verified.");
+                println!("Email verified. Next: `ad4m unyt join`.");
             }
         }
         UnytFunctions::DeleteHost => {
             let s = load_session(&path)?;
-            IndexClient::new(&s.index).delete_host(&s).await?;
+            IndexClient::new(&s.index)?.delete_host(&s).await?;
             let _ = std::fs::remove_file(&path);
             println!("Deleted host {} on {}.", s.host_id, s.index);
         }
@@ -405,10 +575,12 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 .ws()
                 .call("runtime.unytAgentKey", json!({}))
                 .await?;
-            let provision = IndexClient::new(&s.index).request_proof(&s, &key).await?;
+            let index = IndexClient::new(&s.index)?;
+            require_verified(&index, &s).await?;
+            let provision = proof_for_key(&index, &s, &path, &key).await?;
             let text = serde_json::to_string_pretty(&provision)?;
             if let Some(out) = out {
-                std::fs::write(&out, &text)?;
+                save_private_json(&out, &provision)?;
             }
             println!("{text}");
         }
@@ -426,10 +598,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                     )
                     .await?
             } else {
-                let s = load_session(&path)?;
                 join_with(
-                    &IndexClient::new(&s.index),
-                    &s,
+                    &path,
                     || async {
                         c.ws()
                             .call::<String>("runtime.unytAgentKey", json!({}))
@@ -451,7 +621,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         }
         UnytFunctions::Status => {
             if let Ok(s) = load_session(&path) {
-                match IndexClient::new(&s.index).me(&s).await {
+                match IndexClient::new(&s.index)?.me(&s).await {
                     Ok(me) => println!(
                         "host: {} on {} (email verified: {})",
                         s.host_id,
@@ -507,7 +677,8 @@ mod tests {
             .create_async()
             .await;
         let s = IndexClient::new(&server.url())
-            .register("a@b.c", "longpassword")
+            .unwrap()
+            .register("a@b.c", "longpassword", None)
             .await
             .unwrap();
         m.assert_async().await;
@@ -557,6 +728,7 @@ mod tests {
             .create_async()
             .await;
         IndexClient::new(&server.url())
+            .unwrap()
             .verify_email(&s, " 123456\n")
             .await
             .unwrap();
@@ -573,6 +745,7 @@ mod tests {
             .create_async()
             .await;
         let err = IndexClient::new(&server.url())
+            .unwrap()
             .login("a@b.c", "x")
             .await
             .unwrap_err()
@@ -595,6 +768,7 @@ mod tests {
             .await;
         let s = session(&server);
         let got = IndexClient::new(&server.url())
+            .unwrap()
             .request_proof(&s, "uhCAkMe")
             .await
             .unwrap();
@@ -612,6 +786,7 @@ mod tests {
             .await;
         let s = session(&server);
         let err = IndexClient::new(&server.url())
+            .unwrap()
             .request_proof(&s, "uhCAkMe")
             .await
             .unwrap_err()
@@ -630,6 +805,7 @@ mod tests {
             .await;
         let s = session(&server);
         let err = IndexClient::new(&server.url())
+            .unwrap()
             .request_proof(&s, "uhCAkMe")
             .await
             .unwrap_err()
@@ -647,11 +823,18 @@ mod tests {
             .create_async()
             .await;
         let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
         let seen2 = seen.clone();
         let out = join_with(
-            &IndexClient::new(&server.url()),
-            &s,
+            &path,
             || async { Ok("uhCAkMe".to_string()) },
             |p| async move {
                 *seen2.lock().unwrap() = Some(p);
@@ -662,5 +845,333 @@ mod tests {
         .unwrap();
         assert_eq!(out, json!({ "dnaHash": "uhC0k" }));
         assert_eq!(seen.lock().unwrap().clone(), Some(provision()));
+    }
+    #[tokio::test]
+    async fn join_without_a_session_gives_guidance_before_any_executor_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = join_with(
+            &dir.path().join("missing.json"),
+            || async { panic!("must not contact the executor") },
+            |_| async { panic!("must not install") },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("host-signup") && err.contains("login"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn join_requires_verified_email_before_requesting_a_key_or_proof() {
+        let mut server = mockito::Server::new_async().await;
+        let me = server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":false}"#)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &session(&server)).unwrap();
+        let err = join_with(
+            &path,
+            || async { panic!("must not request a key") },
+            |_| async { panic!("must not install") },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("verify-email --code") && err.contains("--resend"),
+            "{err}"
+        );
+        me.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn join_retry_reuses_a_proof_saved_before_a_failed_install() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let request = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &session(&server)).unwrap();
+        let cache = proof_path(&path, "uhCAkMe");
+        let cache_ref = &cache;
+        let err = join_with(
+            &path,
+            || async { Ok("uhCAkMe".into()) },
+            |p| async move {
+                assert_eq!(p, provision());
+                let saved: SavedProof =
+                    serde_json::from_slice(&std::fs::read(cache_ref).unwrap()).unwrap();
+                assert_eq!(saved.provision, provision());
+                bail!("executor unavailable")
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("executor unavailable"));
+        let out = join_with(
+            &path,
+            || async { Ok("uhCAkMe".into()) },
+            |p| async move {
+                assert_eq!(p, provision());
+                Ok(json!({"installed":true}))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, json!({"installed":true}));
+        request.assert_async().await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(cache).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_proofs_are_not_reused_for_another_key_or_account() {
+        let mut server = mockito::Server::new_async().await;
+        let request = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({"agent_key":"key-b"})))
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let s = session(&server);
+        save_private_json(
+            &proof_path(&path, "key-a"),
+            &SavedProof {
+                index: s.index.clone(),
+                host_id: s.host_id.clone(),
+                agent_key: "key-a".into(),
+                provision: json!({"old":true}),
+            },
+        )
+        .unwrap();
+        let index = IndexClient::new(&s.index).unwrap();
+        assert_eq!(
+            proof_for_key(&index, &s, &path, "key-b").await.unwrap(),
+            provision()
+        );
+        let mut other = s.clone();
+        other.host_id = "other".into();
+        let err = proof_for_key(&index, &other, &path, "key-b")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("another account"), "{err}");
+        request.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn signup_sends_explicit_acceptance_and_the_displayed_terms_version() {
+        let mut server = mockito::Server::new_async().await;
+        let terms_request = server
+            .mock("GET", "/terms")
+            .with_body(r#"{"version":"beta-v1","text":"Test beta terms"}"#)
+            .create_async()
+            .await;
+        let register = server.mock("POST", "/hosts/register")
+            .match_body(mockito::Matcher::Json(json!({
+                "email":"a@b.c", "password":"longpassword", "acceptTerms":true, "termsVersion":"beta-v1"
+            }))).with_body(r#"{"hostId":"h1","authToken":"tok"}"#).create_async().await;
+        let index = IndexClient::new(&server.url()).unwrap();
+        let terms = index.terms().await.unwrap().unwrap();
+        accept_beta_terms(&terms, true).unwrap();
+        let got = index
+            .register("a@b.c", "longpassword", Some(&terms))
+            .await
+            .unwrap();
+        assert_eq!(got, session(&server));
+        terms_request.assert_async().await;
+        register.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn only_missing_terms_are_legacy_not_server_errors_or_invalid_terms() {
+        for (status, body, legacy) in [
+            (404, "", true),
+            (503, r#"{"error":"unavailable"}"#, false),
+            (200, r#"{"version":"","text":""}"#, false),
+            (200, r#"{"version":"beta-v1"}"#, false),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let request = server
+                .mock("GET", "/terms")
+                .with_status(status)
+                .with_body(body)
+                .create_async()
+                .await;
+            let got = IndexClient::new(&server.url()).unwrap().terms().await;
+            if legacy {
+                assert!(got.unwrap().is_none());
+            } else {
+                assert!(got.is_err());
+            }
+            request.assert_async().await;
+        }
+    }
+    #[test]
+    fn help_and_accept_terms_flag_are_exposed() {
+        use clap::{CommandFactory, Parser};
+        #[derive(Debug, Parser)]
+        struct Args {
+            #[command(subcommand)]
+            command: UnytFunctions,
+        }
+        Args::command().debug_assert();
+        let args = Args::try_parse_from([
+            "ad4m-unyt",
+            "host-signup",
+            "--email",
+            "a@b.c",
+            "--accept-terms",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            UnytFunctions::HostSignup {
+                accept_terms: true,
+                ..
+            }
+        ));
+        let help = Args::try_parse_from(["ad4m-unyt", "join", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            help.contains("verify-email") && help.contains("saved proof"),
+            "{help}"
+        );
+    }
+    #[test]
+    fn unyt_auth_rejects_app_capabilities_before_the_connect_flow() {
+        let join = UnytFunctions::Join {
+            provision_file: Some("proof.json".into()),
+            replace: false,
+        };
+        assert!(join
+            .check_auth(None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("local admin credential"));
+        assert!(join.check_auth(None, true).is_err());
+        assert!(join.check_auth(Some("admin"), false).is_ok());
+        for read in [
+            UnytFunctions::Status,
+            UnytFunctions::AgentKey,
+            UnytFunctions::RequestProof { out: None },
+        ] {
+            assert!(read.check_auth(None, false).is_err());
+            assert!(read.check_auth(None, true).is_ok());
+            assert!(read.check_auth(Some("admin"), false).is_ok());
+        }
+    }
+
+    #[test]
+    fn index_credentials_require_https_or_exact_loopback() {
+        for url in [
+            "https://hosting.ad4m.dev",
+            "http://127.0.0.1:1234",
+            "http://[::1]:1234",
+            "http://localhost:1234",
+        ] {
+            assert!(IndexClient::new(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://hosting.ad4m.dev",
+            "http://localhost.evil.test",
+            "http://192.168.1.1",
+            "ftp://localhost",
+            "https://user:password@example.com",
+            "https://example.com/#fragment",
+        ] {
+            assert!(IndexClient::new(url).is_err(), "{url}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(
+            &path,
+            &HostSession {
+                index: "http://example.com".into(),
+                host_id: "h".into(),
+                auth_token: "secret".into(),
+                email: "a@b.c".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            load_session(&path).is_err(),
+            "existing sessions must be validated too"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_redirects_do_not_forward_credentials() {
+        let mut server = mockito::Server::new_async().await;
+        let mut destination = mockito::Server::new_async().await;
+        let rejected = destination
+            .mock("POST", "/leak")
+            .expect(0)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/login")
+            .with_status(307)
+            .with_header("location", &format!("{}/leak", destination.url()))
+            .create_async()
+            .await;
+        assert!(IndexClient::new(&server.url())
+            .unwrap()
+            .login("a@b.c", "secret")
+            .await
+            .is_err());
+        rejected.assert_async().await;
+    }
+
+    #[test]
+    fn concurrent_session_saves_never_rename_another_invocations_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|i| {
+                let path = dir.path().join(format!("a.{i}"));
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let session = HostSession {
+                        index: "https://example.com".into(),
+                        host_id: format!("host-{i}"),
+                        auth_token: format!("token-{i}"),
+                        email: "a@b.c".into(),
+                    };
+                    barrier.wait();
+                    save_session(&path, &session).unwrap();
+                    assert_eq!(load_session(&path).unwrap(), session);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 8);
     }
 }
