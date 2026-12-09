@@ -381,7 +381,10 @@ impl HolochainService {
         // Held for the whole install: every caller (Unyt service, conductor extension,
         // native paths) passes here, so none can skip the alliance generation.
         let _alliance_mutation = AllianceMutation::begin(
-            install_app_payload.installed_app_id.as_deref().unwrap_or_default(),
+            install_app_payload
+                .installed_app_id
+                .as_deref()
+                .unwrap_or_default(),
         );
 
         let mut app_id = install_app_payload.installed_app_id.clone().unwrap();
