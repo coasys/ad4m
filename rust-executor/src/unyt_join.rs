@@ -909,7 +909,7 @@ mod tests {
         assert!(failed_install_state(Some(&previous), "B", Some("unknown")).is_err());
     }
 
-    /// #2075: network setup failing on a kept same-DNA cell reports that the wallet is intact.
+    /// Network setup failing on a kept same-DNA cell reports that the wallet is intact.
     #[test]
     fn network_failure_on_a_kept_same_dna_cell_reports_an_intact_wallet() {
         let previous = StoredProvision {
