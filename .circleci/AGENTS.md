@@ -95,6 +95,10 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   compiles rust-executor only as a cfg(test) harness, which these tests do
   not link, and that job is already the long one. `draft_gate`, so a PR
   whose base is not dev still runs them.
+- `we-live` (light pool, after `build`, `heavy_gate`) runs WE's live tests
+  (`pnpm verify:ad4m`, `scripts/build-we.sh verify`) from the `we` submodule
+  against the stashed executor. Not a required check: the suite lists cases AD4M
+  is known to fail.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.
@@ -122,10 +126,21 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
 ### Release artefacts
 
-CircleCI does not build them; GitHub workflows do. `publish.yml` (a release) and
-`publish_staging.yml` (a prerelease) build the headless executor for Linux x86_64 and
-macOS arm64, start each with `--version`, and upload it with its `.sha256` line made by
-`scripts/release-checksum.sh`. `publish-images.yml` tests and pushes the `identity-store`
+CircleCI does not build them; GitHub workflows do. `publish.yml` (push to `main`, a draft
+release) and `publish_staging.yml` (push to `staging`, a published prerelease) call
+`.github/workflows/build-apps.yml`, which builds:
+
+- the headless executor and the CLI client for Linux x86_64 and macOS arm64, each started
+  with `--version`;
+- the Coasys app from the `we` submodule against that same commit (`scripts/build-we.sh`):
+  AppImage, signed and notarised dmg, signed APK, a TestFlight upload, and the we-web deploy
+  to Netlify (`--prod` for `main`, the `staging` alias for `staging`).
+
+Every release file gets its `.sha256` line from `scripts/release-checksum.sh`. A job whose
+signing or deploy secret is not set fails and names it. `build-we.yml` runs the same builds
+unsigned, uploading nothing, on a PR that touches `we` or how it is built. `bump-we.yml`
+keeps one PR moving `we` to WE `dev`'s head. `agent-tools-release.yml` publishes the agent
+tools the executor compiles in, on an `agent-tools-v<version>` tag. `publish-images.yml` tests and pushes the `identity-store`
 and `link-server` images on their own tags, and writes the digest into the tag's release
 (`.github/actions/record-image-release`). The `deploy-scripts` job runs
 `scripts/release-checksum.test.sh`.

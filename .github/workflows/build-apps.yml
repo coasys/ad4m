@@ -1,0 +1,430 @@
+# Every release artefact, built and, when `publish` is set, released. publish_staging.yml and
+# publish.yml call it with a release to upload to; build-we.yml calls it without, for a pull
+# request: the same builds, unsigned, and nothing leaves the run. The executor and the custody
+# binary are built once per platform and handed to the desktop app's job as a run artefact.
+name: Build apps
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: Sign, and upload to the release, TestFlight and Netlify.
+        type: boolean
+        required: true
+      channel:
+        description: staging or production. Used when publishing.
+        type: string
+        default: ''
+      upload_url:
+        description: The upload_url of the release. Used when publishing.
+        type: string
+        default: ''
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  # Strip symbols from the binaries that ship: the executor drops from ~368 MB to ~293 MB. Local
+  # release builds keep theirs, so a developer's panic backtrace still names functions.
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  executor-linux:
+    runs-on: ubuntu-latest
+    container:
+      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      # Rust toolchain configured via rust-toolchain.toml (auto-detected by rustup)
+      - name: Verify Rust toolchain
+        run: rustc --version && cargo --version && rustup target list --installed | grep wasm
+
+      - name: pnpm Install
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Build the executor, the CLI client and the custody binary
+        env:
+          RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
+        run: |
+          pnpm build-libs
+          cargo build --release --locked -p ad4m-custody --bin ad4m-custody
+
+      # The headless executor that servers run is this asset, not a build of their own. It starts
+      # here (`--version` needs no data folder).
+      - name: Check the headless executor
+        run: |
+          target/release/ad4m-executor --version
+          echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+      - name: Release the CLI client
+        if: inputs.publish
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: target/release/ad4m
+          name: ad4m-cli-client-linux-${{ env.VERSION }}-x64
+          upload_url: ${{ inputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Release the executor
+        if: inputs.publish
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: target/release/ad4m-executor
+          name: ad4m-cli-executor-linux-${{ env.VERSION }}-x64
+          upload_url: ${{ inputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: executor-linux
+          path: |
+            target/release/ad4m-executor
+            target/release/ad4m-custody
+          if-no-files-found: error
+          retention-days: 1
+
+  executor-macos:
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      # ARM64 B/BL range fix: -ld_classic is set in .cargo/config.toml
+      # via [target.aarch64-apple-darwin] rustflags to ensure it reaches
+      # cargo through turbo. ld_classic generates branch island stubs.
+    steps:
+      - uses: actions/checkout@v4
+
+      # .cargo/config.toml links aarch64-apple-darwin with the Command Line Tools' ld-classic (the
+      # executor is past the B/BL range of ld-prime's output). The runner image's default Xcode is
+      # kept; the step fails early when the image no longer ships that linker.
+      - name: Check ld-classic (branch islands)
+        run: |
+          xcodebuild -version
+          ls -la /Library/Developer/CommandLineTools/usr/bin/ld-classic
+
+      # Rust toolchain configured via rust-toolchain.toml
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      # The shared key hashes the manifests: env!("CARGO_PKG_VERSION") is baked in at compile
+      # time and would not update from a stale cache.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-executor
+          cache-all-crates: true
+          shared-key: release-v13-${{ hashFiles('rust-executor/Cargo.toml', 'cli/Cargo.toml') }}
+
+      - name: Install GO
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.6'
+
+      - name: Install Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install dependencies (macOS)
+        run: |
+          brew install protobuf cmake
+          npm install -g node-gyp
+
+      - name: pnpm Install
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Build the executor, the CLI client and the custody binary
+        env:
+          RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
+        run: |
+          pnpm build-libs
+          cargo build --release --locked -p ad4m-custody --bin ad4m-custody
+
+      # Apple silicon only (no macOS Intel build). The binary is arm64 and starts here.
+      - name: Check the headless executor
+        run: |
+          bin=target/release/ad4m-executor
+          [ "$(lipo -archs "$bin")" = arm64 ] || { echo "$bin is $(lipo -archs "$bin"), not arm64"; exit 1; }
+          "$bin" --version
+          echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+      - name: Release the CLI client
+        if: inputs.publish
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: target/release/ad4m
+          name: ad4m-cli-client-macos-${{ env.VERSION }}-aarch64
+          upload_url: ${{ inputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Release the executor
+        if: inputs.publish
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: target/release/ad4m-executor
+          name: ad4m-cli-executor-macos-${{ env.VERSION }}-aarch64
+          upload_url: ${{ inputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: executor-macos
+          path: |
+            target/release/ad4m-executor
+            target/release/ad4m-custody
+          if-no-files-found: error
+          retention-days: 1
+
+  electron-linux:
+    needs: executor-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-build-we
+
+      # electron-builder's AppImage tooling runs from an AppImage itself.
+      - name: Install libfuse2
+        run: sudo apt-get update && sudo apt-get install -y libfuse2
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: executor-linux
+          path: ${{ runner.temp }}/executor
+
+      - name: Build the AppImage
+        env:
+          AD4M_EXECUTOR: ${{ runner.temp }}/executor/ad4m-executor
+          AD4M_CUSTODY: ${{ runner.temp }}/executor/ad4m-custody
+        run: WE_VERSION_NAME="$VERSION" scripts/build-we.sh electron-linux
+
+      - name: Release the AppImage
+        if: inputs.publish
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: target/we/electron-linux/Coasys.AppImage
+          name: Coasys-${{ env.VERSION }}-linux-x64.AppImage
+          upload_url: ${{ inputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  electron-mac:
+    needs: executor-macos
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require the signing secrets
+        if: inputs.publish
+        uses: ./.github/actions/require-secrets
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          names: APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+
+      - uses: ./.github/actions/setup-build-we
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: executor-macos
+          path: ${{ runner.temp }}/executor
+
+      - name: Build the dmg
+        env:
+          AD4M_EXECUTOR: ${{ runner.temp }}/executor/ad4m-executor
+          AD4M_CUSTODY: ${{ runner.temp }}/executor/ad4m-custody
+          CSC_LINK: ${{ inputs.publish && secrets.APPLE_CERTIFICATE || '' }}
+          CSC_KEY_PASSWORD: ${{ inputs.publish && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_ID: ${{ inputs.publish && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ inputs.publish && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ inputs.publish && secrets.APPLE_TEAM_ID || '' }}
+        run: WE_VERSION_NAME="$VERSION" scripts/build-we.sh electron-mac
+
+      # electron-builder only warns when it skips notarising: check what was made.
+      - name: Check the signature and the notarisation
+        if: inputs.publish
+        run: |
+          app="we/apps/we-electron/dist-electron/mac-arm64/Coasys.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+
+      - name: Release the dmg
+        if: inputs.publish
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: target/we/electron-mac/Coasys.dmg
+          name: Coasys-${{ env.VERSION }}-macos-aarch64.dmg
+          upload_url: ${{ inputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require the signing secrets
+        if: inputs.publish
+        uses: ./.github/actions/require-secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        with:
+          names: ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
+
+      - uses: ./.github/actions/setup-build-we
+
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c
+        with:
+          allow-snapshots: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Decode the upload keystore
+        if: inputs.publish
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/upload.keystore"
+          echo "WE_RELEASE_STORE_FILE=$RUNNER_TEMP/upload.keystore" >> "$GITHUB_ENV"
+
+      - name: Build the APK
+        env:
+          WE_RELEASE_STORE_PASSWORD: ${{ inputs.publish && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          WE_RELEASE_KEY_ALIAS: ${{ inputs.publish && secrets.ANDROID_KEY_ALIAS || '' }}
+          WE_RELEASE_KEY_PASSWORD: ${{ inputs.publish && secrets.ANDROID_KEY_PASSWORD || '' }}
+        run: WE_VERSION_NAME="$VERSION" scripts/build-we.sh android
+
+      - name: Release the APK
+        if: inputs.publish
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: target/we/android/Coasys.apk
+          name: Coasys-${{ env.VERSION }}-android.apk
+          upload_url: ${{ inputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Unpublished: a simulator build. Published: an archive signed for the App Store, sent to
+  # TestFlight.
+  ios:
+    # Capacitor 8 needs Xcode 26.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require the signing secrets
+        if: inputs.publish
+        uses: ./.github/actions/require-secrets
+        env:
+          IOS_DIST_CERT_BASE64: ${{ secrets.IOS_DIST_CERT_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_BASE64: ${{ secrets.ASC_KEY_BASE64 }}
+        with:
+          names: IOS_DIST_CERT_BASE64 IOS_DIST_CERT_PASSWORD IOS_PROVISION_PROFILE_BASE64 ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_BASE64
+
+      - uses: ./.github/actions/setup-build-we
+
+      - name: Install the certificate and the provisioning profile
+        if: inputs.publish
+        env:
+          IOS_DIST_CERT_BASE64: ${{ secrets.IOS_DIST_CERT_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+        run: |
+          keychain="$RUNNER_TEMP/build.keychain-db"
+          keychain_password="$(uuidgen)"
+          printf '%s' "$IOS_DIST_CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/dist.p12" -k "$keychain" -P "$IOS_DIST_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          profile="$RUNNER_TEMP/app.mobileprovision"
+          printf '%s' "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode > "$profile"
+          uuid="$(security cms -D -i "$profile" | plutil -extract UUID raw -)"
+          for dir in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+            mkdir -p "$dir"
+            cp "$profile" "$dir/$uuid.mobileprovision"
+          done
+          echo "IOS_PROVISION_PROFILE=$profile" >> "$GITHUB_ENV"
+
+      - name: Build the iOS app
+        run: WE_VERSION_NAME="$VERSION" scripts/build-we.sh ios
+
+      - name: Upload to TestFlight
+        if: inputs.publish
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_BASE64: ${{ secrets.ASC_KEY_BASE64 }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          printf '%s' "$ASC_KEY_BASE64" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8"
+          xcrun altool --upload-app --type ios --file target/we/ios/Coasys.ipa \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require the Netlify secrets
+        if: inputs.publish
+        uses: ./.github/actions/require-secrets
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+        with:
+          names: NETLIFY_AUTH_TOKEN NETLIFY_SITE_ID
+
+      - uses: ./.github/actions/setup-build-we
+
+      - name: Build we-web
+        env:
+          # Developer features everywhere but production.
+          WE_DEV_FEATURES: ${{ inputs.channel != 'production' }}
+        run: scripts/build-we.sh web
+
+      # Deployed from a folder of its own: inside WE's workspace the Netlify CLI asks which
+      # package is meant. The redirects travel in the build output.
+      - name: Deploy to Netlify
+        if: inputs.publish
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+        run: |
+          case "$CHANNEL" in
+            production) where=--prod ;;
+            staging) where=--alias=staging ;;
+            *) echo "::error::unknown channel '$CHANNEL'"; exit 1 ;;
+          esac
+          deploy="$(mktemp -d)"
+          cp -R we/apps/we-web/dist "$deploy/dist"
+          cd "$deploy"
+          npx --yes netlify-cli@27.25.0 deploy --dir=dist --no-build "$where"

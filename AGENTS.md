@@ -31,6 +31,17 @@ before you work there.
 | `docs-src/` | Docs site and language interface specs (`language-interface-spec.md`, `host-contract.md`) |
 | `mental-models/` | `mental-models/README.md` (the mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code) |
 | `planning/` | Dated design specs |
+| `we/` | git submodule: WE (the Coasys apps), https://github.com/coasys/we. Not part of this repo's pnpm or Cargo workspace; its own `AGENTS.md` |
+
+## The WE submodule
+
+Check it out with `git submodule update --init we`. `scripts/build-we.sh <target>`
+(`web`, `electron-linux`, `electron-mac`, `android`, `ios`, `agent-tools`,
+`verify`) builds or tests WE against the ad4m code of this checkout: the
+`@coasys/*` packages, the phone's Rust and the executor all come from here, not
+from the versions WE pins. The release workflows, the PR check and CircleCI's
+`we-live` job all run it; its header lists the environment it reads. Change WE in
+coasys/we, then move the submodule (`bump-we.yml` does so daily).
 
 There is no `executor/` package any more: ignore references to it in older docs.
 

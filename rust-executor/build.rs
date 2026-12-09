@@ -10,10 +10,11 @@ const ALLIANCE_DNA_URL: &str =
 const ALLIANCE_DNA_SHA256: &str =
     "5ef488a86689d4135004937b691b4896e9d2a53ede64de43a0165896e152658e";
 
-/// WE's agent tools (`@we/agent-tools`), as a WE release publishes them: the bundle and its
-/// manifest, which `src/tool_bundles/builtin.rs` compiles in. To take a new release, set the
+/// WE's agent tools (`@we/agent-tools`), as an ad4m release publishes them: the bundle and its
+/// manifest, which `src/tool_bundles/builtin.rs` compiles in. `.github/workflows/agent-tools-release.yml`
+/// builds them from `we/` on an `agent-tools-v<version>` tag. To take a new release, set the
 /// version, and the two hashes to the ones in that release's `SHA256SUMS`
-/// (https://github.com/coasys/we/releases/tag/agent-tools-v<version>).
+/// (https://github.com/coasys/ad4m/releases/tag/agent-tools-v<version>).
 const WE_AGENT_TOOLS_VERSION: &str = "0.2.0";
 const WE_AGENT_TOOLS_FILES: [(&str, &str); 2] = [
     (
@@ -179,7 +180,7 @@ fn download_we_agent_tools() {
         }
 
         let url = format!(
-            "https://github.com/coasys/we/releases/download/agent-tools-v{}/{}",
+            "https://github.com/coasys/ad4m/releases/download/agent-tools-v{}/{}",
             WE_AGENT_TOOLS_VERSION, name
         );
         println!(

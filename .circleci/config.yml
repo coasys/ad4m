@@ -1357,6 +1357,35 @@ jobs:
           name: Perf history unit tests
           command: cd ./tests/js && pnpm run test-perf-unit
 
+  # WE's live tests (`pnpm verify:ad4m`) from the `we` submodule, with this commit's SDK and the
+  # executor `build` made. Not a required check: the suite lists cases AD4M is known to fail.
+  we-live:
+    machine: true
+    resource_class: coasys/marvin-light
+    steps:
+      - fix_workdir
+      - checkout
+      - heavy_gate
+      - setup_env
+      - restore_binaries
+      - run:
+          # fix_workdir may have removed .git and with it the submodule's, leaving a we/ whose
+          # gitdir is gone.
+          name: Check out WE
+          command: |
+            if [ -e we/.git ] && ! git -C we rev-parse --git-dir >/dev/null 2>&1; then rm -rf we; fi
+            git submodule sync we
+            git submodule update --init --depth 1 --force we
+      - run:
+          name: WE live tests
+          command: scripts/build-we.sh verify
+          no_output_timeout: 20m
+      - run:
+          # The workdir persists across jobs; WE's node_modules would stay on the runner's disk.
+          name: Remove the WE checkout
+          command: git submodule deinit --force we
+          when: always
+
   # The regular JS integration suite: local bootstrap languages only, no
   # Holochain conductor. Two-executor suites share languages, neighbourhoods
   # and agent profiles through the shared stores (tests/js/utils/sharedStores.ts).
@@ -2349,7 +2378,7 @@ jobs:
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             # -x follows `source`d files, so a sourced helper is checked too.
             "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh \
-              scripts/release-checksum.sh scripts/release-checksum.test.sh
+              scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh
             # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
             "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh
             rm -rf "$dir"
@@ -2362,6 +2391,11 @@ jobs:
           # checks a download with `sha256sum -c` and refuses an altered one. No network.
           name: release-checksum.sh test
           command: bash scripts/release-checksum.test.sh
+      - run:
+          # What scripts/build-we.sh runs to point WE at this checkout's packages and to number a
+          # phone build. Node only, no network.
+          name: build-we.sh helper tests
+          command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs
       - run:
           name: docker AI env test
           # docker/ai-env.sh against a fake executor: the AD4M_AI_* variables register
@@ -2393,6 +2427,9 @@ workflows:
           requires:
             - build
       - integration-tests-js:
+          requires:
+            - build
+      - we-live:
           requires:
             - build
       # On a PR unless every changed file is on its skip list (the job's path gate).

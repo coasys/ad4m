@@ -61,9 +61,7 @@ Expected: no output. `readlink ~/.local/share/ad4m/current` prints
 Each release on GitHub carries the headless executor for Linux x86_64
 (`ad4m-cli-executor-linux-<version>-x64`) and macOS on Apple silicon
 (`ad4m-cli-executor-macos-<version>-aarch64`), each with a `.sha256` file
-beside it. There is no macOS Intel build. Staging releases also carry a
-Windows build (`ad4m-cli-executor-windows-<version>-x64.exe`) without a
-`.sha256`; stable releases have none. Download the
+beside it. There is no macOS Intel and no Windows build. Download the
 binary and its `.sha256` into one directory and check it there:
 
 ```bash

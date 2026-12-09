@@ -1,0 +1,83 @@
+# Keeps one open pull request that moves the `we` submodule to the head of WE's dev branch.
+#
+# Every run starts from dev, commits the new gitlink and force-pushes it to one branch, so there is
+# at most one such PR and it always names the newest commit. When dev's `we` already is WE's head,
+# the run does nothing, and closes a PR that is left over.
+#
+# A PR opened with GITHUB_TOKEN starts no workflows of its own, so this starts "Build WE" on the
+# branch itself. Opening a PR needs the repository setting "Allow GitHub Actions to create and
+# approve pull requests" (Settings -> Actions -> General).
+name: Bump WE
+
+on:
+  schedule:
+    - cron: '47 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the branch
+  pull-requests: write # open and update the PR
+  actions: write # start Build WE on the branch
+
+concurrency:
+  group: bump-we
+  cancel-in-progress: false
+
+env:
+  BRANCH: bot/bump-we
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+
+      - name: Move we to WE dev's head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="$(git config -f .gitmodules submodule.we.url)"
+          head="$(git ls-remote "$url" refs/heads/dev | cut -f1)"
+          [ -n "$head" ] || { echo "::error::$url has no dev branch"; exit 1; }
+          current="$(git rev-parse HEAD:we)"
+          number="$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=${GITHUB_REPOSITORY_OWNER}:$BRANCH&state=open" -q '.[0].number // empty')"
+
+          if [ "$head" = "$current" ]; then
+            echo "we is already at WE dev's head, $head"
+            if [ -n "$number" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -f state=closed -q .html_url
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH"
+            fi
+            exit 0
+          fi
+
+          # Nothing to push when the branch already holds this commit and still merges into dev.
+          if [ -n "$number" ] && git fetch -q --depth 1 origin "$BRANCH" &&
+            [ "$(git rev-parse FETCH_HEAD:we)" = "$head" ] &&
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number" -q .mergeable)" != false ]; then
+            echo "#$number is already at $head"
+            exit 0
+          fi
+
+          title="chore: move we to coasys/we@${head:0:9}"
+          printf '%s\n' \
+            "Moves the \`we\` submodule to WE dev's head: https://github.com/coasys/we/compare/$current...$head" \
+            "" \
+            "### Changelog" \
+            "" \
+            "The Coasys apps are built from coasys/we@${head:0:9}." > "$RUNNER_TEMP/body.md"
+
+          git switch -c "$BRANCH"
+          git update-index --cacheinfo "160000,$head,we"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "$title"
+          git push --force origin "$BRANCH"
+
+          if [ -n "$number" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -f title="$title" -F body="@$RUNNER_TEMP/body.md" -q .html_url
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/pulls" -f base=dev -f head="$BRANCH" -f title="$title" -F body="@$RUNNER_TEMP/body.md" -q .html_url
+          fi
+          gh workflow run build-we.yml --ref "$BRANCH"

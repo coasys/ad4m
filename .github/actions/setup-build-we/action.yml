@@ -1,0 +1,21 @@
+name: Set up a WE build
+description: >-
+  The WE submodule, Node and pnpm for scripts/build-we.sh. Sets VERSION (the version of this
+  checkout) for the later steps.
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch the WE submodule
+      shell: bash
+      run: git submodule update --init --depth 1 we
+
+    - uses: pnpm/action-setup@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+
+    - name: Read the version
+      shell: bash
+      run: echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
