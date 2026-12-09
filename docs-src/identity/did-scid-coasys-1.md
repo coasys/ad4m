@@ -916,8 +916,11 @@ first takes a master key still waiting in its inbox; else, when the note stands 
 for the index the vault keeps, it writes the mark (re-attesting a stale recovery pair with the
 master first) and clears the note. While a removal of the vault is pending, it leaves such a
 note and writes nothing. A note with open intents only (a crash before the receipt), or one that
-stands on a receipt for another index, it clears, a removal pending or not, and it writes
-nothing. When the note stands released it never writes `true`; with no note it repairs
+stands on a receipt for another index, proves nothing. When it holds no intent for the index the
+vault keeps, the device clears it, a removal pending or not, and goes on as with no note. An
+intent for that index waits while a removal of the vault is pending. Else, when the device's own
+`holderFact` says that it keeps none, the intent becomes a receipt and the device writes the
+mark; without such a fact it clears the note and goes on as with no note. When the note stands released it never writes `true`; with no note it repairs
 nothing, apart from a device the record already lists as holding the key on this vault (its
 entry names this vault's id) and whose own `holderFact` says that it keeps a key in this vault
 (of the index the vault keeps or an earlier one). Such a device re-attests a stale pair and
@@ -1318,7 +1321,10 @@ current master key:
   record version the write builds on. So that such a `false` never lands over a key the device
   got again, a device removes a receipt only after a record write of its own, also when its entry
   says `true` already: the `false` then builds on an old version, is refused and is checked
-  again, or lands first and the mark replaces it. A read that must not acquire a key or ask the
+  again, or lands first and the mark replaces it. A promote cut off before its receipt writes no
+  mark. The next refresh then marks from the device's intent when the `false` landed first, or
+  carries a listed entry forward, whose newer version stops a `false` still on its way. When that
+  write fails and the `false` lands after it, the entry stays `false`. A read that must not acquire a key or ask the
   person for anything, such as a list of devices, does not run a refresh, which takes a master
   key that arrives in the inbox. It runs the loss-only operation (`unlist_lost_master`), which
   makes this write and nothing else. It reads no inbox, so it writes also while a key waits there,

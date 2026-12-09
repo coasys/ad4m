@@ -129,9 +129,15 @@ master key for the person.
   inside the record's version check (`record::write_checked`). The record's versions order the writes, so a removal racing
   a mark either wrote its release before the mark's check (the mark writes `false`) or after
   it (its own `false` write comes later on the record). `refresh_master` repairs a mark only
-  from a landed note (`CustodyNote::landed`: a receipt for the kept index); a note with open
-  intents only is cleared and marks nothing (an under-claim after a crash between the store
-  and the receipt). With no note, a listed holder re-attests a stale pair or carries its mark to
+  from a landed note (`CustodyNote::landed`: a receipt for the kept index). A note with open
+  intents only proves nothing and is cleared (an under-claim after a crash between the store
+  and the receipt), with one exception: an intent for the kept index beside the device's own
+  holder fact that it keeps none becomes a receipt and is marked, unless the note stands
+  released or a removal of the vault is pending (which leaves the intent). That is the repair
+  for a `sweep_emptied` write still on its way over a promote cut off before its receipt; a
+  note cleared before it lands counts as no note in the same refresh, so a listed entry is
+  carried forward and the newer version stops the write. Not covered: that carry-forward
+  fails and the write lands after it. With no note, a listed holder re-attests a stale pair or carries its mark to
   the kept index only when its own holder fact says that it keeps a key in this vault
   (`keeps_here`): the entry's `holdsMaster`, `vault` and `masterIndex` are any record writer's
   word and prove no custody. `record::signed_copy` is the one reading of what a device signed;
