@@ -31,5 +31,6 @@ flow ──► ViaExecutor ─────┼─► WithEncKey ──► executo
 - [ad4m-identity-client/src/flows/](../../../../../ad4m-identity-client/src/flows): the flows.
 - [ad4m-identity-client/src/lib.rs](../../../../../ad4m-identity-client/src/lib.rs): `Clock`, `Random`.
 - [ad4m-identity-client/AGENTS.md](../../../../../ad4m-identity-client/AGENTS.md): the file map and the rules of the crate.
+- [ad4m-custody/AGENTS.md](../../../../../ad4m-custody/AGENTS.md), [ad4m-phone-custody/AGENTS.md](../../../../../ad4m-phone-custody/AGENTS.md), [ad4m-identity-steps/AGENTS.md](../../../../../ad4m-identity-steps/AGENTS.md): the apps' custody crates that run the flows (the desktop service, the phone's library, the steps both share).
 
 </details>
