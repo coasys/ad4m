@@ -195,7 +195,7 @@ impl Language {
         let controller = LanguageController::global_instance();
         let script = r#"JSON.stringify((await language.perspectiveSyncCurrentRevision()) ?? null)"#;
 
-        // Ordered, as `render`: the fallback sync (`share_links_missing_remotely`)
+        // Ordered, as `render`: the fallback sync (`ensure_public_links_are_shared`)
         // reads both as a fence. Run beside an in-flight commit, they would miss
         // its links, and the pass would commit them again.
         let result = controller

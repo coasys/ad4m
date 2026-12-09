@@ -58,6 +58,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Call policy** (`CallPolicy`, `SfuConfig`, link predicate `ad4m://sfu_config`): A link by the neighbourhood creator that sets the neighbourhood's call mode and mesh size. The call modes are `mesh`, `designated`, `gateway` and `cascaded`. Example: "The call policy sets the call mode `designated`." [SFU](agents/executor/services/sfu.md)
 
+**Bot** (`KeyLife::Bot`, `byBot`): A device key that a person's key log lists with the **bot mark**, and the agent that signs with it. It does not speak for the person. Example: "The bot writes a link, and the link has `person` and `byBot`." [Bots](agents/identity/person-identity/bots.md)
+
 **Capability** (`Capability { with: Resource, can }` in `agent/capabilities/types.rs`): A domain, a list of pointers and a list of verbs that together name one kind of action a caller may take. For languages, see Language capability. Example: "The capability `perspective` `QUERY` on `*` lets a caller query any perspective that it owns." [Capabilities](agents/access/capabilities.md)
 
 **Capability request** (`agent.requestCapability`, `agent.permitCapability`, `agent.generateJwt`): An app's request for a set of capabilities on one agent. The operator, or a session of that agent with `agent/PERMIT`, approves it, and the app redeems it with a six-digit code. Example: "The app sends a capability request and shows the six-digit code." [App grants](agents/access/app-grants.md)
@@ -66,11 +68,13 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Custody epoch** (`Vault::custody_epoch`): A value in the vault that changes each time the vault stores, promotes or forgets the kept master key of an identity, and each time a removal reserves it. A flow compares it to learn whether the kept key changed, or its removal began, during its work. Example: "The removal forgets the key only at the custody epoch that it read." [Master key](agents/identity/person-identity/master-key/README.md)
 
-**Custody service** (`--custody-channel`, `Principal::Custody`, `identity::custody`): The part of the desktop app that keeps the person's master key. It calls the executor over the custody channel with the custody credential. Example: "The custody service reads the sealed message from the executor's joined inbox." [Custody channel](agents/identity/person-identity/custody-channel.md)
+**Custody note** (`CustodyNote`, `Vault::custody_note`, `swap_custody_note`): What the vault keeps for one device key of a person identity about the master key mark that the private record owes: a stack of intents, receipts and releases. Example: "The next refresh reads the custody note and writes the mark." [Copies](agents/identity/person-identity/master-key/copies.md)
+
+**Custody service** (`--custody-channel`, `Principal::Custody`, `identity::custody`): The part of the desktop app that keeps the person's master key. It calls the executor over the custody channel with the custody credential. Example: "The custody service reads the sealed message from the executor's joined inbox." [Custody channel](agents/identity/person-identity/client-flows/custody-channel.md)
 
 **Device inbox** (`InboxAddress`, `InboxPayload`): The place in the identity store that holds sealed messages for one device of a person identity. A master key signs each message. Example: "The new device finds the offer in its device inbox." [Device inbox](agents/identity/person-identity/store-data/device-inbox.md)
 
-**Device key** (an agent's `did:key` in a `did:scid` key log, `record_agent_if_listed`): An agent key that the person's key log lists as one of its devices; the agent then speaks for the person. The executor holds device keys only, never the master keys. Example: "The phone's agent is a device key of the person's identity." [Person identity](agents/identity/person-identity/README.md)
+**Device key** (a `did:key` in a `did:scid` key log, `record_agent_if_listed`): A key that the person's key log lists as one of its devices. When it is an agent's key, the agent then speaks for the person, unless the key has the bot mark. A device without an executor has its own device key. The executor holds device keys only, never the master keys. Example: "The laptop's agent is a device key of the person's identity." [Person identity](agents/identity/person-identity/README.md)
 
 **Device string** (`DeviceString`, `identity.prepareDevice`): The short-lived text, shown also as a QR code, that names a device's signing key, encryption key, random value and identity store. A holder of an identity reads it and sends an offer to the device. Example: "The phone scans the device string of the headless executor." [Joining](agents/identity/person-identity/joining.md)
 
@@ -106,7 +110,9 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Holder** (`ad4m-identity-client`): An app that keeps the master key of a person identity and signs with it. Example: "The holder compares the match code and adds the device key." [Person identity](agents/identity/person-identity/README.md)
 
-**Holder fact** (`HolderFact`, `identity.signHolderFact`): A device's own signed word, in its entry of the private record, on whether it keeps the master key of the person identity, with a counter that rises with each new one. A claim to keep a master also carries that master's signature, made once and carried unchanged by later writes. Example: "The rotation sends the new key only where the holder fact says the device kept one." [Private record](agents/identity/person-identity/store-data/private-record.md)
+**Holder fact** (`HolderFact`, `identity.signHolderFact`): A device's own signed word, in its entry of the private record, on whether it keeps the master key of the person identity, and in which vault, with a counter that rises with each new one. A claim to keep a master also carries that master's signature, made once and carried unchanged by later writes. Example: "The rotation sends the new key only where the holder fact says the device kept one." [Private record](agents/identity/person-identity/store-data/private-record.md)
+
+**Holder mark** (`hold_mark`): The write of a device's `holdsMaster` in the private record from what its vault and custody note say. Example: "The holder mark names the vault id of the copy." [Copies](agents/identity/person-identity/master-key/copies.md)
 
 **Holochain service** (`HolochainService`, `HolochainServiceInterface`): The executor service that runs the embedded Holochain conductor behind one actor channel. Example: "Languages call Holochain through the Holochain service." [Holochain service](agents/executor/services/holochain.md)
 
@@ -208,7 +214,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Oxigraph store** (`SparqlStore` in `perspectives/sparql_store.rs`, `make_reifier_iri`): The store that holds all links of one perspective, on RocksDB. For each link, a reifier holds the author, timestamp, proof, verdict and link status. Example: "The Oxigraph store keeps the link's proof on its reifier." [Oxigraph store](perspectives/links/oxigraph-store.md) — not: SPARQL store
 
-**Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person. Example: "The laptop and phone agents speak for one person identity." [Person identity](agents/identity/person-identity/README.md)
+**Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person, except bots. Example: "The laptop and phone agents speak for one person identity." [Person identity](agents/identity/person-identity/README.md)
 
 **Person profile** (`IdentityService::publish_person_profile` in `identity/person.rs`): The agent record published under a person's `did:scid`, signed by one of its device keys. A device agent's profile publish writes it too. Example: "The phone's new name shows on the person profile." [Person identity](agents/identity/person-identity/README.md)
 
@@ -288,8 +294,12 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **User token** (`generate_user_jwt`): A JWT that the executor issues at a password or email-code login, with the DID of a managed agent as its `sub`. Its grant holds the default user capabilities. Example: "`user.login` returns the user token." [Managed agents](agents/executor/managed-agents.md) — not: user JWT, login JWT
 
-**Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends, the highest private record marks that it accepted from a read or a write, the seq and event hash of the highest log head at which it used a master key and a master-signed event that no log showed yet, with whether its publish was refused. For each person identity it keeps at most one kept key and one staged key. Example: "The device stores the master key in its vault." [Master key](agents/identity/person-identity/master-key/README.md)
+**Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends, the highest private record marks that it accepted from a read or a write, the seq and event hash of the highest log head at which it used a master key and a master-signed event that no log showed yet, with whether its publish was refused. For each person identity it keeps at most one kept key and one staged key, a vault id and custody notes. Example: "The device stores the master key in its vault." [Master key](agents/identity/person-identity/master-key/README.md)
+
+**Vault id** (`VaultId`, `Vault::vault_id`): The random value that names one physical vault for one person identity. A private record entry that holds the master key names it, so copies are counted by vault. Example: "Two apps on one vault have the same vault id." [Copies](agents/identity/person-identity/master-key/copies.md)
+
+**ViaStore** (`ad4m-identity-client/src/store.rs`): The part of the client library that answers the `identity.*` calls from the identity store, for a device without an executor. Example: "The phone runs the take flow through ViaStore." [ViaStore](agents/identity/person-identity/client-flows/via-store.md)
 
 **Wallet** (`WalletBackend`, `LocalWallet`, `SharedWallet`): The executor's store of all its Ed25519 keys, by name, which the operator's passphrase locks. The keystore is its encrypted form in a file. Example: "The wallet holds the main key and the key of each managed agent." [Wallet and keys](agents/identity/wallet-and-keys.md)
 
-**Web executor** (`lib_wasm.rs`, `target_arch = "wasm32"`): The wasm32 build of the executor crate. On that target `lib.rs` includes `lib_wasm.rs`. Example: "The web executor spawns tasks on the JS event loop." [Web executor](agents/executor/web/README.md)
+**Web executor** (`lib_wasm.rs`, `web-executor/`, `target_arch = "wasm32"`): The wasm32 build of the executor crate, with in-process JS entry points. On that target `lib.rs` includes `lib_wasm.rs`. It compiles the agent, the perspectives, the database and the wallet from their native source, and stubs the modules that do not build for wasm32. The database, the link stores and the agent file stay in memory. `boot` opens an operator session with an empty token on a loopback listener. Example: "The web executor spawns tasks on the JS event loop." [Web executor](agents/executor/web/README.md)

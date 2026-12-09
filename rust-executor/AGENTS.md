@@ -258,9 +258,9 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   records a fork, keeps the history and fires `identity-fork`; a store answering a shorter log
   is behind (or an unverified conflict), records nothing, and the cache answers.
   `ad4m-executor init --operator <did:scid>` records the operator (`operator_record`, never
-  replaced by `init`); `identity.claimOffer` (operator only) claims with the main wallet key and
-  refuses `already-linked` / `no-operator` / `first-link` inside
-  `ClaimService::claim_for_main`. `agent.status` and `agent.get` gain `identity`; `did` stays the
+  replaced by `init`); `identity.claimOffer` claims with the wallet key of the calling agent
+  (the operator for the main agent, or a managed user) and refuses `already-linked` there, and
+  `no-operator` / `first-link` for the main agent, inside `ClaimService::claim`. `agent.status` and `agent.get` gain `identity`; `did` stays the
   device `did:key`. `identity.resolve` (`identity/resolver.rs`) answers a DID Core resolution
   result for a `did:scid:coasys:1` DID URL or a device `did:key`; a URL's `src` must name a
   public HTTPS host unless `identity.allowPrivateSrc` is set. `identity.rekey` (local only, or

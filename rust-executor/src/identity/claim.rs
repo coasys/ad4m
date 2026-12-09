@@ -3,12 +3,14 @@
 //! own X25519 key instead, with `canKeepMaster`), co-signs the claim, and follows the offer
 //! until the holder's `add` lists the key.
 //!
-//! `claim_for_main` claims with the main wallet key and first runs the first-link rule
-//! (`operator::first_link_check`): every path that claims for the main agent calls it, the
+//! `claim` claims with the wallet key of the agent it is for. For the main agent it first runs
+//! the first-link rule (`operator::first_link_check`): every path that claims calls it, the
 //! `identity.claimOffer` handler and the pre-join ticket path of `identity.prepareDevice`
-//! (`inbox`), so the rule never depends on an RPC guard. On a desktop app's executor at its first
-//! run (`--custody-channel`, no operator record, the main agent of no identity) a claim goes
-//! ahead and records nothing; it is held (`JoinAccept::Awaiting`, `needsAccept` in the answer
+//! (`inbox`), so the rule never depends on an RPC guard. A managed agent has no operator
+//! record, so its claim runs no such rule and needs no accept.
+//!
+//! On a desktop app's executor at its first run (`--custody-channel`, no operator record, the
+//! main agent of no identity) a claim goes ahead and records nothing; it is held (`JoinAccept::Awaiting`, `needsAccept` in the answer
 //! and the `link-ticket` event) until the person at this computer accepts it
 //! (`identity.acceptJoin`, local only). While held, `join_status` binds nothing and answers
 //! `awaiting-accept`, even once the offer is spent: whoever sees the device string and delivers
@@ -23,7 +25,6 @@
 //! cancelled claim is refused `cancelled`, the offer named for another identity
 //! `offer-conflict`), and `identity.publish` of the holder's add binds the main agent only as
 //! `join_status` would (`IdentityService::bind_agent_if_listed`).
-//! Claims for a hosted tenant's agent are not here yet.
 
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::did_of;
@@ -51,12 +52,25 @@ impl IdentityService {
     }
 }
 
+#[cfg(test)]
 impl ClaimService<'_> {
-    /// Whether the main agent's key is valid in the log of the identity it speaks for, at the
-    /// log's trusted seq (the accepted, store-signed head; after a refresh from the store).
-    async fn main_is_linked(&self) -> Result<bool, WsRpcError> {
+    /// [`ClaimService::claim`] for the main agent.
+    pub(super) async fn claim_for_main(
+        &self,
+        offer: &OfferString,
+        custody_enc: Option<&str>,
+        hint: Option<String>,
+    ) -> Result<ClaimOfferResult, WsRpcError> {
         let main = AgentContext::main_agent();
-        let (agent_did, key) = device_key(&main).map_err(WsRpcError::internal)?;
+        self.claim(&main, offer, custody_enc, hint).await
+    }
+}
+
+impl ClaimService<'_> {
+    /// Whether `agent`'s key is valid in the log of the identity it speaks for, at the
+    /// log's trusted seq (the accepted, store-signed head; after a refresh from the store).
+    async fn is_linked(&self, agent: &AgentContext) -> Result<bool, WsRpcError> {
+        let (agent_did, key) = device_key(agent).map_err(WsRpcError::internal)?;
         let Some(scid) = db(|db| db.agent_identity(&agent_did))? else {
             return Ok(false);
         };
@@ -65,14 +79,14 @@ impl ClaimService<'_> {
         Ok(trusted.map_err(cache_error)?.is_some_and(|(chain, seq)| {
             let state = chain.state();
             super::resolver::device_key_id(state, &key)
-                .is_some_and(|id| state.key_valid_at_time(&id, seq, now()))
+                .is_some_and(|id| state.key_valid_at(&id, seq))
         }))
     }
 
-    /// Claims `offer` with the main wallet key, on every path that claims for the main agent
-    /// (`identity.claimOffer`, a pre-join ticket). Refuses `no-operator` with no operator
-    /// record and `first-link` while the main key is in no log and the offer is not of the
-    /// recorded operator; `already-linked` while the main key speaks for an
+    /// Claims `offer` with the wallet key of `agent`, on every path that claims
+    /// (`identity.claimOffer`, a pre-join ticket). For the main agent, refuses `no-operator`
+    /// with no operator record and `first-link` while the main key is in no log and the offer is not of the
+    /// recorded operator; for any agent, `already-linked` while its key speaks for an
     /// identity (a revoked key needs a new main key: `identity.rekey`). With no record on a
     /// `--custody-channel` executor whose main agent speaks for no identity (a desktop app's
     /// first run) the claim goes ahead, records nothing and is held for accept
@@ -81,47 +95,50 @@ impl ClaimService<'_> {
     /// it the claim the main key co-signs says `canKeepMaster` and carries that key, so a master
     /// key is sealed to the custody service; without it the claim says neither and carries the
     /// wallet's X25519 key.
-    pub async fn claim_for_main(
+    pub async fn claim(
         &self,
+        agent: &AgentContext,
         offer: &OfferString,
         custody_enc: Option<&str>,
         hint: Option<String>,
     ) -> Result<ClaimOfferResult, WsRpcError> {
-        self.claim_for_main_with_r(offer, custody_enc, hint, None)
+        self.claim_with_r(agent, offer, custody_enc, hint, None)
             .await
     }
 
-    /// [`ClaimService::claim_for_main`] for a ticket of the device-string path: `r` is the
+    /// [`ClaimService::claim`] for a ticket of the device-string path: `r` is the
     /// device string's `r`, and the match code covers it, so a ticket sender without the QR
     /// code cannot grind a code equal to the one the person's other device shows (1635-N1).
     /// `None` on the offer-string path.
-    pub async fn claim_for_main_with_r(
+    pub async fn claim_with_r(
         &self,
+        agent: &AgentContext,
         offer: &OfferString,
         custody_enc: Option<&str>,
         hint: Option<String>,
         r: Option<&str>,
     ) -> Result<ClaimOfferResult, WsRpcError> {
-        let main = AgentContext::main_agent();
-        let (_, key) = device_key(&main).map_err(WsRpcError::internal)?;
+        let (agent_did, key) = device_key(agent).map_err(WsRpcError::internal)?;
         if let Some(enc) = custody_enc {
             check_custody_enc(enc, &key)?;
         }
         self.identity.refuse_without_store_keys()?;
         let offer_did = did_of(&offer.scid);
-        let record = db(|db| db.operator_record())?;
-        if self.main_is_linked().await? {
+        if self.is_linked(agent).await? {
             return Err(error(
                 409,
-                "already-linked: this executor's key speaks for an identity already",
+                "already-linked: this agent's key speaks for an identity already",
             ));
         }
-        let desktop_first_run = record.is_none() && crate::config::custody_channel_on() && {
-            let (main_did, _) = device_key(&main).map_err(WsRpcError::internal)?;
-            db(|db| db.agent_identity(&main_did))?.is_none()
+        let first_run = agent.is_main_agent() && {
+            let record = db(|db| db.operator_record())?;
+            let desktop_first_run = record.is_none()
+                && crate::config::custody_channel_on()
+                && db(|db| db.agent_identity(&agent_did))?.is_none();
+            first_link_check(record.as_ref(), &offer_did, desktop_first_run)
+                .map_err(first_link_error)?
+                == FirstLink::FirstRun
         };
-        let first_link = first_link_check(record.as_ref(), &offer_did, desktop_first_run)
-            .map_err(first_link_error)?;
         if let Some(ours) = &self.identity.store_url {
             if store_base(ours) != store_base(&offer.store) {
                 return Err(WsRpcError::bad_request(format!(
@@ -136,7 +153,7 @@ impl ClaimService<'_> {
             Some(enc) => enc.to_string(),
             None => enc_key_of(&key).map_err(WsRpcError::internal)?,
         };
-        let signer = WalletSigner::new(&main).map_err(WsRpcError::internal)?;
+        let signer = WalletSigner::new(agent).map_err(WsRpcError::internal)?;
         let claim = link::make_claim(
             &offer.scid,
             &offer.offer_id,
@@ -155,13 +172,13 @@ impl ClaimService<'_> {
         // lets `joinStatus` follow the offer and record the binding. A repeated claim of the
         // offer keeps the row the first one wrote: the decision taken here (accepted,
         // cancelled) stays, a cancelled claim is not sent again, and the row names one
-        // identity only.
-        let first_run = first_link == FirstLink::FirstRun;
+        // identity and one agent only.
         let added = db(|db| {
             db.add_join(&JoinRow {
                 offer_id: offer.offer_id.clone(),
                 scid: offer.scid.clone(),
                 claimed_at: now(),
+                agent: agent.managed_did().map(String::from),
                 accept: if first_run {
                     JoinAccept::Awaiting
                 } else {
@@ -176,6 +193,12 @@ impl ClaimService<'_> {
                 409,
                 "cancelled: this executor's claim of the offer is cancelled; it is not made again",
             )),
+            JoinAdded::OtherAgent => {
+                return Err(error(
+                    409,
+                    "offer-conflict: another agent of this executor claimed the offer",
+                ))
+            }
             JoinAdded::OtherIdentity(scid) => {
                 return Err(error(
                     409,
@@ -207,12 +230,12 @@ impl ClaimService<'_> {
         })
     }
 
-    /// `identity.joinStatus`: the state of a claim this executor made for its main agent (the
-    /// only agent that claims today); on `spent`, takes the log and records that the main
-    /// agent speaks for the identity, and on a desktop's first link that the identity is the
+    /// `identity.joinStatus`: the state of a claim of `agent`; on `spent`, takes the log and
+    /// records that the agent speaks for the identity, and on a desktop's first link that the
+    /// identity is the
     /// operator. A cancelled claim answers `cancelled` and never binds. A held first-run claim
     /// (not yet accepted) answers `awaiting-accept` while the offer is claimed or spent, and
-    /// binds nothing. A managed agent has no claims.
+    /// binds nothing.
     pub async fn join_status(
         &self,
         agent: &AgentContext,
@@ -271,20 +294,22 @@ impl ClaimService<'_> {
         Ok(status)
     }
 
-    /// The main agent's claim on `offer_id`; `not-found` for any other agent or offer.
+    /// `agent`'s claim on `offer_id`; `not-found` for any other agent or offer.
     fn join_of(&self, agent: &AgentContext, offer_id: &str) -> Result<JoinRow, WsRpcError> {
         db(|db| db.join(offer_id))?
-            .filter(|_| agent.is_main_agent())
+            .filter(|join| join.agent.as_deref() == agent.managed_did())
             .ok_or_else(|| WsRpcError::not_found("not-found: no claim of this agent"))
     }
 
     /// Whether `join` waits for `identity.acceptJoin`: a first-run claim not yet accepted. A
     /// row written before the accept column (`not-needed`) is held too while there is no
-    /// operator record, as only a first-run claim is made without one.
+    /// operator record, as only a first-run claim of the main agent is made without one.
     pub(super) fn held(join: &JoinRow) -> Result<bool, WsRpcError> {
         Ok(match join.accept {
             JoinAccept::Awaiting => true,
-            JoinAccept::NotNeeded => db(|db| db.operator_record())?.is_none(),
+            JoinAccept::NotNeeded => {
+                join.agent.is_none() && db(|db| db.operator_record())?.is_none()
+            }
             JoinAccept::Accepted | JoinAccept::Cancelled => false,
         })
     }

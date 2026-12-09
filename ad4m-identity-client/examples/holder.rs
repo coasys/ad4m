@@ -8,7 +8,7 @@
 //! {"cmd":"connect","url":"…","token":"","custody":true}         -> {"ok":true,"enc"}
 //! {"cmd":"prepareDevice"}                                       -> {"sign","enc","device","expires"}
 //! {"cmd":"create","name":"Home","kind":"desktop-app"}           -> {"did","scid","seq","words","record"}
-//! {"cmd":"open","did":"did:scid:…","store":"http://…"}           -> {"link","offerString","offerId"}
+//! {"cmd":"open","did":"did:scid:…","store":"http://…","bot":true?} -> {"link","offerString","offerId"}
 //! {"cmd":"scan","did":"…","store":"http://…","device":"coasys:device:1:…"} -> {"offerId"}
 //! {"cmd":"waitClaim"}                                -> {"matchCode","deviceKey","hint","canKeepMaster"}
 //! {"cmd":"confirm","name":"Desk","kind":"desktop-app","keepMaster":true}
@@ -60,7 +60,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
 use ad4m_client::ws_rpc::WsRpcClient;
-use ad4m_identity_client::executor::{ExecutorRpc, RpcError};
+use ad4m_identity_client::executor::{ExecutorRpc, KeyCalls, RpcError};
 use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
 use ad4m_identity_client::flows::link::{Claimed, LinkFlow};
 use ad4m_identity_client::flows::master::{
@@ -99,6 +99,13 @@ impl ExecutorRpc for Rpc {
             Rpc::Custody(adapted) => adapted.call(method, params).await,
         }
     }
+
+    fn keys(&self) -> &dyn KeyCalls {
+        match self {
+            Rpc::Plain(client) => client,
+            Rpc::Custody(adapted) => adapted,
+        }
+    }
 }
 
 fn field<'a>(command: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -130,6 +137,7 @@ fn device_entry(
         runs_executor: true,
         holds_master: HoldsMaster::No,
         master_index: None,
+        vault: None,
         operator: None,
         holder_fact: None,
     })
@@ -341,6 +349,11 @@ async fn main() {
                         .map_err(|e| e.to_string())?
                     {
                         Refreshed::Current => Ok(json!({ "refreshed": "current" })),
+                        Refreshed::Repaired { index, record } => Ok(json!({
+                            "refreshed": "repaired",
+                            "index": index,
+                            "record": written(&record),
+                        })),
                         Refreshed::Promoted { index, record } => Ok(json!({
                             "refreshed": "promoted",
                             "index": index,
@@ -427,18 +440,14 @@ async fn main() {
                 async {
                     let did = field(&command, "did")?;
                     let store = field(&command, "store")?;
-                    let flow = LinkFlow::open(
-                        &executor,
-                        &vault,
-                        did,
-                        OfferKind::Node,
-                        None,
-                        store,
-                        &CLOCK,
-                        &RANDOM,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    let kind = match command["bot"].as_bool() {
+                        Some(true) => OfferKind::Bot,
+                        _ => OfferKind::Node,
+                    };
+                    let flow =
+                        LinkFlow::open(&executor, &vault, did, kind, None, store, &CLOCK, &RANDOM)
+                            .await
+                            .map_err(|e| e.to_string())?;
                     let answer = json!({
                         "link": flow.link(),
                         "offerString": flow.offer_string(),

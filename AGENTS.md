@@ -13,7 +13,10 @@ before you work there.
 | `rust-executor/` | `rust-executor/AGENTS.md` (the runtime; the biggest package) |
 | `cli/`, `rust-client/` | `ad4m` CLI binary; Rust client for the executor's WS RPC |
 | `ad4m-literal/` | `Literal`, the `literal:` URL codec; pure Rust, builds for wasm32; `ad4m-client` re-exports it |
+| `web-executor-link-test/` | a cdylib that proves the web executor links; `scripts/web-executor/check.sh` builds it. Empty on native |
+| `web-executor/` | the web executor: `ad4m-executor` for wasm32 behind `boot`, `dispatch`, `on_event`; build `scripts/web-executor/build.sh`, smoke `node tests/web-executor/smoke.mjs`. Empty on native |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
+| `ad4m-custody/`, `ad4m-phone-custody/`, `ad4m-identity-steps/` | their own `AGENTS.md` (the master key's custody: the desktop service and sidecar, the phone's uniffi library, the identity steps both share; none may link the executor) |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
 | `connect/` | `@coasys/ad4m-connect`, browser/Node connection helper |

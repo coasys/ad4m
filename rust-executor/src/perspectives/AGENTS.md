@@ -40,6 +40,10 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   typed event (`Topic::LinkAdded/LinkRemoved/LinkUpdated`, one event to all owners via
   `publish_to_owners`, the main agent if unowned) → commit to
   link language if `LinkStatus::Shared`. Use the same sequence; a helper `apply_diff` is planned.
+  The persist step (`persist_link_diff`) writes the whole diff in one store transaction
+  (`SparqlStore::apply_diff`); a write the store refuses fails the call with nothing written,
+  and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`
+  instead, which writes link by link and publishes only the links it wrote.
 - SHACL triples are the source of truth for shapes. A class is its target class IRI; the name
   index is two links on it: `rdf://type ad4m://SubjectClass` and `ad4m://shape <shape URI>`.
   Links from older versions (`ad4m://has_subject_class`, `ad4m://sdna`, `ad4m://has_shacl`,
@@ -49,8 +53,8 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   The clear sits in the write itself (`write_link_diff`, and `persist_remote_diff` for synced
   diffs), right after the store write and before it returns, with no await in between: a caller
   cancelled after the write cannot leave the link stored and the cache stale. No caller clears
-  after its write (`register_shapes`, `import_perspective`, the publish path); a reload that
-  rebuilds the store clears too. So an IRI key and a name key never hold a stale or crossed shape.
+  after its write (`register_shapes`, `import_perspective`, the publish path). So an IRI key and
+  a name key never hold a stale or crossed shape.
   `get_shape(class)` → `Arc<ModelShape>`, `class` a target class IRI or a name.
 - An action link (`ad4m://constructor` and `ad4m://destructor` on the shape, `ad4m://setter`,
   `ad4m://adder` and `ad4m://remover` on a property shape) targets a literal that holds a JSON
@@ -138,13 +142,13 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   holds `share_links_mutex` from its first send of a batch until the clear or the park, so a
   fallback sync runs either before the batch is sent or after it is cleared or parked. The lock
   spans up to three `link_language.commit` calls, and a language commit has no timeout on this
-  path: a language whose commit hangs also holds up a neighbourhood publish's
-  `ensure_public_links_are_shared` and the fallback pass. Immediate sends from `commit` are
+  path: a language whose commit hangs also holds up the fallback pass and the queueing of
+  the shared links after a publish (`queue_unsent_shared_links`). Immediate sends from `commit` are
   outside this lock, so a fallback sync can run while an immediate send is in flight and submit
   the same link again.
 - The fallback sync asks a language with `perspectiveSyncMissing` (`Capability::PerspectiveMissing`)
   which Shared links it lacks, in calls of `MISSING_BATCH` (500) links, leaving out the queued
-  and parked ones (`ask_missing` in `share_links_missing_remotely`, `fallback_sync.rs`). A null
+  and parked ones (`ask_missing` in `ensure_public_links_are_shared`, `fallback_sync.rs`). A null
   or failed answer to any call commits nothing and returns false. Before the commit it asks
   again about the links it found and commits only those still missing. It never calls
   `current_revision` or `render` then. A language without the capability is compared with its
@@ -156,29 +160,38 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `fallback_push_refused`, over the whole answer, not per call): more than 20 links and more
   than half of the Shared links missing remotely means the language's view of the remote is
   short (a partial or empty mirror), so it logs an error, commits nothing and returns false.
-  A language that does not know the remote returns null from `render()` or `missing` (skip). Only the creator's push at publish
-  (`share_links_after_publish`: `publish`, and `attach_link_language` when
-  `ensure_link_language` saw `NeighbourhoodCreationInitiated` at any point before the
-  attach; a Synced callback can arrive before the first loop read, and the flag is
-  memory-only and lost on a restart; a failed install or the language's state emit
-  overwrites that state, so attach does not read it) sends the whole set: the links made before the
-  neighbourhood existed were never sent. When a commit of that push fails, it queues that
-  batch and the ones after it; when any other step fails (`render()` or `missing` is null
-  while the language's first render runs, or that queue write fails), it queues every shared
-  link no queued diff holds. So the queue, not the refusing fallback, delivers them. A batch
-  the room took may be queued and sent again; the link server takes each hash once.
-  The push holds `share_links_mutex` until its links are queued too: a pass between would find
-  them neither sent nor queued and ask the language about the whole set while the commit loop
-  waits for the lock (`share_links_missing_remotely` takes the guard). The push and the queued rows go in batches
-  of at most `MAX_COMMIT_BYTES`, a larger link alone (`crate::db::commit_batches`): no commit and no row holds a
-  large set whole. Each batch, and the rest before it is queued, drops the links the store no
-  longer holds as Shared (`still_shared`, one `holds_shared` lookup per link, so the check costs
-  the batch, not the store): a removed link sent or queued after its removal comes back for
-  every member. The check and the queue write of the queued rows hold `persist_lock`
-  (`queue_still_shared`): a local removal writes the store under that lock and queues its
-  removal after it, so it lands before the check (the link is dropped) or after the write
-  (its removal is the newest queued operation). The queue is read once, before the first batch; a link queued during the push
-  is sent twice, which the link server takes once.
+  A language that does not know the remote returns null from `render()` or `missing` (skip).
+  Every false return of `ensure_public_links_are_shared` is logged.
+- After a publish nothing asks the language which links it lacks: the new room is empty. The
+  links made before the neighbourhood existed were never sent, so `attach_link_language`, when
+  it finds the state `NeighbourhoodCreationInitiated`, queues every Shared link no queued or
+  parked diff holds (`queue_unsent_shared_links`). The pending-diffs loop sends them. That
+  state is the persisted record that the links are not queued yet: it stays until the attach
+  has queued them, and nothing else moves it out (`update_perspective_state` holds back every
+  other state, a failed install and the language's own `Synced` included), so a restart reads
+  it again. When the store or the queue fails, the attach retries with the
+  `ensure_link_language` backoff (0.5 s, doubling up to 30 s): once the state has moved on,
+  `fallback_push_refused` blocks most of the shared set, so a link not queued here is never
+  sent. The attach queues before it sets the link language: while a retry waits, the
+  pending-diffs loop and the fallback sync (both send only through the language) send no row
+  that the retry would queue again. It writes `LinkLanguageInstalledButNotSynced` after it sets
+  the language, as callers read that state as "the language is usable". In between, the sync
+  loop for a language without `PerspectiveSync` (it writes `Synced` once and stops) skips its
+  turn while the state is `NeighbourhoodCreationInitiated`, and runs again on the attach's wake.
+  `publish` itself
+  sends nothing: the link language attaches later, in the perspective's own task. The queueing
+  holds `share_links_mutex` until the rows are written, so a fallback pass never finds the
+  links neither sent nor queued.
+- The fallback push and the queued rows go in batches of at most `MAX_COMMIT_BYTES`, a larger
+  link alone (`crate::db::commit_batches`): no commit and no row holds a large set whole. Each
+  batch drops the links the store no longer holds as Shared (`still_shared`, one
+  `holds_shared` lookup per link, so the check costs the batch, not the store): a removed link
+  sent or queued after its removal comes back for every member. The check and the queue write
+  of the queued rows hold `persist_lock` (`queue_still_shared`): a local removal writes the
+  store under that lock and queues its removal after it, so it lands before the check (the
+  link is dropped) or after the write (its removal is the newest queued operation). The
+  fallback reads the queue once more before its first batch; a link queued during its
+  commits is sent twice, which the link server takes once.
 - Background loops (`nh_sync_loop`, `pending_diffs_loop`, `fallback_sync_loop`,
   `subscribed_queries_loop`, `notification_check_loop`, auto-processor supervisor) exit on
   `is_teardown`; `teardown_background_tasks` must be called on remove.
@@ -227,7 +240,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `auto_processor/delta_read.rs`: the scope query with one triple pattern at a time restricted
   by `VALUES` to the added terms) and merges it where a fresh read puts each turn (`ORDER BY
   ?timestamp` transcripts are kept sorted by timestamp, then turn id; any other `ORDER BY` is read
-  whole: `delta_read::transcript_order`); a removal, a reload, a log that no longer reaches
+  whole: `delta_read::transcript_order`); a removal, a log that no longer reaches
   back (1024 links or 1024 writes; an `Other` write drops everything before it), or a scope query that is not monotone (`OPTIONAL`, `MINUS`, `EXISTS`,
   `LIMIT`, aggregates, paths) reads it whole. A new store write path must call
   `note_write(WriteDelta)`, `Added` only when it removed nothing and every reifier is new, or the

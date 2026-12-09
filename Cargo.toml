@@ -6,10 +6,15 @@ members = [
     "ad4m-identity-core",
     "ad4m-identity-client",
     "identity-store",
+    "ad4m-identity-steps",
+    "ad4m-custody",
+    "ad4m-phone-custody",
     "cli",
     "rust-client",
     "rust-executor",
-    "ui/src-tauri"
+    "ui/src-tauri",
+    "web-executor",
+    "web-executor-link-test"
 ]
 # scripts/install-hc-toolchain.sh clones coasys/holochain at the rev pinned in
 # our Cargo.lock into .hc-toolchain/src/ and builds `hc` from THERE, but that
@@ -26,19 +31,19 @@ exclude = [
 ]
 
 [patch.crates-io]
-# coasys/lair 0.7.1-coasys-rusqlite-0.40 fork: upstream lair 0.7.1 with
-# rusqlite bumped from ^0.37 to ^0.40. Needed because upstream lair 0.7.1's
+# coasys/lair 0.9.0-coasys-rusqlite-0.40 fork: upstream lair 0.9.0 with
+# rusqlite bumped from ^0.37 to ^0.40. Needed because upstream lair 0.9.0's
 # rusqlite ^0.37 uses libsqlite3-sys ^0.35, which conflicts with coasys/deno
 # v2.9.5's deno_cache (rusqlite ^0.40 → libsqlite3-sys ^0.38) via the
 # Cargo links="sqlite3" single-owner constraint. Bumping lair's rusqlite pin
 # up aligns the whole chain.
 #
-# The identical [patch] lives in coasys/holochain 0.7.1-space-override-coasys
+# The identical [patch] lives in coasys/holochain 0.7.2-space-override-coasys
 # so HC itself resolves; but cargo [patch.crates-io] does NOT propagate through
 # git deps into the consuming workspace, so AD4M must redeclare it here.
-lair_keystore = { git = "https://github.com/coasys/lair.git", branch = "0.7.1-coasys-rusqlite-0.40" }
-lair_keystore_api = { git = "https://github.com/coasys/lair.git", branch = "0.7.1-coasys-rusqlite-0.40" }
-hc_seed_bundle = { git = "https://github.com/coasys/lair.git", branch = "0.7.1-coasys-rusqlite-0.40" }
+lair_keystore = { git = "https://github.com/coasys/lair.git", branch = "0.9.0-coasys-rusqlite-0.40" }
+lair_keystore_api = { git = "https://github.com/coasys/lair.git", branch = "0.9.0-coasys-rusqlite-0.40" }
+hc_seed_bundle = { git = "https://github.com/coasys/lair.git", branch = "0.9.0-coasys-rusqlite-0.40" }
 
 # coasys/sqlx fork: upstream sqlx 0.9.0 with sqlx-sqlite's libsqlite3-sys
 # upper bound loosened from <0.38 to <0.39. Needed because coasys/holochain
@@ -96,3 +101,13 @@ sqlx-sqlite = { git = "https://github.com/coasys/sqlx.git", branch = "sqlite-lib
 # Without this, the test binary is too large for the linker on Apple Silicon.
 [profile.test]
 opt-level = 1
+
+# The phone's `libad4m_phone_custody.so` ships inside the APK twice (arm64 and x86_64): small and
+# stripped. Build it with `--profile phone-release`; the other release builds are unchanged.
+[profile.phone-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

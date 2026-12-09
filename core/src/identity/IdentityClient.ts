@@ -128,8 +128,10 @@ export class IdentityClient {
     }
 
     /**
-     * Claims an offer link for this executor: the operator (the admin credential) or the
-     * custody service of an executor started with `--custody-channel`. `canKeepMaster` says
+     * Claims an offer link with the calling agent's key: for the main agent the operator (the
+     * admin credential) or the custody service of an executor started with `--custody-channel`,
+     * never an app token; a user, or an app the user approved with `agent` `UPDATE`, for the
+     * user's own managed agent. `canKeepMaster` says
      * this device keeps the master key, and `enc` is the custody service's own X25519 key,
      * which the claim carries so a master key is sealed to it. A claim that passes either one
      * needs the custody credential: every other caller, the admin credential included, gets
@@ -149,7 +151,7 @@ export class IdentityClient {
     }
 
     /**
-     * The state of this executor's claim on `offerId`; on `spent` the main agent has joined the
+     * The state of the calling agent's claim on `offerId`; on `spent` that agent has joined the
      * identity. `awaiting-accept` while a claim with `needsAccept` waits for `acceptJoin`
      * (nothing is bound, even once the holder confirmed); `cancelled` after `cancelJoin`.
      */
@@ -291,16 +293,17 @@ export class IdentityClient {
     }
 
     /**
-     * This device's signed word on the master key it keeps (`masterIndex`; none without it),
-     * for its entry of the private record, as its fact number `n`: higher than that of every
+     * This device's signed word on the master key it keeps (`masterIndex`) and the vault that
+     * keeps it (`vault`, a vault id; none without both), for its entry of the private record,
+     * as its fact number `n`: higher than that of every
      * earlier fact of this device, since a reader refuses a lower one than it has seen. The
      * executor takes the identity and the key id from the device itself, and signs for the
      * custody channel only: every other caller gets 403. The device key alone signs: a fact
      * that names a master counts in the record once the app that keeps that master adds
      * `masterSig`, its signature over the same bytes.
      */
-    async signHolderFact(n: number, masterIndex?: number): Promise<HolderFact> {
-        return this.#apiClient.call("identity.signHolderFact", { masterIndex, n });
+    async signHolderFact(n: number, masterIndex?: number, vault?: string): Promise<HolderFact> {
+        return this.#apiClient.call("identity.signHolderFact", { masterIndex, vault, n });
     }
 
     /** The request box, since `since` (unix seconds). */

@@ -96,7 +96,7 @@
     "mocha": "*",
     "node-fetch": "^3.3.0",
     "node-wget-js": "^1.0.1",
-    "playwright-core": "^1.63.0",
+    "playwright-core": "^1.65.2",
     "react": "^17.0.1",
     "run-script-os": "^1.1.6",
     "sinon": "*",
@@ -112,5 +112,5 @@
     "uuid": "*",
     "ws": "^8.16.0"
   },
-  "version": "0.13.1-staging.26"
+  "version": "0.13.1-staging.27"
 }

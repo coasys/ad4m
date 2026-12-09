@@ -229,10 +229,12 @@ impl Drop for EvalGate {
 
 /// Fires an eval's stop on its deadline or on the bridged request cancel.
 /// One short thread per gate; it ends the moment the gate drops (`done`).
+#[cfg(not(target_arch = "wasm32"))]
 struct Watchdog {
     done: std::sync::mpsc::SyncSender<()>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Watchdog {
     fn arm(
         stop: EvalStop,
@@ -276,11 +278,19 @@ impl Watchdog {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Watchdog {
     fn drop(&mut self) {
         let _ = self.done.send(());
     }
 }
+
+// The web executor has no threads: its watchdog is a task on the JS event loop.
+#[cfg(target_arch = "wasm32")]
+#[path = "../web/eval_watchdog.rs"]
+mod eval_watchdog;
+#[cfg(target_arch = "wasm32")]
+use eval_watchdog::Watchdog;
 
 /// The deadline one request-driven evaluation runs under, from the executor
 /// config (`query_deadline_secs`, default 30s). 0 would fail every query, so
@@ -422,6 +432,9 @@ const ONT_LINK_VERDICT: &str = "ad4m://ontology/linkVerdict";
 /// The derived person of a valid link: the `did:scid` its signer's key speaks for. This
 /// executor's index only; the link never carries it.
 const ONT_PERSON: &str = "ad4m://ontology/person";
+/// `"true"` when a valid link's signer is a bot key of [`ONT_PERSON`]'s log (the person is
+/// the bot's owner); absent otherwise. This executor's index only, like the person.
+const ONT_BY_BOT: &str = "ad4m://ontology/byBot";
 /// When this executor first received a signed statement (unix ms), on its receipt node in
 /// [`RECEIPTS_GRAPH`]. Set once, never changed, never removed. The judge reads it against a
 /// revoke's `since`. This executor's index only; the link never carries it.
@@ -441,8 +454,6 @@ const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 const ONT_PREFIX: &str = "ad4m://ontology/";
 /// The vocabulary of the store's own bookkeeping.
 const SYSTEM_PREFIX: &str = "ad4m://system/";
-/// Where the store keeps its own bookkeeping, apart from any link.
-const MIGRATION_SUBJECT: &str = "ad4m://system/migration";
 
 /// Whether a link with `predicate` would state one of the store's own facts:
 /// an `rdf:reifies`, a fact about a link in the [`ONT_PREFIX`] vocabulary, or
@@ -700,8 +711,8 @@ fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
     })
 }
 
-/// A stored link's decorated parts: the proof (with `valid` from the verdict), the verdict and
-/// the person (kept only for a valid link).
+/// A stored link's decorated parts: the proof (with `valid` from the verdict), the verdict, the
+/// person (kept only for a valid link) and the bot mark (kept only with the person).
 fn decode_proof(
     key: String,
     signature: String,
@@ -709,10 +720,17 @@ fn decode_proof(
     verdict: &str,
     proof_valid: &str,
     person: &str,
-) -> (DecoratedExpressionProof, LinkVerdict, Option<String>) {
+    by_bot: &str,
+) -> (
+    DecoratedExpressionProof,
+    LinkVerdict,
+    Option<String>,
+    Option<bool>,
+) {
     let verdict = decode_verdict(verdict, proof_valid);
     let valid = verdict.counts();
     let person = (valid && !person.is_empty()).then(|| person.to_string());
+    let by_bot = (person.is_some() && by_bot == "true").then_some(true);
     let proof = DecoratedExpressionProof {
         key,
         signature,
@@ -720,7 +738,7 @@ fn decode_proof(
         invalid: Some(!valid),
         anchor: anchor.parse().ok(),
     };
-    (proof, verdict, person)
+    (proof, verdict, person, by_bot)
 }
 
 /// Back-compat SPARQL function for legacy notification triggers and SDNA
@@ -1206,12 +1224,14 @@ struct LinkWrite {
 /// What the store judged of a link's proof: the verdict from its signature
 /// and the signer's key log, never from the caller. `valid` is what
 /// `proofValid` records, `verdict` the stored verdict, `person` the person
-/// the signer stands for. `keep`: the reifier's stored judgement stays
-/// (a `valid` is not replaced by `cantCheck`), so none is written.
+/// the signer stands for, `by_bot` whether that signer is a bot key of the
+/// person. `keep`: the reifier's stored judgement stays (a `valid` is not
+/// replaced by `cantCheck`), so none is written.
 struct Judgement {
     valid: bool,
     verdict: String,
     person: Option<String>,
+    by_bot: bool,
     keep: bool,
 }
 
@@ -1270,6 +1290,7 @@ fn link_quads(
             (ONT_PROOF_VALID, Some(valid_str.as_str())),
             (ONT_LINK_VERDICT, Some(judgement.verdict.as_str())),
             (ONT_PERSON, judgement.person.as_deref()),
+            (ONT_BY_BOT, judgement.by_bot.then_some("true")),
         ]
     };
     match write {
@@ -1383,6 +1404,7 @@ fn write_link_quads_proof(
         valid: checked.verdict.counts(),
         verdict: checked.verdict.stored(),
         person: checked.person,
+        by_bot: checked.by_bot,
     };
 
     let wire_target = signed_target_annotation(link, &make_direct_triple(link).2);
@@ -1514,7 +1536,7 @@ fn signed_link_of(
     // A signature verifies against the author's DID whatever key it names,
     // so the key the link was stored with is the one naming the author. The
     // candidate is chosen by its signature alone: the verdict (revocation
-    // order, freshness, expiry) is judged afterwards from the restored proof,
+    // order, freshness) is judged afterwards from the restored proof,
     // and a genuine proof whose verdict does not count is still the one.
     keys.sort_by_key(|key| !key.starts_with(author.as_str()));
     let verified = targets.iter().find_map(|target| {
@@ -1633,7 +1655,7 @@ pub struct SparqlStore {
 pub(crate) fn decorated_links_query(source_constraint: &str, filter: &str) -> String {
     format!(
         r#"PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?status WHERE {{
+SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?byBot ?status WHERE {{
     {source_constraint}
     ?source ?predicate ?target .
     ?reifier rdf:reifies <<( ?source ?predicate ?target )>> .
@@ -1646,6 +1668,7 @@ SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proo
     OPTIONAL {{ ?reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/linkVerdict> ?linkVerdict . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/person> ?person . }}
+    OPTIONAL {{ ?reifier <ad4m://ontology/byBot> ?byBot . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/status> ?status . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
 }}"#
@@ -2326,6 +2349,7 @@ fn build_segment_quads(
                     valid: checked.verdict.counts(),
                     verdict: checked.verdict.stored(),
                     person: checked.person,
+                    by_bot: checked.by_bot,
                     keep: false,
                 };
                 let mut write = link_quads(&link, reifier, &status, &judgement, ProofWrite::Whole)?;
@@ -2527,19 +2551,6 @@ impl SparqlStore {
             .count()
     }
 
-    /// Returns true if the store contains any quads beyond the migration marker. Receipts are
-    /// not data.
-    pub fn has_data(&self) -> bool {
-        let migration_subj = NamedNodeRef::new_unchecked(MIGRATION_SUBJECT);
-        self.store
-            .quads_for_pattern(None, None, None, Some(GraphNameRef::DefaultGraph))
-            .any(|q| {
-                q.as_ref()
-                    .map(|quad| quad.subject != migration_subj.into())
-                    .unwrap_or(false)
-            })
-    }
-
     /// Write all quads of one link in a single transaction: a failure, or a
     /// crash before the commit, leaves none of them, and readers never see a
     /// direct triple without its reifier and annotations. Every link the
@@ -2561,13 +2572,13 @@ impl SparqlStore {
         skip_local: bool,
         own: bool,
     ) -> Result<bool, Error> {
-        // Status must be decided by the caller, not defaulted here. A silent
+        // The caller decides the status; it is not defaulted here. A silent
         // `None => Shared` fallback would let any write path that forgot to
         // set it mislabel a local link as shared — the kind of quiet
         // conflation that never surfaces in tests. Every production path
-        // (add/update/batch, link-language ingest, migration, boot rebuild)
-        // assigns status at its own boundary; a `None` reaching this point is
-        // a bug, and refusing the insert makes it fail loudly.
+        // (add/update/batch, link-language ingest, migration) assigns status
+        // at its own boundary; a `None` reaching the store is a bug, and
+        // refusing the insert makes it fail loudly.
         let status = link.status.as_ref().ok_or_else(|| {
             anyhow!(
                 "Refusing to store link without an explicit local/shared status: {} -[{}]-> {}",
@@ -2602,10 +2613,10 @@ impl SparqlStore {
     }
 
     /// [`Self::add_link`] for a link that arrives already signed
-    /// (`perspective.addLinkExpression`, `import_perspective`, a store rebuild
-    /// or migration): the proof is the caller's, not one this executor created
-    /// now, so the link is judged as a peer's is — no fresh-head exemption,
-    /// whichever key signed it.
+    /// (`perspective.addLinkExpression`, `import_perspective`, a migration):
+    /// the proof is the caller's, not one this executor created now, so the
+    /// link is judged as a peer's is — no fresh-head exemption, whichever key
+    /// signed it.
     pub(crate) fn add_link_supplied(&self, link: &LinkExpression) -> Result<(), Error> {
         self.insert_link_triples(link, false)
     }
@@ -3233,6 +3244,7 @@ impl SparqlStore {
                 let mut proof_anchor = String::new();
                 let mut verdict_str = String::new();
                 let mut person = String::new();
+                let mut by_bot = String::new();
                 let mut status_val = String::new();
                 let mut wire_target = None;
                 for ann_quad in self.store.quads_for_pattern(
@@ -3256,6 +3268,7 @@ impl SparqlStore {
                         ONT_PROOF_ANCHOR => proof_anchor = value,
                         ONT_LINK_VERDICT => verdict_str = value,
                         ONT_PERSON => person = value,
+                        ONT_BY_BOT => by_bot = value,
                         ONT_STATUS => status_val = value,
                         ONT_WIRE_TARGET => wire_target = Some(value),
                         _ => {}
@@ -3306,13 +3319,14 @@ impl SparqlStore {
                     }
                 }
 
-                let (proof, verdict, person) = decode_proof(
+                let (proof, verdict, person, by_bot) = decode_proof(
                     proof_key,
                     proof_sig,
                     &proof_anchor,
                     &verdict_str,
                     &proof_valid_str,
                     &person,
+                    &by_bot,
                 );
                 let status = status_from_str(&status_val);
 
@@ -3332,6 +3346,7 @@ impl SparqlStore {
                     status,
                     verdict: Some(verdict),
                     person,
+                    by_bot,
                 };
 
                 if let ControlFlow::Break(_) = callback(link) {
@@ -3538,13 +3553,14 @@ impl SparqlStore {
         let timestamp = get_str("timestamp");
         let proof_key = get_str("proofKey");
         let proof_sig = get_str("proofSig");
-        let (proof, verdict, person) = decode_proof(
+        let (proof, verdict, person, by_bot) = decode_proof(
             proof_key,
             proof_sig,
             &get_str("proofAnchor"),
             &get_str("linkVerdict"),
             &get_str("proofValid"),
             &get_str("person"),
+            &get_str("byBot"),
         );
         let status = status_from_str(&get_str("status"));
 
@@ -3560,6 +3576,7 @@ impl SparqlStore {
             status,
             verdict: Some(verdict),
             person,
+            by_bot,
         })
     }
 
@@ -3770,16 +3787,6 @@ impl SparqlStore {
         Ok(())
     }
 
-    /// Flush pending writes to disk.
-    /// This ensures RocksDB memtable data is written to SST files,
-    /// allowing the memtable memory to be reclaimed.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn flush(&self) -> Result<(), Error> {
-        self.store
-            .flush()
-            .map_err(|e| anyhow!("SPARQL store flush failed: {}", e))
-    }
-
     /// Write a consistent point-in-time copy of this store to `target`, which
     /// must not exist yet: a RocksDB checkpoint, with the data files
     /// hard-linked when `target` is on the same filesystem. Copying the live
@@ -3790,38 +3797,6 @@ impl SparqlStore {
         self.store
             .backup(target)
             .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))
-    }
-
-    /// Clear the store and bulk-insert all provided links, except those in
-    /// the store's own metadata vocabulary, which no store keeps.
-    ///
-    /// `reload` is for import and recovery only. Its one production caller
-    /// is boot rebuilding an empty store from the persisted link list, and
-    /// it keeps nothing of the store it replaces: no earlier admission
-    /// order survives it. Every re-inserted link is judged fresh, exactly
-    /// like a link arriving through `import_perspective` — a rebuilt link
-    /// waits for a store-confirmed head the way an imported one does; it is
-    /// not "the link that was already there" just because it stood in this
-    /// store before. Do not reach for it to reorder or re-admit links in a
-    /// live store.
-    pub fn reload(&self, links: Vec<LinkExpression>) -> Result<(), Error> {
-        self.clear()?;
-        for link in &links {
-            if refuse_link_metadata(link).is_err() {
-                log::warn!(
-                    "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
-                    link.data.source,
-                    link.data.predicate.as_deref().unwrap_or(""),
-                    link.data.target
-                );
-                continue;
-            }
-            self.insert_link_triples(link, false)?;
-        }
-        // wasm32 stores are in memory: there is no flush and nothing to flush.
-        #[cfg(not(target_arch = "wasm32"))]
-        self.flush()?;
-        Ok(())
     }
 
     /// Load the `links` of a perspective-export file — the shape
@@ -3844,8 +3819,8 @@ impl SparqlStore {
     ///   retracts.
     ///
     /// Unchanged from the write path: a link in the store's own metadata
-    /// vocabulary is skipped and counted, as [`SparqlStore::reload`]
-    /// does; a file link a stored tombstone already ends is `covered` —
+    /// vocabulary is skipped and counted; a file link a stored tombstone
+    /// already ends is `covered` —
     /// not written — as `ended_by_stored` decides; a link without a
     /// status imports as [`LinkStatus::Shared`]; and each link's verdict
     /// is computed from its signature as [`write_link_quads_proof`] does — a
@@ -4572,7 +4547,6 @@ mod tests {
                 "round {i}: stale reifier or annotation"
             );
         }
-        svc.flush().unwrap();
         drop(svc);
         let reopened = SparqlStore::new(Some(path)).unwrap();
         assert_eq!(reopened.quad_count(), 0, "no ghost survives reopening");
@@ -5133,23 +5107,6 @@ mod tests {
         assert_eq!(rows.len(), 2);
     }
 
-    // ── Sync / reload tests ──
-
-    #[test]
-    fn test_sync_existing_links_to_sparql() {
-        let signer = TestSigner::generate();
-        let svc = new_service();
-        let links = vec![
-            make_link(&signer, "ad4m://a", "ad4m://p1", "ad4m://t1"),
-            make_link(&signer, "ad4m://b", "ad4m://p2", "ad4m://t2"),
-            make_link(&signer, "ad4m://c", "ad4m://p3", "ad4m://t3"),
-        ];
-        svc.reload(links).unwrap();
-
-        let all = svc.get_all_links(&EvalStop::none()).unwrap();
-        assert_eq!(all.len(), 3);
-    }
-
     #[test]
     fn the_first_received_time_is_set_once_and_never_changed() {
         let signer = TestSigner::generate();
@@ -5312,14 +5269,13 @@ mod tests {
         }
     }
 
-    /// A receipt is not a link, an annotation or data: no SPARQL read, link query, link count
-    /// or `has_data` sees it, while the store keeps it.
+    /// A receipt is not a link, an annotation or data: no SPARQL read, link query or link count
+    /// sees it, while the store keeps it.
     #[test]
     fn receipts_do_not_show_as_links_or_annotations() {
         let signer = TestSigner::generate();
         let svc = new_service();
         let link = make_link(&signer, "ad4m://a", "ad4m://p", "ad4m://t");
-        assert!(!svc.has_data());
         svc.add_link(&link).unwrap();
         assert!(svc.received_at(&link).unwrap().is_some());
 
@@ -5341,7 +5297,6 @@ mod tests {
 
         svc.remove_link(&link).unwrap();
         assert_eq!(svc.quad_count(), 0);
-        assert!(!svc.has_data(), "a receipt alone is no data");
         assert!(svc.get_all_links(&EvalStop::none()).unwrap().is_empty());
         assert!(
             svc.received_at(&link).unwrap().is_some(),
@@ -5397,7 +5352,7 @@ mod tests {
         assert!(validate_readonly_query("SELECT ?s ?p ?o WHERE { ?s ?p ?o }").is_ok());
     }
 
-    // ── Clear / reload ──
+    // ── Clear ──
 
     #[test]
     fn test_clear_removes_all() {
@@ -5547,30 +5502,6 @@ mod tests {
 
     // ── Persistence tests ──
 
-    #[test]
-    fn test_inmemory_store_for_tests() {
-        let signer = TestSigner::generate();
-        let svc = SparqlStore::new(None).unwrap();
-        svc.add_link(&make_link(&signer, "ad4m://a", "ad4m://p", "ad4m://t"))
-            .unwrap();
-        assert!(svc.has_data());
-    }
-
-    #[test]
-    fn test_has_data_empty_store() {
-        let svc = new_service();
-        assert!(!svc.has_data());
-    }
-
-    #[test]
-    fn test_has_data_after_add() {
-        let signer = TestSigner::generate();
-        let svc = new_service();
-        svc.add_link(&make_link(&signer, "ad4m://a", "ad4m://p", "ad4m://t"))
-            .unwrap();
-        assert!(svc.has_data());
-    }
-
     // ── Links in the store's metadata vocabulary (#1564) ──
 
     const T1: &str = "2026-10-01T12:01:00.000Z";
@@ -5628,7 +5559,7 @@ mod tests {
 
     /// Every write and delete of a link refuses one that would state a fact
     /// in the store's own vocabulary, so none reaches another link's
-    /// reifier; a rebuild skips one.
+    /// reifier.
     #[test]
     fn the_store_refuses_links_in_its_metadata_vocabulary() {
         let (me, writer, member, impostor) = (
@@ -5668,13 +5599,6 @@ mod tests {
         );
         assert!(svc.remove_link(&erase).is_err());
         assert!(svc.remove_link(&forged_bookkeeping).is_err());
-        assert_eq!(
-            mention_rows(&svc, &me.did),
-            only_the_writers_mention(&writer)
-        );
-
-        svc.reload(vec![genuine, claimed, forged_author, forged_verdict])
-            .unwrap();
         assert_eq!(
             mention_rows(&svc, &me.did),
             only_the_writers_mention(&writer)
@@ -6228,16 +6152,11 @@ mod tests {
                     "ad4m://tgt",
                 ))
                 .unwrap();
-            assert!(store.has_data());
         }
 
         // Reopen — data should still be there
         {
             let store = SparqlStore::new(Some(path)).unwrap();
-            assert!(
-                store.has_data(),
-                "Persistent store should retain data after drop"
-            );
             let links = store.get_all_links(&EvalStop::none()).unwrap();
             assert_eq!(links.len(), 1);
             assert_eq!(links[0].data.source, "ad4m://src");
@@ -6259,35 +6178,14 @@ mod tests {
                     "ad4m://tgt",
                 ))
                 .unwrap();
-            assert!(store.has_data());
         }
 
         let store2 = SparqlStore::new(None).unwrap();
-        assert!(
-            !store2.has_data(),
+        assert_eq!(
+            store2.quad_count(),
+            0,
             "In-memory store should lose data after drop"
         );
-    }
-
-    #[test]
-    fn test_has_data_skips_rebuild_for_persistent_store() {
-        let signer = TestSigner::generate();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
-
-        {
-            let store = SparqlStore::new(Some(path)).unwrap();
-            assert!(!store.has_data());
-            store
-                .add_link(&make_link(&signer, "ad4m://a", "ad4m://b", "ad4m://c"))
-                .unwrap();
-            assert!(store.has_data());
-        }
-
-        {
-            let store = SparqlStore::new(Some(path)).unwrap();
-            assert!(store.has_data());
-        }
     }
 
     // ── query_links optimization tests ──
@@ -8630,7 +8528,7 @@ mod tests {
     }
 
     /// A link in the store's own metadata vocabulary is skipped and
-    /// counted — the refusal `reload` and every write path apply.
+    /// counted — the refusal every write path applies.
     #[test]
     fn import_skips_links_in_the_metadata_vocabulary() {
         let signer = TestSigner::generate();
@@ -8658,8 +8556,7 @@ mod tests {
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
 
-    /// A link without a status imports as Shared, as
-    /// `sync_existing_links_to_sparql` defaults it.
+    /// A link without a status imports as Shared.
     #[test]
     fn import_defaults_a_missing_status_to_shared() {
         let signer = TestSigner::generate();
@@ -9364,6 +9261,7 @@ mod tests {
                     status: Some(LinkStatus::Shared),
                     verdict: None,
                     person: None,
+                    by_bot: None,
                 }
             })
             .collect();

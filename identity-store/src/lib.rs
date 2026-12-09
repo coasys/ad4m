@@ -100,15 +100,14 @@ impl Default for Settings {
     }
 }
 
-/// The default of [`Settings::held_log_bytes`]: 256 MiB, about 670 000 events of the costliest
-/// common kind (a rotation, about 400 B held; `tests/held_memory.rs`), so a full log of
+/// The default of [`Settings::held_log_bytes`]: 256 MiB, about 600 000 events of the costliest
+/// common kind (a rotation, about 430 B held; `tests/held_memory.rs`), so a full log of
 /// rotations (`log::MAX_LOG_EVENTS`) takes under 3 % of it.
 pub const DEFAULT_HELD_LOG_BYTES: usize = 256 << 20;
 
 /// The default of [`Settings::log_fold_bytes`]: 16 MiB. A full log of rotations
-/// (`log::MAX_LOG_EVENTS`, the costliest common kind) takes about 6.5 MB, so no ordinary log
-/// comes near it; what reaches it is a log padded on purpose (a `scope` may name its actions
-/// many times over). The held folds' default bound holds 8 logs at the whole-fold bound
+/// (`log::MAX_LOG_EVENTS`, the costliest common kind) takes about 4.9 MB, so no ordinary log
+/// comes near it. The held folds' default bound holds 8 logs at the whole-fold bound
 /// (32 MiB each).
 pub const DEFAULT_LOG_FOLD_BYTES: usize = 16 << 20;
 
