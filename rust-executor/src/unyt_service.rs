@@ -460,9 +460,7 @@ async fn do_install(
         restore_from_dht: false,
     };
 
-    bump_replacement_generation();
     let installed = hc.install_app(payload).await;
-    bump_replacement_generation();
     match installed {
         Ok(app_info) => {
             info!(
@@ -511,7 +509,6 @@ pub async fn reinstall() -> Result<(), AnyError> {
 
     // Uninstall existing
     info!("Uninstalling old Unyt alliance DNA...");
-    bump_replacement_generation();
     if let Err(e) = hc.remove_app(UNYT_APP_ID.to_string()).await {
         warn!("Failed to uninstall old Unyt DNA (may not exist): {}", e);
     }
@@ -762,17 +759,15 @@ async fn live_alliance_dna_hash() -> Option<String> {
         .or_else(installed_network_dna_hash)
 }
 
-/// Counts every install or replacement of the alliance cell (in memory). A before/after
-/// comparison of the DNA hash cannot see an A→B→A replacement spanning a role-addressed
-/// call; a changed generation can.
-static REPLACEMENT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
+/// The alliance generation (see `HolochainService::install_app`/`remove_app`): moved by
+/// every install or removal of the alliance app, whichever path made it.
 fn replacement_generation() -> u64 {
-    REPLACEMENT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+    crate::holochain_service::alliance_generation()
 }
 
+#[cfg(test)]
 fn bump_replacement_generation() {
-    REPLACEMENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    crate::holochain_service::bump_alliance_generation();
 }
 
 /// A role-addressed call spanned a cell replacement (the hash or the generation moved);
@@ -1389,8 +1384,11 @@ async fn resolve_hf_unit_index_for(dna_hash: &str) -> Result<String, AnyError> {
     // the call: an A→B→A replacement keeps the hash but not the generation.
     let generation = replacement_generation();
     ensure_live_cell_unchanged(dna_hash, generation).await?;
-    let units = call_zome("get_global_units_details", None).await?;
+    // The result is kept until the fence has been checked: a replacement can make the call
+    // fail, and that is a switch, not a failed attempt.
+    let units = call_zome("get_global_units_details", None).await;
     ensure_live_cell_unchanged(dna_hash, generation).await?;
+    let units = units?;
     let index = hf_unit_index(&units).ok_or_else(|| HfUnitNotFound(units.clone()))?;
     if let Err(e) = crate::db_backend::db_backend().set_setting(&key, &index) {
         warn!("Failed to store the HF unit index: {}", e);
@@ -2624,7 +2622,7 @@ mod tests {
     /// A node that ran the old test-net DNA has auth material and a DNA hash stored.
     /// After a replace-join installs the MainNet cell (do_install overwrites
     /// `unyt_dna_hash`), setup must request new material from the current auth server
-    /// and restart the conductor. Review P1-1 on #2075.
+    /// and restart the conductor.
     #[tokio::test]
     async fn replace_join_on_old_node_renews_auth_and_restarts() {
         let _guard = AUTH_TEST_LOCK.lock().await;
@@ -3654,7 +3652,7 @@ mod tests {
         }
     }
 
-    /// Lal's P2 on #2075: a replace-join is in flight. The conductor already routes the new
+    /// A replace-join is in flight. The conductor already routes the new
     /// cell B while the persisted `unyt_dna_hash` still names the old cell A. A signal from
     /// A is recorded under A and never settled while B runs; a signal from B is recorded
     /// and credited under B's own HF unit index, not under the stale setting's.
@@ -3710,7 +3708,7 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), 0);
     }
 
-    /// Lal's ABA P2 on #2075: an authorized A→B→A replacement spans the role-addressed HF
+    /// An authorized A→B→A replacement spans the role-addressed HF
     /// lookup. The hash is A before and after, yet B answered: nothing is cached or
     /// credited, the row stays pending and no attempt is counted.
     #[tokio::test]
@@ -3753,6 +3751,121 @@ mod tests {
         let tx = json!({ "id": format!("aba-tx-{tag}"), "proposal": format!("aba-{tag}"),
             "tx_type": "Accept", "amount": { "9": "4", "2": "40" }, "counterparty": [wallet] });
         let id = namespaced_settlement_id(&cell_a, &format!("aba-{tag}"));
+        let db = crate::db_backend::db_backend();
+        db.record_unyt_settlement(&id, &cell_a, &tx.to_string()).unwrap();
+        process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
+        let row = db.get_unyt_settlement(&id).unwrap().unwrap();
+        let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
+        let credits = db.get_user_credits(&email).unwrap();
+        drop(live);
+        restore_conductor(running, was_installed).await;
+
+        assert_eq!(cached, None, "B's HF index was cached under A");
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.attempts, 0, "a switch must not count as an attempt");
+        assert_eq!(credits, 0.0);
+    }
+
+    /// A replacement spans the HF lookup and the lookup fails: the failure is part of the
+    /// switch, so the outcome is Switched and no attempt is counted.
+    #[tokio::test]
+    async fn a_switch_with_an_hf_lookup_error_counts_no_attempt() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, _did, wallet) = unyt_user(&tag);
+        let cell_a = set_installed_network(&format!("uhC0kSwErA{tag}"));
+        let cell_b = format!("uhC0kSwErB{tag}");
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let live = LiveCell::set(&cell_a);
+
+        // B's units: HF is index 9. The swap A→B→A happens while the call is in flight.
+        let b_units = json!([{ "index": 9, "unit_symbol": "HF" }]);
+        let swapped_to = cell_b.clone();
+        let back_to = cell_a.clone();
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                let HolochainServiceRequest::CallZomeFunction {
+                    fn_name, response, ..
+                } = envelope.request
+                else {
+                    panic!("unexpected request {}", envelope.request.name());
+                };
+                assert_eq!(fn_name, "get_global_units_details");
+                LiveCell::switch(&swapped_to);
+                LiveCell::switch(&back_to);
+                let _ = response.send(HolochainServiceResponse::CallZomeFunction(Err(
+                    deno_core::anyhow::anyhow!("the conductor dropped the call"),
+                )));
+            }
+        });
+
+        let tx = json!({ "id": format!("swer-tx-{tag}"), "proposal": format!("swer-{tag}"),
+            "tx_type": "Accept", "amount": { "9": "4", "2": "40" }, "counterparty": [wallet] });
+        let id = namespaced_settlement_id(&cell_a, &format!("swer-{tag}"));
+        let db = crate::db_backend::db_backend();
+        db.record_unyt_settlement(&id, &cell_a, &tx.to_string()).unwrap();
+        process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
+        let row = db.get_unyt_settlement(&id).unwrap().unwrap();
+        let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
+        let credits = db.get_user_credits(&email).unwrap();
+        drop(live);
+        restore_conductor(running, was_installed).await;
+
+        assert_eq!(cached, None, "B's HF index was cached under A");
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.attempts, 0, "a switch must not count as an attempt");
+        assert_eq!(credits, 0.0);
+    }
+
+    /// An install and a removal of the alliance app through the shared conductor boundary
+    /// (not the test helper) span the HF lookup with the hash unchanged: nothing is cached
+    /// or credited and no attempt is counted.
+    #[tokio::test]
+    async fn a_conductor_level_install_during_the_hf_lookup_caches_and_credits_nothing() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, _did, wallet) = unyt_user(&tag);
+        let cell_a = set_installed_network(&format!("uhC0kBndA{tag}"));
+        let cell_b = format!("uhC0kBndB{tag}");
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let live = LiveCell::set(&cell_a);
+
+        // B's units: HF is index 9. The swap A→B→A happens while the call is in flight.
+        let b_units = json!([{ "index": 9, "unit_symbol": "HF" }]);
+        let swapped_to = cell_b.clone();
+        let back_to = cell_a.clone();
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                let HolochainServiceRequest::CallZomeFunction {
+                    fn_name, response, ..
+                } = envelope.request
+                else {
+                    panic!("unexpected request {}", envelope.request.name());
+                };
+                assert_eq!(fn_name, "get_global_units_details");
+                let _ = (&swapped_to, &back_to);
+                drop(crate::holochain_service::AllianceMutation::begin(UNYT_APP_ID));
+                let _ = response.send(HolochainServiceResponse::CallZomeFunction(Ok(
+                    ZomeCallResponse::Ok(ExternIO::encode(&b_units).unwrap()),
+                )));
+            }
+        });
+
+        let tx = json!({ "id": format!("bnd-tx-{tag}"), "proposal": format!("bnd-{tag}"),
+            "tx_type": "Accept", "amount": { "9": "4", "2": "40" }, "counterparty": [wallet] });
+        let id = namespaced_settlement_id(&cell_a, &format!("bnd-{tag}"));
         let db = crate::db_backend::db_backend();
         db.record_unyt_settlement(&id, &cell_a, &tx.to_string()).unwrap();
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
@@ -3894,7 +4007,7 @@ mod tests {
         assert_eq!(row.attempts, 0);
     }
 
-    /// Lal's item 4: no bound on settled rows may drop the dedup guard. After 2,000 settled
+    /// No bound on settled rows may drop the dedup guard. After 2,000 settled
     /// payments, a redelivery of the earliest one (and a poll) credits nothing.
     #[tokio::test]
     async fn dedup_survives_many_settlements() {

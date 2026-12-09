@@ -367,6 +367,9 @@ fn restore_provision(previous: Option<String>) -> Result<(), AnyError> {
     Ok(())
 }
 
+static JOIN_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+
 /// Authenticates a provision and decides what to do with the installed cell
 /// ([`plan_install`]: a cell for another or an unknown DNA is only removed with `replace`).
 /// Then it stores the provision and installs in the background; if the install fails, the
@@ -383,6 +386,9 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
             "the provision has no roles.alliance.membrane_proof"
         ));
     }
+    // One join at a time from the plan to the end of its install and rollback: the install
+    // reads the stored provision, so an overlapping join would swap it underneath.
+    let join_guard = JOIN_LOCK.clone().lock_owned().await;
     let agent_key = crate::unyt_service::get_or_create_agent_key().await?;
     let provision = authenticate_provision(
         response,
@@ -418,6 +424,7 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
 
     if plan != InstallPlan::Keep {
         tokio::spawn(async move {
+            let _join_guard = join_guard;
             let install = async {
                 match plan {
                     InstallPlan::Replace => crate::unyt_service::reinstall().await,

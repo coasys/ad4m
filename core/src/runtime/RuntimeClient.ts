@@ -286,9 +286,11 @@ export class RuntimeClient {
 
     /** Hands the hosting index's `request-membrane-proof` answer to the executor. It checks the
      *  proof (trusted signer, signature, our agent key, the DNA hash), stores config and proof as
-     *  one value and installs the Unyt DNA in the background. Poll {@link unytStatus}. */
-    async unytJoin(provision: Record<string, unknown>): Promise<UnytJoinResult> {
-        return this.#apiClient.call('runtime.unytJoin', { provision })
+     *  one value and installs the Unyt DNA in the background. Poll {@link unytStatus}.
+     *  `replace: true` removes an installed cell of another or an unknown DNA (its local source
+     *  chain is lost); without it such a join is refused with 409. */
+    async unytJoin(provision: Record<string, unknown>, replace?: boolean): Promise<UnytJoinResult> {
+        return this.#apiClient.call('runtime.unytJoin', replace === undefined ? { provision } : { provision, replace })
     }
 
     /** Network seed, DNA hash, peers and own ledger of the Unyt alliance cell. */
