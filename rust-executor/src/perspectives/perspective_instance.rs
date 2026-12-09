@@ -7529,7 +7529,10 @@ mod tests {
             })
             .collect();
         Ad4mDb::with_global_instance(|db| {
-            db.import_from_json(serde_json::json!({ "users": rows }), None)
+            db.import_from_json(
+                serde_json::json!({ "users": rows, "unyt_settlements": [] }),
+                None,
+            )
         })
         .expect("seed users");
         perspective
