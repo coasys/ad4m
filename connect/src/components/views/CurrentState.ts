@@ -508,9 +508,18 @@ export class CurrentState extends LitElement {
       this.iceServersError = "The configured ICE servers are not valid JSON — fix or reset them first";
       return;
     }
+    // The EFFECTIVE list (the app's defaults or the saved setting) goes through the same
+    // validator as a save, before any RTCPeerConnection exists: an entry the executor would
+    // refuse (an empty secret, a bad URL) shows its error and probes nothing.
+    const v = validateIceServers(servers);
+    if (v.error !== null) {
+      this.iceProbeResults = [];
+      this.iceServersError = `The configured ICE servers are invalid — ${v.error}`;
+      return;
+    }
     this.iceServersError = "";
     this.iceProbeResults = [];
-    this.iceProbeResults = await probeIceServers(Array.isArray(servers) ? servers : []);
+    this.iceProbeResults = await probeIceServers(v.servers);
   }
 
   private get iceServersInput(): HTMLTextAreaElement | null {
