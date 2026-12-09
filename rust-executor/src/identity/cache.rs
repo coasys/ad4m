@@ -1661,6 +1661,22 @@ impl KelCache {
 
     /// Whether `scid`'s log refreshed from the configured store within `window` seconds before
     /// `now` (in this run of the executor).
+    /// Whether the last refresh of `scid`'s log in this run failed: it noted an attempt
+    /// ([`KelCache::note_refreshed`]) the store did not answer ([`KelCache::note_read`]).
+    /// Stays true until a refetch succeeds, so a retry within the throttle window still
+    /// sees the failure instead of counting the attempt as a read.
+    pub fn last_refresh_failed(&self, scid: &str) -> bool {
+        let tried = self
+            .refreshed
+            .lock()
+            .ok()
+            .and_then(|refreshed| refreshed.get(scid).copied());
+        match tried {
+            Some(tried) => self.read_ok_at(scid).is_none_or(|ok| ok < tried),
+            None => false,
+        }
+    }
+
     pub fn refreshed_within(&self, scid: &str, now: u64, window: u64) -> bool {
         self.refreshed
             .lock()

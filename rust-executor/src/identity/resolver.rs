@@ -1301,6 +1301,11 @@ impl Resolver {
                 if let Err(e) = self.cache.trusted(&scid).await {
                     log::warn!("identity: the cached log of {scid} is unreadable: {e}");
                 }
+            } else if self.cache.last_refresh_failed(&scid) {
+                // Throttled after a failed refresh: no refetch within the window, but the
+                // failure stands on this hold too, so an immediate retry (a boot sweep's)
+                // cannot report success on a log the store never answered.
+                hold.note_refresh_failed(did_of(&scid));
             }
         }
         hold
@@ -4513,6 +4518,47 @@ mod link_check_tests {
             check_signed_with(&fresh, resolver.cache.key_map(), Some(false), after),
             valid_for(Some(did_of(&log.scid())))
         );
+    }
+
+    /// A refresh fails; an immediate retry (a boot sweep's) within the throttle window does
+    /// not refetch, yet its fresh hold still reports the failure. Only a refetch the store
+    /// answers clears it.
+    #[tokio::test]
+    async fn an_immediate_retry_after_a_failed_refresh_still_reports_the_failure() {
+        let log = TestLog::new(73);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let resolver = resolver_on(store.clone());
+        let device = format!("did:key:{}", log.device.key());
+        let person = did_of(&log.scid());
+        let now = crate::identity::now();
+        let signers = [(device.clone(), Some(0))];
+
+        let hold = resolver.prepare_at(&signers, now).await;
+        assert!(hold.refresh_failures().is_empty());
+        drop(hold);
+
+        let later = now + ADMIT_FRESHNESS + 5;
+        store.store_down.store(true, Ordering::SeqCst);
+        let hold = resolver.prepare_at(&signers, later).await;
+        assert_eq!(hold.refresh_failures(), [person.clone()]);
+        drop(hold);
+
+        // The store is back, but the retry is within the window: no refetch, still failed.
+        store.store_down.store(false, Ordering::SeqCst);
+        let reads = store.log_calls.load(Ordering::SeqCst);
+        let hold = resolver.prepare_at(&signers, later + 1).await;
+        assert_eq!(store.log_calls.load(Ordering::SeqCst), reads);
+        assert_eq!(hold.refresh_failures(), [person.clone()]);
+        drop(hold);
+
+        // Past the window the log is refetched; the store answers and the failure clears.
+        let after = later + ADMIT_FRESHNESS + 5;
+        let hold = resolver.prepare_at(&signers, after).await;
+        assert!(store.log_calls.load(Ordering::SeqCst) > reads);
+        assert!(hold.refresh_failures().is_empty());
+        drop(hold);
+        let hold = resolver.prepare_at(&signers, after + 1).await;
+        assert!(hold.refresh_failures().is_empty());
     }
 
     /// Whoever holds a revoked device key (a thief, say) signs a link today, after the

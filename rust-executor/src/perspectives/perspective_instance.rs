@@ -10552,6 +10552,8 @@ mod tests {
         let map = global_key_map();
         map.note_confirmed(&scid, start);
         cache.note_refreshed(&scid, start);
+        // A real read notes both; without `note_read` the attempt counts as failed.
+        cache.note_read(&scid, start);
 
         let key = log.device.key();
         let data = create_link().normalize();
