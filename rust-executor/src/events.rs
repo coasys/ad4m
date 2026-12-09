@@ -49,6 +49,7 @@ pub enum Topic {
     ConfigChanged,
     LinkTicket,
     InboxMessage,
+    IndexListingChanged,
     TenantUsageChanged,
     TenantJoined,
     TenantLeft,
@@ -57,7 +58,7 @@ pub enum Topic {
 
 impl Topic {
     /// Every topic, in the order of `events_ws::event_specs`.
-    pub const ALL: [Topic; 36] = [
+    pub const ALL: [Topic; 37] = [
         Topic::AiSessionChanged,
         Topic::AgentStatusChanged,
         Topic::AgentUpdated,
@@ -90,6 +91,7 @@ impl Topic {
         Topic::ConfigChanged,
         Topic::LinkTicket,
         Topic::InboxMessage,
+        Topic::IndexListingChanged,
         Topic::TenantUsageChanged,
         Topic::TenantJoined,
         Topic::TenantLeft,
@@ -132,6 +134,7 @@ impl Topic {
             Topic::ConfigChanged => "config-changed",
             Topic::LinkTicket => "link-ticket",
             Topic::InboxMessage => "inbox-message",
+            Topic::IndexListingChanged => "index-listing-changed",
             Topic::TenantUsageChanged => "tenant-usage-changed",
             Topic::TenantJoined => "tenant-joined",
             Topic::TenantLeft => "tenant-left",
@@ -161,6 +164,8 @@ impl Topic {
             | Topic::AgentUpdated
             | Topic::IdentityFork
             | Topic::ConfigChanged
+            // `index.status` is the operator's: the listing's state goes to the operator only.
+            | Topic::IndexListingChanged
             | Topic::LinkTicket
             | Topic::InboxMessage
             // The host's own events (AR-05 4.13.2): `host.tenants` and `host.policy` are the

@@ -1,4 +1,5 @@
-//! The hosting types that need no host: the refusals, the event payloads and the policy.
+//! The hosting types that need no host: the refusals, the event payloads, the policy and the
+//! index config and listing.
 //! The web executor's `crate::hosting` stub includes this file by path, so its event list
 //! keeps the host topics and its config file parses as on native.
 
@@ -240,4 +241,69 @@ pub struct HostPolicyPatch {
     /// The cap; 0 takes the cap away.
     pub max_tenants: Option<u32>,
     pub display_name: Option<String>,
+}
+
+/// Where this executor's index is and whether it may call it (AR-07 4.3.3 `IndexConfig`). Kept
+/// in the `settings` table (`hosting_index.config`); the default is off, so no call ever leaves
+/// for an index until the operator sets one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct IndexConfig {
+    /// The index's base URL, e.g. `https://api.coasys.app/v1/index`. Empty: none.
+    pub url: String,
+    /// `false`: no call leaves for the index.
+    pub enabled: bool,
+}
+
+/// An AI model a listing shows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ListedModel {
+    pub name: String,
+    /// `llm`, `embedding` or `transcription`.
+    pub kind: String,
+}
+
+/// One per-operation rate a listing shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PricingItem {
+    pub description: String,
+    #[serde(rename = "priceInHOT")]
+    #[ts(rename = "priceInHOT")]
+    pub price_in_hot: f64,
+    /// Always `credits`.
+    pub unit: String,
+}
+
+/// The listing as the index shows it to the operator (the platform's `OwnListing`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OwnListing {
+    pub listing_id: String,
+    pub name: String,
+    pub description: String,
+    pub location: String,
+    pub url: String,
+    pub executor_did: String,
+    pub operator_did: String,
+    pub run_by_coasys: bool,
+    pub ai_models: Vec<ListedModel>,
+    pub rates: Vec<PricingItem>,
+    /// `anyone`, `by_invite` or `no_one`.
+    pub signup: String,
+    pub admits_guests: bool,
+    pub free_access: bool,
+    pub full: bool,
+    #[ts(type = "{ kind: string, since: string }")]
+    pub approval: serde_json::Value,
+    pub last_seen_at: String,
+    pub version: String,
+    /// `listed`, `unreachable`, `delisted` or `withdrawn`.
+    pub state: String,
+    pub reason: Option<String>,
 }
