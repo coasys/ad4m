@@ -14,6 +14,35 @@
 //!
 //! Only then is the provision stored, in one setting ([`PROVISION_SETTING`]), so config and
 //! proof can never disagree.
+//!
+//! Process boundaries (the index is not the executor):
+//! ```text
+//! CLIENT (CLI / WE UI)       HOSTING INDEX                 UNYT JOINING SERVICE
+//!                          hosting.ad4m.dev               1-0-0-joining.unyt.co
+//! signup + email code ---> account + verification
+//! executor agent key ----> partner key held here --------> delegated_verification
+//! provision <------------- provision <------------------- signed membrane proof
+//!   roles.alliance.{membrane_proof,dna_modifiers} + network_config
+//!
+//! CLIENT                    EXECUTOR                      CONDUCTOR
+//! runtime.unytJoin -------> verify pinned signer,
+//!                           signature, agent key, DNA
+//!                           store unyt_joining_provision
+//!                           background install ----------> alliance app
+//!                           conductor start -------------> per-space override:
+//!                                                         bootstrap/relay + hc-auth
+//!                                                         for this Unyt DNA only
+//! ```
+//! The CLI saves the provision before submitting it and reuses it on retry for the same
+//! account, index and agent key. The index alone talks to the joining service using its
+//! partner credential; the client and executor never receive that credential. The executor
+//! independently authenticates the proof. Network URLs are not signed by the proof and are
+//! pinned locally, not trusted merely because they appear in `network_config`.
+//!
+//! Joining starts the alliance install in the background, not a transfer of funds. Once
+//! ready, the service automatically handles payment signals and polls tracked payments and
+//! pending settlements. The atomic credit-and-complete transaction deduplicates settlement
+//! retries; joining alone does not send a payment or enable paid hosting.
 
 use base64::Engine;
 use deno_core::anyhow::anyhow;
