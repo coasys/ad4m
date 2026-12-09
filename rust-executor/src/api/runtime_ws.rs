@@ -860,13 +860,14 @@ async fn unyt_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value,
             }
         }
     }
-    let (ledger, ledger_error) = if let Ok(cell) = cell {
-        match crate::unyt_service::get_ledger_for_cell(cell).await {
+    let (ledger, ledger_error) = match cell {
+        Ok(cell) => match crate::unyt_service::get_ledger_for_cell(cell).await {
             Ok(l) => (Some(l), None),
             Err(e) => (None, Some(e.to_string())),
-        }
-    } else {
-        (None, None)
+        },
+        // A saved hash without a readable cell is not a healthy wallet: report why.
+        Err(e) if dna_hash.is_some() => (None, Some(e.to_string())),
+        Err(_) => (None, None),
     };
     Ok(serde_json::to_value(UnytStatus {
         installed,

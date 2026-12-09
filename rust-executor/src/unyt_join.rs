@@ -423,6 +423,8 @@ fn restore_provision(previous: Option<String>) -> Result<(), AnyError> {
 /// Configuration follows the cell that actually survived a failed install, not the plan.
 #[derive(Debug, PartialEq, Eq)]
 enum FailedInstallState {
+    /// The previous provision's DNA is the new one: the cell was kept, only network setup failed.
+    KeptCell,
     PreviousCell,
     NewCell,
     NoCell,
@@ -434,6 +436,9 @@ fn failed_install_state(
     live: Option<&str>,
 ) -> Result<FailedInstallState, AnyError> {
     match live {
+        Some(hash) if hash == new_hash && previous.is_some_and(|p| p.dna_hash == new_hash) => {
+            Ok(FailedInstallState::KeptCell)
+        }
         Some(hash) if hash == new_hash => Ok(FailedInstallState::NewCell),
         Some(hash) if previous.is_some_and(|p| p.dna_hash == hash) => {
             Ok(FailedInstallState::PreviousCell)
@@ -470,15 +475,24 @@ async fn reconcile_failed_install(
         .transpose()?;
     match failed_install_state(previous_provision.as_ref(), new_hash, live.as_deref())? {
         FailedInstallState::PreviousCell => restore_provision(previous),
-        FailedInstallState::NewCell => {
-            // Do not remove a partially enabled wallet: it may already have a source chain.
+        state => {
+            // Do not remove a kept or partially enabled wallet: it may have a source chain.
             // Keep its authenticated provision and capture its actual override key for retry.
-            crate::unyt_service::capture_dna_hash().await?;
-            Err(anyhow!("replacement cell remains installed; retained its matching provision. Previous wallet was not restored; retry join/status to finish network setup"))
+            if state != FailedInstallState::NoCell {
+                crate::unyt_service::capture_dna_hash().await?;
+            }
+            Err(anyhow!(failed_install_error(&state)))
         }
-        FailedInstallState::NoCell => {
-            Err(anyhow!("no alliance cell remains installed; retained requested provision for retry. Previous wallet was not restored"))
-        }
+    }
+}
+
+/// The error a failed install reports for a state that does not restore the previous provision.
+fn failed_install_error(state: &FailedInstallState) -> &'static str {
+    match state {
+        FailedInstallState::KeptCell => "network configuration of the kept wallet cell failed; its source chain is intact and the new provision is retained. Retry join/status to finish network setup",
+        FailedInstallState::NewCell => "replacement cell remains installed; retained its matching provision. Previous wallet was not restored; retry join/status to finish network setup",
+        FailedInstallState::NoCell => "no alliance cell remains installed; retained requested provision for retry. Previous wallet was not restored",
+        FailedInstallState::PreviousCell => "previous wallet cell is installed; its provision was restored",
     }
 }
 
@@ -516,7 +530,8 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
     .await?;
 
     // The installed hash from the conductor, not from the setting (that one is best-effort).
-    let app_present = crate::unyt_service::app_installed().await;
+    // An unreadable app info fails the join: treating it as absent could store B over A.
+    let app_present = crate::unyt_service::app_installed_checked().await?;
     let installed_hash = if app_present {
         crate::unyt_service::get_alliance_dna_hash_b64().await
     } else {
@@ -930,5 +945,25 @@ mod tests {
             FailedInstallState::NoCell
         );
         assert!(failed_install_state(Some(&previous), "B", Some("unknown")).is_err());
+    }
+
+    /// Network setup failing on a kept same-DNA cell reports that the wallet is intact.
+    #[test]
+    fn network_failure_on_a_kept_same_dna_cell_reports_an_intact_wallet() {
+        let previous = StoredProvision {
+            config: JoiningConfig::mainnet(),
+            membrane_proof: "proof".into(),
+            dna_hash: "A".into(),
+            agent_key: "agent".into(),
+        };
+        let state = failed_install_state(Some(&previous), "A", Some("A")).unwrap();
+        assert_eq!(state, FailedInstallState::KeptCell);
+        let error = failed_install_error(&state);
+        assert!(error.starts_with("network configuration of the kept wallet cell failed"));
+        assert!(error.contains("source chain is intact"));
+        assert!(!error.contains("Previous wallet was not restored"));
+        // A replacement with another DNA still reports the replacement error.
+        let state = failed_install_state(Some(&previous), "B", Some("B")).unwrap();
+        assert!(failed_install_error(&state).starts_with("replacement cell remains installed"));
     }
 }
