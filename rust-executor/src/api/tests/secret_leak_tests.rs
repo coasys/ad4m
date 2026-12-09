@@ -51,7 +51,6 @@ const READ_ONLY_UNFLAGGED: &[&str] = &[
     "perspective.evaluateGetters",
     "perspective.flowValidOutputs",
     "perspective.get",
-    "perspective.getSubjectData",
     "perspective.interpretationOverlays",
     "perspective.modelQuery",
     "perspective.queryLinks",
@@ -77,10 +76,6 @@ const SKIPPED: &[(&str, &str)] = &[
     (
         "ai.detectEndpoints",
         "probes this machine's loopback ports, where unrelated servers may answer",
-    ),
-    (
-        "perspective.queryProlog",
-        "starts a Scryer engine, which aborts in debug builds",
     ),
     (
         "runtime.hcAgentInfos",
@@ -212,9 +207,6 @@ fn params(method: &str, fx: &Fixture) -> Value {
         | "perspective.flowStates"
         | "perspective.subjectClassesOf" => json!({ "uuid": uuid }),
         "perspective.flowFired" => json!({ "uuid": uuid, "instances": ["test://leak"] }),
-        "perspective.getSubjectData" => {
-            json!({ "uuid": uuid, "subjectClass": "Leak", "expressionAddress": "test://leak" })
-        }
         "perspective.modelQuery" => {
             json!({ "uuid": uuid, "class_name": "Leak", "query_json": "{}" })
         }

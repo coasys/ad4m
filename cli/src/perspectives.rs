@@ -68,13 +68,10 @@ pub enum PerspectiveFunctions {
     /// Retrieve snapshot of perspective with given uuid
     Snapshot { id: String },
 
-    /// Run Prolog / SDNA query on perspective with given uuid
-    Infer { id: String, query: String },
-
     /// Stay connected and print any changes (links added/removed) to the perspective
     Watch { id: String },
 
-    /// Interactive Perspective shell based on Prolog/SDNA runtime
+    /// Interactive shell on a perspective: links, classes and subjects
     Repl { id: String },
 
     /// Register the classes of a SHACL shape JSON file (one shape or an
@@ -228,10 +225,6 @@ pub async fn run(ad4m_client: Ad4mClient, command: Option<PerspectiveFunctions>)
                 print_link(link.into());
             }
         }
-        PerspectiveFunctions::Infer { id, query } => {
-            let results = ad4m_client.perspectives.infer(id, query).await?;
-            print_prolog_results(results)?;
-        }
         PerspectiveFunctions::Watch { id } => {
             println!("Watching perspective {} for link changes...", id);
             println!("(Press Ctrl+C to stop)\n");
@@ -297,21 +290,20 @@ pub async fn run(ad4m_client: Ad4mClient, command: Option<PerspectiveFunctions>)
         }
         PerspectiveFunctions::SubjectGetProperty { id, base, property } => {
             let perspective = ad4m_client.perspectives.get(id).await?;
-            let classes = perspective.get_subject_classes(&base).await?;
-            for class in &classes {
-                if let Ok(subject) = perspective.get_subject(class, &base).await {
-                    let props = subject.get_property_values().await?;
-                    if let Some(value) = props.get(&property) {
-                        println!("{:#?}", value);
-                        return Ok(());
-                    }
-                }
+            let instances = perspective.subject_instances(&base).await?;
+            if let Some(value) = instances
+                .iter()
+                .find_map(|(_, instance)| instance.get(&property))
+            {
+                println!("{}", field_text(value));
+                return Ok(());
             }
 
             println!(
                 "\x1b[91mNone of the found classes have a property '{}'",
                 property
             );
+            let classes: Vec<&str> = instances.iter().map(|(class, _)| class.as_str()).collect();
             println!("The found classes are: {}", classes.join(", "));
         }
         PerspectiveFunctions::SubjectSetProperty {
@@ -321,20 +313,9 @@ pub async fn run(ad4m_client: Ad4mClient, command: Option<PerspectiveFunctions>)
             value,
         } => {
             let perspective = ad4m_client.perspectives.get(id).await?;
-            let classes = perspective.get_subject_classes(&base).await?;
-            for class in &classes {
-                if let Ok(subject) = perspective.get_subject(class, &base).await {
-                    if subject.set_property(&property, &value).await.is_ok() {
-                        return Ok(());
-                    }
-                }
-            }
-
-            println!(
-                "\x1b[91mNone of the found classes have a property '{}'",
-                property
-            );
-            println!("The found classes are: {}", classes.join(", "));
+            perspective
+                .set_subject_property(&base, &property, &value)
+                .await?;
         }
         PerspectiveFunctions::SubjectAddCollection {
             id,
@@ -343,20 +324,9 @@ pub async fn run(ad4m_client: Ad4mClient, command: Option<PerspectiveFunctions>)
             value,
         } => {
             let perspective = ad4m_client.perspectives.get(id).await?;
-            let classes = perspective.get_subject_classes(&base).await?;
-            for class in &classes {
-                if let Ok(subject) = perspective.get_subject(class, &base).await {
-                    if subject.add_collection(&collection, &value).await.is_ok() {
-                        return Ok(());
-                    }
-                }
-            }
-
-            println!(
-                "\x1b[91mNone of the found classes have a collection '{}'",
-                collection
-            );
-            println!("The found classes are: {}", classes.join(", "));
+            perspective
+                .add_to_subject_collection(&base, &collection, &value)
+                .await?;
         }
     }
     Ok(())

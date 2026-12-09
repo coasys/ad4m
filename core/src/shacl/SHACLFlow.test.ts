@@ -410,7 +410,7 @@ describe('SHACLFlow', () => {
   });
 
   describe('full TODO example', () => {
-    it('creates complete TODO flow matching Prolog example', () => {
+    it('creates a complete TODO flow', () => {
       const flow = new SHACLFlow('TODO', 'todo://');
 
       // Start action - renders expression as TODO in 'ready' state

@@ -154,14 +154,6 @@ fn parse_remove_links_bulk_request() {
     assert_eq!(req.batch_id, Some("batch-123".into()));
 }
 
-#[test]
-fn parse_query_request() {
-    let json = json!({"engine": "prolog", "query": "triple(X, Y, Z)"});
-    let req: QueryRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.engine, "prolog");
-    assert_eq!(req.query, "triple(X, Y, Z)");
-}
-
 // ── Neighbourhoods ──
 
 #[test]

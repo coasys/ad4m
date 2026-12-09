@@ -4,28 +4,18 @@ use super::model_query::load_shape_from_store;
 use super::model_query::shape::find_class;
 use super::model_query::types::{ModelShape, ShapeResolver};
 use super::monotonic::{committable, drop_monotonic_removals, refuse_monotonic_removal};
-use super::sdna::{generic_link_fact, is_sdna_link};
 use super::shacl_parser::check_consensus_rule_links;
 use super::shacl_parser::is_own_link;
 use super::shacl_parser::property_node_name;
 use super::shacl_parser::ShapeNode;
 use super::sparql_store::EvalStop;
 use super::update_perspective_with;
-use super::utils::prolog_get_all_string_bindings;
 use crate::agent::{create_signed_expression_anchored, create_signed_link, did_for_context};
 use crate::agent::{AgentContext, AgentService};
 use crate::events::{Audience, Event, Topic};
 use crate::identity::verdict::LinkVerdict;
 use crate::languages::language::Language;
 use crate::languages::LanguageController;
-use crate::perspectives::utils::{prolog_get_first_binding, prolog_value_to_json_string};
-use crate::prolog_service::get_prolog_service;
-use crate::prolog_service::types::QueryResolution;
-use crate::prolog_service::PrologService;
-use crate::prolog_service::{
-    engine_pool::FILTERING_THRESHOLD, DEFAULT_POOL_SIZE, DEFAULT_POOL_SIZE_WITH_FILTERING,
-};
-use crate::prolog_service::{PrologMode, PROLOG_MODE};
 use crate::pubsub::get_global_pubsub;
 use crate::rt::time::{sleep, TimerInstant as Instant};
 use crate::runtime_service::notification_access::notifications_to_fire;
@@ -43,7 +33,6 @@ use futures::future;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,10 +156,6 @@ static QUERY_SUBSCRIPTION_CHECK_INTERVAL: u64 = 200; // 200ms
 /// Local-only perspectives never enter the wait path.
 const MODEL_QUERY_SHAPE_WAIT: Duration = Duration::from_secs(20);
 
-fn notification_pool_name(uuid: &str) -> String {
-    format!("notification_{}", uuid)
-}
-
 /// True iff any of the links could be a class's own link on any of its
 /// nodes — [`is_own_link`] tried with each [`ShapeNode`], since a diff does
 /// not say which of a class's nodes its link sits on. Used by every store
@@ -196,9 +181,8 @@ pub(super) fn touches_shape<'a>(links: impl IntoIterator<Item = &'a Link>) -> bo
 }
 
 /// The error a live query that is not SPARQL gets. Live queries are SPARQL or
-/// model queries; Prolog live queries were removed (a one-shot Prolog query
-/// still runs through `perspective.queryProlog`).
-pub(crate) const PROLOG_LIVE_QUERY_UNSUPPORTED: &str = "Prolog live queries are no longer supported; subscribe with a SPARQL query or a model query (perspective.subscribe with `model`)";
+/// model queries.
+pub(crate) const LIVE_QUERY_NOT_SPARQL: &str = "Live queries take SPARQL; subscribe with a SPARQL query or a model query (perspective.subscribe with `model`)";
 
 /// The error a model subscription that sends `after` gets. A subscription
 /// re-runs one query on every matching write, so a cursor would re-read the
@@ -237,7 +221,7 @@ fn refuse_before_empty_model_answer(
 pub(crate) fn is_sparql_query(query: &str) -> bool {
     let trimmed = query.trim();
     // Match SPARQL keywords followed by whitespace or '{' / '<' to avoid
-    // false-positives on Prolog atoms like `base(X).`
+    // false-positives on words that only start like a keyword (`base(X)`).
     let upper = trimmed.to_ascii_uppercase();
     for keyword in &["SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "PREFIX", "BASE"] {
         if upper.starts_with(keyword) {
@@ -702,7 +686,6 @@ pub struct PerspectiveInstance {
     /// local agent list (p-diff-sync adds to it), so a registration that
     /// read the owners earlier must not land after one that read them later.
     local_agents_mutex: Arc<Mutex<()>>,
-    prolog_update_mutex: Arc<RwLock<()>>,
     pub(super) link_language: Arc<RwLock<Option<Language>>>,
     /// Remote telepresence broadcasts waiting on the link language, drained
     /// one at a time by a background task so `send_broadcast` never waits on
@@ -900,7 +883,6 @@ impl PerspectiveInstance {
             sdna_change_mutex: Arc::new(Mutex::new(())),
             share_links_mutex: Arc::new(Mutex::new(())),
             local_agents_mutex: Arc::new(Mutex::new(())),
-            prolog_update_mutex: Arc::new(RwLock::new(())),
             link_language: Arc::new(RwLock::new(None)),
             language_broadcasts: Arc::new(std::sync::Mutex::new(Default::default())),
             wakes: Arc::new(LoopWakes::default()),
@@ -2066,8 +2048,8 @@ impl PerspectiveInstance {
         // A class's SHACL arriving here has already dropped the cached
         // shapes: `persist_remote_diff` does it with the store write.
 
-        // Queue the Prolog fact update and the notification + live-query checks
-        self.update_prolog_engines(decorated_diff.clone()).await;
+        // Queue the notification + live-query checks
+        self.record_write(decorated_diff.clone());
 
         // A peer's proposal, vote or flow-instance row changes what this
         // replica's flow consensus pass would derive, and only that pass can
@@ -2183,8 +2165,8 @@ impl PerspectiveInstance {
                 // Remove from SPARQL store (primary storage)
                 self.persist_link_diff(&diff, false).await?;
 
-                // Queue the Prolog fact update and the notification + live-query checks
-                self.update_prolog_engines(decorated_diff.clone()).await;
+                // Queue the notification + live-query checks
+                self.record_write(decorated_diff.clone());
 
                 self.pubsub_publish_diff(&decorated_diff).await;
 
@@ -2348,9 +2330,8 @@ impl PerspectiveInstance {
             .cloned()
             .unwrap_or(decorated_link_expression);
 
-        // Queue the Prolog fact update and the notification + live-query checks
-        self.update_prolog_engines(decorated_perspective_diff.clone())
-            .await;
+        // Queue the notification + live-query checks
+        self.record_write(decorated_perspective_diff.clone());
 
         if status == LinkStatus::Shared {
             self.spawn_commit_and_handle_error(&diff);
@@ -2429,7 +2410,7 @@ impl PerspectiveInstance {
                 self.stored_judgements(decorated_perspective_diff.additions);
             let decorated_link_expressions = self.stored_judgements(decorated_link_expressions);
 
-            self.record_write(decorated_perspective_diff.clone(), None);
+            self.record_write(decorated_perspective_diff.clone());
             self.pubsub_publish_diff(&decorated_perspective_diff).await;
 
             if status == LinkStatus::Shared {
@@ -2549,7 +2530,7 @@ impl PerspectiveInstance {
         // The reply and the link-added event carry the judgement the store wrote.
         decorated_diff.additions = self.stored_judgements(decorated_diff.additions);
 
-        self.record_write(decorated_diff.clone(), None);
+        self.record_write(decorated_diff.clone());
         self.pubsub_publish_diff(&decorated_diff).await;
 
         let shared = |links: &[LinkExpression]| -> Vec<LinkExpression> {
@@ -2684,8 +2665,8 @@ impl PerspectiveInstance {
                 .cloned()
                 .unwrap_or(decorated_new_link_expression);
 
-            // Queue the Prolog fact update and the notification + live-query checks
-            self.update_prolog_engines(decorated_diff).await;
+            // Queue the notification + live-query checks
+            self.record_write(decorated_diff);
 
             self.publish_link_updates(&[(
                 decorated_old_link,
@@ -2780,8 +2761,8 @@ impl PerspectiveInstance {
             // Remove from SPARQL store (primary storage)
             self.persist_link_diff(&persist_diff, false).await?;
 
-            // Queue the Prolog fact update and the notification + live-query checks
-            self.update_prolog_engines(decorated_diff.clone()).await;
+            // Queue the notification + live-query checks
+            self.record_write(decorated_diff.clone());
             self.pubsub_publish_diff(&decorated_diff).await;
 
             // Only commit shared links by filtering decorated_links
@@ -2803,51 +2784,11 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Helper function to efficiently fetch only SDNA-related links from the database
-    /// This makes two targeted queries instead of fetching all links:
-    /// 1. Links with source == "ad4m://self" (SDNA declarations)
-    /// 2. Links with predicate == "ad4m://sdna" (SDNA code)
-    async fn get_sdna_links_local(&self) -> Result<Vec<(LinkExpression, LinkStatus)>, AnyError> {
-        // Query 1: Get all links from ad4m://self (SDNA declarations)
-        let self_links = self.get_links_local(&LinkQuery {
-            source: Some("ad4m://self".to_string()),
-            ..Default::default()
-        })?;
-
-        // Query 2: Get all links with predicate ad4m://sdna (SDNA code)
-        let sdna_code_links = self.get_links_local(&LinkQuery {
-            predicate: Some("ad4m://sdna".to_string()),
-            ..Default::default()
-        })?;
-
-        // Combine both result sets (using a HashSet to avoid duplicates)
-        let mut seen = std::collections::HashSet::new();
-        let mut all_sdna_links = Vec::new();
-
-        for link in self_links.into_iter().chain(sdna_code_links) {
-            let key = (
-                link.0.data.source.clone(),
-                link.0.data.predicate.clone(),
-                link.0.data.target.clone(),
-                link.0.author.clone(),
-                link.0.timestamp.clone(),
-                link.1.clone(), // Include LinkStatus
-            );
-            if seen.insert(key) {
-                all_sdna_links.push(link);
-            }
-        }
-
-        Ok(all_sdna_links)
-    }
-
     /// Query the SPARQL store for matching links, returning the decorated form
     /// already cached in the store. Does NOT re-verify signatures — the
     /// `proof.valid` flag was set on insert and persisted into RocksDB.
     ///
     /// Use this from query paths that just need to surface the link data.
-    /// Internal call sites that need the bare `LinkExpression` (e.g. to feed
-    /// Prolog) should use [`Self::get_links_local`] which unwraps for them.
     fn get_links_local_decorated(
         &self,
         stop: &EvalStop,
@@ -2873,22 +2814,15 @@ impl PerspectiveInstance {
         )?)
     }
 
+    /// The stored links as signed `LinkExpression`s with their status, for
+    /// tests that compare what a write left in the store.
+    #[cfg(test)]
     fn get_links_local(
         &self,
         query: &LinkQuery,
     ) -> Result<Vec<(LinkExpression, LinkStatus)>, AnyError> {
-        self.get_links_local_stopped(&EvalStop::none(), query)
-    }
-
-    fn get_links_local_stopped(
-        &self,
-        stop: &EvalStop,
-        query: &LinkQuery,
-    ) -> Result<Vec<(LinkExpression, LinkStatus)>, AnyError> {
-        // Unwrap the decorated form into the (LinkExpression, LinkStatus)
-        // tuple format the legacy in-process callers (SDNA, Prolog facts)
-        // expect. No re-verification — we trust the stored `valid` flag.
-        let decorated_links = self.get_links_local_decorated(stop, query)?;
+        // No re-verification: we trust the stored `valid` flag.
+        let decorated_links = self.get_links_local_decorated(&EvalStop::none(), query)?;
         Ok(decorated_links
             .into_iter()
             .map(|decorated| {
@@ -3005,7 +2939,7 @@ impl PerspectiveInstance {
         // No limit: pull the already-decorated form from the SPARQL store and
         // sort in-place. Previously this path materialised Vec<...> three
         // times: once as DecoratedLinkExpression in get_links_local_decorated,
-        // again as Vec<(LinkExpression, LinkStatus)> in get_links_local
+        // again as Vec<(LinkExpression, LinkStatus)>
         // (unwrap), and a third time after sort by re-wrapping each pair via
         // `DecoratedLinkExpression::from((link, status))` — which re-runs
         // Ed25519 signature verification per link. For a 10K-link result
@@ -3028,641 +2962,6 @@ impl PerspectiveInstance {
         });
 
         Ok(links)
-    }
-
-    async fn ensure_prolog_engine_pool(&self) -> Result<(), AnyError> {
-        // Prolog engine pools are only used in Pooled mode
-        if PROLOG_MODE != PrologMode::Pooled {
-            return Ok(());
-        }
-
-        // Get service reference and perspective data BEFORE acquiring write lock
-        let service = get_prolog_service().await;
-        let (uuid, owner_did, neighbourhood_author) = {
-            let persisted = self.persisted.snapshot();
-            let uuid = persisted.uuid.clone();
-            let owner_did = persisted.get_primary_owner();
-            let neighbourhood_author = persisted.neighbourhood.as_ref().map(|n| n.author.clone());
-            (uuid, owner_did, neighbourhood_author)
-        };
-
-        // Check if initialization is needed WITHOUT holding any locks
-        if !service.has_perspective_pool(uuid.clone()).await
-            || !service
-                .has_perspective_pool(notification_pool_name(&uuid))
-                .await
-        {
-            // Get all links BEFORE acquiring write lock to avoid deadlock
-            let all_links = self.get_links(&LinkQuery::default()).await?;
-
-            // NOW take write lock after all async operations that might need locks are done
-            let _guard = self.prolog_update_mutex.write().await;
-
-            // Check if pool exists under the write lock
-            if !service.has_perspective_pool(uuid.clone()).await {
-                let pool_size = if all_links.len() > FILTERING_THRESHOLD {
-                    Some(DEFAULT_POOL_SIZE_WITH_FILTERING)
-                } else {
-                    Some(DEFAULT_POOL_SIZE)
-                };
-                // Create and initialize new pool
-                service
-                    .ensure_perspective_pool(uuid.clone(), pool_size)
-                    .await?;
-                service
-                    .update_perspective_links(
-                        uuid.clone(),
-                        "facts".to_string(),
-                        all_links.clone(),
-                        neighbourhood_author.clone(),
-                        owner_did.clone(),
-                    )
-                    .await?;
-            }
-
-            let notification_pool = format!("notification_{}", uuid);
-
-            if !service
-                .has_perspective_pool(notification_pool.clone())
-                .await
-            {
-                // Create and initialize new pool
-                service
-                    .ensure_perspective_pool(notification_pool.clone(), Some(1))
-                    .await?;
-                service
-                    .update_perspective_links(
-                        notification_pool,
-                        "facts".to_string(),
-                        all_links,
-                        neighbourhood_author,
-                        owner_did,
-                    )
-                    .await?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Get the appropriate prolog pool ID for the given context
-    fn get_pool_id_for_context(&self, perspective_uuid: &str, context: &AgentContext) -> String {
-        match context.managed_did() {
-            Some(agent_did) => {
-                // Managed agent's pool: "uuid_agent_did"
-                format!("{}_{}", perspective_uuid, agent_did)
-            }
-            None => {
-                // Main agent pool: just the uuid
-                perspective_uuid.to_string()
-            }
-        }
-    }
-
-    /// Common helper for executing prolog queries with configurable pool, lock, and executor
-    async fn prolog_query_helper<F, Fut>(
-        &self,
-        query: String,
-        use_lock: bool,
-        pool_provider: impl FnOnce(&String) -> String,
-        executor: F,
-    ) -> Result<QueryResolution, AnyError>
-    where
-        F: FnOnce(Arc<PrologService>, String, String) -> Fut,
-        Fut: Future<Output = Result<Result<QueryResolution, String>, AnyError>> + Send,
-    {
-        let total_start = crate::rt::time::Instant::now();
-        log::trace!(
-            "🧠🧠 Prolog query starting: {} (chars: {})",
-            query.chars().take(100).collect::<String>(),
-            query.len()
-        );
-
-        let ensure_start = crate::rt::time::Instant::now();
-        self.ensure_prolog_engine_pool().await?;
-        log::trace!("🧠🔧 Engine pool ensured in {:?}", ensure_start.elapsed());
-
-        let uuid = self.uuid.clone();
-
-        let service_start = crate::rt::time::Instant::now();
-        let service = get_prolog_service().await;
-        log::trace!("🧠📞 Service retrieved in {:?}", service_start.elapsed());
-
-        let pool_name = pool_provider(&uuid);
-
-        let query = if !query.ends_with('.') {
-            query + "."
-        } else {
-            query
-        };
-
-        // Only acquire the prolog read lock in Pooled mode where write locks
-        // are taken during fact updates. In other modes, no writes happen so
-        // the lock would only add contention without providing synchronization.
-        let lock_start = crate::rt::time::Instant::now();
-        let _read_lock = if use_lock && PROLOG_MODE == PrologMode::Pooled {
-            log::trace!("🧠🔒 Waiting for prolog_update_mutex read lock...");
-            let guard = self.prolog_update_mutex.read().await;
-            log::trace!(
-                "🧠✅ Acquired prolog_update_mutex read lock in {:?}",
-                lock_start.elapsed()
-            );
-            Some(guard)
-        } else {
-            None
-        };
-
-        // Execute query with periodic logging and timeout handling
-        log::trace!("🧠⏳ Starting query execution...");
-        let execute_start = crate::rt::time::Instant::now();
-
-        // Spawn a task that logs every 10 seconds while the query is running
-        let query_for_logging = query.clone();
-        let execute_start_for_logging = execute_start.clone();
-        let logging_handle = crate::rt::spawn(async move {
-            let mut interval = crate::rt::time::interval(std::time::Duration::from_secs(10));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let elapsed = execute_start_for_logging.elapsed();
-                log::warn!(
-                    "🧠⏰ Prolog query still running after {:?}. Query:\n{}",
-                    elapsed,
-                    query_for_logging
-                );
-            }
-        });
-
-        // Execute query with a 60-second timeout
-        let timeout_duration = std::time::Duration::from_secs(60);
-        let service = Arc::new(service);
-        let query_clone = query.clone();
-        let result_future = executor(service, pool_name, query_clone);
-        let result_with_timeout = crate::rt::time::timeout(timeout_duration, result_future).await;
-
-        // Cancel the logging task since query completed or timed out
-        logging_handle.abort();
-
-        let result: Result<Result<QueryResolution, String>, AnyError> = match result_with_timeout {
-            Ok(r) => {
-                log::trace!(
-                    "🧠✅ Query execution succeeded in {:?}",
-                    execute_start.elapsed()
-                );
-                r
-            }
-            Err(_) => {
-                log::error!(
-                    "🧠⏱️💥 Prolog query timed out after {:?} (60s limit)\nQuery was: {}",
-                    execute_start.elapsed(),
-                    query
-                );
-                return Err(anyhow!(
-                    "Prolog query execution timed out after 60 seconds. Query: {}",
-                    query
-                ));
-            }
-        };
-
-        let match_result = match result {
-            Err(e) => {
-                log::error!(
-                    "🧠💥 Prolog query failed after {:?}: {:?}\nQuery was: {}",
-                    execute_start.elapsed(),
-                    e,
-                    query
-                );
-                Err(anyhow!(e))
-            }
-            Ok(resolution) => resolution.map_err(|e| {
-                log::error!(
-                    "🧠💥 Prolog query resolution error after {:?}: {}\nQuery was: {}",
-                    execute_start.elapsed(),
-                    e,
-                    query
-                );
-                anyhow!(e)
-            }),
-        };
-
-        // Log result count and total time
-        if let Ok(ref resolution) = match_result {
-            let result_count = match resolution {
-                QueryResolution::Matches(matches) => matches.len(),
-                QueryResolution::True => 1,
-                QueryResolution::False => 0,
-            };
-            log::trace!(
-                "🧠🧠🧠 Prolog query:\n{}\n==>> Result count: {}",
-                query,
-                result_count
-            );
-        }
-        log::trace!("🧠⏱️ TOTAL query time: {:?}", total_start.elapsed());
-
-        match_result
-    }
-
-    /// Executes a Prolog query against the perspective's main pool
-    /// locks the prolog_update_mutex
-    /// uses run_query_smart
-    // pub async fn prolog_query(&self, query: String) -> Result<QueryResolution, AnyError> {
-    //     self.prolog_query_helper(
-    //         query,
-    //         true,
-    //         |uuid| uuid.clone(),
-    //         |service, pool, q| async move { service.run_query_smart(pool, q).await },
-    //     )
-    //     .await
-    // }
-
-    /// Helper to mark the Prolog engine as dirty (needs update before next query)
-    /// Only applies to Simple mode
-    /// Note: SdnaOnly mode doesn't use dirty flag - it compares SDNA links directly to avoid rebuilding on non-SDNA changes
-    async fn mark_prolog_engine_dirty(&self) {
-        if PROLOG_MODE == PrologMode::Simple {
-            let perspective_uuid = self.uuid.clone();
-            get_prolog_service()
-                .await
-                .mark_dirty(&perspective_uuid)
-                .await;
-        }
-    }
-
-    /// Combined helper: spawns Prolog facts update AND marks query engine as dirty
-    /// This is the common pattern throughout the codebase
-    async fn update_prolog_engines(&self, diff: DecoratedPerspectiveDiff) {
-        // Pooled-mode facts update, then notification and live-query checks
-        // (spawned task)
-        self.record_write(diff, None);
-
-        // Mark query engine dirty for lazy update on next query
-        self.mark_prolog_engine_dirty().await;
-    }
-
-    /// Helper for Simple/SdnaOnly modes: extracts perspective metadata, fetches appropriate links,
-    /// and calls the appropriate service method
-    async fn execute_simple_mode_query(
-        &self,
-        query: String,
-        context: &AgentContext,
-    ) -> Result<QueryResolution, AnyError> {
-        let service = get_prolog_service().await;
-
-        // Extract perspective metadata (same for Simple and SdnaOnly)
-        let (perspective_uuid, neighbourhood_author) = {
-            let persisted_guard = self.persisted.snapshot();
-            (
-                persisted_guard.uuid.clone(),
-                persisted_guard
-                    .neighbourhood
-                    .as_ref()
-                    .map(|n| n.author.clone()),
-            )
-        };
-
-        // Override owner_did with current user's DID if context is provided (for multi-user prolog isolation)
-        let user_did = did_for_context(context)?;
-
-        // Fetch links based on mode
-        let mut links: Vec<DecoratedLinkExpression> = match PROLOG_MODE {
-            PrologMode::Simple => {
-                // Get all links for Simple mode. Use the decorated form
-                // directly — re-running signature verification per link was
-                // hot in the wind tunnel.
-                self.get_links_local_decorated(&EvalStop::none(), &LinkQuery::default())?
-            }
-            PrologMode::SdnaOnly => {
-                // Get only SDNA links for SdnaOnly mode (efficient query)
-                self.get_sdna_links_local()
-                    .await?
-                    .into_iter()
-                    .map(|(link, status)| DecoratedLinkExpression::from((link, status)))
-                    .collect()
-            }
-            _ => Vec::new(), // Should never reach here given the callers
-        };
-
-        // Filter to only show SDNA links created by this user
-        links.retain(|link| {
-            // Keep SDNA links only if authored by this user
-            link.data.source == "ad4m://self"
-                && (link.author == user_did || Some(&link.author) == neighbourhood_author.as_ref())
-                || link.data.predicate.as_ref().map(|p| p.as_str()) == Some("ad4m://sdna")
-                    && (link.author == user_did
-                        || Some(&link.author) == neighbourhood_author.as_ref())
-                || (link.data.source != "ad4m://self"
-                    && link.data.predicate.as_ref().map(|p| p.as_str()) != Some("ad4m://sdna"))
-        });
-
-        let result = service
-            .run_query_simple(
-                &perspective_uuid,
-                query,
-                &links,
-                neighbourhood_author,
-                Some(user_did),
-            )
-            .await;
-
-        result.map_err(|e| anyhow!("{}", e))
-    }
-
-    /// Executes a Prolog query with user context - uses context-specific pool
-    /// locks the prolog_update_mutex
-    /// uses run_query_smart
-    pub async fn prolog_query_with_context(
-        &self,
-        query: String,
-        context: &AgentContext,
-    ) -> Result<QueryResolution, AnyError> {
-        match PROLOG_MODE {
-            PrologMode::Simple | PrologMode::SdnaOnly => {
-                self.execute_simple_mode_query(query, context).await
-            }
-            PrologMode::Pooled => {
-                // Pooled mode: Use the old pool-based approach
-                let perspective_uuid = self.uuid.clone();
-
-                // Ensure the user-specific pool exists
-                self.ensure_prolog_engine_pool_for_context(context).await?;
-
-                self.prolog_query_helper(
-                    query,
-                    true,
-                    |_uuid| self.get_pool_id_for_context(&perspective_uuid, context),
-                    |service, pool, q| async move { service.run_query_smart(pool, q).await },
-                )
-                .await
-            }
-            PrologMode::Disabled => {
-                // Return empty matches instead of False/Error to allow SHACL-based SDNA to work
-                Ok(QueryResolution::Matches(vec![]))
-            }
-        }
-    }
-
-    /// Executes a Prolog query directly on the SDNA pool for maximum performance
-    ///
-    /// This bypasses all smart routing logic and goes directly to the SDNA pool.
-    /// Use this for subject class queries during create_subject flow for best performance.
-    /// Only use this for queries that you KNOW should be handled by the SDNA pool.
-    ///
-    /// does not lock the prolog_update_mutex
-    /// uses run_query_sdna
-    pub async fn prolog_query_sdna(&self, query: String) -> Result<QueryResolution, AnyError> {
-        match PROLOG_MODE {
-            PrologMode::Simple => {
-                // In Simple mode, route to Simple engine which has SDNA facts
-                let service = get_prolog_service().await;
-                let (perspective_uuid, owner_did, neighbourhood_author) = {
-                    let persisted_guard = self.persisted.snapshot();
-                    let perspective_uuid = persisted_guard.uuid.clone();
-                    let owner_did = persisted_guard.get_primary_owner();
-                    let neighbourhood_author = persisted_guard
-                        .neighbourhood
-                        .as_ref()
-                        .map(|n| n.author.clone());
-                    (perspective_uuid, owner_did, neighbourhood_author)
-                };
-
-                // Get links for SDNA fact generation
-                let links =
-                    self.get_links_local_decorated(&EvalStop::none(), &LinkQuery::default())?;
-
-                service
-                    .run_query_simple(
-                        &perspective_uuid,
-                        query,
-                        &links,
-                        neighbourhood_author,
-                        owner_did,
-                    )
-                    .await
-                    .map_err(|e| anyhow!("{}", e))
-            }
-            PrologMode::SdnaOnly => {
-                // In SdnaOnly mode, route to Simple engine with only SDNA links
-                let service = get_prolog_service().await;
-                let (perspective_uuid, owner_did, neighbourhood_author) = {
-                    let persisted_guard = self.persisted.snapshot();
-                    let perspective_uuid = persisted_guard.uuid.clone();
-                    let owner_did = persisted_guard.get_primary_owner();
-                    let neighbourhood_author = persisted_guard
-                        .neighbourhood
-                        .as_ref()
-                        .map(|n| n.author.clone());
-                    (perspective_uuid, owner_did, neighbourhood_author)
-                };
-
-                // Get only SDNA-related links from database (efficient query)
-                let links = self
-                    .get_sdna_links_local()
-                    .await?
-                    .into_iter()
-                    .map(|(link, status)| DecoratedLinkExpression::from((link, status)))
-                    .collect::<Vec<_>>();
-
-                service
-                    .run_query_simple(
-                        &perspective_uuid,
-                        query,
-                        &links,
-                        neighbourhood_author,
-                        owner_did,
-                    )
-                    .await
-                    .map_err(|e| anyhow!("{}", e))
-            }
-            PrologMode::Pooled => {
-                // In pooled mode, use dedicated SDNA pool
-                self.prolog_query_helper(
-                    query,
-                    false,
-                    |uuid| uuid.clone(),
-                    |service, pool, q| async move { service.run_query_sdna(pool, q).await },
-                )
-                .await
-            }
-            PrologMode::Disabled => Ok(QueryResolution::Matches(vec![])),
-        }
-    }
-
-    /// Executes a Prolog query directly on the SDNA pool with user context
-    /// This ensures the SDNA pool has the correct owner_did for SDNA fact filtering
-    ///
-    /// does not lock the prolog_update_mutex
-    /// uses run_query_sdna
-    pub async fn prolog_query_sdna_with_context(
-        &self,
-        query: String,
-        context: &AgentContext,
-    ) -> Result<QueryResolution, AnyError> {
-        match PROLOG_MODE {
-            PrologMode::Simple => {
-                // In Simple mode, route to Simple engine (no per-context pools)
-                // IMPORTANT: Use context user's DID as owner_did so their SDNA links are included
-                let service = get_prolog_service().await;
-                let (perspective_uuid, neighbourhood_author) = {
-                    let persisted_guard = self.persisted.snapshot();
-                    let perspective_uuid = persisted_guard.uuid.clone();
-                    let neighbourhood_author = persisted_guard
-                        .neighbourhood
-                        .as_ref()
-                        .map(|n| n.author.clone());
-                    (perspective_uuid, neighbourhood_author)
-                };
-
-                // Use context DID as owner_did for SDNA filtering
-                let owner_did = Some(if let Some(agent_did) = context.managed_did() {
-                    agent_did.to_string()
-                } else {
-                    crate::agent::AgentService::with_global_instance(|service| {
-                        service.did.clone().unwrap_or_default()
-                    })
-                });
-
-                // Get links for SDNA fact generation
-                let links =
-                    self.get_links_local_decorated(&EvalStop::none(), &LinkQuery::default())?;
-
-                service
-                    .run_query_simple(
-                        &perspective_uuid,
-                        query,
-                        &links,
-                        neighbourhood_author,
-                        owner_did,
-                    )
-                    .await
-                    .map_err(|e| anyhow!("{}", e))
-            }
-            PrologMode::SdnaOnly => {
-                // In SdnaOnly mode, route to Simple engine (no per-context pools), only SDNA links
-                // IMPORTANT: Use context user's DID as owner_did so their SDNA links are included
-                let service = get_prolog_service().await;
-                let (perspective_uuid, neighbourhood_author) = {
-                    let persisted_guard = self.persisted.snapshot();
-                    let perspective_uuid = persisted_guard.uuid.clone();
-                    let neighbourhood_author = persisted_guard
-                        .neighbourhood
-                        .as_ref()
-                        .map(|n| n.author.clone());
-                    (perspective_uuid, neighbourhood_author)
-                };
-
-                // Use context DID as owner_did for SDNA filtering
-                let owner_did = Some(if let Some(agent_did) = context.managed_did() {
-                    agent_did.to_string()
-                } else {
-                    crate::agent::AgentService::with_global_instance(|service| {
-                        service.did.clone().unwrap_or_default()
-                    })
-                });
-
-                // Get only SDNA-related links from database (efficient query)
-                let links = self
-                    .get_sdna_links_local()
-                    .await?
-                    .into_iter()
-                    .map(|(link, status)| DecoratedLinkExpression::from((link, status)))
-                    .collect::<Vec<_>>();
-
-                service
-                    .run_query_simple(
-                        &perspective_uuid,
-                        query,
-                        &links,
-                        neighbourhood_author,
-                        owner_did,
-                    )
-                    .await
-                    .map_err(|e| anyhow!("{}", e))
-            }
-            PrologMode::Pooled => {
-                // In pooled mode, use per-context SDNA pool
-                let perspective_uuid = self.uuid.clone();
-
-                // Ensure the user-specific pool exists
-                self.ensure_prolog_engine_pool_for_context(context).await?;
-
-                self.prolog_query_helper(
-                    query,
-                    false,
-                    |_uuid| self.get_pool_id_for_context(&perspective_uuid, context),
-                    |service, pool, q| async move { service.run_query_sdna(pool, q).await },
-                )
-                .await
-            }
-            PrologMode::Disabled => Ok(QueryResolution::Matches(vec![])),
-        }
-    }
-
-    /// Ensure prolog engine pool exists for the given context with correct owner_did
-    pub async fn ensure_prolog_engine_pool_for_context(
-        &self,
-        context: &AgentContext,
-    ) -> Result<(), AnyError> {
-        // Prolog engine pools are only used in Pooled mode
-        if PROLOG_MODE != PrologMode::Pooled {
-            return Ok(());
-        }
-
-        let (perspective_uuid, neighbourhood_author) = {
-            let persisted_guard = self.persisted.snapshot();
-            let neighbourhood_author = persisted_guard
-                .neighbourhood
-                .as_ref()
-                .map(|n| n.author.clone());
-            (persisted_guard.uuid.clone(), neighbourhood_author)
-        };
-
-        let pool_id = self.get_pool_id_for_context(&perspective_uuid, context);
-        let owner_did = if let Some(agent_did) = context.managed_did() {
-            agent_did.to_string()
-        } else {
-            crate::agent::AgentService::with_global_instance(|service| {
-                service.did.clone().unwrap_or_default()
-            })
-        };
-
-        // Ensure pool exists
-        let service = get_prolog_service().await;
-        service
-            .ensure_perspective_pool(pool_id.clone(), None)
-            .await?;
-
-        // Initialize user pool with correct neighbourhood author for SDNA governance
-        // This ensures users can see SDNA from both themselves and the neighbourhood creator
-        let links = self.get_links(&crate::types::LinkQuery::default()).await?;
-
-        service
-            .update_perspective_links(
-                pool_id,
-                "facts".to_string(),  // module_name
-                links,                // already DecoratedLinkExpression
-                neighbourhood_author, // neighbourhood_author for SDNA governance
-                Some(owner_did),      // owner_did for SDNA
-            )
-            .await?;
-
-        Ok(())
-    }
-
-    /// Executes a Prolog query against the notification pool
-    /// does not lock the prolog_update_mutex
-    /// uses run_query_smart
-    pub async fn prolog_query_notification(
-        &self,
-        query: String,
-    ) -> Result<QueryResolution, AnyError> {
-        self.prolog_query_helper(
-            query,
-            false,
-            |uuid| notification_pool_name(uuid),
-            |service, pool, q| async move { service.run_query_smart(pool, q).await },
-        )
-        .await
     }
 
     /// Execute a SPARQL query against this perspective's Oxigraph store.
@@ -4372,7 +3671,7 @@ impl PerspectiveInstance {
         // Takes `PerspectiveDiff` (`LinkExpression`), not the decorated form.
         // The verdict is a read view; the store writes from the signed expression
         // and computes the verdict itself. Callers decorate *after* persist for
-        // pubsub/prolog, rather than decorating and converting back here.
+        // pubsub, rather than decorating and converting back here.
 
         let effects = self.retraction_effects(&diff.additions)?;
         let removals: Vec<LinkExpression> = diff
@@ -4442,7 +3741,7 @@ impl PerspectiveInstance {
     /// pages through every link stored with a person the same way. `CantCheck` runs every tick: one page per
     /// call, continuing after the last one, so links that stay unresolvable rotate to the
     /// back and every one is reached. The rewritten links go out as a remote diff does
-    /// (`update_prolog_engines`): Prolog, notifications and subscriptions see the new verdict.
+    /// (`record_write`): notifications and subscriptions see the new verdict.
     pub async fn recheck_links(&self, scope: &super::Recheck) -> Result<usize, AnyError> {
         self.recheck_links_paged(scope, RECHECK_BATCH).await
     }
@@ -4520,10 +3819,10 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Sends out links a re-check rewrote, each as `(old, new)`, as an update is: Prolog gets
-    /// the old link as a removal and the new one as an addition (a pooled engine that only
-    /// asserted the new one would hold both verdicts), each owner a `link-updated` event, and
-    /// the flow vocabulary a consensus pass (a vote that now counts can complete a quorum).
+    /// Sends out links a re-check rewrote, each as `(old, new)`, as an update is: the
+    /// subscription and notification checks get the old link as a removal and the new one as
+    /// an addition, each owner a `link-updated` event, and the flow vocabulary a consensus
+    /// pass (a vote that now counts can complete a quorum).
     async fn publish_rewrites(
         &self,
         rewrites: Vec<(DecoratedLinkExpression, DecoratedLinkExpression)>,
@@ -4533,7 +3832,7 @@ impl PerspectiveInstance {
         }
         self.clear_shape_cache();
         let diff = rewrite_diff(&rewrites);
-        self.update_prolog_engines(diff.clone()).await;
+        self.record_write(diff.clone());
         self.schedule_flow_consensus_pass(&diff);
         let handle = self.persisted.snapshot();
         let recipients = super::event_recipients(&handle);
@@ -4647,170 +3946,22 @@ impl PerspectiveInstance {
 
     /// Record a write for the subscription and notification checks: queue a
     /// notification check, note the diff's predicates and flag the subscription
-    /// check, then signal `completion_sender`. In Pooled Prolog mode it also
-    /// brings the engine's facts up to date first.
-    fn record_write(
-        &self,
-        diff: DecoratedPerspectiveDiff,
-        completion_sender: Option<tokio::sync::oneshot::Sender<()>>,
-    ) {
+    /// check. All three run in a spawned task.
+    fn record_write(&self, diff: DecoratedPerspectiveDiff) {
         let self_clone = self.clone();
 
         crate::rt::spawn(async move {
-            // In Disabled, Simple, or SdnaOnly mode, just trigger subscription checks
-            // (Pooled mode prolog updates don't apply - run_query_all only works in Pooled mode)
-            if PROLOG_MODE == PrologMode::Disabled
-                || PROLOG_MODE == PrologMode::Simple
-                || PROLOG_MODE == PrologMode::SdnaOnly
-            {
-                // Trigger notification and subscription checks
-                self_clone.request_notification_check();
-                self_clone.record_changed_predicates(&diff).await;
-                self_clone
-                    .trigger_subscription_check
-                    .store(true, Ordering::Release);
+            self_clone.request_notification_check();
+            self_clone.record_changed_predicates(&diff).await;
+            self_clone
+                .trigger_subscription_check
+                .store(true, Ordering::Release);
 
-                // NOTE: pubsub_publish_diff is NOT called here.
-                // The synchronous caller (add_link_expression / link_mutations /
-                // diff_from_link_language) already published the same diff to
-                // link-added/-removed/-updated *before* spawning us.
-                // Republishing here delivered every link event TWICE to every
-                // WS subscriber (confirmed 2.0× delivery ratio in wind-tunnel
-                // S9) which doubled broadcast cost and was a UI/subscription
-                // re-evaluation footgun. Subscription re-evaluation is already
-                // gated by `trigger_subscription_check` + changed_predicates.
-
-                if let Some(sender) = completion_sender {
-                    let _ = sender.send(());
-                }
-                return;
-            }
-
-            // Pooled mode: original full update logic
-            //let spawn_start = std::time::Instant::now();
-            //log::info!("🔧 PROLOG UPDATE: Starting prolog facts update task - {} add, {} rem",
-            //    diff.additions.len(), diff.removals.len());
-
-            //let ensure_pool_start = std::time::Instant::now();
-            if let Err(e) = self_clone.ensure_prolog_engine_pool().await {
-                log::error!("Error spawning Prolog engine pool: {:?}", e);
-                if let Some(sender) = completion_sender {
-                    let _ = sender.send(());
-                }
-                return;
-            }
-            //log::info!("🔧 PROLOG UPDATE: Engine pool ensured in {:?}", ensure_pool_start.elapsed());
-
-            let uuid = self_clone.uuid.clone();
-
-            //let analysis_start = std::time::Instant::now();
-            let fact_rebuild_needed = !diff.removals.is_empty()
-                || diff.additions.iter().any(|link| is_sdna_link(&link.data));
-            //log::info!("🔧 PROLOG UPDATE: Analysis completed in {:?} - rebuild_needed: {}",
-            //    analysis_start.elapsed(), fact_rebuild_needed);
-
-            //let mutex_wait_start = std::time::Instant::now();
-            //log::info!("🔧 PROLOG UPDATE: Waiting for prolog_update_mutex...");
-
-            let did_update = if !fact_rebuild_needed {
-                //log::info!("🔧 PROLOG UPDATE: Using FAST ASSERTION path");
-                // For additions only, use assertions - acquire lock only during prolog operations
-                //let assertions_start = std::time::Instant::now();
-                let mut assertions: Vec<String> = Vec::new();
-                for addition in &diff.additions {
-                    assertions.push(generic_link_fact("assert_link_and_triple", addition));
-                }
-                //log::info!("🔧 PROLOG UPDATE: Built {} assertions in {:?}",
-                //    assertions.len(), assertions_start.elapsed());
-
-                //let service_start = std::time::Instant::now();
-                let service = get_prolog_service().await;
-                //log::info!("🔧 PROLOG UPDATE: Got prolog service in {:?}", service_start.elapsed());
-
-                // Acquire write lock only for the prolog operation
-                let _write_guard = self_clone.prolog_update_mutex.write().await;
-                //log::info!("🔧 PROLOG UPDATE: Acquired prolog_update_mutex after {:?}", mutex_wait_start.elapsed());
-
-                let query_start = crate::rt::time::Instant::now();
-                let query = format!("{}.", assertions.join(","));
-                //log::info!("🔧 PROLOG UPDATE: Running assertion query: {} chars", query.len());
-
-                let service_clone = service.clone();
-                let uuid_clone = uuid.clone();
-                let query_clone = query.clone();
-                crate::rt::spawn(async move {
-                    if let Err(e) = service_clone
-                        .run_query_all(notification_pool_name(&uuid_clone), query_clone)
-                        .await
-                    {
-                        log::error!(
-                            "Failed to update notification pool for perspective {}: {:?}",
-                            uuid_clone,
-                            e
-                        );
-                    }
-                });
-
-                match service.run_query_all(uuid, query).await {
-                    Ok(()) => {
-                        //log::info!("🔧 PROLOG UPDATE: Assertion query completed successfully in {:?}", query_start.elapsed());
-                        true
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "Error while running assertion query to update Prolog engine facts (took {:?}): {:?}", 
-                            query_start.elapsed(), e
-                        );
-                        false
-                    }
-                }
-            } else {
-                //log::info!("🔧 PROLOG UPDATE: Using FULL REBUILD path");
-                // For fact rebuild, acquire write lock for the entire operation
-                let _write_guard = self_clone.prolog_update_mutex.write().await;
-                //log::info!("🔧 PROLOG UPDATE: Acquired prolog_update_mutex after {:?}", mutex_wait_start.elapsed());
-
-                let rebuild_start = crate::rt::time::Instant::now();
-                match self_clone.update_prolog_engine_facts().await {
-                    Ok(()) => {
-                        log::trace!(
-                            "🔧 PROLOG UPDATE: Full rebuild completed successfully in {:?}",
-                            rebuild_start.elapsed()
-                        );
-                        true
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "Error while updating Prolog engine facts (took {:?}): {:?}",
-                            rebuild_start.elapsed(),
-                            e
-                        );
-                        false
-                    }
-                }
-            };
-
-            if did_update {
-                self_clone.record_changed_predicates(&diff).await;
-
-                // NOTE: pubsub_publish_diff is NOT called here (Pooled mode).
-                // Same reason as the Disabled/Simple/SdnaOnly branch above —
-                // the synchronous caller already published this diff once.
-                // Subscription re-evaluation runs from the trigger flags below.
-
-                // Trigger notification and subscription checks after prolog facts are updated
-                self_clone.request_notification_check();
-                self_clone
-                    .trigger_subscription_check
-                    .store(true, Ordering::Release);
-            }
-
-            //log::info!("🔧 PROLOG UPDATE: Total prolog update task took {:?}", spawn_start.elapsed());
-
-            // Signal completion through the oneshot channel if provided
-            if let Some(sender) = completion_sender {
-                let _ = sender.send(());
-            }
+            // `pubsub_publish_diff` is NOT called here: the synchronous caller
+            // (add_link_expression / link_mutations / diff_from_link_language)
+            // already published this diff to link-added/-removed/-updated before
+            // it spawned this task. Publishing again would deliver every link
+            // event twice to every WS subscriber.
         });
     }
 
@@ -4973,51 +4124,6 @@ impl PerspectiveInstance {
                 }
             }
         }
-    }
-
-    async fn update_prolog_engine_facts(&self) -> Result<(), AnyError> {
-        // Get all required data before making service calls
-        let (uuid, owner_did) = {
-            let persisted_guard = self.persisted.snapshot();
-            (
-                persisted_guard.uuid.clone(),
-                persisted_guard.get_primary_owner(),
-            )
-        };
-
-        let all_links = self.get_links(&LinkQuery::default()).await?;
-
-        let neighbourhood_author = {
-            let persisted_guard = self.persisted.snapshot();
-            persisted_guard
-                .neighbourhood
-                .as_ref()
-                .map(|n| n.author.clone())
-        };
-
-        let service = get_prolog_service().await;
-        service
-            .update_perspective_links(
-                uuid.clone(),
-                "facts".to_string(),
-                all_links.clone(),
-                neighbourhood_author.clone(),
-                owner_did.clone(),
-            )
-            .await?;
-        let service_clone = service.clone();
-        crate::rt::spawn(async move {
-            let _ = service_clone
-                .update_perspective_links(
-                    notification_pool_name(&uuid),
-                    "facts".to_string(),
-                    all_links,
-                    neighbourhood_author,
-                    owner_did,
-                )
-                .await;
-        });
-        Ok(())
     }
 
     async fn no_link_language_error(&self) -> AnyError {
@@ -6340,172 +5446,6 @@ impl PerspectiveInstance {
         Ok(commands)
     }
 
-    pub async fn get_subject_data(
-        &mut self,
-        subject_class: SubjectClassOption,
-        base_expression: String,
-        context: &AgentContext,
-    ) -> Result<String, AnyError> {
-        let mut object: HashMap<String, String> = HashMap::new();
-
-        // Get author and timestamp from the first link mentioning base as source
-        let base_query = LinkQuery {
-            source: Some(base_expression.clone()),
-            ..Default::default()
-        };
-        let base_links = self.get_links(&base_query).await?;
-        let first_link = base_links
-            .first()
-            .ok_or_else(|| anyhow!("No links found for base expression: {}", base_expression))?;
-        object.insert(
-            String::from("author"),
-            format!("\"{}\"", first_link.author.clone()),
-        );
-        object.insert(
-            String::from("timestamp"),
-            format!("\"{}\"", first_link.timestamp.clone()),
-        );
-
-        let class_name = self
-            .subject_class_option_to_class_name(subject_class, context)
-            .await?;
-        let result = self
-            .prolog_query_with_context(
-                format!(
-                    "subject_class(\"{}\", C), instance(C, \"{}\").",
-                    class_name, base_expression
-                ),
-                context,
-            )
-            .await?;
-
-        if let QueryResolution::False = result {
-            log::error!(
-                "No instance found for class: {} with id: {}",
-                class_name,
-                base_expression
-            );
-            return Err(anyhow!(
-                "No instance found for class: {} with id: {}",
-                class_name,
-                base_expression
-            ));
-        }
-
-        let properties_result = self
-            .prolog_query_with_context(
-                format!(
-                    r#"subject_class("{}", C), property(C, Property)."#,
-                    class_name
-                ),
-                context,
-            )
-            .await?;
-        let properties: Vec<String> =
-            prolog_get_all_string_bindings(&properties_result, "Property");
-
-        for p in &properties {
-            let property_values_result = self
-                .prolog_query_with_context(
-                    format!(
-                        r#"subject_class("{}", C), property_getter(C, "{}", "{}", Value)"#,
-                        class_name, base_expression, p
-                    ),
-                    context,
-                )
-                .await?;
-            if let Some(property_value) = prolog_get_first_binding(&property_values_result, "Value")
-            {
-                let result = self
-                    .prolog_query_with_context(
-                        format!(
-                            r#"subject_class("{}", C), property_resolve(C, "{}")"#,
-                            class_name, p
-                        ),
-                        context,
-                    )
-                    .await?;
-                //println!("resolve query result for {}: {:?}", p, result);
-                let resolve_expression_uri = QueryResolution::False != result;
-                //println!("resolve_expression_uri for {}: {:?}", p, resolve_expression_uri);
-                let value = if resolve_expression_uri {
-                    match &property_value {
-                        scryer_prolog::Term::String(s) => {
-                            let controller =
-                                crate::languages::LanguageController::global_instance();
-                            if let Ok((lang_address, expression_address)) =
-                                crate::languages::LanguageController::parse_expr_url(s)
-                            {
-                                match controller
-                                    .get_expression(&lang_address, &expression_address)
-                                    .await
-                                {
-                                    Ok(Some(expr_json)) => {
-                                        let rendered = crate::helpers::build_expression_rendered(
-                                            &expr_json,
-                                            &lang_address,
-                                        );
-                                        rendered.data
-                                    }
-                                    _ => prolog_value_to_json_string(property_value.clone()),
-                                }
-                            } else {
-                                prolog_value_to_json_string(property_value.clone())
-                            }
-                        }
-                        _x => prolog_value_to_json_string(property_value.clone()),
-                    }
-                } else {
-                    prolog_value_to_json_string(property_value.clone())
-                };
-                object.insert(p.clone(), value);
-            } else {
-                //log::error!("Couldn't get a property value for class: `{}`, property: `{}`, base: `{}`\nProlog query result was: {:?}", class_name, p, base_expression, property_values_result);
-                object.insert(p.clone(), "null".to_string());
-            };
-        }
-
-        let collections_results = self
-            .prolog_query_with_context(
-                format!(
-                    r#"subject_class("{}", C), collection(C, Collection)"#,
-                    class_name
-                ),
-                context,
-            )
-            .await?;
-        let collections: Vec<String> =
-            prolog_get_all_string_bindings(&collections_results, "Collection");
-
-        for c in collections {
-            let collection_values_result = self
-                .prolog_query_with_context(
-                    format!(
-                        r#"subject_class("{}", C), collection_getter(C, "{}", "{}", Value)"#,
-                        class_name, base_expression, c
-                    ),
-                    context,
-                )
-                .await?;
-            if let Some(collection_value) =
-                prolog_get_first_binding(&collection_values_result, "Value")
-            {
-                object.insert(c.clone(), prolog_value_to_json_string(collection_value));
-            } else {
-                //log::error!("Couldn't get a collection value for class: `{}`, collection: `{}`, base: `{}`\nProlog query result was: {:?}", class_name, c, base_expression, collection_values_result);
-                object.insert(c.clone(), "[]".to_string());
-            }
-        }
-
-        let stringified = object
-            .into_iter()
-            .map(|(k, v)| format!(r#""{}": {}"#, k, v))
-            .collect::<Vec<String>>()
-            .join(", ");
-
-        Ok(format!("{{ {} }}", stringified))
-    }
-
     /// Subscribe to a SPARQL query under `subscription_id` (the client's) for
     /// the RPC connection `connection_id`, as `subscriber` (a managed agent's
     /// DID, `None` for the main agent). Returns the subscription id and the
@@ -6513,7 +5453,7 @@ impl PerspectiveInstance {
     /// refuses an id already in use); every change after that is published as
     /// a delta update (`send_delta_update`). Each call makes a new
     /// subscription, so every subscriber counts revisions from 0. A query that
-    /// is not SPARQL fails with [`PROLOG_LIVE_QUERY_UNSUPPORTED`].
+    /// is not SPARQL fails with [`LIVE_QUERY_NOT_SPARQL`].
     pub async fn subscribe_and_query(
         &self,
         stop: &EvalStop,
@@ -6523,7 +5463,7 @@ impl PerspectiveInstance {
         subscriber: Option<String>,
     ) -> Result<(String, u64, String), AnyError> {
         if !is_sparql_query(&query) {
-            return Err(anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
+            return Err(anyhow!(LIVE_QUERY_NOT_SPARQL));
         }
         let subscribed_query = SubscribedQuery::new(query.clone(), connection_id, subscriber);
         let first_result = async { self.sparql_query_stopped(stop, &query) };
@@ -6833,9 +5773,6 @@ impl PerspectiveInstance {
     }
 
     async fn subscribed_queries_loop(&self) {
-        // Live queries are SPARQL or model queries: the loop runs whatever
-        // the Prolog mode, since none of them use a Prolog engine.
-
         let mut log_counter = 0;
         const LOG_INTERVAL: u32 = 300; // Log every ~60 seconds (300 * 200ms)
 
@@ -7489,22 +6426,6 @@ impl PerspectiveInstance {
     }
 }
 
-pub fn prolog_result(result: String) -> Value {
-    let v: Value = serde_json::from_str(&result).unwrap();
-    match v {
-        Value::String(string) => {
-            if string == "true" {
-                Value::Bool(true)
-            } else if string == "false" {
-                Value::Bool(false)
-            } else {
-                Value::String(string)
-            }
-        }
-        _ => v,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7513,7 +6434,6 @@ mod tests {
     use crate::agent::AgentService;
     use crate::db::Ad4mDb;
     use crate::perspectives::perspective_instance::PerspectiveHandle;
-    use crate::prolog_service::init_prolog_service;
     use crate::test_utils::setup_wallet;
     use crate::types::PerspectiveState;
     use fake::{Fake, Faker};
@@ -7587,13 +6507,11 @@ mod tests {
         setup_wallet();
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
-        // Initialize agent and prolog services for tests
         AgentService::init_global_test_instance();
-        init_prolog_service().await;
 
         let uuid = Uuid::new_v4().to_string();
 
-        let instance = PerspectiveInstance::new(
+        PerspectiveInstance::new(
             PerspectiveHandle {
                 uuid,
                 name: Some("Test Perspective".to_string()),
@@ -7603,15 +6521,7 @@ mod tests {
                 owners: None,
             },
             None,
-        );
-
-        // Ensure prolog engine pool is initialized
-        instance
-            .ensure_prolog_engine_pool()
-            .await
-            .expect("Failed to initialize prolog engine pool");
-
-        instance
+        )
     }
 
     // ── Background loops wake on events ──────────────────────────────
@@ -7620,7 +6530,7 @@ mod tests {
     // (5 s before), so a bound far below it tells the two apart.
 
     /// A registered, private perspective, as `add_perspective` leaves one,
-    /// without starting its other loops or the Prolog engine.
+    /// without starting its other loops.
     fn private_perspective() -> PerspectiveInstance {
         setup_wallet();
         Ad4mDb::init_global_instance(":memory:").unwrap();
@@ -8567,33 +7477,6 @@ mod tests {
             .map(|l| l.data.target.as_str())
             .collect();
         assert_eq!(staged, vec!["we://b"], "only the new member is staged");
-    }
-
-    #[tokio::test]
-    async fn test_context_aware_prolog_pools() {
-        let perspective = setup().await;
-
-        // Test main agent context
-        let main_context = crate::agent::AgentContext::main_agent();
-        let main_pool_id = perspective.get_pool_id_for_context("test-uuid", &main_context);
-        assert_eq!(main_pool_id, "test-uuid");
-
-        // Test user context
-        let user_context = crate::agent::AgentContext::managed("did:key:z6MkOne".to_string());
-        let user_pool_id = perspective.get_pool_id_for_context("test-uuid", &user_context);
-        assert_eq!(user_pool_id, "test-uuid_did:key:z6MkOne");
-
-        // Test different users get different pools
-        let user2_context = crate::agent::AgentContext::managed("did:key:z6MkTwo".to_string());
-        let user2_pool_id = perspective.get_pool_id_for_context("test-uuid", &user2_context);
-        assert_eq!(user2_pool_id, "test-uuid_did:key:z6MkTwo");
-
-        // Verify they're all different
-        assert_ne!(main_pool_id, user_pool_id);
-        assert_ne!(user_pool_id, user2_pool_id);
-        assert_ne!(main_pool_id, user2_pool_id);
-
-        println!("✅ Context-aware prolog pool selection tests passed");
     }
 
     #[tokio::test]
@@ -10643,9 +9526,8 @@ mod tests {
         map.forget(&device.scid);
     }
 
-    /// A rewrite goes to Prolog as an update does: the old link removed and the new added, so
-    /// an engine that applies diffs (pooled mode, not reachable from these tests: the mode is
-    /// a constant, `Disabled`) holds one verdict per link, not both.
+    /// A rewrite is passed on as an update is: the old link removed and the new added, so
+    /// whoever applies the diff holds one verdict per link, not both.
     #[test]
     fn a_rewrite_passes_on_as_the_old_link_removed_and_the_new_added() {
         let old = DecoratedLinkExpression::from((
@@ -12736,7 +11618,7 @@ mod tests {
     async fn test_model_query_fires_property_getter() {
         let mut perspective = setup().await;
         // Exact JSON produced by SHACLShape.toJSON() for the BlogPost
-        // fixture in tests/js/tests/prolog-and-literals.test.ts.
+        // fixture in tests/js/tests/model-and-literals.test.ts.
         let shacl = r#"{
             "node_shape_uri": "blog://BlogPostShape",
             "target_class": "blog://BlogPost",
@@ -12885,7 +11767,7 @@ mod tests {
     /// Regression: `commit_batch()` must publish `link-added` (and
     /// the corresponding removed/updated topics) so WebSocket subscribers see
     /// batched diffs. The single-mutation paths publish synchronously before
-    /// spawning prolog, and `record_write` deliberately skips
+    /// calling `record_write`, which deliberately skips
     /// publishing to avoid double-delivery on those paths — so without an
     /// explicit publish in `commit_batch`, batched diffs silently never reach
     /// WS subscribers. Asserts a message lands on the topic within 2s of the

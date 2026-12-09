@@ -131,10 +131,6 @@ fn clean_ad4m_data(
         };
 
         if should_clear_everything {
-            let swipl_path = app_data_path.join("swipl");
-            if fs::metadata(&swipl_path).is_ok() {
-                fs::remove_dir_all(swipl_path)?;
-            };
             let ipfs_path = app_data_path.join("ipfs");
             if fs::metadata(&ipfs_path).is_ok() {
                 fs::remove_dir_all(ipfs_path)?;

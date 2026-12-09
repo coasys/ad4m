@@ -36,7 +36,6 @@ impl Executor {
         let multi_user = MultiUserMode::on();
         setup_wallet();
         setup_agent();
-        crate::prolog_service::init_prolog_service().await;
         Executor {
             handlers: build_handler_map(),
             _multi_user: multi_user,

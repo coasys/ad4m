@@ -241,17 +241,17 @@ async fn closing_the_socket_ends_its_subscriptions_only() {
 }
 
 #[tokio::test]
-async fn a_prolog_live_query_gets_400() {
+async fn a_live_query_that_is_not_sparql_gets_400() {
     let p = registered_perspective(&[]).await;
     let mut socket = Socket::open().await;
-    socket.send(json!({ "id": "prolog", "type": "perspective.subscribe",
+    socket.send(json!({ "id": "not-sparql", "type": "perspective.subscribe",
         "params": { "uuid": p.0, "sparql": "triple(X, _, \"todo-ontology://is-todo\").",
-            "subscriptionId": "prolog" } }));
-    let reply = socket.reply("prolog").await;
+            "subscriptionId": "not-sparql" } }));
+    let reply = socket.reply("not-sparql").await;
     assert_eq!(reply["error"]["code"], 400, "{reply}");
     assert_eq!(
         reply["error"]["message"],
-        crate::perspectives::perspective_instance::PROLOG_LIVE_QUERY_UNSUPPORTED
+        crate::perspectives::perspective_instance::LIVE_QUERY_NOT_SPARQL
     );
 }
 

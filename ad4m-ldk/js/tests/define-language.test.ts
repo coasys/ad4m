@@ -99,11 +99,11 @@ test("defineLanguage: query capability", async () => {
         name: "q",
         async init() {},
         query: {
-            supportedKinds() { return ["link", "prolog"]; },
+            supportedKinds() { return ["link", "sparql"]; },
             async run(req) { return { kind: req.kind, payload: "ok" }; },
         },
     });
-    assert.deepEqual(lang.perspectiveQuerySupportedKinds?.(), ["link", "prolog"]);
+    assert.deepEqual(lang.perspectiveQuerySupportedKinds?.(), ["link", "sparql"]);
     const r = await lang.perspectiveQueryRun?.({ kind: "link", payload: null });
     assert.deepEqual(r, { kind: "link", payload: "ok" });
 });

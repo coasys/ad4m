@@ -12,7 +12,7 @@ use crate::perspectives::flow_instance::refusal::FlowError;
 use crate::perspectives::model_query::QueryClasses;
 use crate::perspectives::perspective_instance::{
     is_sparql_query, model_query_sends_cursor, result_json, SubscriptionIdTaken,
-    MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED, PROLOG_LIVE_QUERY_UNSUPPORTED,
+    LIVE_QUERY_NOT_SPARQL, MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED,
 };
 use crate::perspectives::{
     add_perspective, get_perspective,
@@ -20,7 +20,6 @@ use crate::perspectives::{
     remove_perspective,
     shacl_parser::SHACLShape,
     update_perspective_with,
-    utils::prolog_resolution_to_string,
 };
 use crate::pubsub::mark_credits_dirty;
 use crate::types::*;
@@ -605,18 +604,6 @@ async fn remove_link(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
     Ok(Value::Bool(true))
 }
 
-async fn query_prolog(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let query = params.require_str("query")?;
-    let perspective = guarded_perspective(&params).await?;
-    let agent_context = ctx.acts_as();
-
-    let res = perspective
-        .prolog_query_with_context(query, &agent_context)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    Ok(serde_json::to_value(prolog_resolution_to_string(res))?)
-}
-
 /// The wire answer for a stopped evaluation: a cancelled one is 499, the
 /// same as `ws_rpc` gives a raced call; one that hit the query deadline is
 /// 504 and its message says which deadline passed. Other errors are 500.
@@ -775,9 +762,8 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
             subscribed(&perspective, &ctx, &connection_id, opened).await
         }
         (None, Some(sparql)) => {
-            // Live queries are SPARQL; Prolog live queries were removed.
             if !is_sparql_query(&sparql) {
-                return Err(WsRpcError::bad_request(PROLOG_LIVE_QUERY_UNSUPPORTED));
+                return Err(WsRpcError::bad_request(LIVE_QUERY_NOT_SPARQL));
             }
             let perspective = guarded_perspective(&params).await?;
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
@@ -903,29 +889,6 @@ async fn dispose_query(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
             .dispose_query_subscription(&body.subscription_id, &connection_id)
             .await,
     ))
-}
-
-async fn get_subject_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: GetSubjectDataRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = guarded_perspective(&params).await?;
-    let agent_context = ctx.acts_as();
-
-    let subject_class = crate::perspectives::perspective_instance::SubjectClassOption {
-        class_name: Some(body.subject_class.clone()),
-        query: None,
-    };
-    let data = perspective
-        .get_subject_data(
-            subject_class,
-            body.expression_address.clone(),
-            &agent_context,
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(Value::String(data))
 }
 
 async fn subject_classes_of_handler(
@@ -2051,9 +2014,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         link_mutations,
     )
     .guard(update());
-    map.method::<PerspectiveQueryParams, String>("perspective.queryProlog", query_prolog)
-        .read()
-        .guard(query());
     map.method::<PerspectiveSparqlParams, String>("perspective.querySparql", query_sparql)
         .read()
         .guard(query());
@@ -2065,12 +2025,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<PerspectiveShapesParams, Vec<ShapeSummary>>("perspective.shapes", shapes)
         .read()
         .guard(query());
-    map.method::<PerspectiveGetSubjectDataParams, String>(
-        "perspective.getSubjectData",
-        get_subject_data,
-    )
-    .read()
-    .guard(query());
     map.method::<PerspectiveUuidParams, String>("perspective.createBatch", create_batch)
         .guard(update());
     map.method::<PerspectiveCommitBatchParams, PerspectiveLinkDiff>(
@@ -2301,13 +2255,6 @@ pub struct PerspectiveLinkDiff {
     pub updates: Vec<DecoratedLinkExpression>,
 }
 
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveQueryParams {
-    pub uuid: String,
-    pub query: String,
-}
-
 /// `perspective.subscribe`: a live query on a perspective, a model query or a SPARQL query
 /// (exactly one of `model` and `sparql`). The subscription id is the client's, so it can end
 /// the subscription without the reply (after a timeout or an abort).
@@ -2352,14 +2299,6 @@ pub struct PerspectiveSparqlParams {
 pub struct PerspectiveRegisterShapesParams {
     pub uuid: String,
     pub shapes: Vec<SHACLShape>,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveGetSubjectDataParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: GetSubjectDataRequest,
 }
 
 #[derive(Deserialize, TS)]

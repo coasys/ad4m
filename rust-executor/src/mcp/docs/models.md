@@ -118,9 +118,8 @@ rely on `writable: false` to protect a property that has a setter.
 Collections behave differently again: `instance_create` (array value) and
 `instance_add_to_collection` / `instance_remove_from_collection` resolve the
 property's `path` predicate and write the link themselves. They never run your
-`adder` / `remover` actions. Declare them anyway — the Prolog surface and the
-optional per-class tools do use them — but their absence will not stop the
-static tools.
+`adder` / `remover` actions. Declare them anyway — the optional per-class tools
+do use them — but their absence will not stop the static tools.
 
 ### 4. Whether a property is shared or local
 

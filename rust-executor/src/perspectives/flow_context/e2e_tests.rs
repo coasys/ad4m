@@ -7,7 +7,7 @@
 //!
 //! Composition — the real path a live extraction pass walks:
 //!
-//! - real perspective (SPARQL + Prolog + SDNA/model_query stack, no LLM)
+//! - real perspective (SPARQL + SDNA/model_query stack, no LLM)
 //! - SHACLFlow definition seeded as actual links (writer half of the
 //!   parser round-trip: `parse_flow_to_links` → `add_link`)
 //! - FlowInstance minted via the runtime primitive (`mint_flow_instance`
@@ -90,7 +90,7 @@ fn delivery_flow_json() -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn gather_active_flow_contexts_wires_definition_and_instance_e2e() {
     // 1) Real perspective, no LLM — everything else is genuine
-    //    (SPARQL store, Prolog engine, register_shapes path,
+    //    (SPARQL store, register_shapes path,
     //     model_query resolution).
     let (mut perspective, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
 

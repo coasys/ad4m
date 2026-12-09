@@ -47,13 +47,12 @@ to stdout at no level, past `RUST_LOG` and `--log-dir`.
 
 **TRACE** is for hot-path internals:
 
-- Prolog runtime chatter, holochain internals, deno v8 chatter, pubsub
+- Holochain internals, deno v8 chatter, pubsub
   per-message, VAD chunks, raw `{:?}` zome-result dumps.
 
 **WARN** is reserved for genuine anomalies. Anything that fires on an
-explicitly-expected branch (e.g. `RACE CONDITION PREVENTED`, "Prolog is
-DISABLED" when the operator set that mode, credit deduction after the
-operation already committed) is **not** a warn — it is debug.
+explicitly-expected branch (e.g. `RACE CONDITION PREVENTED`, credit
+deduction after the operation already committed) is **not** a warn — it is debug.
 
 **ERROR** is reserved for actual failures the user or operator must know
 about. Do not use error for a 30 s timeout on a periodic maintenance

@@ -300,7 +300,7 @@ impl PerspectiveInstance {
                 }
             }
             // The SPARQL store must be updated first so any subscription re-checks
-            // triggered by update_prolog_engines() see the committed batch state.
+            // triggered by record_write() see the committed batch state.
             if changed {
                 let effects = self.write_link_diff(&persist_diff, true)?;
                 effects.fold_into(&mut combined_diff);
@@ -326,8 +326,8 @@ impl PerspectiveInstance {
 
         // Only update subscription engines when there are changes.
         if changed {
-            // Queue the Prolog fact update and the notification + live-query checks
-            self.update_prolog_engines(combined_diff.clone()).await;
+            // Queue the notification + live-query checks
+            self.record_write(combined_diff.clone());
 
             // Publish link-added/-removed/-updated to WS subscribers. The
             // single-mutation paths publish their own diff, and

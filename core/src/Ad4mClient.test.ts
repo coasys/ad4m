@@ -139,7 +139,6 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
         message: '`nowhere` is not reachable from `identified` - no proposal written',
         data: { kind: 'not-reachable', from: 'identified', to: 'nowhere' },
     } }),
-    'perspective.getSubjectData': '{"name":"test"}',
     'perspective.createBatch': 'batch-id-1',
     'perspective.commitBatch': { additions: [], removals: [] },
     'perspective.subscribe': { subscriptionId: 'sub-1', result: [{ s: 'a' }], revision: 0 },

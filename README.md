@@ -57,7 +57,6 @@ AD4M integrates several powerful technologies into a cohesive whole:
 - [Holochain](https://github.com/holochain/holochain): For distributed hash tables and p2p networking
 - [Deno & V8](https://github.com/denoland/deno): For secure JavaScript/TypeScript execution
 - [Oxigraph](https://github.com/oxigraph/oxigraph): For local RDF/SPARQL persistence and live queries
-- [Scryer-Prolog](https://github.com/mthom/scryer-prolog): For semantic reasoning and queries
 - [Axum](https://github.com/tokio-rs/axum): For WebSocket RPC and HTTP API
 
 This complexity is necessary to provide a rich, sovereign computing environment – but it's all packaged to run smoothly on personal devices.
@@ -263,7 +262,7 @@ Find the launcher bundle in `target/release/bundle`.
 ```
 ad4m/
 ├── core/                   # Core AD4M types, Ad4mModel, and TypeScript client (@coasys/ad4m)
-├── rust-executor/         # Rust executor: WebSocket RPC server, Deno runtime, Holochain, AI, Prolog
+├── rust-executor/         # Rust executor: WebSocket RPC server, Deno runtime, Holochain, AI
 ├── rust-client/          # Rust client library (ad4m-client on crates.io)
 ├── executor/             # JavaScript executor: agent state, perspectives, languages, expressions
 ├── bootstrap-languages/  # Core Languages required for AD4M to function

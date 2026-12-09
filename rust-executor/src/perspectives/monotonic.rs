@@ -421,7 +421,7 @@ impl RetractionEffects {
         self.covered.iter().any(|c| same_link(c, link))
     }
 
-    /// Bring the diff a write path publishes (Prolog, pubsub, flow trigger)
+    /// Bring the diff a write path publishes (live queries, pubsub, flow trigger)
     /// in line with what the store now holds.
     pub fn fold_into(&self, diff: &mut DecoratedPerspectiveDiff) {
         if self.covered.is_empty() && self.retracted.is_empty() {

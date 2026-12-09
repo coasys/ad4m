@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-251 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
+249 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 62, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -354,7 +354,6 @@ the guard checked:
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
-| `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -363,7 +362,6 @@ the guard checked:
 | `perspective.proposeFlowTransition` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.publishSnapshot` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.queryLinks` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.queryProlog` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.querySparql` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.registerShapes` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.rejectFlowProposal` | `Owns(Perspective uuid, perspective:UPDATE)` |

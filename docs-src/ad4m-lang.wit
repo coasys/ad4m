@@ -247,12 +247,10 @@ interface perspective-commit {
 /// that's the whole point of the split.
 ///
 /// In v1.0 SPARQL 1.1 is the recommended query language; structured
-/// link-pattern queries are first-class for simple cases. Prolog is
-/// supported for backwards compatibility but languages MAY omit it and
-/// runtimes SHOULD prefer SPARQL where both are available.
+/// link-pattern queries are first-class for simple cases.
 ///
-/// The legacy `getByAuthor` / `getAll` / `linkQuery` / `prologQuery` /
-/// `infer` / `supportsPrologQueries` operations are all coalesced here.
+/// The legacy `getByAuthor` / `getAll` / `linkQuery` operations are
+/// coalesced here.
 interface perspective-query {
     use types.{did, expression, link-expression, perspective, error};
 
@@ -265,8 +263,6 @@ interface perspective-query {
         link-pattern,
         /// SPARQL 1.1 query over the Language's link graph. Recommended.
         sparql,
-        /// Prolog query — supported for backwards compatibility.
-        prolog,
     }
 
     /// Statically advertises which query kinds the Language supports.
@@ -302,15 +298,12 @@ interface perspective-query {
         link-pattern(link-pattern-query),
         /// SPARQL 1.1 query string.
         sparql(string),
-        /// Prolog query string.
-        prolog(string),
     }
 
     /// A query response. The variant case matches the request case:
     ///   by-author / all  → expressions
     ///   link-pattern     → links
     ///   sparql           → sparql-results (SPARQL 1.1 JSON Results format)
-    ///   prolog           → prolog-bindings (JSON-encoded list of var maps)
     ///
     /// Languages MUST return `error::not-implemented` for kinds they do
     /// not advertise via `supported-kinds`.
@@ -319,7 +312,6 @@ interface perspective-query {
         links(list<link-expression>),
         perspective(perspective),
         sparql-results(string),
-        prolog-bindings(string),
     }
 
     /// Execute a query.

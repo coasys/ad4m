@@ -39,9 +39,8 @@
 > **Changes from 0.6:**
 > - Coalesced all query operations into a single capability with a
 >   tagged `request` / `response` variant. SPARQL is now the recommended
->   query language; Prolog is supported for back-compat but optional.
->   `getByAuthor`, `getAll`, `linkQuery`, `prologQuery`, `infer`, and
->   `supportsPrologQueries` are gone — folded into `perspective-query.run`.
+>   query language. `getByAuthor`, `getAll` and `linkQuery` are gone —
+>   folded into `perspective-query.run`.
 > - Replaced `isImmutableExpression(address)` with `expression.character`,
 >   then reverted to `isImmutableExpression` as a per-expression cache
 >   hint.
@@ -255,7 +254,7 @@ See §7 for the full contract.
 | `perspectiveQueryRun(request)` | `QueryRequest` | `Promise<QueryResponse>` |
 
 `QueryRequest` is a tagged variant: `by-author` / `all` / `link-pattern` /
-`sparql` / `prolog`. `QueryResponse` is the matching variant. See
+`sparql`. `QueryResponse` is the matching variant. See
 [`ad4m-lang.wit`](./ad4m-lang.wit) `interface perspective-query` for
 the exact shapes.
 
@@ -274,7 +273,7 @@ without `perspective-sync` is explicitly a remote-backed backend.
 A Language MUST return an error with code `not-implemented` for any
 kind it did not advertise via `perspectiveQuerySupportedKinds`. In v1.0
 SPARQL 1.1 is the recommended query language; structured link-pattern
-queries are first-class; Prolog is supported for back-compat.
+queries are first-class.
 
 #### `perspective-sync`
 

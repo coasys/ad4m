@@ -1,7 +1,7 @@
 //! Bulk-import of a perspective-export file straight into the SPARQL store:
 //! the path `runtime.importData {type:"perspective"}` takes. Unlike the
 //! neighbourhood sync and the normal write path, an import sends no link to
-//! the link language and publishes no per-link diff or Prolog update — the
+//! the link language and publishes no per-link diff — the
 //! store gains the file's links in one commit, then anything that derived
 //! state from the old graph is told to re-check once.
 
@@ -11,10 +11,9 @@ use std::sync::Arc;
 
 use anyhow::Error;
 
-use super::{notification_pool_name, ChangedPredicates, PerspectiveInstance};
+use super::{ChangedPredicates, PerspectiveInstance};
 use crate::identity::resolver::{ImportSigners, Resolver};
 use crate::perspectives::sparql_store::{import_file_signers, LinkImportStats};
-use crate::prolog_service::{get_prolog_service, PrologMode, PROLOG_MODE};
 
 impl PerspectiveInstance {
     /// Load `path` — the shape `runtime.exportData {type:"perspective"}`
@@ -86,32 +85,8 @@ impl PerspectiveInstance {
         .map_err(|e| anyhow::anyhow!("import task join: {}", e))??;
 
         // The load wrote no diff, so nothing downstream knows the graph
-        // changed. Invalidate first — every cached or pooled view of the
-        // old graph must be stale before a re-check runs against it —
-        // then raise the checks.
-        //
-        // Prolog engines must see the imported links on their next query,
-        // but replaying the file's links as a diff would cost what the
-        // import was built to avoid. Simple mode marks its engines dirty
-        // for the lazy reload; SdnaOnly already compares SDNA links on
-        // every query; Pooled drops the pools so the next query's ensure
-        // step rebuilds them from the store. The SHACL shapes were
-        // flushed with the load itself (`clear_shape_cache`, as
-        // `sync_existing_links_to_sparql` does).
-        self.mark_prolog_engine_dirty().await;
-        // The store is committed: a failed pool removal must not skip the
-        // checks below, so its error is held until they are raised.
-        let mut pools = Ok(());
-        if PROLOG_MODE == PrologMode::Pooled {
-            let service = get_prolog_service().await;
-            let uuid = self.uuid.clone();
-            for pool in [uuid.clone(), notification_pool_name(&uuid)] {
-                if let Err(e) = service._remove_perspective_pool(pool).await {
-                    pools = pools.and(Err(e));
-                }
-            }
-        }
-
+        // changed. The SHACL shapes were flushed with the load itself
+        // (`clear_shape_cache`, as `sync_existing_links_to_sparql` does).
         // Mark every predicate changed so the next subscription pass
         // re-checks all live queries against the new graph rather than
         // matching against a diff that never ran, and queue the
@@ -121,13 +96,6 @@ impl PerspectiveInstance {
             .store(true, Ordering::Release);
         self.request_notification_check();
 
-        pools.map_err(|e| {
-            anyhow::anyhow!(
-                "imported {} links, but a Prolog pool of the old graph was not dropped: {}",
-                stats.imported,
-                e
-            )
-        })?;
         Ok(stats)
     }
 }

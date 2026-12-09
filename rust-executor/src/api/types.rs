@@ -180,15 +180,6 @@ pub struct LinkUpdateInput {
     pub new_link: LinkInput,
 }
 
-/// Unified query request (harmonised: engine + query in one).
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct QueryRequest {
-    pub engine: String, // "prolog" | "sparql"
-    pub query: String,
-}
-
 // ── Neighbourhoods ──
 
 #[derive(Deserialize, TS)]
@@ -712,14 +703,6 @@ pub struct ResyncSubscriptionRequest {
 #[ts(export)]
 pub struct DisposeQueryRequest {
     pub subscription_id: String,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct GetSubjectDataRequest {
-    pub subject_class: String,
-    pub expression_address: String,
 }
 
 // ── Agent Import ──

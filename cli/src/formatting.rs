@@ -1,97 +1,15 @@
-use anyhow::{bail, Result};
 use serde_json::Value;
 
 use ad4m_client::types::{Agent, LinkExpression, PerspectiveExpression, SentPerspectiveMessage};
 
-pub fn print_prolog_results(results: Value) -> Result<()> {
-    match results {
-        Value::Bool(true) => println!("true ✅"),
-        Value::Bool(false) => println!("false ❌"),
-        Value::String(string) => println!("{}", string),
-        Value::Array(array) => {
-            println!("\x1b[90m{} results:", array.len());
-            let mut i = 1;
-            for item in array {
-                println!("\x1b[90m{}:", i);
-                print_prolog_result(item)?;
-                println!("====================");
-                i += 1;
-            }
-        }
-        _ => bail!("Unexpected result value in response of run_infer()"),
-    }
-
-    Ok(())
-}
-
-fn deconstruct_value_object(value: Value) -> Result<String> {
-    if let Value::Object(map) = value {
-        let mut collected = vec![];
-        for (key, value) in map {
-            let value = match value {
-                Value::String(string) => string,
-                Value::Number(number) => number.to_string(),
-                Value::Bool(boolean) => boolean.to_string(),
-                Value::Array(array) => {
-                    let array_items: Result<Vec<String>> = array
-                        .into_iter()
-                        .map(|item| deconstruct_value(item))
-                        .collect();
-                    format!("[{}]", array_items?.join(", "))
-                }
-                Value::Object(_) => deconstruct_value_object(value)?,
-                Value::Null => "null".to_string(),
-            };
-            collected.push(format!("{}: {}", key, value));
-        }
-
-        Ok(collected.join(", "))
-    } else {
-        bail!("Can't deconstruct non-object value")
-    }
-}
-
-fn deconstruct_value(value: Value) -> Result<String> {
+/// One field of a hydrated instance as text: a string as it is, the items of a
+/// collection separated by commas, anything else as JSON.
+pub fn field_text(value: &Value) -> String {
     match value {
-        Value::String(string) => Ok(string),
-        Value::Number(number) => Ok(number.to_string()),
-        Value::Bool(boolean) => Ok(boolean.to_string()),
-        Value::Array(array) => {
-            let array_items: Result<Vec<String>> = array
-                .into_iter()
-                .map(|item| deconstruct_value(item))
-                .collect();
-            Ok(format!("[{}]", array_items?.join(", ")))
-        }
-        Value::Object(_) => deconstruct_value_object(value),
-        Value::Null => Ok("null".to_string()),
+        Value::String(string) => string.clone(),
+        Value::Array(items) => items.iter().map(field_text).collect::<Vec<_>>().join(", "),
+        other => other.to_string(),
     }
-}
-
-pub fn print_prolog_result(result: Value) -> Result<()> {
-    match result {
-        Value::Object(map) => {
-            for (key, value) in map {
-                let value = match value {
-                    Value::String(string) => string,
-                    Value::Number(number) => number.to_string(),
-                    Value::Bool(boolean) => boolean.to_string(),
-                    Value::Array(array) => {
-                        let array_items: Result<Vec<String>> = array
-                            .into_iter()
-                            .map(|item| deconstruct_value(item))
-                            .collect();
-                        format!("[{}]", array_items?.join(", "))
-                    }
-                    Value::Object(_) => deconstruct_value_object(value)?,
-                    Value::Null => "null".to_string(),
-                };
-                println!("\x1b[36m{}:\x1b[97m {}", key, value);
-            }
-        }
-        _ => bail!("Unexpected non-object value in prolog result: {:?}", result),
-    }
-    Ok(())
 }
 
 fn maybe_decode_literal(uri: String) -> String {
@@ -180,5 +98,22 @@ pub fn print_sent_message_perspective(sent: SentPerspectiveMessage) {
     println!("\x1b[36mTimestamp: {}", sent.message.timestamp);
     for link in sent.message.data.links {
         print_link(link);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::field_text;
+    use serde_json::json;
+
+    #[test]
+    fn field_text_prints_strings_bare_and_collections_joined() {
+        assert_eq!(field_text(&json!("Write")), "Write");
+        assert_eq!(
+            field_text(&json!(["tag://a", "tag://b"])),
+            "tag://a, tag://b"
+        );
+        assert_eq!(field_text(&json!(3)), "3");
+        assert_eq!(field_text(&json!(true)), "true");
     }
 }

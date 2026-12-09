@@ -205,12 +205,6 @@ export class InstrumentedClient {
     );
   }
 
-  async runProlog(perspectiveUuid: string, query: string): Promise<TimedResult<any>> {
-    return this.timed(() =>
-      this.wsCall("perspective.queryProlog", { uuid: perspectiveUuid, query })
-    );
-  }
-
   async querySparql(perspectiveUuid: string, query: string): Promise<TimedResult<any>> {
     return this.timed(() =>
       this.wsCall("perspective.querySparql", { uuid: perspectiveUuid, query })

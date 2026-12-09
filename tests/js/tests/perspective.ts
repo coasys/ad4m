@@ -975,7 +975,7 @@ export default function perspectiveTests(testContext: TestContext) {
                 expect(await proxy.getSingleTarget(new LinkQuery(link1))).to.equal('test://target2')
             })
 
-            it('refuses a Prolog live query with 400', async () => {
+            it('refuses a live query that is not SPARQL with 400', async () => {
                 let error: any
                 try {
                     await ad4mClient.perspective.subscribe(proxy.uuid, { sparql: 'triple(X, _, "todo-ontology://is-todo").' })
@@ -984,7 +984,7 @@ export default function perspectiveTests(testContext: TestContext) {
                 }
                 expect(error, 'subscribe rejects').to.exist
                 expect(error.status).to.equal(400)
-                expect(error.body).to.include('Prolog live queries are no longer supported')
+                expect(error.body).to.include('Live queries take SPARQL')
             })
         })
     }

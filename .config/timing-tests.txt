@@ -15,9 +15,8 @@ perspectives::interpretation::overlay::accept::tests::list_overlays_300_overlays
 perspectives::interpretation::overlay::accept::tests::list_overlays_non_iri_base_does_not_scan
 # Reading by id list is ten times faster than the full read.
 perspectives::model_query::id_list_plan_tests::test_perf_id_list_read_seeks_each_id
-# Time budgets: the filter under 30 s, a query under 1 s; a page under 5 s; the guard under 1 s.
+# Time budgets: a page under 5 s; the guard under 1 s.
 # PR: walks::exists_guard_drops_a_forged_link_and_keeps_the_join_rows.
-prolog_service::filtered_pool::tests::test_performance_with_large_datasets
 perspectives::model_query::selection_guard_tests::walks::test_perf_guarded_selection_paginated_query
 perspectives::model_query::selection_guard_tests::walks::test_perf_exists_guard_binds_the_reifier
 # Reads counted over a 3 s window against the loop's production poll and back-off.
