@@ -827,6 +827,43 @@ mod tests {
         assert!(!read_values(&path).unwrap().contains_key("sfu_bind_addr"));
     }
 
+    /// A `ui_dir` with no `index.html` is refused, since the next start stops on it; a folder with
+    /// one is written.
+    #[tokio::test]
+    async fn a_ui_dir_the_next_start_stops_on_is_invalid() {
+        let (_dir, path) = config_file(r#"{"port": 12000}"#);
+        let ui = tempfile::tempdir().unwrap();
+        let ui_path = ui.path().to_str().unwrap().to_string();
+        let result = set_config(
+            &started(Some(&path), &[]),
+            true,
+            set(json!({ "ui_dir": ui_path })),
+            VALIDATOR_LIMIT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reasons(&result),
+            vec![("ui_dir".to_string(), RefusalReason::Invalid)]
+        );
+        assert!(!read_values(&path).unwrap().contains_key("ui_dir"));
+
+        std::fs::write(ui.path().join("index.html"), "<!doctype html>").unwrap();
+        let result = set_config(
+            &started(Some(&path), &[]),
+            true,
+            set(json!({ "ui_dir": ui_path })),
+            VALIDATOR_LIMIT,
+        )
+        .await
+        .unwrap();
+        assert!(result.refused.is_empty(), "{result:?}");
+        assert_eq!(
+            read_values(&path).unwrap().get("ui_dir"),
+            Some(&json!(ui_path))
+        );
+    }
+
     /// A secret pasted into the file after the start never leaves through `runtime.config`.
     #[test]
     fn runtime_config_leaves_out_a_secret_pasted_into_the_file() {
