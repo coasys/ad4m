@@ -1987,17 +1987,20 @@ const SETTLEMENT_RETRY_BATCH: i64 = 10;
 
 /// Retry the pending settlements that are due: oldest `next_attempt_at` first, at most
 /// [`SETTLEMENT_RETRY_BATCH`] of them. Each retry runs as its own task under its claim,
-/// so one stalled conductor lookup holds up neither the other retries nor this poll.
-async fn retry_due_settlements() {
+/// so one stalled conductor lookup holds up neither the other retries nor this poll. The
+/// handles of the tasks this pass started are returned: a caller that must know the pass
+/// is over awaits them, a caller that drops them leaves the tasks running.
+async fn retry_due_settlements() -> Vec<tokio::task::JoinHandle<()>> {
     let due = match crate::db_backend::db_backend()
         .due_unyt_settlements(&installed_network_seed(), SETTLEMENT_RETRY_BATCH)
     {
         Ok(due) => due,
         Err(e) => {
             warn!("Failed to list pending Unyt settlements: {}", e);
-            return;
+            return Vec::new();
         }
     };
+    let mut retries = Vec::new();
     for row in due {
         // Network provenance: the row's amount is a unit map of the network it arrived
         // on. Under another network it is never reinterpreted — no credit under a foreign
@@ -2014,7 +2017,7 @@ async fn retry_due_settlements() {
             info!("Unyt settlement {} is being processed already", row.id);
             continue;
         };
-        tokio::spawn(async move {
+        retries.push(tokio::spawn(async move {
             let _claim = claim;
             let tx = match serde_json::from_str::<JsonValue>(&row.tx_json) {
                 Ok(tx) => tx,
@@ -2028,8 +2031,9 @@ async fn retry_due_settlements() {
                 }
             };
             process_settlement(&row.id, &tx, SettlementDriver::PollRetry).await;
-        });
+        }));
     }
+    retries
 }
 
 // ---------------------------------------------------------------------------
@@ -2037,25 +2041,26 @@ async fn retry_due_settlements() {
 // ---------------------------------------------------------------------------
 
 /// Check pending payment requests and credit users for completed ones.
-/// Called periodically as a fallback for missed signals.
-pub async fn check_pending_payments() {
+/// Called periodically as a fallback for missed signals. Returns the retries it started
+/// ([`retry_due_settlements`]): the poll itself is over when it answers.
+pub async fn check_pending_payments() -> Vec<tokio::task::JoinHandle<()>> {
     // Ad-hoc payments have no row in `payment_requests`; retry their settlements even
     // when that list is empty (or cannot be read), since a one-shot signal is not sent
     // twice. A bounded batch keeps a failing backlog from starving the checks below.
     // Signals whose first write failed are recorded first, so this retry settles them.
     record_unrecorded_settlements();
-    retry_due_settlements().await;
+    let retries = retry_due_settlements().await;
 
     let pending = match crate::db_backend::db_backend().get_pending_payment_requests() {
         Ok(requests) => requests,
         Err(e) => {
             warn!("Failed to get pending payment requests: {}", e);
-            return;
+            return retries;
         }
     };
 
     if pending.is_empty() {
-        return;
+        return retries;
     }
 
     for request in pending {
@@ -2131,6 +2136,7 @@ pub async fn check_pending_payments() {
             }
         }
     }
+    retries
 }
 
 /// Check pending outgoing sends and auto-accept commitments.
@@ -3155,7 +3161,7 @@ mod tests {
         });
 
         // The retry reads that state and stalls in the conductor.
-        let in_flight = tokio::spawn(retry_due_settlements());
+        let in_flight = retry_due_settlements().await;
         wait_until("the in-flight settlement to stall", || {
             *arrivals.lock().unwrap() >= 1
         })
@@ -3171,16 +3177,9 @@ mod tests {
         );
 
         release_tx.send(()).unwrap();
-        in_flight.await.unwrap();
-        wait_until("the restored row to be settled", || {
-            crate::db_backend::db_backend()
-                .get_unyt_settlement(&id)
-                .unwrap()
-                .unwrap()
-                .status
-                != "pending"
-        })
-        .await;
+        for retry in in_flight {
+            retry.await.unwrap();
+        }
         // Settled only together with its credit.
         assert_eq!(
             crate::db_backend::db_backend()
@@ -3189,11 +3188,23 @@ mod tests {
             3.25,
             "the restored pending row is never closed without its credit"
         );
+        assert_eq!(
+            crate::db_backend::db_backend()
+                .get_unyt_settlement(&id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "settled"
+        );
 
-        // Later polls find nothing left to pay.
-        check_pending_payments().await;
-        retry_due_settlements().await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Later polls find nothing left to pay; every retry they start is awaited, so the
+        // assertions below see the state after those retries, not before them.
+        for retry in check_pending_payments().await {
+            retry.await.unwrap();
+        }
+        for retry in retry_due_settlements().await {
+            retry.await.unwrap();
+        }
         let db = crate::db_backend::db_backend();
         assert_eq!(
             db.get_user_credits(&email).unwrap(),
