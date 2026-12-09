@@ -80,7 +80,7 @@ pub fn check_poster(
     let key = state
         .keys
         .get(&request.by)
-        .filter(|k| k.scopes.is_empty() && state.key_valid_at(&k.id, chain.head().seq))
+        .filter(|k| !k.bot && state.key_valid_at(&k.id, chain.head().seq))
         .ok_or_else(|| refused("the poster is no device key valid at the head"))?;
     if req.key_id != request.by
         || req.did != did

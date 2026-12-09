@@ -606,7 +606,7 @@ fn a_log_admits_each_enc_once_for_good() {
     let d1_enc = x25519_multikey_of(&enc_secret(1));
     // A standing key's enc: refused for a device key and for a bot key.
     refused(&log, 4, KeyLife::Standing, &d1_enc);
-    refused(&log, 4, bot(&["read"], 1_900_000_000), &d1_enc);
+    refused(&log, 4, KeyLife::Bot, &d1_enc);
     // A fresh enc key is admitted.
     let fresh = sealable_device(4, KeyLife::Standing);
     let fresh_enc = fresh.enc.clone();

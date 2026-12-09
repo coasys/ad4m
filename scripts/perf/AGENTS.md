@@ -35,7 +35,7 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   is below the median ÷ `factor` or below `floor`; the factor rule also needs the
   value at least `min_delta` worse than the median. `factor`
   (default 1.5), `min_delta` (default 0), `ceiling` and `floor` are per job and
-  metric, and live only in `scripts/perf/thresholds.json`; a ceiling or floor
+  metric (a rule with `params` narrows to those series), and live only in `scripts/perf/thresholds.json`; a ceiling or floor
   fails at any history. With fewer than 3 earlier runs, the factor rule only
   reports. Values with different `params` (such as another LLM
   model) never compare. A regressed run stays out of later baselines.
@@ -44,8 +44,6 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   `--accept RUN_ID --metric PREFIX` does that for the metrics whose name starts with PREFIX only
   (`--metric sfu.t6.`): other series keep their baseline, and the run's own verdict is unchanged.
   Use it when one scenario changed (a step in its numbers) and the rest did not.
-  A rule in `thresholds.json` may carry `params` (an object); it applies only to records whose
-  params have those values (the 3-participant row of `sfu_capacity.cpu_ms_per_kdatagram`: 1.6x).
 - **What each job measures.**
   - `integration-tests-sfu`: every scenario writes `$PERF_RESULTS_DIR/sfu-<id>.json`
     (`tests/js/helpers/sfu/perf.ts`), and the step adds `sfu.suite.duration_ms`.

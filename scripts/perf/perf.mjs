@@ -60,7 +60,8 @@
 //   $PERF_ARTIFACTS_DIR/records.jsonl, so a run whose push failed is still checked. Serious
 //   regression: worse than factor x that median and at least min_delta worse; or past a
 //   ceiling (lower is better) or floor (higher is better), whatever the history. factor
-//   (default 1.5), min_delta, ceiling and floor are per job and metric in thresholds.json.
+//   (default 1.5), min_delta, ceiling and floor are per job and metric (optionally params)
+//   in thresholds.json.
 //   Fewer than 3 earlier passing runs, or no history: the factor rule reports only.
 //   Prints a line per regression, then one summary line:
 //     perf check <job>: <n> metrics, <r> regressed, <k> report-only (<3 earlier runs) - OK|REGRESSION (...)

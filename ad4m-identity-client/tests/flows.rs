@@ -1791,6 +1791,50 @@ async fn link_adds_a_second_executor_with_one_unlock_and_one_match_code() {
     assert_eq!(vault.unlocks(), vec![MasterUse::Link]);
 }
 
+/// A bot is linked by the same flow as a device: its key joins the log with the bot mark, and
+/// it gets no master key and no copy of the private record.
+#[tokio::test]
+async fn a_bot_offer_adds_a_device_key_with_the_bot_mark_by_the_same_flow() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 5).await;
+
+    let flow = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Bot,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let claimed_b = claim(&b, &flow.link(), Some("bot")).await.unwrap();
+    assert_eq!(claimed_b["kind"], "bot");
+    let claimed = flow.wait_for_claim().await.unwrap();
+    assert_eq!(claimed.match_code, claimed_b["matchCode"]);
+    assert!(!flow.may_keep(&claimed));
+    let linked = flow
+        .confirm(&claimed, entry("helper", DeviceKind::Server), false)
+        .await
+        .unwrap();
+    assert_eq!((linked.head.seq, linked.key_id.as_str()), (1, "d2"));
+    assert!(linked.master.is_none());
+    assert_eq!(join(&b, &claimed_b["offerId"]).await["state"], "spent");
+
+    let log = a.log(&did, 0, true).await.unwrap();
+    let events: Vec<ad4m_identity_core::Event> = serde_json::from_value(json!(log.events)).unwrap();
+    let chain = ad4m_identity_core::fold(&events).unwrap();
+    assert!(chain.state().is_bot("d2"));
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert!(!opened.record.devices.is_empty());
+    assert!(record::read(&b, &vault, &did).await.is_err());
+}
+
 /// An offer bound to a scanned device string: its ticket carries the offer string's fields and
 /// the signed offer bound to its key, another key's claim is refused, and the bound device
 /// links with a match code that covers the string's `r`, as the device computes it.

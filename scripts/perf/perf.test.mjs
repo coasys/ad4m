@@ -128,6 +128,16 @@ describe("thresholds.json", () => {
     assert.deepEqual(limitsFor({ job: "k", metric: "x" }, rules), { factor: 1.5, min_delta: 0 });
   });
 
+  test("a rule with params matches only the series with those param values", () => {
+    const f = path.join(tmp(), "t.json");
+    fs.writeFileSync(f, JSON.stringify({ rules: [{ metric: "a", min_delta: 1 }, { metric: "a", params: { n: 3 }, min_delta: 50 }] }));
+    const rules = loadThresholds(f);
+    assert.equal(limitsFor({ job: "j", metric: "a", params: { n: 3, v: "x" } }, rules).min_delta, 50);
+    assert.equal(limitsFor({ job: "j", metric: "a", params: { n: 8 } }, rules).min_delta, 1);
+    assert.equal(limitsFor({ job: "j", metric: "a", params: { n: "3" } }, rules).min_delta, 1);
+    assert.equal(limitsFor({ job: "j", metric: "a" }, rules).min_delta, 1);
+  });
+
   test("the committed file loads, and its llm rules name metrics llm-e2e-results writes", () => {
     const rules = loadThresholds();
     assert.equal(limitsFor({ job: "llm-e2e", metric: "llm.rust.latency_ms.p90" }, rules).min_delta, 1000);
@@ -160,6 +170,25 @@ describe("thresholds.json", () => {
     assert.deepEqual(limits("agent_scale.rss_peak_mib.growth_10_100"), { factor: 1.5, min_delta: 1 });
     // Another job's metrics are not touched.
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
+  });
+
+  test("the SFU's CPU per thousand datagrams needs 50 ms more at 3 participants, 3 ms more at 8 and 16", () => {
+    const rules = loadThresholds();
+    const limits = (metric, participants) =>
+      limitsFor({ job: "integration-tests-sfu-capacity", metric, params: { participants, video: "320x240" } }, rules);
+    assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram", 3), { factor: 1.2, min_delta: 50 });
+    assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram", 8), { factor: 1.2, min_delta: 3 });
+    assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram", 16), { factor: 1.2, min_delta: 3 });
+    assert.deepEqual(limits("sfu_capacity.cpu_percent", 3), { factor: 1.2, min_delta: 3 });
+  });
+
+  test("a large-room time needs 2 times its median and 10 s more; the large room's memory keeps 1.3", () => {
+    const rules = loadThresholds();
+    const limits = (metric) => limitsFor({ job: "link-scale", metric }, rules);
+    assert.deepEqual(limits("link_scale.large.join.all_links_ms"), { factor: 2, min_delta: 10000 });
+    assert.deepEqual(limits("link_scale.large.publish.accepted_ms"), { factor: 2, min_delta: 10000 });
+    assert.deepEqual(limits("link_scale.large.peak_rss_mib"), { factor: 1.3, min_delta: 200 });
+    assert.deepEqual(limits("link_scale.join.all_links_ms"), { factor: 1.5, min_delta: 2000 });
   });
 });
 
@@ -412,19 +441,6 @@ describe("check", () => {
     assert.equal(ev("r11").median, 300);
     // The unrelated series of the regressed run was never admitted.
     assert.equal(evaluateRun(h.records(), h.checks(), "r11", []).results.find((x) => x.record.metric === "sfu.t7.bytes").median, 100);
-  });
-
-  test("a rule with params applies only to records with those params", () => {
-    const rules = [
-      { job: "j", metric: "m", factor: 1.2, jobRe: /^j$/, metricRe: /^m$/ },
-      { job: "j", metric: "m", params: { participants: 3 }, factor: 1.6, jobRe: /^j$/, metricRe: /^m$/ },
-    ];
-    assert.equal(limitsFor({ job: "j", metric: "m", params: { participants: 3, video: "320x240" } }, rules).factor, 1.6);
-    assert.equal(limitsFor({ job: "j", metric: "m", params: { participants: 8 } }, rules).factor, 1.2);
-    assert.equal(limitsFor({ job: "j", metric: "m" }, rules).factor, 1.2);
-    const real = loadThresholds();
-    const f = (participants) => limitsFor({ job: "integration-tests-sfu-capacity", metric: "sfu_capacity.cpu_ms_per_kdatagram", params: { participants, video: "320x240" } }, real).factor;
-    assert.deepEqual([f(3), f(8), f(16)], [1.6, 1.2, 1.2]);
   });
 
   test("--accept resets the baseline (default window 7, min 3 runs): after a step change the next run is report-only, not a regression, then compares with the new level", () => {
