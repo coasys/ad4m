@@ -3643,10 +3643,12 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), 0);
     }
 
-    /// A signal whose first settlement write failed is kept, recorded by the next poll as
+    /// A signal whose first settlement write fails is kept, recorded by the next poll as
     /// a due pending row, and credited from that row only; a buffered duplicate is kept once.
-    #[test]
-    fn a_signal_whose_first_write_failed_is_recorded_on_the_next_poll() {
+    /// The signal goes through `handle_signal`, whose only durable write is that row: a
+    /// handler that stopped buffering after a failed write would lose the payment here.
+    #[tokio::test]
+    async fn a_signal_whose_first_write_failed_is_recorded_on_the_next_poll() {
         let _restore_db = DbRestore(
             Ad4mDb::global_instance()
                 .lock()
@@ -3654,23 +3656,95 @@ mod tests {
                 .take(),
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
-        let tag = uuid::Uuid::new_v4().simple().to_string();
-        let id = format!("net-{tag}:proposal-{tag}");
-        buffer_unrecorded_settlement(id.clone(), format!("net-{tag}"), "{}".into());
-        buffer_unrecorded_settlement(id.clone(), format!("net-{tag}"), "{}".into());
-        let db = crate::db_backend::db_backend();
-        assert!(db.get_unyt_settlement(&id).unwrap().is_none());
 
-        record_unrecorded_settlements();
-        let row = db.get_unyt_settlement(&id).unwrap().expect("recorded");
-        assert_eq!(row.status, "pending");
-        assert_eq!(row.attempts, 0);
-        assert!(db
-            .due_unyt_settlements(&format!("net-{tag}"), 10)
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, _did, wallet) = unyt_user(&tag);
+        let seed = set_joining_seed(&format!("unyt-first-write-{tag}"));
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let units = json!([
+            { "index": 0, "unit_symbol": "Z" },
+            { "index": 2, "unit_symbol": "HF" }
+        ]);
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                let HolochainServiceRequest::CallZomeFunction {
+                    fn_name, response, ..
+                } = envelope.request
+                else {
+                    panic!("unexpected request {}", envelope.request.name());
+                };
+                assert_eq!(fn_name, "get_global_units_details");
+                let _ = response.send(HolochainServiceResponse::CallZomeFunction(Ok(
+                    ZomeCallResponse::Ok(ExternIO::encode(&units).unwrap()),
+                )));
+            }
+        });
+
+        // Every insert into the ledger fails, so the signal's first durable write fails.
+        Ad4mDb::with_global_instance(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER fail_unyt_settlement_insert BEFORE INSERT ON unyt_settlements
+                 BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+            )
             .unwrap()
+        });
+
+        let transaction = json!({
+            "id": format!("adhoc-tx-{tag}"),
+            "proposal": format!("adhoc-proposal-{tag}"),
+            "tx_type": "Accept",
+            "amount": { "2": "4.5" },
+            "counterparty": [wallet]
+        });
+        let id = namespaced_settlement_id(&seed, &format!("adhoc-proposal-{tag}"));
+        let db = crate::db_backend::db_backend();
+
+        handle_signal(&transaction).await;
+        // A redelivery while writes still fail is kept once, not twice.
+        handle_signal(&transaction).await;
+        let credits_after_failure = db.get_user_credits(&email).unwrap();
+        let row_after_failure = db.get_unyt_settlement(&id).unwrap();
+        let buffered = UNRECORDED_SETTLEMENTS
+            .lock()
+            .unwrap()
+            .queue
             .iter()
-            .any(|due| due.id == id));
-        assert!(!UNRECORDED_SETTLEMENTS.lock().unwrap().ids.contains(&id));
+            .filter(|(buffered_id, _, _)| buffered_id == &id)
+            .count();
+
+        // Writes work again: the poll records the buffered signal and settles it once.
+        Ad4mDb::with_global_instance(|db| {
+            db.execute_batch("DROP TRIGGER fail_unyt_settlement_insert;")
+                .unwrap()
+        });
+        for retry in check_pending_payments().await {
+            retry.await.unwrap();
+        }
+        let row = db.get_unyt_settlement(&id).unwrap().expect("recorded");
+        let credits_after_poll = db.get_user_credits(&email).unwrap();
+        let still_buffered = UNRECORDED_SETTLEMENTS
+            .lock()
+            .unwrap()
+            .ids
+            .contains(&id);
+
+        // A redelivery and another poll add nothing.
+        handle_signal(&transaction).await;
+        for retry in check_pending_payments().await {
+            retry.await.unwrap();
+        }
+        let credits_after_duplicate = db.get_user_credits(&email).unwrap();
+
+        restore_conductor(running, was_installed).await;
+
+        assert_eq!(credits_after_failure, 0.0, "nothing is credited unrecorded");
+        assert!(row_after_failure.is_none(), "the failed write recorded nothing");
+        assert_eq!(buffered, 1, "the signal is kept once for the next poll");
+        assert_eq!(row.status, "settled");
+        assert_eq!(row.attempts, 0);
+        assert_eq!(credits_after_poll, 4.5);
+        assert!(!still_buffered, "a recorded signal leaves the buffer");
+        assert_eq!(credits_after_duplicate, 4.5, "no second credit");
     }
 
     /// An app installed before the installed seed was stored is labelled with the seed of
