@@ -46,7 +46,7 @@ urlencoding = "2.1"
 percent-encoding = "2"
 futures = "0.3.28"
 tokio-stream = { version = "0.1.12", features = ["sync"] }
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["io"] }
 lazy_static = "1.4.0"
 chrono = { version = "0.4.6", features = ["serde"] }
 env_logger = "0.10.0"
@@ -232,6 +232,8 @@ axum-server = { version = "0.7", features = ["tls-rustls"] }
 tower-http = { version = "0.6", features = ["cors", "set-header", "catch-panic"] }
 zip = "0.6.4"
 rocket = "0.5.0"
+# Content types of the web app files the API serves (`api::ui`).
+mime_guess = "2.0.5"
 # Bumped to HC 0.7.0 stable (from 0.7.0-dev.16). Now compiles cleanly against
 # modern serde (1.0.228+) because deno_ast 0.53.3 (from coasys/deno v2.9.5)
 # pulls swc_common 14.0.4+ which was rewritten for the serde-core split.

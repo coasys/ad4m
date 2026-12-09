@@ -26,6 +26,7 @@ use tower::ServiceExt;
 fn no_credential() -> AppState {
     AppState {
         admin_credential: None,
+        ui_dir: None,
     }
 }
 

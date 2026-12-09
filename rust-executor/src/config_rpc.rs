@@ -187,6 +187,7 @@ const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("sfu_public_addr", KeyClass::Machine),
     ("sfu_stun_server", KeyClass::Machine),
     ("sfu_udp_port", KeyClass::Machine),
+    ("ui_dir", KeyClass::Machine),
 ];
 
 static KEYS: LazyLock<RwLock<Vec<ConfigKeySpec>>> = LazyLock::new(|| {
@@ -344,6 +345,8 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
         next.sfu_udp_port,
         next.sfu_public_addr.as_deref(),
     )?;
+    // `run` stops on a `ui_dir` with no web app in it.
+    next.check_ui_dir()?;
     // `run` stops on a public origin that is not an origin.
     crate::identity::key_login::Audiences::new(
         next.public_origins.as_deref().unwrap_or_default(),
@@ -564,6 +567,7 @@ mod tests {
             "log_dir",
             "multi_user_config",
             "public_origins",
+            "ui_dir",
             "ai_endpoints",
             "local_ai_dir",
             "local_ai_device",
@@ -593,6 +597,7 @@ mod tests {
             sfu_ice_servers: Some(Vec::new()),
             identity: Some(Default::default()),
             log_dir: Some("a".into()),
+            ui_dir: Some("a".into()),
             public_origins: Some(vec!["https://a.example".into()]),
             ai_endpoints: Some(Vec::new()),
             ai_models: Some(Vec::new()),

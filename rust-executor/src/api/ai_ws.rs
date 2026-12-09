@@ -1162,6 +1162,7 @@ mod compute_credit_tests {
         let fed = feed_transcription_stream(
             State(AppState {
                 admin_credential: None,
+                ui_dir: None,
             }),
             context,
             headers,

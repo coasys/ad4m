@@ -47,6 +47,7 @@ ignored, and the error names the key by its path, e.g.
 | `hc_app_port` | number | first free from 1337 | `--hc-app-port` / `AD4M_HC_APP_PORT` |
 | `localhost` | bool | `true` | `--localhost` / `AD4M_LOCALHOST` |
 | `run_dapp_server` | bool | `true` (port 8080) | `--run-dapp-server` / `AD4M_RUN_DAPP_SERVER` |
+| `ui_dir` | string (folder) | no web app | `--ui-dir` / `AD4M_UI_DIR`, see below |
 | `auto_permit_cap_requests` | bool | `false` with a config file, `true` without | `--auto-permit-cap-requests` / `AD4M_AUTO_PERMIT_CAP_REQUESTS` |
 | `mcp_enabled` | bool | `false` | `--enable-mcp` / `AD4M_ENABLE_MCP` |
 | `mcp_port` | number | `3001` | `--mcp-port` / `AD4M_MCP_PORT` |
@@ -94,6 +95,28 @@ token on a loopback listener is the operator, who could act as every user:
 database has multi-user on) when no admin credential is set, even with
 `--insecure-no-admin-credential`, and `user.setMultiUserEnabled(true)`
 answers 403.
+
+**`ui_dir`** is the folder of a static web build (an `index.html` and its
+assets). The executor serves it on the API port, so one origin gives a browser
+the app and the API. It is meant for a public multi-user executor: users open
+the executor's URL, sign up and use the app. It does not depend on multi-user
+mode, and it does not open the executor to the network: set `localhost: false`
+or `tls_config` for that, with TLS here or in a reverse proxy. Users can sign up
+only after the executor's own agent exists and is unlocked: generate it once, and
+unlock it after a start, with the admin credential.
+
+- `GET` and `HEAD` answer the file at the path. Any other path answers
+  `index.html`, so the app can route it. A missing file under `/assets/` is a
+  404.
+- `/` is the app's `index.html`, not the executor info object.
+- `/api`, `/v1`, `/health`, `/metrics` and `/internal` belong to the API; the
+  app cannot use them.
+- Everyone who reaches the port can read every file in the folder, with no
+  token. Symbolic links in the folder are followed.
+- Responses carry `Content-Type` and `Content-Length`. They carry no cache,
+  compression or security headers; a reverse proxy can add them.
+- The executor reads the files at each request. `run` stops (exit 78) when the
+  folder has no `index.html`.
 
 **`tls_config`** starts an HTTPS/WSS listener on `0.0.0.0:<tls_port>`. The
 plain RPC port then stays on `127.0.0.1`.

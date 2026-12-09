@@ -469,6 +469,7 @@ fn test_router() -> Router {
     init_test_db();
     let state = AppState {
         admin_credential: Some(TEST_ADMIN_TOKEN.into()),
+        ui_dir: None,
     };
     super::router::router().with_state(state)
 }

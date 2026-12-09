@@ -1,7 +1,8 @@
 //! API module — WebSocket RPC + minimal HTTP endpoints.
 //!
 //! All SDK operations go through the WebSocket at `/api/v1/ws`.
-//! The only HTTP routes are health, info, and binary audio feed.
+//! The only HTTP routes are health, info, and binary audio feed, plus the files of a web app
+//! when `ui_dir` is set (`ui`).
 
 pub mod auth;
 pub mod errors;
@@ -12,6 +13,7 @@ pub mod internal;
 pub mod metrics;
 pub mod openai_compat;
 pub mod types;
+mod ui;
 pub mod ws_rpc;
 
 #[cfg(test)]
@@ -41,7 +43,7 @@ use crate::Ad4mConfig;
 use auth::AppState;
 use axum::{
     extract::DefaultBodyLimit,
-    http::Method,
+    http::{Method, Uri},
     response::Json,
     routing::{get, post},
     serve::{Listener, ListenerExt, TapIo},
@@ -81,9 +83,20 @@ pub fn api_router(state: AppState) -> Router {
     // Without it, Chrome blocks requests from localhost:3030 → localhost:12000.
     // We use axum middleware (runs after CORS layer) to ensure it appears on all responses.
 
-    // Root info endpoint
     let root = Router::new()
-        .route(
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        // Resource counters in the Prometheus text format, for the operator only
+        .route("/metrics", get(metrics::metrics))
+        // Internal platform → executor endpoint (INTERNAL_API_TOKEN auth)
+        .route("/internal/shutdown", post(internal::internal_shutdown));
+
+    // `/`: the web app when there is one, else the info endpoint.
+    let root = match state.ui_dir.clone() {
+        Some(dir) => root.fallback(move |method: Method, uri: Uri| {
+            let dir = dir.clone();
+            async move { ui::serve(&dir, method, uri).await }
+        }),
+        None => root.route(
             "/",
             get(|| async {
                 Json(json!({
@@ -94,12 +107,8 @@ pub fn api_router(state: AppState) -> Router {
                     "ws": "/api/v1/ws"
                 }))
             }),
-        )
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
-        // Resource counters in the Prometheus text format, for the operator only
-        .route("/metrics", get(metrics::metrics))
-        // Internal platform → executor endpoint (INTERNAL_API_TOKEN auth)
-        .route("/internal/shutdown", post(internal::internal_shutdown));
+        ),
+    };
 
     // The WS handler map, shared with the MCP tools that wrap an RPC method.
     let handler_map = ws_handler::shared_handler_map();
@@ -232,6 +241,7 @@ pub async fn start_server(config: Ad4mConfig) -> Result<(), AnyError> {
         .ok_or_else(|| deno_core::anyhow::anyhow!("API port not configured"))?;
     let state = AppState {
         admin_credential: config.admin_credential.clone(),
+        ui_dir: config.ui_dir.as_ref().map(std::path::PathBuf::from),
     };
 
     // A bad certificate or key is not fatal: the API keeps serving on 127.0.0.1,

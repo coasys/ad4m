@@ -21,13 +21,16 @@ fn two_free_ports() -> (u16, u16) {
     )
 }
 
-/// GET /health on 127.0.0.1:`port`. `None` while nothing answers there.
+/// GET /health on 127.0.0.1:`port`.
 async fn get_health(port: u16) -> Option<String> {
+    get(port, "/health").await
+}
+
+/// GET `path` on 127.0.0.1:`port`. `None` while nothing answers there.
+async fn get(port: u16, path: &str) -> Option<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-    stream
-        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .ok()?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.ok()?;
     let mut response = String::new();
     stream.read_to_string(&mut response).await.ok()?;
     Some(response)
@@ -167,6 +170,35 @@ async fn a_taken_port_ends_the_server_with_exit_code_80() {
     assert_eq!(crate::exit::exit_code_of(&error), 80, "{error:?}");
 }
 
+/// The config's `ui_dir` reaches the router of the server that starts.
+#[tokio::test]
+async fn the_server_serves_the_ui_dir_of_its_config() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "<title>the app</title>").unwrap();
+    let (port, _) = two_free_ports();
+    let server = tokio::spawn(start_server(Ad4mConfig {
+        port: Some(port),
+        ui_dir: Some(dir.path().to_str().unwrap().to_string()),
+        ..Default::default()
+    }));
+
+    let page = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(page) = get(port, "/").await {
+                return page;
+            }
+            assert!(!server.is_finished(), "start_server returned");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no response within 5 s");
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("<title>the app</title>"), "{page}");
+
+    server.abort();
+}
+
 /// A connection the API accepts has `TCP_NODELAY` set (`send_at_once` says why).
 #[tokio::test]
 async fn the_api_listener_sends_each_reply_at_once() {
@@ -174,6 +206,7 @@ async fn the_api_listener_sends_each_reply_at_once() {
 
     let state = AppState {
         admin_credential: None,
+        ui_dir: None,
     };
     let listeners = bind_api_listeners(state, 0, true, None).await.unwrap();
     let (mut listener, _) = listeners.http;

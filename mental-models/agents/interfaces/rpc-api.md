@@ -19,7 +19,8 @@ Other routes in the same axum server:
 
 | Route | Purpose |
 |---|---|
-| `GET /` | open executor info: name, version, WebSocket path |
+| `GET /` | open executor info: name, version, WebSocket path; with `ui_dir`, the web app's `index.html` |
+| other `GET` and `HEAD` paths | with `ui_dir`, the web app: its files, and `index.html` for the paths that it routes itself ([ui.rs](../../../rust-executor/src/api/ui.rs)) |
 | `POST /api/v1/ai/transcription/feed` | binary audio feed for a transcription stream |
 | `/v1/*`, `/api/v1/openai/v1/*` | OpenAI-compatible chat, embeddings, audio, realtime over `AIService` |
 | `GET /health` | open health check |

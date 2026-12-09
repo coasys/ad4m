@@ -405,6 +405,38 @@ fn a_log_folder_that_cannot_be_made_fails_the_start_and_says_why() {
     );
 }
 
+/// A `--ui-dir` with no index.html refuses the start with 78, and the output names the folder.
+#[test]
+fn a_ui_dir_without_an_index_refuses_the_start() {
+    let _serial = serial();
+    let folder = DataFolder::new();
+    let ui_dir = folder.file("no-web-app");
+    std::fs::create_dir(&ui_dir).unwrap();
+    let port = free_port();
+    let args = run_args(
+        &folder,
+        port,
+        &[
+            "--insecure-no-admin-credential",
+            "--ui-dir",
+            ui_dir.to_str().unwrap(),
+        ],
+    );
+    let mut executor = spawn(&folder, port, args, Stdio::null(), "ui-dir.log", &[]);
+    assert_eq!(
+        code(executor.exit_within(EXIT)),
+        Some(78),
+        "{}",
+        executor.output()
+    );
+    let refusal = format!("ui_dir {} has no index.html", ui_dir.display());
+    assert!(
+        executor.output().contains(&refusal),
+        "{}",
+        executor.output()
+    );
+}
+
 /// A start the executor refuses exits 78, whether the CLI refuses it (the custody channel with
 /// multi-user mode on the command line, the custody channel with stdin closed before its line, a
 /// config file with an unknown key, an empty `AD4M_*` variable) or `run` does (the custody channel with multi-user mode left on in the database

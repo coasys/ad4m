@@ -740,6 +740,7 @@ async fn a_feed_names_the_stream_whose_utterance_queue_is_full() {
     let result = crate::api::ai_ws::feed_transcription_stream(
         axum::extract::State(crate::api::auth::AppState {
             admin_credential: None,
+            ui_dir: None,
         }),
         operator,
         headers,

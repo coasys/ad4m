@@ -1319,6 +1319,7 @@ mod socket_tests {
         let addr = listener.local_addr().unwrap();
         let app = crate::api::api_router(AppState {
             admin_credential: Some(ADMIN.into()),
+            ui_dir: None,
         });
         tokio::spawn(async move {
             axum::serve(

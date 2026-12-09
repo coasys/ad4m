@@ -45,6 +45,7 @@ mod tests {
     ) -> (StatusCode, String) {
         let router = crate::api::api_router(AppState {
             admin_credential: admin.map(Into::into),
+            ui_dir: None,
         })
         .layer(axum::Extension(reach));
         let mut request = Request::builder().uri("/metrics");
