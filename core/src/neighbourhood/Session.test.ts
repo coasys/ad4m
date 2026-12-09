@@ -65,6 +65,7 @@ function fakeMediaStream(): MediaStream {
 
 function fakeApi() {
     return {
+        sfuGetConfig: jest.fn(),
         sfuCallJoin: jest.fn(),
         sfuCallLeave: jest.fn(),
         sfuCallSetQualityPreference: jest.fn(),
@@ -265,6 +266,19 @@ describe("mesh path", () => {
             selfId: "did:me#this-device",
             onNetworkChange: expect.any(Function),
         })
+    })
+
+    // The mode only picks the topology: the executor's list serves the mesh too, however it was picked.
+    it.each(["mesh", "auto"] as const)("hands MeshManager the executor's ICE servers (topology %s)", async (topology) => {
+        const iceServers = [{ urls: ["turn:relay.example.com:3478"], username: "user", credential: "pass" }]
+        const session = createSession(baseConfig({
+            topology,
+            channel: fakeChannel(),
+            sfuConfig: { mode: "mesh", fallback: "mesh", maxMeshParticipants: 6, sfuPeers: [], iceServers },
+        }))
+        await session.join(fakeMediaStream())
+
+        expect(MeshManager).toHaveBeenCalledWith(expect.objectContaining({ iceServers }))
     })
 
     it("calls mesh.join with the local stream", async () => {
@@ -474,7 +488,7 @@ describe("mesh path", () => {
                 ...overrides,
             }))
             const replaced: unknown[] = []
-            session.on("replaced", (event: unknown) => replaced.push(event))
+            session.on("ended", (event: unknown) => replaced.push(event))
             return { session, setOnlineStatus, replaced }
         }
 
@@ -487,7 +501,8 @@ describe("mesh path", () => {
             await delivered()
 
             expect(a.replaced).toEqual([{
-                targetDid: "did:me", neighbourhoodUrl: "neighbourhood://test", roomName: "tab-room", participantId: "did:me#this-device",
+                reason: "replaced",
+                session: { targetDid: "did:me", neighbourhoodUrl: "neighbourhood://test", roomName: "tab-room", participantId: "did:me#this-device" },
             }])
             expect(a.session.getState()).toBe("idle")
             expect(mockMeshManagerInstance.leave).toHaveBeenCalledTimes(1)
@@ -716,7 +731,6 @@ describe("SFU path", () => {
             "sfu-room",
             "did:sfu-test",
             "neighbourhood://sfu",
-            undefined, // iceConfig
             undefined, // sfuConfig
             "this-device", // deviceId: the SDK's default
         )
@@ -725,7 +739,7 @@ describe("SFU path", () => {
     it("passes the app's device id to the SFU manager", async () => {
         const session = createSession(baseConfig({ topology: "sfu", deviceId: "electron-main" }))
         await session.join(fakeMediaStream())
-        expect((SfuManager as unknown as jest.Mock).mock.calls[0][6]).toBe("electron-main")
+        expect((SfuManager as unknown as jest.Mock).mock.calls[0][5]).toBe("electron-main")
     })
 
     it("lists each session of an agent as its own participant", async () => {
@@ -744,17 +758,17 @@ describe("SFU path", () => {
         ])
     })
 
-    it("a replaced call says so and goes idle without leaving, and can be joined again", async () => {
+    it("a replaced call ends with reason replaced and goes idle without leaving, and can be joined again", async () => {
         const session = createSession(baseConfig({ topology: "sfu" }))
         const dataUnsubscribe = jest.fn()
         mockSfuManagerInstance.subscribeDataChannel.mockReturnValue(dataUnsubscribe)
         await session.join(fakeMediaStream())
         const states = collectStates(session)
         const replacedEvents: unknown[] = []
-        session.on("replaced", (event: unknown) => replacedEvents.push(event))
+        session.on("ended", (event: unknown) => replacedEvents.push(event))
 
-        const event = { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" }
-        for (const [name, handler] of mockSfuManagerInstance.on.mock.calls) if (name === "replaced") handler(event)
+        const event = { reason: "replaced", session: { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" } }
+        for (const [name, handler] of mockSfuManagerInstance.on.mock.calls) if (name === "ended") handler(event)
 
         expect(replacedEvents).toEqual([event])
         expect(states).toEqual(["idle"])
@@ -767,17 +781,17 @@ describe("SFU path", () => {
         expect(SfuManager).toHaveBeenCalledTimes(2)
     })
 
-    it("an SFU call that gave up says call-ended and goes idle, and can be joined again", async () => {
+    it("an SFU call that gave up ends with reason gave-up and goes idle, and can be joined again", async () => {
         const session = createSession(baseConfig({ topology: "sfu" }))
         const dataUnsubscribe = jest.fn()
         mockSfuManagerInstance.subscribeDataChannel.mockReturnValue(dataUnsubscribe)
         await session.join(fakeMediaStream())
         const states = collectStates(session)
         const ended: unknown[] = []
-        session.on("call-ended", (event: unknown) => ended.push(event))
+        session.on("ended", (event: unknown) => ended.push(event))
 
         const event = { reason: "gave-up", error: new Error("SFU reconnect attempts exhausted") }
-        for (const [name, handler] of mockSfuManagerInstance.on.mock.calls) if (name === "call-ended") handler(event)
+        for (const [name, handler] of mockSfuManagerInstance.on.mock.calls) if (name === "ended") handler(event)
 
         expect(ended).toEqual([event])
         expect(states).toEqual(["idle"])
@@ -793,13 +807,13 @@ describe("SFU path", () => {
         await session.join(fakeMediaStream())
         let rejoin: Promise<unknown> = Promise.resolve()
         let stateHeard: string | null = null
-        session.on("replaced", () => {
+        session.on("ended", () => {
             stateHeard = session.getState()
             rejoin = session.join(fakeMediaStream()).then(() => "joined", (e: Error) => e.message)
         })
 
-        const event = { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" }
-        for (const [name, handler] of mockSfuManagerInstance.on.mock.calls) if (name === "replaced") handler(event)
+        const event = { reason: "replaced", session: { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" } }
+        for (const [name, handler] of mockSfuManagerInstance.on.mock.calls) if (name === "ended") handler(event)
 
         expect(await rejoin).toBe("joined")
         expect(stateHeard).toBe("idle")
@@ -813,8 +827,8 @@ describe("SFU path", () => {
         session.on("error", heard)
         session.on("participant-left", heard)
         const handlers = [...mockSfuManagerInstance.on.mock.calls]
-        const event = { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" }
-        for (const [name, handler] of handlers) if (name === "replaced") handler(event)
+        const event = { reason: "replaced", session: { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" } }
+        for (const [name, handler] of handlers) if (name === "ended") handler(event)
 
         // A sendData or quality call made before the replacement rejects after it.
         for (const [name, handler] of handlers) if (name === "error") handler(new Error("late"))
@@ -828,8 +842,8 @@ describe("SFU path", () => {
         ;(SfuManager as unknown as jest.Mock).mockImplementationOnce(() => first)
         const session = createSession(baseConfig({ topology: "sfu" }))
         await session.join(fakeMediaStream())
-        const event = { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" }
-        for (const [name, handler] of first.on.mock.calls) if (name === "replaced") handler(event)
+        const event = { reason: "replaced", session: { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" } }
+        for (const [name, handler] of first.on.mock.calls) if (name === "ended") handler(event)
         await session.join(fakeMediaStream())
         expect(session.getState()).toBe("active")
 
@@ -844,9 +858,9 @@ describe("SFU path", () => {
 
     it("a call replaced while it joins stays idle", async () => {
         const session = createSession(baseConfig({ topology: "sfu" }))
-        const event = { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" }
+        const event = { reason: "replaced", session: { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" } }
         mockSfuManagerInstance.join.mockImplementationOnce(async () => {
-            for (const [name, handler] of mockSfuManagerInstance.on.mock.calls) if (name === "replaced") handler(event)
+            for (const [name, handler] of mockSfuManagerInstance.on.mock.calls) if (name === "ended") handler(event)
         })
         const states = collectStates(session)
 
@@ -932,31 +946,18 @@ describe("SFU path", () => {
         expect(mockSfuManagerInstance.sendData).toHaveBeenCalledWith("chat", "hello", true)
     })
 
-    it("hands each ICE server to the SFU path as given", async () => {
-        // A provider's entry lists STUN and TURN URLs under one credential;
-        // splitting it left TURN URLs without one, which WebRTC refuses.
-        const session = createSession(baseConfig({
-            topology: "sfu",
-            iceServers: [
-                { urls: ["stun:stun.example.com:3478"] },
-                {
-                    urls: ["stun:relay.example.com:3478", "turn:relay.example.com:3478", "turns:relay.example.com:5349"],
-                    username: "user",
-                    credential: "pass",
-                },
-            ],
-        }))
+    it("hands the SFU manager the config that carries the executor's ICE servers", async () => {
+        const sfuConfig = {
+            mode: "designated" as const,
+            fallback: "mesh" as const,
+            maxMeshParticipants: 6,
+            sfuPeers: [],
+            iceServers: [{ urls: ["turn:relay.example.com:3478"], username: "user", credential: "pass" }],
+        }
+        const session = createSession(baseConfig({ topology: "sfu", sfuConfig }))
         await session.join(fakeMediaStream())
 
-        const iceConfig = (SfuManager as unknown as jest.Mock).mock.calls[0][4]
-        expect(iceConfig.servers).toEqual([
-            { urls: ["stun:stun.example.com:3478"] },
-            {
-                urls: ["stun:relay.example.com:3478", "turn:relay.example.com:3478", "turns:relay.example.com:5349"],
-                username: "user",
-                credential: "pass",
-            },
-        ])
+        expect((SfuManager as unknown as jest.Mock).mock.calls[0][4]).toEqual(sfuConfig)
     })
 })
 

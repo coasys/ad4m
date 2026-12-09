@@ -244,7 +244,7 @@ pub(crate) static LOCAL_LOOKUP_FAILS_FOR: std::sync::Mutex<Option<String>> =
 fn shape_for_locality(
     perspective: &PerspectiveInstance,
     class_name: &str,
-) -> Result<Option<std::sync::Arc<ModelShape>>, deno_core::error::AnyError> {
+) -> Result<Option<std::sync::Arc<ModelShape>>, anyhow::Error> {
     #[cfg(test)]
     if LOCAL_LOOKUP_FAILS_FOR
         .lock()

@@ -74,19 +74,29 @@ if (typeof globalThis.window === "undefined") {
 //
 // Kept in the bootstrap (not the extension snapshot) so this opt-in is
 // plainly visible at runtime and easy to audit or swap out.
-//
-// Both go through the host's storage ops, not Deno's file API: the host
-// seals every file in the language's storage folder under the key of the
-// store the language serves, and a non-system language has no file
-// permission of its own. A relative path is inside the storage folder.
 if (typeof globalThis.LANGUAGE_CONTROLLER === "object" && globalThis.LANGUAGE_CONTROLLER) {
-    const storageRead = globalThis.LANGUAGE_CONTROLLER.languageStorageRead;
-    const storageWrite = globalThis.LANGUAGE_CONTROLLER.languageStorageWrite;
     globalThis.LANGUAGE_CONTROLLER.readStorageFile = function(path) {
-        return storageRead(String(path));
+        return Deno.readTextFileSync(path);
     };
+    // A temporary file beside the target, then a rename: a reader, or the
+    // file after a crash, has the old content or the new, never a part. The
+    // temporary name is new for every write, so executors that share a
+    // directory never write into each other's temporary file. It is short
+    // and does not contain the target's name, so a target name near the
+    // file system's limit (255 bytes on ext4) still gets a temporary file;
+    // it is in the target's directory, so the rename stays on one file system.
+    // Only Windows separates directories with `\`; elsewhere it is a filename character.
+    var windows = Deno.build.os === "windows";
     globalThis.LANGUAGE_CONTROLLER.writeStorageFile = function(path, content) {
-        storageWrite(String(path), String(content));
+        var dirEnd = Math.max(path.lastIndexOf("/"), windows ? path.lastIndexOf("\\") : -1) + 1;
+        var temp = path.slice(0, dirEnd) + ".tmp-" + crypto.randomUUID();
+        try {
+            Deno.writeTextFileSync(temp, content);
+            Deno.renameSync(temp, path);
+        } catch (e) {
+            try { Deno.removeSync(temp); } catch (_) { /* never written */ }
+            throw e;
+        }
     };
 }
 
@@ -429,6 +439,7 @@ async function initLanguage(contextJson) {
         "perspectiveCommit",
         // Perspective-sync
         "perspectiveSyncSync", "perspectiveSyncRender", "perspectiveSyncCurrentRevision",
+        "perspectiveSyncMissing",
         // Perspective-query
         "perspectiveQuerySupportedKinds", "perspectiveQueryRun",
         // Peers

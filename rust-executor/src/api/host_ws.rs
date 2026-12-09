@@ -55,7 +55,7 @@ pub struct HostJoinStatusParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HostLeaveParams {
-    /// Keep the tenant's data for a later rejoin; false destroys its data key.
+    /// Keep the tenant's data for a later rejoin; false deletes its perspectives.
     pub keep_data: bool,
 }
 

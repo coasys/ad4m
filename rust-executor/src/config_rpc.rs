@@ -69,8 +69,10 @@ pub struct ConfigKeyInfo {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RuntimeConfig {
-    /// The file's keys and values: what the next start reads. The file holds no secret (a
-    /// secret is named by a `*_file` path), and a secret pasted into it is left out.
+    /// The file's keys and values: what the next start reads. The file holds no secret of the
+    /// executor's own (each is named by a `*_file` path), and one pasted into it is left out.
+    /// A TURN `credential` or shared `secret` in `sfu_ice_servers` is included: only the operator
+    /// reads this, and writing `sfu_ice_servers` back needs them.
     #[ts(type = "Record<string, unknown>")]
     pub values: Map<String, Value>,
     /// Every key `runtime.setConfig` knows, with its class.
@@ -156,8 +158,9 @@ pub const VALIDATOR_LIMIT: Duration = Duration::from_secs(10);
 
 /// The keys of the config file and their classes. Machine: paths, listening addresses and
 /// ports, the multi-user and TLS settings, the identity store's address and keys, the local AI
-/// store and device, and the AI endpoints (an endpoint names an environment variable whose
-/// value is sent to its URL).
+/// store and device, the AI endpoints (an endpoint names an environment variable whose
+/// value is sent to its URL), and the ICE servers (they say which relay callers' media goes
+/// through).
 const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("ai_defaults", KeyClass::Restart),
     ("ai_models", KeyClass::Restart),
@@ -168,7 +171,6 @@ const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("mcp_enabled", KeyClass::Restart),
     ("mcp_port", KeyClass::Restart),
     ("ai_endpoints", KeyClass::Machine),
-    ("allow_secret_on_data_disk", KeyClass::Machine),
     ("app_data_path", KeyClass::Machine),
     ("hc_admin_port", KeyClass::Machine),
     ("hc_app_port", KeyClass::Machine),
@@ -183,6 +185,7 @@ const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("public_origins", KeyClass::Machine),
     ("run_dapp_server", KeyClass::Machine),
     ("sfu_bind_addr", KeyClass::Machine),
+    ("sfu_ice_servers", KeyClass::Machine),
     ("sfu_public_addr", KeyClass::Machine),
     ("sfu_stun_server", KeyClass::Machine),
     ("sfu_udp_port", KeyClass::Machine),
@@ -352,6 +355,11 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
     crate::config::refuse_custody_channel_with_multi_user(
         start.custody_channel == Some(true),
         next.enable_multi_user == Some(true),
+    )?;
+    crate::config::refuse_custody_channel_without_loopback_listener(
+        start.custody_channel == Some(true),
+        next.localhost,
+        &next.tls,
     )?;
     // The credential and the flag that allows none are not in the file: this start's.
     next.admin_credential.clone_from(&start.admin_credential);
@@ -558,10 +566,10 @@ mod tests {
             "log_dir",
             "multi_user_config",
             "public_origins",
-            "allow_secret_on_data_disk",
             "ai_endpoints",
             "local_ai_dir",
             "local_ai_device",
+            "sfu_ice_servers",
         ] {
             assert_eq!(class(key), Some(KeyClass::Machine), "{key}");
         }
@@ -584,10 +592,10 @@ mod tests {
             sfu_udp_port: Some(1),
             sfu_public_addr: Some("a".into()),
             sfu_stun_server: Some("a".into()),
+            sfu_ice_servers: Some(Vec::new()),
             identity: Some(Default::default()),
             log_dir: Some("a".into()),
             public_origins: Some(vec!["https://a.example".into()]),
-            allow_secret_on_data_disk: Some(false),
             host: Some(Default::default()),
             ai_endpoints: Some(Vec::new()),
             ai_models: Some(Vec::new()),
@@ -920,6 +928,36 @@ mod tests {
             assert!(read_values(&path).unwrap().is_empty());
         }
         let written = set_config(&with_credential, true, multi_user, VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert!(written.refused.is_empty(), "{written:?}");
+    }
+
+    /// The custody channel needs a loopback listener: with it, a file that would bind only the
+    /// network is refused before it is written, as the next start would refuse it.
+    #[tokio::test]
+    async fn a_network_only_listener_is_invalid_with_the_custody_channel() {
+        let (_dir, path) = config_file("{}");
+        let network_only = set(json!({ "localhost": false }));
+        let mut custody = started(Some(&path), &[]);
+        custody.admin_credential = Some("operator".to_string().into());
+        custody.custody_channel = Some(true);
+
+        let refused = set_config(&custody, true, network_only.clone(), VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(
+            reasons(&refused),
+            vec![("localhost".to_string(), RefusalReason::Invalid)]
+        );
+        assert_eq!(
+            refused.refused[0].detail.as_deref(),
+            Some(crate::config::CUSTODY_CHANNEL_WITHOUT_LOOPBACK_ERROR)
+        );
+        assert!(read_values(&path).unwrap().is_empty());
+
+        custody.custody_channel = None;
+        let written = set_config(&custody, true, network_only, VALIDATOR_LIMIT)
             .await
             .unwrap();
         assert!(written.refused.is_empty(), "{written:?}");

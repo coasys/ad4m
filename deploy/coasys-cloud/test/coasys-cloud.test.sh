@@ -2,14 +2,12 @@
 # Runs deploy/coasys-cloud/coasys-cloud against a scratch tree with the release
 # download, systemctl, runuser, useradd, curl, node and the executor replaced by
 # stubs, and checks each decision it makes: install with no data and nothing
-# started; a first deploy (sealed start, unlock, gate); a second deploy (previous
+# started; a first deploy (start, gate); a second deploy (previous
 # kept, rollback copy taken); a failed gate (previous release back, data
-# restored, the failed run's data set aside, unlocked again); a release whose
-# sha256 does not match (nothing stopped); a secret of the wrong shape (nothing
-# stopped); a hand rollback; `unlock` on a sealed executor and on an open one;
+# restored, the failed run's data set aside); a release whose
+# sha256 does not match (nothing stopped); a hand rollback;
 # `status`; a settings file with an unset value; a tag that is a path; the
-# unit's restart and hardening lines. Everywhere: the storage secret is in no
-# argument, no environment and no file the script or its stubs write.
+# unit's restart and hardening lines. The script runs no executor command.
 # Needs bash, flock and GNU coreutils. Usage: coasys-cloud.test.sh
 set -euo pipefail
 
@@ -18,8 +16,6 @@ SCRIPT=$HERE/../coasys-cloud
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
-SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-WRONG=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 
 failures=0
 check() { # check <description> <command...>
@@ -34,18 +30,17 @@ check() { # check <description> <command...>
   fi
 }
 
-# --- Stubs: they log to $T/calls and never write the secret down.
+# --- Stubs: they log to $T/calls.
 mkdir -p "$T/stubs" "$T/fixtures" "$T/state"
 cat >"$T/stubs/systemctl" <<'EOF'
 #!/usr/bin/env bash
-# `start` runs whatever `current` points at, sealed; `stop` ends it.
+# `start` runs whatever `current` points at; `stop` ends it.
 echo "systemctl $*" >>"$STUB_DIR/calls"
 case $1 in
-  stop) rm -f "$STUB_DIR/running" "$STUB_DIR/open" ;;
+  stop) rm -f "$STUB_DIR/running" ;;
   start)
     tag=$(basename "$(readlink "$COASYS_CLOUD_OPT/current")")
     echo "$tag" >"$STUB_DIR/running"
-    rm -f "$STUB_DIR/open"
     mkdir -p "$COASYS_CLOUD_DATA"
     echo "$tag" >>"$COASYS_CLOUD_DATA/written-by" ;;
 esac
@@ -84,27 +79,14 @@ cp "$fixture" "$out"
 EOF
 cat >"$T/stubs/node" <<'EOF'
 #!/usr/bin/env bash
-# agent.mjs status: unlocked once storage is open, unless the release is marked bad.
+# agent.mjs status: unlocked, unless the release is marked bad.
 tag=$(cat "$STUB_DIR/running")
-if [[ -f $STUB_DIR/open && ! -f $STUB_DIR/bad-$tag ]]; then echo unlocked; else echo locked; fi
+if [[ ! -f $STUB_DIR/bad-$tag ]]; then echo unlocked; else echo locked; fi
 EOF
-# The release binary: storage status and unlock, checking the secret came by a pipe.
+# The release binary: the script never runs it, so any call is logged and found.
 cat >"$T/fixtures/ad4m-executor.stub" <<'EOF'
 #!/usr/bin/env bash
-if [[ $1 == storage && $2 == status ]]; then
-  if [[ -f $STUB_DIR/open ]]; then echo "Storage open (keyring k1)"; else echo "Storage sealed (keyring k1): waiting"; fi
-  exit 0
-fi
-if [[ $1 == storage && $2 == unlock ]]; then
-  read -r given
-  if (($# != 4)) || [[ $3 != --executor-url ]]; then echo "unlock args: $*" >>"$STUB_DIR/calls"; fi
-  if [[ $* == *"$STUB_SECRET"* ]] || env -u STUB_SECRET | grep -q "$STUB_SECRET"; then echo "SECRET LEAKED" >>"$STUB_DIR/calls"; fi
-  if [[ $given != "$STUB_SECRET" ]]; then echo "unlock refused" >>"$STUB_DIR/calls"; exit 1; fi
-  echo "unlock ok $(cat "$STUB_DIR/running")" >>"$STUB_DIR/calls"
-  touch "$STUB_DIR/open"
-  echo "Storage open (keyring k1), secret fingerprint abc."
-  exit 0
-fi
+echo "executor $*" >>"$STUB_DIR/calls"
 exit 2
 EOF
 chmod +x "$T/stubs/"* "$T/fixtures/ad4m-executor.stub"
@@ -116,7 +98,7 @@ release() { # release <tag> [sha]: a fixture release whose sha256 is the stub's 
   echo "${2:-$(sha256sum "$T/fixtures/$1/$ASSET" | awk '{print $1}')}  $ASSET" >"$T/fixtures/$1/$ASSET.sha256"
 }
 
-export STUB_DIR=$T/state STUB_SECRET=$SECRET
+export STUB_DIR=$T/state
 export PATH=$T/stubs:$PATH
 export COASYS_CLOUD_OPT=$T/opt COASYS_CLOUD_HOME=$T/home COASYS_CLOUD_DATA=$T/home/data
 export COASYS_CLOUD_ROLLBACK=$T/home/rollback COASYS_CLOUD_CONFIG=$T/etc
@@ -124,8 +106,6 @@ export COASYS_CLOUD_UNIT_DIR=$T/units COASYS_CLOUD_NGINX_DIR=$T/nginx
 export COASYS_CLOUD_RELEASE_BASE=https://releases.test
 export COASYS_CLOUD_GATE_SECONDS=2 COASYS_CLOUD_POLL_SECONDS=0.1
 export COASYS_CLOUD_LOCK=$T/lock COASYS_CLOUD_AGENT_MJS=$T/agent.mjs
-export COASYS_CLOUD_SECRET_INPUT=$T/secret-input
-printf '%s\n' "$SECRET" >"$COASYS_CLOUD_SECRET_INPUT"
 mkdir -p "$T/opt"
 
 run() { "$SCRIPT" "$@" >"$T/out" 2>&1; }
@@ -166,22 +146,14 @@ check "a tag that is a path is refused" fails deploy ../v1
 check "a release whose sha256 differs is not installed" fails deploy vbad-sha
 check "  ...and nothing was stopped or started" bash -c "! grep -q 'systemctl' $T/state/calls"
 check "  ...and it left no release" bash -c "[[ ! -e $T/opt/releases/vbad-sha ]]"
-printf 'not-a-secret\n' >"$COASYS_CLOUD_SECRET_INPUT"
-check "a secret of the wrong shape is refused" fails deploy v1
-check "  ...before anything was stopped" bash -c "! grep -q 'systemctl stop' $T/state/calls"
-printf '%s\n' "$SECRET" >"$COASYS_CLOUD_SECRET_INPUT"
 
-# --- First deploy: no data, no previous; starts sealed, unlocks, passes the gate.
+# --- First deploy: no data, no previous; starts and passes the gate.
 reset_calls
 check "the first deploy passes its gate" run deploy v1
 check "  current is v1 and there is no previous" bash -c "
   [[ \$(basename \$(readlink $T/opt/current)) == v1 && ! -e $T/opt/previous ]]"
-check "  the executor was unlocked once, with the secret by a pipe" bash -c "
-  [[ \$(grep -c 'unlock ok v1' $T/state/calls) == 1 ]]"
-check "  no argument or environment held the secret, and nothing was asked of the executor but its url" bash -c "
-  ! grep -q 'SECRET LEAKED\|unlock args' $T/state/calls"
-check "  the secret was written to no file" bash -c "
-  ! grep -rq $SECRET $T --exclude=secret-input --exclude=ad4m-executor.stub --exclude=ad4m-executor --exclude=$ASSET"
+check "  it started v1 once and ran no executor command" bash -c "
+  [[ \$(grep -c '^systemctl start' $T/state/calls) == 1 ]] && ! grep -q '^executor' $T/state/calls"
 
 # --- Second deploy: previous kept, the data copied first.
 reset_calls
@@ -195,19 +167,17 @@ check "  the data was copied while the executor was stopped" bash -c "
 check "deploying the deployed tag is refused" fails deploy v2
 
 # --- status.
-check "status names the tags, health, storage and the rollback copy" bash -c "
+check "status names the tags, health and the rollback copy" bash -c "
   $SCRIPT status | tr -s ' ' | grep -q 'deployed: v2' &&
   $SCRIPT status | tr -s ' ' | grep -q 'previous: v1' &&
   $SCRIPT status | grep -q 'health: *ok' &&
-  $SCRIPT status | grep -q 'storage: *open' &&
   $SCRIPT status | grep -q 'rollback copy: *yes'"
 
 # --- A failed gate: v1's predecessor is v2; v3 never unlocks the agent.
 reset_calls
 check "a release that fails its gate is rolled back" fails deploy v3
 check "  current is v2 again" bash -c "[[ \$(basename \$(readlink $T/opt/current)) == v2 ]]"
-check "  v2 runs again and was unlocked with the secret held in memory" bash -c "
-  [[ \$(cat $T/state/running) == v2 ]] && grep -q 'unlock ok v2' $T/state/calls"
+check "  v2 runs again" bash -c "[[ \$(cat $T/state/running) == v2 ]]"
 check "  the data is the copy taken before v3: no v3 writes" bash -c "
   ! grep -q v3 $T/home/data/written-by && grep -q v2 $T/home/data/written-by"
 check "  the failed run's data is set aside, not deleted" bash -c "grep -q v3 $T/home/data.set-aside/written-by"
@@ -223,22 +193,8 @@ check "  rollback by hand returns to v2 with the data before v3" bash -c "
   $SCRIPT rollback >$T/out 2>&1 &&
   [[ \$(basename \$(readlink $T/opt/current)) == v2 && \$(basename \$(readlink $T/opt/previous)) == v3 ]] &&
   ! grep -q v3 $T/home/data/written-by"
-check "  and unlocked it" bash -c "grep -q 'unlock ok v2' $T/state/calls && [[ -f $T/state/open ]]"
-
-# --- unlock on a sealed executor, and on an open one.
-bash -c "systemctl stop x; systemctl start x" >/dev/null 2>&1
-reset_calls
-check "unlock opens a sealed executor" run unlock
-check "  it sent the secret" bash -c "grep -q 'unlock ok' $T/state/calls"
-reset_calls
-check "unlock on an open executor sends nothing" run unlock
-check "  no unlock call" bash -c "! grep -q 'unlock ok' $T/state/calls"
-bash -c "systemctl stop x; systemctl start x" >/dev/null 2>&1
-check "status says when the executor is sealed" bash -c "$SCRIPT status | grep -q 'storage: *sealed'"
-printf '%s\n' "$WRONG" >"$COASYS_CLOUD_SECRET_INPUT"
-check "a wrong secret is refused by the executor" fails unlock
-check "  and it stays sealed" bash -c "[[ ! -f $T/state/open ]]"
-printf '%s\n' "$SECRET" >"$COASYS_CLOUD_SECRET_INPUT"
+check "  and v2 runs" bash -c "[[ \$(cat $T/state/running) == v2 ]]"
+check "there is no unlock command" fails unlock
 
 # --- The unit.
 unit=$HERE/../coasys-cloud.service
@@ -250,8 +206,8 @@ check "the unit is hardened as AR-09 4.12.1 says" bash -c "
   grep -q '^PrivateTmp=yes' $unit && grep -q '^NoNewPrivileges=yes' $unit &&
   grep -q '^MemoryDenyWriteExecute=no' $unit && grep -q '^LimitCORE=0' $unit &&
   grep -q '^User=coasys-cloud' $unit"
-check "the unit gives the executor no storage secret and no unlock passphrase" bash -c "
-  ! grep -v '^#' $unit | grep -q 'AD4M_STORAGE_SECRET\|AD4M_UNLOCK_PASSPHRASE'"
+check "the unit gives the executor no unlock passphrase" bash -c "
+  ! grep -v '^#' $unit | grep -q 'AD4M_UNLOCK_PASSPHRASE'"
 check "the unit takes the admin credential from an encrypted credential" \
   grep -q '^LoadCredentialEncrypted=admin-credential:' "$unit"
 

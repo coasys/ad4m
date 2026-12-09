@@ -18,7 +18,9 @@ Each of these values has this one getter.
   `lagged` marker (`{"type":"query-subscription-update","lagged":true}`; the socket
   is up) calls `invalidate`: the entry is stale and reloads at once only if it
   has subscribers. One rule for the absence of a socket: the loss of the socket
-  that had opened (`ApiClient._onClose`), a refused token (`ApiClient._failAuth`:
+  that had opened (`ApiClient._onClose`), its replacement by `ApiClient.setToken`
+  (its events stop; the token stays the same principal's, so the caches kept through a
+  loss stay too), a refused token (`ApiClient._failAuth`:
   close code 1008 or a 401, after which no reconnect comes) and `closeAll()`
   (`Mirror.reset`) mark every value stale and send **no request**
   (`markAllStale(false)`, `invalidate(false)`, `markStale(false)`). Every socket
@@ -85,8 +87,10 @@ Each of these values has this one getter.
   `client.agent.me()`) is pushed: `agent-updated`
   for the own DID (while the own DID is not known yet, the event only makes the entry
   stale: a read in flight is not kept, and its reader gets the next read) and the result of `updatePublicPerspective` /
-  `updateDirectMessageLanguage` (read-your-writes) replace it; a write's reply is dropped when
-  an event or an invalidation changed the entry since the write went out. `agent-status-changed`
+  `updateDirectMessageLanguage` (read-your-writes) replace it. When an event or an
+  invalidation changed the entry since the write went out, nothing orders the reply and the
+  event (it may be a late one of an earlier write): the reply is dropped and the entry is
+  invalidated, so the next read asks the executor. `agent-status-changed`
   with another `identity` makes the held agent stale, and an agent pushed when the entry is not
   fresh (it carries no identity) makes it stale instead of keeping a revoked one. Other agents
   (`agent.byDIDs`, `client.agent.byDID(did)`) are
@@ -103,7 +107,9 @@ Each of these values has this one getter.
   read. An event or write on a list that is not fresh makes it stale instead
   (no sound base to patch). An own `update` compares the list's handle before and after the
   call; with no fresh list before it, the reply is not applied and the list is made stale
-  (a perspective removed meanwhile does not come back). `neighbourhood.publishFromPerspective`
+  (a perspective removed meanwhile does not come back). An `add` or `joinFromUrl` reply is applied
+  only when the list does not hold the perspective yet: the executor may change it while the
+  call answers, and an event that came first is newer than the reply. `neighbourhood.publishFromPerspective`
   changes a handle (shared URL, state) but returns only the URL, so it makes the list stale,
   done or failed: a read after it asks the executor. The list gives `PerspectiveProxy`
   objects, one per uuid per client (`PerspectiveProxies`): a changed handle updates the proxy
@@ -160,12 +166,6 @@ Each of these values has this one getter.
   results stale when the socket is lost (`ApiClient._onClose`), on `lagged` and on reconnect
   (`markAllStale`): snapshots keep the last value for display, but one-shot reads go to the
   executor until the resync delivers a result.
-  A subscription the executor ended (`subscription-ended`) is not reopened by a reconnect,
-  `lagged` or a retry: it answers no one-shot read, a new view opens a subscription of its
-  own, and the views on it get `ended` until one of them calls `resubscribe()`, which
-  subscribes once for all of them. `ApiClient` hands the event to the mirror
-  (`Mirror.subscriptionEnded`), so a `LiveSubscription` listens on the socket only for its
-  updates.
   `PerspectiveClient.modelQuery` / `querySparql` answer from a ready live handle with the
   same key (no `after` cursor). After an own write (`mirror.wrote`) they ask the executor
   until an update changes the result, because the executor sends updates 250 ms or more

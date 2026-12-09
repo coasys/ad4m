@@ -79,15 +79,6 @@ impl WsRpcError {
             data: None,
         }
     }
-    /// 503: the executor cannot answer this now (`storage-sealed` while it waits for its
-    /// storage secret).
-    pub fn unavailable(msg: impl Into<String>) -> Self {
-        Self {
-            code: 503,
-            message: msg.into(),
-            data: None,
-        }
-    }
     pub fn not_implemented(msg: impl Into<String>) -> Self {
         Self {
             code: 501,
@@ -430,8 +421,6 @@ where
 pub struct HandlerMap {
     handlers: HashMap<String, Entry>,
     specs: Vec<MethodSpec>,
-    /// The storage gate this map checks; `None`: the process's (`at_rest::gate`).
-    gate: Option<Arc<crate::at_rest::StorageGate>>,
 }
 
 impl HandlerMap {
@@ -439,27 +428,6 @@ impl HandlerMap {
         Self {
             handlers: HashMap::new(),
             specs: Vec::new(),
-            gate: None,
-        }
-    }
-
-    /// This map checks `gate` instead of the process's.
-    #[cfg(test)]
-    pub fn with_gate(mut self, gate: Arc<crate::at_rest::StorageGate>) -> Self {
-        self.gate = Some(gate);
-        self
-    }
-
-    /// While the storage is not open, only the storage methods answer (`at_rest`): 503
-    /// `storage-sealed` for every other one.
-    fn check_gate(&self, msg_type: &str) -> Result<(), WsRpcError> {
-        let gate = self
-            .gate
-            .as_deref()
-            .or(crate::at_rest::gate().map(|g| &**g));
-        match crate::at_rest::refusal(gate, msg_type) {
-            Some(refused) => Err(WsRpcError::unavailable(refused)),
-            None => Ok(()),
         }
     }
 
@@ -561,8 +529,7 @@ impl HandlerMap {
         specs
     }
 
-    /// Dispatch an RPC message: find the method (404), refuse it while the storage is not
-    /// open unless it is a storage method (503 `storage-sealed`), check the params against its
+    /// Dispatch an RPC message: find the method (404), check the params against its
     /// contract (400), run its guard (403, or 404 for a resource that is missing or not the
     /// caller's), then run the handler. A method flagged `.or_null()` answers `null` for 404.
     pub async fn dispatch(
@@ -572,18 +539,11 @@ impl HandlerMap {
         ctx: Arc<RequestContext>,
     ) -> Result<Value, WsRpcError> {
         let entry = self.entry(msg_type)?;
-        self.check_gate(msg_type)?;
-        let answer = match Self::admit_entry(entry, msg_type, &params, &ctx, true).await {
+        let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
             // The link writes the handler makes count for the caller's agent (`GET /metrics`).
-            Ok(pending) => {
+            Ok(()) => {
                 let did = ctx.session.acts_as_did();
-                let answer =
-                    crate::metrics::as_caller(did.as_deref(), (entry.handler)(params, ctx)).await;
-                // A bot's write or join goes to its activity log with what it answered.
-                if let Some(pending) = pending {
-                    pending.finish(answer.as_ref().map(|_| ()));
-                }
-                answer
+                crate::metrics::as_caller(did.as_deref(), (entry.handler)(params, ctx)).await
             }
             Err(e) => Err(e),
         };
@@ -607,11 +567,7 @@ impl HandlerMap {
         params: &Value,
         ctx: &RequestContext,
     ) -> Result<(), WsRpcError> {
-        let entry = self.entry(msg_type)?;
-        self.check_gate(msg_type)?;
-        Self::admit_entry(entry, msg_type, params, ctx, false)
-            .await
-            .map(|_| ())
+        Self::admit_entry(self.entry(msg_type)?, msg_type, params, ctx).await
     }
 
     fn entry(&self, msg_type: &str) -> Result<&Entry, WsRpcError> {
@@ -620,17 +576,12 @@ impl HandlerMap {
             .ok_or_else(|| WsRpcError::not_found(format!("Unknown type: {}", msg_type)))
     }
 
-    /// `record`: the call runs if admitted, so a bot's call goes to its activity log
-    /// (`crate::bots::admit`): a refusal now, an admitted write or join as the returned
-    /// [`crate::bots::log::Pending`] once it answered (a refusal by the method's own guard
-    /// here). A check alone (`admit`) records nothing.
     async fn admit_entry(
         entry: &Entry,
         msg_type: &str,
         params: &Value,
         ctx: &RequestContext,
-        record: bool,
-    ) -> Result<Option<crate::bots::log::Pending>, WsRpcError> {
+    ) -> Result<(), WsRpcError> {
         (entry.params)(params).map_err(|e| {
             WsRpcError::bad_request(format!("Invalid params for {}: {}", msg_type, e))
         })?;
@@ -640,39 +591,19 @@ impl HandlerMap {
             // refuses the custody credential off loopback). The handlers of the channel's own
             // calls check `identity::custody::admit` as well.
             Some(_) if ctx.session.principal == crate::agent::session::Principal::Custody => {
-                crate::identity::custody::admit_call(msg_type, &ctx.session)?;
-                Ok(None)
+                crate::identity::custody::admit_call(msg_type, &ctx.session)
             }
             Some(guard) => {
-                // A bot's session acts within its owner's grant first, whatever its
-                // capabilities: a bot's token holds a user's default ones. A managed agent
-                // is refused while the registry has not loaded (`classify`): one that
-                // cannot be told a bot must not pass as a user.
-                let mut pending = None;
+                // A `Held` tenant's session is limited to reads, exports, its usage and
+                // leaving (AR-05 R64). The one place a session is admitted.
                 if let Some(did) = ctx.session.managed_did() {
-                    // A `Held` tenant's session is limited to reads, exports, its usage and
-                    // leaving (AR-05 R64). The one place a session is admitted.
                     crate::hosting::tenants::admit_call(did, msg_type, entry.read)?;
-                    if let Some(bot) = crate::bots::classify(did)? {
-                        pending =
-                            crate::bots::admit(&bot, msg_type, guard, params, ctx, record).await?;
-                    }
                 }
-                let checked = match guard.admit(msg_type, params, ctx).await {
-                    Ok(()) if entry.local_only && !ctx.session.is_operator_on_this_machine() => {
-                        Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY))
-                    }
-                    checked => checked,
-                };
-                match checked {
-                    Ok(()) => Ok(pending),
-                    Err(e) => {
-                        if let Some(pending) = pending {
-                            pending.finish(Err(&e));
-                        }
-                        Err(e)
-                    }
+                guard.admit(msg_type, params, ctx).await?;
+                if entry.local_only && !ctx.session.is_operator_on_this_machine() {
+                    return Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY));
                 }
+                Ok(())
             }
             // `require_guards` stops a map with such a method at start-up; a map built
             // without it still refuses the call.
@@ -733,8 +664,6 @@ pub fn build_handler_map() -> HandlerMap {
     super::sfu_ws::register_ws_handlers(&mut map);
     super::identity_ws::register_ws_handlers(&mut map);
     super::key_login_ws::register_ws_handlers(&mut map);
-    super::bots_ws::register_ws_handlers(&mut map);
-    super::storage_ws::register_ws_handlers(&mut map);
     // Event type → the perspectives wanted (`null`: all); replaces the socket's interest.
     map.inline::<super::event_interest::WatchParams, bool>(super::event_interest::WATCH);
     map.inline::<NoParams, bool>(super::event_interest::UNWATCH);

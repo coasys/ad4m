@@ -14,9 +14,6 @@ use ad4m_identity_core::KeyState;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// The bot scope action a link needs: a link is a write.
-const WRITE: &str = "write";
-
 /// Whether a link counts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", content = "reason", rename_all = "camelCase")]
@@ -53,11 +50,6 @@ pub enum InvalidReason {
     Revoked,
     /// The key was unlinked at or before the anchor.
     Unlinked,
-    /// A bot key's scope is past its `expires` by the executor's clock.
-    Expired,
-    /// A bot key whose scope at the anchor does not include `write`: a link is a write, so the
-    /// key may not author it. Every reader enforces it from the owner's log.
-    NotInScope,
 }
 
 impl InvalidReason {
@@ -69,8 +61,6 @@ impl InvalidReason {
             InvalidReason::NotYetValid => "notYetValid",
             InvalidReason::Revoked => "revoked",
             InvalidReason::Unlinked => "unlinked",
-            InvalidReason::Expired => "expired",
-            InvalidReason::NotInScope => "notInScope",
         }
     }
 
@@ -82,8 +72,6 @@ impl InvalidReason {
             InvalidReason::NotYetValid,
             InvalidReason::Revoked,
             InvalidReason::Unlinked,
-            InvalidReason::Expired,
-            InvalidReason::NotInScope,
         ]
         .into_iter()
         .find(|r| r.name() == name)
@@ -160,8 +148,6 @@ pub struct LinkFacts<'a> {
     /// for a proof with no receipt (a link stored before receipts). Read only against a
     /// revoke's `since`.
     pub received_at: Option<u64>,
-    /// The executor's clock (unix seconds), for bot scopes only.
-    pub now: u64,
 }
 
 /// The verdict of a link.
@@ -173,9 +159,7 @@ pub struct LinkFacts<'a> {
 /// 4. With an anchor: no log lists the signer, `Invalid(NotListed)`; nothing known, or the
 ///    anchor past the trusted seq, `CantCheck`; a master key, `Invalid(MasterKey)`; the key not
 ///    added yet at the anchor, `Invalid(NotYetValid)`; revoked at or before it,
-///    `Invalid(Revoked)`; unlinked at or before it, `Invalid(Unlinked)`; past an expiry,
-///    `Invalid(Expired)`; a bot key whose scope at the anchor does not allow `write`,
-///    `Invalid(NotInScope)` (a link is a write).
+///    `Invalid(Revoked)`; unlinked at or before it, `Invalid(Unlinked)`.
 /// 5. Revoked after the anchor (at or below the trusted seq): `Valid` only when the link is
 ///    known to have entered the space's history before the revocation did
 ///    (`entered_after_revoke == Some(false)` — the store counted it before the revocation
@@ -226,17 +210,6 @@ pub fn judge(facts: &LinkFacts) -> LinkVerdict {
     if record.unlinked.is_some_and(|u| u <= trusted && u <= at) {
         return Invalid(InvalidReason::Unlinked);
     }
-    if !state.key_valid_at_time(id, at, facts.now) {
-        return Invalid(InvalidReason::Expired);
-    }
-    // A link is a write: a bot key authors one only when the scope in force at the anchor
-    // allows `write`.
-    if state
-        .bot_scope_at(id, at)
-        .is_some_and(|scope| !scope.can.iter().any(|a| a == WRITE))
-    {
-        return Invalid(InvalidReason::NotInScope);
-    }
     if revoked.is_some() {
         // A revoke with a `since` flags what this executor first received at or after it,
         // even a link it counted before.
@@ -263,7 +236,7 @@ pub fn judge(facts: &LinkFacts) -> LinkVerdict {
 /// `Flagged`, which the log decides.
 ///
 /// No other stored verdict needs this: `Invalid` and `Flagged` are computed again from the log,
-/// the signature and the clock alone, never from the stored verdict, so a link that passes
+/// and the signature alone, never from the stored verdict, so a link that passes
 /// through `CantCheck` comes back to them on the re-check that runs once the log is known.
 pub fn replaces(stored: Option<&LinkVerdict>, new: &LinkVerdict) -> bool {
     !matches!(
@@ -279,7 +252,6 @@ pub enum KeyVerdict {
     Valid,
     Revoked,
     Unlinked,
-    Expired,
     NotInLog,
 }
 
@@ -292,8 +264,8 @@ pub struct VerdictChange {
 }
 
 /// The verdict of `key` (a signing multikey, device or master) at the trusted seq `trusted` of
-/// the log `state`, by the clock `now`.
-pub fn key_verdict(state: &KeyState, trusted: u64, key: &str, now: u64) -> KeyVerdict {
+/// the log `state`.
+pub fn key_verdict(state: &KeyState, trusted: u64, key: &str) -> KeyVerdict {
     let Some(record) = state.record(key).filter(|r| r.added <= trusted) else {
         return KeyVerdict::NotInLog;
     };
@@ -303,20 +275,13 @@ pub fn key_verdict(state: &KeyState, trusted: u64, key: &str, now: u64) -> KeyVe
     if record.unlinked.is_some_and(|u| u <= trusted) {
         return KeyVerdict::Unlinked;
     }
-    if state.key_valid_at_time(&record.id, trusted, now) {
-        KeyVerdict::Valid
-    } else {
-        KeyVerdict::Expired
-    }
+    KeyVerdict::Valid
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::identity::cache::tests::TestLog;
-    use ad4m_identity_core::{BotScope, KeyRecord};
-
-    const NOW: u64 = 1_000;
 
     fn facts<'a>(log: SignerLog<'a>, signer: &'a str, anchor: Option<u64>) -> LinkFacts<'a> {
         LinkFacts {
@@ -326,7 +291,6 @@ mod tests {
             log,
             entered_after_revoke: None,
             received_at: None,
-            now: NOW,
         }
     }
 
@@ -558,7 +522,7 @@ mod tests {
         late.received_at = Some(u64::MAX);
         late.entered_after_revoke = Some(true);
         assert_eq!(judge(&late), LinkVerdict::Valid);
-        assert_eq!(key_verdict(state, 1, &device, NOW), KeyVerdict::Unlinked);
+        assert_eq!(key_verdict(state, 1, &device), KeyVerdict::Unlinked);
     }
 
     #[test]
@@ -596,7 +560,7 @@ mod tests {
         assert_eq!(judge(&early), LinkVerdict::Valid);
         early.received_at = Some(5_000);
         assert_eq!(judge(&early), LinkVerdict::Flagged);
-        assert_eq!(key_verdict(state, 2, &device, NOW), KeyVerdict::Revoked);
+        assert_eq!(key_verdict(state, 2, &device), KeyVerdict::Revoked);
     }
 
     /// A restore locks out a lost device: the rotation names no key and the explicit revoke
@@ -660,7 +624,7 @@ mod tests {
         let mut f = facts(listed, &device, Some(2));
         f.received_at = Some(9_000);
         assert_eq!(judge(&f), LinkVerdict::Invalid(InvalidReason::Revoked));
-        assert_eq!(key_verdict(state, 2, &device, NOW), KeyVerdict::Revoked);
+        assert_eq!(key_verdict(state, 2, &device), KeyVerdict::Revoked);
     }
 
     #[test]
@@ -735,86 +699,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_bot_key_counts_within_its_scope() {
-        let (mut state, device, _) = log_with(None);
-        let d1: &mut KeyRecord = state.keys.get_mut("d1").expect("d1");
-        d1.scopes = vec![(
-            0,
-            BotScope {
-                can: vec!["write".into()],
-                expires: NOW + 1,
-            },
-        )];
-        let listed = SignerLog::Listed {
-            state: &state,
-            trusted: 0,
-        };
-        assert_eq!(judge(&facts(listed, &device, Some(0))), LinkVerdict::Valid);
-        let mut late = facts(listed, &device, Some(0));
-        late.now = NOW + 1;
-        assert_eq!(judge(&late), LinkVerdict::Invalid(InvalidReason::Expired));
-    }
-
-    /// A link is a write: a bot key whose scope at the anchor lacks `write` authors nothing,
-    /// anchored or not, whatever else its scope allows.
-    #[test]
-    fn a_bot_key_without_write_in_its_scope_authors_no_link() {
-        for can in [vec!["read"], vec!["join"], vec!["read", "join"], vec![]] {
-            let (mut state, device, _) = log_with(None);
-            state.keys.get_mut("d1").expect("d1").scopes = vec![(
-                0,
-                BotScope {
-                    can: can.iter().map(|a| a.to_string()).collect(),
-                    expires: NOW + 1,
-                },
-            )];
-            let listed = SignerLog::Listed {
-                state: &state,
-                trusted: 0,
-            };
-            for anchor in [Some(0), None] {
-                assert_eq!(
-                    judge(&facts(listed, &device, anchor)),
-                    LinkVerdict::Invalid(InvalidReason::NotInScope),
-                    "can {can:?}, anchor {anchor:?}"
-                );
-            }
-        }
-    }
-
-    /// The scope in force at the anchor decides: a `scope` that adds `write` later makes a link
-    /// anchored after it count, and one anchored before it still does not.
-    #[test]
-    fn the_scope_at_the_anchor_decides_whether_a_bot_may_write() {
-        let (mut state, device, _) = log_with(None);
-        state.keys.get_mut("d1").expect("d1").scopes = vec![
-            (
-                0,
-                BotScope {
-                    can: vec!["read".into()],
-                    expires: NOW + 1,
-                },
-            ),
-            (
-                1,
-                BotScope {
-                    can: vec!["read".into(), "write".into()],
-                    expires: NOW + 1,
-                },
-            ),
-        ];
-        let listed = SignerLog::Listed {
-            state: &state,
-            trusted: 1,
-        };
-        assert_eq!(
-            judge(&facts(listed, &device, Some(0))),
-            LinkVerdict::Invalid(InvalidReason::NotInScope)
-        );
-        assert_eq!(judge(&facts(listed, &device, Some(1))), LinkVerdict::Valid);
-    }
-
     /// A key that a log listed after it signed (a guest key claimed as `d1`): judged as
     /// anchored at the seq that added it.
     #[test]
@@ -847,8 +731,7 @@ mod tests {
             LinkVerdict::Invalid(InvalidReason::MasterKey),
             LinkVerdict::Invalid(InvalidReason::NotYetValid),
             LinkVerdict::Invalid(InvalidReason::Revoked),
-            LinkVerdict::Invalid(InvalidReason::Expired),
-            LinkVerdict::Invalid(InvalidReason::NotInScope),
+            LinkVerdict::Invalid(InvalidReason::Unlinked),
         ];
         for v in all {
             assert_eq!(LinkVerdict::from_stored(&v.stored()), Some(v.clone()));
@@ -887,15 +770,12 @@ mod tests {
     #[test]
     fn key_verdicts_read_the_log_up_to_its_trusted_seq() {
         let (state, device, _) = log_with(Some(1));
-        assert_eq!(key_verdict(&state, 0, &device, NOW), KeyVerdict::Valid);
-        assert_eq!(key_verdict(&state, 1, &device, NOW), KeyVerdict::Revoked);
+        assert_eq!(key_verdict(&state, 0, &device), KeyVerdict::Valid);
+        assert_eq!(key_verdict(&state, 1, &device), KeyVerdict::Revoked);
         let (mut state, device, _) = log_with(None);
         state.keys.get_mut("d1").expect("d1").unlinked = Some(1);
-        assert_eq!(key_verdict(&state, 0, &device, NOW), KeyVerdict::Valid);
-        assert_eq!(key_verdict(&state, 1, &device, NOW), KeyVerdict::Unlinked);
-        assert_eq!(
-            key_verdict(&state, 1, "z6MkUnknown", NOW),
-            KeyVerdict::NotInLog
-        );
+        assert_eq!(key_verdict(&state, 0, &device), KeyVerdict::Valid);
+        assert_eq!(key_verdict(&state, 1, &device), KeyVerdict::Unlinked);
+        assert_eq!(key_verdict(&state, 1, "z6MkUnknown"), KeyVerdict::NotInLog);
     }
 }

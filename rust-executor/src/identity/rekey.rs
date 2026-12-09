@@ -300,6 +300,7 @@ mod tests {
                 true,
             )?;
             db.add_join(&JoinRow {
+                agent: None,
                 offer_id: "rekey-offer".into(),
                 scid: "rekey-scid".into(),
                 claimed_at: 1,

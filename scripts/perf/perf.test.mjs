@@ -128,11 +128,31 @@ describe("thresholds.json", () => {
     assert.deepEqual(limitsFor({ job: "k", metric: "x" }, rules), { factor: 1.5, min_delta: 0 });
   });
 
+  test("a rule with params matches only the series with those param values", () => {
+    const f = path.join(tmp(), "t.json");
+    fs.writeFileSync(f, JSON.stringify({ rules: [{ metric: "a", min_delta: 1 }, { metric: "a", params: { n: 3 }, min_delta: 50 }] }));
+    const rules = loadThresholds(f);
+    assert.equal(limitsFor({ job: "j", metric: "a", params: { n: 3, v: "x" } }, rules).min_delta, 50);
+    assert.equal(limitsFor({ job: "j", metric: "a", params: { n: 8 } }, rules).min_delta, 1);
+    assert.equal(limitsFor({ job: "j", metric: "a", params: { n: "3" } }, rules).min_delta, 1);
+    assert.equal(limitsFor({ job: "j", metric: "a" }, rules).min_delta, 1);
+  });
+
   test("the committed file loads, and its llm rules name metrics llm-e2e-results writes", () => {
     const rules = loadThresholds();
     assert.equal(limitsFor({ job: "llm-e2e", metric: "llm.rust.latency_ms.p90" }, rules).min_delta, 1000);
     assert.equal(limitsFor({ job: "llm-e2e", metric: "llm.js_model.failures" }, rules).factor, 2);
     assert.equal(limitsFor({ job: "integration-tests-sfu", metric: "sfu.suite.duration_ms" }, rules).ceiling, 1800000);
+  });
+
+  test("an LLM maximum, the slowest single call, needs 3 times its median; the other latencies 1.5 times", () => {
+    const rules = loadThresholds();
+    for (const suite of ["rust", "js_model"]) {
+      const limits = (stat) => limitsFor({ job: "llm-e2e", metric: `llm.${suite}.latency_ms.${stat}` }, rules);
+      assert.deepEqual(limits("max"), { factor: 3, min_delta: 1000 });
+      assert.deepEqual(limits("median"), { factor: 1.5, min_delta: 1000 });
+      assert.deepEqual(limits("p90"), { factor: 1.5, min_delta: 1000 });
+    }
   });
 
   test("the agent-scale rules: later rules win, a growth is a ratio, a leak has a ceiling of 0", () => {
@@ -150,6 +170,25 @@ describe("thresholds.json", () => {
     assert.deepEqual(limits("agent_scale.rss_peak_mib.growth_10_100"), { factor: 1.5, min_delta: 1 });
     // Another job's metrics are not touched.
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
+  });
+
+  test("the SFU's CPU per thousand datagrams needs 50 ms more at 3 participants, 3 ms more at 8 and 16", () => {
+    const rules = loadThresholds();
+    const limits = (metric, participants) =>
+      limitsFor({ job: "integration-tests-sfu-capacity", metric, params: { participants, video: "320x240" } }, rules);
+    assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram", 3), { factor: 1.2, min_delta: 50 });
+    assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram", 8), { factor: 1.2, min_delta: 3 });
+    assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram", 16), { factor: 1.2, min_delta: 3 });
+    assert.deepEqual(limits("sfu_capacity.cpu_percent", 3), { factor: 1.2, min_delta: 3 });
+  });
+
+  test("a large-room time needs 2 times its median and 10 s more; the large room's memory keeps 1.3", () => {
+    const rules = loadThresholds();
+    const limits = (metric) => limitsFor({ job: "link-scale", metric }, rules);
+    assert.deepEqual(limits("link_scale.large.join.all_links_ms"), { factor: 2, min_delta: 10000 });
+    assert.deepEqual(limits("link_scale.large.publish.accepted_ms"), { factor: 2, min_delta: 10000 });
+    assert.deepEqual(limits("link_scale.large.peak_rss_mib"), { factor: 1.3, min_delta: 200 });
+    assert.deepEqual(limits("link_scale.join.all_links_ms"), { factor: 1.5, min_delta: 2000 });
   });
 });
 

@@ -49,6 +49,8 @@ const receipt: RecordReceipt = {
     version: 1,
     envelope: "QmEnvelope",
     seq: 1,
+    kelHash: "QmKelHash",
+    time: 1_700_000_000,
     store: "did:key:zStore",
     sig: "zReceipt",
 };
@@ -56,7 +58,7 @@ const receipt: RecordReceipt = {
 // Events are opaque: odd keys, nesting and numbers must cross untouched.
 const events: JsonObject[] = [
     { v: 1, op: "incept", seq: 0, keys: [{ id: "d1", sign: "z6Mk1", enc: "z6LS1" }], "x-extra": { deep: [1, null, true] } },
-    { v: 1, op: "add", seq: 1, prev: "zHash0", add: { id: "d2", kind: "bot", can: ["read"], expires: 9 } },
+    { v: 1, op: "add", seq: 1, prev: "zHash0", add: { id: "d2", kind: "bot" } },
 ];
 
 const request: SignedRequest = {
@@ -113,7 +115,6 @@ function testLanguage() {
                 head,
                 note: null,
                 vouched: false,
-                pauses: [],
             };
             return page;
         },
@@ -273,11 +274,11 @@ test("identity: inbox, record and request-box calls pass their arguments through
         identityPutRecord, identityPostRequest, identityListRequests, identityDeleteRequest } = lang;
     const pre: InboxAddress = { pre: "zPre" };
     const joined: InboxAddress = { scid: "zScid", keyId: "d2" };
-    const write: InboxWrite = { sealed: "AAAA", bind: { scid: "zScid", offerId: "zOffer", sign: "z6MkDev", r: "zR" } };
+    const write: InboxWrite = { sealed: "AAAA", bind: { scid: "zScid", offerId: "zOffer", sign: "z6MkDev" } };
     assert.deepEqual(await identityInboxPut!(pre, write, request), { id: "zMsg", expires: 1_700_000_300 });
     assert.equal(calls.at(-1)![1][1], write);
     const auth: PreInboxAuth = {
-        address: "zPre", sign: "z6MkDev", r: "zR", store: "did:key:z6MkStore", method: "GET", path: "/v1/inbox/pre/zPre",
+        address: "zPre", sign: "z6MkDev", store: "did:key:z6MkStore", method: "GET", path: "/v1/inbox/pre/zPre",
         nonce: "zNonce", expires: 1_700_000_060, sig: "zSig",
     };
     assert.deepEqual(await identityInboxList!(pre, auth, 8, 41), [message]);
@@ -285,7 +286,7 @@ test("identity: inbox, record and request-box calls pass their arguments through
     await identityInboxAck!(joined, "zMsg", request);
     assert.deepEqual(calls.at(-1), ["inboxAck", [joined, "zMsg", request]]);
     assert.equal(await identityGetRecord!("did:scid:zScid", request), null);
-    const record: SealedRecord = { version: 2, wrapped: { d1: "AAAA", recovery: "BBBB" }, recoveryKey: "z6LSRec", recoveryAttestation: { keyId: "m0", sig: "zAtt" }, nonce: "zN", ciphertext: "CCCC", signer: "d1", sig: "zSig" };
+    const record: SealedRecord = { version: 2, wrapped: { d1: "AAAA", recovery: "BBBB" }, keyHash: "QmKey", recoveryKey: "z6LSRec", recoveryAttestation: { keyId: "m0", n: 2, sig: "zAtt" }, nonce: "zN", ciphertext: "CCCC", signer: "d1", sig: "zSig" };
     assert.deepEqual(await identityPutRecord!("did:scid:zScid", record, request), { version: 2, receipt: { ...receipt, version: 2 } });
     assert.equal(calls.at(-1)![1][1], record);
     const post: PostedRequest = { body: { kind: "confirm-revoke", keyIds: ["d2"], rotate: false }, expires: 5 };

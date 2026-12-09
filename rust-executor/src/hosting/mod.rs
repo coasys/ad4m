@@ -5,7 +5,7 @@
 //! |---|---|
 //! | `export.rs` | `ExportFile`, `export_owned` and `import_into`: links move with their proofs as stored |
 //! | `index_client.rs` | The hosting index's HTTP client (AR-07): sign-in with the main device key, the listing, `IndexConfig`, `LocalListing`; touches no globals |
-//! | `live.rs` | `LiveEnv`: the real wallet, users table, person store and identity service |
+//! | `live.rs` | `LiveEnv`: the real wallet, users table and identity service |
 //! | `policy.rs` | `HostPolicy` (sign-up setting, cap, label, pinned fields) in the `settings` row `host_policy`; `seed_from_config` |
 //! | `tenants.rs` | `TenantRecord`, its states, the gate and `join`, activation, expiry and the revocation sweep, `leave`, `remove_tenant`, `admit_claimed_guest`, `admit_call` (the Held rule), invites |
 //! | `meter.rs` | `host.usage` (AR-05 4.6): spaces, private perspectives, storage (re-measured every 15 minutes), AI runs counted per tenant per day, spend |
@@ -150,7 +150,7 @@ pub struct ClaimFacts {
 /// What the person's key log says of a tenant's device key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyStanding {
-    /// Valid at the log's head, no bot mark.
+    /// Valid at the log's head, no bot flag.
     Valid,
     /// Not valid: revoked, never listed, or a bot key.
     Gone,
@@ -255,7 +255,7 @@ pub trait HostEnv: Send + Sync {
     /// it does not answer.
     async fn log_facts(&self, did_scid: &str) -> Result<LogFacts, HostRefusal>;
     /// Makes the tenant's device key (wallet key, saved) and, for a first join, its legacy
-    /// `users` row and its person (data key). Answers `(key name, did:key)`.
+    /// `users` row. Answers `(key name, did:key)`.
     async fn make_device(
         &self,
         tenant_id: &str,
@@ -269,8 +269,8 @@ pub trait HostEnv: Send + Sync {
     fn bind_device(&self, device_did: &str, did_scid: &str, now: u64) -> Result<(), String>;
     /// Ends the tenant's sessions and its binding, then destroys its wallet key (saved).
     fn end_device(&self, device_did: &str, key_name: &str) -> Result<(), String>;
-    /// Removes the key (`(did, key name)`, when it was made) and the person of a first join
-    /// that did not complete, and the `users` row, with nothing else of the tenant's.
+    /// Removes the key (`(did, key name)`, when it was made) of a first join that did not
+    /// complete, its data, and the `users` row, with nothing else of the tenant's.
     async fn undo_first_join(
         &self,
         tenant_id: &str,
@@ -279,7 +279,8 @@ pub trait HostEnv: Send + Sync {
     /// The wallet key (`(key name, did:key)`) of the guest's managed user `username`, which a
     /// claimed guest keeps as its device key.
     fn guest_device(&self, username: &str) -> Result<(String, String), String>;
-    /// The tenant's data, kept or deleted (the person's leave of AR-06).
+    /// The tenant's data, kept or deleted: a deleted tenant loses the perspectives it solely
+    /// owns and its name on the ones it shares.
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String>;
     fn emit(&self, event: HostEvent);
 }
@@ -292,22 +293,4 @@ pub struct LeaveResult {
     pub kept: bool,
     pub removed_perspectives: u32,
     pub left_shared_perspectives: u32,
-    /// Delete only: when the tenant's data key was destroyed.
-    #[ts(type = "string | null")]
-    pub key_destroyed_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Delete only: equal to `key_destroyed_at`, as the closed beta keeps no backups.
-    #[ts(type = "string | null")]
-    pub shredded_everywhere_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-impl From<crate::at_rest::persons::PersonLeave> for LeaveResult {
-    fn from(leave: crate::at_rest::persons::PersonLeave) -> Self {
-        LeaveResult {
-            kept: leave.kept,
-            removed_perspectives: leave.removed_perspectives,
-            left_shared_perspectives: leave.left_shared_perspectives,
-            key_destroyed_at: leave.key_destroyed_at,
-            shredded_everywhere_at: leave.shredded_everywhere_at,
-        }
-    }
 }

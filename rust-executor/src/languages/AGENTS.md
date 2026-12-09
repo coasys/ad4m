@@ -10,7 +10,7 @@ Language in its own Deno isolate on its own OS thread. Split plan: spec item 9.
 |---|---|
 | `mod.rs` (2.9k, no tests) | `LanguageController` global (`LanguageController::global_instance()`; lazily self-initialises). Load/unload runtimes, `call_language` (the one script-call entry, `execute_on_language[_with_context]` for the ordered default), install from address / bundle, system languages, settings, `language_by_ref` (306 lines), expression get/create/interact, **and** neighbourhood create/get + Holochain DNA templating (both moving out) |
 | `language_runtime.rs` | One runtime = thread + `JsCore::new_for_language` + request channel; the request loop (ordered calls and reads, all on one task); each call's `AgentContext` registered for its script's agent token |
-| `language_runtime_handle.rs` | Cloneable handle: send JS source string, await result |
+| `language_runtime_handle.rs` | Cloneable handle: send JS source string, await result. `spawn_host_task`: the executor work a language's diff or sync-state emit starts runs on the executor's runtime, one at a time in emit order (an ingest that waits on a key-log fetch must not be overtaken: a removal must follow its add); the queue has no bound and outlives the language's thread until it is empty, so a reload or removal drops no queued diff; a reloaded language's new queue starts after the old one is empty (`HOST_QUEUES`) |
 | `call_deadline_tests.rs` | Calls into one runtime through a real handle: the call deadline, send order, the agent a call signs as; `#[ignore]` benchmarks |
 | `language.rs` | `Language` struct: executor-side view (name, address, adapters present) |
 | `conductor_languages.rs` | `load_link_and_installed_languages`: the system-language steps whose constructors wait for the Holochain conductor (known link languages, installed languages). Run in the background after generate/unlock by `agent::conductor_startup` |
@@ -39,7 +39,7 @@ reads (`identityLog`, `keyOwner`, `listOffers`, `offerState`, the
 tolerates (MeshManager numbers offers and drops overtaken ones). Ordered stays:
 `commit` and `sync` (diff order, the sync cursor), `current_revision` and
 `render` (the fallback sync reads them as a fence behind an in-flight commit:
-`share_links_missing_remotely` would otherwise commit its links again),
+`ensure_public_links_are_shared` would otherwise commit its links again),
 `setLocalAgents`,
 `setOnlineStatus`, `expressionCreate`, `expressionInteract`, Holochain signal
 delivery, identity writes (`append`, `putAgent`, `openOffer`, `claimOffer`),
@@ -146,6 +146,23 @@ a queued caller's deadline still fires and reports the error, but nothing
 runs until the loop yields. When every handle to the language is gone the
 channel closes and the runtime's thread ends; a call still in flight ends
 with the isolate.
+
+`get_expression` caches only what the **agent language** returns, in
+`agent_profile_cache.rs` (key: language address + DID, so a changed agent language
+never serves old entries): a profile 5 minutes, "no such profile" 60 seconds, never
+an error, at most 10 000 entries (the constants carry the reasons). A hit costs no
+language call at all (not even `isImmutableExpression`). The cache keeps the expression
+unverified (`fetch_expression`): `get_expression` checks the proof on every read, a hit
+too, because the verdict depends on the time (a device key can expire) and on the
+identity module. Every write the executor makes drops the author's entry:
+`expression_create` on the agent language (the signing DID and the content's `did`) and
+`AgentLanguageBackend::put_agent` (`forget_agent_profile`), so a local profile update
+reads back at once. Each drop raises the cache's generation, and a miss stores its
+answer only if the generation it read before the fetch still holds: a read in flight
+across a write never puts the old profile back. A profile
+changed on another executor shows after the TTL, as in the SDK's own 5-minute cache.
+Readers that need the live record (`agent_version`) call the language directly.
+Other languages are not cached here (only immutable expressions, in the database).
 
 Calls into a Language are built as JS source via `format!` and evaluated (≈20
 sites in `mod.rs`). A malformed template used to deadlock that language forever

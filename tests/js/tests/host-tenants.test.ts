@@ -231,7 +231,7 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
         const session = await tenantSession(a);
         const left = await session.host.leave(true);
         expect(left.kept).to.equal(true);
-        expect(left.keyDestroyedAt).to.be.null;
+        expect(left.removedPerspectives).to.equal(0);
 
         const tenants = await h.client.host.tenants();
         expect(tenants.find((t) => t.tenantId === tenantId)?.state).to.equal("detached");
@@ -254,12 +254,11 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
         expect((await session.perspective.all()).map((p) => p.uuid)).to.include(perspectiveUuid);
     });
 
-    it("leave(delete): the data key is destroyed, the record is deleted, a new join starts empty", async () => {
+    it("leave(delete): the perspectives are deleted, the record is deleted, a new join starts empty", async () => {
         const session = await tenantSession(a);
         const left = await session.host.leave(false);
         expect(left.kept).to.equal(false);
-        expect(left.keyDestroyedAt).to.not.be.null;
-        expect(left.shreddedEverywhereAt).to.not.be.null;
+        expect(left.removedPerspectives).to.be.at.least(1);
         expect(await h.client.host.tenants()).to.have.length(0);
 
         const invite = await h.client.host.createInvite(1, "after delete");

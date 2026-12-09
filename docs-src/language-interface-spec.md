@@ -190,7 +190,7 @@ independently exported. A Language exports whichever subset it supports:
 |---|---|---|
 | `perspective-commit` | Write diffs into the shared state | `perspectiveCommit(diff)` |
 | `perspective-query` | Answer reads without requiring a full local replica | `perspectiveQueryRun(request)`, `perspectiveQuerySupportedKinds()` |
-| `perspective-sync` | Bidirectional full-replica CRDT convergence | `perspectiveSyncSync()`, `perspectiveSyncRender()`, `perspectiveSyncCurrentRevision()` |
+| `perspective-sync` | Bidirectional full-replica CRDT convergence | `perspectiveSyncSync()`, `perspectiveSyncRender()`, `perspectiveSyncCurrentRevision()`; optional `perspectiveSyncMissing(links)` |
 
 And one peer-fabric interface the first and third usually pair with:
 
@@ -283,6 +283,13 @@ queries are first-class; Prolog is supported for back-compat.
 | `perspectiveSyncSync()` | — | `Promise<PerspectiveDiff>` |
 | `perspectiveSyncRender()` | — | `Promise<Perspective>` |
 | `perspectiveSyncCurrentRevision()` | — | `Promise<string \| null>` |
+| `perspectiveSyncMissing(links)` (optional) | `LinkExpression[]` | `Promise<LinkExpression[] \| null>` |
+
+`perspectiveSyncMissing` returns the links of `links` the shared state
+lacks, or null when the Language cannot say yet. The runtime's fallback
+sync asks it in batches of 500 links instead of comparing with
+`perspectiveSyncRender()`, and uses `render()` only for a Language
+without it.
 
 The runtime calls `perspectiveSyncSync` on a timer; the Language
 fetches new diffs from its underlying transport (Holochain or
@@ -439,13 +446,15 @@ path makes these calls.
 | `identityDeleteRequest(did, id, req)` | `string`, `string`, `SignedRequest` | `Promise<void>` | `DELETE /v1/requests/{scid}/{id}` |
 
 An `InboxAddress` is `{pre}` (a device's pre-join address, before it joins) or `{scid, keyId}`.
-A pre-join write carries `bind` `{scid, offerId, sign, r}`; a pre-join read authenticates with
-a `PreInboxAuth`, which names the store it is for (`store`, as a `SignedRequest` does) and
+A write may carry `ttl`, seconds the message lives (the store cuts a longer one to its limit).
+A pre-join write carries `bind` `{scid, offerId, sign}`, never the device string's `r`. The
+device string's `r` enters the pre-join address, the pre-join seal and the match code, and a
+device never sends it to a store or host; a pre-join read authenticates with a `PreInboxAuth` (no `r` either), which names the store it is for (`store`, as a `SignedRequest` does) and
 travels in the `X-Coasys-Inbox` header (base64url of its JCS), and a
 joined read with the device key's `SignedRequest`. The language opens nothing: messages and
 records are sealed (`docs-src/identity/did-scid-coasys-1.md`, section 17), and it passes
 `sealed`, `wrapped` and `ciphertext` through as they are. A record read and a record write
-carry the store's `RecordReceipt` (`{scid, version, envelope, seq, store, sig}`, section 17),
+carry the store's `RecordReceipt` (`{scid, version, envelope, seq, kelHash, time, store, sig}`, section 17),
 which the language passes through unchecked; the reader checks it.
 
 Every call goes to the language's own store. A did:scid `src` hint (a DID URL's `?src=`,
@@ -688,28 +697,31 @@ users at once.
 
 ### 7.4 Persistent key/value storage (core)
 
-Per-Language scoped key/value persistence. The runtime namespaces every
-key by `languageAddress()`, so two Language instances cannot read each
-other's values even if they pick the same key. Values are arbitrary
-strings — Languages serialize structured data themselves.
+Per-Language scoped key/value persistence. Each Language has its own
+store, so two Languages cannot read each other's values even if they
+pick the same key. Values are arbitrary well-formed strings — Languages
+serialize structured data themselves. A key, value or prefix with a
+lone surrogate (not well-formed UTF-16) throws.
 
 | Import | Parameters | Returns |
 |---|---|---|
 | `storageGet(key)` | `string` | `string \| null` |
 | `storagePut(key, value)` | `string, string` | `void` |
 | `storageDelete(key)` | `string` | `void` |
-| `storageListKeys(prefix?)` | `string?` | `string[]` (un-namespaced — the language address scope is stripped before return) |
+| `storageListKeys(prefix?)` | `string?` | `string[]`: every key that starts with `prefix` (all keys when absent), in key order |
 
 Storage operations are synchronous from the Language's perspective.
-The runtime is free to back them with any persistent store; Languages
-must not assume durability semantics beyond "writes are visible to
-subsequent reads from the same Language instance."
+A `storagePut` or `storageDelete` that returns is durable: the
+Language finds it after a restart of the runtime. One that fails
+throws; the runtime does not keep the write in memory instead. Reads
+go to the store per key, so a large store costs no isolate memory.
+`storageListKeys` returns the whole list in one array: a Language that
+may hold very many keys under one prefix splits them under narrower
+prefixes.
 
-This API is **core** — every compliant runtime provides it. A runtime
-that has no persistent backend may still implement the KV as
-in-memory-only; writes will be visible to subsequent reads within the
-same Language instance but won't survive restarts. Languages must not
-rely on cross-instance durability.
+This API is **core** — every compliant runtime provides it. The Deno
+executor keeps each Language's store in one SQLite file in the
+Language's storage directory (`host-contract.md`, "Storage KV").
 
 ### 7.5 Event emission (the language pushes events to the runtime)
 
@@ -745,13 +757,12 @@ don't.
 
 | Import | Parameters | Returns |
 |---|---|---|
-| `readStorageFile(path)` | `string` | `string` (UTF-8). Throws if the path is absent; error message contains `"NotFound"` or `"No such file"` so the KV layer can distinguish missing from broken. |
-| `writeStorageFile(path, content)` | `string, string` | `void`. Creates parent directories as needed. |
+| `readStorageFile(path)` | `string` | `string` (UTF-8). Throws if the path is absent; error message contains `"NotFound"` or `"No such file"` so a caller can distinguish missing from broken. |
+| `writeStorageFile(path, content)` | `string, string` | `void`. Replaces the file atomically (a reader never sees part of it) and throws if the write fails. Hosts may create parent directories; the Deno executor does not. |
 
 **When to use:** only when the core KV (§7.4) can't express what you
 need — for example a custom storage layout with one file per
-expression, large blobs where the KV's full-rewrite-on-put is wasteful,
-or shared paths outside the per-Language storage scope (test fixtures
+expression, or shared paths outside the per-Language storage scope (test fixtures
 storing Language bundles). **Default to the KV**; this extension is
 for the rest.
 
@@ -759,10 +770,8 @@ for the rest.
 install this extension, calling `readStorageFile` or `writeStorageFile`
 throws `"[ad4m:host] Storage File I/O extension is not installed …"` —
 the same pattern as Holochain imports on non-Holochain runtimes. The
-core KV is deliberately decoupled from this: it uses the same
-underlying runtime methods *when available* for its persistence, but
-falls back to in-memory-only when they aren't, so `storageGet` /
-`storagePut` keep working even without the extension.
+core KV does not depend on this extension: `storageGet` /
+`storagePut` work on a runtime without it.
 
 **Permissions.** The runtime's sandbox (e.g. Deno's filesystem
 permission allow-list) governs which paths a Language can actually
@@ -775,12 +784,19 @@ Small utility surface every runtime provides.
 
 | Import | Parameters | Returns | Description |
 |---|---|---|---|
-| `hash(data)` | `string` | `string` | Canonical AD4M content-address hash: SHA-256 → CIDv1 (DAG-Protobuf) → base58btc, prefixed with `"Qm"`. |
+| `hash(data)` | `string` | `string` | Canonical AD4M content-address hash: SHA-256 multihash in a CIDv1 with the raw codec (`0x55`), base32-lower multibase — a `bafk…` string. |
 
 `hash()` is the function every content-addressed Language uses to
 compute deterministic Expression addresses. Two runtimes MUST produce
 identical output for identical input or Expression URLs stop being
 portable across runtimes.
+
+Addresses computed before the CIDv1 switch use
+**`ad4m-legacy-hash-v0`**: `"Qm"` followed by the base58btc multibase of
+a CIDv1 with codec `0x00` over the same SHA-256 multihash (the string
+starts `Qmz`; it is not an IPFS CIDv0). Runtimes MUST keep verifying
+legacy addresses — existing languages and expressions carry them — but
+`hash()` and every newly computed address use the CIDv1 format.
 
 In the Deno reference implementation the underlying op is also
 exposed as `globalThis.UTILS.hash` for backwards compatibility with

@@ -5,9 +5,7 @@
 mod common;
 
 use ad4m_identity_core::document::{COASYS_CONTEXT, DID_CONTEXT, MULTIKEY, MULTIKEY_CONTEXT};
-use ad4m_identity_core::{
-    did_document, BotScope, DidDocument, DocumentError, DocumentMetadata, KeyLife,
-};
+use ad4m_identity_core::{did_document, DidDocument, DocumentError, DocumentMetadata, KeyLife};
 use common::*;
 use serde_json::{json, Value};
 
@@ -40,7 +38,7 @@ fn method<'a>(doc: &'a DidDocument, id: &str) -> &'a ad4m_identity_core::Verific
 fn revoked_log() -> Log {
     let mut log = Log::new();
     log.add(KeyLife::Standing);
-    log.add(bot(&["read", "write"], 1_750_000_000));
+    log.add(KeyLife::Bot);
     log.revoke(&["d2"]);
     log
 }
@@ -65,13 +63,10 @@ fn the_head_document_lists_live_keys_and_keeps_bots_out_of_assertions() {
     assert_eq!(method(&doc, "#d1").public_key_multibase, mk(&dev(1)));
     assert_eq!(method(&doc, "#d1-enc").public_key_multibase, enc("d1"));
     assert_eq!(
-        method(&doc, "#d3").bot,
-        Some(BotScope {
-            can: vec!["read".into(), "write".into()],
-            expires: 1_750_000_000
-        })
+        serde_json::to_value(method(&doc, "#d3")).unwrap()["coasys:bot"],
+        json!(true)
     );
-    assert_eq!(method(&doc, "#d1").bot, None);
+    assert!(method(&doc, "#d3").bot && !method(&doc, "#d1").bot);
     assert_eq!(
         meta,
         DocumentMetadata {
@@ -95,25 +90,6 @@ fn an_earlier_version_lists_the_keys_valid_then() {
     // Version 0 holds only the incepted key; the head equals the last version.
     assert_eq!(method_ids(&self::doc(&log, Some(0)).0), ["#d1", "#d1-enc"]);
     assert_eq!(self::doc(&log, Some(3)), self::doc(&log, None));
-}
-
-#[test]
-fn the_bot_scope_is_the_one_in_force_at_the_version() {
-    let mut log = revoked_log();
-    log.scope("d3", &["read"], 1_900_000_000); // seq 4
-    let before = doc(&log, Some(3)).0;
-    let after = doc(&log, Some(4)).0;
-    assert_eq!(
-        method(&before, "#d3").bot.as_ref().unwrap().expires,
-        1_750_000_000
-    );
-    let scope = method(&after, "#d3").bot.clone().unwrap();
-    assert_eq!(scope.can, ["read"]);
-    assert_eq!(scope.expires, 1_900_000_000);
-    assert_eq!(
-        serde_json::to_value(method(&after, "#d3")).unwrap()["coasys:bot"],
-        json!({"can": ["read"], "expires": 1_900_000_000u64})
-    );
 }
 
 #[test]
@@ -279,30 +255,12 @@ fn the_context_file_defines_every_extension_term_under_the_context_url() {
     assert_eq!(context["@protected"], json!(true));
     assert_eq!(context["coasys"], json!(format!("{COASYS_CONTEXT}#")));
 
-    // Every member a method carries beyond the DID Core and Multikey contexts is defined,
-    // and so is every member of its value.
-    let bot = BotScope {
-        can: vec!["read".into()],
-        expires: 1_900_000_000,
-    };
+    // Every member a method carries beyond the DID Core and Multikey contexts is defined.
     let term = &context["coasys:bot"];
     assert_eq!(term["@id"], json!("coasys:bot"));
-    let scoped = &term["@context"];
-    assert_eq!(scoped["@protected"], json!(true));
-    let members = serde_json::to_value(&bot).unwrap();
-    let members = members.as_object().unwrap();
-    assert_eq!(members.len(), 2);
-    for name in members.keys() {
-        assert_eq!(
-            scoped[name]["@id"],
-            json!(format!("coasys:{name}")),
-            "{name}"
-        );
-    }
-    assert_eq!(scoped["can"]["@container"], json!("@set"));
     assert_eq!(
-        scoped["expires"]["@type"],
-        json!("http://www.w3.org/2001/XMLSchema#integer")
+        term["@type"],
+        json!("http://www.w3.org/2001/XMLSchema#boolean")
     );
 }
 

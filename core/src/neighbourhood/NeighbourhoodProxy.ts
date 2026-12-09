@@ -82,9 +82,13 @@ export class NeighbourhoodProxy {
         return await this.#client.sendBroadcast(this.#pID, payload, loopback)
     }
 
-    /** Broadcast an unsigned signal to all agents in the neighbourhood; delivered as {@link sendBroadcast}. */
-    async sendBroadcastU(payload: PerspectiveUnsignedInput, loopback: boolean = false): Promise<boolean> {
-        return await this.#client.sendBroadcastU(this.#pID, payload, loopback)
+    /**
+     * Broadcast an unsigned signal to all agents in the neighbourhood; delivered as {@link sendBroadcast}.
+     * Aborting `options.signal` rejects the call; a send still waiting for the
+     * socket to the executor is then not sent.
+     */
+    async sendBroadcastU(payload: PerspectiveUnsignedInput, loopback: boolean = false, options?: { signal?: AbortSignal }): Promise<boolean> {
+        return await this.#client.sendBroadcastU(this.#pID, payload, loopback, options)
     }
 
     /** Register a handler for incoming telepresence signals. */
@@ -134,7 +138,6 @@ export class NeighbourhoodProxy {
             neighbourhoodUrl: options?.neighbourhoodUrl ?? "",
             topology: options?.topology ?? "auto",
             sfuConfig: options?.sfuConfig,
-            iceServers: options?.iceServers,
             deviceId,
             localSfuStatus: sfuStatus,
             sfuServesAllMembers: () => proxy.#client.sfuServesAllMembers(proxy.#pID),
