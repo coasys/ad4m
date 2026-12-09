@@ -1033,9 +1033,10 @@ pub(crate) fn commit_own(
 }
 
 /// Clears the obligation of `token`'s layer once `marked` met it ([`Marked::met`]): that layer
-/// and every layer below it go. This is the one place a mark clears the note. The layers below
-/// are met by the same mark (older receipts and intents of this device) or lost to its store
-/// (releases written before its intent). Layers above it stay to their operations. A mark that
+/// and the layers below it that the mark checked ([`Marked::checked`]) go. This is the one place
+/// a mark clears the note. Those layers are met by the same mark (older receipts and intents of
+/// this device) or lost to its store (releases written before its intent). Layers above it stay
+/// to their operations, and so does a layer written after the mark checked the note. A mark that
 /// met another layer, or none, leaves the note as it is.
 ///
 /// A receipt that carries a recovery key (a create's) also owes the record a recovery pair:
@@ -1052,17 +1053,25 @@ pub(crate) fn clear_own(
     if marked.met != Some(token) {
         return Ok(());
     }
+    if !marked.checked.iter().any(|layer| layer.token() == token) {
+        return Ok(());
+    }
     swap_layers(vault, scid, key_id, |layers| {
         let at = layers.iter().position(|layer| layer.token() == token)?;
-        let met = layers.split_off(at);
-        if !marked.recoverable {
-            layers.extend(met.into_iter().filter(|layer| {
-                matches!(
-                    layer,
+        let below = layers.split_off(at);
+        for layer in below {
+            // Only what the mark checked: a layer written since (a receipt a removal owes under
+            // an intent) was no part of it.
+            let checked = layer.token() == token || marked.checked.contains(&layer);
+            let owes_pair = !marked.recoverable
+                && matches!(
+                    &layer,
                     CustodyNote::MarkOwed { index, acquired: true, recovery: Some(_), .. }
                         if marked.kept == Some(*index)
-                )
-            }));
+                );
+            if !checked || owes_pair {
+                layers.push(layer);
+            }
         }
         Some(())
     })?;
@@ -1335,8 +1344,13 @@ pub(crate) struct Marked {
     /// The layer whose obligation this mark met (its token), for [`clear_own`]: the receipt
     /// whose index it wrote, or under [`Gate::Carry`] the top of the open intents it wrote
     /// over. Only for a `holdsMaster: true` with the index the vault keeps and the proof of it
-    /// ([`record::lacks_fact`]): after any other write the layer stays.
+    /// ([`record::lacks_fact`]; under [`Gate::Carry`] also the entry's own signed copy of it,
+    /// [`record::signed_copy`], which a caller that cannot get a fact signed never has): after
+    /// any other write the layer stays.
     pub met: Option<NoteToken>,
+    /// The layers of the custody note the mark was decided on and written under: [`clear_own`]
+    /// takes no other layer.
+    pub checked: Vec<CustodyNote>,
     /// The version written carries a recovery pair that counts: without one, a receipt that
     /// carries a recovery key stays ([`clear_own`]).
     pub recoverable: bool,
@@ -1517,7 +1531,11 @@ async fn hold_mark_gated<R: ExecutorRpc>(
                     denied,
                     // A `true` with no fact behind it meets nothing: the next refresh
                     // proves one.
-                    met: met.filter(|_| !written.unbacked),
+                    // A carry has no receipt: its `true` also needs this vault's signed copy.
+                    met: met.filter(|_| {
+                        !written.unbacked && (!matches!(gate, Gate::Carry(_)) || !written.unsigned)
+                    }),
+                    checked: note.as_ref().map(CustodyNote::layers).unwrap_or_default(),
                     recoverable: written.recoverable,
                 });
             }

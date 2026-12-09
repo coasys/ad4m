@@ -381,8 +381,10 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
 /// executor is asked to sign, when no higher `n` exists.
 ///
 /// "Keeps master *n*" is never signed here: the vault's proven fact goes in as it is, never
-/// over a newer fact that says otherwise. Answers `true` when the entry then lacks the fact
-/// that proves it ([`lacks_fact`]).
+/// over a newer fact that says otherwise. Answers whether the entry then lacks the fact that
+/// proves it ([`lacks_fact`]), and whether it lacks the signed copy for the kept index in this
+/// vault ([`signed_copy`]): the first is `false` for a caller that cannot get a fact signed, the
+/// second is not.
 ///
 /// [`ClientError::NotListed`] when `record` does not list the device.
 async fn sign_facts<R: ExecutorRpc>(
@@ -391,8 +393,9 @@ async fn sign_facts<R: ExecutorRpc>(
     chain: &KelChain,
     record: &mut PrivateRecord,
     changes: &[Change],
-) -> Result<bool, ClientError> {
+) -> Result<(bool, bool), ClientError> {
     let mut unbacked = false;
+    let mut unsigned = false;
     for change in changes {
         let Change::HolderFact { kept } = change else {
             continue;
@@ -438,10 +441,12 @@ async fn sign_facts<R: ExecutorRpc>(
                 // The vault keeps one fact: another app on it can have replaced this one's
                 // since the flow proved it.
                 unbacked |= lacks_fact(executor, vault, chain, &key_id, entry, index).await?;
+                unsigned |= signed_copy(chain, &key_id, entry)
+                    != Some((index, vault.vault_id(chain.id())?));
             }
         }
     }
-    Ok(unbacked)
+    Ok((unbacked, unsigned))
 }
 
 /// The master index and the vault that the device `key_id` itself signed it keeps: its own
@@ -885,6 +890,9 @@ pub(crate) struct Written {
     /// It claims a master kept ([`Change::HolderFact`]) with no fact that proves it
     /// ([`lacks_fact`]).
     pub unbacked: bool,
+    /// It claims a master kept with no signed copy of it in this vault ([`signed_copy`]), also
+    /// when the caller cannot get a fact signed.
+    pub unsigned: bool,
     /// It carries a recovery pair that counts, so the words open it.
     pub recoverable: bool,
 }
@@ -949,7 +957,8 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
             }
         }
         merge(&mut record, &chain, changes);
-        let unbacked = sign_facts(executor, vault, &chain, &mut record, changes).await?;
+        let (unbacked, unsigned) =
+            sign_facts(executor, vault, &chain, &mut record, changes).await?;
         // The marks may have risen since the read (another flow on this vault), and the stored
         // record may omit a fact: a write never seals a holder fact older than one seen.
         vault
@@ -1081,6 +1090,7 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
                 return Ok(Written {
                     version,
                     unbacked,
+                    unsigned,
                     recoverable,
                 });
             }

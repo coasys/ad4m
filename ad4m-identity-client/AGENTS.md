@@ -55,15 +55,19 @@ master key for the person.
   - receipt, `acquired: true`: set by `settle` only when the operation's own
     `store_master`/`promote_master` answered `Stored::Stored`. `AlreadyNewer`, and a promote
     another app made first (`rotate::promote` answers `(kept, false)`), remove the intent. Then
-    the mark; `clear_own` takes the receipt and the layers below it once the mark
-    met it (`Marked::met`), and a take acknowledges its message only after that.
+    the mark; `clear_own` takes the receipt and the layers below it that the mark checked
+    (`Marked::checked`) once the mark met it (`Marked::met`), and a take acknowledges its
+    message only after that. A layer written after the mark checked the note (a receipt a
+    removal owes, under the open intent) stays.
     A `create`'s receipt also carries the words' recovery key, attested by master #0
     (`recovery`). The `create` pushes its intent before its store and settles it right after,
     before it keeps or publishes the incept (`create::install`): a vault that cannot keep the
     note publishes nothing. After a store or promote that errored, a `create`, `rotate` or
     `restore` takes its intent out only where the vault does not keep its index (`abandon`): the
     error can follow a store that landed, and that intent is what a later refresh carries. A
-    take and a refresh's promote leave it. An intent proves no store and makes no mark. A vault that cannot read
+    take leaves it. A refresh's promote that answers `NotFound` takes its intent out (the vault
+    keeps no key at or past that index: `rotate::promote`); any other promote error leaves it.
+    An intent proves no store and makes no mark. A vault that cannot read
     the epoch gives the intent epoch 0, so its receipt takes out no release written over it.
     When the first record write, or a step before it, fails, or `resume` finished the publish,
     the repair or `complete_pending_mark` installs it with a master-signed write, so the words open the record it makes. The key is
@@ -144,7 +148,9 @@ master key for the person.
   lists this vault without the device's own fact for it gets no new version, so a pending
   `false` can still land; the intent stays. A carry whose proof the vault refuses writes
   nothing, never `false`. A mark clears a layer only through `clear_own` on `Marked::met`, which
-  is set only for a `true` that carries the proof of the kept index. So when the carry fails,
+  is set only for a `true` that carries the proof of the kept index. A carry also needs the
+  entry's own signed copy for that index in this vault (`record::signed_copy`): a holder that
+  cannot get a fact signed carries the `true` and keeps the intent. So when the carry fails,
   lands unbacked, or the `false` lands under it, the intent is still there for
   the next decision. A refused repair (`CustodyNoteMoved`) decides again in the same call. A
   `false` signed before the repair's proof has the same fact counter as the proof, so the

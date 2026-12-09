@@ -8360,9 +8360,22 @@ async fn a_carry_whose_fact_another_app_replaces_keeps_the_intent() {
 
     let racing = FaultVault::new(vault.clone());
     *racing.fact_after_keep.lock().unwrap() = Some(theirs);
-    refresh_master(&a, &racing, &did, &SystemClock, &OsRandom)
+    let refreshed = refresh_master(&a, &racing, &did, &SystemClock, &OsRandom)
         .await
         .unwrap();
+    let Refreshed::Repaired {
+        record: Ok(version),
+        ..
+    } = refreshed
+    else {
+        panic!("the carry wrote: {refreshed:?}");
+    };
+    let opened = record::read(&a, vault.as_ref(), &did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.version, version);
+    assert_eq!(opened.record.devices["d1"].master_index, Some(1));
     assert_ne!(proven_index(&a, vault.as_ref(), &did, "d1").await, Some(1));
     let note = note_of(vault.as_ref(), &scid, "d1");
     assert!(
@@ -8399,9 +8412,21 @@ async fn a_carry_whose_proof_is_refused_does_not_unlist_the_holder() {
     moving
         .move_before_keep
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    let puts = a.fake().record_puts.get();
     refresh_master(&a, &moving, &did, &SystemClock, &OsRandom)
         .await
         .unwrap();
+    assert!(
+        !moving
+            .move_before_keep
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the refused proof was met"
+    );
+    assert_eq!(
+        a.fake().record_puts.get(),
+        puts + 1,
+        "one write, never an unlisting one in between"
+    );
     assert_eq!(
         custody_claim(&a, &*shared, &did, "d1").await,
         (
@@ -8412,6 +8437,81 @@ async fn a_carry_whose_proof_is_refused_does_not_unlist_the_holder() {
     );
     assert_eq!(proven_index(&a, &*shared, &did, "d1").await, Some(1));
     assert_eq!(note_of(&*shared, &scid, "d1"), None);
+}
+
+/// A receipt that another app's removal owes this device lands under the carry's open intent
+/// after the carry's write, before its clear. The clear takes the intent and what the mark
+/// checked, not the receipt that came after the write.
+#[tokio::test]
+async fn a_carry_clear_leaves_a_receipt_written_after_its_mark() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let shared = Arc::new(MemoryVault::new());
+    let did = create(&a, &shared, 235).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    cut_off_promote(&a, &shared, &did, 235).await;
+    let intent = note_of(&*shared, &scid, "d1").expect("the open intent");
+    let CustodyNote::MarkOwed { index, epoch, .. } = intent else {
+        panic!("an intent: {intent:?}");
+    };
+    let late = CustodyNote::MarkOwed {
+        index,
+        epoch,
+        token: CustodyNote::owed(index, epoch, &OsRandom).token(),
+        acquired: true,
+        recovery: None,
+        restores: None,
+    };
+    let faulty = FaultVault::new(shared.clone());
+    let (below, key, at) = (late.clone(), "d1".to_string(), scid.clone());
+    let floor = shared.record_seen(&scid).unwrap().version;
+    let run: VaultHook = Box::new(move |vault| {
+        let now = vault.custody_note(&at, &key).unwrap();
+        let mut layers = now.as_ref().unwrap().layers();
+        layers.push(below);
+        let stacked = CustodyNote::stacked(layers);
+        assert!(vault
+            .swap_custody_note(&at, &key, now.as_ref(), stacked.as_ref())
+            .unwrap());
+    });
+    *faulty.after_record_mark.lock().unwrap() = Some((floor, run));
+    refresh_master(&a, &faulty, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(
+        note_of(&*shared, &scid, "d1"),
+        Some(late),
+        "only the intent the mark checked is cleared"
+    );
+}
+
+/// A holder that writes the record but cannot sign holder facts carries a listed `true` past
+/// an open intent with no proof for the kept index. The write meets nothing: the intent stays.
+#[tokio::test]
+async fn a_carry_with_no_signed_fact_keeps_the_intent() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let shared = Arc::new(MemoryVault::new());
+    let did = create(&a, &shared, 236).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    cut_off_promote(&a, &shared, &did, 236).await;
+    a.fake().not_custody.set(true);
+    refresh_master(&a, &*shared, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_ne!(proven_index(&a, &*shared, &did, "d1").await, Some(1));
+    let note = note_of(&*shared, &scid, "d1");
+    assert!(
+        matches!(
+            note,
+            Some(CustodyNote::MarkOwed {
+                index: 1,
+                acquired: false,
+                ..
+            })
+        ),
+        "the intent stays: {note:?}"
+    );
 }
 
 /// A rotation's own promote lands and answers an error, and its record write fails, while a
@@ -8509,9 +8609,22 @@ async fn a_carried_intent_with_a_recovery_key_goes_with_its_proven_write() {
         .swap_custody_note(&scid, "d1", Some(&receipt), Some(&intent))
         .unwrap());
 
+    let before = record::read(&a, &vault, &did)
+        .await
+        .unwrap()
+        .unwrap()
+        .version;
     refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
         .await
         .unwrap();
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert!(opened.version > before, "the carry wrote a newer version");
+    assert_eq!(
+        proven_index(&a, &vault, &did, "d1").await,
+        Some(0),
+        "with the creator's verified holder proof"
+    );
+    assert_eq!((opened.recovery, opened.recovery_key), (None, None));
     assert_eq!(note_of(&vault, &scid, "d1"), None);
     let puts = a.fake().record_puts.get();
     refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
@@ -15228,10 +15341,16 @@ struct FaultVault {
     /// Right before the next receipt is written, another app's removal on the same device
     /// reserves and puts its release on the device's note and the vault's.
     release_before_receipt: std::sync::atomic::AtomicBool,
+    /// Runs once, right after a record version above the given one is marked seen: another
+    /// app's write on the same device, between a mark's record write and its final epoch check.
+    after_record_mark: std::sync::Mutex<Option<(u64, VaultHook)>>,
     /// That removal also forgets the key and takes the vault's release out: it succeeds.
     forget_before_receipt: std::sync::atomic::AtomicBool,
     intents: std::sync::Mutex<Vec<CustodyNote>>,
 }
+
+/// What another app on the same device does to the vault at a chosen moment.
+type VaultHook = Box<dyn FnOnce(&MemoryVault) + Send>;
 
 impl FaultVault {
     fn new(inner: Arc<MemoryVault>) -> Self {
@@ -15250,6 +15369,7 @@ impl FaultVault {
             fact_after_keep: std::sync::Mutex::new(None),
             move_before_keep: false.into(),
             release_before_receipt: false.into(),
+            after_record_mark: std::sync::Mutex::new(None),
             forget_before_receipt: false.into(),
             intents: std::sync::Mutex::new(Vec::new()),
         }
@@ -15463,7 +15583,17 @@ impl Vault for FaultVault {
         scid: &str,
         seen: &record_core::Seen,
     ) -> Result<(), ad4m_identity_client::VaultError> {
-        self.inner.mark_record_seen(scid, seen)
+        self.inner.mark_record_seen(scid, seen)?;
+        let mut hook = self.after_record_mark.lock().unwrap();
+        if hook
+            .as_ref()
+            .is_some_and(|(floor, _)| seen.version > *floor)
+        {
+            if let Some((_, run)) = hook.take() {
+                run(&self.inner);
+            }
+        }
+        Ok(())
     }
     fn record_seen_reset(&self, scid: &str) -> Result<(), ad4m_identity_client::VaultError> {
         self.inner.record_seen_reset(scid)
