@@ -1144,6 +1144,26 @@ jobs:
               cargo test --release -p identity-store
           no_output_timeout: 30m
       - run:
+          # The custody crates (ad4m-identity-steps, ad4m-custody, ad4m-phone-custody): one run per
+          # crate, so each builds with its own feature set. Their tests/boundary.rs read
+          # `cargo tree --offline --locked`, which the restored build has already fetched. The
+          # Secret Service tests of ad4m-custody skip themselves without CUSTODY_SECRET_SERVICE=1
+          # and a D-Bus session with a keyring, which this runner does not provide.
+          # ad4m-custody links ad4m-client, so it takes `ad4m-client/vendored` as the identity
+          # client run above does: there is no system OpenSSL here.
+          name: custody crates tests
+          when: always
+          command: |
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m-identity-steps
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m-custody --features ad4m-client/vendored
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m-phone-custody
+            bash .circleci/scripts/with-release-root.sh \
+              cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored
+          no_output_timeout: 30m
+      - run:
           # ad4m-hash-chain and the web executor on wasm32 under Node. hash-chain: the shared vectors, the RFC 8785 data, the
           # text checks and the wasm-bindgen exports. The test runner must be the locked
           # wasm-bindgen version; it is installed once into the (persistent) target dir.

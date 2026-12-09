@@ -1,8 +1,8 @@
 # ad4m-identity-client — agent guide
 
 The master-key side of `did:scid:coasys:1` for apps.
-The executor holds device keys only; an app (the desktop custody service, later the phone and
-the auth domain) holds the words and master keys through this crate, builds the events, and
+The executor holds device keys only; an app (the desktop custody service `ad4m-custody`, the phone's
+`ad4m-phone-custody`, later the auth domain) holds the words and master keys through this crate, builds the events, and
 lets its executor co-sign and publish them. No custody key: no service keeps a copy of a
 master key for the person.
 
@@ -182,7 +182,7 @@ master key for the person.
   that version plus one: a sweep that checked before the key was back meets the newer version,
   checks again and writes nothing, or lands first and the mark replaces it. A shortcut that acks
   or clears on a read alone lets a pending `false` land over a key acquired again.
-  A vault outside this crate (WE desktop, phone) must implement both methods with a
+  A vault outside this crate (`ad4m-custody`'s `DesktopVault`, `ad4m-phone-custody`) must implement both methods with a
   compare-and-swap on the whole note (all nested layers) and persist it as opaque serde JSON.
 - **One unlock per flow** (`Vault::unlock`): linking signs the offer, the list requests, the
   `add` and the ticket push (`LinkFlow::scan`) under one unlock. A callback
