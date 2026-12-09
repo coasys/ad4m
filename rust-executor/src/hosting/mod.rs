@@ -9,6 +9,7 @@
 //! | `tenants.rs` | `TenantRecord`, its states, the gate and `join`, activation, expiry and the revocation sweep, `leave`, `remove_tenant`, `admit_claimed_guest`, `admit_call` (the Held rule), invites |
 //! | `meter.rs` | `host.usage` (AR-05 4.6): spaces, private perspectives, storage (re-measured every 15 minutes), AI runs counted per tenant per day, spend |
 //! | `transfer.rs` | The chunked carriage of an export and of an import: gzip, 1 MiB chunks, one at a time per person, 4 exports an hour, 15 minutes to expiry |
+//! | `types.rs` | `HostRefusal`, the event payloads and the policy types: the part the web executor's stub includes by path |
 //!
 //! Every effect outside the tenants table goes through [`HostEnv`], so the gate and the
 //! states run in unit tests without a wallet, a keyring or a store.
@@ -19,115 +20,13 @@ pub mod meter;
 pub mod policy;
 pub mod tenants;
 pub mod transfer;
+mod types;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::api::ws_handler::WsRpcError;
-
-/// Why a call on the host was refused (AR-05 4.13.3). The `code` is the first word of the
-/// message, as the other refusals of the executor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HostRefusal {
-    NotAHost,
-    SignupsClosed,
-    InviteInvalid,
-    EmailCheckRequired,
-    AlreadyATenant,
-    HostFull,
-    UnknownIdentity,
-    OfferInvalid,
-    RateLimited { retry_after_secs: u64 },
-    StoreUnreachable,
-    PinnedByConfig,
-    NotAdmitted,
-    NotATenant,
-    Internal(String),
-}
-
-impl HostRefusal {
-    pub fn internal(text: impl Into<String>) -> Self {
-        HostRefusal::Internal(text.into())
-    }
-
-    /// The fixed code of the refusal.
-    pub fn code(&self) -> &'static str {
-        match self {
-            HostRefusal::NotAHost => "not-a-host",
-            HostRefusal::SignupsClosed => "signups-closed",
-            HostRefusal::InviteInvalid => "invite-invalid",
-            HostRefusal::EmailCheckRequired => "email-check-required",
-            HostRefusal::AlreadyATenant => "already-a-tenant",
-            HostRefusal::HostFull => "host-full",
-            HostRefusal::UnknownIdentity => "unknown-identity",
-            HostRefusal::OfferInvalid => "offer-invalid",
-            HostRefusal::RateLimited { .. } => "rate-limited",
-            HostRefusal::StoreUnreachable => "store-unreachable",
-            HostRefusal::PinnedByConfig => "pinned-by-config",
-            HostRefusal::NotAdmitted => "not-admitted",
-            HostRefusal::NotATenant => "not-a-tenant",
-            HostRefusal::Internal(_) => "internal",
-        }
-    }
-
-    /// The HTTP-equivalent status.
-    pub fn status(&self) -> u16 {
-        match self {
-            HostRefusal::NotAHost | HostRefusal::UnknownIdentity => 404,
-            HostRefusal::SignupsClosed
-            | HostRefusal::InviteInvalid
-            | HostRefusal::EmailCheckRequired
-            | HostRefusal::NotAdmitted
-            | HostRefusal::NotATenant => 403,
-            HostRefusal::AlreadyATenant | HostRefusal::PinnedByConfig => 409,
-            HostRefusal::HostFull | HostRefusal::StoreUnreachable => 503,
-            HostRefusal::OfferInvalid => 400,
-            HostRefusal::RateLimited { .. } => 429,
-            HostRefusal::Internal(_) => 500,
-        }
-    }
-}
-
-impl std::fmt::Display for HostRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = match self {
-            HostRefusal::NotAHost => "multi-user mode is off",
-            HostRefusal::SignupsClosed => "the host's sign-up setting is No one",
-            HostRefusal::InviteInvalid => "no invite, or it is used, revoked, expired or unknown",
-            HostRefusal::EmailCheckRequired => "no vouching note sits beside the identity's log",
-            HostRefusal::AlreadyATenant => "a live record exists for this identity",
-            HostRefusal::HostFull => "the host has reached its tenant cap",
-            HostRefusal::UnknownIdentity => "the store has no key log for this identity",
-            HostRefusal::OfferInvalid => {
-                "the offer link fails to parse, is expired, or names another identity"
-            }
-            HostRefusal::RateLimited { .. } => "too many requests",
-            HostRefusal::StoreUnreachable => "the shared store or the key index does not answer",
-            HostRefusal::PinnedByConfig => "the config file fixes this field",
-            HostRefusal::NotAdmitted => "this tenant is held: only reads, exports, usage and leave",
-            HostRefusal::NotATenant => "the session is the operator or the main agent",
-            HostRefusal::Internal(text) => text,
-        };
-        write!(f, "{}: {text}", self.code())
-    }
-}
-
-impl From<HostRefusal> for WsRpcError {
-    fn from(refusal: HostRefusal) -> Self {
-        let data = match &refusal {
-            HostRefusal::RateLimited { retry_after_secs } => {
-                Some(serde_json::json!({ "retryAfter": retry_after_secs }))
-            }
-            _ => None,
-        };
-        WsRpcError {
-            code: refusal.status(),
-            message: refusal.to_string(),
-            data,
-        }
-    }
-}
+pub use types::{HostRefusal, TenantJoinedEvent, TenantLeftEvent, TenantUsageChangedEvent};
 
 /// What the store says of an identity's log, as the gate needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,36 +71,6 @@ pub enum HostEvent {
         /// `leave`, `revoked` or `removed`.
         cause: String,
     },
-}
-
-/// `tenant-joined`: a record became `Active`. To the operator.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct TenantJoinedEvent {
-    pub tenant_id: String,
-    pub did_scid: String,
-    pub route: String,
-}
-
-/// `tenant-left`: a record became `Detached` or `Deleted`. To the operator.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct TenantLeftEvent {
-    pub tenant_id: String,
-    pub did_scid: String,
-    pub kept: bool,
-    /// `leave`, `revoked` or `removed`.
-    pub cause: String,
-}
-
-/// `tenant-usage-changed`: a tenant's usage moved. To the tenant's agent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct TenantUsageChangedEvent {
-    pub tenant_id: String,
 }
 
 impl HostEvent {
