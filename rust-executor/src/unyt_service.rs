@@ -219,13 +219,11 @@ async fn install_with_retries(installed: &mut bool) -> Result<(), AnyError> {
         }
         match install_alliance_dna(&data_path).await {
             Ok(()) => {
-                *installed = true;
-
                 // After install: obtain hc-auth bootstrap credentials and
                 // restart the conductor with the space override so the unyt
                 // DNA can reach the network.
-                setup_bootstrap_auth().await;
-
+                setup_bootstrap_auth().await?;
+                *installed = true;
                 return Ok(());
             }
             Err(e) => {
@@ -282,7 +280,7 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
                     let agent_key = app_info.agent_pub_key.to_string();
                     let _ =
                         crate::db_backend::db_backend().set_setting("unyt_agent_key", &agent_key);
-                    capture_dna_hash().await;
+                    capture_dna_hash().await?;
                     return Ok(());
                 }
                 Err(e) => {
@@ -302,7 +300,7 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
             // Backfill agent key for setup_bootstrap_auth
             let agent_key = app_info.agent_pub_key.to_string();
             let _ = crate::db_backend::db_backend().set_setting("unyt_agent_key", &agent_key);
-            capture_dna_hash().await;
+            capture_dna_hash().await?;
             return Ok(());
         }
         // Version mismatch — will be handled by explicit reinstall
@@ -314,7 +312,7 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
         // Backfill agent key for setup_bootstrap_auth
         let agent_key = app_info.agent_pub_key.to_string();
         let _ = crate::db_backend::db_backend().set_setting("unyt_agent_key", &agent_key);
-        capture_dna_hash().await;
+        capture_dna_hash().await?;
         return Ok(());
     }
 
@@ -332,7 +330,7 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
         match hc.enable_app(UNYT_APP_ID.to_string()).await {
             Ok(_) => {
                 info!("Successfully re-enabled Unyt alliance DNA");
-                capture_dna_hash().await;
+                capture_dna_hash().await?;
                 return Ok(());
             }
             Err(e) => {
@@ -348,6 +346,22 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
     }
 
     do_install(data_path, &hc).await
+}
+
+fn decode_install_proof(proof: Option<&str>) -> Result<Vec<u8>, AnyError> {
+    let proof =
+        proof.ok_or_else(|| anyhow!("No membrane proof stored; refusing alliance installation"))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(proof.trim())
+        .map_err(|e| {
+            anyhow!("Invalid stored membrane proof; refusing alliance installation: {e}")
+        })?;
+    if bytes.is_empty() {
+        return Err(anyhow!(
+            "Empty stored membrane proof; refusing alliance installation"
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Actually perform the DNA installation (shared by install and reinstall).
@@ -384,45 +398,21 @@ async fn do_install(
     use std::collections::HashMap;
     use std::path::PathBuf;
 
-    // Build roles_settings with membrane proof if available
-    let roles_settings = match get_membrane_proof() {
-        Some(proof_b64) => match base64::engine::general_purpose::STANDARD.decode(&proof_b64) {
-            Ok(proof_bytes) => {
-                info!(
-                    "Using stored membrane proof ({} bytes) for DNA installation",
-                    proof_bytes.len()
-                );
-                let membrane_proof = MembraneProof::from(SerializedBytes::from(
-                    holochain::prelude::UnsafeBytes::from(proof_bytes),
-                ));
-                let mut settings = HashMap::new();
-                settings.insert(
-                    UNYT_CELL_NAME.into(),
-                    RoleSettings::Provisioned {
-                        membrane_proof: Some(membrane_proof),
-                        modifiers: None,
-                        // HC 0.7.0 added init_properties: opaque app-defined
-                        // bytes made available to the cell during init().
-                        // Unyt doesn't use this facility — None means "no
-                        // extra bytes at init".
-                        init_properties: None,
-                    },
-                );
-                Some(settings)
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to decode membrane proof base64: {}. Installing without proof.",
-                    e
-                );
-                None
-            }
+    let proof = get_membrane_proof();
+    let proof_bytes = decode_install_proof(proof.as_deref())?;
+    let membrane_proof = MembraneProof::from(SerializedBytes::from(
+        holochain::prelude::UnsafeBytes::from(proof_bytes),
+    ));
+    let mut settings = HashMap::new();
+    settings.insert(
+        UNYT_CELL_NAME.into(),
+        RoleSettings::Provisioned {
+            membrane_proof: Some(membrane_proof),
+            modifiers: None,
+            init_properties: None,
         },
-        None => {
-            warn!("No membrane proof stored — DNA installation may fail if membrane proof is required");
-            None
-        }
-    };
+    );
+    let roles_settings = Some(settings);
 
     // Use the pre-generated agent key if stored (in Holochain "uhCAk..." format)
     let agent_key = match crate::db_backend::db_backend()
@@ -492,13 +482,38 @@ async fn do_install(
     }
 
     // Capture DNA hash for signal routing
-    capture_dna_hash().await;
+    capture_dna_hash().await?;
 
     Ok(())
 }
 
+/// Once polled, the operation belongs to the service, not to the cancellable RPC caller.
+async fn service_owned<T: Send + 'static>(
+    operation: impl std::future::Future<Output = Result<T, AnyError>> + Send + 'static,
+) -> Result<T, AnyError> {
+    tokio::spawn(async move {
+        let result = operation.await;
+        if let Err(ref error) = result {
+            log::error!("Unyt service-owned operation failed: {error}");
+        }
+        result
+    })
+    .await
+    .map_err(|e| anyhow!("Unyt service operation failed: {e}"))?
+}
+
 /// Reinstall the alliance DNA (uninstall old, install new).
 pub async fn reinstall() -> Result<(), AnyError> {
+    service_owned(async {
+        let result = reinstall_inner().await;
+        set_install_error(result.as_ref().err().map(|e| e.to_string()));
+        result
+    })
+    .await
+}
+
+async fn reinstall_inner() -> Result<(), AnyError> {
+    let mut installed = INSTALL_ONCE.lock().await;
     let hc = match crate::holochain_service::holochain_service_once_started().await {
         Some(hc) => hc,
         None => {
@@ -507,18 +522,6 @@ pub async fn reinstall() -> Result<(), AnyError> {
             ))
         }
     };
-
-    // Uninstall existing
-    info!("Uninstalling old Unyt alliance DNA...");
-    if let Err(e) = hc.remove_app(UNYT_APP_ID.to_string()).await {
-        warn!("Failed to uninstall old Unyt DNA (may not exist): {}", e);
-    }
-
-    // Reset install flag
-    {
-        let mut installed = INSTALL_ONCE.lock().await;
-        *installed = false;
-    }
 
     let data_path = {
         let config = crate::config::get_global_config();
@@ -530,17 +533,42 @@ pub async fn reinstall() -> Result<(), AnyError> {
         )
     };
 
+    decode_install_proof(get_membrane_proof().as_deref())?;
+
+    // Uninstall existing
+    info!("Uninstalling old Unyt alliance DNA...");
+    if let Err(e) = hc.remove_app(UNYT_APP_ID.to_string()).await {
+        warn!("Failed to uninstall old Unyt DNA (may not exist): {}", e);
+    }
+
+    // Reset install flag
+    *installed = false;
+
     // The old material belongs to the old DNA hash and maybe another auth server.
     forget_bootstrap_auth();
 
     do_install(&data_path, &hc).await?;
 
     // After reinstall: set up bootstrap auth (same as fresh install)
-    setup_bootstrap_auth().await;
+    setup_bootstrap_auth().await?;
 
-    let mut installed = INSTALL_ONCE.lock().await;
     *installed = true;
     Ok(())
+}
+
+/// Apply changed URLs/auth while retaining the installed cell and its source chain.
+pub async fn apply_joining_network_config(expected_dna: &str) -> Result<(), AnyError> {
+    let mut installed = INSTALL_ONCE.lock().await;
+    if live_alliance_cell().await?.dna_hash().to_string() != expected_dna {
+        return Err(anyhow!(
+            "Unyt cell changed before applying network settings"
+        ));
+    }
+    *installed = false;
+    // Re-enable a partially installed cell if needed, without removing its source chain.
+    let result = install_with_retries(&mut installed).await;
+    set_install_error(result.as_ref().err().map(|e| e.to_string()));
+    result
 }
 
 /// Get installed vs bundled version info.
@@ -855,13 +883,13 @@ pub fn set_joining_response(response: &JsonValue) -> Result<JoiningConfig, AnyEr
 /// The resulting string is suitable for `base64_auth_material` in the
 /// conductor config's space override.
 pub async fn get_or_create_auth_material() -> Result<String, AnyError> {
-    let dna_hash = non_empty_setting("unyt_dna_hash")
-        .ok_or_else(|| deno_core::anyhow::anyhow!("the Unyt DNA hash is not known yet"))?;
-    if let Some(existing) = bound_auth_material(&dna_hash) {
+    let dna_hash = capture_dna_hash().await?;
+    let config = joining_config();
+    if let Some(existing) = bound_auth_material_for(&dna_hash, &config.auth_server_url) {
         return Ok(existing);
     }
 
-    let auth_server_url = joining_config().auth_server_url;
+    let auth_server_url = config.auth_server_url;
     let auth_material = create_auth_material(&auth_server_url).await?;
     store_bound_auth_material(&dna_hash, &auth_server_url, &auth_material)?;
     info!("Stored unyt bootstrap auth material");
@@ -963,10 +991,21 @@ fn auth_binding(dna_hash: &str, auth_server_url: &str) -> String {
 /// Material without a binding (stored before it existed), for another DNA hash or from
 /// another auth server counts as absent.
 pub fn bound_auth_material(dna_hash: &str) -> Option<String> {
-    let expected = auth_binding(dna_hash, &joining_config().auth_server_url);
+    bound_auth_material_for(dna_hash, &joining_config().auth_server_url)
+}
+
+pub fn bound_auth_material_for(dna_hash: &str, auth_server_url: &str) -> Option<String> {
+    let expected = auth_binding(dna_hash, auth_server_url);
     let stored = non_empty_setting(AUTH_MATERIAL_KEY)?;
     let (binding, material) = stored.split_once('\n')?;
     (binding == expected && !material.is_empty()).then(|| material.to_string())
+}
+
+/// Startup consumes this pair without re-reading the joining config for the endpoints.
+pub fn space_override_snapshot(dna_hash: &str) -> (JoiningConfig, Option<String>) {
+    let config = joining_config();
+    let material = bound_auth_material_for(dna_hash, &config.auth_server_url);
+    (config, material)
 }
 
 /// Binding and material go into one setting, in one write, so a crash cannot leave
@@ -983,8 +1022,10 @@ fn store_bound_auth_material(
 
 /// Drops the stored auth material, so the next setup asks the current auth server.
 fn forget_bootstrap_auth() {
-    if let Err(e) = crate::db_backend::db_backend().set_setting(AUTH_MATERIAL_KEY, "") {
-        warn!("Failed to clear {}: {}", AUTH_MATERIAL_KEY, e);
+    for key in [AUTH_MATERIAL_KEY, AUTH_APPLIED_KEY] {
+        if let Err(e) = crate::db_backend::db_backend().set_setting(key, "") {
+            warn!("Failed to clear {}: {}", key, e);
+        }
     }
 }
 
@@ -995,9 +1036,9 @@ trait BootstrapAuthEffects: Send + Sync {
     /// Fresh auth material from the hc-auth server at `auth_server_url`.
     async fn create_auth_material(&self, auth_server_url: &str) -> Result<String, AnyError>;
     /// Reads the installed alliance cell's DNA hash and stores it as `unyt_dna_hash`.
-    async fn capture_dna_hash(&self);
+    async fn capture_dna_hash(&self) -> Result<String, AnyError>;
     /// Restarts the conductor so the space override is (re)applied.
-    async fn restart_conductor(&self);
+    async fn restart_conductor(&self) -> Result<(), AnyError>;
     /// Pause between auth attempts.
     async fn retry_pause(&self);
 }
@@ -1009,112 +1050,96 @@ impl BootstrapAuthEffects for LiveBootstrapAuth {
     async fn create_auth_material(&self, auth_server_url: &str) -> Result<String, AnyError> {
         create_auth_material(auth_server_url).await
     }
-    async fn capture_dna_hash(&self) {
+    async fn capture_dna_hash(&self) -> Result<String, AnyError> {
         capture_dna_hash().await
     }
-    async fn restart_conductor(&self) {
-        info!("Restarting Holochain conductor to apply unyt space override...");
-        match crate::holochain_service::HolochainService::restart_service().await {
-            Ok(()) => {
-                info!("Holochain conductor restarted with unyt space override");
-                let mut waited = 0;
-                while maybe_get_holochain_service().await.is_none() {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                    waited += 2;
-                    if waited > 60 {
-                        error!("Holochain service did not come back up within 60s after restart");
-                        return;
-                    }
-                }
-                info!("Holochain service is back up after restart");
-            }
-            Err(e) => error!("Failed to restart conductor after auth setup: {}", e),
+    async fn restart_conductor(&self) -> Result<(), AnyError> {
+        crate::holochain_service::HolochainService::restart_service().await?;
+        let service = running_holochain_service().await?;
+        if service.is_stopped() {
+            return Err(HolochainNotRunning.into());
         }
+        Ok(())
     }
     async fn retry_pause(&self) {
         tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
     }
 }
 
-/// Obtain hc-auth bootstrap credentials and restart the conductor so the
-/// unyt DNA space has its own bootstrap/signal with auth material.
-///
-/// This is a best-effort operation — if any step fails the DNA is still
-/// installed and will simply not have network access until the next restart
-/// (at which point the auth material will be retried).
-async fn setup_bootstrap_auth() {
+/// Obtain or reuse credentials, and keep application pending until the restart succeeds.
+pub async fn setup_bootstrap_auth() -> Result<(), AnyError> {
     setup_bootstrap_auth_with(&LiveBootstrapAuth).await
 }
 
-async fn setup_bootstrap_auth_with(effects: &dyn BootstrapAuthEffects) {
-    // The DNA hash of the cell installed now (do_install captured it; capture again if not).
-    let dna_hash = match non_empty_setting("unyt_dna_hash") {
-        Some(h) => h,
+const AUTH_APPLIED_KEY: &str = "unyt_auth_applied";
+
+fn applied_auth_binding(dna_hash: &str, config: &JoiningConfig, material: &str) -> String {
+    serde_json::json!([
+        dna_hash,
+        config.bootstrap_url,
+        config.relay_url,
+        config.auth_server_url,
+        material
+    ])
+    .to_string()
+}
+
+async fn setup_bootstrap_auth_with(effects: &dyn BootstrapAuthEffects) -> Result<(), AnyError> {
+    // Capture from the conductor, not the last best-effort DB value, before binding material.
+    let dna_hash = effects.capture_dna_hash().await?;
+    let config = joining_config();
+    let material = match bound_auth_material_for(&dna_hash, &config.auth_server_url) {
+        Some(material) => material,
         None => {
-            effects.capture_dna_hash().await;
-            match non_empty_setting("unyt_dna_hash") {
-                Some(h) => h,
-                None => {
-                    error!(
-                        "Failed to capture DNA hash after install — cannot set up space override"
-                    );
-                    return;
+            let mut last_error = None;
+            let mut material = None;
+            for attempt in 1..=3 {
+                match effects.create_auth_material(&config.auth_server_url).await {
+                    Ok(value) => {
+                        material = Some(value);
+                        break;
+                    }
+                    Err(e) => {
+                        last_error = Some(e);
+                        if attempt < 3 {
+                            effects.retry_pause().await;
+                        }
+                    }
                 }
             }
+            let material = material.ok_or_else(|| {
+                last_error.unwrap_or_else(|| anyhow!("hc-auth returned no material"))
+            })?;
+            store_bound_auth_material(&dna_hash, &config.auth_server_url, &material)?;
+            material
         }
     };
-
-    // Material made for this DNA hash and this auth server: the conductor already
-    // started with this override, nothing to do.
-    if bound_auth_material(&dna_hash).is_some() {
-        info!(
-            "Bootstrap auth material for DNA {} already exists, skipping setup",
-            dna_hash
-        );
-        return;
+    let applied = applied_auth_binding(&dna_hash, &config, &material);
+    if non_empty_setting(AUTH_APPLIED_KEY).as_deref() == Some(applied.as_str()) {
+        return Ok(());
     }
+    // A saved credential alone does not mean the running conductor loaded it.
+    effects.restart_conductor().await?;
+    crate::db_backend::db_backend().set_setting(AUTH_APPLIED_KEY, &applied)?;
+    Ok(())
+}
 
-    info!(
-        "Setting up hc-auth bootstrap credentials for unyt DNA {}...",
-        dna_hash
-    );
-    let auth_server_url = joining_config().auth_server_url;
-    let mut auth_ok = false;
-    for attempt in 1..=3 {
-        match effects.create_auth_material(&auth_server_url).await {
-            Ok(auth_material) => {
-                if let Err(e) =
-                    store_bound_auth_material(&dna_hash, &auth_server_url, &auth_material)
-                {
-                    error!("Failed to store auth material: {}", e);
-                    return;
-                }
-                info!(
-                    "Stored unyt bootstrap auth material for {}",
-                    auth_server_url
-                );
-                auth_ok = true;
-                break;
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to create hc-auth material (attempt {}/3): {}",
-                    attempt, e
-                );
-                if attempt < 3 {
-                    effects.retry_pause().await;
-                }
-            }
-        }
-    }
-    if !auth_ok {
-        error!("Failed to create hc-auth material after 3 attempts. The unyt DNA will not have network access until this is resolved.");
-        return;
-    }
-
-    // New material (and, after a reinstall, a new DNA hash): the running conductor's
-    // space override is stale, restart it.
-    effects.restart_conductor().await;
+/// Snapshot the actual role cell, never a best-effort persisted hash.
+pub async fn live_alliance_cell() -> Result<holochain::prelude::CellId, AnyError> {
+    let hc = running_holochain_service().await?;
+    let app = hc
+        .get_app_info(UNYT_APP_ID.to_string())
+        .await?
+        .ok_or_else(|| anyhow!("Unyt alliance app is not installed"))?;
+    app.cell_info
+        .get(UNYT_CELL_NAME)
+        .and_then(|cells| cells.first())
+        .and_then(|cell| match cell {
+            holochain::conductor::api::CellInfo::Provisioned(c) => Some(c.cell_id.clone()),
+            holochain::conductor::api::CellInfo::Cloned(c) => Some(c.cell_id.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow!("Unyt alliance role has no running cell"))
 }
 
 /// Get the base64-encoded DNA hash string for the installed alliance cell.
@@ -1135,49 +1160,19 @@ pub async fn get_alliance_dna_hash_b64() -> Option<String> {
 
 /// Capture the DNA hash from the installed app for signal routing and persist
 /// the base64 DNA hash to the DB for conductor space-override configuration.
-async fn capture_dna_hash() {
-    let hc = match maybe_get_holochain_service().await {
-        Some(hc) => hc,
-        None => return,
-    };
-
-    if let Ok(Some(app_info)) = hc.get_app_info(UNYT_APP_ID.to_string()).await {
-        for (_role, cells) in &app_info.cell_info {
-            for cell_info in cells {
-                if let holochain::conductor::api::CellInfo::Provisioned(cell) = cell_info {
-                    let dna_hash_hex = cell
-                        .cell_id
-                        .dna_hash()
-                        .get_raw_39()
-                        .iter()
-                        .map(|b| format!("{:02x}", b))
-                        .collect::<String>();
-                    let mut lock = ALLIANCE_DNA_HASH.write().await;
-                    *lock = Some(dna_hash_hex.clone());
-                    info!(
-                        "Captured alliance DNA hash for signal routing: {}",
-                        dna_hash_hex
-                    );
-
-                    // Persist the DNA hash in Holochain string format for the
-                    // conductor config space_overrides key.
-                    let dna_hash_str = cell.cell_id.dna_hash().to_string();
-                    if let Err(e) =
-                        crate::db_backend::db_backend().set_setting("unyt_dna_hash", &dna_hash_str)
-                    {
-                        warn!("Failed to persist unyt DNA hash: {}", e);
-                    } else {
-                        info!(
-                            "Persisted unyt DNA hash for space override: {}",
-                            dna_hash_str
-                        );
-                    }
-
-                    return;
-                }
-            }
-        }
-    }
+pub(crate) async fn capture_dna_hash() -> Result<String, AnyError> {
+    let cell = live_alliance_cell().await?;
+    let hash = cell.dna_hash();
+    let dna_hash = hash.to_string();
+    // Never mark an install/auth setup successful with a stale persisted override key.
+    crate::db_backend::db_backend().set_setting("unyt_dna_hash", &dna_hash)?;
+    *ALLIANCE_DNA_HASH.write().await = Some(
+        hash.get_raw_39()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    );
+    Ok(dna_hash)
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,6 +1224,15 @@ async fn call_zome_on(
     payload: Option<ExternIO>,
     serialized: bool,
 ) -> Result<JsonValue, AnyError> {
+    call_zome_on_cell(fn_name, payload, serialized, None).await
+}
+
+async fn call_zome_on_cell(
+    fn_name: &str,
+    payload: Option<ExternIO>,
+    serialized: bool,
+    expected_cell: Option<holochain::prelude::CellId>,
+) -> Result<JsonValue, AnyError> {
     // Before the install lock: an install in progress must not hold up a call that
     // can already see the conductor is gone.
     running_holochain_service().await?;
@@ -1236,15 +1240,16 @@ async fn call_zome_on(
     let hc = running_holochain_service().await?;
 
     let response = if serialized {
-        call_alliance_zome(&hc, fn_name, payload).await?
+        call_alliance_zome_bound(&hc, fn_name, payload, expected_cell).await?
     } else {
-        hc.call_zome_function(
+        hc.call_zome_function_bound(
             UNYT_APP_ID.to_string(),
             UNYT_CELL_NAME.to_string(),
             UNYT_ZOME.to_string(),
             fn_name.to_string(),
             payload,
             None,
+            expected_cell,
         )
         .await?
     };
@@ -1284,19 +1289,30 @@ async fn call_zome_on(
 
 /// Runs one zome call on the alliance cell, after any other Unyt call has finished
 /// (`ALLIANCE_CALL_LOCK`).
+#[cfg(test)]
 async fn call_alliance_zome(
     hc: &HolochainServiceInterface,
     fn_name: &str,
     payload: Option<ExternIO>,
 ) -> Result<ZomeCallResponse, AnyError> {
+    call_alliance_zome_bound(hc, fn_name, payload, None).await
+}
+
+async fn call_alliance_zome_bound(
+    hc: &HolochainServiceInterface,
+    fn_name: &str,
+    payload: Option<ExternIO>,
+    expected_cell: Option<holochain::prelude::CellId>,
+) -> Result<ZomeCallResponse, AnyError> {
     let _one_at_a_time = ALLIANCE_CALL_LOCK.lock().await;
-    hc.call_zome_function(
+    hc.call_zome_function_bound(
         UNYT_APP_ID.to_string(),
         UNYT_CELL_NAME.to_string(),
         UNYT_ZOME.to_string(),
         fn_name.to_string(),
         payload,
         None,
+        expected_cell,
     )
     .await
 }
@@ -1345,6 +1361,10 @@ pub async fn get_ledger() -> Result<JsonValue, AnyError> {
     call_zome("get_ledger", None).await
 }
 
+pub async fn get_ledger_for_cell(cell: holochain::prelude::CellId) -> Result<JsonValue, AnyError> {
+    call_zome_on_cell("get_ledger", None, false, Some(cell)).await
+}
+
 /// The symbol of HoloFuel in the network's global units.
 pub const HF_UNIT_SYMBOL: &str = "HF";
 
@@ -1382,16 +1402,6 @@ pub fn hf_unit_index(units: &JsonValue) -> Option<String> {
 /// The settings key of the cached HF unit index for the network with `dna_hash`.
 pub fn hf_unit_index_key(dna_hash: &str) -> String {
     format!("unyt_hf_unit_index:{dna_hash}")
-}
-
-/// The HoloFuel unit index of this network: asked of the DNA once
-/// (`get_global_units_details`), then kept under the installed network's DNA hash.
-async fn resolve_hf_unit_index() -> Result<String, AnyError> {
-    // Proposals are made on the cell the conductor runs now.
-    let dna_hash = live_alliance_dna_hash()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("the Unyt alliance cell is not available"))?;
-    resolve_hf_unit_index_for(&dna_hash).await
 }
 
 /// The HF unit index of the network with `dna_hash`: the cached value, else asked of that
@@ -1434,7 +1444,12 @@ pub async fn create_proposal(
 ) -> Result<String, AnyError> {
     let mut amount = BTreeMap::new();
     // The UnitMap is keyed by unit index (a symbol is refused): HoloFuel's, from the network.
-    amount.insert(resolve_hf_unit_index().await?, amount_hot.to_string());
+    ensure_installed().await?;
+    let cell = live_alliance_cell().await?;
+    amount.insert(
+        resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await?,
+        amount_hot.to_string(),
+    );
 
     let input = ProposalInput {
         counterparty: counterparty_agent_key.to_string(),
@@ -1443,7 +1458,13 @@ pub async fn create_proposal(
         lane_definitions: vec![],
     };
 
-    let result = call_zome("create_proposal", Some(encode_payload(&input)?)).await?;
+    let result = call_zome_on_cell(
+        "create_proposal",
+        Some(encode_payload(&input)?),
+        true,
+        Some(cell),
+    )
+    .await?;
     log::trace!("🐝 create_proposal raw result: {:?}", result);
 
     // ActionHashB64 comes back as a string like "uhCkk..."
@@ -1523,6 +1544,20 @@ pub async fn send_hot(
             "amount must be a positive decimal number"
         ));
     }
+    let recipient_agent_key = recipient_agent_key.to_string();
+    let amount_hot = amount_hot.to_string();
+    let note = note.map(str::to_string);
+    service_owned(async move {
+        send_hot_inner(&recipient_agent_key, &amount_hot, note.as_deref()).await
+    })
+    .await
+}
+
+async fn send_hot_inner(
+    recipient_agent_key: &str,
+    amount_hot: &str,
+    note: Option<&str>,
+) -> Result<String, AnyError> {
     // Negate the amount: negative = "I send to counterparty"
     let neg_amount = format!("-{}", amount_hot.trim_start_matches('-'));
     let proposal_hash = create_proposal(&neg_amount, recipient_agent_key, note).await?;
@@ -2627,6 +2662,8 @@ mod tests {
         created_for: StdMutex<Vec<String>>,
         restarts: StdMutex<u32>,
         captured_hash: Option<String>,
+        capture_error: bool,
+        restart_fails: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -2635,17 +2672,40 @@ mod tests {
             self.created_for.lock().unwrap().push(url.to_string());
             Ok(format!("material-from-{url}"))
         }
-        async fn capture_dna_hash(&self) {
+        async fn capture_dna_hash(&self) -> Result<String, AnyError> {
+            if self.capture_error {
+                return Err(anyhow!("cannot persist actual cell hash"));
+            }
             if let Some(h) = &self.captured_hash {
                 crate::db_backend::db_backend()
                     .set_setting("unyt_dna_hash", h)
                     .unwrap();
             }
+            non_empty_setting("unyt_dna_hash").ok_or_else(|| anyhow!("no installed cell"))
         }
-        async fn restart_conductor(&self) {
+        async fn restart_conductor(&self) -> Result<(), AnyError> {
             *self.restarts.lock().unwrap() += 1;
+            if self.restart_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow!("restart refused"));
+            }
+            Ok(())
         }
         async fn retry_pause(&self) {}
+    }
+
+    fn auth_test_db() {
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        let db = crate::db_backend::db_backend();
+        db.set_setting(crate::unyt_join::PROVISION_SETTING, "")
+            .unwrap();
+        db.set_setting(
+            "unyt_joining_config",
+            &serde_json::to_string(&JoiningConfig::mainnet()).unwrap(),
+        )
+        .unwrap();
+        forget_bootstrap_auth();
     }
 
     /// The bootstrap-auth tests share the global settings table: run them one at a time.
@@ -2658,9 +2718,7 @@ mod tests {
     #[tokio::test]
     async fn replace_join_on_old_node_renews_auth_and_restarts() {
         let _guard = AUTH_TEST_LOCK.lock().await;
-        if Ad4mDb::global_instance().lock().unwrap().is_none() {
-            Ad4mDb::init_global_instance(":memory:").unwrap();
-        }
+        auth_test_db();
         let db = crate::db_backend::db_backend();
         // Old node: material from the old test-net auth server, old DNA hash.
         db.set_setting("unyt_auth_material", "old-testnet-material")
@@ -2671,7 +2729,7 @@ mod tests {
         db.set_setting("unyt_dna_hash", "uhC0kMAINNET").unwrap();
 
         let fake = FakeAuth::default();
-        setup_bootstrap_auth_with(&fake).await;
+        setup_bootstrap_auth_with(&fake).await.unwrap();
 
         let url = joining_config().auth_server_url;
         assert_eq!(*fake.created_for.lock().unwrap(), vec![url.clone()]);
@@ -2688,9 +2746,7 @@ mod tests {
     #[tokio::test]
     async fn unbound_or_foreign_auth_material_is_renewed() {
         let _guard = AUTH_TEST_LOCK.lock().await;
-        if Ad4mDb::global_instance().lock().unwrap().is_none() {
-            Ad4mDb::init_global_instance(":memory:").unwrap();
-        }
+        auth_test_db();
         let db = crate::db_backend::db_backend();
         db.set_setting("unyt_auth_material", "old-testnet-material")
             .unwrap();
@@ -2699,13 +2755,13 @@ mod tests {
         assert_eq!(bound_auth_material("uhC0kMAINNET"), None);
 
         let fake = FakeAuth::default();
-        setup_bootstrap_auth_with(&fake).await;
+        setup_bootstrap_auth_with(&fake).await.unwrap();
         assert_eq!(fake.created_for.lock().unwrap().len(), 1);
         assert_eq!(*fake.restarts.lock().unwrap(), 1);
 
         // A second start with material bound to this hash and server: nothing to do.
         let again = FakeAuth::default();
-        setup_bootstrap_auth_with(&again).await;
+        setup_bootstrap_auth_with(&again).await.unwrap();
         assert!(again.created_for.lock().unwrap().is_empty());
         assert_eq!(*again.restarts.lock().unwrap(), 0);
     }
@@ -2714,9 +2770,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_node_creates_auth_and_restarts() {
         let _guard = AUTH_TEST_LOCK.lock().await;
-        if Ad4mDb::global_instance().lock().unwrap().is_none() {
-            Ad4mDb::init_global_instance(":memory:").unwrap();
-        }
+        auth_test_db();
         forget_bootstrap_auth();
         crate::db_backend::db_backend()
             .set_setting("unyt_dna_hash", "")
@@ -2725,10 +2779,209 @@ mod tests {
             captured_hash: Some("uhC0kFRESH".into()),
             ..Default::default()
         };
-        setup_bootstrap_auth_with(&fake).await;
+        setup_bootstrap_auth_with(&fake).await.unwrap();
         assert_eq!(fake.created_for.lock().unwrap().len(), 1);
         assert_eq!(*fake.restarts.lock().unwrap(), 1);
         assert!(bound_auth_material("uhC0kFRESH").is_some());
+    }
+
+    #[tokio::test]
+    async fn space_override_uses_one_config_snapshot_for_credentials_and_endpoints() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        auth_test_db();
+        let old = joining_config();
+        store_bound_auth_material("cell", &old.auth_server_url, "material-A").unwrap();
+        let snapshot = space_override_snapshot("cell");
+        let mut next = old.clone();
+        next.auth_server_url = "https://auth-B.test".into();
+        next.bootstrap_url = "https://bootstrap-B.test".into();
+        crate::db_backend::db_backend()
+            .set_setting(
+                "unyt_joining_config",
+                &serde_json::to_string(&next).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(snapshot.0, old);
+        assert_eq!(snapshot.1.as_deref(), Some("material-A"));
+        assert_eq!(space_override_snapshot("cell"), (next, None));
+    }
+
+    #[tokio::test]
+    async fn restart_failure_retries_saved_material_without_a_new_credential() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        auth_test_db();
+        let fake = FakeAuth {
+            captured_hash: Some("actual-B".into()),
+            ..Default::default()
+        };
+        fake.restart_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(setup_bootstrap_auth_with(&fake)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("restart refused"));
+        assert!(bound_auth_material("actual-B").is_some());
+        assert!(non_empty_setting(AUTH_APPLIED_KEY).is_none());
+        fake.restart_fails
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        setup_bootstrap_auth_with(&fake).await.unwrap();
+        assert_eq!(fake.created_for.lock().unwrap().len(), 1);
+        assert_eq!(*fake.restarts.lock().unwrap(), 2);
+        setup_bootstrap_auth_with(&fake).await.unwrap();
+        assert_eq!(*fake.restarts.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn actual_cell_capture_failure_never_binds_credentials_to_a_stale_hash() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        auth_test_db();
+        crate::db_backend::db_backend()
+            .set_setting("unyt_dna_hash", "stale-A")
+            .unwrap();
+        let fake = FakeAuth {
+            capture_error: true,
+            ..Default::default()
+        };
+        assert!(setup_bootstrap_auth_with(&fake).await.is_err());
+        assert!(fake.created_for.lock().unwrap().is_empty());
+        assert!(bound_auth_material("stale-A").is_none());
+        assert_eq!(*fake.restarts.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn same_cell_changed_urls_renew_and_apply_auth_without_reinstalling() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        auth_test_db();
+        let fake = FakeAuth {
+            captured_hash: Some("same-cell".into()),
+            ..Default::default()
+        };
+        setup_bootstrap_auth_with(&fake).await.unwrap();
+        let old = joining_config();
+        let mut next = old.clone();
+        next.auth_server_url = "https://different-auth.test".into();
+        next.bootstrap_url = "https://different-bootstrap.test".into();
+        crate::db_backend::db_backend()
+            .set_setting(
+                "unyt_joining_config",
+                &serde_json::to_string(&next).unwrap(),
+            )
+            .unwrap();
+        setup_bootstrap_auth_with(&fake).await.unwrap();
+        assert_eq!(
+            *fake.created_for.lock().unwrap(),
+            vec![old.auth_server_url.clone(), next.auth_server_url.clone()]
+        );
+        assert_eq!(*fake.restarts.lock().unwrap(), 2);
+        assert!(bound_auth_material_for("same-cell", &old.auth_server_url).is_none());
+        assert!(bound_auth_material_for("same-cell", &next.auth_server_url).is_some());
+        // Bootstrap/relay changes must also reapply even when the credential is reusable.
+        next.relay_url = "https://different-relay.test".into();
+        crate::db_backend::db_backend()
+            .set_setting(
+                "unyt_joining_config",
+                &serde_json::to_string(&next).unwrap(),
+            )
+            .unwrap();
+        setup_bootstrap_auth_with(&fake).await.unwrap();
+        assert_eq!(fake.created_for.lock().unwrap().len(), 2);
+        assert_eq!(*fake.restarts.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn actual_cell_hash_replaces_a_nonempty_stale_hash_before_auth_binding() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        auth_test_db();
+        crate::db_backend::db_backend()
+            .set_setting("unyt_dna_hash", "stale-A")
+            .unwrap();
+        let fake = FakeAuth {
+            captured_hash: Some("actual-B".into()),
+            ..Default::default()
+        };
+        setup_bootstrap_auth_with(&fake).await.unwrap();
+        assert!(bound_auth_material("stale-A").is_none());
+        assert!(bound_auth_material("actual-B").is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelled_rpc_does_not_cancel_service_owned_tracking_or_reinstall_completion() {
+        for operation in ["track-send", "finish-reinstall"] {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+            let caller = tokio::spawn(service_owned(async move {
+                started_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                completed_tx.send(operation).unwrap();
+                Ok(())
+            }));
+            started_rx.await.unwrap();
+            caller.abort();
+            let _ = caller.await;
+            release_tx.send(()).unwrap();
+            assert_eq!(completed_rx.await.unwrap(), operation);
+        }
+    }
+
+    #[test]
+    fn invalid_or_missing_install_proof_never_downgrades_to_an_unproved_install() {
+        assert!(decode_install_proof(None).is_err());
+        assert!(decode_install_proof(Some("bad!base64")).is_err());
+        assert!(decode_install_proof(Some("  ")).is_err());
+        assert_eq!(decode_install_proof(Some(" cHJvb2Y=\n")).unwrap(), b"proof");
+    }
+
+    #[tokio::test]
+    async fn ledger_and_proposal_requests_carry_the_expected_cell_to_dispatch() {
+        use holochain::prelude::{AgentPubKey, CellId, DnaHash};
+        let cell = CellId::new(
+            DnaHash::from_raw_32(vec![1; 32]),
+            AgentPubKey::from_raw_32(vec![2; 32]),
+        );
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Envelope>();
+        let (_signals, signal_rx) = mpsc::unbounded_channel();
+        let hc = HolochainServiceInterface {
+            sender,
+            stream_receiver: Arc::new(Mutex::new(signal_rx)),
+        };
+        let expected = cell.clone();
+        let actor = tokio::spawn(async move {
+            for function in ["get_ledger", "create_proposal"] {
+                let request = receiver.recv().await.unwrap().request;
+                let HolochainServiceRequest::CallZomeFunction {
+                    expected_cell,
+                    fn_name,
+                    response,
+                    ..
+                } = request
+                else {
+                    panic!("expected a zome request")
+                };
+                assert_eq!(expected_cell.as_ref(), Some(&expected));
+                assert_eq!(fn_name, function);
+                response
+                    .send(HolochainServiceResponse::CallZomeFunction(Ok(
+                        ZomeCallResponse::Ok(ExternIO::encode(()).unwrap()),
+                    )))
+                    .unwrap();
+            }
+        });
+        for function in ["get_ledger", "create_proposal"] {
+            hc.call_zome_function_bound(
+                UNYT_APP_ID.into(),
+                UNYT_CELL_NAME.into(),
+                UNYT_ZOME.into(),
+                function.into(),
+                None,
+                None,
+                Some(cell.clone()),
+            )
+            .await
+            .unwrap();
+        }
+        actor.await.unwrap();
     }
 
     /// Restores the global DB after a test that needs a clean, isolated fixture.

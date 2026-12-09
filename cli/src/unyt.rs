@@ -93,6 +93,19 @@ impl UnytFunctions {
         Ok(())
     }
 
+    pub fn check_auth(&self, admin: Option<&str>, tokenless: bool) -> Result<()> {
+        if self.index_only() || admin.is_some_and(|s| !s.is_empty()) {
+            return Ok(());
+        }
+        if matches!(self, Self::Join { .. }) {
+            bail!("unyt join needs the local admin credential: use --admin-credential <credential>; an app capability cannot join the wallet");
+        }
+        if !tokenless {
+            bail!("Unyt wallet commands are operator-only: use --admin-credential <credential>, or explicitly --no-capability for reads on a tokenless loopback executor; app capabilities do not grant wallet access");
+        }
+        Ok(())
+    }
+
     /// Commands that only talk to the index: no executor connection needed.
     pub fn index_only(&self) -> bool {
         matches!(
@@ -132,40 +145,18 @@ pub fn save_session(path: &Path, session: &HostSession) -> Result<()> {
 /// Atomic private write shared by sessions and bearer-like membrane provisions.
 fn save_private_json(path: &Path, value: &impl Serialize) -> Result<()> {
     use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    // A leftover from an interrupted write: remove it (a symlink is removed, not followed).
-    match std::fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // 0600 from the open on, and never through a symlink.
-        options.mode(0o600).custom_flags(libc_o_nofollow());
-    }
-    let mut file = options.open(&tmp)?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    // NamedTempFile exclusively creates a unique 0600 file in the destination directory.
+    // Only this invocation owns the inode it later renames; no shared .tmp path is unlinked.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&serde_json::to_vec_pretty(value)?)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn libc_o_nofollow() -> i32 {
-    0o400000
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn libc_o_nofollow() -> i32 {
-    0x0100
 }
 
 pub fn load_session(path: &Path) -> Result<HostSession> {
@@ -175,7 +166,9 @@ pub fn load_session(path: &Path) -> Result<HostSession> {
             path.display()
         )
     })?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let session: HostSession = serde_json::from_slice(&bytes)?;
+    validate_index_url(&session.index)?;
+    Ok(session)
 }
 
 /// A provision is bound to the exact index, account and executor key that obtained it.
@@ -233,12 +226,36 @@ async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
     ))
 }
 
+fn validate_index_url(base: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(base).context("invalid hosting index URL")?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("hosting index must be HTTPS (HTTP is allowed only on loopback), without credentials, query or fragment");
+    }
+    Ok(url)
+}
+
 impl IndexClient {
-    pub fn new(base: &str) -> Self {
-        IndexClient {
-            base: base.trim_end_matches('/').to_string(),
-            http: reqwest::Client::new(),
-        }
+    pub fn new(base: &str) -> Result<Self> {
+        let base = validate_index_url(base)?;
+        Ok(IndexClient {
+            base: base.as_str().trim_end_matches('/').to_string(),
+            // Never forward a password/body or bearer token across a redirect.
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+        })
     }
 
     fn url(&self, path: &str) -> String {
@@ -485,7 +502,7 @@ where
     JF: Future<Output = Result<Value>>,
 {
     let session = load_session(session_file)?;
-    let index = IndexClient::new(&session.index);
+    let index = IndexClient::new(&session.index)?;
     require_verified(&index, &session).await?;
     eprintln!("Reading the executor Unyt agent key...");
     let key = agent_key().await?;
@@ -507,7 +524,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             index,
             accept_terms,
         } => {
-            let index = IndexClient::new(&index);
+            let index = IndexClient::new(&index)?;
             let terms = index.terms().await?;
             if let Some(terms) = &terms {
                 accept_beta_terms(terms, accept_terms)?;
@@ -524,13 +541,13 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         }
         UnytFunctions::Login { email, index } => {
             let password = read_password()?;
-            let s = IndexClient::new(&index).login(&email, &password).await?;
+            let s = IndexClient::new(&index)?.login(&email, &password).await?;
             save_session(&path, &s)?;
             println!("Logged in as host {} on {}. Next: `ad4m unyt join` (verify the email first if requested).", s.host_id, s.index);
         }
         UnytFunctions::VerifyEmail { code, resend } => {
             let s = load_session(&path)?;
-            let index = IndexClient::new(&s.index);
+            let index = IndexClient::new(&s.index)?;
             if resend {
                 index.resend_verification(&s).await?;
                 println!("A new code was sent to {}.", s.email);
@@ -541,7 +558,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         }
         UnytFunctions::DeleteHost => {
             let s = load_session(&path)?;
-            IndexClient::new(&s.index).delete_host(&s).await?;
+            IndexClient::new(&s.index)?.delete_host(&s).await?;
             let _ = std::fs::remove_file(&path);
             println!("Deleted host {} on {}.", s.host_id, s.index);
         }
@@ -558,7 +575,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 .ws()
                 .call("runtime.unytAgentKey", json!({}))
                 .await?;
-            let index = IndexClient::new(&s.index);
+            let index = IndexClient::new(&s.index)?;
             require_verified(&index, &s).await?;
             let provision = proof_for_key(&index, &s, &path, &key).await?;
             let text = serde_json::to_string_pretty(&provision)?;
@@ -604,7 +621,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         }
         UnytFunctions::Status => {
             if let Ok(s) = load_session(&path) {
-                match IndexClient::new(&s.index).me(&s).await {
+                match IndexClient::new(&s.index)?.me(&s).await {
                     Ok(me) => println!(
                         "host: {} on {} (email verified: {})",
                         s.host_id,
@@ -660,6 +677,7 @@ mod tests {
             .create_async()
             .await;
         let s = IndexClient::new(&server.url())
+            .unwrap()
             .register("a@b.c", "longpassword", None)
             .await
             .unwrap();
@@ -710,6 +728,7 @@ mod tests {
             .create_async()
             .await;
         IndexClient::new(&server.url())
+            .unwrap()
             .verify_email(&s, " 123456\n")
             .await
             .unwrap();
@@ -726,6 +745,7 @@ mod tests {
             .create_async()
             .await;
         let err = IndexClient::new(&server.url())
+            .unwrap()
             .login("a@b.c", "x")
             .await
             .unwrap_err()
@@ -748,6 +768,7 @@ mod tests {
             .await;
         let s = session(&server);
         let got = IndexClient::new(&server.url())
+            .unwrap()
             .request_proof(&s, "uhCAkMe")
             .await
             .unwrap();
@@ -765,6 +786,7 @@ mod tests {
             .await;
         let s = session(&server);
         let err = IndexClient::new(&server.url())
+            .unwrap()
             .request_proof(&s, "uhCAkMe")
             .await
             .unwrap_err()
@@ -783,6 +805,7 @@ mod tests {
             .await;
         let s = session(&server);
         let err = IndexClient::new(&server.url())
+            .unwrap()
             .request_proof(&s, "uhCAkMe")
             .await
             .unwrap_err()
@@ -945,7 +968,7 @@ mod tests {
             },
         )
         .unwrap();
-        let index = IndexClient::new(&s.index);
+        let index = IndexClient::new(&s.index).unwrap();
         assert_eq!(
             proof_for_key(&index, &s, &path, "key-b").await.unwrap(),
             provision()
@@ -972,7 +995,7 @@ mod tests {
             .match_body(mockito::Matcher::Json(json!({
                 "email":"a@b.c", "password":"longpassword", "acceptTerms":true, "termsVersion":"beta-v1"
             }))).with_body(r#"{"hostId":"h1","authToken":"tok"}"#).create_async().await;
-        let index = IndexClient::new(&server.url());
+        let index = IndexClient::new(&server.url()).unwrap();
         let terms = index.terms().await.unwrap().unwrap();
         accept_beta_terms(&terms, true).unwrap();
         let got = index
@@ -999,7 +1022,7 @@ mod tests {
                 .with_body(body)
                 .create_async()
                 .await;
-            let got = IndexClient::new(&server.url()).terms().await;
+            let got = IndexClient::new(&server.url()).unwrap().terms().await;
             if legacy {
                 assert!(got.unwrap().is_none());
             } else {
@@ -1039,5 +1062,116 @@ mod tests {
             help.contains("verify-email") && help.contains("saved proof"),
             "{help}"
         );
+    }
+    #[test]
+    fn unyt_auth_rejects_app_capabilities_before_the_connect_flow() {
+        let join = UnytFunctions::Join {
+            provision_file: Some("proof.json".into()),
+            replace: false,
+        };
+        assert!(join
+            .check_auth(None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("local admin credential"));
+        assert!(join.check_auth(None, true).is_err());
+        assert!(join.check_auth(Some("admin"), false).is_ok());
+        for read in [
+            UnytFunctions::Status,
+            UnytFunctions::AgentKey,
+            UnytFunctions::RequestProof { out: None },
+        ] {
+            assert!(read.check_auth(None, false).is_err());
+            assert!(read.check_auth(None, true).is_ok());
+            assert!(read.check_auth(Some("admin"), false).is_ok());
+        }
+    }
+
+    #[test]
+    fn index_credentials_require_https_or_exact_loopback() {
+        for url in [
+            "https://hosting.ad4m.dev",
+            "http://127.0.0.1:1234",
+            "http://[::1]:1234",
+            "http://localhost:1234",
+        ] {
+            assert!(IndexClient::new(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://hosting.ad4m.dev",
+            "http://localhost.evil.test",
+            "http://192.168.1.1",
+            "ftp://localhost",
+            "https://user:password@example.com",
+            "https://example.com/#fragment",
+        ] {
+            assert!(IndexClient::new(url).is_err(), "{url}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(
+            &path,
+            &HostSession {
+                index: "http://example.com".into(),
+                host_id: "h".into(),
+                auth_token: "secret".into(),
+                email: "a@b.c".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            load_session(&path).is_err(),
+            "existing sessions must be validated too"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_redirects_do_not_forward_credentials() {
+        let mut server = mockito::Server::new_async().await;
+        let mut destination = mockito::Server::new_async().await;
+        let rejected = destination
+            .mock("POST", "/leak")
+            .expect(0)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/login")
+            .with_status(307)
+            .with_header("location", &format!("{}/leak", destination.url()))
+            .create_async()
+            .await;
+        assert!(IndexClient::new(&server.url())
+            .unwrap()
+            .login("a@b.c", "secret")
+            .await
+            .is_err());
+        rejected.assert_async().await;
+    }
+
+    #[test]
+    fn concurrent_session_saves_never_rename_another_invocations_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|i| {
+                let path = dir.path().join(format!("a.{i}"));
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let session = HostSession {
+                        index: "https://example.com".into(),
+                        host_id: format!("host-{i}"),
+                        auth_token: format!("token-{i}"),
+                        email: "a@b.c".into(),
+                    };
+                    barrier.wait();
+                    save_session(&path, &session).unwrap();
+                    assert_eq!(load_session(&path).unwrap(), session);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 8);
     }
 }

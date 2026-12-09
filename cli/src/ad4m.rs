@@ -157,6 +157,7 @@ async fn main() -> Result<()> {
 
     if let Domain::Unyt { command } = &args.domain {
         command.preflight()?;
+        command.check_auth(args.admin_credential.as_deref(), args.no_capability)?;
         if command.index_only() {
             if let Domain::Unyt { command } = args.domain {
                 unyt::run(None, command).await?;

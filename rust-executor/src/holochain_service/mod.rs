@@ -105,6 +105,19 @@ impl LocalConductorConfig {
     }
 }
 
+/// A role may select a new cell while a request waits in the dispatch queue.
+fn check_selected_cell(
+    selected: &holochain::prelude::CellId,
+    expected: Option<&holochain::prelude::CellId>,
+) -> Result<(), AnyError> {
+    if expected.is_some_and(|expected| expected != selected) {
+        return Err(anyhow!(
+            "Unyt cell changed before dispatch; no zome call was sent, retry on the current cell"
+        ));
+    }
+    Ok(())
+}
+
 impl HolochainService {
     /// Formats an error with proper stacktrace formatting for readability
     fn format_error_with_stacktrace(err: &dyn std::fmt::Debug) -> String {
@@ -307,7 +320,7 @@ impl HolochainService {
             // Without this the authenticated Unyt bootstrap will refuse the
             // connection. CodeRabbit review PR #907 finding #5.
             // Only material made for this DNA hash and the current auth server.
-            let auth_material = crate::unyt_service::bound_auth_material(&dna_hash);
+            let (joining, auth_material) = crate::unyt_service::space_override_snapshot(&dna_hash);
             if auth_material.is_none() {
                 info!(
                     "Applying unyt space override for DNA {} (no auth material \
@@ -321,7 +334,6 @@ impl HolochainService {
                     dna_hash
                 );
             }
-            let joining = crate::unyt_service::joining_config();
             config.network.space_overrides.insert(
                 dna_hash,
                 SpaceNetworkOverride {
@@ -581,6 +593,19 @@ impl HolochainService {
         fn_name: String,
         payload: Option<ExternIO>,
     ) -> Result<ZomeCallResponse, AnyError> {
+        self.call_zome_function_bound(app_id, cell_name, zome_name, fn_name, payload, None)
+            .await
+    }
+
+    pub async fn call_zome_function_bound(
+        &self,
+        app_id: String,
+        cell_name: String,
+        zome_name: String,
+        fn_name: String,
+        payload: Option<ExternIO>,
+        expected_cell: Option<holochain::prelude::CellId>,
+    ) -> Result<ZomeCallResponse, AnyError> {
         // info!(
         //     "Calling zome function: {:?} {:?} {:?} {:?}",
         //     app_id, cell_name, zome_name, fn_name
@@ -630,6 +655,7 @@ impl HolochainService {
             }
         };
 
+        check_selected_cell(&cell_id, expected_cell.as_ref())?;
         let agent_pub_key = app_info.agent_pub_key;
 
         //Get the agents pub key from the conductor
@@ -1530,5 +1556,28 @@ mod alliance_generation_tests {
         let before = alliance_generation();
         drop(AllianceMutation::begin("some-other-app"));
         assert_eq!(alliance_generation(), before);
+    }
+    #[test]
+    fn bound_calls_reject_a_changed_dna_or_agent_before_any_zome_write() {
+        use holochain::prelude::{AgentPubKey, CellId, DnaHash};
+        let a = CellId::new(
+            DnaHash::from_raw_32(vec![1; 32]),
+            AgentPubKey::from_raw_32(vec![2; 32]),
+        );
+        let b = CellId::new(
+            DnaHash::from_raw_32(vec![3; 32]),
+            AgentPubKey::from_raw_32(vec![2; 32]),
+        );
+        let another_agent = CellId::new(
+            DnaHash::from_raw_32(vec![1; 32]),
+            AgentPubKey::from_raw_32(vec![4; 32]),
+        );
+        assert!(check_selected_cell(&a, Some(&a)).is_ok());
+        assert!(check_selected_cell(&b, Some(&a)).is_err());
+        assert!(check_selected_cell(&another_agent, Some(&a)).is_err());
+        assert!(
+            check_selected_cell(&b, None).is_ok(),
+            "ordinary unbound language calls are unchanged"
+        );
     }
 }
