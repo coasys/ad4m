@@ -269,8 +269,17 @@ pub trait Vault: Send + Sync {
     /// sealed with the key itself (not a cache beside it), so it names the key that
     /// [`Vault::unlock`] would give. `None` when the vault keeps no key for `scid`, *or* when
     /// it cannot tell which index the kept key has (a cache it cannot vouch for): a caller
-    /// never forgets a key on `None`. Reads no secret, so it needs no unlock.
+    /// never forgets a key on `None`, and asks [`Vault::keeps_master`] which of the two it
+    /// is. Reads no secret, so it needs no unlock.
     fn master_index(&self, scid: &str) -> Result<Option<u32>, VaultError>;
+    /// Whether the vault keeps a master key for `scid`, also one whose index it cannot tell.
+    /// `Ok(false)` only when the vault looked and keeps none (never kept, forgotten, lost or
+    /// wiped): [`crate::flows::master::refresh_master`] and
+    /// [`crate::flows::master::unlist_lost_master`] then say in the private record that this
+    /// device keeps no copy. A vault that cannot look (locked, unreadable) answers an
+    /// error, never `false`. A key that does not open or verify still counts as kept. Reads no
+    /// secret, so it needs no unlock.
+    fn keeps_master(&self, scid: &str) -> Result<bool, VaultError>;
     /// Stages master `index` of `scid` before the rotation that makes it current is published,
     /// with `owner`, the staging flow's token, kept beside it (not secret; authenticated like the
     /// index). Replaces a staged key of `scid` at `index` or an earlier one (any owner); refused
@@ -919,6 +928,10 @@ mod memory {
                 .map_err(poisoned)?
                 .get(scid)
                 .map(|(index, _)| *index))
+        }
+
+        fn keeps_master(&self, scid: &str) -> Result<bool, VaultError> {
+            Ok(self.keys.lock().map_err(poisoned)?.contains_key(scid))
         }
 
         fn custody_epoch(&self, scid: &str) -> Result<u64, VaultError> {

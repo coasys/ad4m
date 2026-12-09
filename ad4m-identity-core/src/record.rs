@@ -515,6 +515,17 @@ pub fn own_fact<'a>(
     verify_signed(HOLDER_FACT_DOMAIN, &fact.statement(), &device.sign, &sig).then_some(fact)
 }
 
+/// Whether the record still says that device `key_id` of `chain` keeps a master key: its
+/// `entry` says `holdsMaster: true`, or says `false` beside the device's own fact
+/// ([`own_fact`]) that it keeps one. A device whose vault keeps none corrects both.
+pub fn claims_master(chain: &KelChain, key_id: &str, entry: &DeviceEntry) -> bool {
+    match entry.holds_master {
+        HoldsMaster::Yes => true,
+        HoldsMaster::No => own_fact(chain, key_id, entry).is_some_and(|fact| fact.holds_master),
+        HoldsMaster::Offered => false,
+    }
+}
+
 /// The index of the master key that device `key_id` of `chain` keeps, by the fact in its
 /// `entry`. `None` unless the device signed that fact ([`own_fact`]), it says
 /// `holdsMaster: true` and names a master the log lists, and that master signed it too

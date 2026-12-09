@@ -1234,10 +1234,12 @@ current master key:
   master or a later one.
 - *Removes the master key from a device* only while the record lists another copy of the
   current master key in another vault, signed earlier by that device and the master key. This
-  does not prove that the copy still exists: a lost or wiped device counts while the record keeps
-  a qualifying positive holder fact of it (a rename keeps the old fact; a landed write without
-  that fact, a revoke or a rotation ends it), and a rolled-back store can show a removed copy; the recovery words remain the
-  way back. A listed copy is another device valid at the head that the log lets keep it, listed
+  does not prove that the copy still exists. A device counts while the record keeps a
+  qualifying positive holder fact of it (a rename keeps the old fact, a rotation ends it). A device whose vault lost
+  the key writes a fact that it keeps none at its next refresh by the custody service (below); a device that can no
+  longer sign counts until it is revoked. A rolled-back store can show a removed copy. The
+  recovery words remain the way back. A listed copy is another device valid at the head that
+  the log lets keep it, listed
   `holdsMaster: true` with `masterIndex` equal to the index of the log's current master and a
   `vault` that is not this device's vault, and its own `holderFact` saying the same, that `vault`
   included. An entry
@@ -1296,13 +1298,32 @@ current master key:
   own write marked the entry `true` again; it writes that mark over a `true` that is there
   already, which any linked device can write. When that write fails too, or the app stops before the forget, the
   receipt stays, and that device's next check of its custody writes the mark while the vault keeps the key. An app
-  that stops after the forget can leave the receipt too, but the vault keeps no key, so that check writes no mark. A device with such a receipt writes
-  its mark even when its entry says `true` already, because the removal's record write can still
-  be on its way: a store after the removal read the epoch ends its release. The new record
-  version makes that write stale. A removal that forgot the key takes out these receipts, its
+  that stops after the forget can leave the receipt too, but the vault keeps no key, so that check writes no mark. The removal's record write can still
+  be on its way when that device marks: a store after the removal read the epoch ends its release.
+  The mark's new record version makes that write stale. A removal that forgot the key takes out these receipts, its
   own and those of earlier attempts. The receipt is for one index: after a rotation it writes
   nothing and the entry stays `false`. After a removal that was cut off, no mark says `true`
   until the custody epoch moves.
+- *Says that its vault lost the key.* A vault can lose the key with no removal: it is wiped,
+  or the app is installed again and the device key survives. When a refresh of a live identity
+  finds that the vault keeps no key, none waits in the inbox, and the record still lists this
+  device `holdsMaster: true`, the app writes `false` on that entry, with its `holderFact` saying
+  it keeps none, and on the entries that name this vault. The entry of this device goes `false`
+  whichever `vault` it names, because a wiped vault has a new id. An app that is not the custody
+  service writes the `false` without a `holderFact`, so the older one stays. A later refresh of
+  the custody service that finds that entry `false` beside a fact saying that the device keeps a
+  key writes the fact that it keeps none. The app writes nothing while
+  the vault cannot say whether it keeps a key, while the device's custody note holds an intent
+  or a receipt, or while a removal of the vault is pending. These conditions are checked on the
+  record version the write builds on. So that such a `false` never lands over a key the device
+  got again, a device removes a receipt only after a record write of its own, also when its entry
+  says `true` already: the `false` then builds on an old version, is refused and is checked
+  again, or lands first and the mark replaces it. A read that must not acquire a key or ask the
+  person for anything, such as a list of devices, does not run a refresh, which takes a master
+  key that arrives in the inbox. It runs the loss-only operation (`unlist_lost_master`), which
+  makes this write and nothing else. It reads no inbox, so it writes also while a key waits there,
+  and that key stays for a later take. It writes nothing while the vault has a staged key, which
+  is for a refresh to promote or discard.
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
   `vault` id of the vault that keeps master #0 and its `holderFact`, so it
@@ -1318,7 +1339,7 @@ current master key:
   device: the same write adds its entry and leaves the other entries. A mark that leaves the record without a recovery key keeps the note. The
   repair runs only while that note is saved and the record is missing, or lacks the key or the
   mark. A creation write that landed with its answer lost leaves the full record: the next
-  refresh finds it and clears the note.
+  refresh finds it, writes the mark again and clears the note.
 - *Chooses who gets a rotated master by its own word, on a log read last.* After a rotation the
   app writes the record, then reads the log and the record again and sends master *n*+1 only
   to the devices
