@@ -1298,10 +1298,9 @@ current master key:
   own write marked the entry `true` again; it writes that mark over a `true` that is there
   already, which any linked device can write. When that write fails too, or the app stops before the forget, the
   receipt stays, and that device's next check of its custody writes the mark while the vault keeps the key. An app
-  that stops after the forget can leave the receipt too, but the vault keeps no key, so that check writes no mark. A device with such a receipt writes
-  its mark even when its entry says `true` already, because the removal's record write can still
-  be on its way: a store after the removal read the epoch ends its release. The new record
-  version makes that write stale. A removal that forgot the key takes out these receipts, its
+  that stops after the forget can leave the receipt too, but the vault keeps no key, so that check writes no mark. The removal's record write can still
+  be on its way when that device marks: a store after the removal read the epoch ends its release.
+  The mark's new record version makes that write stale. A removal that forgot the key takes out these receipts, its
   own and those of earlier attempts. The receipt is for one index: after a rotation it writes
   nothing and the entry stays `false`. After a removal that was cut off, no mark says `true`
   until the custody epoch moves.
@@ -1315,7 +1314,11 @@ current master key:
   the custody service that finds that entry `false` beside a fact saying that the device keeps a
   key writes the fact that it keeps none. The app writes nothing while
   the vault cannot say whether it keeps a key, while the device's custody note holds an intent
-  or a receipt, or while a removal of the vault is pending.
+  or a receipt, or while a removal of the vault is pending. These conditions are checked on the
+  record version the write builds on. So that such a `false` never lands over a key the device
+  got again, a device removes a receipt only after a record write of its own, also when its entry
+  says `true` already: the `false` then builds on an old version, is refused and is checked
+  again, or lands first and the mark replaces it.
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
   `vault` id of the vault that keeps master #0 and its `holderFact`, so it
@@ -1331,7 +1334,7 @@ current master key:
   device: the same write adds its entry and leaves the other entries. A mark that leaves the record without a recovery key keeps the note. The
   repair runs only while that note is saved and the record is missing, or lacks the key or the
   mark. A creation write that landed with its answer lost leaves the full record: the next
-  refresh finds it and clears the note.
+  refresh finds it, writes the mark again and clears the note.
 - *Chooses who gets a rotated master by its own word, on a log read last.* After a rotation the
   app writes the record, then reads the log and the record again and sends master *n*+1 only
   to the devices

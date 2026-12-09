@@ -108,10 +108,9 @@ master key for the person.
     the app stops before the forget, it stays and that app's `refresh_master` makes the mark
     while the vault keeps the key. `repair_mark` leaves
     a landed note while `vault_emptying`. A store between the removal's epoch check and its
-    write ends `vault_emptying` while the write is still on its way, so a note with a `RESTORE`
-    layer is never cleared on the record saying `true` already (`owes_restore`, in
-    `repair_mark` and `marked_already`): the mark is written, which makes the removal's write
-    stale, and its retry sees the epoch moved. A removal that forgot the key takes every
+    write ends `vault_emptying` while the write is still on its way. The mark is written even
+    when the record says `true` already (below, for every receipt), which makes the removal's
+    write stale, and its retry sees the epoch moved. A removal that forgot the key takes every
     `RESTORE` layer of its epoch or earlier off the listed devices' notes (`retire_forgotten`);
     receipts of acquisitions stay. Not covered: a rotation before that refresh (the receipt is
     for one index, and goes as stale); a cut-off removal until the epoch moves; a stop between
@@ -136,8 +135,8 @@ master key for the person.
   the kept index only when its own holder fact says that it keeps a key in this vault
   (`keeps_here`): the entry's `holdsMaster`, `vault` and `masterIndex` are any record writer's
   word and prove no custody. `record::signed_copy` is the one reading of what a device signed;
-  the removal's receipts (`keeps_here`), `another_copy`, `marked_already` and
-  `record::lacks_fact` use it too, the last three for an exact index.
+  the removal's receipts (`keeps_here`), `another_copy` and
+  `record::lacks_fact` use it too, the last two for an exact index.
   A vault that keeps no key says nothing by itself: `refresh_master` writes `false` on its own
   device's `true` entry (`sweep_emptied` with `own`), whichever vault it names, only when
   `Vault::keeps_master` answers `false`, the note holds no `MarkOwed` layer and
@@ -147,6 +146,12 @@ master key for the person.
   caller it answers `None` writes nothing more. Both cases are `record::claims_master`. A caller
   runs `refresh_master` on an empty vault too, or a lost key stays listed; one that read the
   record already may skip it while `claims_master` is false for its own entry.
+  **No receipt is cleared without a record write of its own**, even when the record lists the
+  device so already (`take_master` always marks; `repair_mark` writes such an entry again as the
+  device, with no unlock). The sweep checks on the version it builds on and the store takes only
+  that version plus one: a sweep that checked before the key was back meets the newer version,
+  checks again and writes nothing, or lands first and the mark replaces it. A shortcut that acks
+  or clears on a read alone lets a pending `false` land over a key acquired again.
   A vault outside this crate (WE desktop, phone) must implement both methods with a
   compare-and-swap on the whole note (all nested layers) and persist it as opaque serde JSON.
 - **One unlock per flow** (`Vault::unlock`): linking signs the offer, the list requests, the
@@ -337,7 +342,7 @@ master key for the person.
   message, and a take of it is what writes `holdsMaster: true` for a received key. So the take
   writes it first and acknowledges only a record that says so: after a failed write the next
   take writes it, and after a failed acknowledgement or a crash a repeat take stores
-  the same key again, skips the record write and acknowledges. A mark that lands from a vault
+  the same key again, writes the mark again and acknowledges. A mark that lands from a vault
   which no longer keeps the key (a removal won) or cannot say which it keeps, or that says
   `false` or finds a removal still emptying the vault, is no success:
   the mark stands, the take answers `CustodyMoved` and nothing is acknowledged. While the recovery key waits for a new attestation the write is refused

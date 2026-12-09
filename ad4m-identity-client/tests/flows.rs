@@ -7941,6 +7941,103 @@ async fn a_refresh_unlists_nothing_while_the_vault_cannot_tell() {
     );
 }
 
+/// An executor whose first `identity.recordPut` waits: `reached` is told when the write was
+/// built and checked, and the put goes once `released` says so.
+struct HeldRecordPut<'a> {
+    inner: &'a Adapted,
+    reached: RefCell<Option<oneshot::Sender<()>>>,
+    released: RefCell<Option<oneshot::Receiver<()>>>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for HeldRecordPut<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "identity.recordPut" {
+            let reached = self.reached.borrow_mut().take();
+            if let Some(reached) = reached {
+                reached.send(()).expect("the other side waits");
+                let released = self.released.borrow_mut().take().unwrap();
+                released.await.expect("the other side finished");
+            }
+        }
+        self.inner.call(method, params).await
+    }
+}
+
+/// A refresh that found no key has checked that and is about to write `false` when the device
+/// gets the same key again, and the record still lists it from before the loss. Whoever clears
+/// the receipt writes a version first, so the pending `false` is refused as stale and checked
+/// again: the take itself, or, when its own write failed and its message is gone, the next
+/// refresh from the receipt.
+#[tokio::test]
+async fn a_pending_unlisting_never_lands_over_a_key_taken_again() {
+    for repaired in [false, true] {
+        let (a, desk, vault, desk_vault, did) = two_vaults(216).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        let listed = custody_claim(&a, &vault, &did, "d2").await;
+        assert_eq!((listed.0, listed.2), (HoldsMaster::Yes, Some(true)));
+        lose_the_key(&desk_vault, &scid);
+
+        let ((reached, on_put), (release, released)) = (oneshot::channel(), oneshot::channel());
+        let held = ViaExecutor::new(HeldRecordPut {
+            inner: desk.rpc(),
+            reached: RefCell::new(Some(reached)),
+            released: RefCell::new(Some(released)),
+        });
+        let sweep = refresh_master(&held, &desk_vault, &did, &SystemClock, &OsRandom);
+        let reacquire = async {
+            on_put.await.expect("the refresh writes `false`");
+            send_master(&a, &vault, &did, "d2", &SystemClock, &OsRandom)
+                .await
+                .unwrap();
+            if repaired {
+                desk.fake().refuse_record_puts.set(1);
+            }
+            let taken = take_master(&desk, &desk_vault, &OsRandom)
+                .await
+                .unwrap()
+                .expect("the pushed master key waits in the inbox");
+            if repaired {
+                assert!(taken.record.is_err(), "{taken:?}");
+                let waiting = desk.take_master().await.unwrap().unwrap();
+                desk.inbox_ack(&waiting.message_id).await.unwrap();
+                refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+                    .await
+                    .unwrap();
+            } else {
+                taken.record.unwrap();
+                taken.ack.unwrap().unwrap();
+            }
+            assert_eq!(note_of(&desk_vault, &scid, "d2"), None);
+            release.send(()).unwrap();
+        };
+        let (swept, ()) = tokio::join!(sweep, reacquire);
+
+        assert!(matches!(swept, Ok(Refreshed::Unknown)), "{swept:?}");
+        assert_eq!(desk_vault.master_index(&scid).unwrap(), Some(0));
+        assert_eq!(
+            custody_claim(&a, &vault, &did, "d2").await,
+            (
+                HoldsMaster::Yes,
+                Some(desk_vault.vault_id(&scid).unwrap()),
+                Some(true)
+            ),
+            "repaired: {repaired}"
+        );
+        let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+        assert_eq!(opened.record.devices["d2"].master_index, Some(0));
+        assert!(
+            desk_vault.unlocks().is_empty(),
+            "{:?}",
+            desk_vault.unlocks()
+        );
+    }
+}
+
 /// Nothing is unlisted while an acquisition of this device is open (an intent or a receipt on
 /// its custody note) or while a removal of the vault is pending.
 #[tokio::test]
@@ -12054,7 +12151,7 @@ async fn master_pushed_while_the_record_waits(store: &Arc<TestStore>) -> Waiting
 /// pusher sent while the record was still stale: the key is stored and the message kept
 /// while the take's own record write is refused, the take answers the marking owed
 /// (`record_pending`), the device re-attests the recovery key with the master it now holds,
-/// the next take only acknowledges, and the words still open the record.
+/// the next take marks again and acknowledges, and the words still open the record.
 #[tokio::test]
 async fn a_take_while_the_record_waits_for_reattestation_keeps_the_key() {
     let store = TestStore::new();
@@ -12104,14 +12201,14 @@ async fn a_take_while_the_record_waits_for_reattestation_keeps_the_key() {
         (HoldsMaster::Yes, Some(1))
     );
 
-    // The next take finds the mark landed: it only acknowledges.
+    // The next take finds the mark landed: it writes it again and acknowledges.
     let writes = b.fake().record_puts.get();
     let last = take_master(&b, &b_vault, &OsRandom)
         .await
         .unwrap()
         .expect("the message stayed");
     assert!(matches!(last.ack, Some(Ok(()))), "{:?}", last.ack);
-    assert_eq!(b.fake().record_puts.get(), writes);
+    assert_eq!(b.fake().record_puts.get(), writes + 1);
     assert!(take_master(&b, &b_vault, &OsRandom)
         .await
         .unwrap()
@@ -12660,9 +12757,8 @@ async fn a_take_whose_mark_failed_is_marked_by_the_next_refresh_without_a_prompt
     assert_eq!(note_of(&b_vault, &scid, &d2), None);
 }
 
-/// A take skips the record write only when the entry already names the vault that keeps the
-/// key. A device that holds in one vault and takes the same master again into another one
-/// writes the entry, so that the record and the device's holder fact name the new vault.
+/// A device that holds in one vault and takes the same master again into another one writes the
+/// entry, so that the record and the device's holder fact name the new vault.
 #[tokio::test]
 async fn a_take_into_another_vault_writes_the_record_again() {
     let store = TestStore::new();
@@ -24103,8 +24199,8 @@ async fn a_take_whose_record_write_failed_keeps_the_message() {
 
 /// The acknowledgement fails after the record write: the key and the write are answered, with
 /// the error beside them. A message the store still holds (also what a crash between the write
-/// and the acknowledgement leaves) is only acknowledged by the next take, with no second write;
-/// one the store deleted before its answer was lost is gone.
+/// and the acknowledgement leaves) is marked again and acknowledged by the next take; one the
+/// store deleted before its answer was lost is gone.
 #[tokio::test]
 async fn a_take_whose_acknowledgement_failed_has_recorded_the_key() {
     for deleted in [false, true] {
@@ -24135,12 +24231,15 @@ async fn a_take_whose_acknowledgement_failed_has_recorded_the_key() {
 
         let writes = desk.fake().record_puts.get();
         let again = take_master(&desk, &desk_vault, &OsRandom).await.unwrap();
-        assert_eq!(desk.fake().record_puts.get(), writes);
+        assert_eq!(
+            desk.fake().record_puts.get(),
+            writes + usize::from(!deleted)
+        );
         match deleted {
             true => assert!(again.is_none(), "{again:?}"),
             false => {
                 let again = again.expect("the message stayed");
-                assert_eq!(again.record.unwrap(), opened.version);
+                assert_eq!(again.record.unwrap(), opened.version + 1);
                 assert!(matches!(again.ack, Some(Ok(()))), "{:?}", again.ack);
                 assert!(take_master(&desk, &desk_vault, &OsRandom)
                     .await
