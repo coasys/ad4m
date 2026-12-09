@@ -154,23 +154,9 @@ when the unit is down. Requests share that one slot with staging's own AI
 processing.
 
 `coasys-spaces` runs WE's product suite (`pnpm --filter @we/app-web test:spaces`,
-WE `apps/we-web/tests/live/coasys-spaces/`): a Coasys space, a call, its
-transcript (executor Whisper), extraction on staging's llama-server
-(`http://127.0.0.1:12460/v1`, model `qwen3.8-27b-ud-q4_k_m`), and flows.
-That server is already running (`llama-qwen27b.service`, one 98304-token slot)
-and already holds the GPU. The job does not start it and does not load a model.
-`COASYS_SPACES_LLM_NUM_CTX` is empty, so `llm-check` does not make a context
-variant. `/api/create` runs only when the server is Ollama (`/api/version`
-returns a version) and `COASYS_SPACES_LLM_NUM_CTX` is set: a hand run against
-Ollama can still make a variant such as `coasys-spaces-gemma3-12b:ctx16384`
-when the model's own `num_ctx` is smaller. A model whose own `num_ctx` is
-already that large is used as it is. The job also sets
-`COASYS_SPACES_LLM_ENDPOINT_KIND=LLAMA_SERVER`,
-`COASYS_SPACES_LLM_NATIVE_TOOLS=true`,
-`COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS=900` and
-`COASYS_SPACES_LLM_MAX_NUM_CTX=90112`. The script passes those through;
-WE's real tier (we#468) registers them on the endpoint. The 900s limit
-includes time queued on the one slot. It uses this commit's executor and SDK:
+WE `apps/we-web/e2e/coasys-spaces/`): a Coasys space, a call, its transcript
+(stubbed by WE's stub server), extraction by the language model, and flows. It
+uses this commit's executor and SDK:
 
 - The executor is the one the `publish-executor` job published for the commit
   (`$EXECUTOR_PUBLISH_DIR/<sha>/manifest.json`, sha256 checked). If there is none,
@@ -180,21 +166,75 @@ includes time queued on the one slot. It uses this commit's executor and SDK:
 - WE comes from the pipeline parameter `we-ref` (branch, tag or full commit;
   default `dev`). WE installs with its own pnpm (10).
 
-The job halts green when the same ad4m commit, WE commit, tier and model already
-passed on the host (`~/.local/state/ad4m-ci/coasys-spaces/last-success`). Set
+**The language model.** Everything in the run is real except, by default, the
+model: the executor reaches it through `scripts/coasys-spaces-llm/proxy.mjs`.
+The pipeline parameter `coasys-spaces-llm` (env `COASYS_SPACES_LLM`) picks:
+
+| Mode | Model's answers | Needs a model server |
+|---|---|---|
+| `replay` (default) | recorded ones, from `scripts/coasys-spaces-llm/cache/<model>/` | no |
+| `real` | the model, each call's time and token count in the log | yes |
+| `record` | the model; saved, and kept as the cache if the suite passes | yes |
+
+- **A miss** is a request the cache does not hold. The call gets an error and
+  the test step fails, even if the suite passes. The job log shows the first
+  miss; `llm/misses/` in the artifacts has each with the normalized request and
+  where it differs from the closest recorded one. Causes: a prompt, the model or
+  its settings changed (in the executor, WE or the social DNA), or the run took
+  a course no recording took. Record again.
+- **Re-record** on the host with the model:
+  `COASYS_SPACES_LLM=record COASYS_SPACES_LLM_NUM_CTX= bash scripts/coasys-spaces.sh all`,
+  then commit `scripts/coasys-spaces-llm/cache/`. Or run the nightly workflow with
+  `coasys-spaces-llm: record` and commit the artifact
+  `coasys-spaces/llm/recording/` into `cache/qwen3.8-27b-ud-q4_k_m/` (remove the
+  old files first).
+- A request is found by the SHA-256 of its body. Only the fields of the prompt
+  that hold a value of the run (`RUN_FIELDS` in the proxy: record ids, turn
+  times, speaker DIDs, flow URIs) have their DIDs, UUIDs and times replaced by
+  numbered placeholders, and the prompt's `existing` records are ordered by
+  content. All other text must match exactly, repeated `transcript` lines too:
+  WE's stub transcriber has to yield each line once. The response is stored with
+  the same placeholders. A new run-dependent field in the prompt shows as a miss;
+  add it to `RUN_FIELDS`.
+- In `record`, a response that cannot be kept (a failed call, or a stream that
+  splits an id) is written to `llm/misses/` and fails the run, and the cache
+  stays as it was.
+- The model, its server and its registration are the script's defaults
+  (`qwen3.8-27b-ud-q4_k_m` at `http://127.0.0.1:12460/v1`, `LLAMA_SERVER`, native
+  tools, 900 s per request, 90112 context). Do not repeat them in the config: a
+  recording is only found with the same ones. `LLAMA_SERVER` turns thinking off;
+  native tools stay on so the Qwen parser is not handed a prompt-injected tool
+  list; 90112 is the 98304 window minus 8192.
+- `real` and `record` set `COASYS_SPACES_WAIT_SECS` to twice the request timeout
+  (1800), for WE's waits on the model's work; a call took 57-76 s on a busy
+  slot, and the 900 s limit includes time queued. A WE that does not read the
+  variable keeps its 600 s.
+
+With `real` and `record` the server is staging's llama-server
+(`llama-qwen27b.service`, one 98304-token slot), already running and holding the
+GPU. The job does not start it and does not load a model.
+`COASYS_SPACES_LLM_NUM_CTX` is empty, so `llm-check` does not make a context
+variant. `/api/create` runs only when the server is Ollama (`/api/version`
+returns a version) and `COASYS_SPACES_LLM_NUM_CTX` is set: a hand run against
+Ollama can still make a variant such as `coasys-spaces-gemma3-12b:ctx16384`
+when the model's own `num_ctx` is smaller (not with `record`).
+
+The job halts green when the same ad4m commit, WE commit, tier, mode and model
+already passed on the host
+(`~/.local/state/ad4m-ci/coasys-spaces/last-success`); `record` never halts. Set
 `COASYS_SPACES_FORCE=1` to run anyway. A checkout with changes (a run by hand
 with local edits) runs, but neither skips nor records a pass. It shares the serial group
-`nightly-llm` with `llm-e2e`, so the two do not run at once: both prompt
-staging's llama-server on :12460, and `llm-e2e`'s embeddings stay on Ollama.
-A completion in this job may wait a few minutes on llama-server's one
-slot, behind staging. Screenshots, traces and logs are under the
-job's artifacts, `coasys-spaces/`.
+`nightly-llm` with `llm-e2e`, so the two do not run at once: with `real` or
+`record` both prompt staging's llama-server on :12460, and `llm-e2e`'s
+embeddings stay on Ollama. Screenshots, traces and logs are under the job's
+artifacts, `coasys-spaces/`; the proxy's log and the requests as sent are in
+`coasys-spaces/llm/`.
 
 Each step is a subcommand of `scripts/coasys-spaces.sh`. `bash
-scripts/coasys-spaces.sh all` runs the whole job. The real tier needs the model
-server named by `COASYS_SPACES_LLM_*` (the nightly job uses staging's
-llama-server). `COASYS_SPACES_TIER=stub` needs no model. `bash
-scripts/coasys-spaces.test.sh` tests the script.
+scripts/coasys-spaces.sh all` runs the whole job. `COASYS_SPACES_TIER=stub` uses
+WE's scripted model instead (no cache, no proxy). `bash
+scripts/coasys-spaces.test.sh` tests the script, and `node --test
+scripts/coasys-spaces-llm/proxy.test.mjs` the proxy.
 
 `feed-scale` measures WE's Feed in a space with a million messages
 (`pnpm --filter @we/app-web test:feed-scale`, WE `apps/we-web/e2e/feed-scale/`).
@@ -255,7 +295,8 @@ curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj
        "parameters": {"run-nightly-llm": true, "we-ref": "<WE branch>"}}'
 ```
 
-This runs all nine nightly jobs.
+This runs all nine nightly jobs. Add `"coasys-spaces-llm": "record"` (or `"real"`)
+to the parameters to run `coasys-spaces` on the real model.
 
 ### Nightly suites before a merge
 
@@ -273,7 +314,7 @@ with the last lines of `nightly/<job>.jsonl` in the history repository
 | Agents, users, identity and link verdicts, perspective storage, executor start and stop: `rust-executor/src/{agent,identity,perspectives,db}`, `rust-executor/src/db.rs` | `agent-scale` | in `tests/js`: `pnpm run prepare-test-local`, then `pnpm run test:agent-scale` |
 | Link import and sync, model queries, the SDK's perspective and mirror code: `rust-executor/src/perspectives/`, `rust-executor/src/languages/`, `core/src/perspectives/`, `core/src/mirror/` | `feed-scale` | at the top level: `bash scripts/feed-scale.sh all` |
 | The server link language and the link server: `bootstrap-languages/server-link-language/`, `link-server/` | `link-scale` | in `link-server/`: `pnpm run bench`; then in `tests/js`: `pnpm run prepare-test-local`, `pnpm run test:link-scale` |
-| The AI service and prompts: `rust-executor/src/ai_service/` | `llm-e2e`, `coasys-spaces` | the `llm-e2e` job's commands; at the top level: `bash scripts/coasys-spaces.sh all` (both need a model server) |
+| The AI service and prompts: `rust-executor/src/ai_service/` | `llm-e2e`, `coasys-spaces` | the `llm-e2e` job's commands (need a model server); at the top level: `bash scripts/coasys-spaces.sh all` (replay). A change that moves what the model is asked misses there: record with `COASYS_SPACES_LLM=record` (needs the model) |
 | MCP: `rust-executor/src/mcp/`, `tests/agent-harness/` | `integration-tests-agent-harness` | the job's commands (needs Docker) |
 | A test in `.config/timing-tests.txt` | `rust-tests-timing` | the job's `cargo nextest` filter |
 
