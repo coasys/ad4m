@@ -13,6 +13,7 @@ A language bundle is an ES module. It exports `init`, `teardown`, `name` and a f
 | `ExpressionGet`, `ExpressionCreate` | `expressionGet`; `expressionCreate`, `expressionAddressOf` or `addressOf` |
 | `PerspectiveCommit` | `perspectiveCommit` |
 | `PerspectiveSync`, `PerspectiveRender`, `PerspectiveCurrentRevision` | `perspectiveSyncSync`, `perspectiveSyncRender`, `perspectiveSyncCurrentRevision` |
+| `PerspectiveMissing` | `perspectiveSyncMissing` |
 | `PerspectiveQuery` | `perspectiveQueryRun` |
 | `PeersLocal`, `PeersRemote` | `peersSetLocal`, `peersRemote` |
 | `Telepresence*` (4) | `telepresenceSetOnlineStatus`, `…GetOnlineAgents`, `…SendSignal`, `…SendBroadcast` |

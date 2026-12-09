@@ -8,7 +8,7 @@ The **language controller** (`LanguageController`) is the executor's one registr
 
 <details><summary>How it works</summary>
 
-State (each field is an `Arc<tokio::Mutex<…>>`, so a clone of `LanguageController` is cheap):
+State is shared through `Arc`, so a clone of `LanguageController` is cheap. The registry fields use Tokio mutexes; the agent-profile cache uses a standard mutex.
 
 | Field | Holds |
 |---|---|
@@ -17,6 +17,7 @@ State (each field is an `Arc<tokio::Mutex<…>>`, so a clone of `LanguageControl
 | `language_aliases` | `did`, `lang`, `neighbourhood`, `perspective` → address |
 | `language_names` | address → name, for log lines |
 | `installs` | address → lock; `install_language` holds it, so one install of a language runs at a time |
+| `agent_profiles` | `(language address, DID)` → cached profile or missing answer; see [Expressions and addresses](../expressions/README.md) |
 
 Calls:
 
