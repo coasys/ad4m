@@ -6,11 +6,9 @@
 //! ```text
 //! {"cmd":"connect","url":"http://127.0.0.1:12000","token":""}  -> {"ok":true}
 //! {"cmd":"connect","url":"…","token":"","custody":true}         -> {"ok":true,"enc"}
-//! {"cmd":"prepareDevice"}                                       -> {"deviceString",…}
+//! {"cmd":"prepareDevice"}                                       -> {"sign","enc","device","expires"}
 //! {"cmd":"create","name":"Home","kind":"desktop-app"}           -> {"did","scid","seq","words","record"}
-//! {"cmd":"open","did":"did:scid:…","store":"http://…"}           -> {"link","offerString","offerId"}
-//! {"cmd":"openBot","did":"…","store":"http://…","can":["read","write"],"expires":1900000000}
-//!                                                    -> {"link","offerString","offerId"}
+//! {"cmd":"open","did":"did:scid:…","store":"http://…","bot":true?} -> {"link","offerString","offerId"}
 //! {"cmd":"scan","did":"…","store":"http://…","device":"coasys:device:1:…"} -> {"offerId"}
 //! {"cmd":"waitClaim"}                                -> {"matchCode","deviceKey","hint","canKeepMaster"}
 //! {"cmd":"confirm","name":"Desk","kind":"desktop-app","keepMaster":true}
@@ -22,7 +20,7 @@
 //! {"cmd":"recordDevice","did":"…","keyId":"d1","name":"Home","kind":"desktop-app"} -> {"record"}
 //! {"cmd":"postRequest","body":{"kind":"send-master"}}           -> {"id"}
 //! {"cmd":"requests"}                                            -> [DeviceRequest]
-//! {"cmd":"answer","did":"did:scid:…","id":"…"}                   -> {"answered","record"}
+//! {"cmd":"answer","did":"did:scid:…","id":"…"}                   -> {"answered","record","deleted"}
 //! {"cmd":"rotate","did":"did:scid:…","keyIds":[]}   -> {"index","seq","tries","unlinked","pushes","record","kept"}
 //! {"cmd":"refreshMaster","did":"did:scid:…"}         -> {"refreshed","index"?,"id"?,"record"?}
 //! {"cmd":"removeMaster","did":"did:scid:…"}          -> {"record"}
@@ -35,16 +33,21 @@
 //! `scan` is the holder scanning a device string: a bound offer whose ticket goes into the
 //! device's pre-join inbox; `waitClaim` and `confirm` then follow it as for `open`. `confirm`
 //! names the device's record entry (`kind` defaults to `server` for an `open` offer and to
-//! `desktop-app` for a scan) and with `keepMaster` puts the master key into its inbox.
-//! `sendMaster` answers the secret too, from the words this holder made it with, so a test
-//! can compare what the device takes. `record` and `master`/`record` fields answer a record
-//! write's version, or `{"error"}`.
+//! `desktop-app` for a scan) and with `keepMaster` puts the master key into its inbox; its
+//! `master` answers that message's id, `{"error"}`, or null when no key was to be sent.
+//! `sendMaster` answers the secret too: the master the vault keeps, derived from the words
+//! this holder made the identity with (null for an identity another holder made), so a test
+//! can compare what the device takes. Every `record`
+//! field answers a record write's version, or `{"error"}`; the `record` command's `record`
+//! is the opened record itself. `answer` of a `confirm-revoke` answers the `revoke`'s `seq`
+//! in place of `id`. `deleted` answers `true`, or `{"error"}` when the request is still in the box.
 //!
 //! With `"custody": true` the holder is the device's custody service: it makes an enc key of its
 //! own (answered as `enc`) and reaches the executor through `WithEncKey`, which lists that key
 //! on `prepareDevice` and `claimOffer`, and opens the inbox and the record key itself. The
 //! executor passes only sealed text. `prepareDevice` and `takeMaster` are this side's commands;
-//! a plain executor answers no `takeMaster`.
+//! a plain executor answers no `takeMaster`. The executor signs a holder fact for the custody
+//! service only, so a plain connection's record entry carries none and counts as no copy.
 //!
 //! `create` lists this device in the record as `name` (default `This computer`) of `kind`
 //! (default `desktop-app`), holding master #0. It answers the 12 words too, so a test can restore from them on another executor;
@@ -57,7 +60,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
 use ad4m_client::ws_rpc::WsRpcClient;
-use ad4m_identity_client::executor::{ExecutorRpc, RpcError};
+use ad4m_identity_client::executor::{ExecutorRpc, KeyCalls, RpcError};
 use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
 use ad4m_identity_client::flows::link::{Claimed, LinkFlow};
 use ad4m_identity_client::flows::master::{
@@ -69,11 +72,12 @@ use ad4m_identity_client::flows::revoke::revoke;
 use ad4m_identity_client::flows::rotate::rotate;
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::{
-    ClientError, MemoryVault, OsRandom, Random, SoftEncKey, SystemClock, ViaExecutor, WithEncKey,
+    ClientError, MemoryVault, OsRandom, Random, SoftEncKey, SystemClock, Vault, ViaExecutor,
+    WithEncKey,
 };
 use ad4m_identity_core::link::{DeviceString, OfferKind};
 use ad4m_identity_core::record::{DeviceEntry, DeviceKind, HoldsMaster};
-use ad4m_identity_core::{words, BotScope, X25519Secret};
+use ad4m_identity_core::{words, X25519Secret};
 use ad4m_ldk::identity::DeviceRequestBody;
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -93,6 +97,13 @@ impl ExecutorRpc for Rpc {
         match self {
             Rpc::Plain(client) => ExecutorRpc::call(client, method, params).await,
             Rpc::Custody(adapted) => adapted.call(method, params).await,
+        }
+    }
+
+    fn keys(&self) -> &dyn KeyCalls {
+        match self {
+            Rpc::Plain(client) => client,
+            Rpc::Custody(adapted) => adapted,
         }
     }
 }
@@ -128,6 +139,7 @@ fn device_entry(
         master_index: None,
         vault: None,
         operator: None,
+        holder_fact: None,
     })
 }
 
@@ -147,11 +159,7 @@ fn done(step: &Result<(), ClientError>) -> Value {
     }
 }
 
-/// The master #0 secret of each identity this holder made, base58btc, from the words: what
-/// `sendMaster` answers so a test can compare what the device takes. The flows never see it.
-type Masters = HashMap<String, String>;
-
-/// The words of each identity this holder made, for `rotate`.
+/// The words of each identity this holder made, for `rotate` and `sendMaster`.
 type Phrases = HashMap<String, String>;
 
 /// The words this holder made `did` with.
@@ -160,6 +168,37 @@ fn words_of(phrases: &Phrases, did: &str) -> Result<words::Words, String> {
         .get(did)
         .ok_or_else(|| format!("this holder did not make {did}"))?;
     words::parse(phrase).map_err(|e| e.to_string())
+}
+
+/// The secret of the master `vault` keeps for `did`, base58btc, derived from the words this
+/// holder made `did` with; `None` for an identity another holder made.
+fn kept_secret(
+    phrases: &Phrases,
+    vault: &MemoryVault,
+    did: &str,
+) -> Result<Option<String>, String> {
+    if !phrases.contains_key(did) {
+        return Ok(None);
+    }
+    let seed = words::seed(&words_of(phrases, did)?);
+    let scid = ad4m_identity_core::scid_of(did).ok_or_else(|| format!("{did} is no did:scid"))?;
+    let index = vault
+        .master_index(scid)
+        .map_err(|e| e.to_string())?
+        .ok_or("the vault keeps no master key")?;
+    let key = words::master_key(&seed, index).map_err(|e| e.to_string())?;
+    Ok(Some(bs58::encode(key.to_bytes()).into_string()))
+}
+
+/// The `since` (ms) of a command, `None` when it has none.
+fn since(command: &Value) -> Result<Option<u64>, String> {
+    match command.get("since") {
+        None => Ok(None),
+        Some(since) => since
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| "`since` is a number of milliseconds".into()),
+    }
 }
 
 /// The master-key pushes of a rotation as JSON: the message id, or `{"error"}`, by key id.
@@ -180,7 +219,6 @@ fn pushes(pushes: &[(String, Result<String, ClientError>)]) -> Value {
 async fn create(
     executor: &ViaExecutor<Rpc>,
     vault: &MemoryVault,
-    masters: &mut Masters,
     phrases: &mut Phrases,
     this: DeviceEntry,
 ) -> Result<Value, String> {
@@ -188,8 +226,6 @@ async fn create(
     let CreateScreen::ShowWords(words) = screen else {
         return Err("the flow did not show the words".into());
     };
-    let parsed = words::parse(&words.expose().join(" ")).map_err(|e| e.to_string())?;
-    let master = words::master_key(&words::seed(&parsed), 0).map_err(|e| e.to_string())?;
     let CreateScreen::ConfirmWords { positions } =
         flow.words_written(&RANDOM).map_err(|e| e.to_string())?
     else {
@@ -202,10 +238,6 @@ async fn create(
         .finish(executor, vault, this, &SystemClock, &OsRandom)
         .await
         .map_err(|e| e.to_string())?;
-    masters.insert(
-        created.did.clone(),
-        bs58::encode(master.to_bytes()).into_string(),
-    );
     let phrase = words.join(" ");
     phrases.insert(created.did.clone(), phrase.clone());
     Ok(json!({
@@ -267,7 +299,6 @@ async fn main() {
     let executor = executor.expect("connected above");
     let mut link: Option<(LinkFlow<'_, Rpc>, DeviceKind)> = None;
     let mut claimed: Option<Claimed> = None;
-    let mut masters = Masters::new();
     let mut phrases = Phrases::new();
 
     for line in lines {
@@ -282,7 +313,7 @@ async fn main() {
         let answer: Result<Value, String> = match command["cmd"].as_str() {
             Some("create") => {
                 match device_entry(&command, Some("This computer"), DeviceKind::DesktopApp) {
-                    Ok(this) => create(&executor, &vault, &mut masters, &mut phrases, this).await,
+                    Ok(this) => create(&executor, &vault, &mut phrases, this).await,
                     Err(e) => Err(e),
                 }
             }
@@ -328,6 +359,7 @@ async fn main() {
                             "index": index,
                             "record": written(&record),
                         })),
+                        Refreshed::Ended => Ok(json!({ "refreshed": "ended" })),
                         Refreshed::Unknown => Ok(json!({ "refreshed": "unknown" })),
                         Refreshed::Taken(taken) => Ok(json!({
                             "refreshed": "taken",
@@ -380,7 +412,7 @@ async fn main() {
                             .collect(),
                     };
                     let restored = flow
-                        .finish(&lock_out, command["since"].as_u64(), this)
+                        .finish(&lock_out, since(&command)?, this)
                         .await
                         .map_err(|e| e.to_string())?;
                     let mut answer = json!({
@@ -390,6 +422,7 @@ async fn main() {
                         "seq": restored.head.seq,
                         "tries": restored.tries,
                         "revoked": restored.revoked,
+                        "revokedBefore": restored.revoked_before,
                     });
                     match &restored.enrolled {
                         Ok(enrolled) => {
@@ -407,57 +440,20 @@ async fn main() {
                 async {
                     let did = field(&command, "did")?;
                     let store = field(&command, "store")?;
-                    let flow = LinkFlow::open(
-                        &executor,
-                        &vault,
-                        did,
-                        OfferKind::Node,
-                        None,
-                        store,
-                        &CLOCK,
-                        &RANDOM,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    let kind = match command["bot"].as_bool() {
+                        Some(true) => OfferKind::Bot,
+                        _ => OfferKind::Node,
+                    };
+                    let flow =
+                        LinkFlow::open(&executor, &vault, did, kind, None, store, &CLOCK, &RANDOM)
+                            .await
+                            .map_err(|e| e.to_string())?;
                     let answer = json!({
                         "link": flow.link(),
                         "offerString": flow.offer_string(),
                         "offerId": flow.offer_id(),
                     });
                     link = Some((flow, DeviceKind::Server));
-                    claimed = None;
-                    Ok(answer)
-                }
-                .await
-            }
-            Some("openBot") => {
-                async {
-                    let did = field(&command, "did")?;
-                    let store = field(&command, "store")?;
-                    let can = command["can"]
-                        .as_array()
-                        .ok_or("missing can")?
-                        .iter()
-                        .map(|a| a.as_str().map(str::to_string).ok_or("can holds strings"))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let expires = command["expires"].as_u64().ok_or("missing expires")?;
-                    let flow = LinkFlow::open_bot(
-                        &executor,
-                        &vault,
-                        did,
-                        BotScope { can, expires },
-                        store,
-                        &CLOCK,
-                        &RANDOM,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    let answer = json!({
-                        "link": flow.link(),
-                        "offerString": flow.offer_string(),
-                        "offerId": flow.offer_id(),
-                    });
-                    link = Some((flow, DeviceKind::Bot));
                     claimed = None;
                     Ok(answer)
                 }
@@ -534,7 +530,7 @@ async fn main() {
                     let did = field(&command, "did")?;
                     let ids: Vec<String> = serde_json::from_value(command["keyIds"].clone())
                         .map_err(|e| format!("keyIds: {e}"))?;
-                    let since = command["since"].as_u64();
+                    let since = since(&command)?;
                     let revoked = revoke(&executor, &vault, did, &ids, since, &CLOCK, &RANDOM)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -551,7 +547,7 @@ async fn main() {
                         .map_err(|e| e.to_string())?;
                     Ok(json!({
                         "id": sent.message_id,
-                        "secret": masters.get(did),
+                        "secret": kept_secret(&phrases, &vault, did)?,
                         "record": written(&sent.record),
                     }))
                 }
@@ -570,6 +566,7 @@ async fn main() {
                     "did": taken.did,
                     "index": taken.index,
                     "record": written(&taken.record),
+                    "acked": matches!(taken.ack, Some(Ok(()))),
                 })),
                 Ok(None) => Ok(Value::Null),
                 Err(e) => Err(e.to_string()),
@@ -633,15 +630,17 @@ async fn main() {
                         .await
                         .map_err(|e| e.to_string())?
                     {
-                        Answered::MasterSent(sent) => Ok(json!({
+                        Answered::MasterSent { sent, deleted } => Ok(json!({
                             "answered": "send-master",
                             "id": sent.message_id,
                             "record": written(&sent.record),
+                            "deleted": done(&deleted),
                         })),
-                        Answered::Revoked(revoked) => Ok(json!({
+                        Answered::Revoked { revoked, deleted } => Ok(json!({
                             "answered": "confirm-revoke",
                             "seq": revoked.head.seq,
                             "record": written(&revoked.record),
+                            "deleted": done(&deleted),
                         })),
                         Answered::Rotated { rotated, deleted } => Ok(json!({
                             "answered": "confirm-revoke",

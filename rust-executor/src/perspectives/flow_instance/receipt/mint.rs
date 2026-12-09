@@ -1142,12 +1142,11 @@ mod tests {
         use crate::perspectives::flow_instance::ProposalLinks;
         use crate::types::DecoratedLinkExpression;
         use ad4m_identity_core::build::{add_unsigned, cosign, Signer};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
+        use ad4m_identity_core::{DeviceKey, KeyLife};
 
-        // Person A's log: d1 in the incept, plus a bot key added at seq 1 with a
-        // `write` scope (a bot key without `write` signs links judged
-        // `invalid:notInScope`). Person B's: one device. The key map holds each
-        // log's trusted head, as for a stored link's judgement.
+        // Person A's log: d1 in the incept, plus a bot key added at seq 1. Person
+        // B's: one device. The key map holds each log's trusted head, as for a
+        // stored link's judgement.
         let mut log_a = TestLog::new(140);
         let bot_a = ed25519_dalek::SigningKey::from_bytes(&[141; 32]);
         {
@@ -1157,11 +1156,8 @@ mod tests {
                 DeviceKey {
                     id: chain.state().next_device_id(),
                     sign: bot_a.key(),
-                    enc: ad4m_identity_core::encode_x25519_multikey(&[141; 32]),
-                    life: KeyLife::Bot(BotScope {
-                        can: vec!["write".into()],
-                        expires: 4_000_000_000,
-                    }),
+                    enc: crate::identity::device::enc_key_of(&bot_a.key()).unwrap(),
+                    life: KeyLife::Bot,
                 },
                 "offer",
                 "co-sig",

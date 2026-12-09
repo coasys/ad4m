@@ -249,9 +249,9 @@ async fn call_set_quality_preference(
 
 async fn get_config(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: SfuNeighbourhoodParams = parse(params)?;
-    member_did(&ctx, &p.neighbourhood_url)?;
+    let did = member_did(&ctx, &p.neighbourhood_url)?;
     let cfg = service()?
-        .get_config(&p.neighbourhood_url)
+        .get_config(&p.neighbourhood_url, &did)
         .await
         .map_err(map_room_err)?;
     Ok(serde_json::to_value(cfg)?)

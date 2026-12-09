@@ -1,4 +1,4 @@
-import { defaultDeviceId, SfuManager, SfuNeighbourhoodApi } from "./SfuManager"
+import { defaultDeviceId, SfuManager, SfuNeighbourhoodApi, type CallEnded } from "./SfuManager"
 import { agentOfMeshPeer, MeshManager, meshPeerId, type MeshParticipant, type SignallingChannel } from "./MeshManager"
 import type { OnlineAgent } from "../language/Language"
 import type {
@@ -7,7 +7,6 @@ import type {
     SfuQualityPreference,
     SfuParticipantInfo,
     SfuStatus,
-    IceServer,
 } from "./SfuTypes"
 
 export type SessionTopology = "mesh" | "sfu" | "auto"
@@ -29,17 +28,13 @@ export type SessionEvent =
     | "peer-recovery"
     | "state-changed"
     /**
-     * `(SfuSessionReplaced)` — the call was joined again from this device (another tab), and
-     * that join took it over: this session's call has ended, and it is idle again.
+     * `(CallEnded)` — the call ended without a `leave`, and does not come back by itself. The
+     * session is idle; show the reason and offer to join again. `reason` is `replaced` when
+     * this device joined the call again (another tab) and that join took it over,
+     * `gave-up` when the SFU call could not be rebuilt, and `refused` when the executor said
+     * this session is another agent's.
      */
-    | "replaced"
-    /**
-     * `(SfuCallEnded)` — the SFU call ended on its own: it could not be rebuilt
-     * (`reason: "gave-up"`), or the executor said this session is another
-     * agent's (`reason: "refused"`). The session is idle; show the reason and
-     * offer to join again.
-     */
-    | "call-ended"
+    | "ended"
     | "error"
 
 export type SessionEventCallback = (...args: any[]) => void
@@ -48,7 +43,7 @@ export type SessionEventCallback = (...args: any[]) => void
 export interface Session {
     /**
      * Connect to the room with local media. Resolves when the session becomes active, or
-     * idle if another tab on this device replaced the call while it joined (`replaced`).
+     * idle if another tab on this device replaced the call while it joined (`ended`, reason `replaced`).
      */
     join(localStream: MediaStream): Promise<void>
     /** Disconnect from the room. The session returns to idle and can rejoin. */
@@ -92,10 +87,12 @@ export interface SessionCreateOptions {
     neighbourhoodUrl?: string
     /** The neighbourhood's call config. With `topology: "auto"`, its mode decides: any SFU mode
      *  runs through the SFU, `mesh` stays peer-to-peer. Passing one is the app's statement that
-     *  every member reaches the same SFU. */
+     *  every member reaches the same SFU.
+     *
+     *  Its `iceServers` (the executor's `sfu_ice_servers`, as `sfuConfig()` reads them) are a
+     *  mesh call's ICE servers. An SFU call reads the executor's again for each new connection,
+     *  and uses these only while no read has answered. With none, public STUN. */
     sfuConfig?: SfuConfig
-    /** NAT traversal for both paths, each server as given. Takes precedence over `sfuConfig.iceServers`. */
-    iceServers?: IceServer[]
     /**
      * The device this session calls from: a join from the same device replaces this agent's
      * earlier session (another tab); another device joins beside it, as a participant of its own.
@@ -110,8 +107,8 @@ interface SessionImplConfig {
     agentDid: string
     neighbourhoodUrl: string
     topology: SessionTopology
+    /** See `SessionCreateOptions.sfuConfig`. */
     sfuConfig?: SfuConfig
-    iceServers?: IceServer[]
     /** See `SessionCreateOptions.deviceId`. */
     deviceId?: string
     /** Signalling channel for mesh topology — required when topology resolves to mesh. It must
@@ -224,7 +221,7 @@ function sameDeviceChannel(agentDid: string, device: string, roomId: string): Br
 export function createSession(config: SessionImplConfig): Session {
     const {
         api, roomId, agentDid, neighbourhoodUrl,
-        topology, sfuConfig, iceServers, deviceId,
+        topology, sfuConfig, deviceId,
         channel, setOnlineStatus, ownOnlineStatus, onlineAgents,
         localSfuStatus, sfuServesAllMembers,
     } = config
@@ -530,7 +527,7 @@ export function createSession(config: SessionImplConfig): Session {
      * Listen for this device joining the same mesh call from another tab,
      * and tell any tab already in it. Both tabs are one peer, so only one
      * can hold the call: the earlier lets go, without withdrawing the
-     * presence link the two share, and says `replaced`.
+     * presence link the two share, and says `ended` with reason `replaced`.
      */
     function claimDevice(mesh: MeshManager): void {
         sameDevice = sameDeviceChannel(agentDid, device, roomId)
@@ -547,7 +544,10 @@ export function createSession(config: SessionImplConfig): Session {
             void mesh.leave()
             // Idle before listeners hear it: one may join again at once.
             setState("idle")
-            emit("replaced", { targetDid: agentDid, neighbourhoodUrl, roomName: roomId, participantId: selfPeer })
+            emit("ended", {
+                reason: "replaced",
+                session: { targetDid: agentDid, neighbourhoodUrl, roomName: roomId, participantId: selfPeer },
+            } satisfies CallEnded)
         }
         channel.postMessage({ joined: true })
     }
@@ -577,25 +577,17 @@ export function createSession(config: SessionImplConfig): Session {
             if (!current()) return
             emit("stream-removed", stream, track)
         })
-        // The call could not be kept up and ended (the rebuild budget ran out).
-        // The manager has stopped; the session is idle and may join again.
-        sfu.on("call-ended", (event: unknown) => {
+        // The call ended without a leave: it could not be kept up (the rebuild
+        // budget ran out), the executor refused the session, or another tab on
+        // this device took it over. The manager has stopped and will not rejoin;
+        // the session is idle and may join again.
+        sfu.on("ended", (event: CallEnded) => {
             if (sfuManager !== sfu) return
             if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
             sfuManager = null
             // Idle before listeners hear it: one may join again at once.
             setState("idle")
-            emit("call-ended", event)
-        })
-        // Another tab on this device took the call over. The manager has stopped
-        // and will not rejoin; the session is idle and may join again.
-        sfu.on("replaced", (event: unknown) => {
-            if (sfuManager !== sfu) return
-            if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
-            sfuManager = null
-            // Idle before listeners hear it: one may join again at once.
-            setState("idle")
-            emit("replaced", event)
+            emit("ended", event)
         })
     }
 
@@ -618,33 +610,11 @@ export function createSession(config: SessionImplConfig): Session {
                     )
                 }
 
-                // Build effective ICE servers for the mesh path, using the
-                // same precedence as the SFU path: explicit iceServers →
-                // sfuConfig.iceServers → MeshManager default.
-                const meshIce: RTCIceServer[] = []
-                if (iceServers && iceServers.length > 0) {
-                    for (const s of iceServers) {
-                        meshIce.push({
-                            urls: s.urls,
-                            ...(s.username ? { username: s.username } : {}),
-                            ...(s.credential ? { credential: s.credential } : {}),
-                        })
-                    }
-                } else if (sfuConfig?.iceServers && sfuConfig.iceServers.length > 0) {
-                    for (const s of sfuConfig.iceServers) {
-                        meshIce.push({
-                            urls: s.urls,
-                            ...(s.username ? { username: s.username } : {}),
-                            ...(s.credential ? { credential: s.credential } : {}),
-                        })
-                    }
-                }
-
                 const mesh = new MeshManager({
                     channel,
                     callId: roomId,
                     selfId: selfPeer,
-                    ...(meshIce.length > 0 ? { iceServers: meshIce } : {}),
+                    iceServers: sfuConfig?.iceServers,
                     onNetworkChange: (cb: () => void) => api.onNetworkChange(cb),
                 })
                 meshManager = mesh
@@ -684,11 +654,7 @@ export function createSession(config: SessionImplConfig): Session {
             }
 
             // SFU path — this executor's SFU.
-            const iceConfig = iceServers && iceServers.length > 0
-                ? { servers: iceServers.map(s => ({ urls: s.urls, ...(s.username ? { username: s.username } : {}), ...(s.credential ? { credential: s.credential } : {}) })) }
-                : undefined
-
-            const manager = new SfuManager(api, roomId, agentDid, neighbourhoodUrl, iceConfig, sfuConfig, device)
+            const manager = new SfuManager(api, roomId, agentDid, neighbourhoodUrl, sfuConfig, device)
             sfuManager = manager
             wireSfuEvents(manager)
 

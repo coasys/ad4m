@@ -131,8 +131,6 @@ impl HostEnv for FakeEnv {
             kept: keep_data,
             removed_perspectives: 0,
             left_shared_perspectives: 0,
-            key_destroyed_at: None,
-            shredded_everywhere_at: None,
         })
     }
     fn emit(&self, event: HostEvent) {

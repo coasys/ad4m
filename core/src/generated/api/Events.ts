@@ -31,9 +31,6 @@ import type { SfuDataMessage } from "./SfuDataMessage";
 import type { SfuMigrateEvent } from "./SfuMigrateEvent";
 import type { SfuRoomRoster } from "./SfuRoomRoster";
 import type { SfuSessionReplaced } from "./SfuSessionReplaced";
-import type { StorageMigrationProgress } from "./StorageMigrationProgress";
-import type { StorageStatus } from "./StorageStatus";
-import type { SubscriptionEndedEvent } from "./SubscriptionEndedEvent";
 import type { TenantJoinedEvent } from "./TenantJoinedEvent";
 import type { TenantLeftEvent } from "./TenantLeftEvent";
 import type { TenantUsageChangedEvent } from "./TenantUsageChangedEvent";
@@ -61,7 +58,6 @@ export interface EventMap {
   "ai-endpoint-status": AiEndpointStatusEvent;
   "ai-local-progress": LocalAiProgress;
   "query-subscription-update": QuerySubscriptionUpdateEvent;
-  "subscription-ended": SubscriptionEndedEvent;
   "auto-processor-event": AutoProcessorEvent;
   "auto-processor-neighbourhood-state": AutoProcessorNeighbourhoodState;
   "sfu-call-renegotiation-offer": SfuCallRenegotiationOffer;
@@ -74,8 +70,6 @@ export interface EventMap {
   "config-changed": ConfigChanged;
   "link-ticket": LinkTicketEvent;
   "inbox-message": InboxMessageEvent;
-  "storage-state-changed": StorageStatus;
-  "storage-migration-progress": StorageMigrationProgress;
   "tenant-usage-changed": TenantUsageChangedEvent;
   "tenant-joined": TenantJoinedEvent;
   "tenant-left": TenantLeftEvent;
@@ -85,7 +79,7 @@ export interface EventMap {
 export type EventName = keyof EventMap;
 
 /** Events about one perspective: they carry `perspectiveUuid`. */
-export type ScopedEventName = "perspective-added" | "perspective-removed" | "perspective-updated" | "sync-state-change" | "link-added" | "link-removed" | "link-updated" | "signal" | "notification-triggered" | "query-subscription-update" | "subscription-ended" | "auto-processor-event" | "auto-processor-neighbourhood-state" | "flow-state-changed";
+export type ScopedEventName = "perspective-added" | "perspective-removed" | "perspective-updated" | "sync-state-change" | "link-added" | "link-removed" | "link-updated" | "signal" | "notification-triggered" | "query-subscription-update" | "auto-processor-event" | "auto-processor-neighbourhood-state" | "flow-state-changed";
 
 /** {@link ScopedEventName} as a set. */
 export const SCOPED_EVENTS: ReadonlySet<EventName> = new Set<EventName>([
@@ -99,7 +93,6 @@ export const SCOPED_EVENTS: ReadonlySet<EventName> = new Set<EventName>([
   "signal",
   "notification-triggered",
   "query-subscription-update",
-  "subscription-ended",
   "auto-processor-event",
   "auto-processor-neighbourhood-state",
   "flow-state-changed",

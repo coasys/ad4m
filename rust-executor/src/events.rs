@@ -37,7 +37,6 @@ pub enum Topic {
     AiEndpointStatus,
     AiLocalProgress,
     PerspectiveQuerySubscription,
-    SubscriptionEnded,
     AutoProcessorEvent,
     AutoProcessorNeighbourhoodState,
     SfuCallRenegotiationOffer,
@@ -50,8 +49,6 @@ pub enum Topic {
     ConfigChanged,
     LinkTicket,
     InboxMessage,
-    StorageStateChanged,
-    StorageMigrationProgress,
     TenantUsageChanged,
     TenantJoined,
     TenantLeft,
@@ -60,7 +57,7 @@ pub enum Topic {
 
 impl Topic {
     /// Every topic, in the order of `events_ws::event_specs`.
-    pub const ALL: [Topic; 39] = [
+    pub const ALL: [Topic; 36] = [
         Topic::AiSessionChanged,
         Topic::AgentStatusChanged,
         Topic::AgentUpdated,
@@ -81,7 +78,6 @@ impl Topic {
         Topic::AiEndpointStatus,
         Topic::AiLocalProgress,
         Topic::PerspectiveQuerySubscription,
-        Topic::SubscriptionEnded,
         Topic::AutoProcessorEvent,
         Topic::AutoProcessorNeighbourhoodState,
         Topic::SfuCallRenegotiationOffer,
@@ -94,8 +90,6 @@ impl Topic {
         Topic::ConfigChanged,
         Topic::LinkTicket,
         Topic::InboxMessage,
-        Topic::StorageStateChanged,
-        Topic::StorageMigrationProgress,
         Topic::TenantUsageChanged,
         Topic::TenantJoined,
         Topic::TenantLeft,
@@ -126,7 +120,6 @@ impl Topic {
             Topic::AiEndpointStatus => "ai-endpoint-status",
             Topic::AiLocalProgress => "ai-local-progress",
             Topic::PerspectiveQuerySubscription => "query-subscription-update",
-            Topic::SubscriptionEnded => "subscription-ended",
             Topic::AutoProcessorEvent => "auto-processor-event",
             Topic::AutoProcessorNeighbourhoodState => "auto-processor-neighbourhood-state",
             Topic::SfuCallRenegotiationOffer => "sfu-call-renegotiation-offer",
@@ -139,8 +132,6 @@ impl Topic {
             Topic::ConfigChanged => "config-changed",
             Topic::LinkTicket => "link-ticket",
             Topic::InboxMessage => "inbox-message",
-            Topic::StorageStateChanged => "storage-state-changed",
-            Topic::StorageMigrationProgress => "storage-migration-progress",
             Topic::TenantUsageChanged => "tenant-usage-changed",
             Topic::TenantJoined => "tenant-joined",
             Topic::TenantLeft => "tenant-left",
@@ -166,14 +157,10 @@ impl Topic {
             // `config-changed` keeps it from every other session. `identity.prepareDevice` and
             // `identity.inbox` are the operator's on this machine: the local operator audience
             // of `link-ticket` and `inbox-message` keeps them from every other session.
-            // `storage-state-changed` carries the operator's view of `runtime.storageStatus`:
-            // the operator audience keeps it from apps, as for `config-changed`.
             Topic::AgentStatusChanged
             | Topic::AgentUpdated
             | Topic::IdentityFork
             | Topic::ConfigChanged
-            | Topic::StorageStateChanged
-            | Topic::StorageMigrationProgress
             | Topic::LinkTicket
             | Topic::InboxMessage
             // The host's own events (AR-05 4.13.2): `host.tenants` and `host.policy` are the
@@ -197,7 +184,6 @@ impl Topic {
             | Topic::LinkRemoved
             | Topic::LinkUpdated
             | Topic::PerspectiveQuerySubscription
-            | Topic::SubscriptionEnded
             | Topic::AutoProcessorEvent
             | Topic::AutoProcessorNeighbourhoodState
             // `perspective.flowStates` reads the same per-agent bookkeeping.
@@ -314,10 +300,9 @@ pub struct Event {
     /// The socket message without `type`.
     pub payload: Value,
     /// The RPC connection (`RequestContext::connection_id`) the event is for, or `None`
-    /// for every socket. Only a live query update and `subscription-ended` set it
-    /// ([`Event::for_connection`]): they go to the socket of the connection that opened the
-    /// query, and to no other, even a socket of the same agent. The key is not part of the
-    /// wire message.
+    /// for every socket. Only a live query update sets it ([`Event::for_connection`]): it
+    /// goes to the socket of the connection that opened the query, and to no other, even a
+    /// socket of the same agent. The key is not part of the wire message.
     pub connection: Option<String>,
 }
 

@@ -101,10 +101,6 @@ pub enum AuthError {
     /// executor, not of the token: the token may be good, and the caller should try again
     /// after the unlock.
     Locked,
-    /// The executor waits sealed for its storage secret (`storage.unlock`): no store and no
-    /// wallet are open, so no token can be checked yet. Like [`AuthError::Locked`], a state of
-    /// the executor; the caller reconnects after the unlock.
-    Sealed,
 }
 
 impl AuthError {
@@ -113,7 +109,7 @@ impl AuthError {
     /// later", clients keep the token and reconnect) for a locked wallet.
     pub fn close_code(&self) -> u16 {
         match self {
-            AuthError::Locked | AuthError::Sealed => 1013,
+            AuthError::Locked => 1013,
             _ => 1008,
         }
     }
@@ -128,11 +124,6 @@ impl std::fmt::Display for AuthError {
             AuthError::NoIdentity(e) => write!(
                 f,
                 "Could not load the identity of this user session; reconnect: {e}"
-            ),
-            AuthError::Sealed => write!(
-                f,
-                "storage-sealed: the executor waits for its storage secret; reconnect after \
-                 the operator unlocks it"
             ),
             AuthError::Locked => write!(
                 f,
@@ -176,13 +167,10 @@ impl Session {
     ) -> Result<Session, AuthError> {
         // The custody credential first: it differs from the admin credential (`run` refuses
         // the two equal), and only an executor serving the custody channel has one. It is for
-        // the custody service on this machine: a listener the network reaches refuses it.
-        if crate::config::is_custody_credential(token) {
-            if reach != ListenerReach::Loopback {
-                return Err(AuthError::Invalid(
-                    "the custody credential works only on a loopback listener".into(),
-                ));
-            }
+        // the custody service on this machine: on a listener the network reaches it is not
+        // compared at all, so there it gets the answer of any wrong token and a caller cannot
+        // test a guess.
+        if reach == ListenerReach::Loopback && crate::config::is_custody_credential(token) {
             return Ok(Session {
                 reach,
                 ..Session::without_token(Principal::Custody, vec![])
@@ -206,10 +194,6 @@ impl Session {
             });
         }
 
-        // A sealed executor has opened no wallet yet: nothing can check the token.
-        if crate::at_rest::is_gated() {
-            return Err(AuthError::Sealed);
-        }
         // Checking a token needs the wallet's signing key. A locked wallet says nothing about
         // the token, so it gets its own outcome: the client keeps the token and retries.
         if !crate::wallet::wallet_backend().is_unlocked() {
@@ -331,7 +315,7 @@ impl Session {
                 let wait = std::time::Duration::from_secs(expired - now);
                 tokio::select! {
                     _ = grant.ended.cancelled() => return,
-                    _ = tokio::time::sleep(wait) => {}
+                    _ = crate::rt::time::sleep(wait) => {}
                 }
             }
         }
@@ -722,9 +706,8 @@ mod resolution_tests {
     }
 
     /// The custody credential opens a custody session on a loopback listener, only on an
-    /// executor started with `--custody-channel`: not the operator, with no capability. A
-    /// listener the network reaches refuses it. The admin credential stays a credential
-    /// session there.
+    /// executor started with `--custody-channel`: not the operator, with no capability. The
+    /// admin credential stays a credential session there.
     #[test]
     fn the_custody_credential_opens_a_custody_session_only_with_the_channel() {
         ensure_db();
@@ -745,7 +728,6 @@ mod resolution_tests {
 
         with(Some(true));
         let custody = Session::open("custody-secret", &admin(), ListenerReach::Loopback).unwrap();
-        let custody_remote = Session::open("custody-secret", &admin(), ListenerReach::Network);
         let admin_local = Session::open(ADMIN, &admin(), ListenerReach::Loopback).unwrap();
         with(None);
         let no_channel = Session::open("custody-secret", &admin(), ListenerReach::Loopback);
@@ -763,11 +745,6 @@ mod resolution_tests {
         assert_eq!(custody.operator_source(), None);
         assert!(custody.capabilities().is_empty(), "it holds no capability");
         assert_eq!(custody.acts_as(), AgentContext::main_agent());
-        // A listener the network reaches refuses the custody credential.
-        assert!(
-            matches!(custody_remote, Err(AuthError::Invalid(ref why)) if why.contains("loopback")),
-            "{custody_remote:?}"
-        );
         assert_eq!(
             admin_local.operator_source(),
             Some(OperatorSource::Credential)
@@ -775,6 +752,35 @@ mod resolution_tests {
         // Without the channel the custody credential is no credential: the token does not
         // decode as a grant.
         assert!(!no_channel.is_ok_and(|s| s.is_operator() || s.is_custody()));
+    }
+
+    /// A listener the network reaches answers the custody credential exactly as a wrong token
+    /// of the same shape, so a remote caller learns nothing about a guess.
+    #[test]
+    fn the_custody_credential_on_a_network_listener_reads_as_any_wrong_token() {
+        ensure_db();
+        setup_wallet();
+        let saved = crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let custody = uuid::Uuid::new_v4().to_string();
+        crate::config::set_global_config(crate::Ad4mConfig {
+            custody_channel: Some(true),
+            admin_credential: admin(),
+            custody_credential: Some(custody.as_str().into()),
+            ..Default::default()
+        });
+        let remote =
+            |token: &str| Session::open(token, &admin(), ListenerReach::Network).unwrap_err();
+        let right = remote(&custody);
+        let wrong = remote(&uuid::Uuid::new_v4().to_string());
+        *crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved;
+
+        // Equal errors: the same close code and the same text.
+        assert_eq!(right, wrong);
     }
 
     /// The custody service gets the events for the operator on this machine (`link-ticket`,
@@ -803,6 +809,8 @@ mod resolution_tests {
     #[test]
     fn the_custody_credential_is_no_operator_off_loopback_or_outside_the_custody_calls() {
         ensure_db();
+        // A network listener reads the credential as a token, which needs the wallet.
+        setup_wallet();
         let saved = crate::config::GLOBAL_AD4M_CONFIG
             .lock()
             .unwrap_or_else(|e| e.into_inner())

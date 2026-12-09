@@ -3,6 +3,7 @@ import type { ClaimOfferResult } from "../generated/api/ClaimOfferResult";
 import type { DeviceKeys } from "../generated/api/DeviceKeys";
 import type { DeviceView } from "../generated/api/DeviceView";
 import type { DidResolutionResult } from "../generated/api/DidResolutionResult";
+import type { HolderFact } from "../generated/api/HolderFact";
 import type { IdentityLog } from "../generated/api/IdentityLog";
 import type { IdentityStatus } from "../generated/api/IdentityStatus";
 import type { JoinAccepted } from "../generated/api/JoinAccepted";
@@ -153,12 +154,16 @@ export class IdentityClient {
     }
 
     /**
-     * Claims an offer link for this executor (the operator only). `canKeepMaster` says this
-     * device keeps the master key, and `enc` is the custody service's own X25519 key, which
-     * the claim carries so a master key is sealed to it. Only the custody service of an
-     * executor started with `--custody-channel` passes them (403 `no-custody-channel`
-     * otherwise), and only together (400 `no-custody-enc` for `canKeepMaster` without `enc`,
-     * 400 for `enc` without `canKeepMaster`). Claiming the same offer again keeps the claim as
+     * Claims an offer link with the calling agent's key: for the main agent the operator (the
+     * admin credential) or the custody service of an executor started with `--custody-channel`,
+     * never an app token; a user, or an app the user approved with `agent` `UPDATE`, for the
+     * user's own managed agent. `canKeepMaster` says
+     * this device keeps the master key, and `enc` is the custody service's own X25519 key,
+     * which the claim carries so a master key is sealed to it. A claim that passes either one
+     * needs the custody credential: every other caller, the admin credential included, gets
+     * 403 `no-custody-channel`. The custody service passes both together (400
+     * `no-custody-enc` for `canKeepMaster` without `enc`, 400 `invalid` for `enc` without
+     * `canKeepMaster`). Claiming the same offer again keeps the claim as
      * it is (`needsAccept` as it stands): 409 `cancelled` once cancelled, 409 `offer-conflict`
      * when the offer was claimed for another identity.
      */
@@ -172,7 +177,7 @@ export class IdentityClient {
     }
 
     /**
-     * The state of this executor's claim on `offerId`; on `spent` the main agent has joined the
+     * The state of the calling agent's claim on `offerId`; on `spent` that agent has joined the
      * identity. `awaiting-accept` while a claim with `needsAccept` waits for `acceptJoin`
      * (nothing is bound, even once the holder confirmed); `cancelled` after `cancelJoin`.
      */
@@ -184,7 +189,11 @@ export class IdentityClient {
      * Accepts a claim with `needsAccept` (a desktop's first link, which makes the identity
      * this executor's operator): the next `joinStatus` that reads `spent` joins. Before or
      * after the holder confirms; again is a no-op. 404 when no claim on `offerId` awaits
-     * accept, 409 `cancelled` once cancelled. The operator on this machine only.
+     * accept, 409 `cancelled` once cancelled. Accepting ends the device string's read and
+     * cancels the other claims it holds for accept. One claim is accepted at a time: 409
+     * `another-accepted` (the message names its offer) until that offer ends at the store or
+     * `cancelJoin` cancels the claim; a claim whose offer ended at the store is cancelled then.
+     * The operator on this machine only.
      */
     async acceptJoin(offerId: string): Promise<JoinAccepted> {
         return this.#apiClient.call("identity.acceptJoin", { offerId });
@@ -219,7 +228,10 @@ export class IdentityClient {
     /**
      * This executor's device string (`coasys:device:1:…`), to show as a QR code. Until it
      * expires (5 minutes) the executor reads its pre-join inbox; a holder's ticket raises
-     * `link-ticket` (the device string, the identity and the match code) once the executor claimed it. The operator
+     * `link-ticket` (the device string, the identity and the match code) once the executor claimed it. The read
+     * ends at a claim that needs no accept, at `acceptJoin` or at `endPrepared`. While claims
+     * wait for accept it goes on, with at most 3 held at once; a held claim that is cancelled,
+     * or whose offer ends unspent, frees its place. The operator
      * on this machine only. With `enc`, the custody service's own X25519 key (custody channel
      * only, 403 otherwise), the claim says `canKeepMaster` and carries that key.
      */
@@ -244,14 +256,18 @@ export class IdentityClient {
         return this.#apiClient.call("identity.endPrepared", { device });
     }
 
-    /** Passes an inbox write the identity's current master key signed (`bind` for a pre-join address). */
+    /**
+     * Passes an inbox write the identity's current master key signed (`bind` for a pre-join
+     * address). `ttl` is the seconds the message lives: 24 hours (86400) for a master key.
+     */
     async inboxPut(
         address: InboxAddress,
         sealed: string,
         request: SignedRequest,
         bind?: InboxBind,
+        ttl?: number,
     ): Promise<InboxStored> {
-        return this.#apiClient.call("identity.inboxPut", { address, sealed, request, bind });
+        return this.#apiClient.call("identity.inboxPut", { address, sealed, request, bind, ttl });
     }
 
     /** This executor's waiting inbox messages, by id and times only. The operator on this machine only. */
@@ -281,19 +297,39 @@ export class IdentityClient {
 
     /**
      * The identity's sealed private details record with the store's receipt for it
-     * (`{record, receipt}`, `null` before the first write); a reader checks the record's writer
-     * at `receipt.seq` (`open_record` in `ad4m-identity-core`). Here and
+     * (`{record, receipt}`, `null` before the first write); a reader checks that its log holds
+     * `receipt.kelHash` at `receipt.seq`, and the record's writer there (`open_record` in
+     * `ad4m-identity-core`). Here and
      * in `recordPut`, `requests` and `deleteRequest`, `request` is a store request the
      * identity's master key signed (a custody service, a restoring app); without one the
      * executor signs with this agent's device key. A post is signed by the device key only.
+     * All five calls: for the main agent only the operator or the custody service, never an
+     * app (403); a managed user's session for its own agent.
      */
     async record(request?: SignedRequest): Promise<StoredRecord | null> {
         return this.#apiClient.call("identity.record", { request });
     }
 
-    /** Writes the next version of the sealed record: the version and the store's receipt for it. */
+    /**
+     * Writes the next version of the sealed record: the version, the stored envelope's `sig`
+     * (the executor signs an envelope sent with an empty one) and the store's receipt for it.
+     */
     async recordPut(record: SealedRecord, request?: SignedRequest): Promise<RecordStored> {
         return this.#apiClient.call("identity.recordPut", { record, request });
+    }
+
+    /**
+     * This device's signed word on the master key it keeps (`masterIndex`) and the vault that
+     * keeps it (`vault`, a vault id; none without both), for its entry of the private record,
+     * as its fact number `n`: higher than that of every
+     * earlier fact of this device, since a reader refuses a lower one than it has seen. The
+     * executor takes the identity and the key id from the device itself, and signs for the
+     * custody channel only: every other caller gets 403. The device key alone signs: a fact
+     * that names a master counts in the record once the app that keeps that master adds
+     * `masterSig`, its signature over the same bytes.
+     */
+    async signHolderFact(n: number, masterIndex?: number, vault?: string): Promise<HolderFact> {
+        return this.#apiClient.call("identity.signHolderFact", { masterIndex, vault, n });
     }
 
     /** The request box, since `since` (unix seconds). */

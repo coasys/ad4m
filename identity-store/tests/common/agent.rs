@@ -18,12 +18,12 @@ use ad4m_identity_core::link::{
 };
 use ad4m_identity_core::record::{
     attest_recovery_key, seal_record, DeviceEntry, DeviceKind, HoldsMaster, Place, PrivateRecord,
-    Recovery, SealedRecord,
+    Recovery, SealedRecord, Seen,
 };
 use ad4m_identity_core::REQUEST_DOMAIN;
 use ad4m_identity_core::{
-    commitment, did_of, encode_x25519_multikey, fold, signing_bytes, BotScope, DeviceKey, Event,
-    KelChain, KelPolicy, KeyLife, Op,
+    commitment, did_of, encode_x25519_multikey, fold, signing_bytes, DeviceKey, Event, KelChain,
+    KelPolicy, KeyLife, Op,
 };
 use ad4m_identity_core::{x25519_secret_of_ed25519, X25519Secret};
 use ad4m_ldk::identity::{AgentRecord, RequestBody, SignedRequest};
@@ -34,6 +34,14 @@ use serde_json::Value;
 
 /// The secret of the store key the store tests run with (`TestStore`).
 pub const TEST_STORE_SECRET: [u8; 32] = [7; 32];
+
+/// The `sentAt` of the person's inbox messages: the test store's clock at the start.
+pub const SENT_AT: u64 = 1_800_000_000;
+
+/// A `sealed` text the store takes and no key opens: base64url of 51 bytes, more than a seal's
+/// framing.
+pub const UNOPENABLE_SEALED: &str =
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 /// The `did:key` of the test store's key: the `store` a person's requests name by default.
 pub fn test_store_did() -> String {
@@ -119,8 +127,21 @@ impl Device {
         path: &str,
         expires: u64,
     ) -> PreInboxAuth {
+        self.try_pre_auth_value(store, method, path, expires)
+            .unwrap()
+    }
+
+    /// [`Device::pre_auth_value`], an error text for a value that cannot be signed.
+    pub fn try_pre_auth_value(
+        &self,
+        store: &str,
+        method: &str,
+        path: &str,
+        expires: u64,
+    ) -> Result<PreInboxAuth, String> {
         let nonce = bs58::encode(rand::random::<[u8; 16]>()).into_string();
-        sign_pre_auth(&self.r(), store, method, path, &nonce, expires, &self.key).unwrap()
+        sign_pre_auth(&self.r(), store, method, path, &nonce, expires, &self.key)
+            .map_err(|e| e.to_string())
     }
 
     /// The `X-Coasys-Inbox` header of a pre-join read of `method path` at the test store,
@@ -137,9 +158,12 @@ impl Device {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
     }
 
-    /// Opens a message sealed to this device's `enc` for `address`.
+    /// Opens a message sealed to this device's `enc` for `address` (with its string's `r` for
+    /// a pre-join address).
     pub fn open(&self, address: &InboxAddress, sealed: &str) -> InboxPayload {
-        open(&self.enc_secret(), address, sealed).unwrap()
+        let r = self.r();
+        let r = matches!(address, InboxAddress::Pre(_)).then_some(r.as_str());
+        open(&self.enc_secret(), address, r, sealed).unwrap()
     }
 }
 
@@ -264,7 +288,6 @@ impl Person {
         &mut self,
         kind: OfferKind,
         bound: Option<String>,
-        bot: Option<BotScope>,
         expires: u64,
     ) -> (SignedOffer, [u8; 32]) {
         self.offers += 1;
@@ -278,7 +301,6 @@ impl Person {
             commit: offer_commit(&s),
             expires,
             device_key: bound,
-            bot,
         };
         let signed = sign_offer(offer, self.signed_by(), &self.current_master()).unwrap();
         (signed, s)
@@ -461,16 +483,33 @@ impl Person {
         let payload = sign_payload(
             record.sign.clone(),
             body,
-            0,
+            SENT_AT,
             self.signed_by(),
             &self.current_master(),
         )
         .map_err(|e| e.to_string())?;
-        seal(enc, &self.joined(key_id), &payload, &mut rand::rngs::OsRng).map_err(|e| e.to_string())
+        seal(
+            enc,
+            &self.joined(key_id),
+            None,
+            &payload,
+            &mut rand::rngs::OsRng,
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// The ticket of the bound `offer` (secret `s`), sealed for `device`'s pre-join inbox.
     pub fn seal_ticket(&self, device: &Device, offer: &SignedOffer, s: [u8; 32]) -> String {
+        self.try_seal_ticket(device, offer, s).unwrap()
+    }
+
+    /// [`Person::seal_ticket`], an error text for a ticket that cannot be signed or sealed.
+    pub fn try_seal_ticket(
+        &self,
+        device: &Device,
+        offer: &SignedOffer,
+        s: [u8; 32],
+    ) -> Result<String, String> {
         let body = InboxBody::OfferTicket(Box::new(OfferTicket {
             store: "https://store.example".into(),
             scid: self.scid(),
@@ -481,18 +520,19 @@ impl Person {
         let payload = sign_payload(
             device.sign_key(),
             body,
-            0,
+            SENT_AT,
             self.signed_by(),
             &self.current_master(),
         )
-        .unwrap();
+        .map_err(|e| e.to_string())?;
         seal(
             &enc_of(&device.key),
             &InboxAddress::Pre(device.pre_address()),
+            Some(&device.r()),
             &payload,
             &mut rand::rngs::OsRng,
         )
-        .unwrap()
+        .map_err(|e| e.to_string())
     }
 
     /// A private record of `version`, wrapped to the readers of the person's log at its head
@@ -513,7 +553,7 @@ impl Person {
 
     /// `key` attested as the recovery key by the current master.
     pub fn attest_recovery(&self, key: String) -> Recovery {
-        attest_recovery_key(&self.chain, key, &self.current_master()).unwrap()
+        attest_recovery_key(&self.chain, key, &Seen::default(), &self.current_master()).unwrap()
     }
 
     /// [`Person::sealed_record`] carrying `recovery` as given, signed by `signer`, a device key
@@ -547,6 +587,7 @@ impl Person {
                 master_index: None,
                 vault: None,
                 operator: None,
+                holder_fact: None,
             },
         );
         seal_record(

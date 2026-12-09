@@ -15,7 +15,7 @@
 //! |---|---|---|
 //! | `person` | `name` | `{did, scid, incept}`: the person's #0 (master `m0`, device `d1`) |
 //! | `device` | `label` | `{sign, enc, did}` of a device key not yet in a log |
-//! | `offer` | `name`, `kind`, `ttl`, `now`, `bound?` (a device label), `bot?` | `{offer, s}` |
+//! | `offer` | `name`, `kind`, `ttl`, `now`, `bound?` (a device label) | `{offer, s}` |
 //! | `claim` | `name`, `device`, `offerId`, `s`, `canKeepMaster?` | the `Claim` |
 //! | `add` | `name`, `offer`, `claim`, `claimedAt` | the `add` event (not pushed) |
 //! | `revoke` | `name`, `ids` | the `revoke` event (not pushed) |
@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
 use ad4m_identity_core::link::{Claim, ClaimView, OfferKind, SignedOffer};
-use ad4m_identity_core::{BotScope, Event};
+use ad4m_identity_core::Event;
 use agent::{did_key, did_key_record, enc_of, signed_profile, Device, Person, PROFILE_TIME};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
@@ -130,11 +130,7 @@ impl Apps {
                     .get("bound")
                     .and_then(Value::as_str)
                     .map(|label| self.device(label).sign_key());
-                let bot: Option<BotScope> = match req.get("bot") {
-                    Some(v) if !v.is_null() => Some(parse(req, "bot")?),
-                    _ => None,
-                };
-                let (offer, s) = self.person(req)?.offer(kind, bound, bot, expires);
+                let (offer, s) = self.person(req)?.offer(kind, bound, expires);
                 Ok(json!({ "offer": offer, "s": bs58::encode(s).into_string() }))
             }
             "claim" => {
@@ -249,17 +245,17 @@ impl Apps {
                 let label = text(req, "device")?.to_string();
                 let device = Device::new(&label);
                 Ok(Value::String(
-                    self.person(req)?.seal_ticket(&device, &offer, s),
+                    self.person(req)?.try_seal_ticket(&device, &offer, s)?,
                 ))
             }
             "preAuth" => {
                 let device = self.device(text(req, "device")?);
-                to_json(&device.pre_auth_value(
+                to_json(&device.try_pre_auth_value(
                     text(req, "store")?,
                     text(req, "method")?,
                     text(req, "path")?,
                     number(req, "expires")?,
-                ))
+                )?)
             }
             "sealedRecord" => {
                 let version = number(req, "version")?;

@@ -11,7 +11,7 @@ import { NeighbourhoodProxy } from "../neighbourhood/NeighbourhoodProxy";
 import { LinkQuery } from "./LinkQuery";
 import { Perspective } from "./Perspective";
 import { PerspectiveHandle } from "./PerspectiveHandle";
-import { forgetPerspective, heldPerspective, keepPerspective, keepUpdatedPerspective, perspectiveList, PerspectiveProxies } from "./perspectiveList";
+import { forgetPerspective, heldPerspective, keepNewPerspective, keepUpdatedPerspective, perspectiveList, PerspectiveProxies } from "./perspectiveList";
 import type { Live } from "../mirror/Mirror";
 import { LinkStatus, PerspectiveProxy } from './PerspectiveProxy';
 import { AIClient } from "../ai/AIClient";
@@ -20,7 +20,6 @@ import type { TranscriptTurn } from "../generated/api";
 import type { AgentMessage } from "../generated/api/AgentMessage";
 import type { AgentReply } from "../generated/api/AgentReply";
 import type { PerspectiveQueryLinksParams } from "../generated/api/PerspectiveQueryLinksParams";
-import type { SubscriptionEndedEvent } from "../generated/api/SubscriptionEndedEvent";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 import type { FlowFiredEntry } from "../generated/api/FlowFiredEntry";
 import type {
@@ -248,14 +247,6 @@ export class PerspectiveClient {
         return this.#apiClient.on('query-subscription-update', cb)
     }
 
-    /** The executor ended live query subscriptions on this connection — e.g.
-     *  a bot's grant paused or narrowed — with their ids, the perspective and
-     *  the reason. The subscriptions are gone; {@link subscribe}
-     *  opens a fresh one ({@link LiveQuery.resubscribe} does it for a live query). */
-    onSubscriptionEnded(cb: (ended: SubscriptionEndedEvent) => void): () => void {
-        return this.#apiClient.mirror.onSubscriptionEnded(cb)
-    }
-
     /** The current result and revision of a live query, after a revision gap. */
     async resyncSubscription(uuid: string, subscriptionId: string): Promise<{ revision: number, result: any }> {
         return this.#apiClient.call('perspective.resyncSubscription', { uuid, subscriptionId })
@@ -308,7 +299,7 @@ export class PerspectiveClient {
 
     async add(name: string): Promise<PerspectiveProxy> {
         const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('perspective.create', { name }))
-        keepPerspective(this.#apiClient, handle)
+        keepNewPerspective(this.#apiClient, handle)
         return this.#proxy(handle)
     }
 
@@ -364,11 +355,12 @@ export class PerspectiveClient {
      * retries on parse failure), so it can legitimately take minutes on slower
      * or CPU-only models, so it defaults to {@link LONG_TIMEOUT_MS}.
      *
-     * `existingScope` and `mintScope` match the AutoProcessor semantics:
+     * `existingScope` and `mintScopes` match the AutoProcessor semantics:
      * `existingScope` constrains the dedup lookup to instances under a
-     * subtree; `mintScope` links every FRESHLY-created base as a child of
-     * `mintScope.id` via its predicate (upserts of pre-existing instances
-     * are NOT re-parented — same rule as the watcher).
+     * subtree; `mintScopes` links every FRESHLY-created base from each
+     * scope's `id` via its predicate, in the same commit as the record
+     * (upserts of pre-existing instances are NOT re-parented — same rule
+     * as the watcher).
      */
     async runInterpretation(
         uuid: string,
@@ -376,14 +368,14 @@ export class PerspectiveClient {
         basePrefix: string,
         classes?: string[],
         existingScope?: RawScope,
-        mintScope?: RawScope,
+        mintScopes?: RawScope[],
         observe?: RunInterpretationObserveOptions,
         options?: CallOptions,
     ): Promise<string[]> {
         return this.#wrote(uuid, this.#apiClient.call(
             'perspective.runInterpretation',
             {
-                uuid, transcript, basePrefix, classes, existingScope, mintScope,
+                uuid, transcript, basePrefix, classes, existingScope, mintScopes,
                 observationId: observe?.observationId,
                 emitDebugEvents: observe?.emitDebugEvents,
             },
@@ -490,10 +482,12 @@ export class PerspectiveClient {
         ))
     }
 
-    /** Pending interpretation overlays (LLM suggestions awaiting human accept/reject). */
-    async interpretationOverlays(uuid: string): Promise<InterpretationOverlayInfo[]> {
+    /** Pending interpretation overlays (LLM suggestions awaiting human accept/reject).
+     *  With a `scope`, only the overlays on the records the links `<scope.id> <scope.predicate> ?`
+     *  point to; the executor filters, so the other overlays are never sent. */
+    async interpretationOverlays(uuid: string, scope?: RawScope): Promise<InterpretationOverlayInfo[]> {
         const overlays = await this.#apiClient.call(
-            'perspective.interpretationOverlays', { uuid },
+            'perspective.interpretationOverlays', { uuid, scope },
         )
         return overlays.map(({ base, kind, run, inferred }) => ({
             base, run, inferred, kind: kind === 'create' ? 'create' : 'update',

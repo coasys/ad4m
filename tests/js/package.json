@@ -51,6 +51,8 @@
     "test-sfu-session": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/sfu-session.test.ts",
     "test-sfu-e2e": "ts-mocha -p tsconfig.json --timeout 1800000 --exit tests/sfu-e2e.test.ts",
     "test-main-sfu-e2e": "export LOCAL_MODE=true && node scripts/cleanTestingData.js && pnpm run prepare-test-local && node scripts/cleanup.js && pnpm run test-sfu-e2e && node scripts/cleanup.js && node scripts/cleanTestingData.js",
+    "test-sfu-turn": "ts-mocha -p tsconfig.json --timeout 600000 --exit tests/sfu-turn.test.ts",
+    "test-main-sfu-turn": "export LOCAL_MODE=true && node scripts/cleanTestingData.js && pnpm run prepare-test-local && node scripts/cleanup.js && pnpm run test-sfu-turn && node scripts/cleanup.js && node scripts/cleanTestingData.js",
     "test-sfu-browsers": "ts-mocha -p tsconfig.json --timeout 600000 --exit tests/sfu-browsers.test.ts",
     "test-main-sfu-browsers": "export LOCAL_MODE=true && node scripts/cleanTestingData.js && pnpm run prepare-test-local && node scripts/cleanup.js && pnpm run test-sfu-browsers && node scripts/cleanup.js && node scripts/cleanTestingData.js",
     "test-sfu-capacity": "ts-mocha -p tsconfig.json --timeout 1800000 --exit tests/sfu-capacity.test.ts",
@@ -61,7 +63,8 @@
     "test-ai-wind-tunnel-unit": "ts-mocha -p tsconfig.json --timeout 60000 --exit tests/ai-wind-tunnel.unit.test.ts",
     "test:agent-scale": "ts-mocha -p tsconfig.json --timeout 2700000 --exit tests/agent-scale.test.ts",
     "test-main-agent-scale": "export LOCAL_MODE=true && node scripts/cleanTestingData.js && pnpm run prepare-test-local && node scripts/cleanup.js && pnpm run test:agent-scale && node scripts/cleanup.js && node scripts/cleanTestingData.js",
-    "test-perf-unit": "ts-mocha -p tsconfig.json --timeout 60000 --exit tests/sfu-perf.unit.test.ts tests/agent-scale.unit.test.ts && node --test '../../scripts/perf/*.test.mjs'"
+    "test:link-scale": "ts-mocha -p tsconfig.json --timeout 600000 --exit tests/throttle-proxy.timing.test.ts tests/link-scale.test.ts",
+    "test-perf-unit": "ts-mocha -p tsconfig.json --timeout 60000 --exit tests/sfu-perf.unit.test.ts tests/sfu-faults.unit.test.ts tests/sfu-renegotiation.unit.test.ts tests/agent-scale.unit.test.ts tests/throttle-proxy.unit.test.ts tests/sfu-t21-logs.unit.test.ts && node --test '../../scripts/perf/*.test.mjs'"
   },
   "devDependencies": {
     "@coasys/ad4m": "link:../../core",
@@ -95,7 +98,7 @@
     "mocha": "*",
     "node-fetch": "^3.3.0",
     "node-wget-js": "^1.0.1",
-    "playwright-core": "^1.63.0",
+    "playwright-core": "^1.65.2",
     "react": "^17.0.1",
     "run-script-os": "^1.1.6",
     "sinon": "*",
@@ -111,5 +114,5 @@
     "uuid": "*",
     "ws": "^8.16.0"
   },
-  "version": "0.13.1-staging.23"
+  "version": "0.13.1-staging.26"
 }

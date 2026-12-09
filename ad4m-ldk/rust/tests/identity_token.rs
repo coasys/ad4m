@@ -48,6 +48,8 @@ fn receipt(version: u64) -> RecordReceipt {
         version,
         envelope: "QmEnvelope".into(),
         seq: 4,
+        kel_hash: "QmKelHash".into(),
+        time: 1_700_000_000,
         store: "did:key:zStore".into(),
         sig: "zReceiptSig".into(),
     }
@@ -62,7 +64,6 @@ fn signed_offer() -> SignedOffer {
             commit: "zCommit".into(),
             expires: 1_700_000_300,
             device_key: None,
-            bot: None,
         },
         by: SignedBy {
             key_id: "m1".into(),
@@ -125,7 +126,6 @@ impl IdentityCapability for Agent {
             head: head(),
             note: None,
             vouched: false,
-            pauses: Vec::new(),
         }))
     }
     async fn identity_head(&mut self, did: String) -> LanguageResult<Option<SignedHead>> {
@@ -354,7 +354,6 @@ fn pre_auth() -> PreInboxAuth {
     PreInboxAuth {
         address: "zPre".into(),
         sign: "z6MkDev".into(),
-        r: "zR".into(),
         store: "did:key:z6MkStore".into(),
         method: "GET".into(),
         path: "/v1/inbox/pre/zPre".into(),
@@ -534,6 +533,7 @@ fn identity_inbox_record_and_request_calls() {
     let write = InboxWrite {
         sealed: "AAAA".into(),
         bind: None,
+        ttl: None,
     };
     assert_eq!(
         block_on(lang.identity_inbox_put(joined.clone(), write.clone(), request()))
@@ -571,6 +571,7 @@ fn identity_inbox_record_and_request_calls() {
         wrapped: [("d1".to_string(), "AAAA".to_string())]
             .into_iter()
             .collect(),
+        key_hash: "QmKey".into(),
         recovery_key: None,
         recovery_attestation: None,
         nonce: "zNonce".into(),
@@ -628,15 +629,16 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
                 scid: "zScid".into(),
                 offer_id: "zOffer".into(),
                 sign: "z6MkDev".into(),
-                r: "zR".into(),
             }),
+            ttl: Some(60),
         },
-        json!({"sealed": "AAAA", "bind": {"scid": "zScid", "offerId": "zOffer", "sign": "z6MkDev", "r": "zR"}}),
+        json!({"sealed": "AAAA", "bind": {"scid": "zScid", "offerId": "zOffer", "sign": "z6MkDev"}, "ttl": 60}),
     );
     wire(
         &InboxWrite {
             sealed: "AAAA".into(),
             bind: None,
+            ttl: None,
         },
         json!({"sealed": "AAAA"}),
     );
@@ -654,7 +656,7 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
     );
     wire(
         &InboxAuth::Pre(pre_auth()),
-        json!({"address": "zPre", "sign": "z6MkDev", "r": "zR", "store": "did:key:z6MkStore", "method": "GET",
+        json!({"address": "zPre", "sign": "z6MkDev", "store": "did:key:z6MkStore", "method": "GET",
                "path": "/v1/inbox/pre/zPre", "nonce": "zNonce", "expires": 1_700_000_060u64, "sig": "zSig"}),
     );
     let req = serde_json::to_value(request()).unwrap();
@@ -665,9 +667,11 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
             wrapped: [("d1".to_string(), "AAAA".to_string())]
                 .into_iter()
                 .collect(),
+            key_hash: "QmKey".into(),
             recovery_key: Some("z6LSRec".into()),
             recovery_attestation: Some(RecoveryAttestation {
                 key_id: "m0".into(),
+                n: 2,
                 sig: "zAtt".into(),
             }),
             nonce: "zNonce".into(),
@@ -675,10 +679,10 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
             signer: "d1".into(),
             sig: "zSig".into(),
         },
-        json!({"version": 2, "wrapped": {"d1": "AAAA"}, "recoveryKey": "z6LSRec", "recoveryAttestation": {"keyId": "m0", "sig": "zAtt"},
+        json!({"version": 2, "wrapped": {"d1": "AAAA"}, "keyHash": "QmKey", "recoveryKey": "z6LSRec", "recoveryAttestation": {"keyId": "m0", "n": 2, "sig": "zAtt"},
                "nonce": "zNonce", "ciphertext": "BBBB", "signer": "d1", "sig": "zSig"}),
     );
-    let receipt_json = json!({"scid": "zScid", "version": 2, "envelope": "QmEnvelope", "seq": 4,
+    let receipt_json = json!({"scid": "zScid", "version": 2, "envelope": "QmEnvelope", "seq": 4, "kelHash": "QmKelHash", "time": 1_700_000_000u64,
                               "store": "did:key:zStore", "sig": "zReceiptSig"});
     wire(&receipt(2), receipt_json.clone());
     wire(
@@ -695,6 +699,7 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
                 wrapped: [("d1".to_string(), "AAAA".to_string())]
                     .into_iter()
                     .collect(),
+                key_hash: "QmKey".into(),
                 recovery_key: None,
                 recovery_attestation: None,
                 nonce: "zNonce".into(),
@@ -704,8 +709,8 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
             },
             receipt: receipt(2),
         },
-        json!({"record": {"version": 2, "wrapped": {"d1": "AAAA"}, "nonce": "zNonce", "ciphertext": "BBBB",
-                          "signer": "d1", "sig": "zSig"},
+        json!({"record": {"version": 2, "wrapped": {"d1": "AAAA"}, "keyHash": "QmKey", "nonce": "zNonce",
+                          "ciphertext": "BBBB", "signer": "d1", "sig": "zSig"},
                "receipt": receipt_json}),
     );
     wire(
@@ -757,24 +762,6 @@ fn identity_wire_types_use_ar01_field_names() {
     let note_json = json!({"did": "did:scid:zScid", "method": "email", "time": 4, "voucher": "did:key:zV", "sig": "zN"});
     wire(&note, note_json.clone());
 
-    let by = SignedBy {
-        key_id: "d2".into(),
-        kel_seq: 3,
-        kel_hash: "zH3".into(),
-    };
-    let by_json = json!({"keyId": "d2", "kelSeq": 3, "kelHash": "zH3"});
-    let pause = PauseRecord {
-        scid: "zScid".into(),
-        key_id: "d4".into(),
-        paused: true,
-        version: 2,
-        by,
-        sig: "zP".into(),
-        stored_at: 7,
-    };
-    let pause_json = json!({"scid": "zScid", "keyId": "d4", "paused": true, "version": 2, "by": by_json, "sig": "zP", "storedAt": 7});
-    wire(&pause, pause_json.clone());
-
     wire(
         &LogPage {
             events: vec![json!({"op": "incept"})],
@@ -782,9 +769,8 @@ fn identity_wire_types_use_ar01_field_names() {
             head: head(),
             note: Some(note),
             vouched: true,
-            pauses: vec![pause],
         },
-        json!({"events": [{"op": "incept"}], "appendedAt": [10], "head": head_json, "note": note_json, "vouched": true, "pauses": [pause_json]}),
+        json!({"events": [{"op": "incept"}], "appendedAt": [10], "head": head_json, "note": note_json, "vouched": true}),
     );
 
     wire(
@@ -822,13 +808,11 @@ fn identity_wire_types_use_ar01_field_names() {
             added: 1,
             revoked: None,
             unlinked: None,
-            bot: Some(json!({"can": ["read"], "expires": 99})),
-            expires: Some(99),
-            paused: false,
+            bot: true,
             head: head(),
         },
-        json!({"did": "did:scid:zScid", "keyId": "d3", "added": 1, "revoked": null, "unlinked": null, "bot": {"can": ["read"], "expires": 99},
-               "expires": 99, "paused": false, "head": head_json}),
+        json!({"did": "did:scid:zScid", "keyId": "d3", "added": 1, "revoked": null, "unlinked": null, "bot": true,
+               "head": head_json}),
     );
 
     wire(
@@ -918,14 +902,13 @@ fn optional_fields_read_when_missing() {
     // A store or a JS language may leave a null field out.
     let page: LogPage = serde_json::from_value(json!({"events": [], "appendedAt": [], "head": serde_json::to_value(head()).unwrap(), "vouched": false})).unwrap();
     assert_eq!(page.note, None);
-    assert!(page.pauses.is_empty());
     let req: AppendRequest = serde_json::from_value(json!({"events": []})).unwrap();
     assert_eq!((req.vouch, req.pow), (None, None));
 }
 
 #[test]
 fn offer_wire_types_use_ar02_field_names() {
-    // Unbound, non-bot offer: deviceKey and bot are left out, not null.
+    // Unbound offer: deviceKey is left out, not null.
     wire(
         &signed_offer(),
         json!({"offer": {"scid": "zScid", "offerId": "zOffer", "kind": "device", "commit": "zCommit", "expires": 1_700_000_300},
@@ -934,13 +917,12 @@ fn offer_wire_types_use_ar02_field_names() {
     let bound = Offer {
         kind: OfferKind::Bot,
         device_key: Some("z6MkBot".into()),
-        bot: Some(json!({"can": ["post"], "expires": 9})),
         ..signed_offer().offer
     };
     wire(
         &bound,
         json!({"scid": "zScid", "offerId": "zOffer", "kind": "bot", "commit": "zCommit", "expires": 1_700_000_300,
-               "deviceKey": "z6MkBot", "bot": {"can": ["post"], "expires": 9}}),
+               "deviceKey": "z6MkBot"}),
     );
     assert_eq!(
         serde_json::to_value(OfferKind::Node).unwrap(),

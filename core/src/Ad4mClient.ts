@@ -6,7 +6,6 @@ import { RuntimeClient } from './runtime/RuntimeClient'
 import { ExpressionClient } from './expression/ExpressionClient'
 import { AIClient } from './ai/AIClient'
 import { IdentityClient } from './identity/IdentityClient'
-import { BotClient } from './bot/BotClient'
 import { HostClient } from './host/HostClient'
 import { DataClient } from './data/DataClient'
 import { ApiClient, EventFilter } from './apiClient'
@@ -36,7 +35,6 @@ export class Ad4mClient {
     #runtimeClient: RuntimeClient
     #aiClient: AIClient
     #identityClient: IdentityClient
-    #botClient: BotClient
     #hostClient: HostClient
     #dataClient: DataClient
 
@@ -59,7 +57,6 @@ export class Ad4mClient {
         this.#perspectiveClient.setAIClient(this.#aiClient)
         this.#runtimeClient = new RuntimeClient(baseUrl, token, this.#apiClient)
         this.#identityClient = new IdentityClient(baseUrl, token, this.#apiClient)
-        this.#botClient = new BotClient(baseUrl, token, this.#apiClient)
         this.#hostClient = new HostClient(baseUrl, token, this.#apiClient)
         this.#dataClient = new DataClient(baseUrl, token, this.#apiClient)
 
@@ -116,19 +113,6 @@ export class Ad4mClient {
         return this.#dataClient
     }
 
-    /** Bots that act for a person under the person's grant. */
-    get bot(): BotClient {
-        return this.#botClient
-    }
-
-    /**
-     * Sends `reason` as `meta.reason` with every call from now on; `undefined` stops. A bot's
-     * write or join needs a reason, which its owner reads in the bot's activity log.
-     */
-    setReason(reason: string | undefined): void {
-        this.#apiClient.setReason(reason)
-    }
-
     /**
      * Call `handler` with every `type` event, or only those about
      * `filter.perspective`. The payload is typed by the executor's event
@@ -166,7 +150,9 @@ export class Ad4mClient {
      * token `agent.renewSession` answers, so a socket that reconnects after the
      * old token expired still opens. A socket opened with a different token is
      * replaced — its session is that token's principal's — while calls in
-     * flight on it finish there.
+     * flight on it finish there. The token must act as the same principal: the
+     * client's mirror keeps values that outlive a socket (expressions, other
+     * agents' profiles), so another principal needs a new client.
      */
     setToken(token: string): void {
         this.#token = token

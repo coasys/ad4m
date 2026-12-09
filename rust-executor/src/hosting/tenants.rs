@@ -822,7 +822,7 @@ fn did_hash(did_scid: &str) -> String {
 }
 
 /// `host.leave` (AR-05 4.9.2): the tenant takes no new writes, its data stays (`Detached`)
-/// or goes with its data key (`Deleted`), then its sessions and key end.
+/// or is deleted (`Deleted`), then its sessions and key end.
 pub async fn leave(
     env: &dyn HostEnv,
     tenant_id: &str,
@@ -924,7 +924,7 @@ pub async fn remove_tenant(env: &dyn HostEnv, tenant_id: &str) -> Result<bool, H
 /// The gate for a guest who kept their work (AR-05 4.5.7): checks 1, 3, 5, 8, then 6 (only
 /// `Anyone` admits: a claim carries no invite) and 7. Called by the guest claim inside the
 /// executor, not an RPC method. The record keeps the guest's `users` row (`username` is its
-/// id), wallet key and data key.
+/// id) and wallet key.
 pub async fn admit_claimed_guest(
     env: &dyn HostEnv,
     username: &str,

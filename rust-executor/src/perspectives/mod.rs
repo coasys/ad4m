@@ -1,5 +1,11 @@
+// AI: not in the web executor (wasm32).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod agent_session;
+#[cfg(target_arch = "wasm32")]
+#[path = "../web/stubs/agent_session.rs"]
 pub(crate) mod agent_session;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod agent_session_tests;
 pub mod auto_processor;
 pub(crate) mod content_address;
@@ -18,10 +24,16 @@ pub(crate) mod hardwired_class;
 pub(crate) mod hosted_status;
 pub(crate) mod ingest;
 pub mod instances;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod interpretation;
+#[cfg(target_arch = "wasm32")]
+#[path = "../web/stubs/interpretation.rs"]
 pub mod interpretation;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod interpretation_e2e;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod interpretation_harness_e2e;
 // `pub(crate)` so test modules outside `perspectives` (e.g. the MCP flow
 // tools, which read flow state through the same loaders) can seed a real
@@ -30,6 +42,7 @@ mod interpretation_harness_e2e;
 #[cfg(test)]
 mod ingest_proof_tests;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod interpretation_test_support;
 pub mod memory_diagnostics;
 pub mod migration;
@@ -88,12 +101,10 @@ static FAIL_METADATA_SWEEP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::ne
 
 /// Remove the links in the store's metadata vocabulary that `p`'s store holds
 /// (see [`sparql_store::SparqlStore::purge_link_metadata_links`]).
-fn sweep_link_metadata(p: &PerspectiveInstance) -> Result<usize, deno_core::anyhow::Error> {
+fn sweep_link_metadata(p: &PerspectiveInstance) -> Result<usize, anyhow::Error> {
     #[cfg(test)]
     if FAIL_METADATA_SWEEP.lock().unwrap().contains(&p.uuid) {
-        return Err(deno_core::anyhow::anyhow!(
-            "induced metadata-vocabulary sweep failure"
-        ));
+        return Err(anyhow::anyhow!("induced metadata-vocabulary sweep failure"));
     }
     p.sparql_store.purge_link_metadata_links()
 }
@@ -119,13 +130,6 @@ pub(crate) fn get_app_data_path() -> Option<String> {
     APP_DATA_PATH.read().unwrap().clone()
 }
 
-/// Sets the data folder to `path` and answers the one it replaces: tests put the folder they
-/// set back.
-#[cfg(test)]
-pub(crate) fn replace_app_data_path(path: Option<String>) -> Option<String> {
-    std::mem::replace(&mut *APP_DATA_PATH.write().unwrap(), path)
-}
-
 #[derive(Serialize, Deserialize, Debug)]
 pub struct SerializedPerspective {
     #[serde(flatten)]
@@ -140,9 +144,8 @@ static OPENED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
 /// Opens every perspective in the database at start-up and marks them opened once all the
 /// tasks have ended, whether each opened or not (see [`opened`]).
 pub fn open_at_start() {
-    finish_interrupted_removals();
     let tasks = initialize_from_db();
-    tokio::spawn(async move {
+    crate::rt::spawn(async move {
         for task in tasks {
             let _ = task.await;
         }
@@ -158,7 +161,7 @@ pub async fn opened() {
 
 /// Open every perspective in the database, each in its own task. Returns the
 /// tasks, so a test can wait for them.
-pub fn initialize_from_db() -> Vec<tokio::task::JoinHandle<()>> {
+pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
     let mut tasks = Vec::new();
     let handles = crate::db_backend::db_backend()
         .get_all_perspectives()
@@ -180,7 +183,7 @@ pub fn initialize_from_db() -> Vec<tokio::task::JoinHandle<()>> {
         }
 
         // Spawn async task to initialize perspective
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::rt::spawn(async move {
             let p = PerspectiveInstance::new(handle_clone.clone(), None);
 
             // Run literal:// → literal: URI migration (idempotent)
@@ -303,7 +306,7 @@ pub fn initialize_from_db() -> Vec<tokio::task::JoinHandle<()>> {
 
             if should_start_tasks {
                 // Start background tasks
-                tokio::spawn(p.start_background_tasks());
+                crate::rt::spawn(p.start_background_tasks());
             }
         }));
     }
@@ -345,7 +348,7 @@ pub async fn add_perspective(
     }
 
     let p = PerspectiveInstance::new(handle.clone(), created_from_join);
-    tokio::spawn(p.clone().start_background_tasks());
+    crate::rt::spawn(p.clone().start_background_tasks());
 
     {
         let mut perspectives = PERSPECTIVES.write().unwrap();
@@ -557,10 +560,6 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
         log::error!("Error removing perspective from db: {}", e);
     }
 
-    // The files go, then the key: the SPARQL store is plain on disk, and the key shreds the
-    // perspective's sealed rows wherever a copy of them is left.
-    destroy_perspective_store(uuid);
-
     if let Some(ref instance) = removed_instance {
         // Drop any link-language -> perspective cache entries that
         // pointed at this uuid. Without this, the cache keeps a
@@ -581,6 +580,21 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
                 }
             })
             .await;
+
+        // Clean up the per-perspective SPARQL (Oxigraph/RocksDB) directory
+        if let Some(db_path) = perspective_dir(uuid) {
+            if db_path.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&db_path) {
+                    log::warn!(
+                        "Failed to remove SPARQL store directory for perspective {}: {}",
+                        uuid,
+                        e
+                    );
+                } else {
+                    log::debug!("Cleaned up SPARQL store directory for perspective {}", uuid);
+                }
+            }
+        }
 
         let recipients = event_recipients(&instance.persisted.snapshot());
         publish_list_event(
@@ -606,44 +620,10 @@ pub(crate) fn perspective_dir(uuid: &str) -> Option<std::path::PathBuf> {
     })
 }
 
-/// Deletes perspective `uuid`'s folder (its SPARQL store), then destroys its store key. A
-/// folder that does not delete is logged and the key still goes: with the rows deleted, the
-/// key protects nothing but their sealed copies, which must stop opening.
-fn destroy_perspective_store(uuid: &str) {
-    if let Some(dir) = perspective_dir(uuid) {
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => log::debug!("Deleted the SPARQL store of perspective {uuid}"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!("Failed to remove the SPARQL store of perspective {uuid}: {e}"),
-        }
-    }
-    if let Err(e) = crate::db_backend::db_backend().destroy_perspective_store(uuid) {
-        log::error!("Could not destroy the store key of removed perspective {uuid}: {e}");
-    }
-}
-
-/// Finishes removals that stopped between deleting a perspective's rows and destroying its
-/// store key (a crash, a kill): each keyring store of a perspective with no handle loses its
-/// folder and its key. Runs at start, before any perspective opens.
-fn finish_interrupted_removals() {
-    match crate::db_backend::db_backend().perspective_stores_without_handle() {
-        Ok(orphans) => {
-            for uuid in orphans {
-                log::warn!(
-                    "Finishing the removal of perspective {uuid}: its store key outlived it"
-                );
-                destroy_perspective_store(&uuid);
-            }
-        }
-        Err(e) => log::warn!("Could not look for perspectives whose removal stopped: {e}"),
-    }
-}
-
 pub fn handle_perspective_diff_from_link_language(diff: PerspectiveDiff, language_address: String) {
-    tokio::spawn(handle_perspective_diff_from_link_language_impl(
-        diff,
-        language_address,
-    ));
+    crate::languages::language_runtime_handle::spawn_host_task(
+        handle_perspective_diff_from_link_language_impl(diff, language_address),
+    );
 }
 
 /// Register a mapping from link_language address to PerspectiveHandle for fast signal routing
@@ -656,17 +636,6 @@ pub fn register_link_language_perspective(language_address: String, handle: Pers
         .write()
         .unwrap()
         .insert(language_address, handle);
-}
-
-/// Routes `link_language` to `handle` in the cache, as a neighbourhood's start does; `None`
-/// removes the route.
-#[cfg(test)]
-pub(crate) fn route_link_language_for_test(link_language: &str, handle: Option<PerspectiveHandle>) {
-    let mut cache = LINK_LANG_TO_PERSPECTIVE_HANDLE.write().unwrap();
-    match handle {
-        Some(handle) => cache.insert(link_language.to_string(), handle),
-        None => cache.remove(link_language),
-    };
 }
 
 /// Look up PerspectiveHandle by link language address from cache
@@ -744,10 +713,9 @@ pub fn handle_sync_state_changed_from_link_language(
     state: PerspectiveState,
     language_address: String,
 ) {
-    tokio::spawn(handle_sync_state_changed_from_link_language_impl(
-        state,
-        language_address,
-    ));
+    crate::languages::language_runtime_handle::spawn_host_task(
+        handle_sync_state_changed_from_link_language_impl(state, language_address),
+    );
 }
 
 pub async fn handle_sync_state_changed_from_link_language_impl(
@@ -775,8 +743,10 @@ pub fn handle_telepresence_signal_from_link_language(
         signal.verify_signatures();
         publish_telepresence_signal(handle, signal, recipient_did);
     } else {
-        // Slow path: need to look up perspective by language address
-        tokio::spawn(handle_telepresence_signal_from_link_language_impl(
+        // Slow path: need to look up perspective by language address. Not
+        // `spawn_host_task`: a signal must not wait behind the language's diff ingests,
+        // and signals need no order.
+        crate::rt::spawn(handle_telepresence_signal_from_link_language_impl(
             signal,
             language_address,
             recipient_did,
@@ -886,9 +856,15 @@ pub async fn import_perspective(
     // `instance.links` is already `LinkExpression`. Decorating just to persist
     // would convert back at the store boundary. Missing status defaults to
     // Local, matching the previous decorate path (not Shared).
+    // A link in the store's own metadata vocabulary is skipped, as
+    // `SparqlStore::reload` and `import_links_file` skip it: no store keeps
+    // one, and the write path refuses it, which would fail the whole import.
     let additions: Vec<crate::types::LinkExpression> = instance
         .links
         .into_iter()
+        .filter(|link| {
+            !sparql_store::is_link_metadata(link.data.predicate.as_deref().unwrap_or(""))
+        })
         .map(|mut link| {
             if link.status.is_none() {
                 link.status = Some(LinkStatus::Local);
@@ -1005,41 +981,6 @@ mod tests {
             .is_some());
     }
 
-    /// A removed perspective's SPARQL store is deleted from the data folder, also when the
-    /// perspective was not loaded; another perspective's store stays.
-    #[tokio::test]
-    async fn removing_a_perspective_deletes_its_sparql_store() {
-        setup();
-        let folder = tempfile::tempdir().unwrap();
-        let before = APP_DATA_PATH.read().unwrap().clone();
-        set_app_data_path(folder.path().to_string_lossy().to_string());
-
-        let gone = PerspectiveHandle::new_from_name("removed".to_string());
-        let kept = PerspectiveHandle::new_from_name("kept".to_string());
-        add_perspective(gone.clone(), None).await.unwrap();
-        add_perspective(kept.clone(), None).await.unwrap();
-        let store_of = |uuid: &str| folder.path().join("perspectives").join(uuid);
-        assert!(store_of(&gone.uuid).join("sparql_store").is_dir());
-
-        remove_perspective(&gone.uuid).await;
-        assert!(!store_of(&gone.uuid).exists());
-        assert!(store_of(&kept.uuid).join("sparql_store").is_dir());
-
-        // Not loaded (as after a failed start): its folder goes all the same.
-        let unloaded = PERSPECTIVES
-            .write()
-            .unwrap()
-            .remove(&kept.uuid)
-            .and_then(|lock| lock.into_inner().ok())
-            .unwrap();
-        unloaded.teardown_background_tasks().await;
-        drop(unloaded);
-        assert!(remove_perspective(&kept.uuid).await.is_none());
-        assert!(!store_of(&kept.uuid).exists());
-
-        *APP_DATA_PATH.write().unwrap() = before;
-    }
-
     #[tokio::test]
     async fn test_perspective_import_export() {
         setup();
@@ -1114,6 +1055,45 @@ mod tests {
         assert_eq!(imported_links[0].data.source, test_link.data.source);
         assert_eq!(imported_links[0].proof.signature, test_link.proof.signature);
 
+        remove_perspective(&handle.uuid).await;
+    }
+
+    #[tokio::test]
+    async fn an_import_skips_a_link_in_the_store_metadata_vocabulary() {
+        setup();
+        let handle = PerspectiveHandle::new_from_name("Import with metadata".to_string());
+        let link = |predicate: &str| LinkExpression {
+            author: "did:test:author".to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            data: Link {
+                source: "test://source".to_string(),
+                predicate: Some(predicate.to_string()),
+                target: "test://target".to_string(),
+            },
+            proof: ExpressionProof {
+                key: "test-key".to_string(),
+                signature: "test-signature".to_string(),
+                anchor: None,
+            },
+            status: Some(LinkStatus::Local),
+        };
+        let metadata = "ad4m://system/status";
+        assert!(sparql_store::is_link_metadata(metadata));
+
+        import_perspective(SerializedPerspective {
+            handle: handle.clone(),
+            links: vec![link("test://predicate"), link(metadata)],
+        })
+        .await
+        .expect("the metadata link is skipped, not a failure");
+
+        let links = get_perspective(&handle.uuid)
+            .unwrap()
+            .get_links(&LinkQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].data.predicate.as_deref(), Some("test://predicate"));
         remove_perspective(&handle.uuid).await;
     }
 

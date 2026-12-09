@@ -40,23 +40,17 @@ import type { AiUpstreamModelParams } from "./AiUpstreamModelParams";
 import type { ApplyTemplateRequest } from "./ApplyTemplateRequest";
 import type { Apps } from "./Apps";
 import type { AttachNoteParams } from "./AttachNoteParams";
-import type { BotActivity } from "./BotActivity";
-import type { BotAgent } from "./BotAgent";
-import type { BotLogParams } from "./BotLogParams";
-import type { BotParams } from "./BotParams";
 import type { CallSessionInfo } from "./CallSessionInfo";
 import type { CancelJoinParams } from "./CancelJoinParams";
 import type { ClaimOfferParams } from "./ClaimOfferParams";
 import type { ClaimOfferResult } from "./ClaimOfferResult";
 import type { ComputeLogEntry } from "./ComputeLogEntry";
 import type { CosignInceptParams } from "./CosignInceptParams";
-import type { CreateBotParams } from "./CreateBotParams";
 import type { CreateExpressionRequest } from "./CreateExpressionRequest";
 import type { CreateInviteParams } from "./CreateInviteParams";
 import type { CreateInviteResult } from "./CreateInviteResult";
 import type { CreatePerspectiveRequest } from "./CreatePerspectiveRequest";
 import type { CreateUserRequest } from "./CreateUserRequest";
-import type { CreatedBot } from "./CreatedBot";
 import type { DataChunk } from "./DataChunk";
 import type { DataExportChunkParams } from "./DataExportChunkParams";
 import type { DataExportPrepareParams } from "./DataExportPrepareParams";
@@ -96,6 +90,7 @@ import type { FlowStateEntry } from "./FlowStateEntry";
 import type { FriendsListRequest } from "./FriendsListRequest";
 import type { GenerateAgentRequest } from "./GenerateAgentRequest";
 import type { GenerateJwtRequest } from "./GenerateJwtRequest";
+import type { HolderFact } from "./HolderFact";
 import type { HostInfo } from "./HostInfo";
 import type { HostJoinStatus } from "./HostJoinStatus";
 import type { HostJoinStatusParams } from "./HostJoinStatusParams";
@@ -115,6 +110,7 @@ import type { InboxEntry } from "./InboxEntry";
 import type { InboxPutParams } from "./InboxPutParams";
 import type { InboxStored } from "./InboxStored";
 import type { InteractionMeta } from "./InteractionMeta";
+import type { InterpretationOverlaysParams } from "./InterpretationOverlaysParams";
 import type { InviteView } from "./InviteView";
 import type { JoinAccepted } from "./JoinAccepted";
 import type { JoinCancelled } from "./JoinCancelled";
@@ -127,7 +123,6 @@ import type { JsonValue } from "./serde_json/JsonValue";
 import type { KeyOwner } from "./KeyOwner";
 import type { KeyOwnerParams } from "./KeyOwnerParams";
 import type { KeySessionResult } from "./KeySessionResult";
-import type { KeyringSummary } from "./KeyringSummary";
 import type { LanguageAddressParams } from "./LanguageAddressParams";
 import type { LanguageHandle } from "./LanguageHandle";
 import type { LanguageListParams } from "./LanguageListParams";
@@ -252,7 +247,6 @@ import type { SessionChallenge } from "./SessionChallenge";
 import type { SessionInfo } from "./SessionInfo";
 import type { SetConfigParams } from "./SetConfigParams";
 import type { SetConfigResult } from "./SetConfigResult";
-import type { SetGrantParams } from "./SetGrantParams";
 import type { SetHostRatesRequest } from "./SetHostRatesRequest";
 import type { SetHotWalletAddressRequest } from "./SetHotWalletAddressRequest";
 import type { SetLogFilterParams } from "./SetLogFilterParams";
@@ -281,19 +275,11 @@ import type { SfuSendDataParams } from "./SfuSendDataParams";
 import type { SfuSetConfigParams } from "./SfuSetConfigParams";
 import type { SfuStatus } from "./SfuStatus";
 import type { ShapeSummary } from "./ShapeSummary";
+import type { SignHolderFactParams } from "./SignHolderFactParams";
 import type { SignMessageRequest } from "./SignMessageRequest";
 import type { SignSessionStatementParams } from "./SignSessionStatementParams";
 import type { SignedHead } from "./SignedHead";
 import type { SignedKeyStatement } from "./SignedKeyStatement";
-import type { StorageReencryptParams } from "./StorageReencryptParams";
-import type { StorageReencryptResult } from "./StorageReencryptResult";
-import type { StorageRotatePersonKeyParams } from "./StorageRotatePersonKeyParams";
-import type { StorageRotatePersonKeyResult } from "./StorageRotatePersonKeyResult";
-import type { StorageRotateSecretParams } from "./StorageRotateSecretParams";
-import type { StorageRotateSecretResult } from "./StorageRotateSecretResult";
-import type { StorageStatus } from "./StorageStatus";
-import type { StorageUnlockParams } from "./StorageUnlockParams";
-import type { StorageUnlockResult } from "./StorageUnlockResult";
 import type { StoredRecord } from "./StoredRecord";
 import type { TenantUsage } from "./TenantUsage";
 import type { TenantView } from "./TenantView";
@@ -381,11 +367,6 @@ export interface RpcMethods {
   "ai.updateEndpoint": { params: AiUpdateEndpointParams; result: AiEndpoint };
   "ai.updateModel": { params: AiUpdateModelParams; result: boolean };
   "ai.updateTask": { params: AiUpdateTaskParams; result: AITask };
-  "bot.createAgent": { params: CreateBotParams; result: CreatedBot };
-  "bot.grant": { params: BotParams; result: BotAgent };
-  "bot.list": { params: Record<string, never>; result: Array<BotAgent> };
-  "bot.log": { params: BotLogParams; result: Array<BotActivity> };
-  "bot.setGrant": { params: SetGrantParams; result: BotAgent };
   "data.exportChunk": { params: DataExportChunkParams; result: DataChunk };
   "data.exportPrepare": { params: DataExportPrepareParams; result: DataExportPrepared };
   "data.importBegin": { params: DataImportBeginParams; result: DataImportBegun };
@@ -444,6 +425,7 @@ export interface RpcMethods {
   "identity.requests": { params: RequestsParams; result: Array<DeviceRequest> };
   "identity.resetLog": { params: ResetLogParams; result: boolean };
   "identity.resolve": { params: ResolveParams; result: DidResolutionResult };
+  "identity.signHolderFact": { params: SignHolderFactParams; result: HolderFact };
   "identity.status": { params: Record<string, never>; result: IdentityStatus };
   "identity.unlinkSelf": { params: Record<string, never>; result: SignedHead };
   "identity.unwrapRecordKey": { params: UnwrapRecordKeyParams; result: RecordKey };
@@ -483,7 +465,7 @@ export interface RpcMethods {
   "perspective.flowValidOutputs": { params: PerspectiveFlowValidOutputsParams; result: Array<ValidOutput> };
   "perspective.get": { params: PerspectiveUuidParams; result: PerspectiveHandle | null };
   "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
-  "perspective.interpretationOverlays": { params: PerspectiveUuidParams; result: Array<OverlayView> };
+  "perspective.interpretationOverlays": { params: InterpretationOverlaysParams; result: Array<OverlayView> };
   "perspective.linkMutations": { params: PerspectiveLinkMutationsParams; result: PerspectiveLinkDiff };
   "perspective.mintFlowReceipt": { params: PerspectiveMintFlowReceiptParams; result: PerspectiveMintFlowReceiptResult };
   "perspective.modelQuery": { params: PerspectiveModelQueryParams; result: string };
@@ -547,7 +529,6 @@ export interface RpcMethods {
   "runtime.setLogFilter": { params: SetLogFilterParams; result: LogFilter };
   "runtime.setStatus": { params: SetStatusRequest; result: boolean };
   "runtime.setUnytMembraneProof": { params: SetUnytMembraneProofRequest; result: boolean };
-  "runtime.storageStatus": { params: Record<string, never>; result: StorageStatus };
   "runtime.tlsDomain": { params: Record<string, never>; result: string | null };
   "runtime.unytAgentKey": { params: Record<string, never>; result: null };
   "runtime.unytHotAgentPubkey": { params: Record<string, never>; result: null };
@@ -578,11 +559,6 @@ export interface RpcMethods {
   "sfu.startRoom": { params: SfuRoomParams; result: SfuRoomInfo };
   "sfu.status": { params: Record<string, never>; result: SfuStatus };
   "sfu.stopRoom": { params: SfuRoomParams; result: boolean };
-  "storage.keys": { params: Record<string, never>; result: KeyringSummary };
-  "storage.reencrypt": { params: StorageReencryptParams; result: StorageReencryptResult };
-  "storage.rotatePersonKey": { params: StorageRotatePersonKeyParams; result: StorageRotatePersonKeyResult };
-  "storage.rotateSecret": { params: StorageRotateSecretParams; result: StorageRotateSecretResult };
-  "storage.unlock": { params: StorageUnlockParams; result: StorageUnlockResult };
   "user.create": { params: CreateUserRequest; result: UserCreationResult };
   "user.credits": { params: UsersSetCreditsParams; result: boolean };
   "user.currentSession": { params: Record<string, never>; result: SessionInfo };
@@ -628,9 +604,6 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "ai.sessionList",
   "ai.sessionMessages",
   "ai.tasks",
-  "bot.grant",
-  "bot.list",
-  "bot.log",
   "expression.get",
   "expression.getMany",
   "expression.getRaw",
@@ -695,7 +668,6 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "runtime.networkMetrics",
   "runtime.notifications",
   "runtime.outbox",
-  "runtime.storageStatus",
   "runtime.tlsDomain",
   "runtime.unytAgentKey",
   "runtime.unytHotAgentPubkey",
@@ -711,7 +683,6 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "sfu.sfuPeerForNeighbourhood",
   "sfu.sfuPeersForNeighbourhood",
   "sfu.status",
-  "storage.keys",
   "user.currentSession",
   "user.list",
   "user.multiUserEnabled",
@@ -730,7 +701,6 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "ai.pullModel",
   "ai.removeEndpoint",
   "ai.updateEndpoint",
-  "bot.createAgent",
   "data.exportPrepare",
   "data.importCommit",
   "host.leave",

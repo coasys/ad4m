@@ -18,6 +18,10 @@ cargo test --release -- --test-threads=1 <name>   # one test
 cd .. && pnpm run test-main                        # JS integration suites against built binary; pkill -9 ad4m-executor first
 ```
 
+**Formatting:** run `scripts/fmt.sh` from the repo root (`--check` before a push), not
+`cargo fmt` alone. `src/lib.rs` pulls `lib_native.rs` and `lib_wasm.rs` in with `include!`,
+which rustfmt does not follow, so `cargo fmt` skips every module of this crate and exits 0.
+
 `--release` and `--test-threads=1` are required: the tests share global singletons, and some
 are time-sensitive and expect a release build.
 
@@ -36,12 +40,11 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 
 | Module | Role | Doc |
 |---|---|---|
-| `lib.rs` | Boot sequence (`run()`): config → data-folder lock → admin credential → storage secret out of the config → private dirs (0700) → `StorageGate` (sealed: the API starts early and `run` waits for `storage.unlock`) → wallet/db backends → `Ad4mDb` → `AIService` → `AgentService` → runtime → V8 → `LanguageController` → perspectives → axum. Order is hand-maintained. | — |
+| `lib.rs` | Boot sequence (`run()`): config → wallet/db backends → `Ad4mDb` → `AIService` → `AgentService` → runtime → V8 → `LanguageController` → perspectives → axum. Order is hand-maintained. | — |
 | `config.rs` | `Ad4mConfig` + global config accessor | — |
 | `config_file.rs` | The `run --config` JSON file shared with the launcher (`launcher-state.json` key names), secret resolution (`AD4M_*_FILE`), and the one mapping to `Ad4mConfig` | `docs-src/pages/developer-guides/executor-config.mdx` |
 | `config_rpc.rs` | The config file as RPC (`runtime.config`, `runtime.setConfig`, handlers in `api/config_ws.rs`): key classes (`restart`, `machine`), atomic 0600 writes, pinned keys, validators (`register_config_key`), `config-changed`. A value is written only when the file still maps to `Ad4mConfig` as the next start maps it (`to_ad4m_config`), else `invalid` | — |
 | `exit.rs` | The run contract a supervisor reads: `ExitReason` (0, 75, 78, 79, 80), `StartRefused`, the graceful stop (`request_shutdown`), `--watch-stdin` (`stop_when_closed`, on the process's buffered `Stdin`, after the custody line when `--custody-channel` took one), the data-folder lock (`executor.lock`, taken before the log folder rotates, so a refused start leaves the running executor's log alone and reports to stdout), no core dumps on Linux | — |
-| `at_rest/` | Data at rest: the operator secret (`secret_source.rs`: `AD4M_STORAGE_SECRET_FILE`, 64 hex, refused on the data folder's disk unless `allow_secret_on_data_disk`), the keyring file (`keyring_file.rs`: `keyring.json`, atomic 0600 writes), the data keys under a root derived from the secret (`data_keys.rs`), the languages' storage files sealed under their store's key (`lang_storage.rs`: `AD4MSEAL` files behind `LANGUAGE_CONTROLLER.readStorageFile`/`writeStorageFile`, the start step that seals plaintext ones; non-system language isolates get no Deno file permission), the agent passphrase (`agent_passphrase.rs`: derived from the root for an agent generated with a keyring; for an older agent, held sealed in the keyring after the first unlock that opens `agent.json` with it; `run` unlocks the agent from it, `AgentService::unlock_with_keys`), the rotations (`data_keys.rs`: `rotate_root` moves the keyring to a new secret in one keyring write, every root wrap re-wrapped and a derived agent passphrase held from then on; `rotate_person` gives a person's data key a new version; `rotation.rs`: a store's re-encryption, which makes a new store key version current, seals again every value and language file still under an older one, then retires the older ones; never the executor's own store, whose SQLCipher key is set once per process), the sealed platform snapshot (`archive.rs`: `AD4MARCH` segments; `perspective_snapshot.rs` seals each perspective's part under that store's Archive subkey inside an outer archive under the executor's, so deleting a person shreds the contents of their part of every earlier snapshot, not the outer manifest entry, which still names the perspective's uuid and its part's size until the next snapshot; a store's re-encryption takes a new snapshot before it retires the old key version, so the newest snapshot never holds a part under a retired version, and a restore that meets one fails naming the perspective rather than leaving it out; every snapshot upload holds one lock, `snapshot_lock`, from sealing to the end of its PUT and a re-encryption holds it across its replacement snapshot and the retirement, so an older upload cannot land after the replacement (lock order: snapshot lock, then the languages' files lock); a start whose restore failed refuses every snapshot upload, logged each time, until a restart restores, so the remote snapshot is never replaced by the empty set the executor began with: an operator fixes the cause the restore error names and restarts), and the `StorageGate` (sealed, unlocking, open) behind `storage.unlock`, `storage.keys`, `runtime.storageStatus` (`keyringExists` is false only on a first start; `keyringId` shows in both cases), `storage.rotateSecret`, `storage.rotatePersonKey`, `storage.reencrypt` and `storage-state-changed` | — |
 | `log_files.rs` | `--log-dir`: one file per run (`executor-0.log`), five runs kept, 50 MiB cap per file, `tail` for `runtime.logTail` | — |
 | `api/` | axum WS RPC (`/api/v1/ws`), event stream, OpenAI-compatible `/v1` | `src/api/AGENTS.md` |
 | `mcp/` | MCP server + tools (static + SHACL-generated dynamic tools) | `src/mcp/AGENTS.md` |
@@ -54,7 +57,6 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `holochain_service/` | Embedded Holochain conductor behind an actor channel; signal fan-in | `src/holochain_service/AGENTS.md` |
 | `agent/` | Agent keys/DID, signing, multi-user (managed agents by DID; a user's email is only the login name), `capabilities/` (auth tokens, capability defs) | — |
 | `identity/` | `did:scid:coasys:1` on the executor: `KelCache` (key logs on `ad4m-hash-chain`'s `SqliteChainStore` in `ad4m_db.sqlite`), the agent-language backend, the operator record and first-link rule, `ClaimService`, the `identity.*` calls (handlers in `api/identity_ws.rs`), the device inbox, the private record and the request box, the `identity-fork`, `link-ticket` and `inbox-message` events | `src/identity/AGENTS.md` |
-| `bots/` | Bots: managed agents whose key the owner's log marks as a bot's, the owner's grant (spaces, actions, pause, revoke) checked before the guard of every call a bot makes, the activity log with each write's reason, `bot.*` | `src/bots/AGENTS.md` |
 | `db.rs`, `db/` | All SQLite access (`rusqlite`): `impl Ad4mDb` in `db.rs` plus child modules in `db/`. Executor code reaches it through `db_backend::db_backend()`, never `Ad4mDb` directly. Perspective **links** are not here (they are in `perspectives/sparql_store.rs`); `db` holds handles, diffs, agent data, AI models/tasks, users, billing, notifications. | `src/db/AGENTS.md` |
 | `db_backend.rs` | `DbBackend`: the executor's database, one domain method per `Ad4mDb` method that executor code calls (`ad4m_db_methods!`), plus key-value methods for the shared records. `LocalDb` runs on SQLite; `SharedDb` (`config.db_backend == "shared"`) serves the key-value methods from the platform Worker over HTTP and every domain method from SQLite | `src/db/AGENTS.md` |
 | `metrics.rs` | Resource counters for `GET /metrics` (`api/metrics.rs`): `PerspectiveCounters` on each `PerspectiveInstance` (`metrics` field), `LanguageCallStats` on each `LanguageRuntimeHandle`, `UserCounters` per acting DID, two executor-wide gauges. Hot paths only add to atomics; a client query counts from `query_gate` until its `EvalStop` drops; link writes count in `write_link_diff`, for the caller of the RPC request (`metrics::as_caller` in `HandlerMap::dispatch`); gauges owned elsewhere (subscriptions, owners, store bytes) are read at scrape time | — |
@@ -77,7 +79,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - **The run contract** (`exit.rs`), for a supervisor (the desktop app, systemd, a host). Exit
   codes: 0 stopped (`runtime.quit`, SIGTERM, SIGINT, stdin closed with `--watch-stdin true`),
   75 `runtime.restart`, 78 a refused config (the CLI's resolve, the admin-credential check,
-  `--custody-channel` with multi-user mode, without a custody credential on stdin's first line,
+  `--custody-channel` with multi-user mode, without a custody credential of at least 32 bytes
+  on stdin's first line,
   or with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set), 79 another
   executor holds
   `<app_data_path>/executor.lock`, 80 the API port does not bind; any other code is a crash.
@@ -86,36 +89,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   listener is bound, the last step of `run`. The admin credential comes from the environment
   (`AD4M_ADMIN_CREDENTIAL`, or `AD4M_ADMIN_CREDENTIAL_FILE`), never from a file the executor
   writes; a supervisor gives a new one at each start. On Linux `run` sets `RLIMIT_CORE = 0`
-  and `PR_SET_DUMPABLE = 0`; the `ad4m-executor` binary does so again first thing in `main`.
-- **Sealed start.** No store opens before the operator secret. With `storage_secret` in the
-  config (the CLI reads `AD4M_STORAGE_SECRET_FILE`; the launcher passes one from the OS
-  keyring), `run` unlocks the keyring and goes on. Without it, or when that unlock fails, the
-  executor comes up **sealed**: the API listens (`/health` answers), every RPC but
-  `runtime.storageStatus` and `storage.unlock` gets 503 `storage-sealed`, a JWT session is
-  refused, and `run` waits for `storage.unlock` (Operator, local only) or a stop. A secret
-  file on the data folder's disk is refused (`secret-on-data-disk`) unless
-  `allow_secret_on_data_disk` (`AD4M_ALLOW_SECRET_ON_DATA_DISK`), and the config file may
-  never carry the secret. The data folder is 0700, its files 0600. The gate is a global
-  (`at_rest::gate`); dispatch and admission check it (`HandlerMap::check_gate`).
-- **Plaintext migration.** Right after the unlock, `at_rest::migration::run` moves an
-  executor that ran before at-rest encryption under its keys, in a fixed order: the
-  executor database (SQLCipher copy, verified, then renamed over the plaintext), the
-  persons of its legacy users, then each language's storage files (sealed, read back,
-  renamed over). The keyring file's `migration` record (started, steps done, finished)
-  is the resume marker; it is written after each verified step, so a crash reruns at most
-  one step, and each step skips what is already sealed. The gate stays `Migrating` (only
-  `runtime.storageStatus` and `storage.unlock` answer) and publishes
-  `storage-migration-progress` (`step`, `storesDone`, `storesTotal`, `store`; operator
-  audience, at most one a second plus the first and last). A failed step keeps the
-  plaintext, seals the gate with `migration-failed`, and the next `storage.unlock` resumes.
-  A second run finds nothing to do. Holochain and lair files are never re-keyed.
-- **Storage reset.** `ad4m-executor storage reset --data-path <dir> [--confirm <keyring id>]`
-  (`at_rest::reset`) is offline only (it takes the data-folder lock) and never reaches
-  outside the data dir. Without `--confirm` it only lists the moves. With the keyring id
-  (`unreadable-keyring` for a keyring that does not parse) it moves the keyring, agent
-  file, users, persons and their stores, perspectives, the executor database and every
-  sealed language file into `<data>/lost-<time>/`. Language bundles, settings, the seed,
-  logs and app data stay.
+  and `PR_SET_DUMPABLE = 0`.
 - **Local only.** A method registered `.local_only()` answers only the operator on this
   machine (`Session::is_operator_on_this_machine`: the admin credential, or no token on an
   executor without one, on a loopback listener). The method's guard answers first (403 "Admin
@@ -123,8 +97,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   network listener gets 403 `local-only`. It is on `agent.unlock`,
   `agent.signSessionStatement`, `identity.rekey`, `identity.custodyStatus`,
   `identity.inboxSealed`, `identity.prepareDevice`, `identity.endPrepared`, `identity.inbox`,
-  `identity.inboxAck`, `identity.unwrapRecordKey`, `identity.acceptJoin`, `identity.cancelJoin`,
-  `storage.unlock`,
+  `identity.inboxAck`, `identity.unwrapRecordKey`, `identity.signHolderFact`,
+  `identity.acceptJoin`, `identity.cancelJoin`,
   `runtime.quit` and `runtime.restart`, and `runtime.setConfig`
   refuses its `machine` keys the same way (the guard table in `api/AGENTS.md` marks them).
   An operator from a key login is never on this machine, so these refuse it too; it calls
@@ -290,20 +264,20 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   identity (the device key signs the request, through the agent language) and answers the
   `VouchNote`; `identity.status.vouched` is the store's `vouched` on the page at the head.
   `ad4m-executor init --operator <did:scid>` records the operator (`operator_record`, never
-  replaced by `init`); `identity.claimOffer` (operator only) claims with the main wallet key and
-  refuses `already-linked` / `no-operator` / `first-link` inside
-  `ClaimService::claim_for_main`. `agent.status` and `agent.get` gain `identity`; `did` stays the
+  replaced by `init`); `identity.claimOffer` claims with the wallet key of the calling agent
+  (the operator for the main agent, or a managed user) and refuses `already-linked` there, and
+  `no-operator` / `first-link` for the main agent, inside `ClaimService::claim`. `agent.status` and `agent.get` gain `identity`; `did` stays the
   device `did:key`. `identity.resolve` (`identity/resolver.rs`) answers a DID Core resolution
   result for a `did:scid:coasys:1` DID URL or a device `did:key`; a URL's `src` must name a
   public HTTPS host unless `identity.allowPrivateSrc` is set. `identity.rekey` (local only, or
   `ad4m-executor rekey`) gives the main agent a new wallet key and moves the places that hold
   its DID (`identity/rekey.rs`); tokens signed with the old key stop working. A perspective
   that is not open at the time keeps the retired DID as owner until a later unlock moves it.
-  `identity.custodyStatus` and `identity.inboxSealed` are the custody channel
+  `identity.custodyStatus`, `identity.inboxSealed` and `identity.signHolderFact` are the custody channel
   (`identity/custody.rs`): only the custody credential (a session with
   `Principal::Custody`) on a loopback listener opens it, never the admin credential,
   which an app's window may hold. The custody credential is no operator: off a loopback
-  listener `Session::open` refuses it, and it reaches only `custody::CUSTODY_METHODS`. With the
+  listener `Session::open` answers it as any wrong token, and it reaches only `custody::CUSTODY_METHODS`. With the
   channel on, `identity.inboxAck` is the custody service's alone too. The credential arrives as the first line of stdin
   (`config::read_custody_credential`, read by `ad4m-executor run` before anything else reads
   stdin; `--watch-stdin` then reads on from the same buffered `Stdin`), never from the

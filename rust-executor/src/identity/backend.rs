@@ -274,6 +274,16 @@ pub(crate) fn read_answer<T: DeserializeOwned>(
         .map_err(|e| IdentityError::Invalid(format!("the agent language answered {e}")))
 }
 
+/// What an `undefined` answer of `cap` means: success for the exports that answer nothing.
+fn undefined_of(cap: Capability) -> Undefined {
+    match cap {
+        Capability::IdentityPutAgent
+        | Capability::IdentityInboxAck
+        | Capability::IdentityDeleteRequest => Undefined::Null,
+        _ => Undefined::Refused,
+    }
+}
+
 /// The `version` of the agent record a profile came in (`proof.record.version`, which the agent
 /// language adds to a `did:scid` profile); `None` without one.
 pub(crate) fn record_version(profile: &Value) -> Option<u64> {
@@ -294,11 +304,7 @@ impl AgentLanguageBackend {
         args: &[Value],
         kind: CallKind,
     ) -> Result<T, IdentityError> {
-        let undefined = match cap {
-            Capability::IdentityPutAgent => Undefined::Null,
-            _ => Undefined::Refused,
-        };
-        self.call_export(cap, cap.export_name(), args, undefined, kind)
+        self.call_export(cap, cap.export_name(), args, undefined_of(cap), kind)
             .await
     }
 
@@ -409,12 +415,19 @@ impl IdentityBackend for AgentLanguageBackend {
         req: Option<&SignedRequest>,
     ) -> Result<(), IdentityError> {
         let req = req.map(json).transpose()?.unwrap_or(Value::Null);
-        self.call(
-            Capability::IdentityPutAgent,
-            &[json(record)?, req],
-            CallKind::Ordered,
-        )
-        .await
+        let put = self
+            .call(
+                Capability::IdentityPutAgent,
+                &[json(record)?, req],
+                CallKind::Ordered,
+            )
+            .await;
+        // The record is the profile `expressionGet` answers: a reader must not get the one
+        // cached before (even a put that reported failure may have been applied).
+        LanguageController::global_instance()
+            .forget_agent_profile(&record.did)
+            .await;
+        put
     }
 
     async fn agent_version(&self, did: &str) -> Result<Option<u64>, IdentityError> {
@@ -665,6 +678,19 @@ mod tests {
             read_answer::<Option<LogPage>>(r#"{"ok": null}"#, Undefined::Refused).unwrap(),
             None
         );
+    }
+
+    /// An export the language declares `Promise<void>` answers `undefined` when it worked.
+    #[test]
+    fn the_void_exports_may_answer_undefined() {
+        for cap in [
+            Capability::IdentityPutAgent,
+            Capability::IdentityInboxAck,
+            Capability::IdentityDeleteRequest,
+        ] {
+            read_answer::<()>(r#"{"undefined": true}"#, undefined_of(cap))
+                .unwrap_or_else(|e| panic!("{}: {e:?}", cap.export_name()));
+        }
     }
 
     #[test]

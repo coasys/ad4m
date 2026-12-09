@@ -7,9 +7,9 @@
 //! Typed [`Event`](crate::events::Event)s from `PubSub::publish_event` reach a
 //! socket when `Session::may_receive` (the audience and the event's capability) and
 //! `event_interest::wants` (what the socket asked for with `events.watch`; nothing until it
-//! does, live query updates and `subscription-ended` aside) hold, as [`wire_message`]. Those
-//! two also name the RPC connection that opened the query (`Event::connection`) and reach
-//! that connection's socket only. Nothing here takes a lock or parses a payload.
+//! does, live query updates aside) hold, as [`wire_message`]. A live query update also names
+//! the RPC connection that opened the query (`Event::connection`) and reaches that
+//! connection's socket only. Nothing here takes a lock or parses a payload.
 //!
 //! ## Event types
 //!
@@ -38,7 +38,6 @@
 //! | `ai-endpoint-status`          | (inline)      | the main agent's DID   | An AI endpoint's health or capabilities changed |
 //! | `ai-local-progress`           | (inline)      | the operator           | `ai.localInstall` progress: bytes per item, phase |
 //! | `query-subscription-update`   | (inline)      | the subscriber among the owners, on its own connection (passes `events.watch`) | Live query delta update, or `{ lagged: true }` |
-//! | `subscription-ended`          | (inline)      | the subscriber, on its own connection (passes `events.watch`) | The executor ended live queries: `{subscriptionIds, perspectiveUuid, reason}` |
 //! | `auto-processor-event`        | (inline)      | the pass owner, if it reads the perspective | Auto-processor pass step signal |
 //! | `auto-processor-neighbourhood-state` | (inline) | owners                | Coarse-grained neighbourhood view of "someone is auto-processing" |
 //! | `sfu-call-renegotiation-offer` | (inline)     | `targetDid`            | SFU server-pushed SDP offer          |
@@ -67,7 +66,7 @@ use crate::types::{
     Agent, AgentStatus, Apps, ExceptionInfo, HostingUserInfo, NeighbourhoodSignalFilter,
     NotificationTriggeredEvent, PerspectiveEvent, PerspectiveLinkEvent,
     PerspectiveLinkUpdatedEvent, PerspectiveRemovedEvent, PerspectiveStateFilter,
-    QuerySubscriptionUpdateEvent, SubscriptionEndedEvent, TranscriptionTextFilter,
+    QuerySubscriptionUpdateEvent, TranscriptionTextFilter,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -137,7 +136,6 @@ pub fn event_specs() -> Vec<EventSpec> {
         EventSpec::of::<crate::types::AiEndpointStatusEvent>(AiEndpointStatus, false),
         EventSpec::of::<crate::ai_service::local::ProgressEvent>(AiLocalProgress, false),
         EventSpec::of::<QuerySubscriptionUpdateEvent>(PerspectiveQuerySubscription, true),
-        EventSpec::of::<SubscriptionEndedEvent>(SubscriptionEnded, true),
         EventSpec::of::<AutoProcessorEvent>(AutoProcessorEvent, true),
         EventSpec::of::<AutoProcessorNeighbourhoodState>(AutoProcessorNeighbourhoodState, true),
         EventSpec::of::<crate::sfu::SfuCallRenegotiationOffer>(SfuCallRenegotiationOffer, false),
@@ -150,8 +148,6 @@ pub fn event_specs() -> Vec<EventSpec> {
         EventSpec::of::<crate::config_rpc::ConfigChanged>(ConfigChanged, false),
         EventSpec::of::<crate::identity::types::LinkTicketEvent>(LinkTicket, false),
         EventSpec::of::<crate::identity::types::InboxMessageEvent>(InboxMessage, false),
-        EventSpec::of::<crate::at_rest::StorageStatus>(StorageStateChanged, false),
-        EventSpec::of::<crate::at_rest::StorageMigrationProgress>(StorageMigrationProgress, false),
         EventSpec::of::<crate::hosting::TenantUsageChangedEvent>(TenantUsageChanged, false),
         EventSpec::of::<crate::hosting::TenantJoinedEvent>(TenantJoined, false),
         EventSpec::of::<crate::hosting::TenantLeftEvent>(TenantLeft, false),
@@ -166,10 +162,6 @@ pub fn event_specs() -> Vec<EventSpec> {
 /// its grant revoked or removed, or its token expired, without waiting for another event),
 /// and at the first event after
 /// `session.check()` fails: expiry and revocation stop events as they stop requests.
-///
-/// A bot's socket gets an event only while its grant and its key let it read where the event
-/// happened, checked at each event ([`crate::bots::delivery`]); revoking the bot's key ends
-/// the stream.
 ///
 /// `connection_id` is the socket's RPC connection (`RequestContext::connection_id`). A live
 /// query update names the connection that opened the query (`Event::connection`): the
@@ -202,94 +194,34 @@ fn event_stream_of(
     // event the session may receive checks the token even when the socket does not want it.
     Box::pin(
         BroadcastStream::new(events)
-            .then(move |r| {
-                let session = session.clone();
-                let interest = interest.clone();
-                let connection_id = connection_id.clone();
-                async move { step(r, &session, &interest, connection_id.as_deref()).await }
-            })
-            .take_while(move |step| {
-                ready(match step {
-                    Step::Skip => true,
-                    Step::End => false,
-                    Step::Quiet | Step::Send(_) => check.check().is_ok(),
-                })
-            })
-            .filter_map(|step| {
-                ready(match step {
-                    Step::Send(message) => Some(message),
-                    Step::Skip | Step::Quiet | Step::End => None,
-                })
-            })
-            .take_until(over),
-    )
-}
-
-/// What a socket's stream does with one received event.
-enum Step {
-    /// Not for this socket's session or connection: no check.
-    Skip,
-    /// For the session, but not sent (the socket does not want it, or a bot may not read
-    /// there now): the session is still checked.
-    Quiet,
-    /// The message to send.
-    Send(String),
-    /// The stream ends: the session's bot or its key was revoked.
-    End,
-}
-
-/// [`Step`] of the received `r` for a socket of `session` on `connection_id`.
-///
-/// A bot's event is a read of where it happened: [`crate::bots::delivery`] checks its grant
-/// and its key as they are now, at each event. One it may not read is not sent, and when it is
-/// a live query update, the bot's live queries on that perspective on this connection are
-/// disposed (the client resubscribes once the grant allows it again).
-async fn step(
-    r: Result<Arc<Event>, BroadcastStreamRecvError>,
-    session: &Session,
-    interest: &SharedInterest,
-    connection_id: Option<&str>,
-) -> Step {
-    let event = match r {
-        Ok(event) => event,
-        Err(BroadcastStreamRecvError::Lagged(n)) => {
-            // The socket's receiver fell more than the channel's capacity behind (a slow
-            // client), so these events are gone for this socket.
-            log::warn!("events: a socket's event stream lagged and dropped {n} event(s)");
-            return match connection_id {
-                Some(_) => Step::Send(QUERY_UPDATES_LAGGED.to_string()),
-                None => Step::Quiet,
-            };
-        }
-    };
-    if !for_connection(&event, connection_id) || !session.may_receive(&event) {
-        return Step::Skip;
-    }
-    if !event_interest::wants(interest, &event) {
-        return Step::Quiet;
-    }
-    if let Some(did) = session.managed_did() {
-        // `subscription-ended` is a control event of the socket's own queries, not a read
-        // of the perspective: it is sent even when the bot may not read there now.
-        if event.topic != Topic::SubscriptionEnded {
-            match crate::bots::delivery(did, event.perspective.as_deref()).await {
-                crate::bots::Delivery::Send => {}
-                crate::bots::Delivery::End => return Step::End,
-                crate::bots::Delivery::Drop(reason) => {
-                    if let (Some(connection), Some(uuid)) = (&event.connection, &event.perspective)
-                    {
-                        if let Some(perspective) = crate::perspectives::get_perspective(uuid) {
-                            perspective
-                                .end_connection_subscriptions(connection, reason)
-                                .await;
+            .filter_map(move |r| {
+                ready(match r {
+                    Ok(event) => {
+                        if !for_connection(&event, connection_id.as_deref()) {
+                            None
+                        } else {
+                            session.may_receive(&event).then(|| {
+                                event_interest::wants(&interest, &event)
+                                    .then(|| wire_message(&event))
+                            })
                         }
                     }
-                    return Step::Quiet;
-                }
-            }
-        }
-    }
-    Step::Send(wire_message(&event))
+                    Err(BroadcastStreamRecvError::Lagged(n)) => {
+                        // The socket's receiver fell more than the channel's capacity behind
+                        // (a slow client), so these events are gone for this socket.
+                        log::warn!(
+                            "events: a socket's event stream lagged and dropped {n} event(s)"
+                        );
+                        connection_id
+                            .is_some()
+                            .then(|| Some(QUERY_UPDATES_LAGGED.to_string()))
+                    }
+                })
+            })
+            .take_while(move |_| ready(check.check().is_ok()))
+            .filter_map(ready)
+            .take_until(over),
+    )
 }
 
 /// The message that tells a connection its stream dropped events, maybe updates of its live
@@ -298,8 +230,7 @@ pub(crate) const QUERY_UPDATES_LAGGED: &str =
     r#"{"type":"query-subscription-update","lagged":true}"#;
 
 /// Whether `event` may go to the socket of RPC connection `connection_id`: an event for no
-/// connection goes to every socket, one for a connection (a live query update,
-/// `subscription-ended`) only to that connection's.
+/// connection goes to every socket, a live query update only to its own connection's.
 fn for_connection(event: &Event, connection_id: Option<&str>) -> bool {
     match &event.connection {
         None => true,
@@ -346,7 +277,6 @@ fn payload_key(topic: Topic) -> Option<&'static str> {
         | Topic::AiEndpointStatus
         | Topic::AiLocalProgress
         | Topic::PerspectiveQuerySubscription
-        | Topic::SubscriptionEnded
         | Topic::AutoProcessorEvent
         | Topic::AutoProcessorNeighbourhoodState
         | Topic::SfuCallRenegotiationOffer
@@ -359,8 +289,6 @@ fn payload_key(topic: Topic) -> Option<&'static str> {
         | Topic::ConfigChanged
         | Topic::LinkTicket
         | Topic::InboxMessage
-        | Topic::StorageStateChanged
-        | Topic::StorageMigrationProgress
         | Topic::TenantUsageChanged
         | Topic::TenantJoined
         | Topic::TenantLeft
@@ -826,6 +754,62 @@ mod audience_matrix_tests {
         tags
     }
 
+    /// `link-ticket` and `inbox-message` reach the operator on this machine and the custody
+    /// service, and neither an operator over the network nor an app. Its own sessions and
+    /// fences: the custody service gets no event for [`Audience::Everyone`].
+    #[tokio::test]
+    async fn local_operator_events_reach_the_operator_here_and_the_custody_service() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let operator = || Session::for_test(Principal::Operator);
+        let sessions: Vec<(&'static str, Arc<Session>)> = [
+            ("local operator", operator()),
+            ("custody", operator().as_custody()),
+            ("network operator", operator().on_network()),
+            ("app", app("local-app", vec![ALL_CAPABILITY.clone()])),
+        ]
+        .into_iter()
+        .map(|(name, session)| (name, Arc::new(session)))
+        .collect();
+        let streams = open_all(&sessions).await;
+        assert_eq!(streams.len(), sessions.len(), "every session has a stream");
+
+        let run = uuid::Uuid::new_v4().to_string();
+        let fence = format!("{run}:fence");
+        let topics = [
+            ("link-ticket", Topic::LinkTicket),
+            ("inbox-message", Topic::InboxMessage),
+        ];
+        let pubsub = get_global_pubsub().await;
+        for (name, topic) in topics {
+            let tag = serde_json::json!(format!("{run}:{name}"));
+            pubsub.publish_event(Event::new(topic, Audience::LocalOperator, &tag));
+        }
+        // The fence of the two that get the events under test, then the others'.
+        pubsub.publish_event(Event::new(
+            Topic::LinkTicket,
+            Audience::LocalOperator,
+            &fence,
+        ));
+        publish_fence(serde_json::json!(fence)).await;
+
+        for (name, mut stream) in streams {
+            let expected: BTreeSet<String> = if ["local operator", "custody"].contains(&name) {
+                topics
+                    .iter()
+                    .map(|(tag, _)| format!("{run}:{tag}"))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(
+                delivered(&mut stream, &run, &fence).await,
+                expected,
+                "{name}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn each_audience_reaches_exactly_its_sessions() {
         crate::test_utils::setup_wallet();
@@ -940,18 +924,6 @@ mod audience_matrix_tests {
             (
                 "config-changed".into(),
                 event(Topic::ConfigChanged, Audience::Operator),
-                vec!["operator"],
-            ),
-            // The storage gate changed state: the operator's status, so the operator only.
-            (
-                "storage-state-changed".into(),
-                event(Topic::StorageStateChanged, Audience::Operator),
-                vec!["operator"],
-            ),
-            // The move of plaintext data under its keys: the operator's, like the status.
-            (
-                "storage-migration-progress".into(),
-                event(Topic::StorageMigrationProgress, Audience::Operator),
                 vec!["operator"],
             ),
         ];
@@ -2157,127 +2129,6 @@ mod connection_routing_tests {
             .await
     }
 
-    // Lal #1671 P1: an event is a read. A bot's open stream follows its grant and its key as
-    // they are at each event: pausing, narrowing, expiring the grant or the key's scope stop
-    // the events of a perspective (they come back with the grant), revoking the key ends the
-    // stream.
-    #[tokio::test]
-    async fn a_bots_open_stream_follows_its_current_grant_and_key() {
-        use crate::bots::{remember, set_test_key};
-        use crate::db::{BotGrantRow, BotRow};
-        use crate::identity::bot_key::BotKey;
-        use crate::identity::verdict::KeyVerdict;
-        use ad4m_identity_core::BotScope;
-
-        const BOT: &str = "did:key:stream-bot";
-        let row = |state: &str, spaces: &[&str], expires: Option<u64>| BotRow {
-            did: BOT.to_string(),
-            username: "stream-bot@bots.ad4m".to_string(),
-            name: "stream".to_string(),
-            owner: "scid-stream".to_string(),
-            offer_id: "offer-stream".to_string(),
-            created_at: 1,
-            grant: BotGrantRow {
-                spaces: spaces.iter().map(|s| s.to_string()).collect(),
-                can: vec!["read".to_string()],
-                expires,
-                state: state.to_string(),
-                version: 1,
-                updated_at: 1,
-            },
-        };
-        let key = |verdict: KeyVerdict, can: &[&str], expires: u64| {
-            set_test_key(
-                BOT,
-                Ok(BotKey {
-                    key_id: "d1".to_string(),
-                    verdict,
-                    scope: Some(BotScope {
-                        can: can.iter().map(|s| s.to_string()).collect(),
-                        expires,
-                    }),
-                }),
-            )
-        };
-        remember(row("active", &["p1"], None));
-        key(KeyVerdict::Valid, &["read"], u64::MAX);
-
-        let (tx, rx) = tokio::sync::broadcast::channel(64);
-        let session = user(BOT, get_user_default_capabilities());
-        let mut stream = event_stream_of(rx, session, event_interest::watching_all(), None);
-        let link = |p: &str| {
-            let payload = json!({ "perspectiveUuid": p, "link": { "data": { "source": p } } });
-            Arc::new(Event::new(
-                Topic::LinkAdded,
-                Audience::Dids(vec![BOT.into()]),
-                payload,
-            ))
-        };
-        let fence = || {
-            Arc::new(Event::new(
-                Topic::AgentUpdated,
-                Audience::Dids(vec![BOT.into()]),
-                json!({ "did": BOT }),
-            ))
-        };
-        // What the stream sends for a link added in `p`, then a fence of the bot's own agent.
-        let mut next = async |p: &str| -> Vec<String> {
-            tx.send(link(p)).unwrap();
-            tx.send(fence()).unwrap();
-            let mut types = Vec::new();
-            loop {
-                let message =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-                        .await
-                        .expect("the stream answers");
-                let Some(message) = message else {
-                    types.push("ended".to_string());
-                    return types;
-                };
-                let message: Value = serde_json::from_str(&message).unwrap();
-                let kind = message["type"].as_str().unwrap().to_string();
-                if kind == "agent-updated" {
-                    return types;
-                }
-                types.push(format!(
-                    "{kind}:{}",
-                    message["perspectiveUuid"].as_str().unwrap()
-                ));
-            }
-        };
-
-        assert_eq!(next("p1").await, ["link-added:p1"], "in the grant");
-        assert!(next("p2").await.is_empty(), "outside the grant's spaces");
-
-        remember(row("paused", &["p1"], None));
-        assert!(
-            next("p1").await.is_empty(),
-            "paused after the stream opened"
-        );
-
-        remember(row("active", &["p2"], None));
-        assert!(
-            next("p1").await.is_empty(),
-            "narrowed after the stream opened"
-        );
-        assert_eq!(next("p2").await, ["link-added:p2"]);
-
-        remember(row("active", &["p1"], Some(1)));
-        assert!(next("p1").await.is_empty(), "the grant expired");
-
-        remember(row("active", &["p1"], None));
-        key(KeyVerdict::Valid, &["read"], 1);
-        assert!(next("p1").await.is_empty(), "the key's scope expired");
-        key(KeyVerdict::Valid, &["join"], u64::MAX);
-        assert!(next("p1").await.is_empty(), "the key's scope lost read");
-
-        key(KeyVerdict::Valid, &["read"], u64::MAX);
-        assert_eq!(next("p1").await, ["link-added:p1"], "the grant is back");
-
-        key(KeyVerdict::Revoked, &["read"], u64::MAX);
-        assert_eq!(next("p1").await, ["ended"], "the key was revoked");
-    }
-
     fn subscriptions(messages: &[Value]) -> Vec<&str> {
         messages
             .iter()
@@ -2627,30 +2478,6 @@ mod event_spec_tests {
             (
                 Topic::InboxMessage,
                 serde_json::to_value(crate::identity::types::InboxMessageEvent { id: "m".into() }),
-            ),
-            (
-                Topic::StorageStateChanged,
-                serde_json::to_value(crate::at_rest::StorageStatus {
-                    state: crate::at_rest::StorageState::Sealed,
-                    encrypted_at_rest: false,
-                    stores: None,
-                    keyring_id: "00".repeat(16),
-                    keyring_exists: true,
-                    secret_source: None,
-                    secret_on_data_disk: None,
-                    root_generation: None,
-                    last_error: Some(crate::at_rest::StorageErrorKind::WrongSecret),
-                    migration: None,
-                }),
-            ),
-            (
-                Topic::StorageMigrationProgress,
-                serde_json::to_value(crate::at_rest::StorageMigrationProgress {
-                    step: crate::at_rest::MigrationStep::LanguageStorage,
-                    stores_done: 2,
-                    stores_total: 4,
-                    store: Some("language:QmLanguage".into()),
-                }),
             ),
             (
                 Topic::TenantJoined,

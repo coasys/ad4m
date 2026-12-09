@@ -7,8 +7,8 @@ use crate::agent::{create_signed_expression_anchored, did_for_context, AgentCont
 use crate::types::{
     DecoratedLinkExpression, DecoratedPerspectiveDiff, LinkExpression, LinkStatus, PerspectiveDiff,
 };
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::PoisonError;
@@ -299,12 +299,6 @@ impl PerspectiveInstance {
                     return Err(LinksChanged.into());
                 }
             }
-            // Commit to link language (SPARQL store is updated right after).
-            // Tombstone removals stay out of this diff: they are this replica's
-            // store effect only.
-            if let Some(diff) = &link_language_diff {
-                self.spawn_commit_and_handle_error(diff);
-            }
             // The SPARQL store must be updated first so any subscription re-checks
             // triggered by update_prolog_engines() see the committed batch state.
             if changed {
@@ -321,6 +315,12 @@ impl PerspectiveInstance {
                 for (_, new) in &mut updated {
                     *new = self.stored_judgements(vec![new.clone()]).remove(0);
                 }
+            }
+            // Commit to link language, only once the store has taken the diff.
+            // Tombstone removals stay out of this diff: they are this replica's
+            // store effect only.
+            if let Some(diff) = &link_language_diff {
+                self.spawn_commit_and_handle_error(diff);
             }
         }
 
