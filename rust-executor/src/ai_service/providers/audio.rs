@@ -121,7 +121,9 @@ impl OpenAiTranscribe {
         limits: Option<Endpoint>,
     ) -> Self {
         Self {
-            // `expect`: the default client follows redirects, and would take the key along.
+            // Kept as a `Result`, never `unwrap_or_default` (the default client follows
+            // redirects and would take the key along) and never `expect` (a panic traps
+            // the Worker): a failed build is returned by every call.
             http: credentialed_client(timeout),
             api_key: api_key.to_string(),
             endpoint: versioned_endpoint(base_url, "audio/transcriptions"),

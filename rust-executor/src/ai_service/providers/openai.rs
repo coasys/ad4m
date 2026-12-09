@@ -60,8 +60,9 @@ impl OpenAiChat {
         timeout: Duration,
     ) -> Self {
         Self {
-            // `expect`: the default client follows redirects, so a fallback to it would
-            // drop the policy that keeps the key on the host it was set for.
+            // Kept as a `Result`, never `unwrap_or_default` (the default client follows
+            // redirects and would drop the policy that keeps the key on its host) and never
+            // `expect` (a panic traps the Worker): a failed build is returned by every call.
             http: super::http::credentialed_client(timeout),
             timeout,
             api_key: api_key.to_string(),
