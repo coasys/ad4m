@@ -1101,21 +1101,10 @@ pub fn reinstall_reason(installed: &str, current: &str) -> Option<String> {
     })
 }
 
-/// [`current_dna_hash`] for the settlement gate. Tests run fake cells: they opt in.
-#[cfg(not(test))]
+/// The settlement gate: the DNA a row's cell must have. The same in tests and in
+/// production, so test fixtures run the real MainNet or stored-provision hash.
 fn gate_dna_hash() -> Option<String> {
     Some(current_dna_hash())
-}
-
-#[cfg(test)]
-lazy_static! {
-    static ref GATE_DNA_HASH_OVERRIDE: std::sync::Mutex<Option<String>> =
-        std::sync::Mutex::new(None);
-}
-
-#[cfg(test)]
-fn gate_dna_hash() -> Option<String> {
-    GATE_DNA_HASH_OVERRIDE.lock().unwrap().clone()
 }
 
 /// Binding and material go into one setting, in one write, so a crash cannot leave
@@ -2760,6 +2749,13 @@ mod joining_tests {
 
 #[cfg(test)]
 mod tests {
+    /// One poll, then every retry task it spawned has finished: tests read final state.
+    async fn poll_and_await_retries() {
+        for retry in check_pending_payments().await {
+            retry.await.expect("a poll retry task panicked");
+        }
+    }
+
     use super::*;
     use crate::db::Ad4mDb;
     use crate::holochain_service::interface::{
@@ -3325,7 +3321,29 @@ mod tests {
     /// The DNA hash of the installed alliance cell: the network this fixture's
     /// settlements, HF unit index and retries are namespaced by. Every fixture is its
     /// own network.
+    /// A cell of `dna_hash` was installed by a join: the stored provision names the same
+    /// DNA, so the settlement gate ([`current_dna_hash`]) accepts it, as in production.
     fn set_installed_network(dna_hash: &str) -> String {
+        set_old_installed_network(dna_hash);
+        store_current_provision(dna_hash);
+        dna_hash.to_owned()
+    }
+
+    /// A join stored the provision for `dna_hash`: the current DNA of the settlement gate.
+    fn store_current_provision(dna_hash: &str) {
+        crate::unyt_join::store_provision(&crate::unyt_join::StoredProvision {
+            config: JoiningConfig::mainnet(),
+            membrane_proof: "cHJvb2Y=".into(),
+            dna_hash: dna_hash.to_owned(),
+            agent_key: "uhCAkInstalled".into(),
+        })
+        .unwrap();
+    }
+
+    /// A cell of `dna_hash` is installed with no provision naming it (an upgraded
+    /// executor, or a provision for the NEXT install): the gate refuses its rows unless it
+    /// is the MainNet DNA.
+    fn set_old_installed_network(dna_hash: &str) -> String {
         crate::db_backend::db_backend()
             .set_setting("unyt_dna_hash", dna_hash)
             .unwrap();
@@ -3470,7 +3488,7 @@ mod tests {
 
         // No tracked payment request exists, so this poll can only succeed by retrying
         // the settlement recorded by handle_signal.
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         wait_for_credits(&email, 12.5).await;
         let settled = crate::db_backend::db_backend()
             .get_unyt_settlement(&id)
@@ -3479,7 +3497,7 @@ mod tests {
         assert_eq!(settled.status, "settled");
 
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let credits_after_duplicate = crate::db_backend::db_backend()
             .get_user_credits(&email)
             .unwrap();
@@ -3571,13 +3589,13 @@ mod tests {
                 .status,
             "pending"
         );
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         wait_for_credits(&email, 7.25).await;
 
         // Redelivery after another restart finds the settled row and pays nothing.
         Ad4mDb::init_global_instance(db_path.to_str().unwrap()).unwrap();
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let credits_after_duplicate = crate::db_backend::db_backend()
             .get_user_credits(&email)
             .unwrap();
@@ -3664,7 +3682,7 @@ mod tests {
         crate::db_backend::db_backend()
             .set_setting(&format!("unyt_hf_unit_index:{network_b}"), "0")
             .unwrap();
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let row = crate::db_backend::db_backend()
             .get_unyt_settlement(&id)
             .unwrap()
@@ -3681,7 +3699,7 @@ mod tests {
 
         // Back on its own network, the same pending settlement settles correctly.
         set_installed_network(&network_a);
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         wait_for_credits(&email, 12.5).await;
 
         restore_conductor(running, was_installed).await;
@@ -3928,9 +3946,7 @@ mod tests {
 
         // Later polls find nothing left to pay; every retry they start is awaited, so the
         // assertions below see the state after those retries, not before them.
-        for retry in check_pending_payments().await {
-            retry.await.unwrap();
-        }
+        poll_and_await_retries().await;
         for retry in retry_due_settlements().await {
             retry.await.unwrap();
         }
@@ -4142,7 +4158,7 @@ mod tests {
                 .unwrap();
         });
 
-        check_pending_payments().await;
+        poll_and_await_retries().await;
 
         // The tracked payment was credited in the same poll, not behind the backlog.
         assert_eq!(
@@ -4234,30 +4250,27 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
         let (email, _did, wallet) = unyt_user(&tag);
-        let old_cell = set_installed_network(&format!("uhC0kOldDna{tag}"));
+        let old_cell = set_old_installed_network(&format!("uhC0kOldDna{tag}"));
         let db = crate::db_backend::db_backend();
         db.set_setting(&hf_unit_index_key(&old_cell), "2").unwrap();
         let (receiver, running, was_installed) = install_mock_conductor().await;
         let calls = count_conductor_calls(receiver);
         let live = LiveCell::set(&old_cell);
-        *GATE_DNA_HASH_OVERRIDE.lock().unwrap() = Some(current_dna_hash());
 
         let tx = json!({ "id": format!("tx-{tag}"), "proposal": format!("p-{tag}"),
             "tx_type": "Accept", "amount": { "2": "5" }, "counterparty": [wallet] });
         handle_signal(&old_cell, &tx).await;
         let id = namespaced_settlement_id(&old_cell, &format!("p-{tag}"));
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap();
         let credits = db.get_user_credits(&email).unwrap();
-        *GATE_DNA_HASH_OVERRIDE.lock().unwrap() = None;
         drop(live);
         restore_conductor(running, was_installed).await;
 
-        if let Some(row) = row {
-            assert_eq!(row.status, "pending", "an old-DNA row was settled");
-            assert_eq!(row.attempts, 0);
-        }
+        let row = row.expect("the old-DNA signal was not recorded as a pending row");
+        assert_eq!(row.status, "pending", "an old-DNA row was settled");
+        assert_eq!(row.attempts, 0);
         assert_eq!(credits, 0.0, "an old-DNA cell credited a payment");
         assert_eq!(*calls.lock().unwrap(), 0);
     }
@@ -4285,13 +4298,15 @@ mod tests {
         db.set_setting(&hf_unit_index_key(&new_cell), "2").unwrap();
         let (receiver, running, was_installed) = install_mock_conductor().await;
         let calls = count_conductor_calls(receiver);
+        // The replace-join stored B's provision before the conductor routes B.
+        store_current_provision(&new_cell);
         let live = LiveCell::set(&new_cell);
 
         let from_old = json!({ "id": format!("old-tx-{tag}"), "proposal": format!("old-{tag}"),
             "tx_type": "Accept", "amount": { "0": "7", "2": "70" }, "counterparty": [wallet] });
         handle_signal(&old_cell, &from_old).await;
         let old_id = namespaced_settlement_id(&old_cell, &format!("old-{tag}"));
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let id = old_id.clone();
         process_settlement(&id, &from_old, SettlementDriver::PollRetry).await;
         let old_row = db.get_unyt_settlement(&old_id).unwrap().unwrap();
@@ -4547,7 +4562,7 @@ mod tests {
         Ad4mDb::with_global_instance(|d| {
             d.create_payment_request(&did, "2.5", request_hash).unwrap()
         });
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let pending = db.get_pending_payment_requests().unwrap();
         let credits = db.get_user_credits(&email).unwrap();
         drop(live);
@@ -4589,14 +4604,16 @@ mod tests {
         let id = namespaced_settlement_id(&source, &format!("p-{tag}"));
         let live = LiveCell::set(&other);
         handle_signal(&source, &tx).await;
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let waiting = db.get_unyt_settlement(&id).unwrap().unwrap();
         let credits_waiting = db.get_user_credits(&email).unwrap();
         drop(live);
 
-        // The source cell runs again: the poll settles the row under its own network.
+        // A join back to the source cell makes it current and running again: the poll
+        // settles the row under its own network.
+        store_current_provision(&source);
         let live = LiveCell::set(&source);
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         wait_until("the row to settle on its own cell", || {
             db.get_unyt_settlement(&id).unwrap().unwrap().status == "settled"
         })
@@ -4653,7 +4670,8 @@ mod tests {
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
         let (email, _did, wallet) = unyt_user(&tag);
-        let network = set_installed_network(&format!("uhC0kUnytMany{tag}"));
+        // MainNet positive control: no provision stored, the gate is MainNet.
+        let network = set_old_installed_network(MAINNET_DNA_HASH);
         let db = crate::db_backend::db_backend();
         db.set_setting(&format!("unyt_hf_unit_index:{network}"), "2")
             .unwrap();
@@ -4682,7 +4700,7 @@ mod tests {
         let before = db.get_user_credits(&email).unwrap();
 
         handle_signal(&installed_network_dna_hash().unwrap(), &first).await;
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let after = db.get_user_credits(&email).unwrap();
         let first_status = db.get_unyt_settlement(&first_id).unwrap().unwrap().status;
         let claims = SETTLEMENT_CLAIMS.lock().unwrap().len();
@@ -4696,8 +4714,9 @@ mod tests {
     }
 
     /// Provenance: the joining config names the NEXT install. When it changes before a
-    /// reinstall, signals of the installed cell are still namespaced, read and retried
-    /// under the installed network.
+    /// reinstall, signals of the installed cell are still namespaced under the installed
+    /// network, but settle nothing while the stored DNA disagrees (production's gate).
+    /// Once the installed cell is current again, they are read and credited under it.
     #[tokio::test]
     async fn a_changed_joining_config_does_not_move_the_installed_network() {
         let _restore_db = DbRestore(
@@ -4765,18 +4784,52 @@ mod tests {
             ))
             .unwrap();
 
-        check_pending_payments().await;
+        // The stored provision now names another DNA, so the installed cell needs a
+        // reinstall: as in production, its rows stay pending and nothing is credited.
+        poll_and_await_retries().await;
+        let gated_signal = db
+            .get_unyt_settlement(&namespaced_settlement_id(
+                &installed,
+                &format!("proposal-new-{tag}"),
+            ))
+            .unwrap()
+            .expect("the signal row exists");
+        let gated_pending = db.get_unyt_settlement(&pending_id).unwrap().unwrap();
+        let gated_credits = db.get_user_credits(&email).unwrap();
+
+        // The intended current cell is the installed one again (the join is reverted to
+        // it): the poll credits both rows under the installed network's HF index.
+        set_installed_network(&installed);
+        poll_and_await_retries().await;
         wait_for_credits(&email, 8.0).await;
         let pending_status = db.get_unyt_settlement(&pending_id).unwrap().unwrap().status;
+        let signal_status = db
+            .get_unyt_settlement(&namespaced_settlement_id(
+                &installed,
+                &format!("proposal-new-{tag}"),
+            ))
+            .unwrap()
+            .unwrap()
+            .status;
         restore_conductor(running, was_installed).await;
 
         let signal_row = signal_row.expect("the signal is recorded under the installed network");
         assert_eq!(signal_row.network_id, installed);
-        assert_eq!(signal_row.status, "settled");
+        assert_eq!(
+            signal_row.status, "pending",
+            "no credit while the DNA disagrees"
+        );
+        assert_eq!(gated_signal.status, "pending");
+        assert_eq!(gated_pending.status, "pending");
+        assert_eq!(
+            gated_credits, 0.0,
+            "an installed cell that is not current credited"
+        );
         assert!(
             foreign_row.is_none(),
             "nothing is recorded under the next network"
         );
+        assert_eq!(signal_status, "settled");
         assert_eq!(
             pending_status, "settled",
             "the poll retries the installed network's row"
@@ -4859,18 +4912,14 @@ mod tests {
             db.execute_batch("DROP TRIGGER fail_unyt_settlement_insert;")
                 .unwrap()
         });
-        for retry in check_pending_payments().await {
-            retry.await.unwrap();
-        }
+        poll_and_await_retries().await;
         let row = db.get_unyt_settlement(&id).unwrap().expect("recorded");
         let credits_after_poll = db.get_user_credits(&email).unwrap();
         let still_buffered = UNRECORDED_SETTLEMENTS.lock().unwrap().ids.contains(&id);
 
         // A redelivery and another poll add nothing.
         handle_signal(&installed, &transaction).await;
-        for retry in check_pending_payments().await {
-            retry.await.unwrap();
-        }
+        poll_and_await_retries().await;
         let credits_after_duplicate = db.get_user_credits(&email).unwrap();
 
         restore_conductor(running, was_installed).await;
