@@ -19,6 +19,8 @@ The **Holochain service** (`HolochainService`) runs an embedded Holochain **cond
    | local | a lane of 4 |
    | zome call | a lane of 32 |
 
+   A cell-bound zome request includes the full expected cell ID (DNA and agent). Dispatch compares it with the role-selected cell while holding the lifecycle read lock, before constructing or sending the zome call. A mismatch refuses the call; ordinary language requests remain unbound.
+
    DNA and hApp pack and unpack run in the lane of 32 with a 60 s timeout (`BUNDLE_TIMEOUT`): they read, compress and write files, which a loaded host does slowly. The extension's 90 s limit still bounds the caller.
 
 5. Signals from all cells go into one `StreamMap`. `lib.rs::holochain_signal_receiver` routes each signal to its language's `__handleHolochainSignal__`, or to `unyt_service::handle_signal` for the alliance cell. A user cell's signal goes to its language as that managed agent (`UserCells::route_for_cell`).
@@ -41,6 +43,6 @@ The **Holochain service** (`HolochainService`) runs an embedded Holochain **cond
 - [rust-executor/src/holochain_service/conductor_startup.rs](../../../../rust-executor/src/holochain_service/conductor_startup.rs): start on unlock.
 - [rust-executor/src/holochain_service/holochain_service_extension.rs](../../../../rust-executor/src/holochain_service/holochain_service_extension.rs): the 15 ops.
 - [rust-executor/src/js_core/language_bootstrap.js](../../../../rust-executor/src/js_core/language_bootstrap.js): `createHolochainDelegate` (`registerDNAs`: the language's agent key, the installs), signal registration.
-- [rust-executor/Cargo.toml](../../../../rust-executor/Cargo.toml): the Holochain dependency, a coasys fork branch (`0.7.1-space-override-coasys`).
+- [rust-executor/Cargo.toml](../../../../rust-executor/Cargo.toml): the Holochain dependency, a coasys fork branch (`feat/relay-auth-per-space`). The revision is the one `Cargo.lock` records. Language DNAs stay on `0.7.2-space-override-coasys`; that revision does not change the HDK.
 
 </details>

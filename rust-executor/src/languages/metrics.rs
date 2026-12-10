@@ -1,5 +1,7 @@
-//! The language call counters `GET /metrics` reads (`crate::metrics::LanguageRow`).
+//! The language call counters `GET /metrics` reads (`crate::metrics::LanguageRow`), and the
+//! runtime of one loaded language that `perspective.status` reads.
 
+use super::language_runtime_handle::LanguageRuntimeHandle;
 use super::LanguageController;
 
 impl LanguageController {
@@ -18,5 +20,10 @@ impl LanguageController {
                 )
             })
             .collect()
+    }
+
+    /// The runtime of the language at `address` when it is loaded now. Loads nothing.
+    pub async fn loaded_runtime(&self, address: &str) -> Option<LanguageRuntimeHandle> {
+        self.runtimes.lock().await.get(address).cloned()
     }
 }
