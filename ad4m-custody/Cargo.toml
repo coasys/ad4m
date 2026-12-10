@@ -1,0 +1,71 @@
+# The desktop custody service: the person's master key, kept by the shell's main
+# process behind the OS unlock, and the identity flows that use it.
+#
+# The Tauri app links it as a library. The Electron app runs it as the `ad4m-custody` binary
+# (`src/bin/ad4m-custody.rs`, the protocol in `src/sidecar.rs`) beside the executor.
+#
+# Its own crate, and on purpose not a module of an app: an app links `ad4m-executor` into its
+# process, and this crate must not (the master key never rests where language code
+# runs). It reaches the executor only over its RPC, with a credential. `tests/boundary.rs`
+# fails if that changes.
+[package]
+name = "ad4m-custody"
+version = "0.1.0"
+edition = "2021"
+description = "The desktop app's master-key custody: DesktopVault and the identity flows"
+publish = false
+
+[features]
+default = []
+# Lets a sealed item name an Argon2id cost below the floor `seal::open` otherwise refuses, so the
+# end-to-end test (tests/live.rs) does not spend seconds per unlock. Never in an app build.
+cheap-kdf = []
+
+[dependencies]
+# The master-key flows (create, link, revoke), the Vault trait and the executor's identity calls.
+# Workspace path dependencies: `tests/boundary.rs` checks that none of them reaches the executor.
+ad4m-identity-client = { path = "../ad4m-identity-client", features = ["ws"] }
+ad4m-identity-core = { path = "../ad4m-identity-core", features = ["build", "words"] }
+ad4m-client = { path = "../rust-client" }
+# The request box's types (`DeviceRequest`, `DeviceRequestBody`) the holder answers and a device posts.
+ad4m-ldk = { path = "../ad4m-ldk/rust" }
+# Make, restore and rotate-with-words, the steps the phone (`ad4m-phone-custody`) runs too.
+ad4m-identity-steps = { path = "../ad4m-identity-steps" }
+# `io-std` and `io-util`: the sidecar's lines on stdin and stdout.
+tokio = { version = "1", features = ["rt", "sync", "macros", "time", "io-std", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+# `raw_value`: the sidecar borrows a step's input from its line (`src/sidecar.rs`).
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+zeroize = { version = "1.8", features = ["derive"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+unicode-normalization = "0.1"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+log = "0.4"
+# The key log's co-signatures (`keylog`): a proof value is `z` + base58btc of the signature.
+bs58 = "0.5"
+# Where the custody folder is (`host::custody_dir`), the same in every desktop app.
+dirs = "5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure Rust over zbus, so no libdbus or libsecret is needed to build.
+secret-service = { version = "4", features = ["rt-tokio-crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# `OSX_10_15` is what exposes the data-protection keychain (`kSecUseDataProtectionKeychain`): without
+# it `PasswordOptions::use_protected_keychain` does not exist on macOS.
+security-framework = { version = "3", features = ["OSX_10_15"] }
+# The existence query (`KeychainStore::contains`) asks the keychain directly, to say "never show UI"
+# (`kSecUseAuthenticationUIFail`), which the safe wrapper does not offer.
+security-framework-sys = { version = "2.17", features = ["OSX_10_15"] }
+core-foundation = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+# The fake executor in the service tests implements the client's `ExecutorRpc`.
+async-trait = "0.1"
+# `test-util`: a cancel the executor never answers is waited out on a paused clock.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
+sha2 = "0.10"

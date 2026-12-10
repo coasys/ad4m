@@ -19,6 +19,7 @@ mod seed_language_language_tests;
 const LANGUAGE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub mod language;
 pub mod language_context;
+pub mod language_log;
 pub mod language_runtime;
 pub mod language_runtime_handle;
 pub mod literal;
@@ -29,6 +30,9 @@ pub(crate) mod mount_init;
 pub(crate) mod mount_tests;
 pub mod mount_types;
 pub mod queue_report;
+pub mod report;
+#[cfg(test)]
+mod runtime_status_tests;
 #[cfg(test)]
 mod signing_reach_tests;
 #[cfg(test)]

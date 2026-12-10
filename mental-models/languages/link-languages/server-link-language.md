@@ -18,7 +18,8 @@ The **server link language** (`@coasys/server-link-language`) syncs a neighbourh
 7. Held entries: an entry no key opens yet moves the cursor and is held. At the end of every pull, `retryHeld` re-reads the held entries the ring now opens from `/sync`, from the lowest, asks `POST /missing` which of their link hashes the room lacks, and emits only what is still in effect: additions the room holds, removals it lacks. When an answer's sequence is below the cursor (an entry past it was applied while `/missing` answered), the held entries wait for the next retry. One pull runs at a time and a server reset is a step of the pull, so no reset runs while the retry reads the held entries. An entry its named key does not open is skipped, and costs only that entry.
 8. `render()` returns null and `currentRevision()` the revision at the cursor. `perspective-sync.missing` asks `/missing` and answers only when no entry is held and the reply's sequence is the cursor.
 9. Telepresence: online roster, signals and broadcasts over the WebSocket.
-10. Sync status (`emitSyncStateChange`): `Synced` after a commit, a pull and a WebSocket open; `LinkLanguageInstalledButNotSynced` when the pull fails during `perspectiveSyncSync` and on a WebSocket close. `perspectiveSyncSync` (`performSync`) never throws, and runs the key grants (`performKeyGrants`) whether its pull succeeded or not.
+10. Sync status (`emitSyncStateChange`): `Synced` after a commit, a pull and a WebSocket open; `LinkLanguageInstalledButNotSynced` on a WebSocket close. `perspectiveSyncSync` (`performSync`) rejects with the error of a failed pull, so the executor's sync loop records it in [Neighbourhood status](../../perspectives/neighbourhoods/status.md) and marks the perspective not synced. It runs the key grants (`performKeyGrants`) whether its pull succeeded or not.
+11. Its report for [Neighbourhood status](../../perspectives/neighbourhoods/status.md) (`perspectiveSyncStatus`, `syncStatus` in `src/sync.ts`): `cursor`, `heldEntries`, `roomHead` (the highest sequence a render, a `/sync` page or a push named; a server reset sets it to the server's head), `lastPullAt` (the last pull without an error) and `socketConnected`. All are read from memory and the store, without the network.
 
 Every commit on the wire is one sealed batch, with ciphertext and nonce in base64; an inbound entry that is not a batch is skipped.
 
@@ -28,7 +29,7 @@ Every commit on the wire is one sealed batch, with ciphertext and nonce in base6
 
 - [bootstrap-languages/server-link-language/AGENTS.md](../../../bootstrap-languages/server-link-language/AGENTS.md), [README.md](../../../bootstrap-languages/server-link-language/README.md): design notes.
 - [bootstrap-languages/server-link-language/index.ts](../../../bootstrap-languages/server-link-language/index.ts): `defineLanguage`, template variables, module state, `setupKeyRing`.
-- [src/sync.ts](../../../bootstrap-languages/server-link-language/src/sync.ts): `commit`, `receive`, `receivePush`, `catchUp`, `renderRoom`, `tail`, `performSync`, `retryHeld`, `missing`.
+- [src/sync.ts](../../../bootstrap-languages/server-link-language/src/sync.ts): `commit`, `receive`, `receivePush`, `catchUp`, `renderRoom`, `tail`, `performSync`, `retryHeld`, `missing`, `syncStatus`.
 - [src/encryption.ts](../../../bootstrap-languages/server-link-language/src/encryption.ts): `sealToDid`, `buildKeyRing`, `sealBatch`, `openBatch`.
 - [src/room-keys.ts](../../../bootstrap-languages/server-link-language/src/room-keys.ts): `adminRotates`, `adminRotationStep`, `afterFailedKeyRead`, rotation and grants.
 - [src/store.ts](../../../bootstrap-languages/server-link-language/src/store.ts): the cursor and the held entries (`held/<sequence>`).

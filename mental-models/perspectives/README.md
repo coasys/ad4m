@@ -11,7 +11,7 @@ A **perspective** is a graph of signed **links** that the executor stores for on
 - [Querying](querying/README.md): the four ways to read a perspective: link queries, SPARQL, model queries and live queries.
 - [Social DNA](social-dna/README.md): subject classes, flows and interpretation, all defined as links in the perspective.
 - [Mounts](mounts.md): shared language choices and shapes, with local mirrors of language records.
-- [Neighbourhoods](neighbourhoods/README.md): publishing and joining, link sync, telepresence and calls.
+- [Neighbourhoods](neighbourhoods/README.md): publishing and joining, link sync and its status, telepresence and calls.
 
 <details><summary>How it works</summary>
 

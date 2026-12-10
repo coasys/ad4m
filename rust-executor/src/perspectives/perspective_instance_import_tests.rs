@@ -81,7 +81,7 @@ async fn import_waits_for_persist_lock() {
             .is_err(),
         "the import finished while persist_lock was held"
     );
-    assert!(!perspective.sparql_store.has_data());
+    assert_eq!(perspective.sparql_store.quad_count(), 0);
     drop(held);
     let stats = task.await.unwrap().expect("the import succeeds");
     assert_eq!(stats.imported, 1);
@@ -127,7 +127,7 @@ async fn a_cancelled_import_still_queues_its_checks() {
     assert!(perspective
         .trigger_subscription_check
         .load(Ordering::Acquire));
-    assert!(perspective.sparql_store.has_data());
+    assert!(perspective.sparql_store.quad_count() > 0);
 }
 
 /// After an import, a notification whose trigger only the imported links
