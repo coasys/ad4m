@@ -4,18 +4,24 @@ import { sharedStyles } from "../../styles/shared-styles";
 import type { BrowserStatus } from "../../browserExecutor";
 
 /**
- * The "ADAM status" section of the Connect dialog, for browser mode: what the in-tab
- * executor is doing — while it boots, while it asks to unlock, and when the dialog is
- * reopened on a connected session. `status` is a snapshot; `refresh` asks the parent for
- * a new one and `copy` for the diagnostics text (status JSON plus the log tail).
+ * The "ADAM status" panel of the Connect dialog, for browser mode: what the in-tab
+ * executor is doing — while it boots, while it asks to unlock, and in the Status tab of
+ * a connected session. `status` is a snapshot; `refresh` asks the parent for a new one.
+ * The actions that act on the executor (take over, copy diagnostics) are the connected
+ * dialog's Advanced tab; before a connection there is no Advanced tab, so the boot
+ * surface sets `recovery` and this panel offers them itself.
  */
 @customElement("adam-status")
 export class AdamStatus extends LitElement {
   @property({ attribute: false }) status: BrowserStatus | null = null;
-  /** Copy feedback the parent reports: 'idle' | 'busy' | 'copied' | 'failed'. */
-  @property({ type: String }) copyState: "idle" | "busy" | "copied" | "failed" = "idle";
   /** A `refresh` is being answered. */
   @property({ type: Boolean }) refreshing = false;
+  /** Offer take-over and copy diagnostics here (the boot/unlock/error surface). */
+  @property({ type: Boolean }) recovery = false;
+  /** This tab's own role says follower. Authoritative for take-over: known locally, never stale, and present before any status snapshot arrives. */
+  @property({ type: Boolean }) follower = false;
+  /** Copy feedback the parent reports: 'idle' | 'busy' | 'copied' | 'failed'. */
+  @property({ type: String }) copyState: "idle" | "busy" | "copied" | "failed" = "idle";
 
   static styles = [
     sharedStyles,
@@ -28,7 +34,6 @@ export class AdamStatus extends LitElement {
         border-radius: 8px;
         padding: 14px;
         gap: 10px;
-        margin-top: 20px;
         font-size: 13px;
       }
 
@@ -128,7 +133,6 @@ export class AdamStatus extends LitElement {
       }
 
       .actions button {
-        flex: 1;
         height: 32px;
         padding: 0 12px;
         font-size: 12px;
@@ -273,7 +277,7 @@ export class AdamStatus extends LitElement {
         </div>
 
         <div class="actions">
-          ${s && !s.leader ? html`
+          ${this.recovery && this.follower ? html`
             <button class="secondary" type="button" data-testid="adam-takeover" @click=${this.takeover}>
               Run ADAM in this tab
             </button>
@@ -281,12 +285,14 @@ export class AdamStatus extends LitElement {
           <button class="secondary" type="button" ?disabled=${this.refreshing} @click=${this.refresh}>
             ${this.refreshing ? "…" : "Refresh"}
           </button>
-          <button class="secondary" type="button" data-testid="adam-copy" ?disabled=${this.copyState === "busy"} @click=${this.copy}>
-            ${this.copyState === "busy" ? "Copying…"
-              : this.copyState === "copied" ? "Copied"
-              : this.copyState === "failed" ? "Copy failed"
-              : "Copy diagnostics"}
-          </button>
+          ${this.recovery ? html`
+            <button class="secondary" type="button" data-testid="adam-copy" ?disabled=${this.copyState === "busy"} @click=${this.copy}>
+              ${this.copyState === "busy" ? "Copying…"
+                : this.copyState === "copied" ? "Copied"
+                : this.copyState === "failed" ? "Copy failed"
+                : "Copy diagnostics"}
+            </button>
+          ` : ""}
         </div>
       </div>
     `;

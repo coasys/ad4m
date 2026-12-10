@@ -1024,6 +1024,81 @@ const cases = [
       stub.server.close();
     }
   }],
+
+  // Connect's browser-mode settings AI section, for real: the "Scan this device" button runs
+  // `ai.detectEndpoints` — the Worker probes the well-known local ports, finds the stub on
+  // one, reports the CORS-closed stub's port BLOCKED and the dead ports refused, and "Use"
+  // registers the endpoint and its models (LLM + transcription defaults).
+  ['connect: the AI section detects a local server and registers its models', async () => {
+    if (!existsSync(path.join(out, 'connect.js'))) {
+      fail("connect/ deps missing (pnpm install at the root): Connect's page was not built");
+    }
+    // `ai.detectEndpoints` probes the well-known local ports only: the CORS-open stub is
+    // found, the CORS-closed one comes back BLOCKED (its `no-cors` probe saw it answer).
+    const stub = await serveOpenAiStub([8000, 11434, 1234, 8080, 5092, 9931]);
+    const closed = await serveUncorsed([11434, 1234, 8080, 5092, 9931, 8000]);
+    const shots = process.env.E2E_SCREENSHOTS;
+    const shot = async (page, name) => {
+      if (!shots) return;
+      await mkdir(shots, { recursive: true });
+      // Ready to capture: fonts loaded and two animation frames drawn after the last change.
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
+      await page.screenshot({ path: path.join(shots, `connect-${name}.png`) });
+    };
+    const context = await diskContext();
+    try {
+      const baseUrl = `http://127.0.0.1:${stub.server.address().port}`;
+      const closedPort = String(closed.address().port);
+      const page = await context.newPage();
+      await page.setViewportSize({ width: 900, height: 1100 });
+      page.on('pageerror', (err) => logs.push(`[connect-ai] pageerror ${err.message}`));
+      page.on('console', (msg) => { if (msg.type() === 'error') logs.push(`[connect-ai] ${msg.text()}`); });
+      await page.goto(`${origin}/connect.html?log=${process.env.E2E_CORE_LOG ?? 'error'}`);
+      await page.waitForFunction(() => document.title.endsWith('ready'));
+      const c = (fn) => page.evaluate(fn);
+      await page.locator('[data-testid=run-in-browser]').click({ timeout: 20000 });
+      await page.locator('browser-agent input[name=repeat]').waitFor({ timeout: 60000 });
+      await page.locator('browser-agent input[name=passphrase]').fill(PASS);
+      await page.locator('browser-agent input[name=repeat]').fill(PASS);
+      await page.locator('browser-agent button[type=submit]').click();
+      await waitFor('authenticated after create', () => c(() => globalThis.connectE2E.authState() === 'authenticated'), 60000);
+      await waitFor('client promise', () => c(() => globalThis.connectE2E.ready()));
+
+      await page.locator('[aria-label="Open settings"]').click();
+      await page.locator('[data-testid=ai-section]').waitFor({ timeout: 10000 });
+      await page.locator('[data-testid=ai-scan]').click();
+      // The detect probes run from the Worker against this machine's loopback ports.
+      const detected = page.locator('[data-testid=ai-detected]').filter({ hasText: '127.0.0.1' });
+      await detected.waitFor({ timeout: 60000 });
+      if (!(await detected.textContent()).includes(baseUrl))
+        fail(`detected ${await detected.textContent()}, want ${baseUrl}`);
+      // The same scan's per-port report: the CORS-closed stub's port is BLOCKED (one row
+      // per probe host — `localhost` may answer here too), and the dead ports get theirs.
+      const blocked = page.locator('[data-testid=ai-probe][data-state=blocked]').filter({ hasText: closedPort });
+      await blocked.first().waitFor({ timeout: 15000 });
+      if (!(await blocked.first().textContent()).includes('blocks this site'))
+        fail(`the blocked row does not say why: ${await blocked.first().textContent()}`);
+      if (!(await page.locator('[data-testid=ai-scan-empty]').count()))
+        fail('no refused line for the dead ports');
+      await shot(page, 'ai-scan');
+      await detected.locator('button').click(); // "Use": register endpoint + its models
+      await waitFor('the stub llm as LLM default', async () =>
+        (await page.locator('[data-testid=ai-default-LLM]').textContent())?.includes('stub-llm'), 30000);
+      await waitFor('the stub whisper as transcription default', async () =>
+        (await page.locator('[data-testid=ai-default-TRANSCRIPTION]').textContent())?.includes('stub-whisper'), 15000);
+      await shot(page, 'ai-section');
+      const endpoints = await page.locator('[data-testid=ai-endpoint]').count();
+      return `scan found ${baseUrl}, reported :${closedPort} blocked; "Use" registered it — ` +
+        `LLM default stub-llm, transcription default stub-whisper, ${endpoints} endpoint row(s) in the dialog`;
+    } finally {
+      await context.close();
+      stub.server.close();
+      closed.close();
+    }
+  }],
 ];
 
 /**

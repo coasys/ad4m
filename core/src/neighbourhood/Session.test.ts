@@ -389,6 +389,160 @@ describe("mesh path", () => {
         })
     })
 
+    it("retries a failed call-presence announcement on the next roster poll", async () => {
+        jest.useFakeTimers()
+
+        // The web executor keeps attaching the link language past the SYNCED
+        // state: an announce into that window fails, and until it lands the
+        // roster never lists this device — the mesh can only beat.
+        const setOnlineStatus = jest.fn()
+            .mockRejectedValueOnce(new Error("has no link language installed"))
+            .mockResolvedValue(true)
+        const onlineAgents = jest.fn().mockResolvedValue([])
+        const session = createSession(baseConfig({
+            topology: "mesh",
+            channel: fakeChannel(),
+            setOnlineStatus,
+            onlineAgents,
+        }))
+        const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
+        await session.join(fakeMediaStream())
+        expect(setOnlineStatus).toHaveBeenCalledTimes(1)
+
+        await jest.advanceTimersByTimeAsync(3_000)
+        expect(setOnlineStatus).toHaveBeenCalledTimes(2)
+
+        // Announced once it landed — later polls do not rewrite it.
+        await jest.advanceTimersByTimeAsync(6_000)
+        expect(setOnlineStatus).toHaveBeenCalledTimes(2)
+
+        consoleWarn.mockRestore()
+        jest.useRealTimers()
+    })
+
+    describe("a presence retry pending when the call is left", () => {
+        // The join's announce fails, so the first roster poll retries it; the
+        // test holds the retry's read or write open while the call is left.
+        function retrySession() {
+            const setOnlineStatus = jest.fn()
+                .mockRejectedValueOnce(new Error("has no link language installed"))
+                .mockResolvedValue(true)
+            const ownOnlineStatus = jest.fn().mockResolvedValue({ data: { links: [] } })
+            // The poll reads the roster right after the retry's announce returns, so a
+            // roster read made after `release()` proves the held continuation has finished.
+            let released = false
+            let signalAfterRelease: () => void = () => {}
+            const afterRelease = new Promise<void>((resolve) => { signalAfterRelease = resolve })
+            const release = () => { released = true }
+            const onlineAgents = jest.fn().mockImplementation(async () => {
+                if (released) signalAfterRelease()
+                return []
+            })
+            const session = createSession(baseConfig({
+                topology: "mesh",
+                channel: fakeChannel(),
+                setOnlineStatus,
+                ownOnlineStatus,
+                onlineAgents,
+                roomId: "retry-room",
+                agentDid: "did:me",
+            }))
+            return { session, setOnlineStatus, ownOnlineStatus, afterRelease, release }
+        }
+
+        it("never announces after leave when the retry's read was pending", async () => {
+            const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
+            const { session, setOnlineStatus, ownOnlineStatus, afterRelease, release } = retrySession()
+            let finishRead: (v: unknown) => void = () => {}
+            let readHeld: () => void = () => {}
+            const readEntered = new Promise<void>((resolve) => { readHeld = resolve })
+            // join's announce read, then the poll retry's read is held open.
+            ownOnlineStatus
+                .mockResolvedValueOnce({ data: { links: [] } })
+                .mockImplementationOnce(() => new Promise((resolve) => {
+                    finishRead = resolve
+                    readHeld()
+                }))
+            await session.join(fakeMediaStream())
+            await readEntered
+            expect(setOnlineStatus).toHaveBeenCalledTimes(1)
+
+            const left = session.leave()
+            release()
+            finishRead({ data: { links: [] } })
+            await left
+            // The held announce has returned once the poll goes on to read the roster.
+            await afterRelease
+
+            // Only the failed join announce: no announce (and nothing to withdraw) after leave.
+            expect(setOnlineStatus).toHaveBeenCalledTimes(1)
+            expect(session.getState()).toBe("idle")
+            consoleWarn.mockRestore()
+        })
+
+        it("closes the mesh before a stalled retry read resolves, and never writes after", async () => {
+            const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
+            const { session, setOnlineStatus, ownOnlineStatus, afterRelease, release } = retrySession()
+            let finishRead: (v: unknown) => void = () => {}
+            let readHeld: () => void = () => {}
+            const readEntered = new Promise<void>((resolve) => { readHeld = resolve })
+            ownOnlineStatus
+                .mockResolvedValueOnce({ data: { links: [] } })
+                .mockImplementationOnce(() => new Promise((resolve) => {
+                    finishRead = resolve
+                    readHeld()
+                }))
+            await session.join(fakeMediaStream())
+            await readEntered
+            expect(setOnlineStatus).toHaveBeenCalledTimes(1)
+            mockMeshManagerInstance.leave.mockClear()
+
+            // The read is still unresolved: leave must complete and close media.
+            await session.leave()
+            expect(mockMeshManagerInstance.leave).toHaveBeenCalledTimes(1)
+            expect(session.getState()).toBe("idle")
+
+            release()
+            finishRead({ data: { links: [] } })
+            await afterRelease
+            expect(setOnlineStatus).toHaveBeenCalledTimes(1)
+            consoleWarn.mockRestore()
+        })
+
+        it("withdraws a retry write that was already issued when leave began", async () => {
+            const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
+            const { session, setOnlineStatus } = retrySession()
+            let finishWrite: (v: boolean) => void = () => {}
+            let writeHeld: () => void = () => {}
+            const writeEntered = new Promise<void>((resolve) => { writeHeld = resolve })
+            let withdrawn: () => void = () => {}
+            const withdrew = new Promise<void>((resolve) => { withdrawn = resolve })
+            setOnlineStatus.mockReset()
+            setOnlineStatus
+                .mockRejectedValueOnce(new Error("has no link language installed"))
+                .mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+                    finishWrite = resolve
+                    writeHeld()
+                }))
+                .mockImplementation(async () => { withdrawn(); return true })
+            await session.join(fakeMediaStream())
+            await writeEntered
+            expect(setOnlineStatus).toHaveBeenCalledTimes(2)
+
+            const left = session.leave()
+            finishWrite(true)
+            await left
+            // The withdraw is the write that follows the held one; wait for it, not a delay.
+            await withdrew
+
+            // The withdraw ran after the in-flight write landed, and it is the last write.
+            expect(setOnlineStatus).toHaveBeenCalledTimes(3)
+            const last = setOnlineStatus.mock.calls[2][0] as { links: { predicate?: string }[] }
+            expect(last.links.some((l) => l.predicate === "ad4m://session/in-call")).toBe(false)
+            consoleWarn.mockRestore()
+        })
+    })
+
     it("starts roster polling on join and stops on leave", async () => {
         jest.useFakeTimers()
 
@@ -403,17 +557,15 @@ describe("mesh path", () => {
         // Immediate poll
         expect(onlineAgents).toHaveBeenCalledTimes(1)
 
-        // Periodic poll
-        jest.advanceTimersByTime(3_000)
-        // Need to flush the async
-        await Promise.resolve()
+        // Periodic poll — async advance flushes the whole poll (the announce
+        // retry adds awaits ahead of onlineAgents).
+        await jest.advanceTimersByTimeAsync(3_000)
         expect(onlineAgents).toHaveBeenCalledTimes(2)
 
         await session.leave()
 
         // No more polls after leave
-        jest.advanceTimersByTime(6_000)
-        await Promise.resolve()
+        await jest.advanceTimersByTimeAsync(6_000)
         expect(onlineAgents).toHaveBeenCalledTimes(2)
 
         jest.useRealTimers()
@@ -1122,15 +1274,11 @@ describe("mesh roster polling edge cases", () => {
             expect(onlineAgents).toHaveBeenCalledTimes(1)
 
             // The first poll is still waiting: three ticks start no second one.
-            jest.advanceTimersByTime(9_000)
-            await Promise.resolve()
+            await jest.advanceTimersByTimeAsync(9_000)
             expect(onlineAgents).toHaveBeenCalledTimes(1)
 
             answer([])
-            await Promise.resolve()
-            await Promise.resolve()
-            jest.advanceTimersByTime(3_000)
-            await Promise.resolve()
+            await jest.advanceTimersByTimeAsync(3_000)
             expect(onlineAgents).toHaveBeenCalledTimes(2)
 
             await session.leave()
