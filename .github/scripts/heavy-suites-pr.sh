@@ -18,8 +18,10 @@
 #   until it ran past the Draft gate (nothing to start) or halted there (it
 #   starts one pipeline for the branch and does not wait for it). Its status
 #   stays the stacked success (the light-job poll posts none). On a retarget the
-#   workflow posts pending before this runs, so that success never stands for
-#   the new base.
+#   workflow posts pending before this runs, once a runner starts the job. Gap:
+#   until then (queued, or never scheduled) the old base's success stays
+#   visible on the head commit. The status is per commit, shared by every PR
+#   of the branch; the success arm checks the event's own PR (ready, base not dev).
 # - Run: it watches this commit's newest CircleCI pipeline (the project is
 #   public, so reads need no token) and sets success only when its heavy jobs
 #   are past heavy_gate, running or done. Their ci/circleci checks stay the
@@ -310,8 +312,17 @@ if [ "$verdict" = skip ]; then
   # fires `edited`: the workflow posts pending at once (the head commit, and so this
   # status, is unchanged), then runs this script again. So the stacked case is green; a draft
   # (not mergeable anyway) and an unknown state stay pending.
-  case "$reason" in
-    *", not dev"*) post success "Not needed: $reason. The PR into dev runs them; retargeting this PR to dev runs them here." ;;
+  # The gate's reason covers every open PR of the branch, and the status is
+  # per commit, shared by them all. Decide from this event's own PR: success only
+  # when it is ready and targets a base other than dev (a draft of a mixed stack
+  # stays pending).
+  own_draft="$(jq -r '.pull_request.draft | tostring' "$ev")"; own_base="$(field .pull_request.base.ref)"
+  case "$own_draft/$own_base" in
+    false/dev|true/*|/*) own_stacked=0 ;;
+    *) own_stacked=1 ;;
+  esac
+  case "$own_stacked$reason" in
+    1*", not dev"*) post success "Not needed: $reason. The PR into dev runs them; retargeting this PR to dev runs them here." ;;
     *) post pending "Not run: $reason. Runs when the PR is ready and targets dev." ;;
   esac
   # The heavy suites are not due, but a ready PR still gets the light jobs. They

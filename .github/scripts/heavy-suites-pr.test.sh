@@ -621,6 +621,11 @@ push_halted; new_pipeline "$NEW_RAN" running
 check "base changed to dev: new pipeline" 0 'success: .*pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 logged "$RUN_URL" "retarget to dev started no pipeline"
+echo "- mixed stack: the draft's event gets pending, not the ready PR's success"
+event synchronize true dev
+check "draft into dev, ready PR of the same branch into a stack base: pending" 0 'pending: Not run: PR #30 is a draft, PR #31 targets feat/base, not dev' \
+  FAKE_PULLS="[$(pr 30 true dev),$(pr 31 false feat/base)]" "${CCI[@]}"
+not_logged '"state":"success"' "the draft's event posted success from another PR's skip reason"
 event edited false feat/other '| .changes = {base: {ref: {from: "feat/base"}}}'
 check "base changed to another stack branch: success" 0 '^success:' \
   FAKE_PULLS="[$(pr 30 false feat/other)]" "${CCI[@]}"
@@ -660,6 +665,25 @@ echo "- failed start: error, not the old success"
 wf_step start-failed error
 grep -A1 'name: Status on a failed start' "$WF" | grep -q "if: failure() && steps.evaluate.outcome == 'skipped'" \
   || { echo "  FAIL: the failed-start step does not run when the run fails before the script"; FAILED=1; }
+echo "- fork PR: neither direct status step runs"
+fork_guard="github.event.pull_request.head.repo.full_name == github.repository"
+for step in 'Invalidate the status on a retarget' 'Status on a failed start'; do
+  grep -A3 "name: $step" "$WF" | grep -E '^\s+if:' | grep -qF "$fork_guard" \
+    || { echo "  FAIL: step '$step' has no same-repository guard: a fork PR would try a status write"; FAILED=1; }
+done
+# Evaluate both if: expressions for a fork retarget whose start failed.
+fork_ctx='{"event":{"action":"edited","pull_request":{"head":{"repo":{"full_name":"someone/ad4m"}}}},"repository":"coasys/ad4m"}'
+for step in 'Invalidate the status on a retarget' 'Status on a failed start'; do
+  expr="$(grep -A3 "name: $step" "$WF" | grep -E '^\s+if:' | sed 's/^ *if: //')"
+  jexpr="$(sed -e "s/failure()/true/; s/steps.evaluate.outcome == 'skipped'/true/" \
+    -e "s/github\.event\.pull_request\.head\.repo\.full_name/.event.pull_request.head.repo.full_name/" \
+    -e "s/github\.event\.action/.event.action/; s/github\.repository/.repository/" \
+    -e "s/'/\"/g; s/&&/and/g" <<<"$expr")"
+  [ "$(jq -r "$jexpr" <<<"$fork_ctx")" = false ] \
+    || { echo "  FAIL: step '$step' runs for a fork PR ($expr)"; FAILED=1; }
+  [ "$(jq -r "$jexpr" <<<"${fork_ctx/someone/coasys}")" = true ] \
+    || { echo "  FAIL: step '$step' no longer runs for a same-repository PR ($expr)"; FAILED=1; }
+done
 event edited false dev '| .changes = {title: {from: "old"}}'
 check "title edit: nothing" 0 'not a base change' FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 [ -s "$TMP/curl.log" ] && { echo "  FAIL: a title edit made requests"; FAILED=1; }

@@ -13,7 +13,8 @@ name: Heavy suites
 # - success at once for a ready PR stacked on another base (the PR into dev runs the
 #   suites), pending on a draft. A retarget keeps the head commit, so the first
 #   step posts pending before anything else, and a run that fails to start posts
-#   error: an old base's success never stands for the new base;
+#   error. Gap: until a runner starts the job (queued, or never scheduled), the
+#   old base's success stays visible on the head commit;
 # - success only once a CircleCI pipeline of that commit has its heavy jobs past
 #   the gate (running or done); their ci/circleci checks are the pass or fail.
 #   It waits for CircleCI's own pipeline, and starts one for the branch when none
@@ -42,7 +43,7 @@ name: Heavy suites
 #
 # A fork PR gets nothing: its token is read-only and it has no secrets, and
 # CircleCI does not build fork PRs on this project either. The script says so in
-# the log.
+# the log; the two direct status steps skip on a fork by the same guard.
 
 on:
   pull_request:
@@ -76,8 +77,10 @@ jobs:
       # old base (a stacked success) would stand until the script below posts.
       # This step runs first, needs no checkout and invalidates it at once. The
       # test runs these lines (between the markers) against a fake curl.
+      # Both direct status steps carry the script's same-repository guard: a fork
+      # PR's token is read-only, so they skip there.
       - name: Invalidate the status on a retarget
-        if: github.event.action == 'edited'
+        if: github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository
         env:
           GITHUB_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha }}
@@ -106,11 +109,11 @@ jobs:
           CIRCLECI_PIPELINE_DEFINITION_ID: ${{ vars.CIRCLECI_PIPELINE_DEFINITION_ID }}
         run: bash .github/scripts/heavy-suites-pr.sh
 
-      # The run failed before the script posted anything (e.g. checkout): no
-      # status from an earlier evaluation may stand, a stacked success included.
+      # The run failed before the script posted anything (e.g. checkout): replace
+      # a status from an earlier evaluation, a stacked success included.
       # A failure inside the script already left a pending that names the re-run.
       - name: Status on a failed start
-        if: failure() && steps.evaluate.outcome == 'skipped'
+        if: failure() && steps.evaluate.outcome == 'skipped' && github.event.pull_request.head.repo.full_name == github.repository
         env:
           GITHUB_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha }}
