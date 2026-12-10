@@ -26,7 +26,7 @@ Four install paths exist:
 | `language_by_ref(addr)` | RPC `language.get`, model queries, MCP profile tool | proof valid; author trusted, or a template of a trusted source; then `install_language` |
 | `LanguageController::install_language(addr)` | neighbourhood publish, `ensure_link_language`, the background load after `applyTemplate` and the MCP clone, `applyTemplateLocal`, `language_by_ref` | hash only. One install per address at a time; a second caller waits, then finds the language loaded. A bundle on disk is only hash-checked. Otherwise one source request, then one meta request, each with a 30 s timeout (`LANGUAGE_FETCH_TIMEOUT`). A missing source fails the install; a missing meta does not |
 | `install_language_from_address(addr, true)` | system languages, known link languages at boot | hash only; one attempt |
-| `load_installed_languages` | boot | none: loads every `languages/<dir>/bundle.js` |
+| `load_installed_languages` | boot | hash of the directory name (`load_language`). A mismatch is logged and that language is skipped |
 
 Join does not install the link language. `install_neighbourhood_with_context` creates the perspective with state `NeighbourhoodJoinInitiated` and returns. `ensure_link_language` then installs it. A failed install sets `LinkLanguageFailedToInstall` and is retried after 0.5 s, doubling up to 30 s ([Neighbourhood sync](../../../perspectives/neighbourhoods/sync.md)).
 
@@ -41,7 +41,7 @@ Publishing:
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/languages/mod.rs](../../../../rust-executor/src/languages/mod.rs): `install_language_from_address`, `load_installed_languages`, `install_language`, `language_by_ref`, `save_language_bundle`, `apply_template_local`, `language_remove`.
+- [rust-executor/src/languages/mod.rs](../../../../rust-executor/src/languages/mod.rs): `install_language_from_address`, `load_installed_languages`, `load_language`, `install_language`, `language_by_ref`, `save_language_bundle`, `apply_template_local`, `language_remove`. `load_language` calls `verify_content_address` in [content_hash.rs](../../../../rust-executor/src/content_hash.rs).
 - [rust-executor/src/languages/conductor_languages.rs](../../../../rust-executor/src/languages/conductor_languages.rs): `load_link_and_installed_languages`.
 - [rust-executor/src/api/languages_ws.rs](../../../../rust-executor/src/api/languages_ws.rs): `publish_language`, `apply_template`, `apply_template_local`, `remove_language`, `write_settings`.
 - [rust-executor/src/neighbourhoods.rs](../../../../rust-executor/src/neighbourhoods.rs): the install call on publish (`neighbourhood_publish_from_perspective_with_context`).
