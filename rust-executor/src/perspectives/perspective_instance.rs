@@ -1351,8 +1351,8 @@ impl PerspectiveInstance {
                 nh.data.link_language
             );
 
-            // wasm32: the language's fetched bundle proved it needs a
-            // Holochain conductor (`install::uninstallable`): the install
+            // wasm32: the language's init reached a Holochain host call, which
+            // the web executor cannot serve (`install::uninstallable`): the install
             // record stays `Failed`, and retrying it forever would warn
             // every backoff without ever attaching.
             #[cfg(target_arch = "wasm32")]

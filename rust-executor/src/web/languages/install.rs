@@ -688,7 +688,7 @@ async fn run_system_load_inner() -> Result<(), String> {
     // One loop step between kicking and waiting: queued worker messages
     // (the first RPC frames of the page) run before the installs' awaits
     // pile onto the event loop.
-    crate::rt::time::sleep(Duration::ZERO).await;
+    crate::rt::time::yield_now().await;
     for (address, record) in records {
         if let Err(error) = wait_ready(&record).await {
             log::error!("system language {address} failed to install: {error}");
@@ -853,7 +853,7 @@ async fn verified_source(address: &str, language_language: &str) -> Result<Strin
 /// the RPC of the page and the other installs get their frame between
 /// steps.
 async fn yield_now() {
-    crate::rt::time::sleep(Duration::ZERO).await;
+    crate::rt::time::yield_now().await;
 }
 
 /// `language_by_ref` (languages/mod.rs): proof, then author (or a trusted
@@ -1039,41 +1039,36 @@ fn trusted_agents(seed: &BootSeed) -> Vec<String> {
     trusted
 }
 
-/// Whether a verified bundle can only run under a Holochain conductor:
-/// the `var happ = ` DNA line a Holochain template carries (the marker
-/// `apply_template_and_publish` also refuses), or a `holochainRegisterDnas(`
-/// call — the `ad4m:host` export whose web shim only throws "Holochain is
-/// not available". The open paren names the call: a bundle that inlines the
-/// shim carries its definition (`const holochainRegisterDnas = ...`) and is
-/// not marked for it. Detecting it at load time turns a bundle that could
-/// never start into a fast, clear refusal.
-fn carries_holochain(source: &str) -> bool {
-    source.split('\n').any(|line| {
-        line.contains("var happ = ")
-            || (line.contains("holochainRegisterDnas(")
-                && !line.contains("function holochainRegisterDnas"))
-    })
-}
-
 /// A verified bundle to the page's loader: it imports the source,
 /// registers the module's exports under `address` and runs `init`. The
 /// settings are the seed's `languageSettings[address]` as `languageSettings()`
 /// answers them.
+///
+/// An address latches uninstallable only when the load really reached a host
+/// capability the web executor lacks: `init` rejected with the `ad4m:host`
+/// shim's structured error (`code: "AD4M_HOST_UNSUPPORTED"`,
+/// `capability: "holochain"`, read by field in `unsupported_capability`).
+/// The bundle's text is not inspected: a comment or string that mentions
+/// Holochain, or an optional code path `init` never runs, loads normally.
 async fn load_bundle(address: &str, source: &str) -> Result<(), String> {
-    if carries_holochain(source) {
-        UNINSTALLABLE.with(|set| {
-            set.borrow_mut().insert(address.to_string());
-        });
-        return Err(format!(
-            "language {address} needs Holochain, which the web executor does not run \
-             (its bundle carries a `var happ = ` DNA line or calls holochainRegisterDnas)"
-        ));
-    }
     let settings = boot::language_settings(address)
         .map(|settings| settings.to_string())
         .unwrap_or_else(|| "null".to_string());
     let _load = crate::logging::span(format!("language.load [{address}]"));
-    call_language_loader(address, source, &settings).await
+    match call_language_loader(address, source, &settings).await {
+        Ok(()) => Ok(()),
+        Err(failure) if failure.unsupported.as_deref() == Some("holochain") => {
+            UNINSTALLABLE.with(|set| {
+                set.borrow_mut().insert(address.to_string());
+            });
+            Err(format!(
+                "language {address} needs Holochain, which the web executor does not run \
+                 (its init called a Holochain host function: {})",
+                failure.message
+            ))
+        }
+        Err(failure) => Err(failure.message),
+    }
 }
 
 // ── Templated languages ──

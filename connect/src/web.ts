@@ -272,7 +272,11 @@ export class Ad4mConnectElement extends LitElement {
   disconnectedCallback() {
     // A removed element must not be logged in later by a retry it started.
     this.stopStoredSessionRetry();
+    // Cancel the trailing status read and forget it: a handle left set would make every
+    // refresh after a reattach only queue (the cancelled callback never clears it).
     clearTimeout(this.adamStatusDelay);
+    this.adamStatusDelay = undefined;
+    this.adamStatusQueued = false;
     super.disconnectedCallback();
   }
 
@@ -475,6 +479,8 @@ export class Ad4mConnectElement extends LitElement {
       console.error('[Ad4m Connect UI] browserStatus failed:', error);
     } finally {
       this.adamStatusRefreshing = false;
+      // A read that finishes after the element was removed schedules nothing.
+      if (!this.isConnected) this.adamStatusQueued = false;
       if (this.adamStatusQueued) {
         this.adamStatusQueued = false;
         this.adamStatusDelay = setTimeout(() => {

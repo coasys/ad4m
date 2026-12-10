@@ -200,23 +200,42 @@ const GATE_LINK_SOURCE = [
   'export async function teardown() {}',
 ].join('\n');
 
-// A Holochain link language's shape: the `var happ = ` DNA line a
-// Holochain template carries and a `holochainRegisterDnas` call — the two
-// markers `carries_holochain` refuses a verified bundle on. The web
-// executor runs no conductor, so this language can never load here.
+// A Holochain link language: `init` counts its own runs in its storagePath
+// (`attempts`, one "x" per run — the observable attempt counter), then calls
+// `holochainRegisterDnas`, which the web shim refuses with its structured
+// error (`code: "AD4M_HOST_UNSUPPORTED"`, `capability: "holochain"`). That
+// reached failure — not any text in the bundle — latches the address.
 const HC_SOURCE = [
-  'import { holochainRegisterDnas } from "ad4m:host"',
+  'import { holochainRegisterDnas, readStorageFile, writeStorageFile } from "ad4m:host"',
   'var happ = "the dna this language would install under a conductor";',
   'export const name = "hc-link"',
-  'export async function init() { await holochainRegisterDnas([happ]) }',
+  'export async function init() {',
+  '  let runs = "";',
+  '  try { runs = readStorageFile("attempts"); } catch (_) {}',
+  '  writeStorageFile("attempts", runs + "x");',
+  '  await holochainRegisterDnas([happ]);',
+  '}',
   'export async function teardown() {}',
+].join('\n');
+
+// A bundle that only mentions Holochain: the old text markers (`var happ = `
+// in a comment, `holochainRegisterDnas(` in a string) and an optional
+// function that would call it but that `init` never runs. It must install.
+const HC_HARMLESS_SOURCE = [
+  'import { holochainRegisterDnas } from "ad4m:host"',
+  '// a native build would do: var happ = loadDna();',
+  'const doc = "this language calls holochainRegisterDnas( only under a conductor";',
+  'export const name = "hc-harmless"',
+  'export async function init() {}',
+  'export async function teardown() {}',
+  'export async function optionalConductor() { await holochainRegisterDnas([doc]) }',
 ].join('\n');
 
 let Ad4mClient, Perspective, spawnLinkServer, buildServerLinkBundle, startWebExecutor;
 let store, neighbourhoodStoreDir, linkServer, publisher, stranger;
 let a, b, ad4mA, ad4mB, perspA, perspB;
 let addresses, sources, linkAddress, linkSource;
-let initGateDir, initRetryDir, gateLinkDir;
+let initGateDir, initRetryDir, gateLinkDir, hcDir;
 const rmDirs = [];
 
 const room = { languageRoom: 'install-test-room' };
@@ -312,6 +331,8 @@ async function setUp() {
 
   // The Holochain link language: a verified bundle the loader refuses —
   // it can never run where no conductor exists.
+  hcDir = mkdtempSync(path.join(tmpdir(), 'ad4m-hc-'));
+  rmDirs.push(hcDir);
   addresses.hc = languageHash(HC_SOURCE);
   store.putBundle(addresses.hc, HC_SOURCE);
   store.putMeta(addresses.hc, await publisher.sign(
@@ -340,6 +361,7 @@ async function setUp() {
       [addresses.initGate]: { storagePath: initGateDir },
       [addresses.initRetry]: { storagePath: initRetryDir },
       [addresses.gateLink]: { storagePath: gateLinkDir },
+      [addresses.hc]: { storagePath: hcDir },
     },
   };
 
@@ -744,38 +766,51 @@ const cases = [
     }, 30000);
     return `live NH ${handle.state} while a sibling install waited; the gated one attached after its gate`;
   }],
+  ['a bundle that only mentions Holochain installs', async () => {
+    // The text markers the old check latched on, plus an optional function
+    // that calls Holochain but that the load never runs: none of it is a
+    // reached failure, so the language loads.
+    const harmless = languageHash(HC_HARMLESS_SOURCE);
+    store.putBundle(harmless, HC_HARMLESS_SOURCE);
+    store.putMeta(harmless, await publisher.sign(
+      languageMetaData(harmless, publisher.did, 'hc-harmless'),
+    ));
+    const handle = await ad4mA.languages.byAddress(harmless);
+    if (handle.address !== harmless) fail(`harmless handle ${handle.address}`);
+    return 'markers in comments/strings and optional code load fine';
+  }],
   ['a Holochain link language fails fast and the attach stops retrying', async () => {
-    // The verified bundle carries the conductor markers: the loader refuses
-    // it, the address latches uninstallable, and the joiner's
-    // `ensure_link_language` logs one refusal and stops — where the old path
-    // retried the install on every backoff until the perspective was
-    // abandoned.
+    // init reaches `holochainRegisterDnas`; the shim's structured error
+    // latches the address uninstallable, and the joiner's
+    // `ensure_link_language` logs one refusal and stops. The evidence is the
+    // language's own attempt counter (`attempts` in its storagePath), not
+    // the absence of log lines.
+    const attempts = () => {
+      try { return readFileSync(path.join(hcDir, 'attempts'), 'utf8').length; } catch { return 0; }
+    };
     const tail = async () => (await b.call('log.tail')).lines;
     const hcUrl = await putNeighbourhood(addresses.hc);
     const joined = await ad4mB.neighbourhood.joinFromUrl(hcUrl);
     await waitFor('the uninstallable latch in B\'s log', async () =>
       (await tail()).some((l) => l.includes('cannot run in the web executor')) || null,
       15000);
-    await sleep(8000);
-    const attempts = (await tail())
-      .filter((l) => l.includes('language_by_address') && l.includes(addresses.hc));
-    if (attempts.length > 1) {
-      fail(`${attempts.length} install attempts on a latched address`);
-    }
+    // The latch log comes only after the failed install; by then init ran once.
+    if (attempts() !== 1) fail(`init ran ${attempts()} times before the latch, not 1`);
     const handle = await handleOf(ad4mB, joined.uuid);
     if (handle?.state !== 'LINK_LANGUAGE_FAILED_TO_INSTALL') {
       fail(`the neighbourhood's state: ${handle?.state}`);
     }
-    // `language.get` on the latched address refuses at once, without
-    // re-running the pipeline — the store's files are gone now, so a re-run
-    // would answer "no source", not the Holochain refusal.
-    rmSync(path.join(store.dir, `bundle-${addresses.hc}.js`));
-    rmSync(path.join(store.dir, `meta-${addresses.hc}.json`));
+    // A failed, unlatched record re-runs the pipeline on the next get (the
+    // late-arrival case above): this get is the deterministic retry trigger.
+    // Latched, it refuses with the recorded Holochain error and init does
+    // not run again — the bundle and meta are still in the store, so a
+    // re-run would have counted a second attempt.
     const answer = await ad4mB.languages.byAddress(addresses.hc).then(
       () => 'installed', (e) => `error: ${e.message}`,
     );
     if (!/Holochain/i.test(answer)) fail(`the latched get answered: ${answer}`);
-    return 'latched after one install; get refuses fast';
+    if (attempts() !== 1) fail(`init ran ${attempts()} times after a latched get, not 1`);
+    return 'one init attempt, latched; get refuses without re-running';
   }],
   ['teardown', async () => {
     await a?.terminate();

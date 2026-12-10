@@ -206,6 +206,56 @@ describe('<ad4m-connect> run in this browser', () => {
     btn.click();
     expect(takeover).toHaveBeenCalledOnce();
   });
+  it('a status refresh pending at detach does not block refreshes after reattach', async () => {
+    const { core } = lockedAfterReload();
+    let resolveRead: (v: any) => void = () => {};
+    const status = vi.spyOn(core, 'browserStatus').mockImplementation(
+      () => new Promise((r) => { resolveRead = r; }) as any,
+    );
+    element = Ad4mConnectUI(core);
+    const ui = element as any;
+    await vi.waitFor(() => expect(core.connectInBrowser).toHaveBeenCalled());
+    await vi.waitFor(() => expect(ui.adamStatusRefreshing).toBe(true));
+    const before = status.mock.calls.length;
+    void ui.refreshAdamStatus(); // queued behind the read in flight
+    resolveRead({ mode: 'browser', leader: true });
+    // The read finished with one queued: a trailing read is scheduled.
+    await vi.waitFor(() => expect(ui.adamStatusDelay).not.toBeUndefined());
+
+    element.remove();
+    expect(ui.adamStatusDelay).toBeUndefined();
+    expect(ui.adamStatusQueued).toBe(false);
+
+    document.body.appendChild(element);
+    const afterReattach = status.mock.calls.length;
+    // A later status event reads at once instead of only queueing.
+    core.dispatchEvent(new CustomEvent('browserleaderchange'));
+    await vi.waitFor(() => expect(status.mock.calls.length).toBeGreaterThan(afterReattach));
+    expect(afterReattach).toBeGreaterThanOrEqual(before);
+    resolveRead({ mode: 'browser', leader: false });
+    await vi.waitFor(() => expect(ui.adamStatus.leader).toBe(false));
+  });
+
+  it('a status read that finishes after detach schedules no trailing read', async () => {
+    const { core } = lockedAfterReload();
+    let resolveRead: (v: any) => void = () => {};
+    const status = vi.spyOn(core, 'browserStatus').mockImplementation(
+      () => new Promise((r) => { resolveRead = r; }) as any,
+    );
+    element = Ad4mConnectUI(core);
+    const ui = element as any;
+    await vi.waitFor(() => expect(core.connectInBrowser).toHaveBeenCalled());
+    await vi.waitFor(() => expect(ui.adamStatusRefreshing).toBe(true));
+    void ui.refreshAdamStatus(); // queued
+    element.remove();
+    const calls = status.mock.calls.length;
+    resolveRead({ mode: 'browser', leader: true });
+    await vi.waitFor(() => expect(ui.adamStatusRefreshing).toBe(false));
+    expect(ui.adamStatusDelay).toBeUndefined();
+    expect(ui.adamStatusQueued).toBe(false);
+    expect(status.mock.calls.length).toBe(calls);
+    element = undefined;
+  });
   it('a failed boot keeps a reset for the Calls setting, which clears it', async () => {
     const { core } = lockedAfterReload();
     localStorage.setItem('ad4m-ice-servers', '[{"bad":1}]');

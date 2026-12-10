@@ -4235,6 +4235,25 @@ impl SparqlStore {
         /// One slice of the boot rebuild: a ~30 ms transaction lets the
         /// Worker's queued frames and other tasks run between slices.
         const RESTORE_SLICE: std::time::Duration = std::time::Duration::from_millis(30);
+        self.reload_rows_sliced(links, progress, RESTORE_SLICE)
+            .await
+    }
+
+    /// [`Self::reload_rows_boot`] with the slice length given: each slice
+    /// runs at least one row, then commits, reports progress and gives the
+    /// host event loop a real turn (`rt::time::yield_now`, a `setTimeout`).
+    /// Public so the link test can run one row per slice
+    /// (`Duration::ZERO`) and observe a host task between slices.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn reload_rows_sliced<F>(
+        &self,
+        links: Vec<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
+        progress: Option<F>,
+        slice: std::time::Duration,
+    ) -> Result<(), Error>
+    where
+        F: Fn(usize),
+    {
         let mut rows = links.iter().peekable();
         let mut done = 0usize;
         let mut cleared = false;
@@ -4255,7 +4274,7 @@ impl SparqlStore {
                 while let Some((link, own, verdict, receipt)) = rows.next() {
                     done += 1;
                     restore_link_row(&mut tx, link, *own, verdict.as_ref(), *receipt)?;
-                    if slice_at.elapsed() >= RESTORE_SLICE {
+                    if slice_at.elapsed() >= slice {
                         break;
                     }
                 }
@@ -4267,7 +4286,7 @@ impl SparqlStore {
             if rows.peek().is_none() {
                 break;
             }
-            crate::rt::time::sleep(std::time::Duration::ZERO).await;
+            crate::rt::time::yield_now().await;
         }
         self.note_write(WriteDelta::Other);
         Ok(())
