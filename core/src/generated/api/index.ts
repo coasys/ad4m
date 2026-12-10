@@ -216,6 +216,18 @@ export type { ReadOnlyReason } from "./ReadOnlyReason";
 export type { Cardinality } from "./Cardinality";
 export type { WriteStep } from "./WriteStep";
 export type { CascadeStep } from "./CascadeStep";
+// perspective.status and perspective.languageLog.
+export type { PerspectiveStatus } from "./PerspectiveStatus";
+export type { SyncStatus } from "./SyncStatus";
+export type { OutboundStatus } from "./OutboundStatus";
+export type { InboundStatus } from "./InboundStatus";
+export type { StoreStatus } from "./StoreStatus";
+export type { LanguageStatus } from "./LanguageStatus";
+export type { LanguageHeap } from "./LanguageHeap";
+export type { PerspectiveLanguageLogParams } from "./PerspectiveLanguageLogParams";
+export type { LanguageLog } from "./LanguageLog";
+export type { LanguageLogLine } from "./LanguageLogLine";
+export type { LanguageLogLevel } from "./LanguageLogLevel";
 export { READ_METHODS, LONG_METHODS, OPENS_METHODS } from "./RpcMethods";
 export type { RpcMethods, RpcMethod } from "./RpcMethods";
 export { SCOPED_EVENTS } from "./Events";

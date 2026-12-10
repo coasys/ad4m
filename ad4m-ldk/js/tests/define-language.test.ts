@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { defineLanguage } from "../src/defineLanguage.js";
+import { defineLanguage, type PerspectiveSyncCapability } from "../src/defineLanguage.js";
 
 test("defineLanguage: minimal lifecycle", () => {
     const lang = defineLanguage({
@@ -44,6 +44,7 @@ test("defineLanguage: commit + sync + peers → flat exports", () => {
     // `missing` is optional: not defined, not exported (the executor detects
     // the capability by the export).
     assert.equal(lang.perspectiveSyncMissing, undefined);
+    assert.equal(lang.perspectiveSyncStatus, undefined);
     assert.equal(typeof lang.peersSetLocal, "function");
     assert.equal(typeof lang.peersRemote, "function");
 
@@ -73,6 +74,34 @@ test("defineLanguage: sync.missing → perspectiveSyncMissing, bound to its obje
     });
     const missing = await lang.perspectiveSyncMissing!([link("a"), link("b")] as any);
     assert.deepEqual(missing?.map((l) => l.data.target), ["b"]);
+});
+
+test("defineLanguage: sync.status → perspectiveSyncStatus, bound to its object", async () => {
+    const lang = defineLanguage({
+        name: "pst",
+        async init() {},
+        sync: {
+            cursor: 7,
+            async sync() { return { additions: [], removals: [] }; },
+            async render() { return null; },
+            currentRevision() { return null; },
+            status() { return { cursor: this.cursor, socketConnected: false }; },
+        } as any,
+    });
+    assert.deepEqual(await lang.perspectiveSyncStatus!(), { cursor: 7, socketConnected: false });
+});
+
+// No `as any`: the spec allows a null report, and the types must too (`tsc -p ../tsconfig.test.json`).
+test("defineLanguage: sync.status may report nothing (null)", async () => {
+    const sync: PerspectiveSyncCapability = {
+        async sync() { return { additions: [], removals: [] } as any; },
+        async render() { return null; },
+        currentRevision() { return null; },
+        async status() { return null; },
+    };
+    const lang = defineLanguage({ name: "pst-null", async init() {}, sync });
+    const report: Record<string, string | number | boolean> | null = await lang.perspectiveSyncStatus!();
+    assert.equal(report, null);
 });
 
 test("defineLanguage: expression capability fields", () => {
