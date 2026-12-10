@@ -2392,10 +2392,10 @@ jobs:
           name: release-checksum.sh test
           command: bash scripts/release-checksum.test.sh
       - run:
-          # What scripts/build-we.sh runs to point WE at this checkout's packages and to number a
-          # phone build. Node only, no network.
+          # What scripts/build-we.sh runs to point WE at this checkout's packages, to number a
+          # phone build and to give it its identity store. Node only, no network.
           name: build-we.sh helper tests
-          command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs
+          command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs
       - run:
           name: docker AI env test
           # docker/ai-env.sh against a fake executor: the AD4M_AI_* variables register

@@ -12,6 +12,10 @@
 # built from this checkout's ad4m-phone-custody, and the desktop app carries the executor and
 # custody binaries built from it. No tracked file in `we/` is edited: the lockfiles a build
 # rewrites are put back on exit.
+# The Android and iOS apps are built with the identity store of rust-executor/src/mainnet_seed.json,
+# the seed the executor of the same release compiles in (scripts/we-store-config.cjs). Both release
+# channels use that seed. The build fails when the store is empty, or when the built app does not
+# hold it.
 # The files to release are copied to target/we/<target>/ (the web build stays in
 # we/apps/we-web/dist).
 #
@@ -23,6 +27,9 @@
 #   WE_VERSION_CODE  Android versionCode and iOS build number (default: from WE_VERSION_NAME,
 #                    scripts/we-version-code.cjs)
 #   WE_DEV_FEATURES  web: "true" to build with WE's developer features
+#   AD4M_IDENTITY_STORE_URL, AD4M_IDENTITY_STORE_KEYS
+#                    android, ios: another identity store than the seed's, for local work (keys
+#                    comma-separated)
 #
 # Signing. A build is unsigned unless these are set:
 #   electron-mac  CSC_LINK, CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID
@@ -63,6 +70,13 @@ if [ -n "${WE_VERSION_NAME:-}" ] && [ -z "${WE_VERSION_CODE:-}" ]; then
   WE_VERSION_CODE="$(node "$root/scripts/we-version-code.cjs" "$WE_VERSION_NAME")"
   export WE_VERSION_CODE
 fi
+case "$target" in
+  android | ios)
+    store="$(node "$root/scripts/we-store-config.cjs")"
+    { read -r AD4M_IDENTITY_STORE_URL && read -r AD4M_IDENTITY_STORE_KEYS; } <<<"$store"
+    export AD4M_IDENTITY_STORE_URL AD4M_IDENTITY_STORE_KEYS
+    ;;
+esac
 case "$target" in
   electron-* | verify)
     executor="${AD4M_EXECUTOR:-$cargo_target/release/ad4m-executor}"
@@ -133,6 +147,16 @@ esac
 
 build_we() {
   NODE_OPTIONS='--max-old-space-size=8192' pnpm "$@"
+}
+
+# Fails unless the Info.plist of a built iOS app holds the identity store of this build.
+check_plist_store() {
+  local entry key value
+  for entry in "AD4MIdentityStoreURL=$AD4M_IDENTITY_STORE_URL" "AD4MIdentityStoreKeys=$AD4M_IDENTITY_STORE_KEYS"; do
+    key="${entry%%=*}"
+    value="$(plutil -extract "$key" raw -o - "$1")" || fail "$1 has no $key"
+    [ "$value" = "${entry#*=}" ] || fail "$1 has $key '$value', not '${entry#*=}'"
+  done
 }
 
 case "$target" in
@@ -211,6 +235,10 @@ $drift"
       gradle_task=assembleDebug
     fi
     (cd apps/we-mobile/android && ./gradlew --no-daemon :app:testDebugUnitTest ":app:$gradle_task")
+    build_config="apps/we-mobile/android/app/build/generated/source/buildConfig/$variant/org/coasys/app/BuildConfig.java"
+    for field in "IDENTITY_STORE_URL = \"$AD4M_IDENTITY_STORE_URL\";" "IDENTITY_STORE_KEYS = \"$AD4M_IDENTITY_STORE_KEYS\";"; do
+      grep -qF "String $field" "$build_config" || fail "$build_config does not hold $field"
+    done
     cp "apps/we-mobile/android/app/build/outputs/apk/$variant/app-$variant.apk" "$out/Coasys.apk"
     ;;
 
@@ -225,11 +253,15 @@ $drift"
       pnpm exec cap sync ios
     )
     cd apps/we-mobile/ios/App
+    work="$(mktemp -d)"
+    # Info.plist reads these build settings.
+    store_settings=("AD4M_IDENTITY_STORE_URL=$AD4M_IDENTITY_STORE_URL" "AD4M_IDENTITY_STORE_KEYS=$AD4M_IDENTITY_STORE_KEYS")
     if [ -z "${IOS_PROVISION_PROFILE:-}" ]; then
       xcodebuild -project App.xcodeproj -scheme App -configuration Debug \
-        -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+        -destination 'generic/platform=iOS Simulator' -derivedDataPath "$work/derived" \
+        "${store_settings[@]}" CODE_SIGNING_ALLOWED=NO build
+      check_plist_store "$work/derived/Build/Products/Debug-iphonesimulator/App.app/Info.plist"
     else
-      work="$(mktemp -d)"
       security cms -D -i "$IOS_PROVISION_PROFILE" >"$work/profile.plist"
       profile_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$work/profile.plist"; }
       team="$(profile_value TeamIdentifier:0)"
@@ -248,7 +280,9 @@ $drift"
         DEVELOPMENT_TEAM="$team" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' \
         "$app_setting=$profile" \
         'PROVISIONING_PROFILE_SPECIFIER=$(PROVISIONING_PROFILE_SPECIFIER_$(PRODUCT_BUNDLE_IDENTIFIER:identifier))' \
-        MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="${WE_VERSION_CODE:-1}" archive
+        MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="${WE_VERSION_CODE:-1}" \
+        "${store_settings[@]}" archive
+      check_plist_store "$work/App.xcarchive/Products/Applications/App.app/Info.plist"
       options="$work/export.plist"
       plutil -create xml1 "$options"
       plutil -insert method -string app-store-connect "$options"

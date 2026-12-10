@@ -136,6 +136,10 @@ release) and `publish_staging.yml` (push to `staging`, a published prerelease) c
   AppImage, signed and notarised dmg, signed APK, a TestFlight upload, and the we-web deploy
   to Netlify (`--prod` for `main`, the `staging` alias for `staging`).
 
+The APK and the iOS app are built with the identity store (`identityStore`: URL and keys) of
+`rust-executor/src/mainnet_seed.json`, the seed the executor of both channels compiles in.
+`build-we.sh` fails on an empty store, and when the built app does not hold it.
+
 The docs site (`docs-src`, output `docs-src/out`, never committed) is built by the same two
 workflows with `.github/actions/build-docs` and attached to the release as
 `ad4m-docs-<version>.tar.gz`. `publish.yml` deploys it to GitHub Pages (docs.ad4m.dev);

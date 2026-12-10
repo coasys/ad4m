@@ -146,7 +146,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Language language** (`bootstrap-languages/language-language/`, alias `lang`, `LanguageMeta`): The system language that stores language bundles and their signed language meta: name, address, author and template fields. Example: "Publishing a language stores its bundle in the language language." [Language language](languages/runtime/installing/language-language.md)
 
-**Launcher** (`ui/src-tauri`): The desktop application that embeds the executor, holds the admin credential and shows the operator's UI. Example: "The launcher starts the executor with its admin credential." [Executor](agents/executor/README.md)
+**Launcher** (`ui/src-tauri`): The desktop application that embeds the executor, holds the admin credential and shows the operator's UI. No release ships it. Example: "The launcher starts the executor with its admin credential." [Executor](agents/executor/README.md)
 
 **Link** (`Link` in `types/core.rs`): A triple of source, optional predicate and target. Example: "The link `alice://self ad4m://has_post post://1` has a source, a predicate and a target." [Links](perspectives/links/link-expressions.md)
 
