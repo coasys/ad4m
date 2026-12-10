@@ -65,8 +65,9 @@ pub const TEST_BOOTSTRAP_URL_ENV: &str = "AD4M_UNYT_BOOTSTRAP_URL";
 pub const TEST_RELAY_URL_ENV: &str = "AD4M_UNYT_RELAY_URL";
 pub const TEST_AUTH_URL_ENV: &str = "AD4M_UNYT_AUTH_URL";
 
-/// The network URLs this executor uses with proofs of `signer`: MainNet's pinned URLs for the
-/// MainNet signer, the operator's for a test signer. `None` when a test signer has no URLs set.
+/// The fallback network URLs for proofs of `signer`: MainNet's pinned URLs for the MainNet
+/// signer, the operator's for a test signer. They fill only a URL the provision leaves out
+/// (the provision's `network_config` comes first). `None` when a test signer has no URLs set.
 pub fn network_urls_for_signer(signer: &str) -> Option<(String, String, String)> {
     let mainnet = JoiningConfig::mainnet();
     if signer == mainnet.joining_server_signer {
