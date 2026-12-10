@@ -234,9 +234,9 @@ not_logged circleci.com "a skipped PR called CircleCI"
 logged 'GET https://api.github.com/repos/coasys/ad4m/pulls\?state=open&per_page=100&head=coasys%3Afeat%2Fx ' \
   "asked GitHub for the branch's PRs"
 event synchronize false feat/base
-check "push to a stacked PR: pending" 0 'pending: Not run: PR #30 targets feat/base, not dev' \
+check "push to a stacked PR: success (not needed)" 0 'success: Not needed: PR #30 targets feat/base, not dev' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
-statuses pending
+statuses success
 
 # No CI on a draft: the draft's pipeline halted every job, `build` (light) included, at its
 # "Draft gate" step. A ready PR whose heavy suites are not due (stacked) still needs its
@@ -252,9 +252,9 @@ draft_pipeline() { # <build step json>
 fx_reset
 event ready_for_review false feat/base
 draft_pipeline "$(draft_halted)"
-check "ready stacked PR, light jobs halted on the draft: new pipeline, status stays pending" 0 'started CircleCI pipeline 4242' \
+check "ready stacked PR, light jobs halted on the draft: new pipeline, status success (not needed)" 0 'started CircleCI pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
-statuses pending
+statuses success
 logged "$RUN_URL" "did not start a pipeline for the halted light jobs"
 logged 'GET https://circleci.com/api/v1.1/project/circleci/VRkXSnZDyBKHhkHKBHTmLj/W84Q4MGGTeZwizersNwxB4/10 ' \
   "did not read build's steps"
@@ -283,7 +283,7 @@ event ready_for_review false feat/base
 draft_running_then "$(draft_halted)"
 check "ready stacked PR, build at the Draft gate then halted: waits, one new pipeline" 0 'started CircleCI pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
-statuses pending
+statuses success
 [ "$(posts)" = 1 ] || { echo "  FAIL: want exactly one pipeline POST, got $(posts)"; FAILED=1; }
 fx_reset
 draft_pipeline "$(draft_halted)"
@@ -612,7 +612,7 @@ recovery "$RERUN"
 
 fx_reset
 event ready_for_review false feat/base
-check "ready for review, stacked: pending, no pipeline" 0 'pending: Not run: PR #30 targets feat/base' \
+check "ready for review, stacked: success, no pipeline" 0 'success: Not needed: PR #30 targets feat/base' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
 not_logged "$RUN_URL" "a stacked PR with no halted light jobs started a pipeline"
 event edited false dev '| .changes = {base: {ref: {from: "feat/base"}}}'
@@ -621,7 +621,7 @@ check "base changed to dev: new pipeline" 0 'success: .*pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 logged "$RUN_URL" "retarget to dev started no pipeline"
 event edited false feat/other '| .changes = {base: {ref: {from: "feat/base"}}}'
-check "base changed to another stack branch: pending" 0 '^pending:' \
+check "base changed to another stack branch: success" 0 '^success:' \
   FAKE_PULLS="[$(pr 30 false feat/other)]" "${CCI[@]}"
 not_logged "$RUN_URL" "a stack retarget with no halted light jobs started a pipeline"
 event edited false dev '| .changes = {title: {from: "old"}}'

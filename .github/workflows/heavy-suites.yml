@@ -10,7 +10,8 @@ name: Heavy suites
 # .github/scripts/heavy-suites-pr.sh sets the commit status `ci/heavy-suites` on
 # the head commit:
 #
-# - pending while the gate skips the suites there;
+# - success at once for a ready PR stacked on another base (the PR into dev runs the
+#   suites; retargeting to dev re-runs this), pending on a draft;
 # - success only once a CircleCI pipeline of that commit has its heavy jobs past
 #   the gate (running or done); their ci/circleci checks are the pass or fail.
 #   It waits for CircleCI's own pipeline, and starts one for the branch when none

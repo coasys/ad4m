@@ -10,7 +10,9 @@
 # never ran. This script:
 #
 # - asks the same should-run-heavy.sh the same question. Skip: the commit
-#   status `ci/heavy-suites` goes pending at once. A PR that is ready but
+#   status `ci/heavy-suites` goes pending at once (a draft), or success at once for
+#   a ready PR stacked on another base (not merged into dev by itself; the PR into
+#   dev runs the suites, and a retarget re-runs this). A PR that is ready but
 #   stacked (the heavy suites are not due) still gets its light jobs: it polls
 #   this commit's newest pipeline's `build` (the same bounded wait and retries)
 #   until it ran past the Draft gate (nothing to start) or halted there (it
@@ -25,7 +27,7 @@
 #   on (a pipeline that checks out another commit never counts for this one),
 #   and waits for that, up to HEAVY_SUITES_WAIT_SECS of wall time.
 #
-# Never a green without a run: every other outcome is pending, and each pending
+# Never a green without a run, except the stacked case above: every other outcome is pending, and each pending
 # description names what clears it (a push, the PR getting ready, or a re-run of
 # this workflow, which looks again and starts what is missing). That includes
 # the ones posted while it waits: a cancel or the job's timeout can end the run
@@ -301,7 +303,14 @@ RERUN="Re-run the Heavy suites workflow (Details)."
 stays="If this stays, $rerun"
 
 if [ "$verdict" = skip ]; then
-  post pending "Not run: $reason. Runs when the PR is ready and targets dev."
+  # A ready PR stacked on another branch is not merged into dev by itself: the PR that
+  # carries its branch into dev runs the heavy suites, and retargeting this PR to dev
+  # fires `edited`, which runs this script again. So the stacked case is green; a draft
+  # (not mergeable anyway) and an unknown state stay pending.
+  case "$reason" in
+    *", not dev"*) post success "Not needed: $reason. The PR into dev runs them; retargeting this PR to dev runs them here." ;;
+    *) post pending "Not run: $reason. Runs when the PR is ready and targets dev." ;;
+  esac
   # The heavy suites are not due, but a ready PR still gets the light jobs. They
   # halted if the commit's pipeline was made while the PR was a draft, and no
   # push comes when it turns ready. `build` alone is enough to look at: a workflow has
