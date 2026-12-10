@@ -214,7 +214,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Oxigraph store** (`SparqlStore` in `perspectives/sparql_store.rs`, `make_reifier_iri`): The store that holds all links of one perspective, on RocksDB. For each link, a reifier holds the author, timestamp, proof, verdict and link status. Example: "The Oxigraph store keeps the link's proof on its reifier." [Oxigraph store](perspectives/links/oxigraph-store.md) — not: SPARQL store
 
-**Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person, except bots. Example: "The laptop and phone agents speak for one person identity." [Person identity](agents/identity/person-identity/README.md)
+**Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person, except bots. Example: "The laptop's agent and the phone speak for one person identity." [Person identity](agents/identity/person-identity/README.md)
 
 **Person profile** (`IdentityService::publish_person_profile` in `identity/person.rs`): The agent record published under a person's `did:scid`, signed by one of its device keys. A device agent's profile publish writes it too. Example: "The phone's new name shows on the person profile." [Person identity](agents/identity/person-identity/README.md)
 

@@ -1144,6 +1144,26 @@ jobs:
               cargo test --release -p identity-store
           no_output_timeout: 30m
       - run:
+          # The custody crates (ad4m-identity-steps, ad4m-custody, ad4m-phone-custody): one run per
+          # crate, so each builds with its own feature set. Their tests/boundary.rs read
+          # `cargo tree --offline --locked`, which the restored build has already fetched. The
+          # Secret Service tests of ad4m-custody skip themselves without CUSTODY_SECRET_SERVICE=1
+          # and a D-Bus session with a keyring, which this runner does not provide.
+          # ad4m-custody links ad4m-client, so it takes `ad4m-client/vendored` as the identity
+          # client run above does: there is no system OpenSSL here.
+          name: custody crates tests
+          when: always
+          command: |
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m-identity-steps
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m-custody --features ad4m-client/vendored
+            bash .circleci/scripts/with-release-root.sh \
+              cargo test --release -p ad4m-phone-custody
+            bash .circleci/scripts/with-release-root.sh \
+              cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored
+          no_output_timeout: 30m
+      - run:
           # ad4m-hash-chain and the web executor on wasm32 under Node. hash-chain: the shared vectors, the RFC 8785 data, the
           # text checks and the wasm-bindgen exports. The test runner must be the locked
           # wasm-bindgen version; it is installed once into the (persistent) target dir.
@@ -1905,6 +1925,8 @@ jobs:
   # skip (e.g. an image that cannot be pulled) fails the job.
   # It needs Docker on the runner host; no resource class provides that by
   # itself (.circleci/AGENTS.md), so the first check fails before the build.
+  # No workflow runs it now: no runner host has Docker. To run it again, put it
+  # back in `nightly-llm-e2e` with serial group `nightly-agent-harness`.
   integration-tests-agent-harness:
     machine: true
     resource_class: coasys/marvin
@@ -2402,9 +2424,9 @@ workflows:
   # `run-nightly-llm`. In-config cron does not reach this project.
   # Same resource class (Marvin). llm-e2e and coasys-spaces both prompt
   # staging's llama-server, which already holds the GPU, and neither loads
-  # a model. llm-e2e's embeddings stay on Ollama (:11434). The agent harness
-  # uses its own mock LLM. feed-scale, agent-scale, link-scale and the timing tests need no model.
-  # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces, the agent harness,
+  # a model. llm-e2e's embeddings stay on Ollama (:11434).
+  # feed-scale, agent-scale, link-scale and the timing tests need no model.
+  # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces,
   # feed-scale, agent-scale, link-scale and the two timing jobs start together and do not build on
   # each other's result: one failing must not skip the others. More than one trigger may fire
   # this pipeline on a night (nightly-trigger.yml, a CircleCI trigger, a manual run) on one host.
@@ -2427,8 +2449,6 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-sfu-capacity
       - coasys-spaces:
           serial-group: << pipeline.project.slug >>/nightly-llm
-      - integration-tests-agent-harness:
-          serial-group: << pipeline.project.slug >>/nightly-agent-harness
       - feed-scale:
           serial-group: << pipeline.project.slug >>/nightly-feed-scale
       - agent-scale:
