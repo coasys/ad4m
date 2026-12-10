@@ -26,6 +26,15 @@ The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
 the first also checks that every skip-list entry matches a tracked file and none
 matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
+A PR that changes only docs runs no job: when every file the branch changes
+since dev is on `.circleci/docs-only-paths` (Markdown, `docs/`, `docs-src/`,
+`mental-models/`), `should-run-heavy.sh` answers `skip: only docs changed` to
+both gates, and `heavy-suites.yml` sets `ci/heavy-suites` to success. Markdown
+under `rust-executor/src/` and any `package.json` still run CI: the executor
+compiles that Markdown in. The full-ci label or `[full-ci]` runs everything.
+`paths-changed.test.sh` fails when an entry of the list matches a file that code
+embeds (`include_str!`, `include_bytes!`, `readFileSync`): add a `!` entry for it.
+
 ## Runner hosts: disk and agent failures
 
 - Every job starts with `fix_workdir`, which first runs `free_disk` (before checkout: a

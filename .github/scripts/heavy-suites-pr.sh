@@ -25,7 +25,10 @@
 #   on (a pipeline that checks out another commit never counts for this one),
 #   and waits for that, up to HEAVY_SUITES_WAIT_SECS of wall time.
 #
-# Never a green without a run: every other outcome is pending, and each pending
+# - Skip because the PR changes only docs ("skip: only docs changed"): success at
+#   once. No job of its pipeline runs, so there is no run to wait for.
+#
+# Never a green without a run, except that one: every other outcome is pending, and each pending
 # description names what clears it (a push, the PR getting ready, or a re-run of
 # this workflow, which looks again and starts what is missing). That includes
 # the ones posted while it waits: a cancel or the job's timeout can end the run
@@ -300,6 +303,12 @@ rerun="re-run the Heavy suites workflow (Details)."
 RERUN="Re-run the Heavy suites workflow (Details)."
 stays="If this stays, $rerun"
 
+if [ "$verdict" = skip ] && [ "$reason" = "only docs changed" ]; then
+  # Nothing is due: no job of the PR pipeline runs on a docs-only change, so
+  # there is no run to wait for.
+  post success "Not needed: only docs changed (.circleci/docs-only-paths)."
+  exit 0
+fi
 if [ "$verdict" = skip ]; then
   post pending "Not run: $reason. Runs when the PR is ready and targets dev."
   # The heavy suites are not due, but a ready PR still gets the light jobs. They

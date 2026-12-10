@@ -23,6 +23,25 @@ printf '%s' "$FAKE_BODY"
 EOF
 chmod +x "$TMP/bin/curl"
 
+# Scratch git repos, so the docs-only check (paths-changed.sh) reads a known diff
+# with no network: origin.git (bare, with dev); code, a branch that changes code
+# and docs; docs, a branch that changes only docs. check runs in $REPO, the code
+# repo unless a test names the other.
+G=(git -c user.name=t -c user.email=t@example.org -c commit.gpgsign=false -c init.defaultBranch=dev)
+commit() { # <repo> <file>...: appends to each file and commits
+  local f
+  for f in "${@:2}"; do mkdir -p "$1/$(dirname "$f")"; echo x >> "$1/$f"; done
+  "${G[@]}" -C "$1" add -A && "${G[@]}" -C "$1" commit -qm change
+}
+"${G[@]}" init -q --bare "$TMP/origin.git"
+"${G[@]}" clone -q "$TMP/origin.git" "$TMP/code" 2>/dev/null
+commit "$TMP/code" README.md core/src/index.ts
+"${G[@]}" -C "$TMP/code" push -q origin dev 2>/dev/null
+"${G[@]}" clone -q "$TMP/origin.git" "$TMP/docs" 2>/dev/null
+commit "$TMP/code" README.md core/src/index.ts
+commit "$TMP/docs" README.md mental-models/sync.md docs-src/pages/x.mdx
+REPO="$TMP/code"
+
 pr() { # number draft base [label]
   local labels='[]'
   [ -n "${4:-}" ] && labels="[{\"name\":\"$4\"}]"
@@ -36,7 +55,7 @@ check() {
   shift 3
   : > "$TMP/curl.log"
   local out rc=0
-  out="$(env -i PATH="$TMP/bin:$PATH" HOME="$TMP" FAKE_LOG="$TMP/curl.log" \
+  out="$(cd "$REPO" && env -i PATH="$TMP/bin:$PATH" HOME="$TMP" FAKE_LOG="$TMP/curl.log" \
     HEAVY_GATE_COMMIT_MSG="feat: something" HEAVY_GATE_CACHE_DIR="$TMP/cache" \
     "$@" bash "$SCRIPT" ${ARGS:-})" || rc=$?
   if [ "$rc" != "$want_rc" ] || ! grep -qE "$want_out" <<<"$out"; then
@@ -63,6 +82,18 @@ check "PR to dev runs" 0 '^run: PR #12 targets dev' \
   CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 12 false dev)]"
 grep -q 'repos/coasys/ad4m/pulls?state=open&per_page=100&head=coasys%3Afeat%2Fx$' "$TMP/curl.log" \
   || { echo "  FAIL: wrong API URL: $(cat "$TMP/curl.log")"; FAILED=1; }
+# A PR that changes only docs (every file on .circleci/docs-only-paths) runs no job.
+REPO="$TMP/docs" check "PR to dev that changes only docs skips" 10 '^skip: only docs changed$' \
+  CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfdocs FAKE_BODY="[$(pr 60 false dev)]"
+REPO="$TMP/docs" ARGS=light check "light: the same PR skips, from the cache" 10 '^skip: only docs changed .cached' \
+  CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfdocs FAKE_FAIL=1
+REPO="$TMP/docs" ARGS=light check "light: a ready stacked PR that changes only docs skips" 10 '^skip: only docs changed$' \
+  CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfdocs2 FAKE_BODY="[$(pr 61 false feat/base)]"
+REPO="$TMP/docs" check "docs only with the full-ci label runs" 0 '^force: PR #62 has the full-ci label' \
+  CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 62 false dev full-ci)]"
+REPO="$TMP/docs" check "docs only, but the diff cannot be read: runs" 0 '^run: PR #63 targets dev$' \
+  CIRCLE_BRANCH=feat/x PATHS_GATE_REMOTE=nowhere FAKE_BODY="[$(pr 63 false dev)]"
+check "docs and code: runs" 0 '^run: PR #64 targets dev$' CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 64 false dev)]"
 check "draft PR to dev skips" 10 '^skip: PR #13 is a draft' \
   CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 13 true dev)]"
 check "PR to a stack branch skips" 10 '^skip: PR #14 targets feat/base, not dev' \

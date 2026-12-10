@@ -311,6 +311,59 @@ out="$(cd "$TMP" && env -i PATH="$PATH" HOME="$TMP" CIRCLE_BRANCH=feat/x bash "$
 if [ "$rc" = 0 ] && grep -q '^run: could not fetch' <<<"$out"; then echo "  ok: outside a git repository runs -> $out"
 else fail "outside a git repository: exit $rc, output: $out"; fi
 
+# The docs-only list: should-run-heavy.sh halts every job of a PR whose changed
+# files all match it.
+echo "docs-only-paths"
+DOCS="$ROOT/.circleci/docs-only-paths"
+unmatched=()
+while IFS= read -r p; do
+  printf '%s\n' "${p#!}" > "$TMP/one-entry"
+  [ -n "$(bash "$SCRIPT" --skipped "$TMP/one-entry" <<<"$TRACKED")" ] || unmatched+=("$p")
+done < <(grep -vE '^(#|$)' "$DOCS")
+if [ "${#unmatched[@]}" -gt 0 ]; then fail "docs-only-paths entries that match no tracked file: ${unmatched[*]}"
+else echo "  ok: every docs-only-paths entry matches a tracked file"; fi
+# No entry matches a file that code embeds: what an include_str! or include_bytes!
+# names, on one line or across lines (relative to its .rs file, or to its crate
+# in the concat!(env!("CARGO_MANIFEST_DIR"), "...") form), and what a
+# readFileSync names (from the root, else from its file).
+crate_of() {
+  local d="${1%/*}"
+  while [ "$d" != "$1" ] && [ ! -f "$ROOT/$d/Cargo.toml" ]; do
+    case "$d" in */*) d="${d%/*}" ;; *) d="$1" ;; esac
+  done
+  printf '%s\n' "$d"
+}
+EMBEDDED="$(cd "$ROOT" && git grep -lE 'include_(str|bytes)!' -- '*.rs' \
+  | xargs perl -0777 -ne 'print "$ARGV ", ($1 ? "crate" : "file"), " $2\n"
+      while /include_(?:str|bytes)!\(\s*(concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*)?"([^"]+)"/g' \
+  | while read -r f k p; do
+      if [ "$k" = crate ]; then norm "$(crate_of "$f")/$p"; else norm "${f%/*}/$p"; fi
+    done
+  cd "$ROOT" && git grep -oE "readFileSync\([\"'][^\"']+[\"']" -- '*.js' '*.mjs' '*.cjs' '*.ts' \
+  | sed -E "s/^([^:]*):readFileSync\([\"']([^\"']+)[\"']$/\1 \2/" \
+  | while read -r f p; do if [ -f "$ROOT/$p" ]; then norm "$p"; else norm "${f%/*}/$p"; fi; done)"
+for f in rust-executor/src/mcp/docs/overview.md docs-src/identity/did-scid-coasys-1.md \
+  bootstrap-languages/agent-language/hc-dna/workdir/ad4m-agent-language.happ; do
+  grep -qxF "$f" <<<"$EMBEDDED" || fail "the embedded files miss $f: $(head -5 <<<"$EMBEDDED")"
+done
+hit="$(bash "$SCRIPT" --skipped "$DOCS" <<<"$EMBEDDED")"
+if [ -n "$hit" ]; then fail "docs-only-paths skips files that code embeds: $(tr '\n' ' ' <<<"$hit")"
+else echo "  ok: no docs-only-paths entry matches one of the $(wc -l <<<"$EMBEDDED") files code embeds"; fi
+grep -vxF '!rust-executor/src/*' "$DOCS" > "$TMP/docs-without-executor"
+if grep -qxF rust-executor/src/mcp/docs/overview.md <(bash "$SCRIPT" --skipped "$TMP/docs-without-executor" <<<"$EMBEDDED"); then
+  echo "  ok: a docs list without !rust-executor/src/* is caught"
+else fail "a docs list without !rust-executor/src/* is not caught"; fi
+# Docs alone skip; anything the build reads among them runs.
+for f in README.md core/README.md mental-models/sync/index.md docs/index.html docs-src/pages/x.mdx LICENSE; do
+  CHECK_LIST="$DOCS" pr skip "$f"
+done
+CHECK_LIST="$DOCS" pr skip README.md mental-models/sync/index.md docs-src/pages/x.mdx
+for f in rust-executor/src/mcp/docs/overview.md rust-executor/src/AGENTS.md docs-src/package.json \
+  docs-src/identity/did-scid-coasys-v1.jsonld docs-src/identity/did-scid-coasys-1.md core/src/index.ts; do
+  CHECK_LIST="$DOCS" pr run "$f"
+done
+CHECK_LIST="$DOCS" pr run README.md core/src/index.ts
+
 if [ "$FAILED" != 0 ]; then
   echo "FAILED"
   exit 1
