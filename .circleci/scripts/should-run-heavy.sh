@@ -19,7 +19,10 @@
 #        staging or main, a head commit whose message holds [full-ci], an open
 #        PR with the `full-ci` label, an open non-draft PR whose base is dev.
 # Skips: a branch with no open PR, a draft PR, a PR whose base is another
-#        branch (a PR in a stack).
+#        branch (a PR in a stack), a PR that changes only docs (every file the
+#        branch changes since dev is on .circleci/docs-only-paths, as
+#        paths-changed.sh reads it; both questions skip, and heavy-suites.yml
+#        sets ci/heavy-suites to success for it).
 # `light` runs the same, except that a ready PR whose base is not dev also runs.
 # It skips on a branch with no open PR, and when every open PR of the branch is
 # a draft (and none has the full-ci label). A push comes before its PR, so the
@@ -52,6 +55,10 @@
 set -uo pipefail
 
 cache=""
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" = "${BASH_SOURCE[0]}" ] && here=.
+# The reason of a docs-only skip; heavy-suites-pr.sh matches it.
+DOCS_ONLY="only docs changed"
 
 # The cache file holds the workflow's one verdict: line 1 answers the heavy jobs,
 # line 2 the light ones. A failed lookup is a verdict too ("unsure: <reason>" on
@@ -179,6 +186,16 @@ case "$heavy_v:$light_v" in
   "force: "*:"force: "*|"run: "*:"run: "*|"run: "*:"skip: "*|"skip: "*:"run: "*|"skip: "*:"skip: "*) ;;
   *) unsure "could not read the GitHub API answer" ;;
 esac
+# A PR that changes only docs runs no job, heavy or light. An override ("force:")
+# still runs. Any answer of paths-changed.sh but its skip keeps the verdict.
+if [[ "$light_v" == "run: "* ]]; then
+  docs_rc=0
+  env -u CI_FULL_CI bash "$here/paths-changed.sh" "$here/../docs-only-paths" >/dev/null 2>&1 || docs_rc=$?
+  if [ "$docs_rc" = 10 ]; then
+    heavy_v="skip: $DOCS_ONLY"
+    light_v="skip: $DOCS_ONLY"
+  fi
+fi
 if ! write_cache "$heavy_v" "$light_v"; then
   read_cache # a job that wrote first answers for the workflow
   # No shared verdict (no cache, or the write failed). A light job halts only on
@@ -193,6 +210,10 @@ case "$verdict" in
 esac
 echo "$verdict"
 case "$verdict" in
+  "skip: $DOCS_ONLY"*)
+    echo "CI skipped: no file outside .circleci/docs-only-paths changed. To run it: add the full-ci label, or put [full-ci] in the commit message."
+    exit 10
+    ;;
   "skip: "*)
     if [ "$mode" = light ]; then
       echo "CI skipped on a draft PR or a branch with no PR. To run it: open the PR ready or mark it ready (heavy-suites.yml then starts a new pipeline), or add the full-ci label, or put [full-ci] in the commit message."

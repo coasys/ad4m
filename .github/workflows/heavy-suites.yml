@@ -11,6 +11,8 @@ name: Heavy suites
 # the head commit:
 #
 # - pending while the gate skips the suites there;
+# - success at once when the PR changes only docs (every changed file on
+#   .circleci/docs-only-paths): no job of its pipeline runs, so none is due;
 # - success only once a CircleCI pipeline of that commit has its heavy jobs past
 #   the gate (running or done); their ci/circleci checks are the pass or fail.
 #   It waits for CircleCI's own pipeline, and starts one for the branch when none

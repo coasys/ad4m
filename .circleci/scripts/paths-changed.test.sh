@@ -311,6 +311,45 @@ out="$(cd "$TMP" && env -i PATH="$PATH" HOME="$TMP" CIRCLE_BRANCH=feat/x bash "$
 if [ "$rc" = 0 ] && grep -q '^run: could not fetch' <<<"$out"; then echo "  ok: outside a git repository runs -> $out"
 else fail "outside a git repository: exit $rc, output: $out"; fi
 
+# The docs-only list: should-run-heavy.sh halts every job of a PR whose changed
+# files all match it.
+echo "docs-only-paths"
+DOCS="$ROOT/.circleci/docs-only-paths"
+unmatched=()
+while IFS= read -r p; do
+  printf '%s\n' "${p#!}" > "$TMP/one-entry"
+  [ -n "$(bash "$SCRIPT" --skipped "$TMP/one-entry" <<<"$TRACKED")" ] || unmatched+=("$p")
+done < <(grep -vE '^(#|$)' "$DOCS")
+if [ "${#unmatched[@]}" -gt 0 ]; then fail "docs-only-paths entries that match no tracked file: ${unmatched[*]}"
+else echo "  ok: every docs-only-paths entry matches a tracked file"; fi
+# No entry matches a file that code embeds: what an include_str! or include_bytes!
+# names (relative to its .rs file), and what a readFileSync names (from the root,
+# else from its file).
+EMBEDDED="$(cd "$ROOT" && git grep -oE 'include_(str|bytes)!\("[^"]+"\)' -- '*.rs' \
+  | sed -E 's/^([^:]*):include_(str|bytes)!\("([^"]+)"\)$/\1 \3/' \
+  | while read -r f p; do norm "${f%/*}/$p"; done
+  cd "$ROOT" && git grep -oE "readFileSync\([\"'][^\"']+[\"']" -- '*.js' '*.mjs' '*.cjs' '*.ts' \
+  | sed -E "s/^([^:]*):readFileSync\([\"']([^\"']+)[\"']$/\1 \2/" \
+  | while read -r f p; do if [ -f "$ROOT/$p" ]; then norm "$p"; else norm "${f%/*}/$p"; fi; done)"
+grep -qxF rust-executor/src/mcp/docs/overview.md <<<"$EMBEDDED" \
+  || fail "the embedded files miss rust-executor/src/mcp/docs/overview.md: $(head -5 <<<"$EMBEDDED")"
+hit="$(bash "$SCRIPT" --skipped "$DOCS" <<<"$EMBEDDED")"
+if [ -n "$hit" ]; then fail "docs-only-paths skips files that code embeds: $(tr '\n' ' ' <<<"$hit")"
+else echo "  ok: no docs-only-paths entry matches one of the $(wc -l <<<"$EMBEDDED") files code embeds"; fi
+grep -vxF '!rust-executor/src/*' "$DOCS" > "$TMP/docs-without-executor"
+if grep -qxF rust-executor/src/mcp/docs/overview.md <(bash "$SCRIPT" --skipped "$TMP/docs-without-executor" <<<"$EMBEDDED"); then
+  echo "  ok: a docs list without !rust-executor/src/* is caught"
+else fail "a docs list without !rust-executor/src/* is not caught"; fi
+# Docs alone skip; anything the build reads among them runs.
+for f in README.md core/README.md mental-models/sync/index.md docs/index.html docs-src/pages/x.mdx LICENSE; do
+  CHECK_LIST="$DOCS" pr skip "$f"
+done
+CHECK_LIST="$DOCS" pr skip README.md mental-models/sync/index.md docs-src/pages/x.mdx
+for f in rust-executor/src/mcp/docs/overview.md rust-executor/src/AGENTS.md docs-src/package.json core/src/index.ts; do
+  CHECK_LIST="$DOCS" pr run "$f"
+done
+CHECK_LIST="$DOCS" pr run README.md core/src/index.ts
+
 if [ "$FAILED" != 0 ]; then
   echo "FAILED"
   exit 1

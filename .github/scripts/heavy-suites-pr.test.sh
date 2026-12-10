@@ -79,6 +79,25 @@ exec /usr/bin/date "$@"
 EOF
 chmod +x "$TMP/bin/curl" "$TMP/bin/sleep" "$TMP/bin/date"
 
+# Scratch git repos for the gate's docs-only check (paths-changed.sh), with no
+# network: origin.git (bare, with dev); code, a branch that changes code; docs, a
+# branch that changes only docs. check runs in $REPO, the code repo unless a test
+# names the other.
+G=(git -c user.name=t -c user.email=t@example.org -c commit.gpgsign=false -c init.defaultBranch=dev)
+commit() { # <repo> <file>...: appends to each file and commits
+  local f
+  for f in "${@:2}"; do mkdir -p "$1/$(dirname "$f")"; echo x >> "$1/$f"; done
+  "${G[@]}" -C "$1" add -A && "${G[@]}" -C "$1" commit -qm change
+}
+"${G[@]}" init -q --bare "$TMP/origin.git"
+"${G[@]}" clone -q "$TMP/origin.git" "$TMP/code" 2>/dev/null
+commit "$TMP/code" README.md core/src/index.ts
+"${G[@]}" -C "$TMP/code" push -q origin dev 2>/dev/null
+"${G[@]}" clone -q "$TMP/origin.git" "$TMP/docs" 2>/dev/null
+commit "$TMP/code" core/src/index.ts
+commit "$TMP/docs" README.md mental-models/sync.md
+REPO="$TMP/code"
+
 SHA=0123456789abcdef0123456789abcdef01234567
 OTHER=89abcdef0123456789abcdef0123456789abcdef
 
@@ -167,7 +186,7 @@ check() {
   echo 1000000 > "$TMP/clock"
   rm -f "$TMP"/fx/*.count
   local out rc=0
-  out="$(env -i PATH="$TMP/bin:$PATH" HOME="$TMP" FAKE_LOG="$TMP/curl.log" FAKE_DIR="$TMP/fx" FAKE_SHA="$SHA" \
+  out="$(cd "$REPO" && env -i PATH="$TMP/bin:$PATH" HOME="$TMP" FAKE_LOG="$TMP/curl.log" FAKE_DIR="$TMP/fx" FAKE_SHA="$SHA" \
     FAKE_CLOCK="$TMP/clock" \
     GITHUB_EVENT_PATH="$TMP/event.json" GITHUB_REPOSITORY=coasys/ad4m GITHUB_TOKEN=ghs_test \
     GITHUB_SERVER_URL=https://github.com GITHUB_RUN_ID=77 \
@@ -237,6 +256,13 @@ event synchronize false feat/base
 check "push to a stacked PR: pending" 0 'pending: Not run: PR #30 targets feat/base, not dev' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
 statuses pending
+
+# A ready PR to dev that changes only docs: no job runs, so nothing is due.
+event synchronize false dev
+REPO="$TMP/docs" check "push to a ready PR that changes only docs: success" 0 'success: Not needed: only docs changed' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+statuses success
+not_logged circleci.com "a docs-only PR called CircleCI"
 
 # No CI on a draft: the draft's pipeline halted every job, `build` (light) included, at its
 # "Draft gate" step. A ready PR whose heavy suites are not due (stacked) still needs its

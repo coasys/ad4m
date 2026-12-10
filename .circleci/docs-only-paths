@@ -1,0 +1,26 @@
+# Docs: a PR whose changed files all match this list changes no code, so it runs
+# no CircleCI job, and heavy-suites.yml sets ci/heavy-suites to success
+# (.circleci/scripts/should-run-heavy.sh). One entry per line; the syntax is in
+# the header of .circleci/scripts/paths-changed.sh.
+# .circleci/scripts/paths-changed.test.sh fails when an entry matches no tracked
+# file, or a file that code embeds (include_str!, include_bytes!, readFileSync).
+
+# Markdown, anywhere.
+*.md
+*/*.md
+*/*.mdx
+
+# The docs site, its source and the mental models.
+docs/
+docs-src/
+mental-models/
+
+# Licence and changelog.
+LICENSE
+CHANGELOG
+
+# The executor compiles its Markdown in (the MCP docs, the AI e2e prompts), so a
+# change there changes the binary or a test.
+!rust-executor/src/*
+# Workspace manifests change what pnpm install resolves, wherever they are.
+!*/package.json
