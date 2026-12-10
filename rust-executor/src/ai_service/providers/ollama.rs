@@ -495,19 +495,37 @@ pub async fn pull_model(
 
 /// Delete `model` from the Ollama at `base_url` (`DELETE /api/delete`).
 pub async fn delete_model(base_url: &Url, model: &str) -> Result<()> {
+    delete_model_within(base_url, model, Duration::from_secs(30)).await
+}
+
+/// [`delete_model`] with an explicit `deadline`. One deadline covers the send and the
+/// error-body read: on wasm, fetch resolves the send at the headers, so a server that
+/// answers an error status and stalls its body would otherwise hold the read for ever.
+pub async fn delete_model_within(base_url: &Url, model: &str, deadline: Duration) -> Result<()> {
     let url = format!("{}/api/delete", ollama_root(base_url));
-    let request = super::http::usable(&super::http::credentialed_client(Duration::from_secs(30)))?
+    let request = super::http::usable(&super::http::credentialed_client(deadline))?
         .delete(&url)
         .json(&serde_json::json!({ "model": model }));
-    let response = super::http::send_within(request, &url, "", Duration::from_secs(30))
-        .await
-        .map_err(|e| anyhow!("Could not reach {url}: {e}"))?;
-    if !response.status().is_success() {
-        return Err(super::http::UpstreamStatus::read(response, &url, "")
+    let attempt = async {
+        let response = super::http::send_within(request, &url, "", deadline)
             .await
-            .into());
+            .map_err(|e| anyhow!("Could not reach {url}: {e}"))?;
+        if !response.status().is_success() {
+            return Err(super::http::UpstreamStatus::read(response, &url, "")
+                .await
+                .into());
+        }
+        Ok(())
+    };
+    match crate::rt::time::timeout(deadline, attempt).await {
+        Ok(answer) => answer,
+        Err(_) => Err(super::http::UpstreamUnreachable {
+            url: url.clone(),
+            timed_out: true,
+            detail: format!("no complete answer in {deadline:?}"),
+        }
+        .into()),
     }
-    Ok(())
 }
 
 /// Extract model names from Ollama's `/api/tags` response.
