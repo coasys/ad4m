@@ -17,7 +17,9 @@
 #   this commit's newest pipeline's `build` (the same bounded wait and retries)
 #   until it ran past the Draft gate (nothing to start) or halted there (it
 #   starts one pipeline for the branch and does not wait for it). Its status
-#   stays pending.
+#   stays the stacked success (the light-job poll posts none). On a retarget the
+#   workflow posts pending before this runs, so that success never stands for
+#   the new base.
 # - Run: it watches this commit's newest CircleCI pipeline (the project is
 #   public, so reads need no token) and sets success only when its heavy jobs
 #   are past heavy_gate, running or done. Their ci/circleci checks stay the
@@ -305,7 +307,8 @@ stays="If this stays, $rerun"
 if [ "$verdict" = skip ]; then
   # A ready PR stacked on another branch is not merged into dev by itself: the PR that
   # carries its branch into dev runs the heavy suites, and retargeting this PR to dev
-  # fires `edited`, which runs this script again. So the stacked case is green; a draft
+  # fires `edited`: the workflow posts pending at once (the head commit, and so this
+  # status, is unchanged), then runs this script again. So the stacked case is green; a draft
   # (not mergeable anyway) and an unknown state stay pending.
   case "$reason" in
     *", not dev"*) post success "Not needed: $reason. The PR into dev runs them; retargeting this PR to dev runs them here." ;;
@@ -318,7 +321,7 @@ if [ "$verdict" = skip ]; then
   # every light job halts or runs exactly as `build` does. It may still be at its
   # Draft gate when the PR turns ready, so it takes the poll below (same wait,
   # reads and retries) until build ran (nothing to start) or halted (start one
-  # pipeline, no wait). The status stays pending: the poll posts none.
+  # pipeline, no wait). The poll posts no status: the one above stands.
   lrc=0
   gate light >/dev/null || lrc=$?
   [ "$lrc" = 10 ] && exit 0

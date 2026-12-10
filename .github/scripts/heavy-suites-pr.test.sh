@@ -31,6 +31,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+[ "$body" = @- ] && body="$(cat)"
 echo "$method $url $body" >> "$FAKE_LOG"
 echo $(( $(cat "$FAKE_CLOCK") + ${FAKE_CURL_SECS:-0} )) > "$FAKE_CLOCK"
 answer() { [ -n "${2:-}" ] && exit 22; printf '%s' "$1"; exit 0; }
@@ -624,6 +625,41 @@ event edited false feat/other '| .changes = {base: {ref: {from: "feat/base"}}}'
 check "base changed to another stack branch: success" 0 '^success:' \
   FAKE_PULLS="[$(pr 30 false feat/other)]" "${CCI[@]}"
 not_logged "$RUN_URL" "a stack retarget with no halted light jobs started a pipeline"
+# A retarget keeps the head commit, so the stacked success above stays on it
+# until the run posts. The workflow's first step (before checkout, needing
+# nothing from it) posts pending at once; a run that fails to start posts error.
+WF="$DIR/../workflows/heavy-suites.yml"
+wf_block() { sed -n "/# begin: $1\$/,/# end: $1\$/p" "$WF" | sed 's/^          //'; }
+wf_step() { # <name> <state>: run the block against the fake curl, check the one status
+  : > "$TMP/curl.log"
+  ( cd "$TMP" && env PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/curl.log" FAKE_CLOCK="$TMP/clock" FAKE_DIR="$TMP/fx" \
+      GITHUB_TOKEN=t SHA="$SHA" RUN_URL=https://github.com/coasys/ad4m/actions/runs/77 \
+      API=https://api.github.com/repos/coasys/ad4m/statuses bash -e -c "$(wf_block "$1")" ) >/dev/null \
+    || { echo "  FAIL: workflow step $1 failed"; FAILED=1; }
+  logged "^POST https://api.github.com/repos/coasys/ad4m/statuses/$SHA " "$1 posted no status on the head commit"
+  statuses "$2"
+}
+echo "- retarget: pending at once, before checkout"
+[ -n "$(wf_block invalidate)" ] || { echo "  FAIL: no invalidate block in the workflow"; FAILED=1; }
+wf_step invalidate pending
+first_steps="$(sed -n '/^    steps:/,$p' "$WF" | grep -E '^      - (name|uses):' | head -2)"
+grep -q 'Invalidate the status on a retarget' <<<"$(head -1 <<<"$first_steps")" \
+  || { echo "  FAIL: the invalidate step is not the first step"; FAILED=1; }
+grep -A1 'name: Invalidate the status on a retarget' "$WF" | grep -q "if: github.event.action == 'edited'" \
+  || { echo "  FAIL: the invalidate step does not run on edited"; FAILED=1; }
+# The job's own if lets only base changes through as edited, so a title edit
+# never reaches the invalidate step.
+grep -q "github.event.action != 'edited' || github.event.changes.base" "$WF" \
+  || { echo "  FAIL: the job no longer filters edited to base changes"; FAILED=1; }
+echo "- retarget: the replacement evaluation is queued in the same run"
+grep -q 'run: bash .github/scripts/heavy-suites-pr.sh' "$WF" \
+  || { echo "  FAIL: the evaluation step is gone"; FAILED=1; }
+grep -E "^\s+(id: evaluate|- name: Status and CircleCI pipeline)" "$WF" | grep -q 'id: evaluate' \
+  || { echo "  FAIL: the evaluation step has no id evaluate"; FAILED=1; }
+echo "- failed start: error, not the old success"
+wf_step start-failed error
+grep -A1 'name: Status on a failed start' "$WF" | grep -q "if: failure() && steps.evaluate.outcome == 'skipped'" \
+  || { echo "  FAIL: the failed-start step does not run when the run fails before the script"; FAILED=1; }
 event edited false dev '| .changes = {title: {from: "old"}}'
 check "title edit: nothing" 0 'not a base change' FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 [ -s "$TMP/curl.log" ] && { echo "  FAIL: a title edit made requests"; FAILED=1; }

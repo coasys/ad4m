@@ -11,7 +11,9 @@ name: Heavy suites
 # the head commit:
 #
 # - success at once for a ready PR stacked on another base (the PR into dev runs the
-#   suites; retargeting to dev re-runs this), pending on a draft;
+#   suites), pending on a draft. A retarget keeps the head commit, so the first
+#   step posts pending before anything else, and a run that fails to start posts
+#   error: an old base's success never stands for the new base;
 # - success only once a CircleCI pipeline of that commit has its heavy jobs past
 #   the gate (running or done); their ci/circleci checks are the pass or fail.
 #   It waits for CircleCI's own pipeline, and starts one for the branch when none
@@ -20,7 +22,7 @@ name: Heavy suites
 # - for a ready PR whose heavy suites are not due (its base is not dev), it still
 #   waits (up to the same bound) for the commit's `build` to leave its
 #   Draft gate, and starts a pipeline when it halted there, so the light jobs
-#   run; the status stays pending.
+#   run; its status is the stacked success (a draft's: pending).
 # - pending with what clears it in every other case. "Re-run" means re-running
 #   this workflow: it looks again and starts what is missing.
 #
@@ -70,6 +72,25 @@ jobs:
       group: heavy-suites-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     steps:
+      # A retarget keeps the head commit, so its ci/heavy-suites status from the
+      # old base (a stacked success) would stand until the script below posts.
+      # This step runs first, needs no checkout and invalidates it at once. The
+      # test runs these lines (between the markers) against a fake curl.
+      - name: Invalidate the status on a retarget
+        if: github.event.action == 'edited'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          API: ${{ github.api_url }}/repos/${{ github.repository }}/statuses
+        run: |
+          # begin: invalidate
+          jq -cn --arg u "$RUN_URL" '{state: "pending", context: "ci/heavy-suites", target_url: $u,
+            description: "Base changed: evaluating against the new base. If this stays, re-run the Heavy suites workflow (Details)."}' \
+            | curl -fsSL --max-time 20 --retry 2 -X POST -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H 'Accept: application/vnd.github+json' -d @- "$API/$SHA"
+          # end: invalidate
+
       # The merge commit and its parents: the scripts, and the head commit's
       # message for [full-ci].
       - uses: actions/checkout@v4
@@ -78,8 +99,27 @@ jobs:
           persist-credentials: false
 
       - name: Status and CircleCI pipeline
+        id: evaluate
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CIRCLECI_API_TOKEN: ${{ secrets.CIRCLECI_API_TOKEN }}
           CIRCLECI_PIPELINE_DEFINITION_ID: ${{ vars.CIRCLECI_PIPELINE_DEFINITION_ID }}
         run: bash .github/scripts/heavy-suites-pr.sh
+
+      # The run failed before the script posted anything (e.g. checkout): no
+      # status from an earlier evaluation may stand, a stacked success included.
+      # A failure inside the script already left a pending that names the re-run.
+      - name: Status on a failed start
+        if: failure() && steps.evaluate.outcome == 'skipped'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          API: ${{ github.api_url }}/repos/${{ github.repository }}/statuses
+        run: |
+          # begin: start-failed
+          jq -cn --arg u "$RUN_URL" '{state: "error", context: "ci/heavy-suites", target_url: $u,
+            description: "The Heavy suites run failed to start. Re-run the Heavy suites workflow (Details)."}' \
+            | curl -fsSL --max-time 20 --retry 2 -X POST -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H 'Accept: application/vnd.github+json' -d @- "$API/$SHA"
+          # end: start-failed
