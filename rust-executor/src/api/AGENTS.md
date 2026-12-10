@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-251 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
+252 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 65, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -356,6 +356,7 @@ the guard checked:
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.linkCount` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |

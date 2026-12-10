@@ -254,6 +254,8 @@ export class Ad4mConnectElement extends LitElement {
   // "ADAM status" panel state
   @state() private adamStatus: BrowserStatus | null = null;
   @state() private adamStatusRefreshing = false;
+  private adamStatusQueued = false;
+  private adamStatusDelay: ReturnType<typeof setTimeout> | undefined;
   @state() private adamCopyState: "idle" | "busy" | "copied" | "failed" = "idle";
   private adamCopyReset?: ReturnType<typeof setTimeout>;
   /** "Keep this data" in the Advanced tab: 'idle' | 'busy' | 'granted' | 'denied'. */
@@ -270,6 +272,11 @@ export class Ad4mConnectElement extends LitElement {
   disconnectedCallback() {
     // A removed element must not be logged in later by a retry it started.
     this.stopStoredSessionRetry();
+    // Cancel the trailing status read and forget it: a handle left set would make every
+    // refresh after a reattach only queue (the cancelled callback never clears it).
+    clearTimeout(this.adamStatusDelay);
+    this.adamStatusDelay = undefined;
+    this.adamStatusQueued = false;
     super.disconnectedCallback();
   }
 
@@ -456,9 +463,15 @@ export class Ad4mConnectElement extends LitElement {
     catch (error) { console.error('[Ad4m Connect UI] storage.status failed:', error); }
   }
 
-  /** Re-read what the "ADAM status" panel shows; the Worker's answers are the live state. */
+  /** Re-read what the "ADAM status" panel shows; the Worker's answers are the live state.
+   *  A read in flight (or a trailing one already scheduled) coalesces calls: a burst
+   *  of boot-progress events becomes one more read, not one per event. */
   private async refreshAdamStatus() {
-    if (!this.core.browserTab || this.adamStatusRefreshing) return;
+    if (!this.core.browserTab) return;
+    if (this.adamStatusRefreshing || this.adamStatusDelay !== undefined) {
+      this.adamStatusQueued = true;
+      return;
+    }
     this.adamStatusRefreshing = true;
     try {
       this.adamStatus = await this.core.browserStatus();
@@ -466,6 +479,15 @@ export class Ad4mConnectElement extends LitElement {
       console.error('[Ad4m Connect UI] browserStatus failed:', error);
     } finally {
       this.adamStatusRefreshing = false;
+      // A read that finishes after the element was removed schedules nothing.
+      if (!this.isConnected) this.adamStatusQueued = false;
+      if (this.adamStatusQueued) {
+        this.adamStatusQueued = false;
+        this.adamStatusDelay = setTimeout(() => {
+          this.adamStatusDelay = undefined;
+          void this.refreshAdamStatus();
+        }, 300);
+      }
     }
   }
 

@@ -192,32 +192,38 @@ pub struct RestoreStats {
     pub rejudged: usize,
 }
 
-/// Rebuild `store` from the perspective's rows; answers what it paid ([`RestoreStats`]).
-///
-/// A row's verdict is trusted only when this judge's version wrote it
-/// ([`crate::identity::verdict::LinkVerdict::from_versioned`]); the rest are judged on the
-/// rebuild and the verdict the store keeps for them is written back with the row, so the
-/// next start trusts them too.
-///
-/// `progress_label` is the perspective's name for the boot progress events: with it, the
-/// rebuild posts its row count (`status: restoring`) and, while rows are judged again,
-/// the proofs checked (`status: verifying`, through `verify_meter`). `latched` passes
-/// `None`: it is no boot step.
+/// The rows a rebuild needs and the rows it must judge again — the shared
+/// head of [`restore`] and [`restore_boot`]. Reads the perspective's link
+/// rows, pairs each with the verdict the row kept (trusted only when this
+/// judge's version wrote it, [`crate::identity::verdict::LinkVerdict::from_versioned`])
+/// and its receipt, and resets the verify meter so the rebuild's own checks are
+/// the only ones counted. `progress_label` becomes the boot phase (`perspective <name>`)
+/// the `restoring`/`verifying` counters post under.
 #[cfg(target_arch = "wasm32")]
-pub fn restore(
+fn plan_restore(
     perspective_uuid: &str,
-    store: &SparqlStore,
     progress_label: Option<&str>,
-) -> Result<RestoreStats, anyhow::Error> {
+) -> Result<
+    (
+        u64,
+        Vec<(
+            LinkExpression,
+            bool,
+            Option<crate::identity::verdict::LinkVerdict>,
+            crate::perspectives::sparql_store::RowReceipt,
+        )>,
+        Vec<(LinkExpression, bool)>,
+        Option<String>,
+    ),
+    anyhow::Error,
+> {
     let read_at = crate::rt::time::Instant::now();
     let rows = crate::db_backend::db_backend().get_link_rows(perspective_uuid)?;
     let read_ms = read_at.elapsed().as_millis() as u64;
 
     crate::agent::signatures::verify_meter::take();
-    let rebuild_at = crate::rt::time::Instant::now();
-    let count = rows.len();
     let mut rejudged = Vec::new();
-    let mut reloads = Vec::with_capacity(count);
+    let mut reloads = Vec::with_capacity(rows.len());
     for row in rows {
         let verdict = crate::identity::verdict::LinkVerdict::from_versioned(row.verdict.as_deref());
         if verdict.is_none() {
@@ -237,20 +243,25 @@ pub fn restore(
             crate::agent::signatures::verify_meter::goal(rejudged.len() as u64, phase);
         }
     }
-    let result = store.reload_rows_progress(
-        reloads,
-        phase.as_ref().map(|phase| {
-            |done: usize| {
-                crate::language_host::install::emit_step(
-                    phase,
-                    Some("restoring"),
-                    Some(done as u32),
-                    Some(count as u32),
-                    None,
-                );
-            }
-        }),
-    );
+    Ok((read_ms, reloads, rejudged, phase))
+}
+
+/// The shared tail of [`restore`] and [`restore_boot`]: `result` is the
+/// rebuild's return — the verify goal is cleared on it either way — then the
+/// rows the rebuild had to judge get their verdict persisted, so the next
+/// start trusts them too. A reload-skipped link (the metadata vocabulary)
+/// has no row update.
+#[cfg(target_arch = "wasm32")]
+fn finish_restore(
+    perspective_uuid: &str,
+    store: &SparqlStore,
+    rebuild_at: crate::rt::time::Instant,
+    read_ms: u64,
+    count: usize,
+    rejudged: Vec<(LinkExpression, bool)>,
+    phase: Option<String>,
+    result: Result<(), anyhow::Error>,
+) -> Result<RestoreStats, anyhow::Error> {
     if phase.is_some() {
         crate::agent::signatures::verify_meter::clear_goal();
     }
@@ -258,8 +269,6 @@ pub fn restore(
     let rebuild_ms = rebuild_at.elapsed().as_millis() as u64;
     let (verified, verify_ns) = crate::agent::signatures::verify_meter::take();
 
-    // The rows the rebuild had to judge get their verdict persisted, so the next start
-    // trusts them too. A reload-skipped link (the metadata vocabulary) has no row update.
     if !rejudged.is_empty() {
         let mut updates = Vec::with_capacity(rejudged.len());
         for (link, own) in &rejudged {
@@ -276,6 +285,84 @@ pub fn restore(
         verify_ms: (verify_ns / 1_000_000) as u64,
         rejudged: rejudged.len(),
     })
+}
+
+/// The boot-progress `restoring` reporter both restores pass the store.
+#[cfg(target_arch = "wasm32")]
+fn restore_progress(phase: &String, count: usize) -> impl Fn(usize) + '_ {
+    move |done: usize| {
+        crate::language_host::install::emit_step(
+            phase,
+            Some("restoring"),
+            Some(done as u32),
+            Some(count as u32),
+            None,
+        );
+    }
+}
+
+/// Rebuild `store` from the perspective's rows in one transaction; answers
+/// what it paid ([`RestoreStats`]). `latched`'s live-store rollback needs the
+/// atomicity: the rebuild the boot runs per perspective is [`restore_boot`].
+///
+/// `progress_label` is the perspective's name for the boot progress events: with it, the
+/// rebuild posts its row count (`status: restoring`) and, while rows are judged again,
+/// the proofs checked (`status: verifying`, through `verify_meter`). `latched` passes
+/// `None`: it is no boot step.
+#[cfg(target_arch = "wasm32")]
+pub fn restore(
+    perspective_uuid: &str,
+    store: &SparqlStore,
+    progress_label: Option<&str>,
+) -> Result<RestoreStats, anyhow::Error> {
+    let (read_ms, reloads, rejudged, phase) = plan_restore(perspective_uuid, progress_label)?;
+    let count = reloads.len();
+    let rebuild_at = crate::rt::time::Instant::now();
+    let result = store.reload_rows_progress(
+        reloads,
+        phase.as_ref().map(|phase| restore_progress(phase, count)),
+    );
+    finish_restore(
+        perspective_uuid,
+        store,
+        rebuild_at,
+        read_ms,
+        count,
+        rejudged,
+        phase,
+        result,
+    )
+}
+
+/// [`restore`] for the perspective opens at boot: the same rows and the same
+/// verdict handling, but the rebuild is sliced ([`SparqlStore::reload_rows_boot`])
+/// so a several-hundred-thousand-row perspective does not hold the Worker's
+/// single thread for seconds while RPC frames and the other opens wait.
+#[cfg(target_arch = "wasm32")]
+pub async fn restore_boot(
+    perspective_uuid: &str,
+    store: &SparqlStore,
+    progress_label: Option<&str>,
+) -> Result<RestoreStats, anyhow::Error> {
+    let (read_ms, reloads, rejudged, phase) = plan_restore(perspective_uuid, progress_label)?;
+    let count = reloads.len();
+    let rebuild_at = crate::rt::time::Instant::now();
+    let result = store
+        .reload_rows_boot(
+            reloads,
+            phase.as_ref().map(|phase| restore_progress(phase, count)),
+        )
+        .await;
+    finish_restore(
+        perspective_uuid,
+        store,
+        rebuild_at,
+        read_ms,
+        count,
+        rejudged,
+        phase,
+        result,
+    )
 }
 
 /// Drop every row of a perspective (it was removed).

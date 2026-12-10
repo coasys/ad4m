@@ -250,6 +250,51 @@ pub fn loader_registered() -> bool {
     HOST_LOADER.with(|slot| slot.borrow().is_some())
 }
 
+/// A loader rejection: its message, and the host capability it names when the
+/// rejection is the `ad4m:host` shim's structured "not available" error
+/// (`code: "AD4M_HOST_UNSUPPORTED"`, `capability`).
+#[derive(Debug)]
+pub(crate) struct LoadFailure {
+    pub message: String,
+    pub unsupported: Option<String>,
+}
+
+impl From<String> for LoadFailure {
+    fn from(message: String) -> Self {
+        LoadFailure {
+            message,
+            unsupported: None,
+        }
+    }
+}
+
+/// The error code `ad4m-host-shim.mjs` sets on a call the web executor cannot serve.
+pub(crate) const HOST_UNSUPPORTED: &str = "AD4M_HOST_UNSUPPORTED";
+
+/// The `capability` of a structured unsupported-host error, read by field (never
+/// from the message text), or `None` for any other rejection.
+pub(crate) fn unsupported_capability(error: &JsValue) -> Option<String> {
+    if !error.is_object() {
+        return None;
+    }
+    let code = js_sys::Reflect::get(error, &JsValue::from_str("code"))
+        .ok()?
+        .as_string()?;
+    if code != HOST_UNSUPPORTED {
+        return None;
+    }
+    js_sys::Reflect::get(error, &JsValue::from_str("capability"))
+        .ok()?
+        .as_string()
+}
+
+fn load_failure(error: JsValue) -> LoadFailure {
+    LoadFailure {
+        unsupported: unsupported_capability(&error),
+        message: describe_error(error),
+    }
+}
+
 /// One verified bundle through the page's loader: resolves when the bundle is
 /// imported, registered and initialized. A rejection is the load's error; a
 /// missing loader is "the install path is not wired".
@@ -257,11 +302,14 @@ pub(crate) async fn call_language_loader(
     address: &str,
     source: &str,
     settings_json: &str,
-) -> Result<(), String> {
+) -> Result<(), LoadFailure> {
     let call = HOST_LOADER
         .with(|slot| slot.borrow().clone())
         .ok_or_else(|| {
-            "no language loader is registered: the page's install path is not wired".to_string()
+            LoadFailure::from(
+                "no language loader is registered: the page's install path is not wired"
+                    .to_string(),
+            )
         })?;
     let promise = call
         .call3(
@@ -270,11 +318,11 @@ pub(crate) async fn call_language_loader(
             &JsValue::from_str(source),
             &JsValue::from_str(settings_json),
         )
-        .map_err(describe_error)?;
-    let promise: js_sys::Promise = promise
-        .dyn_into()
-        .map_err(|_| "the language loader did not answer a Promise".to_string())?;
-    JsFuture::from(promise).await.map_err(describe_error)?;
+        .map_err(load_failure)?;
+    let promise: js_sys::Promise = promise.dyn_into().map_err(|_| {
+        LoadFailure::from("the language loader did not answer a Promise".to_string())
+    })?;
+    JsFuture::from(promise).await.map_err(load_failure)?;
     Ok(())
 }
 

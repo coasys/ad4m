@@ -1351,6 +1351,25 @@ impl PerspectiveInstance {
                 nh.data.link_language
             );
 
+            // wasm32: the language's init reached a Holochain host call, which
+            // the web executor cannot serve (`install::uninstallable`): the install
+            // record stays `Failed`, and retrying it forever would warn
+            // every backoff without ever attaching.
+            #[cfg(target_arch = "wasm32")]
+            if crate::language_host::install::uninstallable(&nh.data.link_language) {
+                log::error!(
+                    "ensure_link_language: link language {} of perspective {} cannot run in \
+                     the web executor; not retrying the install",
+                    nh.data.link_language,
+                    self.uuid
+                );
+                self.update_perspective_state_log_error(
+                    PerspectiveState::LinkLanguageFailedToInstall,
+                )
+                .await;
+                return;
+            }
+
             match LanguageController::language_by_address(nh.data.link_language.clone()).await {
                 Ok(Some(language)) => {
                     self.attach_link_language(&nh, language).await;
@@ -2994,6 +3013,14 @@ impl PerspectiveInstance {
     ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
         let shown_only = q.include_unverified != Some(true);
         self.links(stop, q, shown_only).await
+    }
+
+    /// How many links [`Self::get_links_shown`] with no filter returns — the
+    /// `links.length` of `perspective.snapshot`, served by
+    /// `perspective.linkCount`. Counted in the store's index; no link is
+    /// materialised, sorted or serialised.
+    pub fn count_shown_links(&self, stop: &EvalStop) -> Result<u32, AnyError> {
+        self.sparql_store.count_shown_links(stop)
     }
 
     async fn links(
@@ -7377,6 +7404,21 @@ impl PerspectiveInstance {
             },
         };
         if configs.is_empty() {
+            return TickOutcome::Idle;
+        }
+
+        // wasm32: the interpretation stub's transcript read answers
+        // `NotAvailable` for every config — each tick would warn once per
+        // config forever. With processors declared, say it once per boot
+        // and stay idle instead.
+        if cfg!(target_arch = "wasm32") {
+            static NOTED: AtomicBool = AtomicBool::new(false);
+            if !NOTED.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "auto_processor [{uuid}]: AI interpretation is not available in the \
+                     web executor; the declared processors stay idle"
+                );
+            }
             return TickOutcome::Idle;
         }
 

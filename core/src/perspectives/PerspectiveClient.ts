@@ -130,6 +130,16 @@ export class PerspectiveClient {
         return snapshot ? new Perspective(snapshot.links.map(LinkExpression.fromWire)) : null
     }
 
+    /**
+     * How many links a snapshot of `uuid` would list — the same count as
+     * `snapshotByUUID(uuid).links.length`, but counted in the executor's
+     * index: no link is materialised or sent. `null` when the perspective
+     * does not exist (or is not reachable by this caller).
+     */
+    async linkCountByUUID(uuid: string): Promise<number|null> {
+        return this.#apiClient.call('perspective.linkCount', { uuid })
+    }
+
     async queryLinks(uuid: string, query: LinkQuery, options?: CallOptions): Promise<LinkExpression[]> {
         const params: PerspectiveQueryLinksParams = { uuid }
         if (query.source) params.source = query.source

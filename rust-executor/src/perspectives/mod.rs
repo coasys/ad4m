@@ -219,8 +219,11 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
             // (`link_rows`, phase A3). Native stores are on disk. The rows are this
             // executor's own, not a pre-SPARQL store: the migration below must not read them
             // again (as peers' links, which would drop the verdict of the agent's own links).
+            // `restore_boot` slices the rebuild into short transactions with event-loop
+            // yields between them, so a several-hundred-thousand-row perspective does not
+            // starve the other opens and the page's RPC frames of the single thread.
             #[cfg(target_arch = "wasm32")]
-            let restored = match link_rows::restore(&handle_clone.uuid, &p.sparql_store, Some(&label)).and_then(|stats| {
+            let restored = match link_rows::restore_boot(&handle_clone.uuid, &p.sparql_store, Some(&label)).await.and_then(|stats| {
                 crate::db_backend::db_backend().mark_perspective_as_migrated(&handle_clone.uuid)?;
                 Ok(stats)
             }) {
