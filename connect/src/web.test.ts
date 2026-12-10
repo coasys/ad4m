@@ -263,14 +263,16 @@ describe('<ad4m-connect> with a remoteUrl', () => {
     }));
     const core = coreFor({ remoteUrl });
     authFailsWith(core, rpcError(401, 'no session'));
+    const showStart = vi.spyOn(Ad4mConnectElement.prototype as any, 'showStart');
     element = Ad4mConnectUI(core);
     await element.updateComplete;
 
     await (element as any).connectLocalNode();
     await shows('local-authentication');
     answerRemote();
-    await vi.waitFor(() => expect(core.isMultiUser).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The start's probe has answered and `showStart` has acted on it (or not).
+    await showStart.mock.results[0].value;
+    showStart.mockRestore();
 
     expect(core.token).toBe('');
     expect(view('local-authentication')).not.toBeNull();
