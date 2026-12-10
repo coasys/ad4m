@@ -59,8 +59,8 @@ pub const PROVISION_SETTING: &str = "unyt_joining_provision";
 
 /// Extra trusted joining-service signers, comma-separated (test networks only).
 pub const TRUSTED_SIGNERS_ENV: &str = "AD4M_UNYT_TRUSTED_SIGNERS";
-/// The network URLs of a test network (a signer from [`TRUSTED_SIGNERS_ENV`]). Operator config:
-/// the proof does not sign `network_config`, so the index cannot choose them.
+/// The fallback network URLs of a test network (a signer from [`TRUSTED_SIGNERS_ENV`]), set by
+/// the operator. They fill only a URL the provision's `network_config` leaves out.
 pub const TEST_BOOTSTRAP_URL_ENV: &str = "AD4M_UNYT_BOOTSTRAP_URL";
 pub const TEST_RELAY_URL_ENV: &str = "AD4M_UNYT_RELAY_URL";
 pub const TEST_AUTH_URL_ENV: &str = "AD4M_UNYT_AUTH_URL";
