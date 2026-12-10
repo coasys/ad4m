@@ -662,6 +662,13 @@ pub struct KelCache {
     /// session admission's freshness counts ([`KelCache::read_ok_within`]). A failed refresh
     /// never notes one, so an outage cannot age-stamp a stale head as fresh.
     read_ok: StdMutex<HashMap<String, u64>>,
+    /// The outcome of each log's latest-started refresh: `(attempt number, failed)`. Attempt
+    /// numbers come from `attempt_seq`, taken when a refresh starts (before any await), so a
+    /// failure of a later-started refresh is never hidden by an earlier one's success, even
+    /// when that success's store-answer time is equal or newer
+    /// ([`KelCache::last_refresh_failed`]). Separate from the freshness clocks.
+    outcome: StdMutex<HashMap<String, (u64, bool)>>,
+    attempt_seq: AtomicU64,
     /// The logs the configured store answers behind the cache ([`CacheError::Behind`]), in
     /// memory only, until a refresh succeeds ([`KelCache::store_behind`]).
     behind: StdMutex<HashMap<String, StoreBehind>>,
@@ -888,6 +895,8 @@ impl KelCache {
             fetching: StdMutex::new(HashMap::new()),
             refreshed: StdMutex::new(HashMap::new()),
             read_ok: StdMutex::new(HashMap::new()),
+            outcome: StdMutex::new(HashMap::new()),
+            attempt_seq: AtomicU64::new(0),
             behind: StdMutex::new(HashMap::new()),
             store_keys,
             on_fork: None,
@@ -1276,6 +1285,9 @@ impl KelCache {
         if let Ok(mut refreshed) = self.refreshed.lock() {
             refreshed.remove(scid);
         }
+        if let Ok(mut outcome) = self.outcome.lock() {
+            outcome.remove(scid);
+        }
         if let Ok(mut read_ok) = self.read_ok.lock() {
             read_ok.remove(scid);
         }
@@ -1555,6 +1567,8 @@ impl KelCache {
         did: &str,
     ) -> Result<KelChain, CacheError> {
         let scid = scid_from(did).to_string();
+        // Numbered before any await: the order attempts started in, not when they ended.
+        let attempt = self.attempt_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let one_fetch = self.fetch_gate(&scid);
         let gate = one_fetch.gate.as_ref().unwrap();
         let asked = gate.begun.load(Ordering::SeqCst);
@@ -1601,6 +1615,7 @@ impl KelCache {
                 Err(e)
             }
         };
+        self.note_outcome(&scid, attempt, result.is_err());
         // `one_fetch`'s drop removes the map's entry once no other caller waits
         // on the gate — the same cleanup a cancelled refresh's drop runs.
         result
@@ -1665,16 +1680,40 @@ impl KelCache {
     /// ([`KelCache::note_refreshed`]) the store did not answer ([`KelCache::note_read`]).
     /// Stays true until a refetch succeeds, so a retry within the throttle window still
     /// sees the failure instead of counting the attempt as a read.
+    ///
+    /// Decided by the outcome of the latest-started attempt (attempt order), never by
+    /// comparing timestamps: an earlier-started success that answered in the same second
+    /// (or later) does not hide a later-started failure.
     pub fn last_refresh_failed(&self, scid: &str) -> bool {
-        let tried = self
-            .refreshed
+        self.outcome
             .lock()
             .ok()
-            .and_then(|refreshed| refreshed.get(scid).copied());
-        match tried {
-            Some(tried) => self.read_ok_at(scid).is_none_or(|ok| ok < tried),
-            None => false,
+            .and_then(|outcome| outcome.get(scid).map(|(_, failed)| *failed))
+            .unwrap_or(false)
+    }
+
+    /// Records attempt `attempt`'s outcome for `scid` unless a later-started attempt already
+    /// recorded one. Bounded like [`KelCache::note_refreshed`]: the oldest attempt goes.
+    fn note_outcome(&self, scid: &str, attempt: u64, failed: bool) {
+        let Ok(mut outcome) = self.outcome.lock() else {
+            return;
+        };
+        if outcome
+            .get(scid)
+            .is_some_and(|(latest, _)| *latest > attempt)
+        {
+            return;
         }
+        if outcome.len() >= REFRESHED_BOUND && !outcome.contains_key(scid) {
+            let oldest = outcome
+                .iter()
+                .min_by_key(|(_, (n, _))| *n)
+                .map(|(scid, _)| scid.clone());
+            if let Some(oldest) = oldest {
+                outcome.remove(&oldest);
+            }
+        }
+        outcome.insert(scid.to_string(), (attempt, failed));
     }
 
     pub fn refreshed_within(&self, scid: &str, now: u64, window: u64) -> bool {
@@ -3467,6 +3506,55 @@ pub(crate) mod tests {
             ));
         }
         assert!(cache.fetching.lock().unwrap().is_empty());
+    }
+
+    /// Two overlapping refreshes in the same second: the earlier-started one succeeds, the
+    /// later-started one (waiting on the gate behind it) fails. The failure stands although
+    /// the success's read time is equal to the failed attempt's time, so a throttled retry
+    /// still reports it, and only a real refetch clears it.
+    #[tokio::test]
+    async fn an_earlier_success_does_not_hide_a_later_overlapping_failure() {
+        let log = TestLog::new(1);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let cache = Arc::new(in_memory(vec![store.key.multikey()]));
+        let scid = scid_from(&log.scid()).to_string();
+        let (entered_a, release_a) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((entered_a.clone(), release_a.clone()));
+        let first = tokio::spawn({
+            let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
+            async move { cache.refresh(store.as_ref(), &did).await }
+        });
+        entered_a.notified().await;
+        // The second fetch pauses too, so its failure is set after the first succeeded.
+        let (entered_b, release_b) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((entered_b.clone(), release_b.clone()));
+        let second = tokio::spawn({
+            let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
+            async move { cache.refresh(store.as_ref(), &did).await }
+        });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        release_a.notify_one();
+        first.await.unwrap().unwrap();
+        let read_at = cache.read_ok_at(&scid).unwrap();
+        entered_b.notified().await;
+        store.store_down.store(true, Ordering::SeqCst);
+        release_b.notify_one();
+        assert!(second.await.unwrap().is_err());
+        // The resolver notes the failed attempt at its pre-await time: the same second.
+        cache.note_refreshed(&scid, read_at);
+        assert!(
+            cache.last_refresh_failed(&scid),
+            "the later-started failure stands over the earlier success"
+        );
+        // A throttled retry (no refetch) still sees it; only a real refetch clears it.
+        let calls = store.log_calls.load(Ordering::SeqCst);
+        assert!(cache.last_refresh_failed(&scid));
+        assert_eq!(store.log_calls.load(Ordering::SeqCst), calls);
+        store.store_down.store(false, Ordering::SeqCst);
+        cache.refresh(store.as_ref(), &log.scid()).await.unwrap();
+        assert!(!cache.last_refresh_failed(&scid));
     }
 
     /// A refresh that reuses a fetch another caller's store read made counts the log as read
