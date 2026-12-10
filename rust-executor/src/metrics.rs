@@ -41,6 +41,30 @@ pub struct PerspectiveCounters {
     pub links_added: AtomicU64,
     /// Links removed from the store, from any source.
     pub links_removed: AtomicU64,
+    /// Unix ms of the last client query or store write; 0 before the first.
+    last_activity_ms: AtomicU64,
+}
+
+impl PerspectiveCounters {
+    /// Notes a client query or a store write now.
+    pub fn touch(&self) {
+        self.last_activity_ms
+            .fetch_max(now_unix_ms(), Ordering::Relaxed);
+    }
+
+    /// Unix ms of the last client query or store write since the executor started.
+    pub fn last_activity_at(&self) -> Option<u64> {
+        Some(self.last_activity_ms.load(Ordering::Relaxed)).filter(|&ms| ms > 0)
+    }
+}
+
+/// The time now in Unix milliseconds.
+pub fn now_unix_ms() -> u64 {
+    use crate::rt::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Counters of one user: the DID a session acts as.
@@ -143,6 +167,7 @@ pub fn record_link_writes(perspective: &PerspectiveCounters, added: usize, remov
     if added == 0 && removed == 0 {
         return;
     }
+    perspective.touch();
     perspective
         .links_added
         .fetch_add(added as u64, Ordering::Relaxed);
@@ -171,6 +196,7 @@ impl QueryTimer {
     /// Starts a query on `perspective` for the user `did`, if any.
     pub fn start(perspective: Arc<PerspectiveCounters>, did: Option<&str>) -> QueryTimer {
         IN_FLIGHT_QUERIES.fetch_add(1, Ordering::Relaxed);
+        perspective.touch();
         QueryTimer {
             perspective,
             user: did.map(user),
@@ -291,7 +317,7 @@ impl LanguageRow {
 /// cannot finish (an unreadable directory, entry, file or recursive size): a partial total
 /// is no measurement, so the renderer publishes no `store_bytes` for it.
 #[cfg(not(target_arch = "wasm32"))]
-fn dir_bytes(dir: &std::path::Path) -> Option<u64> {
+pub(crate) fn dir_bytes(dir: &std::path::Path) -> Option<u64> {
     let mut total = 0;
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
@@ -661,6 +687,22 @@ mod tests {
         assert_eq!(perspective.links_added.load(Ordering::Relaxed), 5);
         assert_eq!(perspective.links_removed.load(Ordering::Relaxed), 1);
         assert_eq!(user(did).links_written.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn a_query_and_a_write_each_mark_the_perspective_active() {
+        let perspective = Arc::new(PerspectiveCounters::default());
+        assert_eq!(perspective.last_activity_at(), None);
+        let before = now_unix_ms();
+        drop(QueryTimer::start(perspective.clone(), None));
+        let read_at = perspective.last_activity_at().expect("a query is activity");
+        assert!(read_at >= before);
+
+        let written = Arc::new(PerspectiveCounters::default());
+        record_link_writes(&written, 0, 0);
+        assert_eq!(written.last_activity_at(), None, "an empty write is none");
+        record_link_writes(&written, 1, 0);
+        assert!(written.last_activity_at().expect("a write is activity") >= before);
     }
 
     #[test]

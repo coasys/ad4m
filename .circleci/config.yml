@@ -1925,6 +1925,8 @@ jobs:
   # skip (e.g. an image that cannot be pulled) fails the job.
   # It needs Docker on the runner host; no resource class provides that by
   # itself (.circleci/AGENTS.md), so the first check fails before the build.
+  # No workflow runs it now: no runner host has Docker. To run it again, put it
+  # back in `nightly-llm-e2e` with serial group `nightly-agent-harness`.
   integration-tests-agent-harness:
     machine: true
     resource_class: coasys/marvin
@@ -2422,9 +2424,9 @@ workflows:
   # `run-nightly-llm`. In-config cron does not reach this project.
   # Same resource class (Marvin). llm-e2e and coasys-spaces both prompt
   # staging's llama-server, which already holds the GPU, and neither loads
-  # a model. llm-e2e's embeddings stay on Ollama (:11434). The agent harness
-  # uses its own mock LLM. feed-scale, agent-scale, link-scale and the timing tests need no model.
-  # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces, the agent harness,
+  # a model. llm-e2e's embeddings stay on Ollama (:11434).
+  # feed-scale, agent-scale, link-scale and the timing tests need no model.
+  # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces,
   # feed-scale, agent-scale, link-scale and the two timing jobs start together and do not build on
   # each other's result: one failing must not skip the others. More than one trigger may fire
   # this pipeline on a night (nightly-trigger.yml, a CircleCI trigger, a manual run) on one host.
@@ -2447,8 +2449,6 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-sfu-capacity
       - coasys-spaces:
           serial-group: << pipeline.project.slug >>/nightly-llm
-      - integration-tests-agent-harness:
-          serial-group: << pipeline.project.slug >>/nightly-agent-harness
       - feed-scale:
           serial-group: << pipeline.project.slug >>/nightly-feed-scale
       - agent-scale:

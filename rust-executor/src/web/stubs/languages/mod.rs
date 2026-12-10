@@ -1,6 +1,6 @@
 //! `crate::languages` on wasm32: no language runtime (Deno) in the web executor.
 //!
-//! Real: `capability`, `error`, `literal` (pure Rust, the native files by path).
+//! Real: `capability`, `error`, `literal`, `report` (pure Rust, the native files by path).
 //! Stubbed: `LanguageController` (every call is a [`LanguageError`] naming the web
 //! executor — except `literal`, a URL codec the stub shares with native:
 //! `expression_create` signs and encodes, `get_expression` decodes and re-verifies
@@ -15,6 +15,8 @@ pub mod error;
 pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
+#[path = "../../../languages/report.rs"]
+pub mod report;
 
 /// `crate::languages::language_runtime_handle` on wasm32. No language runs here, so there is
 /// no per-language queue: a host task is spawned on the tab's executor.
