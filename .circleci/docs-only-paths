@@ -22,5 +22,8 @@ CHANGELOG
 # The executor compiles its Markdown in (the MCP docs, the AI e2e prompts), so a
 # change there changes the binary or a test.
 !rust-executor/src/*
+# ad4m-identity-core's tests read the identity context file and the format spec.
+!docs-src/identity/did-scid-coasys-v1.jsonld
+!docs-src/identity/did-scid-coasys-1.md
 # Workspace manifests change what pnpm install resolves, wherever they are.
 !*/package.json
