@@ -18,6 +18,7 @@
 1. `connect()` runs the health check and the first authenticated read together. Before the health check passes, the token goes only to the URL where it was last accepted; a new URL gets it after its health check passes.
 2. When the executor later refuses the token (`onAuthFailed`), the library discards the token and the state becomes `unauthenticated`.
 3. A locked executor (`Executor is locked…`, close 1013) keeps the token.
+4. The UI's first screen: with a stored token, it connects with it. With none, or once the executor refuses it, an app that names its executor (`remoteUrl`, for example the origin of an app the executor serves) opens on the multi-user sign-in for it when a multi-user executor answers there; otherwise, and without `remoteUrl`, it opens on the connection options. Every executor URL is read as its HTTP base (`wsUrlToHttpBase`: `ws(s)://` → `http(s)://`, without `/api/v1/ws` or a trailing slash).
 
 </details>
 

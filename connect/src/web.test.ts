@@ -128,6 +128,19 @@ describe('<ad4m-connect> with a remoteUrl', () => {
   });
 
   it.each([
+    'wss://executor.example/api/v1/ws',
+    'https://executor.example/',
+  ])('asks the executor\'s own /health when remoteUrl is %s', async (given) => {
+    executorHealth(true);
+    const core = coreFor({ remoteUrl: given });
+
+    element = Ad4mConnectUI(core);
+
+    await shows('remote-authentication');
+    expect(fetch).toHaveBeenCalledWith('https://executor.example/health', expect.anything());
+  });
+
+  it.each([
     ['is unreachable', false, true],
     ['is not multi-user', true, false],
   ])('opens on the connection options when the executor %s', async (_, reachable, multiUser) => {

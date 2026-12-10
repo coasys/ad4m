@@ -24,6 +24,15 @@ describe('wsUrlToHttpBase', () => {
   it('handles URLs with paths', () => {
     expect(wsUrlToHttpBase('ws://localhost:12000/api/v1')).toBe('http://localhost:12000/api/v1');
   });
+
+  it('takes the base of the WS-RPC endpoint itself', () => {
+    expect(wsUrlToHttpBase('wss://host:12001/api/v1/ws')).toBe('https://host:12001');
+    expect(wsUrlToHttpBase('wss://host.example/executor/api/v1/ws/')).toBe('https://host.example/executor');
+  });
+
+  it('drops a trailing slash', () => {
+    expect(wsUrlToHttpBase('https://host.example/')).toBe('https://host.example');
+  });
 });
 
 describe('getInitials', () => {

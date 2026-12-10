@@ -356,7 +356,7 @@ ui.connect().then((client) => {
 | Option      | Type      | Description                                                                                                                                     |
 | ----------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `hosting`   | `boolean` | Shows a "Remote Node" option on the connection screen alongside the default "Local Node" option                                                 |
-| `remoteUrl` | `string`  | The executor your app signs its users in to (e.g. `wss://host:12001/api/v1/ws`). With no stored token, or one the executor refuses, `ad4m-connect` opens on **Remote Authentication** for it if a multi-user executor answers there, else on **Connection Options**. Also pre-fills the manual URL input on the host browser screen |
+| `remoteUrl` | `string`  | The executor your app signs its users in to (e.g. `https://host:12001`; a `wss://…/api/v1/ws` URL is read as that base). With no stored token, or one the executor refuses, `ad4m-connect` opens on **Remote Authentication** for it if a multi-user executor answers there, else on **Connection Options**. Also pre-fills the manual URL input on the host browser screen |
 
 An app that the executor serves itself passes its own origin, and needs no `hosting` option:
 

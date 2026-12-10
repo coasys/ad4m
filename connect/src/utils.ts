@@ -135,9 +135,16 @@ export function compareVersions(a: string, b: string): number {
   return aPre.localeCompare(bPre, undefined, { numeric: true });
 }
 
-/** Convert a WebSocket URL to an HTTP base URL. */
+/**
+ * The HTTP base URL of an executor, from its URL in any form: `ws(s)://` becomes `http(s)://`, and the
+ * WS-RPC endpoint (`/api/v1/ws`) and a trailing slash are dropped, since `/health` and the client's own
+ * endpoint are paths under the base.
+ */
 export function wsUrlToHttpBase(wsUrl: string): string {
-  return wsUrl.replace(/^ws(s?):\/\//, (_, s) => `http${s}://`);
+  return wsUrl
+    .replace(/^ws(s?):\/\//, (_, s) => `http${s}://`)
+    .replace(/\/+$/, '')
+    .replace(/\/api\/v1\/ws$/, '');
 }
 
 /** Check that the AD4M executor is reachable at the given HTTP base URL. */
