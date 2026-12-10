@@ -61,7 +61,9 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   command, an `on_fail` step. When the job fails, it cancels the other queued and
   running jobs of its workflow (`.circleci/scripts/fail-fast.sh`); jobs that wait on a
   cancelled job never start. The failed job is not cancelled, so its check stays
-  "failed" and names the cause; the others show "canceled". dev, staging, main, tags
+  "failed" and names the cause; the others show "canceled". A job that already has a
+  failed step (from the v1.1 job API) is not cancelled either, so two jobs that fail
+  at the same moment both keep their "failed" check. dev, staging, main, tags
   and the nightly run every job to its end (dev red issues, publishes, nightly
   numbers). The token is the project environment variable `CIRCLECI_API_TOKEN` (a
   CircleCI API token that can cancel jobs in the project), not a context, for the

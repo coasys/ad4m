@@ -12,6 +12,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 API="https://circle.example/api/v2"
+API_V1="https://circle.example/api/v1.1"
 WF=wf-1
 SLUG=circleci/org/proj
 
@@ -52,6 +53,10 @@ echo "{\"project_slug\":\"$SLUG\"}" > "$FIX/workflow.json"
 echo "{\"items\":[$(job 10 rust-tests running),$(job 11 integration-tests-js running),$(job 12 fmt success),$(job 13 build success),$(job 14 integration-tests-model queued),{\"name\":\"blocked-job\",\"status\":\"blocked\"}],\"next_page_token\":\"p2\"}" > "$FIX/jobs-1.json"
 echo "{\"items\":[$(job 15 integration-tests-identity not_running),$(job 16 clippy failed)],\"next_page_token\":null}" > "$FIX/jobs-2.json"
 echo '{"message":"Accepted."}' > "$FIX/ok.json"
+# v1.1 job details: a job whose test step failed (it now runs its own fail_fast step),
+# and one whose steps all passed so far.
+echo '{"steps":[{"name":"Checkout code","actions":[{"status":"success"}]},{"name":"tests","actions":[{"status":"failed","failed":true}]},{"name":"Fail fast","actions":[{"status":"running"}]}]}' > "$FIX/v1-failing.json"
+echo '{"steps":[{"name":"Checkout code","actions":[{"status":"success"}]},{"name":"tests","actions":[{"status":"running"}]}]}' > "$FIX/v1-running.json"
 
 routes() { printf '%s\n' "$@" > "$TMP/routes"; }
 
@@ -63,7 +68,7 @@ check() {
   : > "$TMP/curl.log"
   local out rc=0
   out="$(env -i PATH="$TMP/bin:$PATH" HOME="$TMP" FAKE_LOG="$TMP/curl.log" FAKE_DIR="$FIX" FAKE_ROUTES="$TMP/routes" \
-    FAIL_FAST_CIRCLE_API="$API" CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID="$WF" CIRCLE_BUILD_NUM=10 \
+    FAIL_FAST_CIRCLE_API="$API" FAIL_FAST_CIRCLE_API_V1="$API_V1" CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID="$WF" CIRCLE_BUILD_NUM=10 \
     CIRCLECI_API_TOKEN=cctok "$@" bash "$SCRIPT" 2>&1)" || rc=$?
   if [ "$rc" != 0 ] || ! grep -qE -- "$want_out" <<<"$out"; then
     echo "  FAIL: $name: exit $rc (want 0), output: $out"
@@ -113,6 +118,23 @@ not_logged "does not cancel itself" '/job/10/cancel'
 not_logged "does not cancel finished jobs" '/job/1[236]/cancel'
 not_logged "does not cancel a job without a number" '/job/null/cancel'
 has "names what it cancelled" '^cancelled integration-tests-js \(job 11\)$'
+
+# --- two jobs fail at the same moment: neither cancels the other.
+# Job 10 runs fail_fast while job 11 has failed too, and the other way round.
+routes "GET /workflow/$WF workflow.json" "GET /workflow/$WF/job jobs-1.json" \
+  "GET /workflow/$WF/job?page-token=p2 jobs-2.json" "GET /project/$SLUG/11 v1-failing.json" \
+  "GET /project/$SLUG/10 v1-failing.json" "GET /project/$SLUG/14 v1-running.json" "POST /cancel ok.json"
+check "job 10: a failing job 11 is kept" '^2 other job\(s\) cancelled$'
+has "names the kept job" '^kept integration-tests-js \(job 11\): it failed too$'
+logged "reads job 11's steps" "^GET $API_V1/project/$SLUG/11$"
+not_logged "does not cancel job 11" '/job/11/cancel'
+logged "still cancels the job whose steps pass" "^POST $API/project/$SLUG/job/14/cancel$"
+echo "{\"items\":[$(job 10 rust-tests running),$(job 11 integration-tests-js running),$(job 14 integration-tests-model running)],\"next_page_token\":null}" > "$FIX/jobs-both.json"
+routes "GET /workflow/$WF workflow.json" "GET /workflow/$WF/job jobs-both.json" \
+  "GET /project/$SLUG/10 v1-failing.json" "GET /project/$SLUG/14 v1-running.json" "POST /cancel ok.json"
+check "job 11: a failing job 10 is kept" '^1 other job\(s\) cancelled$' CIRCLE_BUILD_NUM=11
+not_logged "does not cancel job 10" '/job/10/cancel'
+not_logged "does not cancel itself (job 11)" '/job/11/cancel'
 
 # --- API failures: never fail the step.
 routes

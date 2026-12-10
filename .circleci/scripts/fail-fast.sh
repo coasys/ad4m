@@ -5,6 +5,10 @@
 # waits on a cancelled job never starts. The failing job itself keeps running to
 # its end, so its check stays "failed" and names the cause.
 #
+# Two jobs can fail at the same moment. A job that already has a failed step is
+# running its own fail_fast step, so it is not cancelled: each failure keeps its
+# "failed" check. The step states come from the v1.1 job API.
+#
 # dev, staging, main, tags and the nightly do nothing: there every job runs to
 # the end (dev red issues, the publish jobs, the nightly numbers).
 #
@@ -14,6 +18,7 @@
 #                         says so and cancels nothing.
 #   FAIL_FAST_NIGHTLY     "true" in the nightly (the pipeline parameter run-nightly-llm)
 #   FAIL_FAST_CIRCLE_API  default https://circleci.com/api/v2
+#   FAIL_FAST_CIRCLE_API_V1  default https://circleci.com/api/v1.1
 #
 # Never fails: when it cannot cancel, the other jobs run to their end as before.
 #
@@ -21,6 +26,7 @@
 set -uo pipefail
 
 api="${FAIL_FAST_CIRCLE_API:-https://circleci.com/api/v2}"
+api_v1="${FAIL_FAST_CIRCLE_API_V1:-https://circleci.com/api/v1.1}"
 branch="${CIRCLE_BRANCH:-}"
 workflow="${CIRCLE_WORKFLOW_ID:-}"
 self="${CIRCLE_BUILD_NUM:-}"
@@ -71,6 +77,12 @@ done
 cancelled=0
 while read -r number name; do
   [ -n "$number" ] || continue
+  # Unknown step states count as not failing: the job is cancelled.
+  if circle "$api_v1/project/$slug/$number" \
+    | jq -e '[.steps[]?.actions[]? | select(.failed == true or .status == "failed" or .status == "timedout")] | length > 0' >/dev/null 2>&1; then
+    echo "kept $name (job $number): it failed too"
+    continue
+  fi
   if circle -X POST "$api/project/$slug/job/$number/cancel" >/dev/null; then
     echo "cancelled $name (job $number)"
     cancelled=$((cancelled + 1))
