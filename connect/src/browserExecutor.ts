@@ -107,8 +107,7 @@ export function resolveSeedUrl(
  * `'cached'` when the cache answered), `verify` (the digest check), `worker` (the
  * Worker start) — then the Worker's `phase` walks wasm → files → storage → boot →
  * ready, then `perspective <name>` once per stored perspective while its links
- * restore (`index`/`total` the boot's "n of m", and `status` `'restoring'` the rows
- * written, `'verifying'` the proofs rechecked), then `languages` — one update per
+ * restore (`index`/`total` the boot's "n of m"; no counts inside one perspective), then `languages` — one update per
  * language install, `index`/`total` the seed's "n of m" plan — until `done`; a
  * neighbourhood's link language posts `sync <name>` on its first sync ('synced' when
  * it lands). `pending` the addresses still installing; `error` a failed step's reason.
@@ -369,7 +368,9 @@ export function writeIceServers(servers: unknown[]): void {
   const v = validateIceServers(servers);
   if (v.error !== null) throw new Error(v.error);
   servers = v.servers;
-  withStorage(undefined, () => localStorage.setItem(ICE_SERVERS_KEY, JSON.stringify(servers)));
+  // Not through `withStorage`: a failed write must reach the caller, or the page reports a
+  // save that never happened.
+  localStorage.setItem(ICE_SERVERS_KEY, JSON.stringify(servers));
 }
 
 /** Forget the "Calls" setting: the app's `config.iceServers` (or none) applies again. */

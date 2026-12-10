@@ -20,11 +20,14 @@
 //! call and each other up to `MAX_CONCURRENT_CALLS` — so a store fetch or an
 //! expression read does not wait behind the installs and calls ahead of it.
 //! A call that never returns blocks only its own language. Once the running
-//! ordered call has run for `LANGUAGE_CALL_DEADLINE` a queued caller gets an
-//! error and a new ordered call fails at once instead of being queued, a
-//! concurrent call that has not started by its deadline gets an error, and a
-//! request whose caller has gone is never started — the semantics of
-//! `languages::language_runtime_handle`.
+//! ordered call has run for `LANGUAGE_CALL_DEADLINE` its own caller gets the
+//! unanswered error (the promise still runs to its end — it cannot be
+//! interrupted — and keeps the language's place until it settles), a queued
+//! caller gets an error, a new ordered call fails at once instead of being
+//! queued, a concurrent call that has not started by its deadline gets an
+//! error, and a request whose caller has gone is never started — the
+//! semantics of `languages::language_runtime_handle`, but for a host whose
+//! calls are JS promises rather than isolate calls.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -56,7 +59,11 @@ pub mod language;
 /// queued gets an error, and a new call fails at once instead of being queued.
 /// The owner task never starts a call whose caller has gone, so a caller that
 /// got the error can retry without doing the work twice. The running call's
-/// own caller waits until it ends: the deadline is for hangs, not slow calls.
+/// own caller gets the unanswered error at the deadline too — native waits it
+/// out, but the web host is a JS promise that may never settle, and a caller
+/// waiting on one would see silence forever: the bound is on the caller's
+/// wait, never on the call, which runs to its end holding the language's
+/// place.
 pub(crate) const LANGUAGE_CALL_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Ids for `HostRequest::id`.
@@ -502,6 +509,7 @@ fn maybe_spawn_owner(address: &str) {
                         prev,
                         done,
                         running.clone(),
+                        deadline,
                         closed.clone(),
                         closed_wake.clone(),
                     );
@@ -516,7 +524,10 @@ fn maybe_spawn_owner(address: &str) {
 /// call, serves, and ends. A caller that gave up while its call waited for
 /// its place gets no serve at all, and a generation that closed while the
 /// request waited answers it with the unregistered error instead of serving
-/// it into the next registration.
+/// it into the next registration. The serve itself is bounded for the
+/// caller, not for the call: past the deadline the caller gets the
+/// unanswered error while the JS promise runs on — it cannot be
+/// interrupted, and it holds the language's send order until it settles.
 fn spawn_ordered_serve(
     call: js_sys::Function,
     language: String,
@@ -524,6 +535,7 @@ fn spawn_ordered_serve(
     prev: Option<oneshot::Receiver<()>>,
     done: oneshot::Sender<()>,
     running: RunningCall,
+    deadline: Duration,
     closed: Arc<AtomicBool>,
     closed_wake: Arc<Notify>,
 ) {
@@ -551,12 +563,26 @@ fn spawn_ordered_serve(
         if request.reply.is_canceled() {
             return;
         }
-        *running.lock().unwrap() = Some((request.id, TimerInstant::now()));
-        let answer = serve(&call, &language, &request).await;
+        let HostRequest {
+            id,
+            reply,
+            args,
+            export,
+            ..
+        } = request;
+        let mut reply = Some(reply);
+        let started = TimerInstant::now();
+        *running.lock().unwrap() = Some((id, started));
+        let answer = serve_bounded(
+            &call, &language, export, &args, &mut reply, started, deadline,
+        )
+        .await;
         *running.lock().unwrap() = None;
         // A caller that dropped its receiver still got one full serve: the
         // request completed exactly once either way.
-        let _ = request.reply.send(answer);
+        if let Some(reply) = reply {
+            let _ = reply.send(answer);
+        }
     });
 }
 
@@ -565,7 +591,8 @@ fn spawn_ordered_serve(
 /// the not-started error when the wait outlives the call's deadline (native's
 /// answer for a call the runtime did not start in time), else serves the call
 /// and gives the slot back. Running calls are never interrupted: a started
-/// one serves to the end, closed generation or not.
+/// one serves to the end, closed generation or not — its caller gets the
+/// unanswered error at the deadline meanwhile ([`serve_bounded`]).
 fn spawn_concurrent_serve(
     call: js_sys::Function,
     language: String,
@@ -619,10 +646,28 @@ fn spawn_concurrent_serve(
             concurrent.free.notify_one();
             return;
         }
-        let answer = serve(&call, &language, &request).await;
+        let HostRequest {
+            reply,
+            args,
+            export,
+            ..
+        } = request;
+        let mut reply = Some(reply);
+        let answer = serve_bounded(
+            &call,
+            &language,
+            export,
+            &args,
+            &mut reply,
+            TimerInstant::now(),
+            deadline,
+        )
+        .await;
         concurrent.in_flight.fetch_sub(1, Ordering::AcqRel);
         concurrent.free.notify_one();
-        let _ = request.reply.send(answer);
+        if let Some(reply) = reply {
+            let _ = reply.send(answer);
+        }
     });
 }
 
@@ -705,17 +750,19 @@ pub(crate) async fn call_answer(
     let queue = match sent {
         Some(Ok(queue)) => queue,
         Some(Err(error)) => return Err(error),
+        // Native's answer when no runtime serves the address
+        // (`execute_on_language_with_context` on a missing handle).
         None => {
-            return Err(LanguageError::RuntimeError {
+            return Err(LanguageError::NotFound {
                 address: language.to_string(),
-                message: format!("language not registered: {language}"),
             })
         }
     };
     let result = match kind {
         CallKind::Ordered => wait_for_call(language, &queue, id, answer).await,
         // A concurrent request's own task enforces the closed flag and the
-        // start deadline and always answers; the caller only waits on it.
+        // start and answer deadlines and always answers; the caller only
+        // waits on it.
         CallKind::Concurrent => answer
             .await
             .unwrap_or_else(|_| Err(dropped_reply(language))),
@@ -726,11 +773,13 @@ pub(crate) async fn call_answer(
     })
 }
 
-/// Waits for the call's answer, as native's `wait_for_call`: the caller of the
-/// running call waits until it ends, but a caller whose call is still queued
-/// gets the busy error once the running call has run for the deadline — and a
-/// caller whose language's generation closed (`unregister_language`) gets the
-/// unregistered error at once, not when the running call happens to end.
+/// Waits for the call's answer, as native's `wait_for_call` — except that the
+/// caller of the running call does not wait until it ends: the serve answers
+/// the unanswered error at the deadline ([`serve_bounded`]) while the promise
+/// runs on. A caller whose call is still queued gets the busy error once the
+/// running call has run for the deadline — and a caller whose language's
+/// generation closed (`unregister_language`) gets the unregistered error at
+/// once, not when the running call happens to end.
 async fn wait_for_call(
     language: &str,
     queue: &CallSide,
@@ -794,6 +843,14 @@ fn not_started_error(language: &str, deadline: Duration) -> String {
     format!("Language {language} did not start the call within the call deadline of {deadline:?}")
 }
 
+/// The answer the running call's own caller gets once the call has run for
+/// the deadline: the call itself still runs — a JS promise cannot be
+/// interrupted — so the error says it may still be running rather than that
+/// it stopped (a retry would queue behind it, not beside it).
+fn unanswered_error(language: &str, deadline: Duration) -> String {
+    format!("Language {language} did not answer its call within the call deadline of {deadline:?}; the call may still be running")
+}
+
 /// The answer channel is gone: the owner task ended with the request unserved.
 fn dropped_reply(language: &str) -> String {
     format!("the language host dropped the call to {language} without answering")
@@ -818,14 +875,15 @@ struct AnswerEnvelope {
 async fn serve(
     call: &js_sys::Function,
     language: &str,
-    request: &HostRequest,
+    export: &'static str,
+    args: &[JsonValue],
 ) -> Result<CallAnswer, String> {
-    let args = serde_json::to_string(&request.args).map_err(|e| e.to_string())?;
+    let args = serde_json::to_string(args).map_err(|e| e.to_string())?;
     let promise = call
         .call3(
             &JsValue::NULL,
             &JsValue::from_str(language),
-            &JsValue::from_str(request.export),
+            &JsValue::from_str(export),
             &JsValue::from_str(&args),
         )
         .map_err(describe_error)?;
@@ -843,6 +901,36 @@ async fn serve(
     } else {
         CallAnswer::Value(envelope.ok)
     })
+}
+
+/// Runs [`serve`], answering `reply` itself once the call has run for the
+/// deadline: `reply.take()` consumes the channel, so the serve task sends
+/// nothing after a deadline answer. The promise keeps running to its end —
+/// it cannot be interrupted. Native lets the caller wait out the call (the
+/// deadline is for hangs, not slow calls); here a promise that never
+/// settles would leave the caller — an RPC handler whose client sees only
+/// silence — pending forever, so the bound is on the caller's wait, never
+/// on the call: a language that will never answer still holds its send
+/// order (ordered) or its slot (concurrent) until its promise settles.
+async fn serve_bounded(
+    call: &js_sys::Function,
+    language: &str,
+    export: &'static str,
+    args: &[JsonValue],
+    reply: &mut Option<oneshot::Sender<Result<CallAnswer, String>>>,
+    started: TimerInstant,
+    deadline: Duration,
+) -> Result<CallAnswer, String> {
+    let mut pending = std::pin::pin!(serve(call, language, export, args));
+    tokio::select! {
+        answer = &mut pending => answer,
+        _ = sleep_until(started + deadline) => {
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(Err(unanswered_error(language, deadline)));
+            }
+            pending.await
+        }
+    }
 }
 
 fn describe_error(error: JsValue) -> String {

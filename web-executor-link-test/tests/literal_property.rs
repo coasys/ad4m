@@ -166,20 +166,22 @@ async fn expression_create_and_get_expression_refuse_every_language_but_literal(
         .expect("an expression");
     assert_eq!(envelope["data"], json!("hi"), "{envelope}");
 
+    // An unregistered language gets native's answer for a language that is
+    // not loaded (`execute_on_language_with_context`): NotFound.
     let refused_create = controller
         .expression_create("note-store", json!("x"), &ctx)
         .await
-        .expect_err("a runtime-backed language stays refused");
+        .expect_err("an unregistered language is not found");
     assert!(
-        refused_create.to_string().contains("not available"),
+        refused_create.to_string().contains("Language not found"),
         "{refused_create}"
     );
     let refused_get = controller
         .get_expression("note-store", "expr://1")
         .await
-        .expect_err("get_expression stays refused too");
+        .expect_err("get_expression is not found too");
     assert!(
-        refused_get.to_string().contains("not available"),
+        refused_get.to_string().contains("Language not found"),
         "{refused_get}"
     );
 }

@@ -1347,10 +1347,12 @@ describe('Run ADAM in this browser', () => {
       expect(text({ phase: 'boot' })).toBe('Booting the core…');
       expect(text({ phase: 'ready' })).toBe('The core is up.');
       expect(text({ phase: 'perspective My space', index: 2, total: 3 })).toBe('Restoring My space (2 of 3)…');
+      // No producer emits row/proof counts, so the UI promises none: a stray status
+      // changes nothing about the line.
       expect(text({ phase: 'perspective My space', status: 'restoring', index: 512, total: 20000 }))
-        .toBe(`Restoring My space — ${(512).toLocaleString()} of ${(20000).toLocaleString()} rows…`);
+        .toBe('Restoring My space (512 of 20000)…');
       expect(text({ phase: 'perspective My space', status: 'verifying', index: 40, total: 90 }))
-        .toBe(`Rechecking My space signatures — ${(40).toLocaleString()} of ${(90).toLocaleString()} proofs…`);
+        .not.toMatch(/rows|proofs|signatures/);
       expect(text({ phase: 'languages', status: 'installing', language: 'abc', index: 1, total: 4 }))
         .toBe('Installing a language abc (1 of 4)…');
       expect(text({ phase: 'sync My space' })).toBe('Syncing My space…');

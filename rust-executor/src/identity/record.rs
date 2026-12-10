@@ -20,12 +20,13 @@ use ad4m_ldk::identity::{PostedRequest, SignedHead};
 use serde::Serialize;
 
 use super::device::{body_bytes, device_key, store_request, WalletSigner, REQUEST_TTL_S};
-use super::service::{backend_error, cache_error, db, now, IdentityService};
+use super::service::IdentityService;
 use super::types::{
     convert, DeleteRequestParams, DeviceRequest, HolderFact, PostRequestParams, RecordKey,
     RecordParams, RecordPutParams, RecordStored, RequestPosted, RequestsParams, SealedRecord,
     SignHolderFactParams, SignedRequest, StoredRecord, UnwrapRecordKeyParams,
 };
+use super::{backend_error, cache_error, db, now};
 use crate::agent::AgentContext;
 use crate::api::ws_handler::WsRpcError;
 
@@ -128,7 +129,7 @@ impl IdentityService {
     /// [`Self::device_position`], or 409 `no-identity`.
     pub async fn bound_position(&self, agent: &AgentContext) -> Result<DevicePosition, WsRpcError> {
         self.device_position(agent).await?.ok_or_else(|| {
-            super::service::error(
+            super::error(
                 409,
                 "no-identity: this agent's device key speaks for no identity",
             )
@@ -246,10 +247,7 @@ impl IdentityService {
             .wallet_key_name()
             .map_err(|e| WsRpcError::internal(e.to_string()))?;
         if !wallet.is_unlocked() {
-            return Err(super::service::error(
-                503,
-                "unavailable: the wallet is locked",
-            ));
+            return Err(super::error(503, "unavailable: the wallet is locked"));
         }
         let key = wallet
             .unwrap_record_key(&name, &position.scid, &params.wrapped)

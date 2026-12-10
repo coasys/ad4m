@@ -67,17 +67,8 @@ no_handlers!(
     users_ws,
 );
 
-/// `identity.*` is outside ring 2: no method is registered, so the frame check that
-/// `rpc_session` runs before dispatch has nothing to refuse.
-pub mod identity_ws {
-    pub fn register_ws_handlers(_map: &mut super::ws_handler::HandlerMap) {}
-
-    /// Native: an `identity.publish` / `identity.cosignIncept` frame that names a member
-    /// twice. Those methods answer 404 here, so there is never a refusal.
-    pub(crate) fn duplicate_member_refusal(
-        _method: &str,
-        _frame: &str,
-    ) -> Option<super::ws_handler::WsRpcError> {
-        None
-    }
-}
+/// `identity.*` gets only `identity.status` — the device keys and the cached
+/// key-log state the link path knows; the rest answers 501. `rpc_session`
+/// still asks the module about duplicate-member frames.
+#[path = "identity_ws_wasm.rs"]
+pub mod identity_ws;

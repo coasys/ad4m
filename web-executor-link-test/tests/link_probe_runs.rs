@@ -24,7 +24,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
     // runtime_ws `runtime.linkLanguageTemplates`, sfu_ws `sfu.getConfig` (mesh
     // calls on the stored ICE servers), ai_ws the `ai.*` handlers of the
     // configured endpoints (the `ai.local*`/`ai.session*` names stay
-    // stubs). `unsupported_wasm` registers
+    // stubs), identity_ws `identity.status` alone. `unsupported_wasm` registers
     // every other SDK method as a 501 stub — including names inside these
     // namespaces (`language.publish`, `perspective.runAgent`), which is why
     // "outside the set" reads by namespace minus the stub table. Anything
@@ -41,6 +41,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
                 && !m.starts_with("ai.")
                 && **m != "runtime.linkLanguageTemplates"
                 && **m != "sfu.getConfig"
+                && **m != "identity.status"
                 && !unsupported.contains(m)
         })
         .collect();
@@ -74,6 +75,12 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
             "expression.getRaw"
         ]
     );
+    let identity: Vec<&str> = methods
+        .iter()
+        .filter(|m| m.starts_with("identity.") && !unsupported.contains(m))
+        .copied()
+        .collect();
+    assert_eq!(identity, ["identity.status"]);
     // The calls the in-memory boot (S9) answers first, and the S13 installs.
     for method in [
         "agent.generate",
@@ -90,7 +97,43 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
         "expression.get",
         "expression.getMany",
         "expression.create",
+        "identity.status",
     ] {
         assert!(methods.contains(&method), "{method} is not registered");
     }
+}
+
+/// Every SDK method is either served by the web handler map or answers 501:
+/// the list is `RpcMethods.ts`, generated from the native handler map, so a
+/// method the SDK gains cannot be forgotten in `UNSUPPORTED` (it would answer
+/// 404 "Unknown type"). No second hand-written list.
+#[wasm_bindgen_test]
+fn every_sdk_method_is_served_or_answers_501() {
+    let table = include_str!("../../core/src/generated/api/RpcMethods.ts");
+    let sdk: Vec<&str> = table
+        .lines()
+        .skip_while(|l| !l.starts_with("export interface RpcMethods"))
+        .skip(1)
+        .take_while(|l| !l.starts_with('}'))
+        .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next())
+        .collect();
+    assert!(sdk.len() > 100, "parsed only {} SDK methods", sdk.len());
+    let map = build_handler_map();
+    let served: Vec<&str> = map.guards().into_iter().map(|(name, _)| name).collect();
+    let unsupported = rust_executor::api::unsupported_wasm::UNSUPPORTED;
+    // `events.watch`/`events.unwatch` are inline in the socket reader, not in the map.
+    let missing: Vec<&&str> = sdk
+        .iter()
+        .filter(|m| !served.contains(m) && !m.starts_with("events."))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "SDK methods neither served nor in UNSUPPORTED (they answer 404): {missing:?}"
+    );
+    // The reverse: a stub for a name the SDK does not know would hide a 404.
+    let stale: Vec<&&str> = unsupported.iter().filter(|m| !sdk.contains(m)).collect();
+    assert!(
+        stale.is_empty(),
+        "UNSUPPORTED names unknown to the SDK: {stale:?}"
+    );
 }

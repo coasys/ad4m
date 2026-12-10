@@ -1499,7 +1499,7 @@ pub async fn recheck_key_grants(
 /// successful check is inside [`STORE_OUTAGE_GRACE`], the same bound the re-check uses.
 /// Returns how many active grants ended.
 pub async fn end_key_grants_revoked_in_cache(service: &IdentityService, grants: &Grants) -> usize {
-    let now = super::service::now();
+    let now = super::now();
     let mut checked: HashMap<(String, String), CachedVerdict> = HashMap::new();
     let mut to_end: Vec<Arc<LiveGrant>> = Vec::new();
     for grant in grants.key_bound() {
@@ -1598,7 +1598,7 @@ pub async fn run_key_session_watch(
             due = false;
             let (service, attempts) = (service.clone(), attempts.clone());
             rechecking = Some(tokio::spawn(async move {
-                recheck_key_grants(&service, super::service::now(), &attempts).await;
+                recheck_key_grants(&service, super::now(), &attempts).await;
             }));
         }
     }
@@ -1811,7 +1811,7 @@ mod tests {
     }
 
     fn now() -> u64 {
-        super::super::service::now()
+        super::super::now()
     }
 
     fn signed(statement: KeyStatement, key: &SigningKey) -> SignedKeyStatement {

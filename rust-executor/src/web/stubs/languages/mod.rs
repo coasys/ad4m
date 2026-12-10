@@ -234,7 +234,8 @@ impl LanguageController {
     /// `expressionGet` on a registered language. `literal` decodes its expression part and
     /// re-verifies the proof, as native `get_expression` does on every read: `proof.valid` /
     /// `proof.invalid` come from the check, never from what the URL carried. An unregistered
-    /// language stays unavailable.
+    /// language gets native's answer for a language that is not loaded: `NotFound`
+    /// ("Language not found"), not the runtime's unavailable.
     pub async fn get_expression(
         &self,
         lang_address: &str,
@@ -246,7 +247,9 @@ impl LanguageController {
             return Ok(Some(expression));
         }
         if !crate::language_host::is_registered(lang_address) {
-            return Err(unavailable(lang_address));
+            return Err(LanguageError::NotFound {
+                address: lang_address.to_string(),
+            });
         }
         crate::language_host::language::expression_get(lang_address, expression_address).await
     }
@@ -307,8 +310,9 @@ impl LanguageController {
     }
 
     /// `expressionCreate` on a registered language; `literal` signs and encodes without a
-    /// language runtime, the same shared path native takes. An unregistered language stays
-    /// unavailable.
+    /// language runtime, the same shared path native takes. An unregistered language gets
+    /// native's answer for a language that is not loaded: `NotFound` ("Language not found"),
+    /// not the runtime's unavailable.
     pub async fn expression_create(
         &self,
         lang_address: &str,
@@ -319,7 +323,9 @@ impl LanguageController {
             return literal::literal_create_signed_expression(content, agent_context);
         }
         if !crate::language_host::is_registered(lang_address) {
-            return Err(unavailable(lang_address));
+            return Err(LanguageError::NotFound {
+                address: lang_address.to_string(),
+            });
         }
         crate::language_host::language::expression_create(lang_address, content).await
     }

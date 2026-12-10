@@ -5,8 +5,10 @@
 //! function (`language_host::is_registered`) while its request is in flight.
 //! One queue per language: a call that never returns blocks only its own
 //! language, a queued caller gets the busy error once the running call passes
-//! the deadline, a new call fails at once, and a request whose caller gave up
-//! is never served. Concurrent calls (`CallKind::Concurrent`, the exports
+//! the deadline, the running call's own caller gets the unanswered error at
+//! the deadline (the promise runs on, holding the send order), a new call
+//! fails at once, and a request whose caller gave up is never served.
+//! Concurrent calls (`CallKind::Concurrent`, the exports
 //! native marks) run beside the ordered call — a held ordered call does not
 //! hold a read — up to `MAX_CONCURRENT_CALLS` in flight per language; a
 //! concurrent call that still holds no slot at its deadline gets the
@@ -59,6 +61,8 @@ const HANGS: &str = "QmWebHangingLanguage";
 const ANSWERS: &str = "QmWebAnsweringLanguage";
 /// A language on a short call deadline, for the deadline test.
 const TIMED: &str = "QmWebTimedLanguage";
+/// A language on a short call deadline whose running call never settles.
+const MUTE: &str = "QmWebMuteLanguage";
 
 thread_local! {
     /// The calls the fixture host has served, over all tests of this binary
@@ -253,12 +257,13 @@ async fn a_missing_capability_gets_the_absent_answer() {
             .expect("an empty language still answers"),
         None
     );
-    // And an address nobody registered stays unavailable.
+    // And an address nobody registered gets native's answer for a language
+    // that is not loaded (`execute_on_language_with_context`).
     let error = controller
         .get_expression("QmNoSuchLanguage", "fixture://x")
         .await
-        .expect_err("an unregistered language is not available");
-    assert!(error.to_string().contains("not available"), "{error}");
+        .expect_err("an unregistered language is not found");
+    assert!(error.to_string().contains("Language not found"), "{error}");
     assert_eq!(
         calls() - before,
         0,
@@ -432,9 +437,22 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
         .await
         .expect("the released call never ended")
         .expect("the running task did not panic");
-    let answer = host::call(TIMED, "expressionGet", vec![json!("timed://after")])
-        .await
-        .expect("the queue serves the next call");
+    // `running` clears when the released call's promise settles, a poll after
+    // the caller's end: a call admitted before the clear still meets the busy
+    // check, so the next call retries past it rather than asserting on it.
+    let answer = rt::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match host::call(TIMED, "expressionGet", vec![json!("timed://after")]).await {
+                Err(error) if error.to_string().contains("busy") => {
+                    rt::time::sleep(Duration::from_millis(5)).await
+                }
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the queue serves the next call")
+    .expect("the queue serves the next call");
     assert_eq!(answer["data"]["url"], "timed://after");
     let served = served();
     assert!(
@@ -447,6 +465,43 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
             "a call whose caller gave up was served: {served:?}"
         );
     }
+}
+
+/// `LANGUAGE_CALL_DEADLINE` also bounds the running call's own caller: a JS
+/// promise that never settles would leave the caller — an RPC handler whose
+/// client sees only silence — pending forever, so at the deadline the caller
+/// gets the unanswered error while the promise runs on. The call is not
+/// cancelled: it still holds the language's send order, so a call behind it
+/// waits on it and fails fast once the running call is past the deadline.
+#[wasm_bindgen_test]
+async fn a_running_call_errors_at_the_deadline_and_still_holds_the_order() {
+    boot_host();
+    host::register_language_with_deadline(
+        MUTE,
+        HashSet::from([Capability::ExpressionGet]),
+        Duration::from_millis(100),
+    );
+    // `hang` never settles: the caller's wait ends at the deadline anyway.
+    let error = rt::time::timeout(Duration::from_secs(5), host::call(MUTE, "hang", vec![]))
+        .await
+        .expect("the running caller never answered")
+        .expect_err("the running caller gets the deadline error");
+    let message = error.to_string();
+    assert!(
+        message.contains("did not answer its call within the call deadline of 100ms"),
+        "{message}"
+    );
+    // The hung promise still runs and still holds the send order: a call
+    // behind it never runs — it fails fast, the running call being past the
+    // deadline.
+    let error = host::call(MUTE, "expressionGet", vec![json!("mute://queued")])
+        .await
+        .expect_err("a call behind the still-running call fails fast");
+    assert!(error.to_string().contains("busy"), "{error}");
+    assert!(
+        !served().iter().any(|s| s.contains("mute://queued")),
+        "the queued call was served while the hung call still ran"
+    );
 }
 
 /// A language whose ordered call parks while concurrent reads run beside it.

@@ -53,7 +53,8 @@ pub const UNSUPPORTED: &[&str] = &[
     "hosting.setHotWallet",
     "hosting.wallet",
     "hosting.walletHistory",
-    // identity.* (no did:scid identity service, key log, inbox or custody)
+    // identity.* (`identity.status` is served — `identity_ws_wasm.rs`; the
+    // key-log writes, devices, inbox, custody and `src` resolution stay off)
     "identity.acceptJoin",
     "identity.cancelJoin",
     "identity.claimOffer",
@@ -67,6 +68,7 @@ pub const UNSUPPORTED: &[&str] = &[
     "identity.inboxPut",
     "identity.inboxSealed",
     "identity.joinStatus",
+    "identity.keyOwner",
     "identity.log",
     "identity.offers",
     "identity.openOffer",
@@ -79,8 +81,9 @@ pub const UNSUPPORTED: &[&str] = &[
     "identity.requests",
     "identity.resetLog",
     "identity.resolve",
-    "identity.status",
+    "identity.signHolderFact",
     "identity.unlinkSelf",
+    "identity.unwrapRecordKey",
     // language.* (install-by-address reads and templates run; publishing,
     // removal, meta/source reads and settings writes have no web path)
     "language.all",
@@ -174,6 +177,7 @@ pub const UNSUPPORTED: &[&str] = &[
     "user.multiUserEnabled",
     "user.renewSession",
     "user.requestVerification",
+    "user.revokeAllSessions",
     "user.sessionChallenge",
     "user.setMultiUserEnabled",
     "user.verifyEmail",

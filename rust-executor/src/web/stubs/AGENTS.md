@@ -10,7 +10,7 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 | `languages/` | `capability`, `error`, `literal`, `byte_array` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; `get_agent_language` answers the seed's `agentLanguage` pin; `expression_create` / `get_expression` answer for `literal`, see the rule exception; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
 | `ai_service/` | all of it (the real module compiles: the `ai.*` RPCs, the OpenAI-compatible providers over `fetch`, the utterance feed) — declared in `lib_wasm.rs`, not here | `ai_harness.rs`: the tool-calling loop (`interpretation`/`agent_session` never run, so only the `CreditGate` ring 2 names is here). `ai_local.rs`: `local/` (child processes, model files — a tab runs no model server); every `local::` item the shared files name answers as native does when nothing is installed. Both declared by `#[path]` inside `ai_service/mod.rs` |
 | `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
-| `identity_wasm.rs` | — | `identity` itself is real on wasm32 (see below); the stub covers only the service-level items ring 2 names: `service()` 503s (no identity service — rekey, inbox, custody, claims), `anchor_for`/`check`/`settings` the native absent answer, `fork`/`verified_profiles_of` the same |
+| `identity.rs` (`identity_wasm.rs`) | `types`, `verdict`, `device` (the key derivations compile: `device_key`, `multikey_of`, `enc_key_of`); `check_signed*` verify for real (see below); `status` serves `identity.status` over the link path's `STARTED` | `service()` always 503, no `did:scid` API beyond `status`, no anchor, no key map |
 | `runtime_service.rs` | `notification_access` | `RuntimeService` without a seed |
 | `holochain_service.rs`, `email_service.rs` | — | errors |
 | `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |
@@ -28,6 +28,13 @@ Rules:
   holds one.
   Exceptions — work the native path does in pure Rust, without the runtime being
   stubbed, so an "absent" answer would invent behaviour native never had:
+  - `identity::check_signed*` do real work (they verify the signature) and so
+    return verdicts, not an "absent" answer.
+  - `identity.status` answers for real (`identity/mod.rs::status` over the link
+    path's `STARTED`: the device keys from the wallet, the binding from
+    `identity_agents`, the key record, head, forks and store position from the
+    cache), so apps that read it (We's selfAcrossDevices) get the same shape as
+    native, not a refusal.
   - `LanguageController::expression_create` and `get_expression` for the literal
     language: `literal` is a URL codec, not a language runtime, and the signature
     is `crate::agent`'s (ring 2). The signed envelope is the stored value itself —
@@ -41,23 +48,21 @@ Rules:
     so a marker the URL carried never survives. Every other language address is
     refused.
 
-## `identity` on wasm32
+## Link verdicts on wasm32 (`identity.rs`)
 
-The identity module is not a stub: `resolver`, `cache` (`KelCache` on
-`SqliteChainStore`), `backend`, `head`, `verdict` and `types` compile for wasm32 and run
-the native code. `IdentityBackend` calls the agent language's `identityLog` /
-`identityKeyOwner` exports over the host channel (`crate::language_host::call_answer` —
-the agent language is the seed's `agentLanguage` pin), `prepare_link_signers` fills the
-key map before a write's links are judged, and `check_signed*` are the native functions.
-The store's trust comes from the seed's `identityStore` (`IdentitySettings::from_config`
-reads it on either target); heads verify against `identityStore.keys` as on native. What
-is cfg'd out is only what has no meaning in a tab: `src_fetch`/the DID-document `resolve`
-family (no reqwest DNS), `service`/`key_login`/`inbox`/`claim`/`rekey`/`custody` (no
-identity service behind `identity.*`), `unlink`/`resume_pending_unlinks`, the script-call
-machinery of `call_export` (the host serves flat exports by name, never scripts) and the
-in-flight `Envelope` writer. One wire difference the decode must preserve: the host's
-`{ok, undefined}` reply keeps `undefined` apart from `null` — `identityLog` answering
-`undefined` is `Refused` (an error), while `null` is "no log" (`NoLog`), exactly as
-`read_answer` judges it natively.
+Every signer's log is `SignerLog::Unknown` (the tab holds no key map):
+
+| Link | Verdict |
+|---|---|
+| bad, empty or non-hex signature; author not a `did:key` | `invalid:badSignature` (as native) |
+| good signature, no anchor, signed by one of this executor's agents in the write call (`check_signed_own`) | `valid`, `person: None` |
+| good signature, no anchor, any other signer or path (`check_signed`, `_entered`, `_import`, an `addLinkExpression` or import of a link signed elsewhere) | `cantCheck`, as native import judges a signer whose log it does not hold |
+| good signature, with anchor | `cantCheck`, permanently |
+
+**Merge condition for the language work:** revocation is not enforced in the tab. A link
+from another signer never counts (`cantCheck`), anchored links never count, and a link the
+tab's own agent signs counts with no revocation check. Before a neighbourhood syncs into a web
+executor, fetch signer logs from the identity store, so that peers' links can count.
+- A copied helper says which native function it copies; keep the two the same.
 
 Check: `bash scripts/web-executor/check.sh` (from the repo root).

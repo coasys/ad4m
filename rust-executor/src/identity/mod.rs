@@ -14,7 +14,9 @@ pub mod cache;
 pub mod claim;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod custody;
-#[cfg(not(target_arch = "wasm32"))]
+// `device` is pure key work over the wallet (the device `did:key`, its X25519
+// enc key, signing through `crate::agent`) — the web executor's `status` uses
+// the same derivations.
 pub mod device;
 #[cfg(target_arch = "wasm32")]
 #[path = "../web/stubs/identity_wasm.rs"]
@@ -45,9 +47,10 @@ pub mod unlink;
 pub mod verdict;
 
 // The wasm32 stand-ins for the modules the web executor does not run
-// (`web/stubs/identity_wasm.rs`, declared above beside `device`): the web keeps the link
-// path (resolver, cache, backend) — the `identity.*` API, the device inbox, custody,
-// rekey, key login and `src` resolution do not exist there.
+// (`web/stubs/identity_wasm.rs`, declared above): the web keeps the link path
+// (resolver, cache, backend), `device` (the device key derivations `status` needs)
+// and the `identity.status` read — the rest of the `identity.*` API, the device
+// inbox, custody, rekey, key login and `src` resolution do not exist there.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -55,15 +58,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::api::ws_handler::WsRpcError;
+use crate::db_backend::{db_backend, DbBackend};
 use crate::events::{Audience, Event, Topic};
 use crate::types::{Expression, LinkExpression};
-use backend::AgentLanguageBackend;
+use backend::{AgentLanguageBackend, IdentityBackend, IdentityError};
 use cache::{CacheError, KelCache};
 pub use resolver::verify_expression;
 use resolver::{CheckedLink, Resolver};
 #[cfg(not(target_arch = "wasm32"))]
 use service::IdentityService;
-use types::IdentityForkEvent;
+use types::{convert, ForkRecord, IdentityForkEvent, SignedHead};
 
 #[cfg(not(target_arch = "wasm32"))]
 static SERVICE: OnceLock<Arc<IdentityService>> = OnceLock::new();
@@ -102,12 +106,148 @@ pub(crate) fn now() -> u64 {
         .unwrap_or(0)
 }
 
+// ── Shared helpers ──
+//
+// The pieces every `identity.*` answer is built from, shared by `service.rs`
+// and the sibling files (and `status` on wasm32, which has no
+// `IdentityService`): the RPC error for a store or cache refusal, a database
+// read, the `identity_agents` binding, and the wire shape of a head or fork.
+
+pub(super) fn error(code: u16, message: impl Into<String>) -> WsRpcError {
+    WsRpcError {
+        data: None,
+        code,
+        message: message.into(),
+    }
+}
+
+/// The RPC answer for a refusal of the identity interface: the HTTP status the store gave,
+/// and a message that starts with the refusal's name.
+pub fn backend_error(e: IdentityError) -> WsRpcError {
+    match e {
+        IdentityError::Conflict(head) => error(
+            409,
+            format!(
+                "conflict: the store's head is seq {} ({})",
+                head.seq, head.hash
+            ),
+        ),
+        IdentityError::KeyTaken(key) => error(409, format!("key-taken: {key} sits in a log")),
+        IdentityError::Forbidden(reason) => error(
+            403,
+            format!(
+                "forbidden: {}",
+                serde_json::to_string(&reason).unwrap_or_default()
+            ),
+        ),
+        IdentityError::Invalid(reason) => error(400, format!("invalid: {reason}")),
+        IdentityError::RateLimited {
+            scope,
+            retry_after_s,
+        } => error(
+            429,
+            format!("rate-limited: {scope:?}, retry after {retry_after_s} s"),
+        ),
+        IdentityError::Unavailable(why) => error(503, format!("unavailable: {why}")),
+        IdentityError::NotServed(call) => error(
+            503,
+            format!("unavailable: the agent language does not serve {call}"),
+        ),
+        IdentityError::BadHeadSignature => error(
+            502,
+            "bad-head-signature: the store's head is not signed by a key of identity.storeKeys",
+        ),
+        IdentityError::Gone(state) => error(410, format!("gone: the offer is {state}")),
+        IdentityError::NotFound => WsRpcError::not_found("not-found"),
+    }
+}
+
+/// The RPC answer for a cache refusal.
+pub fn cache_error(e: CacheError) -> WsRpcError {
+    match e {
+        CacheError::Fork(fork) => error(
+            409,
+            format!(
+                "identity-fork: two logs at seq {} (ours {}, theirs {}); the cache keeps its history",
+                fork.seq, fork.ours, fork.theirs
+            ),
+        ),
+        e @ CacheError::Conflict(_) => error(409, format!("identity-conflict: {e}")),
+        e @ CacheError::Behind { .. } => error(503, format!("unavailable: {e}")),
+        CacheError::Fold(e) => error(
+            400,
+            format!("invalid: {}", ad4m_identity_core::error_code(&e)),
+        ),
+        CacheError::Gap { have, first } => error(
+            400,
+            format!("invalid: the events start at seq {first}, the log ends at {have:?}"),
+        ),
+        CacheError::NotFound => WsRpcError::not_found("not-found: no log of this identity"),
+        CacheError::BadHeadSignature => backend_error(IdentityError::BadHeadSignature),
+        CacheError::Unavailable(why) => error(503, format!("unavailable: {why}")),
+        CacheError::Storage(why) => WsRpcError::internal(format!("the key-log cache: {why}")),
+    }
+}
+
+/// Runs `f` on the executor's database, a database error as a 500.
+pub(super) fn db<T>(
+    f: impl FnOnce(&dyn DbBackend) -> crate::db::Ad4mDbResult<T>,
+) -> Result<T, WsRpcError> {
+    f(db_backend()).map_err(|e| WsRpcError::internal(e.to_string()))
+}
+
+/// The SCID `identity_agents` binds `agent_did` to (`None` also without an open database).
+/// Native-only callers: wasm32's `status` reads the binding through [`db`], as
+/// `IdentityService::status` does.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn bound_identity(agent_did: &str) -> Option<String> {
+    db_backend().agent_identity(agent_did).ok().flatten()
+}
+
+/// The wire record of the first fork in `forks`, if any.
+pub(super) fn first_fork(forks: &[ad4m_identity_core::ForkEvidence]) -> Option<ForkRecord> {
+    forks.first().map(|f| ForkRecord {
+        seq: f.seq,
+        ours: f.ours.clone(),
+        theirs: f.theirs.clone(),
+    })
+}
+
+/// The wire `SignedHead` of a head the cache holds.
+pub(super) fn mirror_head(head: &ad4m_ldk::identity::SignedHead) -> Result<SignedHead, WsRpcError> {
+    convert(head).map_err(|e| WsRpcError::internal(e.to_string()))
+}
+
+/// The log `scid` as of the store's head: refreshed through `backend` when it answers, the
+/// cache's own copy when the refresh failed but a cached log exists (an outage answers the
+/// cached one; a `NotFound` with nothing cached is the only quiet path).
+pub(super) async fn refreshed_or_cached(
+    cache: &KelCache,
+    backend: &dyn IdentityBackend,
+    scid: &str,
+) -> Result<Option<ad4m_identity_core::KelChain>, WsRpcError> {
+    match cache.refresh(backend, scid).await {
+        Ok(chain) => Ok(Some(chain)),
+        Err(e) => {
+            let cached = cache.chain(scid).await.map_err(cache_error)?;
+            if cached.is_none() && !matches!(e, CacheError::NotFound) {
+                return Err(cache_error(e));
+            }
+            log::info!("identity: refresh of {scid} failed ({e}); answering from the cache");
+            Ok(cached)
+        }
+    }
+}
+
 /// What [`init`] leaves running on wasm32, where the web executor keeps the link path but
-/// no `IdentityService`: the key-log cache and the resolver over it.
+/// no `IdentityService`: the key-log cache, the resolver over it, the backend it refreshes
+/// through and the configured store URL — the pieces `status` answers from.
 #[cfg(target_arch = "wasm32")]
 struct Started {
     cache: Arc<KelCache>,
     resolver: Arc<Resolver>,
+    backend: Arc<dyn IdentityBackend>,
+    store_url: Option<String>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -385,6 +525,8 @@ pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheErro
             .set(Started {
                 cache: cache.clone(),
                 resolver,
+                backend,
+                store_url: settings.store_url.clone(),
             })
             .is_err()
         {
@@ -876,8 +1018,9 @@ pub fn service() -> Result<Arc<IdentityService>, WsRpcError> {
 }
 
 /// The module, once [`init`] ran. The web executor keeps no `IdentityService` — its link
-/// path runs on `STARTED` — so the `identity.*` API is never served: the native "not
-/// started" answer, naming the web executor.
+/// path runs on `STARTED` — so only `identity.status` is served (over `STARTED`,
+/// [`status`]); callers reaching for the service itself get the native "not started"
+/// answer, naming the web executor.
 #[cfg(target_arch = "wasm32")]
 pub fn service() -> Result<Arc<service::IdentityService>, WsRpcError> {
     Err(WsRpcError {
@@ -885,6 +1028,58 @@ pub fn service() -> Result<Arc<service::IdentityService>, WsRpcError> {
         code: 503,
         message: crate::web::stubs::NotAvailable("the identity service").to_string(),
     })
+}
+
+/// `identity.status` on wasm32: the same answer `IdentityService::status` builds on
+/// native, over `STARTED` — the device key from the wallet, the binding from
+/// `identity_agents`, the log's key record, head, forks and store position from the
+/// cache. The refresh asks the agent language, so a web executor without one answers
+/// from the cache alone.
+#[cfg(target_arch = "wasm32")]
+pub async fn status(
+    agent: &crate::agent::AgentContext,
+) -> Result<types::IdentityStatus, WsRpcError> {
+    let started = STARTED.get().ok_or_else(|| WsRpcError {
+        data: None,
+        code: 503,
+        message: "unavailable: the identity module has not started".into(),
+    })?;
+    let (agent_did, key) = device::device_key(agent).map_err(WsRpcError::internal)?;
+    let enc = device::enc_key_of(&key).map_err(WsRpcError::internal)?;
+    let mut status = types::IdentityStatus {
+        did: None,
+        device_key: key.clone(),
+        device_enc: enc,
+        key_id: None,
+        revoked: None,
+        unlinked: None,
+        head: None,
+        fork: None,
+        store_behind: None,
+        store: started.store_url.as_ref().map(|url| types::StoreInfo {
+            url: url.clone(),
+            trusted: started.cache.trusts_a_store(),
+        }),
+    };
+    let Some(scid) = db(|db| db.agent_identity(&agent_did))? else {
+        return Ok(status);
+    };
+    status.did = Some(ad4m_identity_core::did_of(&scid));
+    if let Some(chain) =
+        refreshed_or_cached(&started.cache, started.backend.as_ref(), &scid).await?
+    {
+        let state = chain.state();
+        status.key_id = state.key_id_of(&key).cloned();
+        let record = status.key_id.as_ref().and_then(|id| state.keys.get(id));
+        status.revoked = record.and_then(|record| record.revoked);
+        status.unlinked = record.and_then(|record| record.unlinked);
+    }
+    if let Some(head) = started.cache.accepted_head(&scid).map_err(cache_error)? {
+        status.head = Some(mirror_head(&head)?);
+    }
+    status.fork = first_fork(&started.cache.forks(&scid).await.map_err(cache_error)?);
+    status.store_behind = started.cache.store_behind(&scid);
+    Ok(status)
 }
 
 /// `identity-fork`, to the sessions of the identity's local agents, when the cache finds two
