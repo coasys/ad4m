@@ -15,9 +15,12 @@
 //! ([`prepare_link_signers`], [`read_logs_of`]); `rekey::finish_moves_at_start` and
 //! [`resume_pending_unlinks`] have nothing to do.
 //!
-//! Limit (a merge condition for the language work): revocation is not enforced here. A link
-//! from another signer never counts (`cantCheck`), and a link this executor signs counts
-//! without a revocation check. See `web/stubs/AGENTS.md`.
+//! Limit (a merge condition for the language work): revocation is not enforced here, and
+//! `verdict::LinkVerdict::counts` counts every shown verdict on wasm32 — `cantCheck`
+//! included, `invalid` never — the interim policy documented in `web/stubs/AGENTS.md`,
+//! until native identity lands and `cantCheck` is transient again. An unanchored link still
+//! counts with no revocation check, as native judges it while the signer's log is not
+//! fetched.
 
 #[path = "../../identity/types.rs"]
 pub mod types;

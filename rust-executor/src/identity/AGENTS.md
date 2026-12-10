@@ -446,7 +446,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   key: its owner), only for a `valid` link, with `byBot` when the log marks the key as a bot's.
   The link store keeps both beside the verdict (`ad4m://ontology/person`,
   `ad4m://ontology/byBot`, `ad4m://ontology/linkVerdict`) for SPARQL; `proofValid` is `true`
-  exactly for `valid`. A found person stays for good; "no log" holds for 15 minutes.
+  exactly for `valid` — on wasm32 for every shown verdict, `invalid` never
+  (`LinkVerdict::counts`, the interim of `web/stubs/AGENTS.md`). A found person stays for good; "no log" holds for 15 minutes.
   In a flow's authority checks a bot never acts as its owner: a bot-signed link counts
   under the bot's own `did:key` only (`perspectives::flow_instance::atom::flow_person`), so
   `person` there is display, not authority. The engine reads proposal and role links as

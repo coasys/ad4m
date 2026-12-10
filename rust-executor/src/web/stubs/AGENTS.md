@@ -38,8 +38,8 @@ Rules:
     `literal::literal_create_signed_expression` and `literal_decode` with native
     rather than copying or refusing them. `get_expression` also re-verifies the
     decoded envelope on every read, as native `verify_expression_proof` does,
-    through `check_signed_own` — the stub's one check under which a signature
-    counts without a key map — and overwrites `proof.valid` / `proof.invalid`,
+    through the non-own `check_signed`, admitted only on a `Valid` verdict (never `counts()`),
+    and overwrites `proof.valid` / `proof.invalid`,
     so a marker the URL carried never survives. Every other language address is
     refused.
 
@@ -54,10 +54,29 @@ Every signer's log is `SignerLog::Unknown` (the tab holds no key map):
 | good signature, no anchor, any other signer or path (`check_signed`, `_entered`, `_import`, an `addLinkExpression` or import of a link signed elsewhere) | `cantCheck`, as native import judges a signer whose log it does not hold |
 | good signature, with anchor | `cantCheck`, permanently |
 
-**Merge condition for the language work:** revocation is not enforced in the tab. A link
-from another signer never counts (`cantCheck`), anchored links never count, and a link the
-tab's own agent signs counts with no revocation check. Before a neighbourhood syncs into a web
-executor, fetch signer logs from the identity store, so that peers' links can count.
+**What counts (`LinkVerdict::counts`, the one place the policy lives):** on wasm32 every
+shown verdict counts — `valid`, `cantCheck`, `flagged`; `invalid` never. Temporary until
+native identity lands on wasm32 and `cantCheck` is a transient verdict again: a tab can
+never fetch a key log, so `cantCheck` is the best verdict an anchored link gets there, and
+an app reading a model query or subscription still needs the link to hydrate its instances.
+The stored `proofValid` is `true` for a counted `cantCheck` link (a client-authored
+`proofValid "true"` SPARQL filter and `DecoratedLinkExpression::counts` agree); the stored
+`linkVerdict` and each row's `verdict` keep `cantCheck`, which is what a UI marks
+"unverified" — `perspective.get`, `queryLinks` and a model query's `links:` option all
+return it. Display reads (`get_links_shown`) already showed `cantCheck`; the policy changes
+only the counting cut. Native is unchanged: `counts()` is `valid` only.
+
+A link a previous web executor stored `cantCheck` heals on the next start: the store is
+rebuilt from the SQLite link rows on every boot (`link_rows::restore`), which keeps no
+verdict and judges every proof again — the periodic re-check that would revisit it natively
+runs inside the identity service, which never starts on wasm32.
+
+**Merge condition for the language work:** revocation is not enforced in the tab. An
+unanchored `did:key` link counts with no revocation check (as native judges it while the
+signer's log is not fetched), and an anchored link counts as `cantCheck` under the interim
+policy above — it is shown unverified, not verified. Before a neighbourhood syncs anchored
+(`did:scid`-signed) data into a web executor, fetch signer logs from the identity store, so
+that those links verify for real; then `counts()` returns to `valid` only.
 - A copied helper says which native function it copies; keep the two the same.
 
 Check: `bash scripts/web-executor/check.sh` (from the repo root).

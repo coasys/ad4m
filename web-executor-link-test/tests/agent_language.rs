@@ -6,6 +6,10 @@
 //! native start — merged over whatever `languageSettings` names.
 #![cfg(target_arch = "wasm32")]
 
+use std::collections::HashSet;
+
+use rust_executor::language_host as host;
+use rust_executor::languages::capability::Capability;
 use rust_executor::languages::error::LanguageError;
 use rust_executor::languages::LanguageController;
 use rust_executor::web::boot;
@@ -45,14 +49,18 @@ async fn the_agent_language_is_the_seed_pin() {
     )
     .expect("boot");
 
-    // A seeded executor resolves the pin and waits on that address's
-    // install record (#2120): with no language language in this seed the
-    // install fails, and the error names the pinned address.
-    match controller.get_agent_language().await {
-        Ok(language) => assert_eq!(language.address(), AGENT_LANGUAGE),
-        Err(LanguageError::LoadError { address, .. }) => assert_eq!(address, AGENT_LANGUAGE),
-        Err(other) => panic!("a seeded executor resolves its agent language pin: {other}"),
-    }
+    // `get_agent_language` waits on the pin's own install record; a finished
+    // install's end state is the registered language.
+    host::register_language(
+        AGENT_LANGUAGE,
+        HashSet::from([Capability::ExpressionGet, Capability::ExpressionCreate]),
+    );
+
+    let language = controller
+        .get_agent_language()
+        .await
+        .expect("a seeded executor answers its agent language");
+    assert_eq!(language.address(), AGENT_LANGUAGE);
 
     // The seed's `identityStore` wins over `languageSettings[address]`, as
     // `write_agent_language_settings` wins on native; other fields stay.

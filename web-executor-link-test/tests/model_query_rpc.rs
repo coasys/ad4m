@@ -4,9 +4,9 @@
 //! perspectives/model_query over the same SparqlStore). An instance this
 //! executor writes (`perspective.addLink`) counts and is found. One whose links
 //! arrive already signed (`perspective.addLinkExpression`, the path a
-//! neighbourhood sync takes) is `cantCheck`, as native holds a signer whose log
-//! it has not fetched, and the model read does not see it (#2128 review: the
-//! web executor cannot discover signer logs yet).
+//! neighbourhood sync takes) is `cantCheck` (the tab cannot fetch signer logs),
+//! and the model read sees it too under the interim counting policy
+//! (`LinkVerdict::counts`, #2132).
 #![cfg(target_arch = "wasm32")]
 
 use rust_executor::agent::{create_signed_expression_anchored, AgentContext};
@@ -102,7 +102,9 @@ async fn model_query_finds_registered_instances() {
         assert_eq!(links.as_array().map(Vec::len), Some(2), "{source}: {links}");
     }
 
-    // The model read sees the counted instance only.
+    // The model read sees both: the web executor counts every shown verdict (interim
+    // policy, `LinkVerdict::counts`), so the synced instance (m2, a peer's signed link the
+    // tab cannot check) hydrates too; its stored verdict keeps it marked "unverified".
     let found = call(
         "perspective.modelQuery",
         json!({ "uuid": uuid, "class_name": "we://TextBlock", "query_json": "{\"deepQuery\":true}" }),
@@ -111,9 +113,9 @@ async fn model_query_finds_registered_instances() {
     let found: Value =
         serde_json::from_str(found.as_str().expect("modelQuery answers a string")).expect("parses");
     let instances = found["instances"].as_array().cloned().unwrap_or_default();
-    assert_eq!(instances.len(), 1, "{found}");
+    assert_eq!(instances.len(), 2, "{found}");
     assert!(
-        found.to_string().contains("ad4m://obj/m1") && !found.to_string().contains("ad4m://obj/m2"),
-        "only the executor's own instance counts: {found}"
+        found.to_string().contains("ad4m://obj/m1") && found.to_string().contains("ad4m://obj/m2"),
+        "the own and the synced instance both count: {found}"
     );
 }

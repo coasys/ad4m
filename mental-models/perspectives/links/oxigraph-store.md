@@ -16,7 +16,7 @@ Each perspective has one **Oxigraph store** (`SparqlStore`): an RDF store on Roc
 <link:HASH> ad4m://ontology/proofKey       "…" .
 <link:HASH> ad4m://ontology/proofSignature "…" .
 <link:HASH> ad4m://ontology/proofAnchor    "3" .   # only when the proof names an anchor
-<link:HASH> ad4m://ontology/proofValid     "true" .  # "true" only when the verdict is valid
+<link:HASH> ad4m://ontology/proofValid     "true" .  # "true" only when the verdict counts (valid on native; shown on wasm32)
 <link:HASH> ad4m://ontology/linkVerdict    "valid" .
 <link:HASH> ad4m://ontology/person         "did:scid:…" .   # only when the link has a person
 <link:HASH> ad4m://ontology/status         "Shared" .

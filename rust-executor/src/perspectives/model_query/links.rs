@@ -20,9 +20,11 @@
 //! predicate IRI. The result gains one key, [`LINKS_KEY`], mapping each
 //! requested entry — spelled as requested — to every link on that predicate,
 //! shaped as a [`DecoratedLinkExpression`](crate::types::DecoratedLinkExpression)
-//! (author, timestamp, data, proof with the stored signature verdict, status) so a
-//! consumer can deserialize it directly, gate on the verdict, or verify the
-//! signature itself.
+//! (author, timestamp, data, proof with the stored signature verdict, the
+//! stored `verdict`, status) so a consumer can deserialize it directly, gate
+//! on the verdict, or verify the signature itself. On the web executor, where a
+//! counted link's `verdict` can be `cantCheck`, that field is what a UI marks
+//! "unverified" — `proof.valid` alone says only "counted".
 //!
 //! For a collection that is per-item provenance (#1046 §6, #1115):
 //! `links: ["members"]` gives each member its own author, timestamp and
@@ -230,7 +232,7 @@ pub(super) async fn attach_links(
         // Required patterns before the first OPTIONAL: oxigraph does not reorder joins inside
         // an OPTIONAL chain that a required pattern follows, so they run as cartesian products.
         let sparql = format!(
-            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?byBot ?rowStatus WHERE {{
+            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?linkVerdict ?person ?byBot ?rowStatus WHERE {{
     {source_constraint}
 {predicate_filter}    ?source ?predicate ?target .
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
@@ -240,6 +242,7 @@ pub(super) async fn attach_links(
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofSignature> ?proofSig . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofValid> ?proofValid . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/linkVerdict> ?linkVerdict . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/person> ?person . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/byBot> ?byBot . }}
@@ -339,6 +342,15 @@ pub(super) fn decorated_link(row: &Value) -> Value {
             row["byBot"] = json!(true);
         }
     }
+    // The stored verdict, decoded the way `sparql_store` decodes it (a row without a
+    // `linkVerdict` annotation reads `proofValid`): `verdict.kind != "valid"` is what a UI
+    // marks "unverified" — the web executor counts `cantCheck` links, so they hydrate the
+    // instance and must be told apart here.
+    row["verdict"] = serde_json::to_value(crate::perspectives::sparql_store::decode_verdict(
+        &s("linkVerdict"),
+        &s("proofValid"),
+    ))
+    .expect("a LinkVerdict always serializes");
     row
 }
 

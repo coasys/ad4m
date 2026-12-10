@@ -334,7 +334,9 @@ pub struct DecoratedLinkExpression {
     pub status: Option<LinkStatus>,
     /// The link's verdict, as this executor judged it. Logic reads count only `valid`;
     /// display reads show `cantCheck` and `flagged` with it, and show `invalid` only with
-    /// `includeUnverified: true`.
+    /// `includeUnverified: true`. The web executor's interim policy counts `cantCheck` too
+    /// ([`crate::identity::verdict::LinkVerdict::counts`]), so on wasm32 this field is what
+    /// tells a counted link from a verified one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verdict: Option<crate::identity::verdict::LinkVerdict>,
@@ -352,12 +354,14 @@ pub struct DecoratedLinkExpression {
 }
 
 impl DecoratedLinkExpression {
-    /// Whether this link counts: its stored verdict is `valid`
+    /// Whether this link counts: its stored verdict counts — on native `valid`
     /// (`proof.valid == Some(true)` — the same `proofValid` a model query
-    /// requires on the reifier). `invalid`, `cantCheck` and `flagged` do not
-    /// count. This is the one cut every logic read of stored links makes —
-    /// schema discovery, property metadata, action lookup — so no reader
-    /// invents a second notion of "counts".
+    /// requires on the reifier); on wasm32, where the interim policy writes
+    /// `proofValid` for every shown verdict ([`LinkVerdict::counts`](crate::identity::verdict::LinkVerdict::counts)),
+    /// `cantCheck` and `flagged` count too and `verdict` is the field that
+    /// marks them. `invalid` never counts. This is the one cut every logic
+    /// read of stored links makes — schema discovery, property metadata,
+    /// action lookup — so no reader invents a second notion of "counts".
     pub fn counts(&self) -> bool {
         self.proof.valid == Some(true)
     }

@@ -44,6 +44,13 @@ pub fn verify<T: Serialize>(expr: &Expression<T>) -> Result<bool, AnyError> {
 /// with one. Reads no log. A timestamp that is not a date never holds, anchored or not: date
 /// filters and ordering read it as one.
 pub fn signature_holds<T: Serialize>(expr: &Expression<T>) -> bool {
+    let started = crate::rt::time::Instant::now();
+    let holds = signature_holds_(expr);
+    verify_meter::add(started.elapsed().as_nanos() as u64);
+    holds
+}
+
+fn signature_holds_<T: Serialize>(expr: &Expression<T>) -> bool {
     let Ok(sig_bytes) = hex::decode(&expr.proof.signature) else {
         return false;
     };
@@ -68,6 +75,32 @@ pub fn signature_holds<T: Serialize>(expr: &Expression<T>) -> bool {
                 &sig_bytes,
             )
         }
+    }
+}
+
+/// The signature checks [`signature_holds`] ran, counted for the web executor's boot log:
+/// the link-rows rebuild ([`crate::perspectives::link_rows::restore`]) reads it to say how
+/// many proofs its rebuild verified. Nothing on native reads it — an in-memory store does
+/// not rebuild at boot — and a check is still recorded (the meter costs one `Instant` read).
+pub(crate) mod verify_meter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TOTAL: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    /// One signature check of `nanos`.
+    pub fn add(nanos: u64) {
+        TOTAL.with(|t| {
+            let (count, total) = t.get();
+            t.set((count + 1, total.saturating_add(nanos)));
+        });
+    }
+
+    /// The checks since the last `take`, `(count, nanos)`, reset to none.
+    #[cfg(target_arch = "wasm32")]
+    pub fn take() -> (u64, u64) {
+        TOTAL.with(|t| t.replace((0, 0)))
     }
 }
 

@@ -9,10 +9,12 @@ wasm32-unknown-unknown`, which also gives the Wasm size.
   export that reaches less proves less.
 - `tests/`: wasm-bindgen tests of the executor as a whole crate, under Node (`check.sh`
   runs them): SQLite and Oxigraph open in memory, the handler map serves only `agent.*` and
-  `perspective.*`, Prolog reads answer empty matches, removing a perspective pool
-  succeeds, `rt::fs` keeps files in memory, `rt::JoinSet` reaps and aborts its tasks, the
-  timers (`rt::time`) keep firing after many cancelled sleeps, and links get the verdict their
-  signature earns (`verdict.rs`, through `boot` and `dispatch`). The executor's own `--lib` tests do
+  `perspective.*`, Prolog reads answer empty matches, removing a perspective pool succeeds, `rt::fs` keeps files in memory, `rt::JoinSet` reaps and aborts its tasks, the
+  timers (`rt::time`) keep firing after many cancelled sleeps, links get the verdict their
+  signature earns (`verdict.rs`, through `boot` and `dispatch`), and a `cantCheck` link
+  counts and stays marked under the web executor's interim policy (`cant_check_counts.rs`:
+  modelQuery, a `proofValid "true"` SPARQL filter, a `links` row's `verdict`,
+  `perspective.subscribe`). The executor's own `--lib` tests do
   not build for wasm32 (its ring-2 test modules use native-only helpers), so tests that need
   the real crate on wasm32 go here.
 - Node under the test runner gets `NODE_ARGS` from `.cargo/config.toml`, which keeps V8's
