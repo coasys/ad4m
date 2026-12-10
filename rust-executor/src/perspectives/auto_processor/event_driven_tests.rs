@@ -1289,3 +1289,79 @@ async fn a_late_older_turn_is_merged_where_a_fresh_read_puts_it() {
         "the first FIFO batch is the fresh read's"
     );
 }
+
+/// #2199 review: on the web executor (no interpretation engine) the real
+/// tick backs off before any transcript read, so repeated ticks, write-driven
+/// or idle-fallback, log the "not available" warning exactly once, and no
+/// per-processor read error.
+#[tokio::test]
+async fn without_an_interpretation_engine_repeated_ticks_warn_once() {
+    use super::watcher::test_hooks::{PassHooks, HOOKS};
+    use super::watcher::TickOutcome;
+    use std::sync::atomic::Ordering;
+
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "first",
+        "ns://body",
+    )
+    .await;
+    write_processor(&mut p, &config("web-a", 50, None), Some(false), &ctx)
+        .await
+        .expect("write_processor a");
+    write_processor(&mut p, &config("web-b", 50, None), Some(false), &ctx)
+        .await
+        .expect("write_processor b");
+
+    let hooks = PassHooks {
+        unsupported: true,
+        ..Default::default()
+    };
+    let warnings = hooks.unsupported_warnings.clone();
+    let reads = hooks.transcript_reads.clone();
+    let checks = hooks.model_checks.clone();
+    let mut watcher = WatcherState::new();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    HOOKS
+        .scope(hooks, async {
+            for i in 0..8 {
+                if i == 4 {
+                    // A write in between: the next tick re-reads configs.
+                    seed_message(
+                        &mut p,
+                        &ctx,
+                        "msg://2",
+                        "did:key:bob",
+                        "second",
+                        "ns://body",
+                    )
+                    .await;
+                }
+                let outcome = p
+                    .run_auto_processor_tick(&mut watcher, now_ms + i * 60_000, &ctx)
+                    .await;
+                assert_eq!(outcome, TickOutcome::NoModel, "tick {i}");
+            }
+        })
+        .await;
+    assert_eq!(
+        warnings.load(Ordering::Relaxed),
+        1,
+        "eight ticks over two processors warn exactly once"
+    );
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        0,
+        "the guard sits before every transcript read"
+    );
+    assert_eq!(
+        checks.load(Ordering::Relaxed),
+        0,
+        "and before the model check"
+    );
+    assert!(pending_texts(&watcher, "web-a").is_empty());
+}
