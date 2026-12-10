@@ -69,6 +69,8 @@ export interface ExecutorConfig {
   extraArgs?: string[];
   /** When set, the executor's stdout + stderr are written to this file. */
   logPath?: string;
+  /** Environment variables that override the defaults (e.g. `AD4M_SFU_PROCESS`). */
+  env?: Record<string, string>;
 }
 
 export interface ExecutorInstance {
@@ -189,9 +191,15 @@ export async function startExecutor(
   binaryPath: string,
   config: ExecutorConfig
 ): Promise<ChildProcess> {
-  // Initialize if needed
   await initExecutor(binaryPath, config.dataPath);
+  return runExecutor(binaryPath, config);
+}
 
+/**
+ * Starts the executor on the data in `config.dataPath` without init, so a
+ * restart keeps its agent, users and memberships. The log is appended to.
+ */
+export function runExecutor(binaryPath: string, config: ExecutorConfig): ChildProcess {
   console.log(`[executor] Starting on port ${config.port}, data: ${config.dataPath}`);
 
   const proc = spawn(binaryPath, [
@@ -206,11 +214,11 @@ export async function startExecutor(
   ], {
     stdio: ["pipe", "pipe", "pipe"],
     // Ends with this process, however it ends (see spawnExecutor in utils/utils.ts).
-    env: { ...process.env, RUST_LOG: "info", AD4M_EXIT_WITH_PARENT: "true", ...sfuProcessEnv() },
+    env: { ...process.env, RUST_LOG: "info", AD4M_EXIT_WITH_PARENT: "true", ...sfuProcessEnv(), ...config.env },
   });
 
   if (config.logPath) {
-    const fd = openSync(config.logPath, "w");
+    const fd = openSync(config.logPath, "a");
     proc.stdout?.on("data", (d) => writeSync(fd, d));
     proc.stderr?.on("data", (d) => writeSync(fd, d));
     proc.on("close", () => {

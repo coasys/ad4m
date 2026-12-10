@@ -1,12 +1,14 @@
 //! The service side of the contract: [`SfuService::handle`] answers each
-//! [`SfuRequest`] with the method of the service that does the work.
+//! [`SfuRequest`] with the method of the service that does the work. The
+//! requests come through [`super::hub::SfuHub`], which checks the join and
+//! resume statements and which connection owns each session first.
 
 use std::sync::Arc;
 
 use super::contract::{
     SfuAnswerOffer, SfuError, SfuIceCandidate, SfuJoinGate, SfuPipeInfo, SfuQualityPreference,
-    SfuReply, SfuRequest, SfuResult, SfuRoomRef, SfuSendData, SfuSessionPreference, SfuSessionRef,
-    SfuStartRoom,
+    SfuReply, SfuRequest, SfuResult, SfuResume, SfuRoomRef, SfuSendData, SfuSessionPreference,
+    SfuSessionRef, SfuStartRoom,
 };
 use super::service::SfuService;
 
@@ -87,10 +89,14 @@ impl SfuService {
                 .await
                 .map(SfuReply::Done)
                 .map_err(SfuError::from),
-            SfuRequest::Resume(SfuSessionRef {
-                room,
-                agent_did,
-                participant_id,
+            SfuRequest::Resume(SfuResume {
+                session:
+                    SfuSessionRef {
+                        room,
+                        agent_did,
+                        participant_id,
+                    },
+                ..
             }) => self
                 .call_resume(
                     &room.neighbourhood_url,

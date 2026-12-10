@@ -764,7 +764,13 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         init_prolog_service().await;
     }
 
-    {
+    if let Some(url) = &config.sfu_service_url {
+        info!("Using the SFU service at {url}; no SFU service runs here");
+        crate::sfu::SfuClient::start_remote(
+            url,
+            config.sfu_ice_servers.clone().unwrap_or_default(),
+        );
+    } else {
         info!("Initializing SFU service...");
         let (bind_addr, public_ip) = crate::sfu::server::sfu_media_addrs(
             config.sfu_bind_addr.as_deref(),
@@ -782,6 +788,20 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             cascade_listen: config.sfu_cascade_listen.clone(),
             cascade_peers: config.sfu_cascade_peers.clone().unwrap_or_default(),
         };
+        // Other executors reach the service with the executor's TLS
+        // certificate, as they reach its API.
+        let listen = match (&config.sfu_service_public_url, &config.sfu_service_listen) {
+            (Some(public_url), Some(address)) => Some(crate::sfu::SfuListenConfig {
+                address: address.clone(),
+                public_url: public_url.clone(),
+                tls: config.tls.as_ref().map(|tls| crate::sfu::SfuListenTls {
+                    cert_file_path: tls.cert_file_path.clone(),
+                    key_file_path: tls.key_file_path.clone(),
+                }),
+            }),
+            _ => None,
+        };
+        let listens = listen.is_some();
         let sfu_config = crate::sfu::SfuServiceConfig {
             server: crate::sfu::server::SfuServerConfig {
                 bind_addr,
@@ -791,6 +811,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 cascade_peer_dids: gossip.peer_dids(),
             },
             gossip,
+            listen,
         };
         let ice_servers = config.sfu_ice_servers.clone().unwrap_or_default();
         let started = if config.sfu_process.unwrap_or(false) {
@@ -800,9 +821,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         };
         match started {
             Ok(_) => {}
-            // A fixed port is what the router forwards: running without it
-            // would leave calls broken with nothing to say why.
-            Err(e) if fixed_port.is_some() => {
+            // A fixed port is what the router forwards, and other executors
+            // use a listener they were told of: running without either would
+            // leave calls broken with nothing to say why.
+            Err(e) if fixed_port.is_some() || listens => {
                 error!("{}", e);
                 panic!("{}", e);
             }

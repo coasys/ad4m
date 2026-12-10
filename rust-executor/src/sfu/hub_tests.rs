@@ -1,0 +1,349 @@
+//! Tests of [`super::SfuHub`]: routing by connection, the owner check, the
+//! statements, the resume window and the limits of a network connection.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+
+use super::{SfuHub, LOCAL_CONN, RESUME_WINDOW};
+use crate::agent::signatures::TestSigner;
+use crate::sfu::client::tests::{
+    channel_sink, next_roster, room, session_of, signed_join, signed_resume,
+};
+use crate::sfu::contract::{SfuError, SfuEvent, SfuJoinGate, SfuReply, SfuRequest, SfuSessionRef};
+use crate::sfu::statement::tests::proof_for;
+use crate::sfu::statement::SfuAction;
+
+const AUDIENCE: &str = "wss://sfu.hub-tests.example";
+
+fn open() -> SfuJoinGate {
+    Arc::new(|| true)
+}
+
+fn agent() -> Arc<TestSigner> {
+    Arc::new(TestSigner::generate())
+}
+
+/// A hub with a resume window of `window`, and the receiver of its local
+/// connection's events.
+async fn hub(window: Duration) -> (Arc<SfuHub>, mpsc::UnboundedReceiver<SfuEvent>) {
+    let (sink, local) = channel_sink();
+    (SfuHub::for_tests(sink, AUDIENCE, window).await, local)
+}
+
+/// A network connection to `hub`, and the receiver of its events.
+fn connect(hub: &SfuHub) -> (u64, mpsc::UnboundedReceiver<SfuEvent>) {
+    let (sink, events) = channel_sink();
+    (hub.connect(sink), events)
+}
+
+/// `agent` joins `room_name` on `conn` with session key `key`.
+async fn join(
+    hub: &SfuHub,
+    conn: u64,
+    agent: &Arc<TestSigner>,
+    room_name: &str,
+    key: &str,
+) -> String {
+    let request = signed_join(agent, &room(room_name), key, AUDIENCE);
+    session_of(hub.handle(conn, request, open()).await.unwrap())
+}
+
+fn session(agent: &Arc<TestSigner>, room_name: &str, pid: &str) -> SfuSessionRef {
+    SfuSessionRef {
+        room: room(room_name),
+        agent_did: agent.did.clone(),
+        participant_id: pid.into(),
+    }
+}
+
+/// Every event on `events` so far.
+fn drain(events: &mut mpsc::UnboundedReceiver<SfuEvent>) -> Vec<SfuEvent> {
+    let mut all = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        all.push(event);
+    }
+    all
+}
+
+fn roster_recipients(events: &[SfuEvent]) -> Vec<Vec<String>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SfuEvent::Roster { recipients, .. } => Some(recipients.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each connection gets the events of its own agents only, narrowed to
+/// them, before the reply of the join that made them.
+#[tokio::test]
+async fn each_connection_gets_the_events_of_its_own_sessions() {
+    let (hub, mut local) = hub(RESUME_WINDOW).await;
+    let (one, mut on_one) = connect(&hub);
+    let (two, mut on_two) = connect(&hub);
+    let (alice, bob) = (agent(), agent());
+
+    let a = join(&hub, one, &alice, "routing", "a-1").await;
+    assert_eq!(
+        roster_recipients(&drain(&mut on_one)),
+        vec![vec![alice.did.clone()]]
+    );
+
+    let b = join(&hub, two, &bob, "routing", "b-1").await;
+    // Bob's join makes one roster for both; each connection gets it for
+    // its own agent only.
+    assert_eq!(
+        roster_recipients(&drain(&mut on_one)),
+        vec![vec![alice.did.clone()]]
+    );
+    assert_eq!(
+        roster_recipients(&drain(&mut on_two)),
+        vec![vec![bob.did.clone()]]
+    );
+    assert!(
+        drain(&mut local).is_empty(),
+        "the local connection has no session"
+    );
+
+    assert_eq!(hub.owned_by(one), vec![a.clone()]);
+    assert_eq!(hub.owned_by(two), vec![b.clone()]);
+
+    // Alice leaves: each connection gets the roster for its own agent, alice
+    // for her departure.
+    hub.handle(
+        one,
+        SfuRequest::Leave(session(&alice, "routing", &a)),
+        open(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        roster_recipients(&drain(&mut on_two)),
+        vec![vec![bob.did.clone()]]
+    );
+    assert_eq!(
+        roster_recipients(&drain(&mut on_one)),
+        vec![vec![alice.did.clone()]]
+    );
+    assert!(
+        hub.owned_by(one).is_empty(),
+        "the roster ends alice's session"
+    );
+}
+
+/// A connection may not act on a session another connection owns, even
+/// with the right agent.
+#[tokio::test]
+async fn a_request_about_another_connections_session_is_refused() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, _on_two) = connect(&hub);
+    let alice = agent();
+    let a = join(&hub, one, &alice, "owner", "a-1").await;
+
+    for request in [
+        SfuRequest::Leave(session(&alice, "owner", &a)),
+        SfuRequest::RestartIce(session(&alice, "owner", &a)),
+    ] {
+        let refused = hub.handle(two, request, open()).await.unwrap_err();
+        assert!(matches!(refused, SfuError::Forbidden(_)), "{refused:?}");
+    }
+    let refused = hub
+        .handle(
+            LOCAL_CONN,
+            SfuRequest::Leave(session(&alice, "owner", &a)),
+            open(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, SfuError::Forbidden(_)), "{refused:?}");
+    assert_eq!(hub.owned_by(one), vec![a.clone()]);
+
+    // The owner may.
+    let left = hub
+        .handle(one, SfuRequest::Leave(session(&alice, "owner", &a)), open())
+        .await
+        .unwrap();
+    assert!(matches!(left, SfuReply::Done(true)), "{left:?}");
+}
+
+/// A join holds only with a statement its agent signed for this service.
+#[tokio::test]
+async fn a_join_needs_its_agents_statement() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let (alice, mallory) = (agent(), agent());
+
+    let mut forged = signed_join(&alice, &room("statement"), "a-1", AUDIENCE);
+    if let SfuRequest::Join(join) = &mut forged {
+        join.proof = proof_for(&mallory, SfuAction::Join, &join.room, "a-1", AUDIENCE);
+    }
+    let refused = hub.handle(one, forged, open()).await.unwrap_err();
+    assert!(matches!(refused, SfuError::Unauthorized(_)), "{refused:?}");
+
+    let elsewhere = signed_join(&alice, &room("statement"), "a-1", "wss://other.example");
+    let refused = hub.handle(one, elsewhere, open()).await.unwrap_err();
+    assert!(matches!(refused, SfuError::Unauthorized(_)), "{refused:?}");
+    assert!(hub.owned_by(one).is_empty());
+
+    let a = join(&hub, one, &alice, "statement", "a-1").await;
+    assert_eq!(hub.owned_by(one), vec![a]);
+}
+
+/// A resume with the agent's statement moves the session to the new
+/// connection with the events held for it while its connection was lost.
+#[tokio::test]
+async fn a_resume_takes_the_session_over_with_its_held_events() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, mut on_one) = connect(&hub);
+    let (two, mut on_two) = connect(&hub);
+    let (alice, bob, mallory) = (agent(), agent(), agent());
+    let a = join(&hub, one, &alice, "resume", "a-1").await;
+    drain(&mut on_one);
+
+    hub.disconnect(one);
+    let b = join(&hub, two, &bob, "resume", "b-1").await;
+    drain(&mut on_two);
+    assert!(
+        drain(&mut on_one).is_empty(),
+        "a lost connection gets nothing"
+    );
+
+    // Another agent's statement moves nothing.
+    let (three, mut on_three) = connect(&hub);
+    let mut stolen = signed_resume(&mallory, &room("resume"), &a, AUDIENCE);
+    if let SfuRequest::Resume(resume) = &mut stolen {
+        resume.session.agent_did = alice.did.clone();
+    }
+    let refused = hub.handle(three, stolen, open()).await.unwrap_err();
+    assert!(matches!(refused, SfuError::Unauthorized(_)), "{refused:?}");
+    let refused = hub
+        .handle(
+            three,
+            signed_resume(&mallory, &room("resume"), &a, AUDIENCE),
+            open(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, SfuError::Forbidden(_)), "{refused:?}");
+    assert_eq!(hub.owned_by(one), vec![a.clone()]);
+
+    let reply = hub
+        .handle(
+            three,
+            signed_resume(&alice, &room("resume"), &a, AUDIENCE),
+            open(),
+        )
+        .await
+        .unwrap();
+    let SfuReply::Resume(resumed) = reply else {
+        panic!("a resume is answered with a resume, not {reply:?}");
+    };
+    assert!(resumed.listed);
+    assert_eq!(hub.owned_by(three), vec![a.clone()]);
+    assert!(hub.owned_by(one).is_empty());
+
+    // First the roster held from bob's join, then the resume's own.
+    let mut both = vec![a.clone(), b.clone()];
+    both.sort();
+    assert_eq!(next_roster(&mut on_three, &alice.did).await, both);
+    assert_eq!(next_roster(&mut on_three, &alice.did).await, both);
+
+    // The new owner acts on the session; the lost one would not.
+    let left = hub
+        .handle(
+            three,
+            SfuRequest::Leave(session(&alice, "resume", &a)),
+            open(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(left, SfuReply::Done(true)), "{left:?}");
+}
+
+/// When the window ends with no resume, the hub ends the sessions of the
+/// lost connection, and the others see them go.
+#[tokio::test]
+async fn a_lost_connection_ends_its_sessions_when_the_window_ends() {
+    let (hub, _local) = hub(Duration::from_millis(200)).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, mut on_two) = connect(&hub);
+    let (alice, bob) = (agent(), agent());
+    let a = join(&hub, one, &alice, "window", "a-1").await;
+    let b = join(&hub, two, &bob, "window", "b-1").await;
+    drain(&mut on_two);
+
+    hub.disconnect(one);
+    // The roster without alice is the signal that the window ended.
+    assert_eq!(next_roster(&mut on_two, &bob.did).await, vec![b.clone()]);
+    assert!(hub.owned_by(one).is_empty());
+
+    let (three, _on_three) = connect(&hub);
+    let reply = hub
+        .handle(
+            three,
+            signed_resume(&alice, &room("window"), &a, AUDIENCE),
+            open(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&reply, SfuReply::Resume(r) if !r.listed),
+        "{reply:?}"
+    );
+}
+
+/// A network connection may not stop rooms or read the diagnostics, and
+/// may send only so many joins at once; the local connection may.
+#[tokio::test]
+async fn a_network_connection_has_limits() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    // A room for the local connection to stop.
+    hub.handle(
+        LOCAL_CONN,
+        SfuRequest::StartRoom(crate::sfu::contract::SfuStartRoom {
+            room: room("limits"),
+            capacity: 8,
+        }),
+        open(),
+    )
+    .await
+    .unwrap();
+
+    for request in [
+        SfuRequest::ListRooms,
+        SfuRequest::CascadeStatus,
+        SfuRequest::QualityPreferences,
+        SfuRequest::StopRoom(room("limits")),
+    ] {
+        let refused = hub.handle(one, request.clone(), open()).await.unwrap_err();
+        assert!(
+            matches!(refused, SfuError::Forbidden(_)),
+            "{request:?}: {refused:?}"
+        );
+        let local = hub.handle(LOCAL_CONN, request.clone(), open()).await;
+        assert!(local.is_ok(), "{request:?}: {local:?}");
+    }
+
+    // Joins signed for another service cost a token each, and are refused
+    // for the statement until the burst is spent.
+    let alice = agent();
+    let join = || signed_join(&alice, &room("limits"), "a-1", "wss://other.example");
+    for _ in 0..20 {
+        let refused = hub.handle(one, join(), open()).await.unwrap_err();
+        assert!(matches!(refused, SfuError::Unauthorized(_)), "{refused:?}");
+    }
+    let limited = hub.handle(one, join(), open()).await.unwrap_err();
+    assert!(
+        matches!(&limited, SfuError::Failed(why) if why.contains("Too many joins")),
+        "{limited:?}"
+    );
+    for _ in 0..25 {
+        let refused = hub.handle(LOCAL_CONN, join(), open()).await.unwrap_err();
+        assert!(matches!(refused, SfuError::Unauthorized(_)), "{refused:?}");
+    }
+}

@@ -16,6 +16,7 @@ export { f9CascadeNodeCrashCleanup } from "./f9-cascade-node-crash-cleanup.js";
 // Session components and executor pairs
 export { t20MeshManagerLossy } from "./t20-mesh-manager-lossy.js";
 export { t21ColocatedCall } from "./t21-colocated-call.js";
+export { t22SharedService } from "./t22-shared-service.js";
 
 // WebRTC network baselines
 export { w1mMeshMultiMachine } from "./w1m-mesh-multimachine.js";

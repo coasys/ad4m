@@ -13,19 +13,21 @@
 //!
 //! Every request names the agent it acts for. The service checks that a
 //! session belongs to that agent; it does not check membership of the
-//! neighbourhood. The executor checks membership before it sends a request.
+//! neighbourhood. A join or a resume carries a statement the agent signed
+//! ([`super::statement`]), so the service needs to trust no executor. The executor checks membership before it sends a request.
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::statement::SfuProof;
 use super::types::{
     CallSessionInfo, SfuAnswerResult, SfuCallRenegotiationOffer, SfuDataMessage, SfuMigrateEvent,
     SfuResumeResult, SfuRoomInfo, SfuRoomRoster, SfuSessionReplaced,
 };
 
 /// A call room: a neighbourhood and a room name in it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SfuRoomRef {
     pub neighbourhood_url: String,
@@ -76,6 +78,21 @@ pub struct SfuJoin {
     /// The most sessions the room holds when this join opens it. The
     /// executor gets it from the neighbourhood's call policy.
     pub capacity: usize,
+    /// The agent's signed statement for this join ([`super::statement`]),
+    /// with the session key as its session.
+    pub proof: SfuProof,
+}
+
+/// Send the pending offer and the roster of a session again, and take the
+/// session over to the connection that sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SfuResume {
+    #[serde(flatten)]
+    pub session: SfuSessionRef,
+    /// The agent's signed statement for this resume ([`super::statement`]),
+    /// with the participant id as its session.
+    pub proof: SfuProof,
 }
 
 /// The client's answer to a renegotiation offer of the service.
@@ -143,8 +160,9 @@ pub enum SfuRequest {
     /// Restart ICE on the session; the offer comes as a renegotiation event.
     /// Reply: [`SfuReply::Done`].
     RestartIce(SfuSessionRef),
-    /// Send the pending offer and the roster again. Reply: [`SfuReply::Resume`].
-    Resume(SfuSessionRef),
+    /// Send the pending offer and the roster again, and move the session to
+    /// the connection that sends it. Reply: [`SfuReply::Resume`].
+    Resume(SfuResume),
     /// Reply: [`SfuReply::Done`].
     SetQualityPreference(SfuQualityPreference),
     /// Reply: [`SfuReply::Done`].
@@ -227,10 +245,11 @@ pub enum SfuError {
     /// A later join from the same device replaced the session of this join's
     /// key: the session must stop, not rebuild.
     Replaced(String),
-    /// The caller's token stopped holding before the join reached the room.
-    /// Nothing changed.
+    /// The caller's token stopped holding before the join completed, or the
+    /// join's statement does not hold.
     Unauthorized(String),
-    /// The session belongs to another agent.
+    /// The session belongs to another agent or another connection, or the
+    /// connection may not send the request.
     Forbidden(String),
     /// The media loop did not answer in time.
     Timeout(String),
@@ -332,10 +351,10 @@ impl SfuEvent {
 pub type SfuEventSink = Arc<dyn Fn(SfuEvent) + Send + Sync>;
 
 /// Tells whether the caller of a join is still authorised. It is not part of
-/// the wire contract. The in-process service asks it under the room lock,
-/// before the join changes the room. The process transport
-/// ([`super::process`]) asks it before it sends the join and again when the
-/// reply comes, and leaves the new session when it no longer holds.
+/// the wire contract. [`super::client::SfuClient`] asks it before it sends
+/// the join and again when the reply comes, and leaves the new session when
+/// it no longer holds, over every transport. The in-process service also
+/// asks it under the room lock, before the join changes the room.
 pub type SfuJoinGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[cfg(test)]
@@ -370,6 +389,13 @@ mod tests {
         }
     }
 
+    fn proof() -> SfuProof {
+        SfuProof {
+            expires_at_ms: 60_000,
+            signature: "ab".into(),
+        }
+    }
+
     #[test]
     fn every_request_round_trips() {
         let requests = vec![
@@ -387,6 +413,7 @@ mod tests {
                 sdp_offer: "{\"type\":\"offer\",\"sdp\":\"v=0\"}".into(),
                 accept_redirect: true,
                 capacity: 16,
+                proof: proof(),
             }),
             SfuRequest::Leave(session()),
             SfuRequest::AnswerServerOffer(SfuAnswerOffer {
@@ -399,7 +426,10 @@ mod tests {
                 candidate: "candidate:1 1 udp 1 10.0.0.1 9 typ host".into(),
             }),
             SfuRequest::RestartIce(session()),
-            SfuRequest::Resume(session()),
+            SfuRequest::Resume(SfuResume {
+                session: session(),
+                proof: proof(),
+            }),
             SfuRequest::SetQualityPreference(SfuQualityPreference {
                 session: session(),
                 preference: "low".into(),

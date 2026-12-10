@@ -231,6 +231,11 @@ impl TestSigner {
         }
     }
 
+    /// The Ed25519 signature of `bytes`, as the wallet's `sign` gives it.
+    pub fn sign_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        self.keypair.sign(bytes)
+    }
+
     /// Sign `data` now, producing the same `Expression` shape the wallet path
     /// produces.
     pub fn sign<T: Serialize>(&self, data: T) -> Expression<T> {

@@ -20,11 +20,14 @@
 //!   RPC handlers in `api::sfu_ws`) owns RPC authorization, the call policy,
 //!   ICE credentials and the publishing of events to clients.
 //!
-//! The executor sends each [`contract::SfuRequest`] through [`SfuClient`],
-//! and the service sends each [`contract::SfuEvent`] to the sink the client
-//! started it with. The service runs in the executor's process, or with
-//! `--sfu-process` in a child process of its own ([`process`]), with the
-//! same contract over the child's stdin and stdout.
+//! The executor sends each [`contract::SfuRequest`] through [`SfuClient`].
+//! The service takes each request through its [`hub`], which checks it and
+//! sends each [`contract::SfuEvent`] to the connections it is for. The
+//! service runs in the executor's process, with `--sfu-process` in a child
+//! process of its own ([`process`]), or on another executor that listens
+//! for executors ([`listener`], [`remote`]). The contract is the same on
+//! each. A join or a resume carries a statement its agent signed
+//! ([`statement`]).
 
 pub mod cascade;
 pub mod client;
@@ -32,22 +35,27 @@ pub mod config_store;
 pub mod contract;
 pub mod gossip;
 pub mod hosts;
+pub mod hub;
 pub mod ice_servers;
+pub mod listener;
 pub(crate) mod pipe_bus;
 pub mod process;
 pub mod reachability;
 pub mod relay;
+pub mod remote;
 pub mod room;
 pub mod server;
+pub mod statement;
 pub mod types;
 
 mod service;
 mod service_requests;
 mod simulcast;
 
-pub use client::{get_sfu_client, SfuClient, SfuTransport};
+pub use client::{get_sfu_client, SfuCaller, SfuClient, SfuTransport};
 pub use config_store::MAX_MESH_PARTICIPANTS;
 pub use contract::{SfuError, SfuEvent, SfuReply, SfuRequest};
+pub use listener::{SfuListenConfig, SfuListenTls};
 // `SignalGossip` is not constructed yet: see `gossip::signal`.
 pub use gossip::{
     signal::{SignalGossip, SignalSender},

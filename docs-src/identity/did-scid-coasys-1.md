@@ -654,7 +654,7 @@ Ed25519 (the value is an object without a `domain` member). The registry is
 `coasys:kel`, `coasys:link`, `coasys:agent-record`, `coasys:store-request`, `coasys:head`,
 `coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:inbox`, `coasys:inbox-read`,
 `coasys:private-record`, `coasys:holder-fact`, `coasys:recovery-key`, `coasys:record-receipt`,
-`coasys:session`, `coasys:account`, `coasys:room-key`. These labels enter a hash or a key
+`coasys:session`, `coasys:account`, `coasys:room-key`, `coasys:sfu-join:v1`. These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
 `coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:wrap:1`, `coasys:auth:1`,
 `coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`

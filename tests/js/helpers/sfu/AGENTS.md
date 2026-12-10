@@ -8,18 +8,30 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | `test-sfu-turn`: calls through a real TURN relay with executor-minted credentials (under a minute after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-turn` does both); Docker | no CI job: run it by hand when `sfu_ice_servers`, credential minting or the SDK's ICE server handling changes |
 | `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
-| `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
+| `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21, T22), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
 - **The SFU's two modes.** With `SFU_PROCESS=1`, every executor a suite
   starts runs its SFU service in a child process (`AD4M_SFU_PROCESS=true`,
   `sfuProcessEnv` in `../../utils/utils.ts`, which `spawnExecutor`,
   `executor.ts` and `cascade.ts` add to the executor's environment). Unset,
-  the SFU runs in the executor's process. Run every suite above in both modes
-  when a change touches the SFU or its process link
-  (`rust-executor/src/sfu/process.rs`). `sfu-capacity` fails when the mode it
+  the SFU runs in the executor's process. T22's second executor is the
+  exception: it uses the first one's SFU service (`sfu_service_url`) and
+  runs none, so it always gets `AD4M_SFU_PROCESS=false`. Run every suite
+  above in both modes when a change touches the SFU, its process link
+  (`rust-executor/src/sfu/process.rs`) or its link to other executors
+  (`hub.rs`, `listener.rs`, `remote.rs`, `statement.rs`). `sfu-capacity` fails when the mode it
   asked for is not the one that runs, and in process mode it adds the child's
   CPU to the executor's and also reports it alone
   (`sfu_capacity.sfu_process_cpu_percent`, a series with `sfu: "process"`).
+
+- **T22 shared SFU service.** Executor 1 listens for executors
+  (`--sfu-service-public-url`, `--sfu-service-listen`); executor 2 uses its
+  service (`--sfu-service-url`). A user on each joins one room through their
+  own executor; T22 waits for each user's roster event to list both sessions
+  and for each peer to hear the other's tone. Then executor 2 restarts on its
+  data (`runExecutor`, no init) and its user asks `sfu.callResume`, which must
+  answer `listed: true` with both sessions, and media must keep arriving.
+  Logs: `node1.log`, `node2.log` in the run directory.
 
 - **T21 executor logs.** T21 starts its own two executors. Each one's stdout
   and stderr go to `executor-node1.log` and `executor-node2.log` in the

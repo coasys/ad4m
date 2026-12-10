@@ -38,12 +38,13 @@ use ts_rs::TS;
 use crate::agent::capabilities::{NEIGHBOURHOOD_READ_CAPABILITY, NEIGHBOURHOOD_UPDATE_CAPABILITY};
 use crate::sfu::config_store;
 use crate::sfu::contract::{
-    SfuAnswerOffer, SfuIceCandidate, SfuJoin, SfuQualityPreference, SfuRoomRef, SfuSendData,
-    SfuSessionRef, SfuStartRoom,
+    SfuAnswerOffer, SfuIceCandidate, SfuJoin, SfuQualityPreference, SfuResume, SfuRoomRef,
+    SfuSendData, SfuSessionRef, SfuStartRoom,
 };
+use crate::sfu::statement::{agent_signer, now_ms, SfuAction, SfuStatement};
 use crate::sfu::{
-    get_sfu_client, CallSessionInfo, SfuAnswerResult, SfuClient, SfuConfig, SfuError, SfuReply,
-    SfuRequest, SfuResumeResult, SfuRoomInfo,
+    get_sfu_client, CallSessionInfo, SfuAnswerResult, SfuCaller, SfuClient, SfuConfig, SfuError,
+    SfuReply, SfuRequest, SfuResumeResult, SfuRoomInfo,
 };
 use crate::types::RequestContext;
 
@@ -138,6 +139,17 @@ fn session_ref(
 fn parse<P: DeserializeOwned>(params: Value) -> Result<P, WsRpcError> {
     serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))
+}
+
+/// The caller of a join or a resume: the gate asks the session whether its
+/// token still holds (a revocation stops the join, a client that stops
+/// waiting does not), and the signer signs as the agent the caller acts as.
+fn sfu_caller(ctx: &RequestContext) -> SfuCaller {
+    let session = ctx.session.clone();
+    SfuCaller {
+        authorised: Arc::new(move || session.check().is_ok()),
+        signer: agent_signer(ctx.acts_as()),
+    }
 }
 
 /// The DID the caller acts as, from its session: a user's own DID; the main agent's for the
@@ -255,21 +267,31 @@ async fn call_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
     let client = client()?;
     let capacity = config_store::room_capacity(&p.neighbourhood_url).await;
     // The join outlives this future (cancel safe), so it asks the session
-    // itself, before it changes the room, whether the token still holds: a
-    // revocation stops it, a client that stops waiting does not.
-    let caller = ctx.session.clone();
+    // itself whether the token still holds.
+    let caller = sfu_caller(&ctx);
+    let room = room_ref(p.neighbourhood_url, p.room_name);
+    let proof = SfuStatement::new(
+        SfuAction::Join,
+        &room,
+        &agent_did,
+        &p.session_key,
+        client.audience(),
+    )
+    .sign(&caller.signer, now_ms())
+    .map_err(map_sfu_err)?;
     let reply = client
         .request(
             SfuRequest::Join(SfuJoin {
-                room: room_ref(p.neighbourhood_url, p.room_name),
+                room,
                 agent_did,
                 device_id: p.device_id,
                 session_key: p.session_key,
                 sdp_offer: p.sdp_offer,
                 accept_redirect: p.accept_redirect.unwrap_or(false),
                 capacity,
+                proof,
             }),
-            Arc::new(move || caller.check().is_ok()),
+            &caller,
         )
         .await
         .map_err(map_sfu_err)?;
@@ -426,14 +448,28 @@ async fn call_restart_ice(params: Value, ctx: Arc<RequestContext>) -> Result<Val
 async fn call_resume(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: SfuResumeParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
+    let client = client()?;
+    let caller = sfu_caller(&ctx);
+    let session = session_ref(
+        p.neighbourhood_url,
+        p.room_name,
+        agent_did,
+        p.participant_id,
+    );
+    let proof = SfuStatement::new(
+        SfuAction::Resume,
+        &session.room,
+        &session.agent_did,
+        &session.participant_id,
+        client.audience(),
+    )
+    .sign(&caller.signer, now_ms())
+    .map_err(map_sfu_err)?;
     reply_value(
-        send(SfuRequest::Resume(session_ref(
-            p.neighbourhood_url,
-            p.room_name,
-            agent_did,
-            p.participant_id,
-        )))
-        .await?,
+        client
+            .request(SfuRequest::Resume(SfuResume { session, proof }), &caller)
+            .await
+            .map_err(map_sfu_err)?,
     )
 }
 
@@ -1089,45 +1125,74 @@ mod tests {
         );
     }
 
-    /// Resuming another agent's session is 403. A missing room, and an
-    /// answer for a session that is not in the room, are ordinary replies.
+    /// The handler signs the resume statement as the agent the caller acts
+    /// as: its own session resumes, another agent's session is 403. A
+    /// missing room, and an answer for a session that is not in the room,
+    /// are ordinary replies.
     #[tokio::test]
     async fn call_resume_for_another_agents_session_is_403() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
         let client = SfuClient::install_for_rpc_tests().await;
         let url = "neighbourhood://rpc-resume-403";
-        let mut caller = str0m::Rtc::builder().build(std::time::Instant::now());
-        let mut change = caller.sdp_api();
-        change.add_media(
-            str0m::media::MediaKind::Audio,
-            str0m::media::Direction::SendRecv,
-            None,
-            None,
-            None,
-        );
-        let offer = serde_json::to_string(&change.apply().unwrap().0).unwrap();
-        let reply = client
-            .send(SfuRequest::Join(SfuJoin {
-                room: room_ref(url.into(), "r".into()),
-                agent_did: "did:alice".into(),
+        let room = room_ref(url.into(), "r".into());
+        let alice = Arc::new(crate::agent::signatures::TestSigner::generate());
+        let join = |agent: &str, key: &str, signer: &crate::sfu::statement::SfuSigner| {
+            SfuRequest::Join(SfuJoin {
+                room: room.clone(),
+                agent_did: agent.into(),
                 device_id: "laptop".into(),
-                session_key: "key-rpc-403".into(),
-                sdp_offer: offer,
+                session_key: key.into(),
+                sdp_offer: crate::sfu::client::tests::offer(),
                 accept_redirect: false,
                 capacity: crate::sfu::MAX_ROOM_CAPACITY,
-            }))
+                proof: SfuStatement::new(SfuAction::Join, &room, agent, key, client.audience())
+                    .sign(signer, now_ms())
+                    .unwrap(),
+            })
+        };
+        let SfuReply::Session(session) = client
+            .send(join(
+                &alice.did,
+                "key-rpc-403",
+                &crate::sfu::statement::tests::signer_of(&alice),
+            ))
             .await
-            .unwrap();
-        let SfuReply::Session(session) = reply else {
-            panic!("a join is answered with a session, not {reply:?}");
+            .unwrap()
+        else {
+            panic!("a join is answered with a session");
         };
 
         let map = build_handler_map();
-        // The operator passes the neighbourhood check. The DID is pinned so
-        // the refusal is the session's owner, not a missing main-agent DID.
+        // The operator acts as the main agent, and passes the neighbourhood
+        // check.
         let bob = Arc::new(RequestContext::for_session(
-            crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-                .with_did("did:bob"),
+            crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator),
         ));
+        let bob_did = caller_did(&bob).unwrap();
+        let SfuReply::Session(own) = client
+            .request(
+                join(&bob_did, "key-rpc-own", &sfu_caller(&bob).signer),
+                &sfu_caller(&bob),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("a join is answered with a session");
+        };
+        let resumed = map
+            .dispatch(
+                "sfu.callResume",
+                json!({
+                    "neighbourhoodUrl": url,
+                    "roomName": "r",
+                    "participantId": own.participant_id,
+                }),
+                bob.clone(),
+            )
+            .await
+            .expect("the caller's own session resumes");
+        assert_eq!(resumed["listed"], json!(true), "{resumed}");
         let err = map
             .dispatch(
                 "sfu.callResume",

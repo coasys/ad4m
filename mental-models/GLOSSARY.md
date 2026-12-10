@@ -260,6 +260,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **SFU room** (`SfuRoom`): One call on the executor's SFU, keyed by neighbourhood URL and room name. The bare word "room" is ambiguous: write "SFU room" or "link-server room". Example: "`sfu.callJoin` puts the caller in the SFU room." [SFU](agents/executor/services/sfu.md)
 
+**SFU statement** (`SfuStatement`, signing domain `coasys:sfu-join:v1`): The statement an agent's key signs so that an executor can join or resume the agent's session on an SFU service. It names the service, the SFU room, the session and an expiry. Example: "The shared SFU service checks the SFU statement against the agent's `did:key`." [SFU](agents/executor/services/sfu.md)
+
 **Signal** (`PerspectiveInstance::send_signal`, `neighbourhood.sendSignal`): A signed payload that the link language sends to one agent of a neighbourhood and does not store. A Holochain signal is a different thing ([Holochain service](agents/executor/services/holochain.md)). Example: "Alice sends Bob a signal with an offer for the call." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
 
 **Social DNA (SDNA)** (`register_shapes`, `shape_links`): The subject class and flow definitions that a perspective stores as shared links. Example: "`register_shapes` stores a subject class in the perspective." [Social DNA](perspectives/social-dna/README.md)

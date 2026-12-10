@@ -56,6 +56,9 @@ ignored, and the error names the key by its path, e.g.
 | `sfu_stun_server` | string (`host:port`) | no probe | `--sfu-stun-server` / `AD4M_SFU_STUN_SERVER` |
 | `sfu_ice_servers` | list of `{urls, username?, credential?, secret?}` | none: callers use public STUN | `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` (a JSON array) |
 | `sfu_process` | bool | `false`: the SFU service runs in the executor's process | `--sfu-process` / `AD4M_SFU_PROCESS` |
+| `sfu_service_public_url` | string (`ws://` or `wss://` URL) | none: no other executor uses this SFU service | `--sfu-service-public-url` / `AD4M_SFU_SERVICE_PUBLIC_URL` |
+| `sfu_service_listen` | string (`host:port`) | none | `--sfu-service-listen` / `AD4M_SFU_SERVICE_LISTEN` |
+| `sfu_service_url` | string (`ws://` or `wss://` URL) | none: the executor runs its own SFU service | `--sfu-service-url` / `AD4M_SFU_SERVICE_URL` |
 | `ai_endpoints` | list of endpoints | none | file only, see below |
 | `ai_models` | list of models | none | file only, see below |
 | `ai_defaults` | object: `llm`, `embedding`, `transcription` → model name | none | file only, see below |
@@ -191,6 +194,39 @@ the relay's must agree.
 
 **With `username` and `credential`**, every member receives that pair, so use
 one made for the relay alone.
+
+**Several executors can share one SFU service.** On the executor that runs it,
+set `sfu_service_public_url` and `sfu_service_listen` together: the service
+then also listens on `sfu_service_listen` for other executors, with TLS
+(`wss`) when the executor has a `tls_config`, else `ws` for a TLS proxy in
+front of it. On each other executor, set `sfu_service_url` to that public
+URL: it runs no SFU service and sends its members' calls there. Its members
+still call through their own executor, and the executor still checks their
+membership and gives them its own `sfu_ice_servers`. With `sfu_service_url`,
+do not set `sfu_service_listen` or `sfu_process`: `run` stops with an error
+that says so.
+
+The executor that runs the service:
+
+```json
+{ "sfu_service_public_url": "wss://sfu.example.org:12010",
+  "sfu_service_listen": "0.0.0.0:12010" }
+```
+
+Each executor that uses it:
+
+```json
+{ "sfu_service_url": "wss://sfu.example.org:12010" }
+```
+
+The service trusts no executor: each join and resume carries a statement the
+member's agent key signed, for the service's public URL, valid for 60 s. A
+connected executor may not read the service's diagnostics or stop its rooms
+(`sfu.listRooms`, `sfu.stopRoom`, `sfu.cascadeStatus` and
+`sfu.qualityPreferences` answer 403 on it), and it may send 20 joins at once
+and 5 a second after that. When its connection ends, its calls keep their
+media for 120 s; the executor connects again and resumes them, and after a
+restart its members' clients resume them.
 
 A file that holds a `secret` or a `credential` should be readable by the
 executor's user only. `config print` and the log show both as `"<redacted>"`;

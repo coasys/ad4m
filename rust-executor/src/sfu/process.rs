@@ -1,7 +1,8 @@
 //! The SFU service in a process of its own (`--sfu-process`).
 //!
 //! The executor starts `ad4m-executor sfu-worker` as a child process. The
-//! child runs the whole service side of the contract ([`SfuService`]):
+//! child runs the whole service side of the contract ([`SfuHub`] and its
+//! service):
 //! rooms, sessions, capacity, rosters, the media loop with its UDP socket,
 //! simulcast and the cascade with its gossip transport. The executor keeps
 //! its side: RPC auth, the call policy, ICE credentials and the delivery of
@@ -21,10 +22,11 @@
 //!   [`FromService::Event`], in order with the replies, and the executor
 //!   gives it to its event sink.
 //!
-//! The join gate ([`super::contract::SfuJoinGate`]) does not cross: the
-//! executor asks it before it sends a join and again when the reply comes,
-//! and leaves the new session when it no longer holds (see
-//! [`super::client::SfuClient::request`]).
+//! The executor is the hub's [`LOCAL_CONN`]. When the config has a listener,
+//! the child also serves other executors on it. The join gate
+//! ([`super::contract::SfuJoinGate`]) does not cross: the executor asks it
+//! before it sends a join and again when the reply comes, and leaves the new
+//! session when it no longer holds (see [`super::client::SfuClient`]).
 //!
 //! The child stops when its stdin closes, so it never outlives the executor.
 //! When the child ends, the executor logs it, fails every request that waits
@@ -48,7 +50,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWrite
 use tokio::sync::{mpsc, oneshot};
 
 use super::contract::{SfuError, SfuEvent, SfuEventSink, SfuNodeStatus, SfuRequest, SfuResult};
-use super::service::{SfuService, SfuServiceConfig};
+use super::hub::{SfuHub, LOCAL_CONN};
+use super::service::SfuServiceConfig;
 use super::types::SfuRoomRoster;
 
 /// The hidden `ad4m-executor` subcommand that runs [`run_worker`].
@@ -155,6 +158,8 @@ pub async fn run_worker() -> std::io::Result<()> {
             )
         })
         .try_init();
+    // The listener serves TLS with the same provider as the executor.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     serve(tokio::io::stdin(), tokio::io::stdout()).await
 }
 
@@ -189,11 +194,11 @@ where
             let _ = out_tx.send(FromService::Event { event });
         })
     };
-    let service = match SfuService::launch(config, events).await {
-        Ok(service) => service,
+    let hub = match SfuHub::launch(config, events).await {
+        Ok(hub) => hub,
         Err(e) => return refuse(e),
     };
-    let status = service.node_status();
+    let status = hub.service().node_status();
     info!(
         "SFU service process {} serves media on {}",
         std::process::id(),
@@ -204,13 +209,14 @@ where
     while let Some(line) = read_line(&mut input).await? {
         match serde_json::from_slice::<ToService>(&line) {
             Ok(ToService::Request { id, request }) => {
-                let (service, out_tx) = (Arc::clone(&service), out_tx.clone());
+                let (hub, out_tx) = (Arc::clone(&hub), out_tx.clone());
                 // Requests run side by side, as RPC handlers call an
                 // in-process service. A reply goes out after the events its
                 // request made: one channel carries both.
                 tokio::spawn(async move {
-                    // The executor asked the join gate before it sent the join.
-                    let result = service.handle(request, Arc::new(|| true)).await;
+                    // The executor asks the join gate before it sends the
+                    // join and again on the reply.
+                    let result = hub.handle(LOCAL_CONN, request, Arc::new(|| true)).await;
                     let _ = out_tx.send(FromService::Reply { id, result });
                 });
             }
@@ -237,7 +243,7 @@ where
             }
         }
     }
-    service.shutdown().await;
+    hub.service().shutdown().await;
     info!("SFU service process {} stopping", std::process::id());
     Ok(())
 }
@@ -625,7 +631,8 @@ impl SfuProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sfu::contract::{SfuJoin, SfuReply, SfuRoomRef, SfuSessionRef};
+    use crate::agent::signatures::TestSigner;
+    use crate::sfu::contract::{SfuReply, SfuRoomRef, SfuSessionRef};
     use crate::sfu::types::SfuRosterParticipant;
     use std::collections::VecDeque;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
@@ -744,16 +751,14 @@ mod tests {
         }
     }
 
-    fn join(agent_did: &str, key: &str) -> SfuRequest {
-        SfuRequest::Join(SfuJoin {
-            room: room(),
-            agent_did: agent_did.into(),
-            device_id: "laptop".into(),
-            session_key: key.into(),
-            sdp_offer: crate::sfu::client::tests::offer(),
-            accept_redirect: false,
-            capacity: 8,
-        })
+    /// `agent`'s signed join of [`room`] for a service with no listener.
+    fn join(agent: &Arc<TestSigner>, key: &str) -> SfuRequest {
+        crate::sfu::client::tests::signed_join(
+            agent,
+            &room(),
+            key,
+            crate::sfu::statement::LOCAL_AUDIENCE,
+        )
     }
 
     /// A join through a child that runs the service is answered with a
@@ -776,18 +781,19 @@ mod tests {
         };
         assert!(status.bind_address.starts_with("127.0.0.1:"), "{status:?}");
 
-        let SfuReply::Session(session) = process.request(join("did:a", "k1")).await.unwrap() else {
+        let a = Arc::new(TestSigner::generate());
+        let SfuReply::Session(session) = process.request(join(&a, "k1")).await.unwrap() else {
             panic!("a join is answered with a session");
         };
         // The roster went into the sink before the reply came back.
         let Ok(SfuEvent::Roster { roster, recipients }) = seen.try_recv() else {
             panic!("the join's roster came before its reply");
         };
-        assert_eq!(recipients, vec!["did:a".to_string()]);
+        assert_eq!(recipients, vec![a.did.clone()]);
         assert_eq!(
             roster.participants,
             vec![SfuRosterParticipant {
-                agent_did: "did:a".into(),
+                agent_did: a.did.clone(),
                 participant_id: session.participant_id.clone(),
             }]
         );
@@ -809,7 +815,7 @@ mod tests {
         let left = process
             .request(SfuRequest::Leave(SfuSessionRef {
                 room: room(),
-                agent_did: "did:a".into(),
+                agent_did: a.did.clone(),
                 participant_id: session.participant_id.clone(),
             }))
             .await
@@ -1050,6 +1056,11 @@ mod tests {
             child.start()
         );
         let client = crate::sfu::client::SfuClient::for_process_tests(process.clone());
+        let a = Arc::new(TestSigner::generate());
+        let caller = |gate: crate::sfu::contract::SfuJoinGate| crate::sfu::SfuCaller {
+            authorised: gate,
+            signer: crate::sfu::statement::tests::signer_of(&a),
+        };
         let holds = Arc::new(AtomicBool::new(false));
         let gate: crate::sfu::contract::SfuJoinGate = {
             let holds = holds.clone();
@@ -1059,7 +1070,7 @@ mod tests {
         // Revoked before the join: refused, and the child gets nothing. The
         // status request after it is the next thing the child reads.
         let refused = client
-            .request(join("did:a", "k1"), gate.clone())
+            .request(join(&a, "k1"), &caller(gate.clone()))
             .await
             .unwrap_err();
         assert!(matches!(refused, SfuError::Unauthorized(_)), "{refused:?}");
@@ -1077,7 +1088,8 @@ mod tests {
 
         // Revoked while the join runs: the session is left again.
         holds.store(true, Ordering::SeqCst);
-        let (joined, ()) = tokio::join!(client.request(join("did:a", "k2"), gate), async {
+        let held = caller(gate);
+        let (joined, ()) = tokio::join!(client.request(join(&a, "k2"), &held), async {
             let (id, request) = child.request().await;
             assert!(matches!(request, SfuRequest::Join(_)), "{request:?}");
             holds.store(false, Ordering::SeqCst);
@@ -1099,7 +1111,7 @@ mod tests {
                 request,
                 SfuRequest::Leave(SfuSessionRef {
                     room: room(),
-                    agent_did: "did:a".into(),
+                    agent_did: a.did.clone(),
                     participant_id: "P9".into(),
                 })
             );

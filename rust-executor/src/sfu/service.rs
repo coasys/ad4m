@@ -75,7 +75,8 @@ fn max_quality_preference<'a>(values: impl Iterator<Item = &'a String>) -> Strin
 }
 
 /// A join that the room refused: a replaced session key is
-/// [`SfuError::Replaced`], any other refusal [`SfuError::Failed`].
+/// [`SfuError::Replaced`], the session key of another agent
+/// [`SfuError::Forbidden`], any other refusal [`SfuError::Failed`].
 impl From<RoomError> for SfuError {
     fn from(e: RoomError) -> Self {
         match e {
@@ -139,12 +140,16 @@ enum SessionGate {
 }
 
 /// Everything the SFU service needs to start, in the process it runs in:
-/// the media server's addresses and the cascade settings.
+/// the media server's addresses, the cascade settings, and where it listens
+/// for other executors.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SfuServiceConfig {
     pub server: SfuServerConfig,
     pub gossip: SfuGossipConfig,
+    /// Listen for other executors ([`super::listener`]); `None` serves this
+    /// executor only.
+    pub listen: Option<super::listener::SfuListenConfig>,
 }
 
 /// The SFU service. The executor holds it through
@@ -1291,6 +1296,8 @@ impl SfuService {
             sdp_offer: sdp_offer_json,
             accept_redirect,
             capacity,
+            // The hub checked the statement before the join came here.
+            proof: _,
         } = join;
         let (neighbourhood_url, room_name, agent_did, device_id, session_key, sdp_offer_json) = (
             neighbourhood_url.as_str(),
@@ -2188,6 +2195,11 @@ mod tests {
             sdp_offer: offer(),
             accept_redirect: false,
             capacity: MAX_ROOM_CAPACITY,
+            // The service does not read the statement: the hub checks it.
+            proof: crate::sfu::statement::SfuProof {
+                expires_at_ms: 0,
+                signature: String::new(),
+            },
         }
     }
 

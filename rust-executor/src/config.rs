@@ -242,6 +242,16 @@ pub struct Ad4mConfig {
     /// a child process (`sfu-worker`) with its own CPU budget, instead of on
     /// the executor's runtime. Unset: in-process.
     pub sfu_process: Option<bool>,
+    /// The URL of another executor's SFU service to use; this executor then
+    /// runs no SFU service. Unset: it runs its own.
+    pub sfu_service_url: Option<String>,
+    /// The URL other executors reach this executor's SFU service at. Set
+    /// with `sfu_service_listen`. Unset: the service serves this executor
+    /// only.
+    pub sfu_service_public_url: Option<String>,
+    /// The `host:port` the SFU service listens on for other executors, with
+    /// TLS when `tls` is set.
+    pub sfu_service_listen: Option<String>,
     /// `identity.storeUrl`: the identity store's base URL, given to the agent language as its
     /// `storeUrl` setting. Unset: the network seed's `identityStore`, else no store.
     pub identity_store_url: Option<String>,
@@ -866,6 +876,9 @@ impl Ad4mConfig {
             sfu_public_addr: None,
             sfu_preferred_node: None,
             sfu_process: None,
+            sfu_service_url: None,
+            sfu_service_public_url: None,
+            sfu_service_listen: None,
             identity_store_url: None,
             identity_store_keys: None,
             identity_allow_private_src: None,
