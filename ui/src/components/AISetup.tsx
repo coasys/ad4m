@@ -80,7 +80,7 @@ export default function AISetup(props: {
     setDetecting(true);
     setDetectError("");
     try {
-      const servers = await client.ai.detectEndpoints();
+      const servers = (await client.ai.detectEndpoints()).endpoints;
       const chat: Record<string, string[]> = {};
       await Promise.all(
         servers

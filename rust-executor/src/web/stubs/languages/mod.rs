@@ -9,10 +9,12 @@
 //! answer for the rest). Install-by-address and the system-language load live
 //! in `crate::language_host::install` — `language_by_ref`, `install_language`
 //! and `load_core_system_languages` delegate to it, and `get_agent_language`
-//! answers the seed's `agentLanguage` pin. Still absent: the icon
-//! eval (`get_language_icons` answers `None`s) and the settings writes.
-//! `literal` is a URL codec shared with native: `expression_create` signs and encodes,
-//! `get_expression` decodes and re-verifies the proof, as native does on every read.
+//! answers the seed's `agentLanguage` pin. `literal` is a URL codec shared with
+//! native: `expression_create` signs and encodes, `get_expression` decodes and
+//! re-verifies the proof, as native does on every read. Still absent: the icon
+//! eval (`get_language_icons` answers `None`s), the settings writes and
+//! expression interactions (`expression_interact*` answer not-available — the
+//! host's export table has no interaction dispatch).
 
 #[path = "../../../languages/byte_array.rs"]
 pub mod byte_array;
@@ -23,6 +25,13 @@ pub mod error;
 pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
+
+/// `crate::languages::language_runtime` on wasm32. No language isolate runs
+/// here: `CallKind` is the scheduling kind of the host channel
+/// (`crate::language_host`), re-exported under the native path.
+pub mod language_runtime {
+    pub(crate) use crate::language_host::CallKind;
+}
 
 /// `crate::languages::language_runtime_handle` on wasm32. No language runs here, so there is
 /// no per-language queue: a host task is spawned on the tab's executor.
@@ -205,6 +214,23 @@ impl LanguageController {
         Ok(Language::new(address))
     }
 
+    /// `agent_language_for` on native: the agent language for a call that
+    /// only it may serve (an identity capability). Native's
+    /// `language_for_capability` check is vacuous here — the address is the
+    /// seed's `agentLanguage` pin itself — and `call_export`'s `has` check
+    /// reads what the language actually advertised.
+    pub async fn agent_language_for(
+        &self,
+        _cap: capability::Capability,
+    ) -> Result<Language, LanguageError> {
+        self.get_agent_language().await
+    }
+
+    /// `forget_agent_profile` on native: the agent-language profile cache
+    /// drops `did`'s entry after a write. The web executor keeps no such
+    /// cache: nothing to forget.
+    pub async fn forget_agent_profile(&self, _did: &str) {}
+
     /// `expressionGet` on a registered language. `literal` decodes its expression part and
     /// re-verifies the proof, as native `get_expression` does on every read: `proof.valid` /
     /// `proof.invalid` come from the check, never from what the URL carried. An unregistered
@@ -223,6 +249,35 @@ impl LanguageController {
             return Err(unavailable(lang_address));
         }
         crate::language_host::language::expression_get(lang_address, expression_address).await
+    }
+
+    /// `expression_interactions` on native. The web host's export table has no
+    /// `interactions`/`expressionInteract` dispatch, so a language loaded here
+    /// cannot answer them: an error, not an empty list — an empty list would
+    /// tell a caller the language holds no interaction where native would
+    /// have asked it.
+    pub async fn expression_interactions(
+        &self,
+        url: &str,
+    ) -> Result<Vec<crate::types::InteractionMeta>, LanguageError> {
+        Err(LanguageError::RuntimeError {
+            address: url.to_string(),
+            message: crate::web::stubs::NotAvailable("expression interactions").to_string(),
+        })
+    }
+
+    /// `expression_interact` on native: unsupported for the same reason as
+    /// `expression_interactions`.
+    pub async fn expression_interact(
+        &self,
+        url: &str,
+        _call: &crate::types::InteractionCall,
+        _agent: &AgentContext,
+    ) -> Result<Option<String>, LanguageError> {
+        Err(LanguageError::RuntimeError {
+            address: url.to_string(),
+            message: crate::web::stubs::NotAvailable("expression interactions").to_string(),
+        })
     }
 
     /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native

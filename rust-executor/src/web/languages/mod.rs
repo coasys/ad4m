@@ -4,8 +4,8 @@
 //! The web executor has no language runtime. A language lives on the JS side
 //! (an object with flat exports); this channel is the bridge. The core's half
 //! is one request queue per language address plus the registry of the
-//! addresses the host serves; the host's half is one `js_sys::Function` the
-//! language's owner task calls once per request. JS values stay out of the
+//! addresses the host serves; the host's half is one `js_sys::Function` each
+//! request's serve task calls once. JS values stay out of the
 //! core's structs: the host function lives in the spawned owner tasks, and
 //! `crate::languages` (`LanguageController`, `Language`) only ever sees its
 //! queue's sender.
@@ -14,16 +14,21 @@
 //! (`Capability::export_name`), never a script — nothing here evaluates a
 //! Rust-built JavaScript string.
 //!
-//! Each language's calls are served one at a time, in send order, as a native
-//! language runtime serves them: a call that never returns blocks only its own
-//! language. Once the running call has run for `LANGUAGE_CALL_DEADLINE` a
-//! queued caller gets an error and a new call fails at once instead of being
-//! queued, and a request whose caller has gone is never started — the
-//! semantics of `languages::language_runtime_handle`.
+//! Each language's calls are served as a native language runtime serves them:
+//! ordered calls one at a time in send order, concurrent calls
+//! (`CallKind::Concurrent`, the same exports native marks) beside the ordered
+//! call and each other up to `MAX_CONCURRENT_CALLS` — so a store fetch or an
+//! expression read does not wait behind the installs and calls ahead of it.
+//! A call that never returns blocks only its own language. Once the running
+//! ordered call has run for `LANGUAGE_CALL_DEADLINE` a queued caller gets an
+//! error and a new ordered call fails at once instead of being queued, a
+//! concurrent call that has not started by its deadline gets an error, and a
+//! request whose caller has gone is never started — the semantics of
+//! `languages::language_runtime_handle`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,13 +62,66 @@ pub(crate) const LANGUAGE_CALL_DEADLINE: Duration = Duration::from_secs(60);
 /// Ids for `HostRequest::id`.
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a call holds its place in the language's send order or runs beside
+/// the others: native's `CallKind` (languages/language_runtime.rs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallKind {
+    /// One at a time, in send order — a commit, a sync read, a create, a
+    /// settings write: the language's own state changes across its awaits.
+    Ordered,
+    /// Starts as it arrives and runs beside the ordered call and other
+    /// concurrent calls, up to `MAX_CONCURRENT_CALLS` in flight — a read
+    /// that changes no state a later call depends on and needs no place in
+    /// the send order, or a message whose order the protocol tolerates
+    /// (telepresence signals).
+    Concurrent,
+}
+
+/// The calls one language may serve at once beside its ordered call:
+/// native's `MAX_CONCURRENT_CALLS` (languages/language_runtime.rs). `pub` so a
+/// link-test fills exactly the lane instead of guessing a number.
+pub const MAX_CONCURRENT_CALLS: usize = 16;
+
+/// What a served call answered: the JSON result, or `undefined` — which the
+/// host marks (its answer is `{"ok": <result>, "undefined": <bool>}`, so an
+/// `undefined` result is not `null` on the wire) for the caller that judges
+/// it: the identity backend, for which an `undefined` answer from an export
+/// whose contract knows none is `read_answer`'s `Invalid` on native, never a
+/// missing value. `call` and `call_concurrent` read it as `null`, the answer
+/// the channel has always given.
+pub enum CallAnswer {
+    Value(JsonValue),
+    Undefined,
+}
+
+impl CallAnswer {
+    /// The result with `undefined` read as `null` — every caller but the
+    /// identity reads an `undefined` answer as the absence of a value.
+    fn into_value(self) -> JsonValue {
+        match self {
+            CallAnswer::Value(value) => value,
+            CallAnswer::Undefined => JsonValue::Null,
+        }
+    }
+}
+
+/// The concurrent calls in flight on one language, and the wake a finished
+/// one gives a waiter for its slot.
+struct ConcurrentCalls {
+    in_flight: AtomicUsize,
+    free: Notify,
+}
+
 /// One call the host serves: the flat export to call, its arguments as JSON
-/// values, and the caller's answer channel.
+/// values, when it was sent (a concurrent call's deadline runs from then),
+/// and the caller's answer channel.
 struct HostRequest {
     id: u64,
+    kind: CallKind,
     export: &'static str,
     args: Vec<JsonValue>,
-    reply: oneshot::Sender<Result<JsonValue, String>>,
+    sent_at: TimerInstant,
+    reply: oneshot::Sender<Result<CallAnswer, String>>,
 }
 
 /// The call a language's owner task is running: its request id and when it
@@ -87,7 +145,8 @@ struct CallSide {
 }
 
 /// One language's queue: the owner task takes requests off `receiver` in send
-/// order and keeps `running`; the callers keep `requests`. `deadline` is
+/// order and hands each to its own serve task (ordered calls chain on the
+/// one before them and keep `running`); the callers keep `requests`. `deadline` is
 /// `LANGUAGE_CALL_DEADLINE` but for a test's language. `closed`/`closed_wake`
 /// end this generation on `unregister_language`: a re-register starts a new
 /// queue with its own, so the old owner's drain never reaches it.
@@ -95,6 +154,9 @@ struct LanguageQueue {
     requests: mpsc::UnboundedSender<HostRequest>,
     receiver: RefCell<Option<mpsc::UnboundedReceiver<HostRequest>>>,
     running: RunningCall,
+    /// The concurrent calls in flight, shared with each concurrent request's
+    /// own serve task.
+    concurrent: Arc<ConcurrentCalls>,
     deadline: Duration,
     closed: Arc<AtomicBool>,
     closed_wake: Arc<Notify>,
@@ -142,9 +204,9 @@ thread_local! {
 /// Registers the page's language host: `call(language, export, argsJson)` must
 /// resolve to a JSON string with the export's result (`"null"` for none) or
 /// reject with the call's error. Each registered language's owner task calls
-/// it for that language's requests, one at a time and in send order, as a
-/// native language runtime serves its calls. Registers once; a second
-/// registration is an error.
+/// it for that language's ordered requests, one at a time and in send order,
+/// while concurrent requests run beside them — as a native language runtime
+/// serves its calls. Registers once; a second registration is an error.
 pub fn register_language_host(call: js_sys::Function) -> Result<(), String> {
     HOST_CALL.with(|slot| {
         if slot.borrow().is_some() {
@@ -247,6 +309,10 @@ pub fn register_language_with_deadline(
                     requests: tx,
                     receiver: RefCell::new(Some(rx)),
                     running: Arc::new(Mutex::new(None)),
+                    concurrent: Arc::new(ConcurrentCalls {
+                        in_flight: AtomicUsize::new(0),
+                        free: Notify::new(),
+                    }),
                     deadline,
                     closed: Arc::new(AtomicBool::new(false)),
                     closed_wake: Arc::new(Notify::new()),
@@ -258,11 +324,11 @@ pub fn register_language_with_deadline(
 }
 
 /// The capabilities the JS host's dispatch table serves
-/// (web-executor/js/language-host.ts `EXPORTS`): the 15 flat exports it can
-/// actually call. `handleHolochainSignal` and the identity/token exports are
-/// real capabilities but the web host has no dispatch case for them;
-/// registering them would claim a capability that can never be invoked.
-const DISPATCHED: [Capability; 15] = [
+/// (web-executor/js/language-host.ts `EXPORTS`): the 18 flat exports it can
+/// actually call. The other identity/token exports are real capabilities but
+/// the web host has no dispatch case for them; registering them would claim a
+/// capability that can never be invoked.
+const DISPATCHED: [Capability; 18] = [
     Capability::ExpressionGet,
     Capability::ExpressionCreate,
     Capability::LanguageGetSource,
@@ -278,6 +344,9 @@ const DISPATCHED: [Capability; 15] = [
     Capability::TelepresenceGetAgents,
     Capability::TelepresenceSendSignal,
     Capability::TelepresenceSendBroadcast,
+    Capability::HolochainSignal,
+    Capability::IdentityLog,
+    Capability::IdentityKeyOwner,
 ];
 
 /// `register_language` from the JS side: `exports` are flat export names the
@@ -342,6 +411,12 @@ pub fn is_registered(address: &str) -> bool {
     REGISTERED.with(|set| set.borrow().contains(address))
 }
 
+/// Every registered address — `install::languages_status` lists the ones no
+/// install record or boot plan covers (a `localLanguage.load`, a fixture).
+pub fn registered_addresses() -> Vec<String> {
+    REGISTERED.with(|set| set.borrow().iter().cloned().collect())
+}
+
 /// The requests `language`'s queue has admitted so far — the test seam for
 /// queue admission: a call refused at the pre-enqueue busy check is never
 /// counted, and an admitted one is, so "queued, then the running call's
@@ -364,16 +439,31 @@ fn maybe_spawn_owner(address: &str) {
     let Some(call) = HOST_CALL.with(|slot| slot.borrow().clone()) else {
         return;
     };
-    let Some((mut requests, running, closed)) = QUEUES.with(|queues| {
-        let queues = queues.borrow();
-        let queue = queues.get(address)?;
-        let receiver = queue.receiver.borrow_mut().take()?;
-        Some((receiver, queue.running.clone(), queue.closed.clone()))
-    }) else {
+    let Some((mut requests, running, concurrent, deadline, closed, closed_wake)) =
+        QUEUES.with(|queues| {
+            let queues = queues.borrow();
+            let queue = queues.get(address)?;
+            let receiver = queue.receiver.borrow_mut().take()?;
+            Some((
+                receiver,
+                queue.running.clone(),
+                queue.concurrent.clone(),
+                queue.deadline,
+                queue.closed.clone(),
+                queue.closed_wake.clone(),
+            ))
+        })
+    else {
         return;
     };
     let language = address.to_string();
     wasm_bindgen_futures::spawn_local(async move {
+        // The loop only dispatches — it never awaits a serve: an ordered
+        // call that never returns must not keep the requests behind it from
+        // their tasks. Ordered calls chain on `ordered_tail` (each waits on
+        // the one before it = the language's send order); concurrent calls
+        // get their task at once and run beside them.
+        let mut ordered_tail: Option<oneshot::Receiver<()>> = None;
         while let Some(request) = requests.next().await {
             // The language was unregistered: this generation is over, so the
             // request — and each still buffered behind it — fails instead of
@@ -387,17 +477,153 @@ fn maybe_spawn_owner(address: &str) {
             // A request whose caller has gone is never started: nobody would
             // get the result, and the caller may have queued the work again.
             // Native drops it under the running lock; here the check and the
-            // start are one step on the one thread.
+            // dispatch are one step on the one thread.
             if request.reply.is_canceled() {
                 continue;
             }
-            *running.lock().unwrap() = Some((request.id, TimerInstant::now()));
-            let answer = serve(&call, &language, &request).await;
-            *running.lock().unwrap() = None;
-            // A caller that dropped its receiver still got one full serve:
-            // the request completed exactly once either way.
-            let _ = request.reply.send(answer);
+            match request.kind {
+                // A concurrent request runs beside the running call on its
+                // own task.
+                CallKind::Concurrent => spawn_concurrent_serve(
+                    call.clone(),
+                    language.clone(),
+                    request,
+                    concurrent.clone(),
+                    deadline,
+                    closed.clone(),
+                    closed_wake.clone(),
+                ),
+                CallKind::Ordered => {
+                    let (done, next) = oneshot::channel::<()>();
+                    let prev = ordered_tail.replace(next);
+                    spawn_ordered_serve(
+                        call.clone(),
+                        language.clone(),
+                        request,
+                        prev,
+                        done,
+                        running.clone(),
+                        closed.clone(),
+                        closed_wake.clone(),
+                    );
+                }
+            }
         }
+    });
+}
+
+/// One ordered request's own task: waits its turn behind the ordered call
+/// before it — the language's send order — then marks itself the running
+/// call, serves, and ends. A caller that gave up while its call waited for
+/// its place gets no serve at all, and a generation that closed while the
+/// request waited answers it with the unregistered error instead of serving
+/// it into the next registration.
+fn spawn_ordered_serve(
+    call: js_sys::Function,
+    language: String,
+    request: HostRequest,
+    prev: Option<oneshot::Receiver<()>>,
+    done: oneshot::Sender<()>,
+    running: RunningCall,
+    closed: Arc<AtomicBool>,
+    closed_wake: Arc<Notify>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        // `done` is held, never sent: the next ordered call's wait ends when
+        // this task does, however it ends.
+        let _done = done;
+        if let Some(prev) = prev {
+            let mut closed_now = std::pin::pin!(closed_wake.notified());
+            tokio::select! {
+                _ = prev => {}
+                _ = &mut closed_now => {
+                    let _ = request.reply.send(Err(unregistered_error(&language)));
+                    return;
+                }
+            }
+        }
+        if closed.load(Ordering::Acquire) {
+            let _ = request.reply.send(Err(unregistered_error(&language)));
+            return;
+        }
+        // A caller that gave up while its call waited for its place gets no
+        // serve at all: nobody would get the result, and the caller may
+        // have queued the work again.
+        if request.reply.is_canceled() {
+            return;
+        }
+        *running.lock().unwrap() = Some((request.id, TimerInstant::now()));
+        let answer = serve(&call, &language, &request).await;
+        *running.lock().unwrap() = None;
+        // A caller that dropped its receiver still got one full serve: the
+        // request completed exactly once either way.
+        let _ = request.reply.send(answer);
+    });
+}
+
+/// One concurrent request's own task: waits for one of the
+/// `MAX_CONCURRENT_CALLS` slots beside the language's ordered call, answers
+/// the not-started error when the wait outlives the call's deadline (native's
+/// answer for a call the runtime did not start in time), else serves the call
+/// and gives the slot back. Running calls are never interrupted: a started
+/// one serves to the end, closed generation or not.
+fn spawn_concurrent_serve(
+    call: js_sys::Function,
+    language: String,
+    request: HostRequest,
+    concurrent: Arc<ConcurrentCalls>,
+    deadline: Duration,
+    closed: Arc<AtomicBool>,
+    closed_wake: Arc<Notify>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        if request.reply.is_canceled() {
+            return;
+        }
+        let mut closed_now = std::pin::pin!(closed_wake.notified());
+        if closed.load(Ordering::Acquire) {
+            let _ = request.reply.send(Err(unregistered_error(&language)));
+            return;
+        }
+        // A slot beside the ordered call, or the deadline running out while
+        // every slot is held: native's "did not start the call within the
+        // call deadline" answer.
+        let start_by = request.sent_at + deadline;
+        loop {
+            if concurrent.in_flight.load(Ordering::Acquire) < MAX_CONCURRENT_CALLS {
+                // The count grows only through this check, and the check and
+                // the add are one step on the one thread.
+                concurrent.in_flight.fetch_add(1, Ordering::AcqRel);
+                break;
+            }
+            tokio::select! {
+                _ = concurrent.free.notified() => {}
+                _ = &mut closed_now => {
+                    let _ = request.reply.send(Err(unregistered_error(&language)));
+                    return;
+                }
+                _ = sleep_until(start_by) => {
+                    let _ = request.reply.send(Err(not_started_error(&language, deadline)));
+                    return;
+                }
+            }
+            if closed.load(Ordering::Acquire) {
+                let _ = request.reply.send(Err(unregistered_error(&language)));
+                return;
+            }
+        }
+        // Checked again at the actual start, as the ordered path and native
+        // `LanguageRuntime::begin` do: a caller that gave up while the call
+        // waited for a slot is never served; the slot goes to the next one.
+        if request.reply.is_canceled() {
+            concurrent.in_flight.fetch_sub(1, Ordering::AcqRel);
+            concurrent.free.notify_one();
+            return;
+        }
+        let answer = serve(&call, &language, &request).await;
+        concurrent.in_flight.fetch_sub(1, Ordering::AcqRel);
+        concurrent.free.notify_one();
+        let _ = request.reply.send(answer);
     });
 }
 
@@ -405,11 +631,40 @@ fn maybe_spawn_owner(address: &str) {
 /// answer, outside every lock: the thread-local map is borrowed only for the
 /// send, and the reply oneshot is awaited with nothing held, so the language
 /// may re-enter a synchronous host function while its call is in flight.
+/// Ordered: the call takes its place in the send order.
 pub async fn call(
     language: &str,
     export: &'static str,
     args: Vec<JsonValue>,
 ) -> Result<JsonValue, LanguageError> {
+    call_answer(language, export, args, CallKind::Ordered)
+        .await
+        .map(CallAnswer::into_value)
+}
+
+/// `call` scheduled `CallKind::Concurrent`: starts beside the language's
+/// ordered call and its other concurrent calls, up to `MAX_CONCURRENT_CALLS`
+/// in flight. Only for a call that changes no state a later call depends on
+/// and needs no place in the send order — the same rule native marks
+/// `CallKind::Concurrent` by.
+pub async fn call_concurrent(
+    language: &str,
+    export: &'static str,
+    args: Vec<JsonValue>,
+) -> Result<JsonValue, LanguageError> {
+    call_answer(language, export, args, CallKind::Concurrent)
+        .await
+        .map(CallAnswer::into_value)
+}
+
+/// `call`/`call_concurrent` for the caller that judges `undefined` itself —
+/// the identity backend ([`CallAnswer`]).
+pub(crate) async fn call_answer(
+    language: &str,
+    export: &'static str,
+    args: Vec<JsonValue>,
+    kind: CallKind,
+) -> Result<CallAnswer, LanguageError> {
     if !host_registered() {
         return Err(unavailable(language));
     }
@@ -417,23 +672,28 @@ pub async fn call(
     let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let sent = QUEUES.with(|queues| {
         queues.borrow().get(language).map(|queue| {
-            // Not queued behind a call that has run past the deadline:
-            // retries during a hang would pile up in the channel (native's
-            // `send`).
-            if let Some((_, since)) = *queue.running.lock().unwrap() {
-                if since.elapsed() >= queue.deadline {
-                    return Err(LanguageError::RuntimeError {
-                        address: language.to_string(),
-                        message: busy_error(language, since, queue.deadline),
-                    });
+            // An ordered call is not queued behind a call that has run past
+            // the deadline: retries during a hang would pile up in the
+            // channel (native's `send`). A concurrent call does not wait for
+            // that call, so it takes no busy check here.
+            if kind == CallKind::Ordered {
+                if let Some((_, since)) = *queue.running.lock().unwrap() {
+                    if since.elapsed() >= queue.deadline {
+                        return Err(LanguageError::RuntimeError {
+                            address: language.to_string(),
+                            message: busy_error(language, since, queue.deadline),
+                        });
+                    }
                 }
             }
             queue
                 .requests
                 .unbounded_send(HostRequest {
                     id,
+                    kind,
                     export,
                     args,
+                    sent_at: TimerInstant::now(),
                     reply,
                 })
                 .map(|()| {
@@ -453,12 +713,18 @@ pub async fn call(
             })
         }
     };
-    wait_for_call(language, &queue, id, answer)
-        .await
-        .map_err(|message| LanguageError::RuntimeError {
-            address: language.to_string(),
-            message,
-        })
+    let result = match kind {
+        CallKind::Ordered => wait_for_call(language, &queue, id, answer).await,
+        // A concurrent request's own task enforces the closed flag and the
+        // start deadline and always answers; the caller only waits on it.
+        CallKind::Concurrent => answer
+            .await
+            .unwrap_or_else(|_| Err(dropped_reply(language))),
+    };
+    result.map_err(|message| LanguageError::RuntimeError {
+        address: language.to_string(),
+        message,
+    })
 }
 
 /// Waits for the call's answer, as native's `wait_for_call`: the caller of the
@@ -470,8 +736,8 @@ async fn wait_for_call(
     language: &str,
     queue: &CallSide,
     id: u64,
-    mut answer: oneshot::Receiver<Result<JsonValue, String>>,
-) -> Result<JsonValue, String> {
+    mut answer: oneshot::Receiver<Result<CallAnswer, String>>,
+) -> Result<CallAnswer, String> {
     // Created before the flag is read so a close between the two still wakes.
     let mut closed = std::pin::pin!(queue.closed_wake.notified());
     loop {
@@ -523,6 +789,12 @@ fn busy_error(language: &str, since: TimerInstant, deadline: Duration) -> String
     )
 }
 
+/// The answer a concurrent call gets when it still holds no slot once it has
+/// waited for the deadline (native's `wait_for_call` for an unstarted call).
+fn not_started_error(language: &str, deadline: Duration) -> String {
+    format!("Language {language} did not start the call within the call deadline of {deadline:?}")
+}
+
 /// The answer channel is gone: the owner task ended with the request unserved.
 fn dropped_reply(language: &str) -> String {
     format!("the language host dropped the call to {language} without answering")
@@ -534,12 +806,21 @@ fn unregistered_error(language: &str) -> String {
     format!("language {language} was unregistered")
 }
 
+/// The answer's wire shape: `{"ok": <result>, "undefined": <bool>}` — an
+/// `undefined` result is marked, not serialized as `null` (see [`CallAnswer`]).
+#[derive(serde::Deserialize)]
+struct AnswerEnvelope {
+    ok: JsonValue,
+    #[serde(default)]
+    undefined: bool,
+}
+
 /// One request through the host: `call` invoked once, its answer sent once.
 async fn serve(
     call: &js_sys::Function,
     language: &str,
     request: &HostRequest,
-) -> Result<JsonValue, String> {
+) -> Result<CallAnswer, String> {
     let args = serde_json::to_string(&request.args).map_err(|e| e.to_string())?;
     let promise = call
         .call3(
@@ -556,7 +837,13 @@ async fn serve(
     let text = value
         .as_string()
         .ok_or_else(|| "the language host did not answer a string".to_string())?;
-    serde_json::from_str(&text).map_err(|e| format!("the language host answered invalid JSON: {e}"))
+    let envelope: AnswerEnvelope = serde_json::from_str(&text)
+        .map_err(|e| format!("the language host answered invalid JSON: {e}"))?;
+    Ok(if envelope.undefined {
+        CallAnswer::Undefined
+    } else {
+        CallAnswer::Value(envelope.ok)
+    })
 }
 
 fn describe_error(error: JsValue) -> String {
@@ -565,7 +852,13 @@ fn describe_error(error: JsValue) -> String {
     } else if let Some(text) = error.as_string() {
         text
     } else {
-        format!("{error:?}")
+        // A structured throw — an LDK language rejects with its `LanguageError`
+        // object, whose `message` carries the refusal (its identity refusals
+        // arrive this way, `IdentityErrorCode` as JSON).
+        js_sys::Reflect::get(&error, &JsValue::from_str("message"))
+            .ok()
+            .and_then(|message| message.as_string())
+            .unwrap_or_else(|| format!("{error:?}"))
     }
 }
 
@@ -711,9 +1004,9 @@ pub fn language_emit_telepresence_signal(
 
 /// Drops a language's registration: `is_registered` and `language_by_address`
 /// answer for it no more, its queue generation closes (a still-queued caller
-/// gets the unregistered error at once, and the owner task answers each
-/// buffered request with it instead of serving it into the next
-/// registration, then ends), and a later registration starts a fresh queue.
+/// gets the unregistered error at once, and each buffered request answers
+/// with it instead of being served into the next registration, then the
+/// owner task ends), and a later registration starts a fresh queue.
 /// Calls already answered keep their reply; a request in flight keeps its
 /// caller's channel, which the dropped host answers or the close answers.
 pub fn unregister_language(address: &str) {

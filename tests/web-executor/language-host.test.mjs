@@ -78,21 +78,23 @@ const cases = [
     if (!core.isLanguageRegistered(TEST_FIXTURE_LANGUAGE)) {
       throw new Error('the fixture did not register in the core');
     }
-    // `call` dispatches on the shipped EXPORTS table and JSON round-trip; the
-    // fixture's callback re-enters the real isLanguageRegistered mid-call.
+    // `call` dispatches on the shipped EXPORTS table and answers the `{ok,
+    // undefined}` envelope; the fixture's callback re-enters the real
+    // isLanguageRegistered mid-call.
     const answer = JSON.parse(await languageHost.call(
       TEST_FIXTURE_LANGUAGE, 'expressionGet', JSON.stringify(['fixture://ts-host'])));
-    if (answer.data?.url !== 'fixture://ts-host' || answer.data?.registered !== true) {
+    if (answer.ok?.data?.url !== 'fixture://ts-host' || answer.ok?.data?.registered !== true) {
       throw new Error(`answer: ${JSON.stringify(answer)}`);
     }
-    // The dispatch table refuses a non-served export before any function runs.
+    // The dispatch table refuses a non-served export before any function runs
+    // (the fixture registers `expressionGet` only).
     const noExport = await languageHost.call(TEST_FIXTURE_LANGUAGE, 'identityLog', '[]')
       .then(() => 'answered', (e) => `error: ${e.message}`);
     if (!/has no export/.test(noExport)) throw new Error(noExport);
-    // The core's registerLanguage refuses it too: a capability the web host
-    // cannot dispatch is not registered.
+    // The core's registerLanguage refuses a capability the web host cannot
+    // dispatch at all: `identityHead` is a real export, not in the table.
     const refused = (() => {
-      try { core.registerLanguage('QmTsHostRefused', ['identityLog']); return 'registered'; }
+      try { core.registerLanguage('QmTsHostRefused', ['identityHead']); return 'registered'; }
       catch (e) { return `error: ${e}`; }
     })();
     if (!/does not serve/.test(refused)) throw new Error(refused);
@@ -114,7 +116,7 @@ const cases = [
     }
     const lacked = JSON.parse(await languageHost.call('QmTsMissing', 'perspectiveSyncMissing',
       JSON.stringify([[{ data: { target: 'a' } }, { data: { target: 'b' } }]])));
-    if (lacked?.length !== 1 || lacked[0].data?.target !== 'a') {
+    if (lacked.ok?.length !== 1 || lacked.ok[0].data?.target !== 'a') {
       throw new Error(`perspectiveSyncMissing answer: ${JSON.stringify(lacked)}`);
     }
     return 'expressionGet answered, non-served and unknown refused, perspectiveSyncMissing served';
@@ -228,6 +230,31 @@ export async function teardown() {}`, '{}');
     if (g.isBuffer !== true) throw new Error('Buffer.isBuffer missing');
     if (g.dom !== true) throw new Error('the DOM stubs are incomplete');
     return 'HTMLElement-extending and Buffer-using bundle loaded';
+  }],
+  ['a language gets a logical storage directory, Holochain stays unavailable', async () => {
+    // p-diff-sync's init touches languageStorageDirectory() before any
+    // Holochain call; the notAvailable stub failed every install of it.
+    // The host contract allows a logical per-language path (§7.3).
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    await loadFetchedLanguage(core, languageHost, 'QmStorageDirProbe',
+      `import { languageStorageDirectory, holochainCall } from "ad4m:host";
+export const name = "storage-dir-probe";
+export async function init() {
+  const g = globalThis.__storageDirProbe = {};
+  try { g.dir = languageStorageDirectory(); } catch (e) { g.dir = 'err:' + e.message; }
+  try { holochainCall(); g.holochain = 'answered'; } catch (e) { g.holochain = 'err:' + e.message; }
+}
+export async function teardown() {}`, '{}');
+    const g = globalThis.__storageDirProbe;
+    if (g?.dir !== '/lang-storage/QmStorageDirProbe') {
+      throw new Error(`languageStorageDirectory: ${g?.dir}`);
+    }
+    if (!/^err:.*not available/.test(g.holochain)) {
+      throw new Error(`holochainCall did not refuse: ${g.holochain}`);
+    }
+    return 'the directory is /lang-storage/<address>, Holochain still refuses';
   }],
   ['agentSign reaches the core through the shipped host', async () => {
     // The agent languages sign their expression proofs with agentSign — a

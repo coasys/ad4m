@@ -21,7 +21,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::rt::time::Instant;
 
 use ad4m_hash_chain::store::{ChainStore, SqliteChainStore, StoredEntry};
 use ad4m_hash_chain::ChainType;
@@ -50,6 +52,7 @@ pub(super) const MAX_PAGES: usize = 64;
 /// the store takes is at most 64 KiB), so 1 MiB holds hundreds of ordinary events. The page cap
 /// alone (`MAX_PAGES` × `MAX_LOG_PAGE_BYTES`, about 1 GiB) would let any `agent:READ` session
 /// make the executor hold a host's choice of bytes in memory for one answer.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const MAX_SRC_LOG_BYTES: usize = 1 << 20;
 /// The most bytes the cache's re-read of the configured store's log from seq 0 holds over all
 /// its pages ([`KelCache::store_events_to`]), copies included: one `httpFetch` reply's limit.
@@ -678,10 +681,7 @@ CREATE TABLE IF NOT EXISTS identity_key_marks (
 );";
 
 fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    super::now()
 }
 
 /// The SCID of `did` (`did:scid:coasys:1:<scid>`), or `did` itself when it is a bare SCID.
@@ -2142,6 +2142,9 @@ pub(crate) mod tests {
     pub(crate) struct FakeStore {
         pub key: TestStoreKey,
         pub events: StdMutex<Vec<Event>>,
+        /// Further logs it holds besides `events` (each a log from seq 0): `log` serves the
+        /// one whose DID is asked for, `key_owner` the one listing the key.
+        pub more_logs: StdMutex<Vec<Vec<Event>>>,
         pub log_calls: AtomicUsize,
         /// The key index's answer for every key, when set: a did:scid that need not list it.
         pub key_owner_override: StdMutex<Option<String>>,
@@ -2199,6 +2202,7 @@ pub(crate) mod tests {
             FakeStore {
                 key: store_key(),
                 events: StdMutex::new(events),
+                more_logs: StdMutex::new(vec![]),
                 log_calls: AtomicUsize::new(0),
                 key_owner_override: StdMutex::new(None),
                 pause_store: StdMutex::new(None),
@@ -2272,6 +2276,39 @@ pub(crate) mod tests {
         /// what the resolver's HTTP test hosts serve.
         pub fn page(&self, from: u64) -> Option<LogPage> {
             let events = self.events.lock().unwrap().clone();
+            self.page_of(events, from)
+        }
+
+        /// The log of `did` among `more_logs`, else the main one.
+        fn events_of_did(&self, did: &str) -> Vec<Event> {
+            self.more_logs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|log| ad4m_identity_core::did_of(&log[0].scid) == did || log[0].scid == did)
+                .cloned()
+                .unwrap_or_else(|| self.events.lock().unwrap().clone())
+        }
+
+        /// The log among `more_logs` that lists `multikey`, else the main one.
+        fn events_listing(&self, multikey: &str) -> Vec<Event> {
+            self.more_logs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|log| {
+                    ad4m_identity_core::fold(log)
+                        .unwrap()
+                        .state()
+                        .keys
+                        .values()
+                        .any(|r| r.sign == multikey)
+                })
+                .cloned()
+                .unwrap_or_else(|| self.events.lock().unwrap().clone())
+        }
+
+        fn page_of(&self, events: Vec<Event>, from: u64) -> Option<LogPage> {
             if events.is_empty() {
                 return None;
             }
@@ -2315,7 +2352,7 @@ pub(crate) mod tests {
             if self.store_down.load(Ordering::SeqCst) {
                 return Err(IdentityError::Unavailable("down".into()));
             }
-            Ok(self.page(from))
+            Ok(self.page_of(self.events_of_did(_did), from))
         }
         /// The index of the one log it holds (every device key, revoked ones too), unless
         /// `key_owner_override` names another identity.
@@ -2333,7 +2370,7 @@ pub(crate) mod tests {
             {
                 return Err(IdentityError::Unavailable("down".into()));
             }
-            let events = self.events.lock().unwrap().clone();
+            let events = self.events_listing(multikey);
             if events.is_empty() {
                 return Ok(None);
             }

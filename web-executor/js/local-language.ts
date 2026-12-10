@@ -13,6 +13,7 @@
 import type { WebExecutorCore } from './worker.ts'
 import type { LanguageHost, HostedLanguage } from './language-host.ts'
 import { currentWorkerAssets } from './worker-assets.ts'
+import type { HwcConductor } from './hwc/conductor.ts'
 // Before any bundle evaluates: the globals its module-level code expects
 // (Buffer, the DOM stubs) — language-globals.ts.
 import './language-globals.ts'
@@ -55,6 +56,85 @@ const hosts = (): Map<string, HostShim> => {
 // response would write the new KV). `unload` cannot make a key loadable
 // again: a reload means a new Worker.
 const spentKeys = new Set<string>()
+
+/**
+ * The `holochain` object of the boot config: its presence opts the HWC
+ * (holo-web-conductor) bridge in. `linkerUrl`/`linkerWsUrl` point it at an
+ * h2hc-linker's HTTP API and signal WebSocket (the ws URL derives from
+ * `linkerUrl` when absent); `bootstrapUrl` is the k2 bootstrap the deployment
+ * runs — the zero-arc client does not consume it today, the linker does. All
+ * optional: `{}` enables the bridge offline (local chain, no DHT).
+ */
+export interface HolochainOptions {
+    linkerUrl?: string
+    linkerWsUrl?: string
+    bootstrapUrl?: string
+}
+
+// The HWC bridge state: off until a boot `holochain` object or a
+// `holochain.configure` worker op names the options. The runtime import keeps
+// every @hwc/* module out of the Worker's graph until a language actually
+// calls holochain* — under Node the specifier resolves `hwc/conductor.ts`
+// beside this file, in the browser bundle it fetches `hwc-conductor.js`, the
+// second entry point the bundler builds (like `ribosome-worker.js`).
+let hwcOptions: HolochainOptions | null = null
+let hwcConductor: Promise<HwcConductor> | null = null
+
+// `new Function` hides the specifier from the bundler, so nothing of the HWC
+// subtree lands in worker.js.
+const lazyImport = (spec: string): Promise<typeof import('./hwc/conductor.ts')> =>
+    new Function('spec', 'return import(spec)')(spec) as Promise<
+        typeof import('./hwc/conductor.ts')
+    >
+
+const HWC_CONDUCTOR_FILE = 'hwc-conductor.js'
+const RIBOSOME_WORKER_FILE = 'ribosome-worker.js'
+
+const isNodeRuntime = (): boolean =>
+    typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions
+        ?.node === 'string'
+
+function hwcModule(): Promise<typeof import('./hwc/conductor.ts')> {
+    if (isNodeRuntime()) {
+        return lazyImport(new URL('./hwc/conductor.ts', import.meta.url).href)
+    }
+    const url = currentWorkerAssets().url(
+        HWC_CONDUCTOR_FILE,
+        () => new URL(`./${HWC_CONDUCTOR_FILE}`, import.meta.url),
+    )
+    return lazyImport(url.href)
+}
+
+/**
+ * The Worker's one conductor once HWC is enabled; throws the same
+ * not-available error as the other unbridged calls while it is off —
+ * synchronously, because the host contract's refusal must reach a caller
+ * that does not await. The ribosome worker's URL resolves through this
+ * module's `currentWorkerAssets` (hwc-conductor.js's bundled copy would not
+ * see `setWorkerAssets`) and is handed to `configure`.
+ */
+function hwc(core: WebExecutorCore, languageHost: LanguageHost): Promise<HwcConductor> {
+    const opts = hwcOptions
+    if (opts === null) {
+        throw new Error('Holochain is not available in the web executor')
+    }
+    hwcConductor ??= hwcModule().then(async (mod) => {
+        const conductor = mod.getConductor(core, languageHost)
+        await conductor.configure({
+            ...opts,
+            ribosomeWorkerUrl: currentWorkerAssets()
+                .url(RIBOSOME_WORKER_FILE, () => new URL(`./${RIBOSOME_WORKER_FILE}`, import.meta.url))
+                .href,
+        })
+        return conductor
+    })
+    // A failed first import (network, missing asset) is not final: the next
+    // call tries again instead of returning the same rejection forever.
+    hwcConductor.catch(() => {
+        hwcConductor = null
+    })
+    return hwcConductor
+}
 
 // The `ad4m:host` implementation one loaded bundle delegates to. The agent,
 // hashing and emit functions are the synchronous Wasm exports; fetch goes to
@@ -110,7 +190,7 @@ const storageDir = (settingsJson: string): string | null => {
     }
 }
 
-function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
+function makeHost(core: WebExecutorCore, languageHost: LanguageHost, address: string, settingsJson = '{}') {
     const storage = new Map<string, string>()
     const root = storageDir(settingsJson)
     const scopedStoragePath = (path: string): string => {
@@ -179,6 +259,19 @@ function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
                 JSON.stringify(payload),
                 recipientDid ?? null,
             ),
+        // Holochain (the HWC zero-arc bridge): opt-in via the boot config's
+        // `holochain` object or `holochain.configure`; while it is off the
+        // calls throw the not-available error synchronously, as the stub did,
+        // and a language that never calls these never loads the bridge nor
+        // spawns the ribosome worker.
+        holochainRegisterDnas: (dnas: { nick: string; bundle: string }[]) =>
+            hwc(core, languageHost).then((c) => c.registerDnas(address, dnas)),
+        holochainCall: (nick: string, zome: string, fn: string, args: unknown) =>
+            hwc(core, languageHost).then((c) => c.callZome(address, nick, zome, fn, args)),
+        holochainCallAsync: (nick: string, zome: string, fn: string, args: unknown) =>
+            hwc(core, languageHost).then((c) => c.callZome(address, nick, zome, fn, args)),
+        holochainAppInfo: (nick: string) =>
+            hwc(core, languageHost).then((c) => c.appInfo(address, nick)),
     }
 }
 
@@ -198,7 +291,7 @@ export async function loadLocalLanguage(
                 `a reload would reuse its cached module — reload the Worker instead`,
         )
     }
-    hosts().set(key, makeHost(core, spec.address))
+    hosts().set(key, makeHost(core, languageHost, spec.address))
     try {
         const module = (await import(spec.bundleUrl)) as LanguageModule & HostedLanguage
         // The module is cached from here on: whatever happens below, the key
@@ -302,7 +395,7 @@ export async function loadFetchedLanguage(
     const rewritten =
         source.replace(HOST_SPECIFIER, JSON.stringify(shimUrl)) +
         `\n// ad4m install attempt ${attempt}`
-    hosts().set(address, makeHost(core, address, settingsJson))
+    hosts().set(address, makeHost(core, languageHost, address, settingsJson))
     try {
         const module = (await importSource(rewritten)) as LanguageModule & HostedLanguage
         // Registering before `init` runs is what makes a diff emitted
@@ -333,7 +426,12 @@ export async function loadFetchedLanguage(
  * `linkLanguage.attach`, `linkLanguage.detach`. Every one answers a JSON-able
  * value or throws, as `call` ops on `WorkerHost` expect.
  */
-export function localLanguageCalls(core: WebExecutorCore, languageHost: LanguageHost) {
+export function localLanguageCalls(
+    core: WebExecutorCore,
+    languageHost: LanguageHost,
+    holochain?: HolochainOptions | null,
+) {
+    hwcOptions = holochain ?? null
     const loaded = new Map<string, LocalLanguage>()
     return {
         async 'localLanguage.load'(spec: LocalLanguageSpec) {
@@ -367,6 +465,16 @@ export function localLanguageCalls(core: WebExecutorCore, languageHost: Language
         },
         async 'linkLanguage.detach'({ perspectiveUuid }: { perspectiveUuid: string }) {
             await core.detach_link_language(perspectiveUuid)
+            return null
+        },
+        // Enable (or re-point) the HWC bridge at runtime: the options apply
+        // to the first holochain* host call, and a live conductor is
+        // reconfigured in place.
+        async 'holochain.configure'(opts: HolochainOptions) {
+            const live = hwcConductor !== null
+            hwcOptions = opts
+            const conductor = await hwc(core, languageHost)
+            if (live) await conductor.configure(opts)
             return null
         },
     }

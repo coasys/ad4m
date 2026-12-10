@@ -14,7 +14,6 @@
 //! the provider's token counts.
 
 use anyhow::{anyhow, Result};
-use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -91,9 +90,8 @@ impl OpenAiChat {
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
         }
-        let response = request.send().await.map_err(|e| {
-            super::http::UpstreamUnreachable::new(&self.endpoint, &e, &self.api_key)
-        })?;
+        let response =
+            super::http::send_within(request, &self.endpoint, &self.api_key, self.timeout).await?;
         if !response.status().is_success() {
             let error: anyhow::Error =
                 super::http::UpstreamStatus::read(response, &self.endpoint, &self.api_key)
@@ -392,7 +390,8 @@ impl StreamState {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl RemoteChat for OpenAiChat {
     fn supports_native_tools(&self) -> bool {
         true
@@ -469,6 +468,8 @@ impl RemoteChat for OpenAiChat {
 pub struct OpenAiDiscover {
     kind: EndpointKind,
     http: reqwest::Client,
+    /// The client's bound, kept for `fetch_json`'s send wrap on wasm32.
+    timeout: Duration,
     api_key: String,
     base_url: Url,
 }
@@ -480,6 +481,7 @@ impl OpenAiDiscover {
             http: super::http::credentialed_http(timeout)
                 .build()
                 .expect("the HTTP client builds"),
+            timeout,
             api_key: api_key.to_string(),
             base_url,
         }
@@ -496,7 +498,8 @@ fn context_length(entry: &Value) -> Option<u32> {
         .map(|n| n.min(u64::from(u32::MAX)) as u32)
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl Discover for OpenAiDiscover {
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>> {
         let url = super::http::versioned_endpoint(self.base_url.clone(), "models");
@@ -504,7 +507,7 @@ impl Discover for OpenAiDiscover {
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
         }
-        let json = super::http::fetch_json(request, &url, &self.api_key).await?;
+        let json = super::http::fetch_json(request, &url, &self.api_key, self.timeout).await?;
         // A 200 without the list (a gateway's error object) is no listing: the endpoint
         // would count as reachable.
         let entries = json

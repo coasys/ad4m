@@ -8,7 +8,7 @@ use anyhow::Error as AnyError;
 use base64::prelude::*;
 use serde_json::{json, Value as JsonValue};
 
-use super::call;
+use super::{call, call_concurrent};
 use crate::languages::byte_array::ByteArray;
 use crate::languages::capability::{get_capabilities, Capability};
 use crate::languages::error::LanguageError;
@@ -26,7 +26,7 @@ pub async fn expression_get(
     if !get_capabilities(address).contains(&Capability::ExpressionGet) {
         return Ok(None);
     }
-    let result = call(
+    let result = call_concurrent(
         address,
         Capability::ExpressionGet.export_name(),
         vec![json!(expression_url)],
@@ -133,7 +133,7 @@ pub async fn set_local_agents(address: &str, agents: Vec<String>) -> Result<(), 
 }
 
 pub async fn others(address: &str) -> Result<Vec<String>, AnyError> {
-    let result = call(address, Capability::PeersRemote.export_name(), vec![]).await?;
+    let result = call_concurrent(address, Capability::PeersRemote.export_name(), vec![]).await?;
     Ok(serde_json::from_value::<Option<Vec<String>>>(result)?.unwrap_or_default())
 }
 
@@ -151,7 +151,7 @@ pub async fn set_online_status(
 }
 
 pub async fn get_online_agents(address: &str) -> Result<Vec<OnlineAgent>, AnyError> {
-    let result = call(
+    let result = call_concurrent(
         address,
         Capability::TelepresenceGetAgents.export_name(),
         vec![],
@@ -165,7 +165,7 @@ pub async fn send_signal(
     remote_agent_did: &str,
     payload: &PerspectiveExpression,
 ) -> Result<(), AnyError> {
-    call(
+    call_concurrent(
         address,
         Capability::TelepresenceSendSignal.export_name(),
         vec![json!(remote_agent_did), serde_json::to_value(payload)?],
@@ -178,7 +178,7 @@ pub async fn send_broadcast(
     address: &str,
     payload: &PerspectiveExpression,
 ) -> Result<(), AnyError> {
-    call(
+    call_concurrent(
         address,
         Capability::TelepresenceSendBroadcast.export_name(),
         vec![serde_json::to_value(payload)?],

@@ -44,7 +44,7 @@ async fn a_failed_row_write_fails_the_mirror_and_the_next_flush() {
 async fn setup() {
     thread_local!(static BOOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
     if !BOOTED.with(|b| b.replace(true)) {
-        db::open_storage(true).await;
+        db::open_storage(true).await.expect("open_storage");
         boot::boot("{}").expect("boot");
     }
 }

@@ -49,10 +49,13 @@ export const agentGetAllLocalUserDids = notAvailable('agentGetAllLocalUserDids (
 export const agentCreateSignedExpressionForUser = notAvailable('agentCreateSignedExpressionForUser (managed agents)')
 export const agentDidForUser = notAvailable('agentDidForUser (managed agents)')
 
-// Holochain (spec 7.2): the web executor runs no conductor.
-export const holochainRegisterDnas = notAvailable('Holochain')
-export const holochainCall = notAvailable('Holochain')
-export const holochainCallAsync = notAvailable('Holochain')
+// Holochain (spec 7.2): the HWC zero-arc conductor in the Worker
+// (web-executor/js/hwc). The calls are async.
+export const holochainRegisterDnas = (dnas) => host().holochainRegisterDnas(dnas)
+export const holochainCall = (nick, zome, fn, args) => host().holochainCall(nick, zome, fn, args)
+export const holochainCallAsync = (nick, zome, fn, args) =>
+    host().holochainCallAsync(nick, zome, fn, args)
+export const holochainAppInfo = (nick) => host().holochainAppInfo(nick)
 
 // HTTP fetch (spec 7.2b)
 export const httpFetch = (url, method, headers, body, maxBytes) =>
@@ -61,8 +64,10 @@ export const httpFetch = (url, method, headers, body, maxBytes) =>
 // Runtime utilities (spec 7.7)
 export const hash = (data) => host().hash(data)
 
-// Language context (spec 7.3)
-export const languageStorageDirectory = notAvailable('a language storage directory')
+// Language context (spec 7.3): the storage directory is a logical per-language
+// path — the web executor has no per-language filesystem dir, but languages
+// that only touch the value must not fail on it.
+export const languageStorageDirectory = () => `/lang-storage/${host().languageAddress()}`
 export const languageAddress = () => host().languageAddress()
 export const languageSettings = () => host().languageSettings()
 

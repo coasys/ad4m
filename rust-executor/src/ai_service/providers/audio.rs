@@ -6,7 +6,6 @@
 //! forwards what its client uploaded.
 
 use anyhow::{anyhow, Result};
-use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -37,7 +36,8 @@ pub struct TranscribeReply {
     pub content_type: String,
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait RemoteTranscribe: Send + Sync {
     /// Transcribe one file with the upstream model `model`. `fields` are further form fields,
     /// sent as given (`language`, `prompt`, `response_format`, `temperature`, ...).
@@ -168,7 +168,7 @@ impl OpenAiTranscribe {
             };
             call.await
         };
-        tokio::time::timeout(self.timeout, run)
+        crate::rt::time::timeout(self.timeout, run)
             .await
             .map_err(|elapsed| {
                 anyhow::Error::new(elapsed)
@@ -338,7 +338,8 @@ impl OpenAiTranscribe {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl RemoteTranscribe for OpenAiTranscribe {
     async fn transcribe(
         &self,
@@ -582,7 +583,7 @@ impl TranscribeFailure {
         };
         let elapsed = error
             .chain()
-            .any(|cause| cause.is::<tokio::time::error::Elapsed>());
+            .any(|cause| cause.is::<crate::rt::time::Elapsed>());
         if elapsed || http().any(reqwest::Error::is_timeout) {
             Self::Timeout
         } else if http().next().is_none() || http().any(|e| e.is_body() || e.is_decode()) {
@@ -1059,7 +1060,7 @@ mod tests {
 
         let held = crate::ai_service::endpoints::request_slot(&capped).await;
         assert!(held.is_some());
-        let waiting = tokio::time::timeout(
+        let waiting = crate::rt::time::timeout(
             Duration::from_millis(300),
             client.transcribe("m", wav(), vec![]),
         )
@@ -1076,7 +1077,7 @@ mod tests {
         // Takes the connection and never answers.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", silent.local_addr().unwrap());
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             let mut held = Vec::new();
             while let Ok((socket, _)) = silent.accept().await {
                 held.push(socket);
@@ -1087,7 +1088,7 @@ mod tests {
         let client = OpenAiTranscribe::for_endpoint(&quick).unwrap();
         let (pieces, _) = mpsc::unbounded_channel();
 
-        let outcome = tokio::time::timeout(
+        let outcome = crate::rt::time::timeout(
             Duration::from_secs(10),
             client.transcribe_pieces("m", wav(), &pieces),
         )

@@ -5,10 +5,12 @@
  *
  * Emitted on the web executor only (native boots synchronously before it
  * serves): `{ phase }` walks `wasm → files → storage → boot → ready`
- * (posted from the worker's JS side) and then `languages` — once per
+ * (posted from the worker's JS side), then `perspective <name>` — once per
+ * stored perspective, while its links restore — and `languages` — once per
  * language install, `status` `installing`, `loaded` or `failed`, the
  * address in `language` — until `done`, when the boot-time load settled.
  * A language the seed's plan names carries `index`/`total` ("n of m");
- * `pending` lists the addresses still installing.
+ * `pending` lists the addresses still installing. `detail` is a free-form
+ * line the worker logs as `[ad4m boot] …` — the split a restore measured.
  */
-export type BootProgressEvent = { phase: string, language: string | null, status: string | null, index: number | null, total: number | null, pending: Array<string> | null, error: string | null, };
+export type BootProgressEvent = { phase: string, language: string | null, status: string | null, index: number | null, total: number | null, pending: Array<string> | null, error: string | null, detail: string | null, };

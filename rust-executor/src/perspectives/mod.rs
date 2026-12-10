@@ -36,6 +36,7 @@ mod interpretation_e2e;
 #[cfg(not(target_arch = "wasm32"))]
 mod interpretation_harness_e2e;
 pub mod link_rows;
+pub(crate) mod undiscovered;
 // `pub(crate)` so test modules outside `perspectives` (e.g. the MCP flow
 // tools, which read flow state through the same loaders) can seed a real
 // `PerspectiveInstance` instead of duplicating the setup. Still `#[cfg(test)]`,
@@ -150,6 +151,11 @@ pub fn open_at_start() {
         for task in tasks {
             let _ = task.await;
         }
+        // wasm32: close the boot log's last `perspective <name>` phase — the phase is back
+        // to `ready`, so its `took` ends here (and a boot with no perspectives stays
+        // `ready`, unchanged).
+        #[cfg(target_arch = "wasm32")]
+        crate::language_host::install::emit_phase("ready", None);
         OPENED.send_replace(true);
     });
 }
@@ -168,7 +174,10 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
         .get_all_perspectives()
         .expect("Couldn't get perspectives from db");
 
-    for handle in handles {
+    // wasm32: the boot bar's "restoring <space> (n of m)" — each task's index in the plan.
+    #[cfg(target_arch = "wasm32")]
+    let total = handles.len() as u32;
+    for (index, handle) in handles.into_iter().enumerate() {
         let handle_clone = handle.clone();
 
         // Check if perspective already exists (initial quick check)
@@ -185,6 +194,25 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
 
         // Spawn async task to initialize perspective
         tasks.push(crate::rt::spawn(async move {
+            // wasm32: the boot log's per-perspective line (`[ad4m boot]`): the phase opens
+            // now, so its `took` is this perspective's open, and the detail emit below
+            // carries the split — rows read, the Oxigraph rebuild, the proofs it verified.
+            #[cfg(target_arch = "wasm32")]
+            let opened_at = crate::rt::time::Instant::now();
+            #[cfg(target_arch = "wasm32")]
+            let label = handle_clone
+                .name
+                .clone()
+                .unwrap_or_else(|| handle_clone.uuid.clone());
+            #[cfg(target_arch = "wasm32")]
+            crate::language_host::install::emit_step(
+                &format!("perspective {label}"),
+                None,
+                Some(index as u32 + 1),
+                Some(total),
+                None,
+            );
+
             let p = PerspectiveInstance::new(handle_clone.clone(), None);
 
             // wasm32: the store is in memory; rebuild it from the link rows in SQLite
@@ -192,12 +220,20 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
             // executor's own, not a pre-SPARQL store: the migration below must not read them
             // again (as peers' links, which would drop the verdict of the agent's own links).
             #[cfg(target_arch = "wasm32")]
-            match link_rows::restore(&handle_clone.uuid, &p.sparql_store).and_then(|n| {
+            let restored = match link_rows::restore(&handle_clone.uuid, &p.sparql_store, Some(&label)).and_then(|stats| {
                 crate::db_backend::db_backend().mark_perspective_as_migrated(&handle_clone.uuid)?;
-                Ok(n)
+                Ok(stats)
             }) {
-                Ok(0) => {}
-                Ok(n) => log::info!("Rebuilt {} link(s) of {} from SQLite", n, handle_clone.uuid),
+                Ok(stats) => {
+                    if stats.rows > 0 {
+                        log::info!(
+                            "Rebuilt {} link(s) of {} from SQLite",
+                            stats.rows,
+                            handle_clone.uuid
+                        );
+                    }
+                    Some(stats)
+                }
                 Err(e) => {
                     log::error!(
                         "Not opening perspective {}: its links could not be read from SQLite: {}",
@@ -206,7 +242,7 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                     );
                     return;
                 }
-            }
+            };
 
             // Run literal:// → literal: URI migration (idempotent)
             match migration::migrate_links_from_rusqlite_to_sparql(
@@ -308,6 +344,29 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                         );
                     }
                 }
+            }
+
+            // wasm32: close the boot log's split for this perspective (same phase — the
+            // `phase perspective <label> took` line ends at the next emit, which also ends
+            // the last perspective's at `languages`/`ready`).
+            #[cfg(target_arch = "wasm32")]
+            if let Some(stats) = &restored {
+                crate::language_host::install::emit_step(
+                    &format!("perspective {label}"),
+                    None,
+                    Some(index as u32 + 1),
+                    Some(total),
+                    Some(format!(
+                        "perspective {label}: {} rows read {} ms, rebuilt {} ms ({} proofs verified in {} ms, {} rejudged), opened {} ms",
+                        stats.rows,
+                        stats.read_ms,
+                        stats.rebuild_ms,
+                        stats.verified,
+                        stats.verify_ms,
+                        stats.rejudged,
+                        opened_at.elapsed().as_millis()
+                    )),
+                );
             }
 
             // Atomically check-and-insert to prevent race condition

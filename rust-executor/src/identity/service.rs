@@ -36,10 +36,7 @@ pub(super) enum Binding<'a> {
 }
 
 pub(super) fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    super::now()
 }
 
 pub(super) fn error(code: u16, message: impl Into<String>) -> WsRpcError {

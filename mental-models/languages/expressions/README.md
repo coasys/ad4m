@@ -32,6 +32,8 @@ An **expression** is data signed by an agent: `{author, timestamp, data, proof}`
 | `expression.interactions(url)` | lists the actions, from the language's optional `interactions` export |
 | `expression.interact(url, call)` | runs one action as the caller's agent: the interaction's own `execute` (TypeScript languages) or the `expressionInteract(address, name, params)` export (Rust ALDK languages) |
 
+The web executor answers both interaction methods 501 (`api/unsupported_wasm.rs`): its language host has no interaction dispatch.
+
 The parameters must parse as JSON before the executor puts them into the call script.
 
 </details>

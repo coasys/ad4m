@@ -443,6 +443,23 @@ const ONT_RECEIVED_AT: &str = "ad4m://ontology/receivedAt";
 /// SPARQL query and every export reads the default graph, so a receipt is never a link or an
 /// annotation, and [`SparqlStore::clear`] (the wipe) leaves this graph alone.
 const RECEIPTS_GRAPH: &str = "ad4m://receipts";
+/// The [`ONT_RECEIVED_AT`] value of a receipt whose time is not known: a link row from before
+/// rows kept the receipt, restored into a fresh store. It holds the receipt's place (set once,
+/// like a time) so no later write stamps the restart's clock on the statement; the judge reads
+/// it as no `received_at` (a revoke's `since` rule does not apply, and a link this store
+/// counted keeps the order Rule 5 gives it).
+const RECEIVED_UNKNOWN: &str = "unknown";
+
+/// What a reload knows of a row's receipt ([`SparqlStore::reload_rows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowReceipt {
+    /// Nothing: a statement with no receipt yet is received now (an import, a recovery).
+    Fresh,
+    /// First received at this unix-ms time (the link row kept it).
+    At(u64),
+    /// Received before, at a time nobody kept (a legacy link row): [`RECEIVED_UNKNOWN`].
+    Unknown,
+}
 const ONT_STATUS: &str = "ad4m://ontology/status";
 /// The target exactly as the link was signed, kept only when it differs from
 /// what [`storage_term_to_target_string`] renders for the stored term. See
@@ -970,8 +987,12 @@ fn receipt_iri(proof: &ExpressionProof) -> NamedNode {
     NamedNode::new_unchecked(format!("receipt:{}", &hash[..32]))
 }
 
-/// When `tx` first received the statement `proof` signs (unix ms), if it has a receipt.
-fn receipt_time(tx: &Transaction<'_>, proof: &ExpressionProof) -> Result<Option<u64>, Error> {
+/// The receipt of the statement `proof` signs in `tx`: `None` when it has none, `Some(None)`
+/// when it has one whose time is not known ([`RECEIVED_UNKNOWN`]), else `Some(Some(unix ms))`.
+fn receipt_time(
+    tx: &Transaction<'_>,
+    proof: &ExpressionProof,
+) -> Result<Option<Option<u64>>, Error> {
     let receipt = receipt_iri(proof);
     let graph = NamedNodeRef::new_unchecked(RECEIPTS_GRAPH);
     for quad in tx.quads_for_pattern(
@@ -981,25 +1002,56 @@ fn receipt_time(tx: &Transaction<'_>, proof: &ExpressionProof) -> Result<Option<
         Some(GraphNameRef::NamedNode(graph)),
     ) {
         if let Term::Literal(l) = quad?.object {
-            return Ok(l.value().parse().ok());
+            return Ok(Some(l.value().parse().ok()));
         }
     }
     Ok(None)
+}
+
+/// Puts a link row's receipt back before the row is written ([`SparqlStore::reload_rows`]):
+/// the kept time, or [`RECEIVED_UNKNOWN`] for a row that kept none. A receipt the store
+/// already holds stays (set once).
+fn restore_receipt(
+    tx: &mut Transaction<'_>,
+    proof: &ExpressionProof,
+    receipt: RowReceipt,
+) -> Result<(), Error> {
+    let value = match receipt {
+        RowReceipt::Fresh => return Ok(()),
+        RowReceipt::At(at) => at.to_string(),
+        RowReceipt::Unknown => RECEIVED_UNKNOWN.to_string(),
+    };
+    if receipt_time(tx, proof)?.is_some() {
+        return Ok(());
+    }
+    tx.insert(
+        Quad::new(
+            receipt_iri(proof),
+            NamedNode::new_unchecked(ONT_RECEIVED_AT),
+            literal(&value),
+            GraphName::NamedNode(NamedNode::new_unchecked(RECEIPTS_GRAPH)),
+        )
+        .as_ref(),
+    );
+    Ok(())
 }
 
 /// The receipt time of `link`'s proof in `tx`. A proof whose signature holds and has no
 /// receipt gets one now (`now`, unix ms); it is never rewritten, and nothing removes it, so a
 /// removal and a re-add keep the first time. A proof whose signature does not hold gets none:
 /// the time of a forgery is not the time of the statement.
+/// `holds`: `None` verifies the signature here; `Some` trusts a check the caller already ran
+/// (the link-rows rebuild, which keeps the verdict the row carried instead of verifying).
 fn receive(
     tx: &mut Transaction<'_>,
     link: &LinkExpression,
     now: u64,
+    holds: Option<bool>,
 ) -> Result<Option<u64>, Error> {
     if let Some(held) = receipt_time(tx, &link.proof)? {
-        return Ok(Some(held));
+        return Ok(held);
     }
-    if !link.signature_holds() {
+    if !holds.unwrap_or_else(|| link.signature_holds()) {
         return Ok(None);
     }
     tx.insert(receipt_quad(&link.proof, now).as_ref());
@@ -1410,6 +1462,7 @@ fn write_link_quads_proof(
         tx,
         link,
         chrono::Utc::now().timestamp_millis().max(0) as u64,
+        None,
     )?;
     let checked = if own {
         link.check_own_entered(entered, received_at)
@@ -1426,7 +1479,55 @@ fn write_link_quads_proof(
         person: checked.person,
         by_bot: checked.by_bot,
     };
+    write_link_quads_checked(tx, link, status, repair, reifier_iri, judgement)
+}
 
+/// The write of a link row's link ([`crate::db::LinkRow`], the web executor's rebuild): the
+/// row carries the verdict the store last kept for its proof, signed with the judge's
+/// version ([`crate::identity::verdict::VERIFIER_VERSION`]), so the rebuild writes it back
+/// instead of verifying the proof again. A row that cannot prove one this judge wrote is
+/// rebuilt through [`write_link_quads`], which judges the proof as any write does.
+fn write_link_quads_kept(
+    tx: &mut Transaction<'_>,
+    link: &LinkExpression,
+    status: &LinkStatus,
+    verdict: &LinkVerdict,
+) -> Result<(), Error> {
+    let reifier_iri = make_reifier_iri(link);
+    // A receipt is written for a signature that holds: every verdict but
+    // `invalid:badSignature` is one the judge gave only for a signature that holds.
+    receive(
+        tx,
+        link,
+        chrono::Utc::now().timestamp_millis().max(0) as u64,
+        Some(!matches!(
+            verdict,
+            LinkVerdict::Invalid(InvalidReason::BadSignature)
+        )),
+    )?;
+    // `person` and `by_bot` are `None`/`false`: the link rows are the web executor's, where
+    // no log names a person.
+    let judgement = Judgement {
+        keep: false,
+        valid: verdict.counts(),
+        verdict: verdict.stored(),
+        person: None,
+        by_bot: false,
+    };
+    write_link_quads_checked(tx, link, status, false, reifier_iri, judgement)
+}
+
+/// The quads of `link` written with the `judgement` its caller computed: the shared tail of
+/// [`write_link_quads_proof`] (a fresh check) and [`write_link_quads_kept`] (the verdict a
+/// link row persisted).
+fn write_link_quads_checked(
+    tx: &mut Transaction<'_>,
+    link: &LinkExpression,
+    status: &LinkStatus,
+    repair: bool,
+    reifier_iri: NamedNode,
+    judgement: Judgement,
+) -> Result<(), Error> {
     let wire_target = signed_target_annotation(link, &make_direct_triple(link).2);
     let write = if repair {
         ProofWrite::Whole
@@ -2782,6 +2883,26 @@ impl SparqlStore {
         }))
     }
 
+    /// The verdict this store keeps for `link` (its reifier's `ad4m:linkVerdict`), `None`
+    /// when the store does not hold it or kept none — a link written before verdicts. The
+    /// web executor's link rows (`perspectives::link_rows`) persist it beside the proof so a
+    /// rebuild need not judge it again.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn kept_verdict(&self, link: &LinkExpression) -> Result<Option<LinkVerdict>, Error> {
+        let reifier = make_reifier_iri(link);
+        for quad in self.store.quads_for_pattern(
+            Some(reifier.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(ONT_LINK_VERDICT)),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            if let Term::Literal(l) = quad?.object {
+                return Ok(LinkVerdict::from_stored(l.value()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Remove all triples for a link from the store.
     pub fn remove_link(&self, link: &LinkExpression) -> Result<(), Error> {
         self.delete_link(link, false).map(|_| ())
@@ -2968,6 +3089,28 @@ impl SparqlStore {
     ) -> Result<Vec<DecoratedLinkExpression>, Error> {
         // `?person` is bound in an OPTIONAL; the FILTER keeps the rows where it matched.
         let query = decorated_links_query("", &after_reifier("BOUND(?person)", after));
+        self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
+    }
+
+    /// The `valid` links stored without a person: a page of at most `limit`, in reifier order,
+    /// after the reifier `after`. After a file-store restart the cached verdict is restored but
+    /// the person is not, and the KEL cache is empty, so these rows are the ones whose signer
+    /// the boot sweep has to discover.
+    pub fn valid_links_without_person(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DecoratedLinkExpression>, Error> {
+        let query = decorated_links_query(
+            "",
+            &after_reifier(
+                &format!(
+                    "?linkVerdict = {} && !BOUND(?person)",
+                    sparql_string(&LinkVerdict::Valid.stored())
+                ),
+                after,
+            ),
+        );
         self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
     }
 
@@ -3907,13 +4050,41 @@ impl SparqlStore {
     /// store before. Do not reach for it to reorder or re-admit links in a
     /// live store.
     pub fn reload(&self, links: Vec<LinkExpression>) -> Result<(), Error> {
-        self.reload_rows(links.into_iter().map(|link| (link, false)).collect())
+        self.reload_rows(
+            links
+                .into_iter()
+                .map(|link| (link, false, None, RowReceipt::Fresh))
+                .collect(),
+        )
     }
 
     /// [`Self::reload`] with, per link, whether its write signed it (`own`, as
-    /// [`Self::add_link`] takes it): the web executor's rebuild from its link rows
-    /// (`perspectives::link_rows`), which gives each link back the verdict it was stored with.
-    pub fn reload_rows(&self, links: Vec<(LinkExpression, bool)>) -> Result<(), Error> {
+    /// [`Self::add_link`] takes it) and the verdict its row kept: the web executor's rebuild
+    /// from its link rows (`perspectives::link_rows`). A verdict the row carried is written
+    /// back without judging the proof again ([`write_link_quads_kept`]); a link without one
+    /// — a row from before verdicts were persisted, or another judge's — is judged fresh as
+    /// [`Self::reload`] judges it. Each row's receipt ([`RowReceipt`]) goes back first, so
+    /// the judge reads a revoke's `since` against the time the statement was first received,
+    /// not the restart's.
+    pub fn reload_rows(
+        &self,
+        links: Vec<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
+    ) -> Result<(), Error> {
+        self.reload_rows_progress(links, None::<fn(usize)>)
+    }
+
+    /// [`Self::reload_rows`] that reports the rows it wrote: `progress` gets
+    /// the count done on the first, every 64th and the last link — the boot
+    /// bar's "restoring <space> — n of m rows" (wasm32 callers pass it).
+    pub fn reload_rows_progress<F>(
+        &self,
+        links: Vec<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
+        progress: Option<F>,
+    ) -> Result<(), Error>
+    where
+        F: Fn(usize),
+    {
+        let total = links.len();
         {
             let _writer = self
                 .writer
@@ -3921,7 +4092,9 @@ impl SparqlStore {
                 .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
             let mut tx = self.store.start_transaction()?;
             tx.clear_graph(GraphNameRef::DefaultGraph)?;
-            for (link, own) in &links {
+            for (done, (link, own, verdict, receipt)) in
+                links.iter().enumerate().map(|(i, l)| (i + 1, l))
+            {
                 if refuse_link_metadata(link).is_err() {
                     log::warn!(
                         "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
@@ -3931,7 +4104,18 @@ impl SparqlStore {
                     );
                     continue;
                 }
-                write_link_quads(&mut tx, link, explicit_status(link)?, *own)?;
+                restore_receipt(&mut tx, &link.proof, *receipt)?;
+                match verdict {
+                    Some(verdict) => {
+                        write_link_quads_kept(&mut tx, link, explicit_status(link)?, verdict)?
+                    }
+                    None => write_link_quads(&mut tx, link, explicit_status(link)?, *own)?,
+                }
+                if let Some(report) = &progress {
+                    if done == 1 || done == total || done % 64 == 0 {
+                        report(done);
+                    }
+                }
             }
             tx.commit()?;
             self.note_write(WriteDelta::Other);
@@ -7348,6 +7532,95 @@ mod tests {
             .unwrap();
         assert_eq!(from_query.len(), 1);
         assert_eq!(from_query[0].proof.valid, Some(false));
+    }
+
+    /// A reload writes back the verdict its link row carried instead of judging the proof
+    /// again — the web executor's restart path, where re-judging every row costs a
+    /// signature check per link on every boot. A row with no verdict (one from before
+    /// verdicts were persisted, or another judge's) is judged as a fresh write is.
+    ///
+    /// Turns red on: `reload_rows` routing every row through `insert_link_triples` again —
+    /// the `Valid` verdict a forged signature could never earn reads back
+    /// `invalid:badSignature`.
+    #[test]
+    fn a_reload_writes_the_verdict_its_row_carried() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        // A proof a fresh judgement could only call `invalid:badSignature`.
+        let mut link = make_link(&signer, "ad4m://row", "ad4m://pred", "ad4m://tgt");
+        link.proof.signature = "deadbeef".into();
+        assert!(!link.signature_holds());
+
+        svc.reload_rows(vec![(
+            link.clone(),
+            false,
+            Some(LinkVerdict::Valid),
+            RowReceipt::Fresh,
+        )])
+        .unwrap();
+        assert_eq!(
+            svc.kept_verdict(&link).unwrap(),
+            Some(LinkVerdict::Valid),
+            "the row's verdict must be written back, not judged again"
+        );
+        assert!(
+            svc.received_at(&link).unwrap().is_some(),
+            "a `valid` verdict is one the judge gave only for a signature that held — \
+             the receipt goes back with it"
+        );
+
+        // A row without a verdict is judged fresh: the forged signature is caught.
+        let mut unverdicted = make_link(&signer, "ad4m://row2", "ad4m://pred", "ad4m://tgt");
+        unverdicted.proof.signature = "cafebabe".into();
+        svc.reload_rows(vec![(unverdicted.clone(), false, None, RowReceipt::Fresh)])
+            .unwrap();
+        assert_eq!(
+            svc.kept_verdict(&unverdicted).unwrap(),
+            Some(LinkVerdict::Invalid(InvalidReason::BadSignature)),
+            "a row without a verdict is judged fresh: the forged signature is caught"
+        );
+        assert_eq!(svc.received_at(&unverdicted).unwrap(), None);
+    }
+
+    /// A link row restored into a fresh store (the web executor's restart) gets back the
+    /// receipt it kept, not the restart's clock: the judge compares that time with a revoke's
+    /// `since`. A legacy row that kept none restores as "received, time unknown", and no later
+    /// write (a re-check's rewrite) stamps a time on it.
+    ///
+    /// Turns red on: the rebuild calling `receive` with the restart clock (the kept time reads
+    /// back as now), or a legacy row getting a time on its first rewrite.
+    #[test]
+    fn a_reload_restores_the_receipt_its_row_kept_and_never_invents_one() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let kept = make_link(&signer, "ad4m://kept", "ad4m://pred", "ad4m://tgt");
+        let legacy = make_link(&signer, "ad4m://legacy", "ad4m://pred", "ad4m://tgt");
+        svc.reload_rows(vec![
+            (
+                kept.clone(),
+                false,
+                Some(LinkVerdict::Valid),
+                RowReceipt::At(1_000),
+            ),
+            (
+                legacy.clone(),
+                false,
+                Some(LinkVerdict::Valid),
+                RowReceipt::Unknown,
+            ),
+        ])
+        .unwrap();
+        assert_eq!(svc.received_at(&kept).unwrap(), Some(1_000));
+        assert_eq!(svc.received_at(&legacy).unwrap(), None);
+        // A re-check's rewrite keeps both as they were.
+        svc.rejudge_link(&kept).unwrap();
+        svc.rejudge_link(&legacy).unwrap();
+        assert_eq!(svc.received_at(&kept).unwrap(), Some(1_000));
+        assert_eq!(
+            svc.received_at(&legacy).unwrap(),
+            None,
+            "a rewrite must not stamp the restart's clock on a legacy row"
+        );
     }
 
     /// Data this store did not write — hand-seeded rows, a foreign dump — can

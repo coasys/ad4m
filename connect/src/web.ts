@@ -7,7 +7,8 @@ import Ad4mConnect from "./core";
 import { Ad4mLogo, ArrowLeftIcon, CreditIcon } from "./components/icons";
 import { fetchHosts } from "./services/hostIndex";
 import type { RemoteHost, UserInfo } from "./types";
-import type { BrowserProgress, BrowserStorage } from "./browserExecutor";
+import type { BrowserProgress, BrowserStatus, BrowserStorage } from "./browserExecutor";
+import { readIceServers, writeIceServers, clearIceServers } from "./browserExecutor";
 
 import "./components/views/ConnectionOptions";
 import "./components/views/LocalAuthentication";
@@ -17,6 +18,7 @@ import "./components/views/HostBrowser";
 import "./components/views/HostDetail";
 import "./components/views/LoggedInDashboard";
 import "./components/views/BrowserAgent";
+import "./components/views/AdamStatus";
 
 type Views =
   | 'connection-options'
@@ -54,6 +56,7 @@ const styles = css`
     top: 0;
     left: 0;
     height: 100vh;
+    height: 100dvh;
     width: 100vw;
     z-index: 99999;
   }
@@ -63,6 +66,7 @@ const styles = css`
     top: 0;
     left: 0;
     height: 100vh;
+    height: 100dvh;
     width: 100vw;
     background-color: rgba(0, 0, 0, 0.5);
   }
@@ -76,11 +80,18 @@ const styles = css`
     width: calc(100vw - 30px);
     max-width: 480px;
     max-height: calc(100vh - 30px);
+    max-height: calc(100dvh - 30px);
     overflow-y: auto;
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px); /* Safari */
     display: flex;
     flex-direction: column;
+  }
+
+  /* The connected view brings its own compact header and scrolls inside its panels. */
+  .modal.connected {
+    padding: 20px;
+    overflow: hidden;
   }
 
   .modal-header {
@@ -90,6 +101,8 @@ const styles = css`
     justify-content: center;
     color: var(--ac-primary-color);
     margin: 10px 0 30px 0;
+    /* Never squeezed: a shrunk header spills its logo over the content below it. */
+    flex: 0 0 auto;
   }
 
   .modal-header > svg {
@@ -122,7 +135,23 @@ const styles = css`
   .modal-content {
     display: flex;
     flex-direction: column;
-    justify-content: center;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  /* Auto margins centre a short view and start an overflowing one at the top, where the
+     modal's scroll reaches it; justify-content: center would spill the top of a long view
+     over the header. */
+  .modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    margin-block: auto;
+  }
+
+  /* The connected view fills the modal and scrolls inside its own panels. */
+  .modal.connected .modal-body {
+    margin-block: 0;
     flex: 1 1 auto;
     min-height: 0;
   }
@@ -222,6 +251,13 @@ export class Ad4mConnectElement extends LitElement {
   @state() private browserBusy = false;
   @state() private browserStorage: BrowserStorage | null = null;
   @state() private browserProgress: BrowserProgress | null = null;
+  // "ADAM status" panel state
+  @state() private adamStatus: BrowserStatus | null = null;
+  @state() private adamStatusRefreshing = false;
+  @state() private adamCopyState: "idle" | "busy" | "copied" | "failed" = "idle";
+  private adamCopyReset?: ReturnType<typeof setTimeout>;
+  /** "Keep this data" in the Advanced tab: 'idle' | 'busy' | 'granted' | 'denied'. */
+  @state() private persistState: "idle" | "busy" | "granted" | "denied" = "idle";
   /** Aborts the background retry of the stored session (see `connectWhenReachable`). */
   private storedSessionRetry: AbortController | null = null;
 
@@ -257,6 +293,7 @@ export class Ad4mConnectElement extends LitElement {
         this.currentView = "logged-in-dashboard";
         this.modalOpen = false;
       }
+      if (this.core.browserTab) void this.refreshAdamStatus();
       // Trigger re-render to update UI based on new auth state
       this.requestUpdate();
     });
@@ -266,11 +303,18 @@ export class Ad4mConnectElement extends LitElement {
       this.browserError = `The in-browser executor did not start: ${e.detail}`;
       this.currentView = "browser-agent";
       this.modalOpen = true;
+      void this.refreshAdamStatus();
     });
-    this.core.addEventListener('browserrolechange', () => this.refreshBrowserStorage());
+    this.core.addEventListener('browserrolechange', () => {
+      this.requestUpdate();
+      this.refreshBrowserStorage();
+      void this.refreshAdamStatus();
+    });
+    this.core.addEventListener('browserleaderchange', () => void this.refreshAdamStatus());
     this.core.addEventListener('browsersaveerror', () => this.requestUpdate());
     this.core.addEventListener('browserprogress', (e: any) => {
       this.browserProgress = e.detail as BrowserProgress;
+      void this.refreshAdamStatus();
     });
 
     // Hosting events
@@ -377,6 +421,7 @@ export class Ad4mConnectElement extends LitElement {
       console.error('[Ad4m Connect UI] In-browser executor failed:', error);
       this.browserError = error instanceof Error ? error.message : String(error);
     }
+    void this.refreshAdamStatus();
   }
 
   private async browserPassphrase(create: boolean, passphrase: string) {
@@ -400,13 +445,52 @@ export class Ad4mConnectElement extends LitElement {
     this.currentView = this.core.connectedHost ? "logged-in-dashboard" : "current-state";
     this.modalOpen = true;
     this.browserStorage = null;
+    this.persistState = "idle";
     await this.refreshBrowserStorage();
+    void this.refreshAdamStatus();
   }
 
   private async refreshBrowserStorage() {
     if (!this.core.browserTab) return;
     try { this.browserStorage = await this.core.browserStorage(); }
     catch (error) { console.error('[Ad4m Connect UI] storage.status failed:', error); }
+  }
+
+  /** Re-read what the "ADAM status" panel shows; the Worker's answers are the live state. */
+  private async refreshAdamStatus() {
+    if (!this.core.browserTab || this.adamStatusRefreshing) return;
+    this.adamStatusRefreshing = true;
+    try {
+      this.adamStatus = await this.core.browserStatus();
+    } catch (error) {
+      console.error('[Ad4m Connect UI] browserStatus failed:', error);
+    } finally {
+      this.adamStatusRefreshing = false;
+    }
+  }
+
+  /** "Copy diagnostics": the status JSON plus the Worker's log tail go to the clipboard. */
+  private async copyAdamDiagnostics() {
+    this.adamCopyState = "busy";
+    clearTimeout(this.adamCopyReset);
+    try {
+      await navigator.clipboard.writeText(await this.core.browserDiagnostics());
+      this.adamCopyState = "copied";
+    } catch (error) {
+      console.error('[Ad4m Connect UI] Copying diagnostics failed:', error);
+      this.adamCopyState = "failed";
+    }
+    this.adamCopyReset = setTimeout(() => { this.adamCopyState = "idle"; }, 2500);
+  }
+
+  /** "Keep this data": ask the browser not to clear this origin's storage under pressure. */
+  private async persistStorage() {
+    if (this.persistState === "busy") return;
+    this.persistState = "busy";
+    const granted = await this.core.persistBrowserStorage();
+    this.persistState = granted ? "granted" : "denied";
+    await this.refreshBrowserStorage();
+    void this.refreshAdamStatus();
   }
 
   private async verifyLocalAd4mCode(event: CustomEvent) {
@@ -596,6 +680,38 @@ export class Ad4mConnectElement extends LitElement {
     window.location.reload();
   }
 
+  /** What the next executor start would use as its ICE servers: the stored "Calls" setting, else the app's `webExecutor.config.iceServers`. Empty when neither sets any — the field shows its placeholder, not `[]`. */
+  private get iceServersJson(): string {
+    const stored = readIceServers();
+    if (stored !== null) return JSON.stringify(stored, null, 2);
+    return this.configuredIceServers?.length ? JSON.stringify(this.configuredIceServers, null, 2) : "";
+  }
+
+  /** The app's `webExecutor.config.iceServers`, when it sets any. */
+  private get configuredIceServers(): unknown[] | undefined {
+    const webExecutor = this.core.options.webExecutor;
+    const configured = webExecutor
+      ? (webExecutor.config as { iceServers?: unknown[] } | undefined)?.iceServers
+      : undefined;
+    return configured?.length ? configured : undefined;
+  }
+
+  /** Which list `iceServersJson` is: the browser's own "Calls" setting, the app's configured list, or nothing. */
+  private get iceServersSource(): "override" | "default" | "none" {
+    if (readIceServers() !== null) return "override";
+    return this.configuredIceServers ? "default" : "none";
+  }
+
+  private saveIceServers(event: CustomEvent) {
+    writeIceServers(event.detail);
+    this.requestUpdate();
+  }
+
+  private resetIceServers() {
+    clearIceServers();
+    this.requestUpdate();
+  }
+
   private get backTarget(): Views | null {
     switch (this.currentView) {
       case "local-authentication": return "connection-options";
@@ -658,6 +774,7 @@ export class Ad4mConnectElement extends LitElement {
           .progress=${this.browserProgress}
           @create-agent=${(e: CustomEvent) => this.browserPassphrase(true, e.detail.passphrase)}
           @unlock-agent=${(e: CustomEvent) => this.browserPassphrase(false, e.detail.passphrase)}
+          @reset-ice-servers=${this.resetIceServers}
         ></browser-agent>
       `;
     }
@@ -760,11 +877,24 @@ export class Ad4mConnectElement extends LitElement {
           .port=${this.core.port}
           .authState=${this.core.authState}
           .inBrowser=${!!this.core.browserTab}
+          .client=${this.core.ad4mClient}
           .browserStorage=${this.browserStorage}
           .did=${this.core.browserAgent?.did ?? ''}
           .saveError=${this.core.browserSaveError ?? ''}
+          .iceServers=${this.iceServersJson}
+          .iceServersSource=${this.iceServersSource}
+          .adamStatus=${this.adamStatus}
+          .adamRefreshing=${this.adamStatusRefreshing}
+          .adamCopyState=${this.adamCopyState}
+          .persistState=${this.persistState}
           @close=${() => { this.modalOpen = false; }}
           @disconnect=${this.disconnect}
+          @save-ice-servers=${this.saveIceServers}
+          @reset-ice-servers=${this.resetIceServers}
+          @refresh=${this.refreshAdamStatus}
+          @copy=${this.copyAdamDiagnostics}
+          @takeover=${() => this.core.takeoverBrowserTab()}
+          @persist-storage=${this.persistStorage}
         ></current-state>
       `;
     }
@@ -772,20 +902,38 @@ export class Ad4mConnectElement extends LitElement {
 
   render() {
     if (this.modalOpen) {
+      // The connected view brings its own compact header (logo, agent, lock state, Disconnect).
+      const connected = this.currentView === "current-state";
       // Show modal
       return html`
         <div class="wrapper">
-          <div class="modal">
-            <header class="modal-header">
-              ${this.backTarget ? html`
-                <button class="back-button" aria-label="Go back" @click=${this.handleBack}>
-                  ${ArrowLeftIcon()} Back
-                </button>
-              ` : ''}
-              ${Ad4mLogo()}
-            </header>
+          <div class="modal ${connected ? 'connected' : ''}">
+            ${connected ? '' : html`
+              <header class="modal-header">
+                ${this.backTarget ? html`
+                  <button class="back-button" aria-label="Go back" @click=${this.handleBack}>
+                    ${ArrowLeftIcon()} Back
+                  </button>
+                ` : ''}
+                ${Ad4mLogo()}
+              </header>
+            `}
             <main class="modal-content">
-              ${this.renderViews()}
+              <div class="modal-body">
+                ${this.renderViews()}
+                ${!connected && this.core.browserTab ? html`
+                  <adam-status
+                    .status=${this.adamStatus}
+                    .refreshing=${this.adamStatusRefreshing}
+                    .recovery=${true}
+                    .follower=${this.core.browserTab?.role === "follower"}
+                    .copyState=${this.adamCopyState}
+                    @refresh=${this.refreshAdamStatus}
+                    @copy=${this.copyAdamDiagnostics}
+                    @takeover=${() => this.core.takeoverBrowserTab()}
+                  ></adam-status>
+                ` : ''}
+              </div>
             </main>
           </div>
           <div class="backdrop" />

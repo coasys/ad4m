@@ -1,6 +1,10 @@
 //! The link verdicts of the web executor, through its public entry points (`boot`,
-//! `dispatch`), as a page sees them. The signature is checked for real on wasm32; every
-//! signer's log is unknown (no key map in the tab). See `web/stubs/AGENTS.md`.
+//! `dispatch`), as a page sees them. The signature is checked for real on wasm32, and
+//! the signer's log is resolved as native resolves it — `identity::prepare_link_signers`
+//! asks the agent language's `identityKeyOwner` and `judge` reads the key map. Booted
+//! without a seed's `identityStore` there is no store to trust, so no log speaks for
+//! anyone: every signer resolves to `NoLog` (the agent language is never asked). A seed
+//! that trusts a store is `verdict_identity.rs`.
 #![cfg(target_arch = "wasm32")]
 
 use rust_executor::agent::{create_signed_expression_anchored, AgentContext};
@@ -68,9 +72,10 @@ async fn links_get_the_verdict_their_signature_earns() {
     swapped["author"] = json!("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
     assert_eq!(add_expression(&uuid, swapped).await, bad);
 
-    // A good unanchored link handed in already signed is checked as a peer's, whoever signed
-    // it: no log is known, so whether a log revokes its key cannot be checked. Only the write
-    // that signs a link (`addLink` above) counts it without a log.
+    // A good unanchored link handed in already signed is checked as a peer's, whoever
+    // signed it. Without a trusted store the key index is never asked (`NoLog`), and a
+    // `NoLog` signer judges an unanchored link `valid`, as on native — the old stub's
+    // `cantCheck` was never a native answer for it.
     let link = Link {
         source: "s".into(),
         predicate: Some("p".into()),
@@ -81,10 +86,11 @@ async fn links_get_the_verdict_their_signature_earns() {
     let handed_in = serde_json::to_value(handed_in).expect("serialize");
     assert_eq!(
         add_expression(&uuid, handed_in).await,
-        json!({ "kind": "cantCheck" })
+        json!({ "kind": "valid" })
     );
 
-    // A good signature over an anchor: no log is known, so it cannot be checked.
+    // The same link signed over an anchor claims a log: `NoLog` answers `invalid`, as
+    // on native.
     let link = Link {
         source: "s".into(),
         predicate: Some("p".into()),
@@ -95,6 +101,6 @@ async fn links_get_the_verdict_their_signature_earns() {
     let anchored = serde_json::to_value(anchored).expect("serialize");
     assert_eq!(
         add_expression(&uuid, anchored).await,
-        json!({ "kind": "cantCheck" })
+        json!({ "kind": "invalid", "reason": "notListed" })
     );
 }

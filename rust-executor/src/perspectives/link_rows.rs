@@ -8,12 +8,20 @@
 //!
 //! A row holds the link as the store kept it ([`SparqlStore::kept_link`]): the proof the
 //! store accepted (a resubmission with another proof does not replace a kept one), the signed
-//! target bytes, the status, the proof's anchor, and whether the write that stored that proof
-//! signed it (`own`, never downgraded by a later write of the same proof). A row is keyed on
-//! the target as the store normalises it, so a removal by any spelling of the target finds
-//! it. The verdict is not stored: the rebuild judges the kept proof again with the same `own`,
-//! as for a link that has just arrived, so it can differ from the live one when what the
-//! verdict reads (the signer's log, the fresh-head window) changed in between.
+//! target bytes, the status, the proof's anchor, whether the write that stored that proof
+//! signed it (`own`, never downgraded by a later write of the same proof), when the store
+//! first received the proof (`received_at`: the time a revoke's `since` is judged against;
+//! a legacy row without it restores as "time unknown", never as the restart's clock — see
+//! [`crate::perspectives::sparql_store::RowReceipt`]), and the verdict the store last kept for it, versioned with the judge that wrote it
+//! ([`crate::identity::verdict::VERIFIER_VERSION`]). A row is keyed on the target as the
+//! store normalises it, so a removal by any spelling of the target finds it. The rebuild
+//! trusts the persisted verdict — it is the store's own judgement of that proof — so
+//! [`restore`] re-judges only a row whose verdict is missing or another version's, and
+//! writes the verdict it computes back with the row. A persisted verdict is not final for
+//! a listed signer: the judge's inputs (the signer's key log) change while the executor
+//! runs and between runs, the re-check judges the link again when they do, what the
+//! re-check writes is mirrored back to the row, and once after boot every link stored
+//! with a person is re-judged on a refreshed log.
 //!
 //! A row write that fails is returned to the caller and latched: the next
 //! [`crate::web::db::flush`] (the host's `files.flush`, which `terminate` runs) reports it,
@@ -54,7 +62,7 @@ fn latched<T>(
     result.map_err(|e| {
         // The store already took the write; put it back to the committed rows so it serves
         // what a restart would, and the caller's early return leaves nothing half-published.
-        let rolled_back = match restore(perspective_uuid, store) {
+        let rolled_back = match restore(perspective_uuid, store, None) {
             Ok(_) => "the live store was rolled back to the stored rows".to_string(),
             Err(r) => format!(
                 "rolling the live store back to the stored rows also failed, so it holds the write until the next restart: {r}"
@@ -71,17 +79,25 @@ fn latched<T>(
     })
 }
 
-/// The row of `link` as `store` keeps it; `None` when the store does not hold it.
+/// The row of `link` as `store` keeps it, with the verdict the store keeps for it; `None`
+/// when the store does not hold it.
 #[cfg(target_arch = "wasm32")]
 fn row(
     store: &SparqlStore,
     link: &LinkExpression,
     own: bool,
 ) -> Result<Option<crate::db::LinkRow>, anyhow::Error> {
-    Ok(store.kept_link(link)?.map(|kept| crate::db::LinkRow {
+    let Some(kept) = store.kept_link(link)? else {
+        return Ok(None);
+    };
+    Ok(Some(crate::db::LinkRow {
         target_key: crate::perspectives::sparql_store::canonical_target(&kept.data.target),
         // `own` belongs to the proof this write signed; a kept older proof is not it.
         own: own && kept.proof == link.proof,
+        verdict: store
+            .kept_verdict(&kept)?
+            .map(|v| crate::identity::verdict::LinkVerdict::versioned(&v)),
+        received_at: store.received_at(&kept)?,
         link: kept,
     }))
 }
@@ -156,12 +172,110 @@ pub fn resync(perspective_uuid: &str, store: &SparqlStore) -> Result<(), anyhow:
     }
 }
 
-/// Rebuild `store` from the perspective's rows; answers how many links it read.
-pub fn restore(perspective_uuid: &str, store: &SparqlStore) -> Result<usize, anyhow::Error> {
+/// What a [`restore`] paid: the rows it read, and where its rebuild's time went — for the
+/// per-perspective boot log (`initialize_from_db`, the `[ad4m boot]` lines).
+#[cfg(target_arch = "wasm32")]
+pub struct RestoreStats {
+    /// The rows the perspective stored.
+    pub rows: usize,
+    /// `get_link_rows`.
+    pub read_ms: u64,
+    /// `reload_rows`: the quads of every row written, with a signature check only for the
+    /// rows whose verdict was missing or another judge's.
+    pub rebuild_ms: u64,
+    /// Signature checks the rebuild ran, and their total time.
+    pub verified: u64,
+    pub verify_ms: u64,
+    /// Rows judged again for a verdict they did not carry (missing or another
+    /// [`crate::identity::verdict::VERIFIER_VERSION`]); their new verdict was persisted
+    /// with them.
+    pub rejudged: usize,
+}
+
+/// Rebuild `store` from the perspective's rows; answers what it paid ([`RestoreStats`]).
+///
+/// A row's verdict is trusted only when this judge's version wrote it
+/// ([`crate::identity::verdict::LinkVerdict::from_versioned`]); the rest are judged on the
+/// rebuild and the verdict the store keeps for them is written back with the row, so the
+/// next start trusts them too.
+///
+/// `progress_label` is the perspective's name for the boot progress events: with it, the
+/// rebuild posts its row count (`status: restoring`) and, while rows are judged again,
+/// the proofs checked (`status: verifying`, through `verify_meter`). `latched` passes
+/// `None`: it is no boot step.
+#[cfg(target_arch = "wasm32")]
+pub fn restore(
+    perspective_uuid: &str,
+    store: &SparqlStore,
+    progress_label: Option<&str>,
+) -> Result<RestoreStats, anyhow::Error> {
+    let read_at = crate::rt::time::Instant::now();
     let rows = crate::db_backend::db_backend().get_link_rows(perspective_uuid)?;
+    let read_ms = read_at.elapsed().as_millis() as u64;
+
+    crate::agent::signatures::verify_meter::take();
+    let rebuild_at = crate::rt::time::Instant::now();
     let count = rows.len();
-    store.reload_rows(rows)?;
-    Ok(count)
+    let mut rejudged = Vec::new();
+    let mut reloads = Vec::with_capacity(count);
+    for row in rows {
+        let verdict = crate::identity::verdict::LinkVerdict::from_versioned(row.verdict.as_deref());
+        if verdict.is_none() {
+            rejudged.push((row.link.clone(), row.own));
+        }
+        // The receipt the row kept goes back with it; a legacy row's is unknown, never the
+        // restart's clock (a revoke's `since` would then flag what was received long before).
+        let receipt = match row.received_at {
+            Some(at) => crate::perspectives::sparql_store::RowReceipt::At(at),
+            None => crate::perspectives::sparql_store::RowReceipt::Unknown,
+        };
+        reloads.push((row.link, row.own, verdict, receipt));
+    }
+    let phase = progress_label.map(|label| format!("perspective {label}"));
+    if let Some(phase) = &phase {
+        if !rejudged.is_empty() {
+            crate::agent::signatures::verify_meter::goal(rejudged.len() as u64, phase);
+        }
+    }
+    let result = store.reload_rows_progress(
+        reloads,
+        phase.as_ref().map(|phase| {
+            |done: usize| {
+                crate::language_host::install::emit_step(
+                    phase,
+                    Some("restoring"),
+                    Some(done as u32),
+                    Some(count as u32),
+                    None,
+                );
+            }
+        }),
+    );
+    if phase.is_some() {
+        crate::agent::signatures::verify_meter::clear_goal();
+    }
+    result?;
+    let rebuild_ms = rebuild_at.elapsed().as_millis() as u64;
+    let (verified, verify_ns) = crate::agent::signatures::verify_meter::take();
+
+    // The rows the rebuild had to judge get their verdict persisted, so the next start
+    // trusts them too. A reload-skipped link (the metadata vocabulary) has no row update.
+    if !rejudged.is_empty() {
+        let mut updates = Vec::with_capacity(rejudged.len());
+        for (link, own) in &rejudged {
+            updates.extend(row(store, link, *own)?);
+        }
+        crate::db_backend::db_backend().apply_link_rows(perspective_uuid, &[], &updates)?;
+    }
+
+    Ok(RestoreStats {
+        rows: count,
+        read_ms,
+        rebuild_ms,
+        verified,
+        verify_ms: (verify_ns / 1_000_000) as u64,
+        rejudged: rejudged.len(),
+    })
 }
 
 /// Drop every row of a perspective (it was removed).

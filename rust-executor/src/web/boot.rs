@@ -30,8 +30,10 @@ use crate::api::ws_handler::{build_handler_map, HandlerMap};
 use crate::types::RequestContext;
 
 /// The app data path the agent service is given. Only a key prefix in `rt::fs`'s map: the
-/// global config keeps `app_data_path` empty, so perspectives open in-memory stores.
-const VIRTUAL_APP_PATH: &str = "/ad4m-web";
+/// global config keeps `app_data_path` empty, so perspectives open in-memory stores. The
+/// files under it are `ad4m/agent.json`, `ad4m/agentProfile.json`, `ad4m/users`, and the
+/// file-store cached language bundles (`languages/install::bundle_path`).
+pub(crate) const VIRTUAL_APP_PATH: &str = "/ad4m-web";
 
 /// What `boot` was given: a JSON object, every key optional. Unknown keys are refused.
 #[derive(Debug, Default, Deserialize)]
@@ -45,6 +47,39 @@ pub struct BootConfig {
     /// (`{"storagePath": "<dir>"}` gives a store language its shared dir).
     #[serde(default)]
     pub seed: Option<BootSeed>,
+    /// The ICE servers `sfu.getConfig` hands out for calls — the native
+    /// config's `sfu_ice_servers` over the boot channel instead of a file.
+    /// This node hosts no SFU, but the mesh calls it serves go over the same
+    /// servers; an entry's shared `secret` mints per-member credentials.
+    /// Absent or empty: the SDK falls back to public STUN.
+    #[serde(default)]
+    pub ice_servers: Option<Vec<crate::sfu::IceServerSetting>>,
+    /// Opt-in for the HWC (holo-web-conductor) bridge: the core only parses
+    /// it — the JS host (`web-executor/js/local-language.ts`) reads the same
+    /// boot JSON and starts the conductor on the first `holochain*` call.
+    /// Absent keeps those calls at their not-available answer.
+    #[serde(default)]
+    pub holochain: Option<BootHolochain>,
+}
+
+/// `BootConfig.holochain`: where the JS-side HWC conductor reaches its
+/// h2hc-linker. Every field optional — `{}` enables the bridge offline
+/// (local chain, no DHT).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BootHolochain {
+    /// The linker's HTTP API (its `/dht/*` and `/k2/*` endpoints).
+    #[serde(default)]
+    pub linker_url: Option<String>,
+    /// The linker's signal WebSocket; the JS side derives it from
+    /// `linkerUrl` when absent.
+    #[serde(default)]
+    pub linker_ws_url: Option<String>,
+    /// The deployment's k2 bootstrap URL — the zero-arc client does not
+    /// consume it (the linker does); carried so the whole deployment's
+    /// addresses live in one config object.
+    #[serde(default)]
+    pub bootstrap_url: Option<String>,
 }
 
 /// `BootConfig.seed`: a `BootstrapSeed` (runtime_service/mod.rs) with the
@@ -80,22 +115,12 @@ pub struct BootSeed {
     /// them (a JSON object, e.g. `{"storagePath": "<dir>"}`).
     #[serde(default)]
     pub language_settings: std::collections::HashMap<String, serde_json::Value>,
-    /// The seed's `identityStore` (`runtime_service::IdentityStoreSeed` on
-    /// native, the same wire shape): the store URL and keys the agent
-    /// language's `storeUrl`/`storeKeys` settings carry.
+    /// The seed's `identityStore` (`runtime_service::IdentityStoreSeed` —
+    /// the native wire type, shared through the stub's `seed` re-export):
+    /// the store URL and keys the agent language's `storeUrl`/`storeKeys`
+    /// settings carry.
     #[serde(default)]
-    pub identity_store: Option<IdentityStoreSeed>,
-}
-
-/// `IdentityStoreSeed` (runtime_service/mod.rs) for the web executor's own
-/// seed: its module is a stub here, so the wire type lives with the seed
-/// that carries it. Same fields, same names.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IdentityStoreSeed {
-    pub url: String,
-    #[serde(default)]
-    pub keys: Vec<String>,
+    pub identity_store: Option<crate::runtime_service::IdentityStoreSeed>,
 }
 
 thread_local! {
@@ -170,6 +195,7 @@ pub fn boot(config_json: &str) -> Result<(), String> {
     config.connect_holochain = Some(false);
     config.language_language_only = Some(boot_config.language_language_only.unwrap_or(false));
     config.run_dapp_server = Some(false);
+    config.sfu_ice_servers = boot_config.ice_servers;
     crate::config::set_global_config(config);
 
     // On the backend `web::db::open_storage` chose before boot (phase A2); `:memory:` when
@@ -190,10 +216,46 @@ pub fn boot(config_json: &str) -> Result<(), String> {
         }
     });
 
+    // The key-log cache and the resolver behind the link verdicts, as native
+    // `run()` starts them after the database. The cache's database is the
+    // same `ad4m_db.sqlite` under OPFS; under the file-store backend the
+    // snapshot holds only `Ad4mDb`'s own connection, so the cache is in
+    // memory and rebuilt from the store (a cache loses nothing but reads).
+    let kel_path = match crate::web::db::backend() {
+        Some(crate::web::db::Backend::Opfs) => std::path::PathBuf::from(crate::web::db::DB_FILE),
+        _ => std::path::PathBuf::from(":memory:"),
+    };
+    let identity_settings = crate::identity::IdentitySettings::from_config(
+        &crate::config::get_global_config(),
+        boot_config
+            .seed
+            .as_ref()
+            .and_then(|seed| seed.identity_store.as_ref()),
+    );
+    crate::identity::init(&kel_path, &identity_settings).map_err(|e| format!("identity: {e}"))?;
+    // The local identities' logs load on the event loop (it reads the cache,
+    // which an empty database answers empty): `identity::init`'s STARTED is
+    // set, so the link paths never wait on this.
+    crate::rt::spawn(crate::identity::load_local_identities());
+
     // The perspectives the database kept (phase A2), as native `run()` opens them. Their
     // links come from the database's `link` rows where any are left (the SPARQL migration);
     // the Oxigraph stores themselves are in memory and are rebuilt from SQLite link rows at boot.
     crate::perspectives::open_at_start();
+
+    // The AI service, in the background — native `run()` awaits it, the page's first `ai.*`
+    // call waits on `global_instance()` instead. The health loop follows it, as native.
+    // `endpoints::config::apply` is not run: `Ad4mConfig::unprepared` names no AI settings
+    // (a seed cannot carry one — `ai_endpoints`' keys come from the environment, which a
+    // Worker has none of). The page registers its endpoints through `ai.addEndpoint`, into
+    // the same `ai_endpoints` table the config would.
+    crate::rt::spawn(async {
+        if let Err(e) = crate::ai_service::AIService::init_global_instance().await {
+            log::warn!("the AI service did not start: {e}");
+            return;
+        }
+        crate::ai_service::endpoints::spawn_health_loop();
+    });
 
     let operator = RequestContext::open("", &None, ListenerReach::Loopback)
         .map_err(|e| format!("operator session: {e}"))?;
@@ -217,6 +279,12 @@ pub fn boot(config_json: &str) -> Result<(), String> {
 /// The handler map, once booted: every connection dispatches through it.
 pub(crate) fn handlers() -> Option<Arc<HandlerMap>> {
     CORE.with(|core| core.borrow().as_ref().map(|core| core.handlers.clone()))
+}
+
+/// The boot's operator context: every `ai.*` call the page's own ops make
+/// (`web::ai::transcription_feed`) runs as it, as a WorkerSocket connection does.
+pub(crate) fn operator() -> Option<Arc<RequestContext>> {
+    CORE.with(|core| core.borrow().as_ref().map(|core| core.operator.clone()))
 }
 
 /// One request frame in, its reply frame out, as on the RPC socket (`api/ws_rpc.rs`):

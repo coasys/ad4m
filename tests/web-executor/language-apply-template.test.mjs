@@ -67,11 +67,30 @@ const URL_ = 'http://web-executor.invalid';
 
 // ── The content address ──
 //
-// CIDv1 (raw codec 0x00) of a sha2-256 multihash over the bundle's bytes,
-// base58btc with the "Qm" prefix — the algorithm host_hash
-// (rust-executor/src/web/languages/mod.rs) and
-// bootstrap-languages/local/generate-seed.mjs compute. A language's
-// address is the hash of its source: fetched bytes verify themselves.
+// `content_hash` (rust-executor/src/content_hash.rs): CIDv1 (raw codec 0x55)
+// of a sha2-256 multihash over the bundle's bytes, base32-lower multibase —
+// the `bafkrei` form every new address takes. The frozen legacy form is a
+// CIDv1 (codec 0x00) of the same multihash, base58btc under a "Qm" prefix
+// (`Qmz…`): the language language's channel address is pinned to it
+// (`language_language_address`), so `languageSettings` names it under the
+// legacy hash whatever `content_hash` produces. A language's address is the
+// hash of its source: fetched bytes verify themselves.
+
+const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
+
+const base32Encode = (bytes) => {
+  let out = '', bits = 0, value = 0;
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return out;
+};
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
@@ -99,6 +118,13 @@ const base58Encode = (bytes) => {
 };
 
 const languageHash = (content) => {
+  const sha256 = createHash('sha256').update(content, 'utf8').digest();
+  const multihash = Buffer.concat([Buffer.from([0x12, 0x20]), sha256]);
+  const cidBytes = Buffer.concat([Buffer.from([0x01, 0x55]), multihash]);
+  return 'b' + base32Encode(cidBytes);
+};
+
+const legacyLanguageHash = (content) => {
   const sha256 = createHash('sha256').update(content, 'utf8').digest();
   const multihash = Buffer.concat([Buffer.from([0x12, 0x20]), sha256]);
   const cidBytes = Buffer.concat([Buffer.from([0x01, 0x00]), multihash]);
@@ -319,7 +345,9 @@ async function setUp() {
     trustedAgents: [publisher.did],
     knownLinkLanguages: [addresses.template],
     languageSettings: {
-      [addresses.languageLanguage]: { storagePath: store.dir },
+      // The language language's channel address is the legacy hash, whatever
+      // `content_hash` gives the other languages (`language_language_address`).
+      [legacyLanguageHash(sources.languageLanguage)]: { storagePath: store.dir },
       [addresses.neighbourhoodLanguage]: { storagePath: neighbourhoodStoreDir },
     },
   };
