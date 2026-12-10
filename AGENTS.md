@@ -28,7 +28,7 @@ before you work there.
 | `dapp/` | Web dapp bundled into the executor; builds against the **published** `@coasys/ad4m`, so SDK changes reach it only after a release |
 | `tests/js/` | `tests/js/AGENTS.md` (integration suites) |
 | `test-runner/` | Language test harness |
-| `docs-src/` | Docs site and language interface specs (`language-interface-spec.md`, `host-contract.md`) |
+| `docs-src/` | `docs-src/README.md` (the docs site, built and deployed by the release workflows) and the language interface specs (`language-interface-spec.md`, `host-contract.md`) |
 | `mental-models/` | `mental-models/README.md` (the mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code) |
 | `planning/` | Dated design specs |
 | `we/` | git submodule: WE (the Coasys apps), https://github.com/coasys/we. Not part of this repo's pnpm or Cargo workspace; its own `AGENTS.md` |

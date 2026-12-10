@@ -1,0 +1,30 @@
+# Builds the docs site on a pull request that changes it or what it is generated from, and uploads
+# nothing. The release workflows deploy it: publish.yml to docs.ad4m.dev, publish_staging.yml to
+# docs-staging.ad4m.dev.
+name: Docs
+
+on:
+  pull_request:
+    paths:
+      - 'docs-src/**'
+      - 'rust-executor/src/mcp/docs/**'
+      - 'core/src/**'
+      - 'pnpm-lock.yaml'
+      - '.github/actions/build-docs/**'
+      - '.github/workflows/docs.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, portability and link check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-docs

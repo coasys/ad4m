@@ -79,6 +79,50 @@ jobs:
       upload_url: ${{ needs.create-release.outputs.upload_url }}
     secrets: inherit
 
+  # The docs site, built from this commit: attached to the release and deployed to GitHub Pages
+  # (docs.ad4m.dev). The Pages source of the repository has to be "GitHub Actions".
+  docs:
+    needs:
+      - create-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-docs
+
+      - name: Pack the site
+        run: |
+          tar -czf "$RUNNER_TEMP/ad4m-docs.tar.gz" -C docs-src/out .
+          echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+      - name: Release the site
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: ${{ runner.temp }}/ad4m-docs.tar.gz
+          name: ad4m-docs-${{ env.VERSION }}.tar.gz
+          upload_url: ${{ needs.create-release.outputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs-src/out
+
+  docs-deploy:
+    needs:
+      - docs
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
   npm-publish:
     needs:
       - bootstrap-seed

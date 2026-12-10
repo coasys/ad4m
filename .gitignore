@@ -77,6 +77,8 @@ rust-executor/src/resources/alliance_*.dna
 
 .npmrc
 docs-src/out
+# The docs site is built and deployed by the release workflows, never committed.
+/docs/
 docs-src/api.md
 docs-src/typedoc
 docs-src/_book

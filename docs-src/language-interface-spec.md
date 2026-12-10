@@ -377,7 +377,7 @@ through to `perspective-commit`, and the sender's executor / friend relay
 > once the social-layer conventions (`ad4m-social-conventions.md`) are
 > implemented and deployed.
 
-See `docs/ad4m-social-conventions.md` for the full pattern: the
+See `docs-src/ad4m-social-conventions.md` for the full pattern: the
 well-known `ad4m://inbox` predicate for inbox discovery via the
 agent's public perspective, the `ad4m://friend-of` predicate for
 friends-as-a-perspective, and the friend-relay approach for offline

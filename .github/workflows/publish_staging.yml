@@ -152,6 +152,54 @@ jobs:
     secrets: inherit
 
   # ============================================================================
+  # The docs site, built from this commit: attached to the prerelease and deployed to Netlify
+  # (docs-staging.ad4m.dev). A repository has one Pages site, and production has it.
+  # ============================================================================
+  docs:
+    needs:
+      - create-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require the Netlify secrets
+        uses: ./.github/actions/require-secrets
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_DOCS_STAGING_SITE_ID: ${{ secrets.NETLIFY_DOCS_STAGING_SITE_ID }}
+        with:
+          names: NETLIFY_AUTH_TOKEN NETLIFY_DOCS_STAGING_SITE_ID
+
+      - uses: ./.github/actions/build-docs
+
+      - name: Pack the site
+        run: |
+          tar -czf "$RUNNER_TEMP/ad4m-docs.tar.gz" -C docs-src/out .
+          echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+      - name: Release the site
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: ${{ runner.temp }}/ad4m-docs.tar.gz
+          name: ad4m-docs-${{ env.VERSION }}.tar.gz
+          upload_url: ${{ needs.create-release.outputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Deployed from a folder of its own: inside the workspace the Netlify CLI asks which
+      # package is meant.
+      - name: Deploy to Netlify
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_DOCS_STAGING_SITE_ID: ${{ secrets.NETLIFY_DOCS_STAGING_SITE_ID }}
+        run: |
+          deploy="$(mktemp -d)"
+          cp -R docs-src/out "$deploy/out"
+          cd "$deploy"
+          npx --yes netlify-cli@27.25.0 deploy --prod --no-build --dir=out --site "$NETLIFY_DOCS_STAGING_SITE_ID"
+
+  # ============================================================================
   # NPM Publish - Plain ubuntu runner (no Docker needed, just TS build + publish)
   # ============================================================================
   npm-publish:

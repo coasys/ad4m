@@ -1,0 +1,43 @@
+name: Build the docs site
+description: >-
+  Builds docs-src into docs-src/out, with the portability and link checks when docs-src has them.
+  Used by the pull request check and both release workflows.
+
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+        cache: pnpm
+
+    # core too: typedoc reads core/src for the API reference.
+    - name: Install docs-src and core
+      shell: bash
+      run: pnpm install --frozen-lockfile --filter ./docs-src --filter ./core
+
+    - name: Portability check
+      shell: bash
+      working-directory: docs-src
+      run: pnpm run --if-present check:portability
+
+    - name: Build the site
+      shell: bash
+      working-directory: docs-src
+      run: pnpm run build
+
+    - name: Link check
+      shell: bash
+      working-directory: docs-src
+      run: pnpm run --if-present check:links
+
+    # From docs-src/public/CNAME. A site without it would drop the custom domain.
+    - name: Check the site has its domain
+      shell: bash
+      run: |
+        if [ "$(cat docs-src/out/CNAME)" != docs.ad4m.dev ]; then
+          echo "::error::docs-src/out/CNAME is missing or does not name docs.ad4m.dev"
+          exit 1
+        fi
