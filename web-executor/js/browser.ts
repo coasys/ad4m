@@ -70,16 +70,17 @@ export interface WebExecutor {
 
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
   const { name, persist } = resolveExecutorName(options)
-  const workerOptions: WorkerOptions = { type: 'module', name: JSON.stringify({ name, persist }) }
-  // The inline `new Worker(new URL(...), ...)` is the shape bundlers recognise as a Worker entry.
+  // The inline `new Worker(new URL(...), { type: 'module' })` is the shape bundlers recognise as a
+  // Worker entry; Vite also needs the options constant. So name and persist go in the first message.
   const worker = options.workerUrl != null
-    ? new Worker(options.workerUrl, workerOptions)
-    : new Worker(new URL('./browser-worker.ts', import.meta.url), workerOptions)
+    ? new Worker(options.workerUrl, { type: 'module', name: JSON.stringify({ name, persist }) })
+    : new Worker(new URL('./browser-worker.ts', import.meta.url), { type: 'module' })
   const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.addEventListener('message', (event) => host.receive(event.data))
   worker.addEventListener('error', (event) => host.died(`web executor Worker failed: ${event.message}`))
   try {
+    worker.postMessage({ op: 'identity', name, persist })
     host.boot(options.config ?? {}, options.logLevel)
     await host.ready
   } catch (error) {

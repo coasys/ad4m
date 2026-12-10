@@ -1,8 +1,9 @@
 // The web executor's dedicated Worker in a browser (started by browser.ts as a module Worker).
 // It loads the browser glue from web-executor/pkg/web (`bash scripts/web-executor/build.sh web`).
-// The Worker's `name` is the JSON browser.ts gives it: `{"name": "<executor name>", "persist":
-// true}` restores the core's files from the IndexedDB database of that name, writes them through
-// to it and opens the OPFS database of that name (`identity.ts`); `"persist": false` keeps both
+// browser.ts names the executor in its first message, `{op: 'identity', name, persist}` (a bundler
+// needs constant Worker options, so they cannot carry it); a Worker `name` with the same JSON is
+// the fallback. `{"name": "<executor name>", "persist": true}` restores the core's files from the
+// IndexedDB database of that name, writes them through to it and opens the OPFS database of that name (`identity.ts`); `"persist": false` keeps both
 // in memory.
 
 import init, * as glue from '../pkg/web/web_executor.js'
@@ -41,6 +42,14 @@ async function holdStorageLock(lockName: string): Promise<void> {
   })
 }
 
+// The identity message comes first, before anything the core sees: this listener is the first one.
+let identity: { name?: unknown; persist?: unknown } | null = null
+scope.addEventListener('message', (event) => {
+  if (event.data?.op !== 'identity') return
+  identity = event.data
+  event.stopImmediatePropagation()
+})
+
 // Messages that come before the core loaded wait here; the queue listener goes once the core
 // listens, so later messages are not kept for the Worker's lifetime.
 const queued: MessageEvent[] = []
@@ -64,7 +73,7 @@ const served = serveCore(glue as unknown as WebExecutorCore, {
   let name = DEFAULT_EXECUTOR_NAME
   let persist = true
   try {
-    const named = JSON.parse(scope.name || '{}') as { name?: string; persist?: boolean }
+    const named = (identity ?? JSON.parse(scope.name || '{}')) as { name?: unknown; persist?: unknown }
     if (typeof named.name === 'string') name = named.name
     if (named.persist === false) persist = false
   } catch { /* not ours: the default */ }
