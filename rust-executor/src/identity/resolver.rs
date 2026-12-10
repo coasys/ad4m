@@ -33,7 +33,9 @@ use serde_json::Value;
 use super::backend::{IdentityBackend, IdentityError};
 #[cfg(not(target_arch = "wasm32"))]
 use super::cache::{fold_log, holding_rival, Ingested, MAX_PAGES, MAX_SRC_LOG_BYTES};
-use super::cache::{scid_from, CacheError, KelCache, KeyLookup, KeyMap, PendingHold, TrustedLog};
+use super::cache::{
+    scid_from, CacheError, KelCache, KeyLookup, KeyMap, PendingHold, RefreshCheck, TrustedLog,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use super::src_fetch::{refuse_private_host, SrcFetch};
 #[cfg(not(target_arch = "wasm32"))]
@@ -1286,7 +1288,10 @@ impl Resolver {
                     continue;
                 }
             };
-            if !self.cache.refreshed_within(&scid, now, ADMIT_FRESHNESS) {
+            // One coherent read of throttle and outcome: only a recent successful refresh
+            // skips the store; a missing outcome is unknown and refetches.
+            let check = self.cache.refresh_check(&scid, now, ADMIT_FRESHNESS);
+            if check == RefreshCheck::Refetch {
                 if let Err(e) = self
                     .cache
                     .refresh(self.backend.as_ref(), &did_of(&scid))
@@ -1301,7 +1306,7 @@ impl Resolver {
                 if let Err(e) = self.cache.trusted(&scid).await {
                     log::warn!("identity: the cached log of {scid} is unreadable: {e}");
                 }
-            } else if self.cache.last_refresh_failed(&scid) {
+            } else if check == RefreshCheck::FreshFailed {
                 // Throttled after a failed refresh: no refetch within the window, but the
                 // failure stands on this hold too, so an immediate retry (a boot sweep's)
                 // cannot report success on a log the store never answered.
@@ -4558,6 +4563,28 @@ mod link_check_tests {
         assert!(hold.refresh_failures().is_empty());
         drop(hold);
         let hold = resolver.prepare_at(&signers, after + 1).await;
+        assert!(hold.refresh_failures().is_empty());
+    }
+
+    /// Interleaving (a) at the resolver: L is fresh after a successful read, but its entry is
+    /// evicted between the throttle read and the decision. `prepare` refetches instead of
+    /// skipping the store with no failure.
+    #[tokio::test]
+    async fn prepare_refetches_when_the_entry_is_evicted_at_the_decision() {
+        let log = TestLog::new(74);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let resolver = resolver_on(store.clone());
+        let device = format!("did:key:{}", log.device.key());
+        let scid = scid_from(&log.scid()).to_string();
+        let now = crate::identity::now();
+        let signers = [(device.clone(), Some(0))];
+        drop(resolver.prepare_at(&signers, now).await);
+        let reads = store.log_calls.load(Ordering::SeqCst);
+        drop(resolver.prepare_at(&signers, now + 1).await);
+        assert_eq!(store.log_calls.load(Ordering::SeqCst), reads, "throttled");
+        crate::identity::cache::evict_at_next_refresh_check(&scid);
+        let hold = resolver.prepare_at(&signers, now + 2).await;
+        assert!(store.log_calls.load(Ordering::SeqCst) > reads, "refetched");
         assert!(hold.refresh_failures().is_empty());
     }
 

@@ -10551,9 +10551,8 @@ mod tests {
         let start = chrono::Utc::now().timestamp() as u64;
         let map = global_key_map();
         map.note_confirmed(&scid, start);
-        cache.note_refreshed(&scid, start);
-        // A real read notes both; without `note_read` the attempt counts as failed.
-        cache.note_read(&scid, start);
+        // A real read notes throttle, read time and a successful outcome together.
+        cache.note_answered(&scid, start);
 
         let key = log.device.key();
         let data = create_link().normalize();

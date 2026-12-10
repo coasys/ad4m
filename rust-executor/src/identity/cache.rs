@@ -641,6 +641,58 @@ impl Drop for FetchGate<'_> {
 static ANSWERED_AT: StdMutex<Option<(String, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>> =
     StdMutex::new(None);
 
+/// One log's refresh state ([`KelCache::refresh_check`]): the throttle time of its last
+/// attempt and the outcome `(attempt number, failed)` of its latest-started refresh. One
+/// entry, so evicting it forgets both at once.
+#[derive(Clone, Copy, Debug, Default)]
+struct RefreshState {
+    at: Option<u64>,
+    outcome: Option<(u64, bool)>,
+    /// Write order, for the bound's eviction (least recently written goes).
+    touched: u64,
+}
+
+/// What a link's read does about a log's refresh ([`KelCache::refresh_check`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshCheck {
+    /// Read from the store: no entry, no outcome, or the throttle window passed.
+    Refetch,
+    /// Throttled after a successful refresh.
+    Fresh,
+    /// Throttled after a failed refresh: no refetch, the failure stands.
+    FreshFailed,
+}
+
+fn refresh_check_of(state: Option<&RefreshState>, now: u64, window: u64) -> RefreshCheck {
+    let Some(state) = state else {
+        return RefreshCheck::Refetch;
+    };
+    let fresh = state.at.is_some_and(|at| now.saturating_sub(at) < window);
+    match (fresh, state.outcome) {
+        (true, Some((_, false))) => RefreshCheck::Fresh,
+        (true, Some((_, true))) => RefreshCheck::FreshFailed,
+        _ => RefreshCheck::Refetch,
+    }
+}
+
+/// Test hook: runs once inside [`KelCache::refresh_check`]'s lock, before the decision, to
+/// place a concurrent eviction exactly between the read and the decision.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+static REFRESH_CHECK_HOOK: StdMutex<
+    Option<Box<dyn FnOnce(&mut HashMap<String, RefreshState>) + Send>>,
+> = StdMutex::new(None);
+
+/// Test hook: evicts `scid`'s entry inside the next [`KelCache::refresh_check`], between
+/// the read's lock and the decision.
+#[cfg(test)]
+pub(crate) fn evict_at_next_refresh_check(scid: &str) {
+    let scid = scid.to_string();
+    *REFRESH_CHECK_HOOK.lock().unwrap() = Some(Box::new(move |states| {
+        states.remove(&scid);
+    }));
+}
+
 /// The verified key logs, by SCID.
 pub struct KelCache {
     store: SqliteChainStore,
@@ -653,21 +705,19 @@ pub struct KelCache {
     /// cancelled mid-fetch leaves no gate a later refresh would find stale, and
     /// the map holds exactly the identities with a fetch in flight.
     fetching: StdMutex<HashMap<String, Arc<Gate>>>,
-    /// When each log last refreshed from the configured store (unix seconds), in memory only:
-    /// after a restart every log counts as stale ([`KelCache::refreshed_within`]). A failed
-    /// refresh notes one too, so a link's read keeps its backoff; a session admission counts
-    /// only `read_ok`.
-    refreshed: StdMutex<HashMap<String, u64>>,
+    /// Each log's refresh state, in memory only (after a restart every log counts as stale):
+    /// the throttle time of its last refresh attempt and the outcome of its latest-started
+    /// refresh, in ONE entry under ONE lock ([`RefreshState`]). Reads, transitions and the
+    /// bound's eviction see and change both together, so no reader can combine a "fresh"
+    /// throttle with an outcome that was evicted meanwhile ([`KelCache::refresh_check`]).
+    refresh_state: StdMutex<HashMap<String, RefreshState>>,
     /// When the store last answered each log's read (unix seconds), in memory only: what a
     /// session admission's freshness counts ([`KelCache::read_ok_within`]). A failed refresh
     /// never notes one, so an outage cannot age-stamp a stale head as fresh.
     read_ok: StdMutex<HashMap<String, u64>>,
-    /// The outcome of each log's latest-started refresh: `(attempt number, failed)`. Attempt
-    /// numbers come from `attempt_seq`, taken when a refresh starts (before any await), so a
-    /// failure of a later-started refresh is never hidden by an earlier one's success, even
-    /// when that success's store-answer time is equal or newer
-    /// ([`KelCache::last_refresh_failed`]). Separate from the freshness clocks.
-    outcome: StdMutex<HashMap<String, (u64, bool)>>,
+    /// Attempt numbers, taken when a refresh starts (before any await), so a failure of a
+    /// later-started refresh is never hidden by an earlier one's success, even when that
+    /// success's store-answer time is equal or newer. Also orders the bound's eviction.
     attempt_seq: AtomicU64,
     /// The logs the configured store answers behind the cache ([`CacheError::Behind`]), in
     /// memory only, until a refresh succeeds ([`KelCache::store_behind`]).
@@ -893,9 +943,8 @@ impl KelCache {
             meta: StdMutex::new(meta),
             chains: Mutex::new(HashMap::new()),
             fetching: StdMutex::new(HashMap::new()),
-            refreshed: StdMutex::new(HashMap::new()),
+            refresh_state: StdMutex::new(HashMap::new()),
             read_ok: StdMutex::new(HashMap::new()),
-            outcome: StdMutex::new(HashMap::new()),
             attempt_seq: AtomicU64::new(0),
             behind: StdMutex::new(HashMap::new()),
             store_keys,
@@ -1282,11 +1331,8 @@ impl KelCache {
             tx.commit().map_err(storage)?;
         }
         chains.remove(scid);
-        if let Ok(mut refreshed) = self.refreshed.lock() {
-            refreshed.remove(scid);
-        }
-        if let Ok(mut outcome) = self.outcome.lock() {
-            outcome.remove(scid);
+        if let Ok(mut state) = self.refresh_state.lock() {
+            state.remove(scid);
         }
         if let Ok(mut read_ok) = self.read_ok.lock() {
             read_ok.remove(scid);
@@ -1621,22 +1667,34 @@ impl KelCache {
         result
     }
 
-    /// Marks `scid`'s log as read from the store (or tried) at `at`. At [`REFRESHED_BOUND`] logs
-    /// the one read longest ago is forgotten, so many SCIDs (each failing read notes one) cannot
-    /// make every log stale at once.
+    /// Marks `scid`'s log as read from the store (or tried) at `at`: its throttle time. The
+    /// entry's outcome stays as it is; an entry without one reads as unknown, so it refetches
+    /// ([`KelCache::refresh_check`]). At [`REFRESHED_BOUND`] logs the least recently written
+    /// entry goes, throttle and outcome together, so many SCIDs (each failing read notes one)
+    /// cannot make every log stale at once.
     pub(crate) fn note_refreshed(&self, scid: &str, at: u64) {
-        if let Ok(mut refreshed) = self.refreshed.lock() {
-            if refreshed.len() >= REFRESHED_BOUND && !refreshed.contains_key(scid) {
-                let oldest = refreshed
-                    .iter()
-                    .min_by_key(|(_, at)| **at)
-                    .map(|(scid, _)| scid.clone());
-                if let Some(oldest) = oldest {
-                    refreshed.remove(&oldest);
-                }
+        let touched = self.attempt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.with_state(scid, touched, |state| state.at = Some(at));
+    }
+
+    /// Runs `change` on `scid`'s entry under the one lock, creating it (and evicting the least
+    /// recently written entry at the bound) when absent. `touched` orders the eviction.
+    fn with_state(&self, scid: &str, touched: u64, change: impl FnOnce(&mut RefreshState)) {
+        let Ok(mut states) = self.refresh_state.lock() else {
+            return;
+        };
+        if states.len() >= REFRESHED_BOUND && !states.contains_key(scid) {
+            let oldest = states
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(scid, _)| scid.clone());
+            if let Some(oldest) = oldest {
+                states.remove(&oldest);
             }
-            refreshed.insert(scid.to_string(), at);
         }
+        let state = states.entry(scid.to_string()).or_default();
+        state.touched = state.touched.max(touched);
+        change(state);
     }
 
     /// Marks `scid`'s log as answered by the store at `at`: a refresh that folded. A
@@ -1674,63 +1732,67 @@ impl KelCache {
             .and_then(|read_ok| read_ok.get(scid).copied())
     }
 
-    /// Whether `scid`'s log refreshed from the configured store within `window` seconds before
-    /// `now` (in this run of the executor).
-    /// Whether the last refresh of `scid`'s log in this run failed: it noted an attempt
-    /// ([`KelCache::note_refreshed`]) the store did not answer ([`KelCache::note_read`]).
-    /// Stays true until a refetch succeeds, so a retry within the throttle window still
-    /// sees the failure instead of counting the attempt as a read.
-    ///
-    /// Decided by the outcome of the latest-started attempt (attempt order), never by
-    /// comparing timestamps: an earlier-started success that answered in the same second
-    /// (or later) does not hide a later-started failure.
+    /// Whether the latest-started refresh of `scid`'s log recorded a failure. Test-only view:
+    /// `false` here does NOT mean success (a missing outcome is unknown); the resolver decides
+    /// with [`KelCache::refresh_check`].
+    #[cfg(test)]
     pub fn last_refresh_failed(&self, scid: &str) -> bool {
-        self.outcome
+        self.refresh_state
             .lock()
             .ok()
-            .and_then(|outcome| outcome.get(scid).map(|(_, failed)| *failed))
-            .unwrap_or(false)
+            .and_then(|states| states.get(scid).and_then(|state| state.outcome))
+            .is_some_and(|(_, failed)| failed)
+    }
+
+    /// One coherent read of `scid`'s throttle and outcome under the one lock: whether a link's
+    /// read may skip the store. [`RefreshCheck::Fresh`] only when the entry has BOTH a throttle
+    /// time within `window` before `now` AND a successful latest outcome;
+    /// [`RefreshCheck::FreshFailed`] when throttled after a failed one (no refetch, but the
+    /// failure stands). A missing entry, a missing outcome or an old throttle time is unknown:
+    /// [`RefreshCheck::Refetch`]. Missing never reads as success.
+    pub fn refresh_check(&self, scid: &str, now: u64, window: u64) -> RefreshCheck {
+        let Ok(states) = self.refresh_state.lock() else {
+            return RefreshCheck::Refetch;
+        };
+        #[cfg(test)]
+        let states = {
+            let mut states = states;
+            if let Some(hook) = REFRESH_CHECK_HOOK.lock().unwrap().take() {
+                hook(&mut states);
+            }
+            states
+        };
+        refresh_check_of(states.get(scid), now, window)
     }
 
     /// Records attempt `attempt`'s outcome for `scid` unless a later-started attempt already
-    /// recorded one. Bounded like [`KelCache::note_refreshed`]: the oldest attempt goes.
+    /// recorded one, in the same entry as the throttle time ([`KelCache::note_refreshed`]).
     fn note_outcome(&self, scid: &str, attempt: u64, failed: bool) {
-        let Ok(mut outcome) = self.outcome.lock() else {
-            return;
-        };
-        if outcome
-            .get(scid)
-            .is_some_and(|(latest, _)| *latest > attempt)
-        {
-            return;
-        }
-        let mut evicted = None;
-        if outcome.len() >= REFRESHED_BOUND && !outcome.contains_key(scid) {
-            evicted = outcome
-                .iter()
-                .min_by_key(|(_, (n, _))| *n)
-                .map(|(scid, _)| scid.clone());
-            if let Some(oldest) = &evicted {
-                outcome.remove(oldest);
+        let touched = self.attempt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.with_state(scid, touched, |state| {
+            if state.outcome.is_some_and(|(latest, _)| latest > attempt) {
+                return;
             }
-        }
-        outcome.insert(scid.to_string(), (attempt, failed));
-        drop(outcome);
-        // A throttle entry never outlives its outcome: a forgotten failure with a kept
-        // "fresh" mark would let the retry skip the fetch and lose the failure.
-        if let Some(oldest) = evicted {
-            if let Ok(mut refreshed) = self.refreshed.lock() {
-                refreshed.remove(&oldest);
-            }
-        }
+            state.outcome = Some((attempt, failed));
+        });
     }
 
     pub fn refreshed_within(&self, scid: &str, now: u64, window: u64) -> bool {
-        self.refreshed
+        self.refresh_state
             .lock()
             .ok()
-            .and_then(|refreshed| refreshed.get(scid).copied())
+            .and_then(|states| states.get(scid).and_then(|state| state.at))
             .is_some_and(|at| now.saturating_sub(at) < window)
+    }
+
+    /// Test fixture: `scid`'s log was read successfully at `at` (throttle, read time and a
+    /// successful outcome), as a completed [`KelCache::refresh`] leaves it.
+    #[cfg(test)]
+    pub(crate) fn note_answered(&self, scid: &str, at: u64) {
+        let attempt = self.attempt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.note_refreshed(scid, at);
+        self.note_read(scid, at);
+        self.note_outcome(scid, attempt, false);
     }
 
     /// Notes the configured store's answer for `scid`: `Some(seq)` behind the cache (the first
@@ -1970,29 +2032,124 @@ pub(crate) mod tests {
         );
         assert!(cache.refreshed_within("junk0", now, 60));
         assert!(cache.refreshed_within("another", now, 60));
-        assert_eq!(cache.refreshed.lock().unwrap().len(), REFRESHED_BOUND);
+        assert_eq!(cache.refresh_state.lock().unwrap().len(), REFRESHED_BOUND);
     }
 
-    /// Evicting a log's attempt outcome drops its throttle entry too, so the next access
-    /// refetches instead of reporting fresh with the pending failure forgotten.
+    /// At the bound, L's one entry goes as a whole: throttle and outcome together. Every
+    /// other entry is written later with a distinct, newer timestamp, and only outcomes are
+    /// churned for them (as direct refresh failures do), so L is the least recently written
+    /// entry by construction and no tie can pick it by accident. L's throttle time is also the
+    /// newest, so a timestamp-ordered throttle map would have kept it: only the coupling drops
+    /// it. Afterwards L refetches.
     #[test]
-    fn an_evicted_outcome_takes_its_throttle_entry_with_it() {
+    fn an_evicted_entry_takes_throttle_and_outcome_together() {
         let cache = trusting();
         let now = 1_000_000;
-        cache.note_refreshed("L", now);
         cache.note_outcome("L", 1, true);
-        assert!(cache.last_refresh_failed("L"));
-        assert!(cache.refreshed_within("L", now, 60));
-        for i in 0..REFRESHED_BOUND as u64 {
-            let scid = format!("other{i}");
-            cache.note_refreshed(&scid, now);
-            cache.note_outcome(&scid, 2 + i, false);
-        }
-        assert!(!cache.last_refresh_failed("L"), "L's outcome was evicted");
-        assert!(
-            !cache.refreshed_within("L", now, 60),
-            "its throttle entry went with it, so the retry refetches"
+        cache.note_refreshed("L", now + 10);
+        assert_eq!(
+            cache.refresh_check("L", now + 10, 60),
+            RefreshCheck::FreshFailed
         );
+        for i in 0..REFRESHED_BOUND as u64 - 1 {
+            let scid = format!("other{i}");
+            cache.note_outcome(&scid, 2 + i, false);
+            assert_eq!(
+                cache.refresh_check("L", now + 10, 60),
+                RefreshCheck::FreshFailed
+            );
+        }
+        // The map is full; one more new log evicts the least recently written: L.
+        cache.note_outcome("newcomer", 1_000_000, true);
+        let states = cache.refresh_state.lock().unwrap();
+        assert_eq!(states.len(), REFRESHED_BOUND);
+        assert!(!states.contains_key("L"), "L's whole entry went");
+        assert!(states.contains_key("other0"));
+        drop(states);
+        assert!(!cache.refreshed_within("L", now + 10, 60));
+        assert_eq!(
+            cache.refresh_check("L", now + 10, 60),
+            RefreshCheck::Refetch
+        );
+    }
+
+    /// Only an entry with BOTH a recent throttle time AND a successful latest outcome skips
+    /// the store. A throttle without an outcome is unknown, never success.
+    #[test]
+    fn a_missing_outcome_is_unknown_and_refetches() {
+        let cache = trusting();
+        let now = 1_000_000;
+        assert_eq!(cache.refresh_check("L", now, 60), RefreshCheck::Refetch);
+        cache.note_refreshed("L", now);
+        assert_eq!(
+            cache.refresh_check("L", now, 60),
+            RefreshCheck::Refetch,
+            "a throttle without an outcome is unknown"
+        );
+        cache.note_outcome("L", 1, false);
+        assert_eq!(cache.refresh_check("L", now, 60), RefreshCheck::Fresh);
+        assert_eq!(
+            cache.refresh_check("L", now + 60, 60),
+            RefreshCheck::Refetch
+        );
+        cache.note_outcome("M", 2, false);
+        assert_eq!(
+            cache.refresh_check("M", now, 60),
+            RefreshCheck::Refetch,
+            "an outcome without a throttle time is not fresh"
+        );
+    }
+
+    /// Interleaving (a): a reader would see L "fresh", then a concurrent eviction removes L's
+    /// outcome, then the reader decides. The hook places that eviction exactly between the
+    /// read's lock and the decision: the result is a refetch, never "fresh, not failed".
+    #[test]
+    fn an_eviction_between_read_and_decision_refetches() {
+        let cache = trusting();
+        let now = 1_000_000;
+        cache.note_answered("L", now);
+        assert_eq!(cache.refresh_check("L", now, 60), RefreshCheck::Fresh);
+        *REFRESH_CHECK_HOOK.lock().unwrap() = Some(Box::new(|states| {
+            states.remove("L");
+        }));
+        assert_eq!(cache.refresh_check("L", now, 60), RefreshCheck::Refetch);
+        // Even an eviction that left the throttle half behind (the old two-map shape) refetches.
+        cache.note_answered("L", now);
+        *REFRESH_CHECK_HOOK.lock().unwrap() = Some(Box::new(|states| {
+            states.get_mut("L").unwrap().outcome = None;
+        }));
+        assert_eq!(cache.refresh_check("L", now, 60), RefreshCheck::Refetch);
+    }
+
+    /// Interleaving (b): a refresh of L fails and records its outcome; another thread's
+    /// write evicts L's entry before the failed caller writes its throttle time. The throttle
+    /// write then makes an entry without an outcome, so the next access refetches instead of
+    /// reading "fresh, not failed".
+    #[tokio::test]
+    async fn a_failure_evicted_before_the_throttle_write_refetches() {
+        let log = TestLog::new(2);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let cache = in_memory(vec![store.key.multikey()]);
+        let scid = scid_from(&log.scid()).to_string();
+        let now = 1_000_000;
+        store.store_down.store(true, Ordering::SeqCst);
+        assert!(cache.refresh(store.as_ref(), &log.scid()).await.is_err());
+        assert!(cache.last_refresh_failed(&scid));
+        // Concurrent writes fill the bound and evict L, the least recently written.
+        for i in 0..REFRESHED_BOUND as u64 {
+            cache.note_outcome(&format!("other{i}"), 1_000 + i, true);
+        }
+        assert!(!cache.refresh_state.lock().unwrap().contains_key(&scid));
+        // The failed caller's post-error throttle write lands now.
+        cache.note_refreshed(&scid, now);
+        assert_eq!(
+            cache.refresh_check(&scid, now + 1, 60),
+            RefreshCheck::Refetch
+        );
+        // The refetch runs; once the store answers, L is fresh and not failed.
+        store.store_down.store(false, Ordering::SeqCst);
+        cache.refresh(store.as_ref(), &log.scid()).await.unwrap();
+        assert_eq!(cache.refresh_check(&scid, now + 1, 60), RefreshCheck::Fresh);
     }
 
     /// An expired "no log" answer is no answer — `lookup` already reads the
