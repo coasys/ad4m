@@ -3912,12 +3912,11 @@ impl SparqlStore {
                 })?;
                 write_link_quads(&mut tx, link, status, *own)?;
             }
+            // The commit is durable on its own (RocksDB's WAL natively, memory on
+            // wasm32): the store has no flush to call after it.
             tx.commit()?;
             self.note_write(WriteDelta::Other);
         }
-        // wasm32 stores are in memory: there is no flush and nothing to flush.
-        #[cfg(not(target_arch = "wasm32"))]
-        self.flush()?;
         Ok(())
     }
 
@@ -6285,6 +6284,27 @@ mod tests {
             assert_eq!(links[0].data.predicate.as_deref(), Some("ad4m://pred"));
             assert_eq!(links[0].data.target, "ad4m://tgt");
         }
+    }
+
+    /// #2087 merge regression: `reload_rows` must build and run on the current
+    /// (flush-less) store API, natively and persistently, and survive a reopen.
+    #[test]
+    fn test_reload_rows_persists_without_flush() {
+        let signer = TestSigner::generate();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        {
+            let store = SparqlStore::new(Some(path)).unwrap();
+            store
+                .add_link(&make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://x"))
+                .unwrap();
+            let row = make_link(&signer, "ad4m://src", "ad4m://pred", "ad4m://tgt");
+            store.reload_rows(vec![(row, true)]).unwrap();
+        }
+        let store = SparqlStore::new(Some(path)).unwrap();
+        let links = store.get_all_links(&EvalStop::none()).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].data.source, "ad4m://src");
     }
 
     #[test]
