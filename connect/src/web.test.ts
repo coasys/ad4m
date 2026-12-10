@@ -124,7 +124,8 @@ describe('<ad4m-connect> with a remoteUrl', () => {
 
     await shows('remote-authentication');
     expect(core.url).toBe(remoteUrl);
-    expect(getLocal('ad4m-url')).toBe(remoteUrl);
+    // The login stores the URL, not the form.
+    expect(getLocal('ad4m-url')).toBeNull();
   });
 
   it.each([
@@ -178,18 +179,105 @@ describe('<ad4m-connect> with a remoteUrl', () => {
     expect(view('remote-authentication')).toBeNull();
   });
 
-  it('opens on sign-in for that executor when it refuses the stored token', async () => {
+  const rpcError = (status: number, body: string) => Object.assign(new Error(body), { name: 'RpcError', status, body });
+
+  /** `connect()` as far as the auth read: a client whose `agent.status` fails with `error`, read by the real core. */
+  const authFailsWith = (core: Ad4mConnect, error: Error) =>
+    vi.spyOn(core, 'connect').mockImplementation(async () => {
+      core.ad4mClient = {
+        agent: { status: () => Promise.reject(error), isLocked: async () => false },
+        close: () => {},
+      } as any;
+      await core.checkAuth();
+      return core.ad4mClient!;
+    });
+
+  /** A stored session on `url`, the hosted node `host`. */
+  const storedSession = (url: string) => {
+    setLocal('ad4m-token', 'saved-jwt');
+    setLocal('ad4m-url', url);
+    setLocal('ad4m-last-host', JSON.stringify(host));
+  };
+
+  const quiet = () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  };
+
+  it('stays on the old executor when a failure keeps the stored token', async () => {
     executorHealth(true);
-    setLocal('ad4m-token', 'expired-jwt');
+    quiet();
+    storedSession(host.url);
     const core = coreFor({ remoteUrl });
-    vi.spyOn(core, 'connect').mockResolvedValue({} as any);
+    authFailsWith(core, rpcError(503, 'conductor not ready'));
 
     element = Ad4mConnectUI(core);
-    await element.updateComplete;
-    core.dispatchEvent(new CustomEvent('authstatechange', { detail: 'unauthenticated' }));
+
+    await shows('connection-options');
+    expect(core.token).toBe('saved-jwt');
+    // The connection options ask the local node whether it runs; nothing asks `remoteUrl`.
+    expect(fetch).not.toHaveBeenCalledWith(`${remoteUrl}/api/v1/health`, expect.anything());
+    expect(core.url).toBe(host.url);
+    expect(getLocal('ad4m-url')).toBe(host.url);
+    expect(view('remote-authentication')).toBeNull();
+  });
+
+  it('opens on sign-in for that executor when it refuses the stored token, without the old host', async () => {
+    executorHealth(true);
+    quiet();
+    storedSession(host.url);
+    const core = coreFor({ remoteUrl });
+    authFailsWith(core, rpcError(401, 'ExpiredSignature'));
+
+    element = Ad4mConnectUI(core);
 
     await shows('remote-authentication');
+    expect(core.token).toBe('');
     expect(core.url).toBe(remoteUrl);
+    expect((view('remote-authentication') as any).host).toBeNull();
+    expect(core.connectedHost).toBeNull();
+    expect(getLocal('ad4m-last-host')).toBeNull();
+  });
+
+  it('keeps the hosted node when remoteUrl is the same executor', async () => {
+    executorHealth(true);
+    quiet();
+    storedSession(host.url);
+    const core = coreFor({ remoteUrl: 'wss://hosted.example/api/v1/ws' });
+    authFailsWith(core, rpcError(401, 'ExpiredSignature'));
+
+    element = Ad4mConnectUI(core);
+
+    await shows('remote-authentication');
+    expect((view('remote-authentication') as any).host).toEqual(core.connectedHost);
+    expect(core.connectedHost?.id).toBe(host.id);
+  });
+
+  it('leaves an explicit Local Node choice alone, also when the first probe answers late', async () => {
+    quiet();
+    let answerRemote!: () => void;
+    const remoteAnswers = new Promise<void>((resolve) => { answerRemote = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      if (input.startsWith(remoteUrl)) await remoteAnswers;
+      return new Response(JSON.stringify({ status: 'ok' }));
+    }));
+    const core = coreFor({ remoteUrl });
+    authFailsWith(core, rpcError(401, 'no session'));
+    element = Ad4mConnectUI(core);
+    await element.updateComplete;
+
+    await (element as any).connectLocalNode();
+    await shows('local-authentication');
+    answerRemote();
+    await vi.waitFor(() => expect(core.isMultiUser).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(core.token).toBe('');
+    expect(view('local-authentication')).not.toBeNull();
+    expect(view('remote-authentication')).toBeNull();
+    expect(core.url).toBe(window.location.origin);
+    // One probe, the one from the start: the failed local handshake began no other.
+    expect(core.isMultiUser).toHaveBeenCalledTimes(1);
   });
 
   it('connects with the stored token and shows no form', async () => {

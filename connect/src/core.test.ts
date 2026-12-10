@@ -835,6 +835,20 @@ describe('Ad4mConnect', () => {
       expect(result).toBe(true);
       expect(conn.token).toBe('jwt-from-login');
     });
+
+    // A reload sends the stored token to the stored URL, so the two must name the same executor.
+    it('stores the issuing URL with the token, even when the connect after the login fails', async () => {
+      const { checkConnection } = await import('./utils');
+      setLocal('ad4m-url', 'https://old.example');
+      const conn = new Ad4mConnect(defaultOptions);
+      conn.url = 'https://new.example';
+      (checkConnection as any).mockRejectedValueOnce(new Error('Not an AD4M executor'));
+
+      expect(await conn.loginWithPassword('test@test.com', 'password')).toBe(false);
+
+      expect(getLocal('ad4m-token')).toBe('jwt-from-login');
+      expect(getLocal('ad4m-url')).toBe('https://new.example');
+    });
   });
 
   describe('credits', () => {

@@ -102,7 +102,8 @@ service user without root.
    WebSocket upgrade to `127.0.0.1:12400`, sets `X-Forwarded-*` (once
    coasys/ad4m#1179 lands, they make the executor see every proxied request
    as a network caller; until then it ignores them, which does not matter
-   here because the admin credential is set), returns 404 for `/api/v1/internal/`,
+   here because the admin credential is set), returns 404 for `/api/v1/internal/` (and `/internal/`, for a rollback to a
+   build from before the route move),
    sends `X-Robots-Tag: noindex`, and does not expose MCP. It sets
    `client_max_body_size 50m`, so the executor enforces its own body limits
    (guide, "Behind a reverse proxy"). Check:
