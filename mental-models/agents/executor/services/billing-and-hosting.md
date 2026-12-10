@@ -1,6 +1,6 @@
 # Billing and hosting
 
-**Billing** charges **compute credits** to managed agents for link writes and AI calls. Credits sit on the agent's `users` row, found by DID, and every charge goes into `compute_log`. **Hosting** is the executor's offer to managed agents: **host rates** per operation, a hot wallet, and credit top-ups paid through the **Unyt** DNA on the [Holochain service](holochain.md). **Free hosting** is on by default, and then nothing is billed. The Unyt DNA joins **HoloFuel MainNet** by default.
+**Billing** charges **compute credits** to managed agents for link writes and AI calls. Credits sit on the agent's `users` row, found by DID. `bill_compute` writes each charge into `compute_log`. `reserve_credits` deducts and writes no row. **Hosting** is the executor's offer to managed agents: **host rates** per operation, a hot wallet, and credit top-ups paid through the **Unyt** DNA on the [Holochain service](holochain.md). **Free hosting** is on by default, and then nothing is billed. The Unyt DNA joins **HoloFuel MainNet** by default.
 
 **Why:** A hosted executor serves many managed agents on the operator's hardware and AI keys. Billing makes that cost visible and bounded per agent. Free hosting as the default means a personal executor never bills. Payments use a Holochain currency DNA, so they need no payment provider.
 
@@ -8,17 +8,17 @@
 
 <details><summary>How it works</summary>
 
-Charging a link write:
+Charging a link write has two deductions. Both run only for a managed agent. Free hosting, or free access on that agent, skips both.
 
-1. Before the write, `check_compute_credits(did)` allows it when free hosting is on, the agent has free access, or credits > 0.
-2. After the write, `bill_compute(did, amount, operation, summary)` deducts and logs (`deduct_credits_and_log`).
-3. Only managed agents are billed. `add_link` and the other write paths call billing only when `AgentContext::managed_did()` is set. The RPC checks (`check_credits`, `reserve_credits`) allow a caller without a managed agent before they read the free-hosting flag. A flag that cannot be read refuses the call.
+1. `bill_compute` deducts the host rate and writes a `compute_log` row (`deduct_credits_and_log`). `add_link` and `update_link` do this for one link. `add_links` does it when the write is not in a batch. `link_mutations` does it for additions only. `check_compute_credits` runs before the write and allows it when free hosting is on, the agent has free access, or credits > 0.
+2. `reserve_credits` deducts `DEFAULT_LINK_WRITE` (0.25) through `deduct_agent_credits_if_available` and writes no `compute_log` row. These methods call it after the write: `perspective.addLink` (one), `perspective.addLinks` (each addition; the handler calls `link_mutations`), `perspective.linkMutations` (each addition and each removal), `perspective.addLinkExpression` (one; it does not call `bill_compute`), `perspective.mutate` (each completed op), `perspective.runInterpretation` and `perspective.runInterpretationWithHarness` (each base). `perspective.updateLink` does not call `reserve_credits`.
 
-Only local link writes (`add_link`, `add_links`, `link_mutations`, `update_link`), the AI handlers and the OpenAI-compatible routes bill. Links that arrive from link languages, Holochain gossip, SFU media and language `httpFetch` are not billed.
+The RPC checks (`check_credits`, `reserve_credits`) allow a caller without a managed agent before they read the free-hosting flag. A flag that cannot be read refuses the call. AI handlers and the OpenAI-compatible routes also bill, through `bill_compute`. Links that arrive from link languages, Holochain gossip, SFU media and language `httpFetch` are not billed.
 
 | Operation | Amount |
 |---|---|
-| link write | `host_rates["link write"]`, default 0.25 |
+| link write (`bill_compute`) | `host_rates["link write"]`, default 0.25, one `compute_log` row |
+| link write (`reserve_credits`) | `DEFAULT_LINK_WRITE`, 0.25, no `compute_log` row |
 | AI call (`bill_ai_operation`) | units × `host_rates[model name]`; 0 if the model has no price |
 
 Top-up:
