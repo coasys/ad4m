@@ -208,10 +208,19 @@ prune_snapshots() {
 # can no longer read, as the launcher does on every start.
 init_data() { "$STATE/current/ad4m-executor" init --data-path "$DATA"; }
 
-# /api/v1/health only shows that the HTTP server is up; the agent has to unlock from
-# the passphrase file too. A node that never had an agent passes on /api/v1/health
-# alone; once an agent has been seen unlocked, a build that finds none fails.
+# The health route only shows that the HTTP server is up; the agent has to unlock
+# from the passphrase file too. An executor that never had an agent passes on the
+# health route alone; once an agent has been seen unlocked, a build that finds none
+# fails.
 agent_state=
+# Whether the running build answers its health route. A build from before every
+# executor route moved under /api/ answers only /health, and a rollback can start
+# one; a later build answers /api/v1/health.
+healthy() {
+  curl -fsS --max-time 5 "$URL/api/v1/health" >/dev/null 2>&1 ||
+    curl -fsS --max-time 5 "$URL/health" >/dev/null 2>&1
+}
+
 # It probes at least once, so a slow machine cannot use up the time before
 # the first probe.
 gate() {
@@ -220,7 +229,7 @@ gate() {
   agent_state=
   deadline=$((SECONDS + GATE_SECONDS))
   while :; do
-    if curl -fsS --max-time 5 "$URL/api/v1/health" >/dev/null 2>&1; then
+    if healthy; then
       agent_state=$(AD4M_URL=$URL AD4M_ADMIN_CREDENTIAL_FILE=$CONFIG/secrets/admin-credential \
         timeout 30 node "$HERE/agent.mjs" status 2>/dev/null) || agent_state=
       [[ -n $agent_state && " $accept " == *" $agent_state "* ]] && return 0

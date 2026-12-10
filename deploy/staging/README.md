@@ -59,7 +59,9 @@ its full ref name; a tag called `origin/staging` does not count). When it has
 moved, the script builds it, stops the executor, snapshots the data
 directory, points `current` at the new build, runs `ad4m-executor init`,
 starts the executor and waits up to 180 s for `/api/v1/health` and an unlocked
-agent. A node that never had an agent passes on `/api/v1/health` alone; once an
+agent. A build from before the executor routes moved under `/api/` answers
+`/health` instead, which the gate accepts too, so a rollback can start one. An
+executor that never had an agent passes on the health route alone; once an
 agent has been unlocked, a build that finds none fails. If the new build
 does not get there, the script stops it, restores the snapshot, points
 `current` back at the build that ran before and starts that again. If a step
