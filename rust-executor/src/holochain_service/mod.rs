@@ -305,9 +305,11 @@ impl HolochainService {
         // Apply unyt space override: the unyt DNA gets its own bootstrap,
         // relay, and auth material. All other DNAs use the AD4M defaults above.
         //
-        // HC 0.7.0: SpaceNetworkOverride no longer carries signal_url — the
-        // signal-server responsibility moved to the iroh relay. We drop that
-        // field and keep bootstrap_url + relay_url + base64_auth_material.
+        // The relay credential is the same hc-auth material as the bootstrap
+        // credential, on `base64_relay_auth_material` next to this override's
+        // relay URL. The conductor applies it only when the effective relay URL
+        // is that URL and is not the conductor-wide relay. It is not copied
+        // onto the conductor-wide relay, so other DNAs do not present it.
         // The URLs come from the Unyt joining config (MainNet until a joining
         // response is stored).
         let dna_hash_opt = crate::db_backend::db_backend()
@@ -337,14 +339,7 @@ impl HolochainService {
                         dna_hash
                     );
                 }
-                config.network.space_overrides.insert(
-                    dna_hash,
-                    SpaceNetworkOverride {
-                        bootstrap_url: Some(Url2::parse(&joining.bootstrap_url)),
-                        base64_auth_material: auth_material,
-                        relay_url: Some(Url2::parse(&joining.relay_url)),
-                    },
-                );
+                apply_unyt_space_override(&mut config, &dna_hash, &joining, auth_material);
             } else {
                 log::warn!(
                     "Unyt DNA {} is not the current alliance DNA: no space override (needs reinstall)",
@@ -1128,13 +1123,42 @@ fn normalize_relay_scheme(url: &str) -> String {
     }
 }
 
+/// Space override for the Unyt DNA only.
+///
+/// `base64_relay_auth_material` is the same hc-auth material as
+/// `base64_auth_material`, stored next to `relay_url`. The conductor
+/// (`SpaceNetworkOverride::fill_cell_overrides`) copies that credential onto
+/// the space only when the effective relay URL equals this `relay_url` and
+/// that URL is not the conductor-wide relay. A different relay does not
+/// inherit it. Other DNA hashes are left untouched, and the conductor-wide
+/// relay credential is not set here.
+fn apply_unyt_space_override(
+    config: &mut ConductorConfig,
+    dna_hash: &str,
+    joining: &crate::unyt_service::JoiningConfig,
+    auth_material: Option<String>,
+) {
+    config.network.space_overrides.insert(
+        dna_hash.to_string(),
+        SpaceNetworkOverride {
+            bootstrap_url: Some(Url2::parse(&joining.bootstrap_url)),
+            relay_url: Some(Url2::parse(&joining.relay_url)),
+            base64_auth_material: auth_material.clone(),
+            base64_relay_auth_material: auth_material,
+        },
+    );
+}
+
 /// The conductor config as logged: every space override's auth material (the signed hc-auth
-/// credential of the wallet agent) is replaced by `<set>`; the rest is shown as is.
+/// credential of the wallet agent, bootstrap and relay) is replaced by `<set>`; the rest is shown as is.
 fn redacted_config_for_log(config: &ConductorConfig) -> String {
     let mut shown = config.clone();
     for o in shown.network.space_overrides.values_mut() {
         if o.base64_auth_material.is_some() {
             o.base64_auth_material = Some("<set>".to_string());
+        }
+        if o.base64_relay_auth_material.is_some() {
+            o.base64_relay_auth_material = Some("<set>".to_string());
         }
     }
     format!("{shown:#?}")
@@ -1147,17 +1171,20 @@ mod tests {
     fn the_logged_conductor_config_has_no_auth_material() {
         use holochain::conductor::config::{ConductorConfig, SpaceNetworkOverride};
         let sentinel = "SENTINEL-AUTH-MATERIAL-a1b2c3";
+        let relay_sentinel = "SENTINEL-RELAY-AUTH-MATERIAL-d4e5f6";
         let mut config = ConductorConfig::default();
         config.network.space_overrides.insert(
             "uhC0kSpace".to_string(),
             SpaceNetworkOverride {
                 bootstrap_url: None,
-                base64_auth_material: Some(sentinel.to_string()),
                 relay_url: None,
+                base64_auth_material: Some(sentinel.to_string()),
+                base64_relay_auth_material: Some(relay_sentinel.to_string()),
             },
         );
         let logged = super::redacted_config_for_log(&config);
         assert!(!logged.contains(sentinel), "{logged}");
+        assert!(!logged.contains(relay_sentinel), "{logged}");
         // The config used to start the conductor is unchanged.
         assert_eq!(
             config.network.space_overrides["uhC0kSpace"]
@@ -1165,6 +1192,70 @@ mod tests {
                 .as_deref(),
             Some(sentinel)
         );
+        assert_eq!(
+            config.network.space_overrides["uhC0kSpace"]
+                .base64_relay_auth_material
+                .as_deref(),
+            Some(relay_sentinel)
+        );
+    }
+
+    /// The Unyt DNA's override carries the bootstrap credential as its relay
+    /// credential, next to that DNA's relay URL. Another DNA is not given it,
+    /// and the conductor-wide relay credential stays unset.
+    #[test]
+    fn unyt_relay_auth_reaches_only_the_unyt_space_override() {
+        use super::apply_unyt_space_override;
+        use crate::unyt_service::JoiningConfig;
+        use holochain::conductor::config::{ConductorConfig, SpaceNetworkOverride};
+        use url2::Url2;
+
+        let mut joining = JoiningConfig::mainnet();
+        joining.bootstrap_url = "https://boot.unyt.test".into();
+        joining.relay_url = "https://relay.unyt.test".into();
+        let auth = "dGVzdC1yZWxheS1hdXRo".to_string();
+
+        let mut config = ConductorConfig::default();
+        config.network.space_overrides.insert(
+            "uhC0kOtherDna".to_string(),
+            SpaceNetworkOverride {
+                bootstrap_url: None,
+                relay_url: Some(Url2::parse("https://other.example")),
+                base64_auth_material: None,
+                base64_relay_auth_material: None,
+            },
+        );
+        apply_unyt_space_override(&mut config, "uhC0kUnytDna", &joining, Some(auth.clone()));
+
+        let unyt = &config.network.space_overrides["uhC0kUnytDna"];
+        assert_eq!(unyt.base64_auth_material.as_deref(), Some(auth.as_str()));
+        assert_eq!(
+            unyt.base64_relay_auth_material.as_deref(),
+            Some(auth.as_str())
+        );
+        assert_eq!(
+            unyt.bootstrap_url,
+            Some(Url2::parse(&joining.bootstrap_url))
+        );
+        assert_eq!(unyt.relay_url, Some(Url2::parse(&joining.relay_url)));
+
+        let other = &config.network.space_overrides["uhC0kOtherDna"];
+        assert!(other.base64_auth_material.is_none());
+        assert!(other.base64_relay_auth_material.is_none());
+        assert_eq!(config.network.space_overrides.len(), 2);
+        assert!(config.network.base64_auth_material_relay.is_none());
+        assert!(config.network.base64_auth_material_bootstrap.is_none());
+
+        let mut without_auth = ConductorConfig::default();
+        apply_unyt_space_override(&mut without_auth, "uhC0kUnytDna", &joining, None);
+        let bare = &without_auth.network.space_overrides["uhC0kUnytDna"];
+        assert!(bare.base64_auth_material.is_none());
+        assert!(bare.base64_relay_auth_material.is_none());
+        assert!(without_auth
+            .network
+            .space_overrides
+            .get("uhC0kOtherDna")
+            .is_none());
     }
 
     /// iroh >= 1.5 joins `relay` (dial) and `ping` (net_report probe) onto

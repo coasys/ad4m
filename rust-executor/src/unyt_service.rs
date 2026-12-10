@@ -744,8 +744,10 @@ pub const MAINNET_JOINING_URL: &str = "https://1-0-0-joining.unyt.co/v1";
 
 /// The network the alliance DNA joins: its DNA modifiers and its network services. It comes
 /// from the joining service (the provision of a join, `GET /v1/join/{session}/provision`, or
-/// `GET /v1/info`), stored with the provision by `runtime.unytJoin`. Until one is stored, the MainNet values
-/// the joining service published for v1.0.1 ([`JoiningConfig::mainnet`]).
+/// `GET /v1/info`), stored with the provision by `runtime.unytJoin`. Until one is stored, the
+/// MainNet values ([`JoiningConfig::mainnet`]), with bootstrap, relay and auth URLs replaced when
+/// `AD4M_UNYT_MAINNET_BOOTSTRAP_URL`, `AD4M_UNYT_MAINNET_RELAY_URL` or
+/// `AD4M_UNYT_MAINNET_AUTH_URL` is set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoiningConfig {
     pub network_seed: String,
@@ -757,7 +759,11 @@ pub struct JoiningConfig {
 }
 
 impl JoiningConfig {
-    /// MainNet, as `GET https://1-0-0-joining.unyt.co/v1/info` and the v1.0.1 release name it.
+    /// Pinned MainNet. The seed, progenitor and joining-server signer are what
+    /// `GET https://1-0-0-joining.unyt.co/v1/info` publishes. That document has no
+    /// `network_config`, so the URLs here are the fallback. An operator replaces
+    /// one with `AD4M_UNYT_MAINNET_BOOTSTRAP_URL`, `AD4M_UNYT_MAINNET_RELAY_URL`
+    /// or `AD4M_UNYT_MAINNET_AUTH_URL` ([`crate::unyt_join::mainnet_network_urls`]).
     pub fn mainnet() -> Self {
         JoiningConfig {
             network_seed: "prod-1-0-0".into(),
@@ -938,9 +944,16 @@ async fn ensure_live_cell(dna_hash: &str) -> Result<(), AnyError> {
 /// the network of the NEXT install; the installed cell's network is
 /// [`installed_network_dna_hash`].
 pub fn joining_config() -> JoiningConfig {
-    crate::unyt_join::stored_provision()
-        .map(|provision| provision.config)
-        .unwrap_or_else(JoiningConfig::mainnet)
+    if let Some(provision) = crate::unyt_join::stored_provision() {
+        return provision.config;
+    }
+    let (bootstrap_url, relay_url, auth_server_url) =
+        crate::unyt_join::mainnet_network_urls(|k| std::env::var(k).ok());
+    let mut config = JoiningConfig::mainnet();
+    config.bootstrap_url = bootstrap_url;
+    config.relay_url = relay_url;
+    config.auth_server_url = auth_server_url;
+    config
 }
 
 /// Fetch a challenge from the hc-auth `/now` endpoint, sign it with the unyt
@@ -2714,7 +2727,7 @@ mod joining_tests {
         );
     }
 
-    /// The MainNet default is the network `GET https://1-0-0-joining.unyt.co/v1/info` names.
+    /// Pinned MainNet: seed and signer from `GET /v1/info`, URLs the fallback.
     #[test]
     fn mainnet_is_the_published_holofuel_network() {
         let mainnet = JoiningConfig::mainnet();

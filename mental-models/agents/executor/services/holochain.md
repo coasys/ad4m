@@ -43,6 +43,6 @@ The **Holochain service** (`HolochainService`) runs an embedded Holochain **cond
 - [rust-executor/src/holochain_service/conductor_startup.rs](../../../../rust-executor/src/holochain_service/conductor_startup.rs): start on unlock.
 - [rust-executor/src/holochain_service/holochain_service_extension.rs](../../../../rust-executor/src/holochain_service/holochain_service_extension.rs): the 15 ops.
 - [rust-executor/src/js_core/language_bootstrap.js](../../../../rust-executor/src/js_core/language_bootstrap.js): `createHolochainDelegate` (`registerDNAs`: the language's agent key, the installs), signal registration.
-- [rust-executor/Cargo.toml](../../../../rust-executor/Cargo.toml): the Holochain dependency, a coasys fork branch (`0.7.2-space-override-coasys`).
+- [rust-executor/Cargo.toml](../../../../rust-executor/Cargo.toml): the Holochain dependency, a coasys fork branch (`feat/relay-auth-per-space`). The revision is the one `Cargo.lock` records. Language DNAs stay on `0.7.2-space-override-coasys`; that revision does not change the HDK.
 
 </details>

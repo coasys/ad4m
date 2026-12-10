@@ -39,7 +39,8 @@ exclude = [
 # up aligns the whole chain.
 #
 # The identical [patch] lives in coasys/holochain 0.7.2-space-override-coasys
-# so HC itself resolves; but cargo [patch.crates-io] does NOT propagate through
+# and in feat/relay-auth-per-space (the executor pin; it descends from that
+# branch). cargo [patch.crates-io] does NOT propagate through
 # git deps into the consuming workspace, so AD4M must redeclare it here.
 lair_keystore = { git = "https://github.com/coasys/lair.git", branch = "0.9.0-coasys-rusqlite-0.40" }
 lair_keystore_api = { git = "https://github.com/coasys/lair.git", branch = "0.9.0-coasys-rusqlite-0.40" }

@@ -53,7 +53,7 @@ fn short(handle: &LanguageRuntimeHandle) -> LanguageRuntimeHandle {
 
 /// Spawns a runtime and waits until it answers a call. A call sent to a runtime still
 /// starting its isolate waits for that, and the wait counts against the deadline.
-async fn spawn_warm_runtime(name: &str) -> (LanguageRuntimeHandle, tempfile::TempDir) {
+pub(super) async fn spawn_warm_runtime(name: &str) -> (LanguageRuntimeHandle, tempfile::TempDir) {
     let (handle, dir) = spawn_runtime(name);
     within(
         Duration::from_secs(10),
@@ -67,7 +67,7 @@ async fn spawn_warm_runtime(name: &str) -> (LanguageRuntimeHandle, tempfile::Tem
 
 /// Polls `ready` every 2 ms until it holds. `what` names it in the failure when it does not
 /// within 10 s: the limit only bounds a failing test.
-async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+pub(super) async fn until(what: &str, mut ready: impl FnMut() -> bool) {
     within(Duration::from_secs(10), what, async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(2)).await;
