@@ -1193,8 +1193,8 @@ describe('Run ADAM in this browser', () => {
         agent: { initialized: true, unlocked: true, did: 'did:key:z1' },
         executor: { version: '0.13.1-staging.25', commit: 'abc123' },
         perspectives: [
-          { uuid: 'u1', name: 'main', state: 'SYNCED', sharedUrl: 'nh://x', linkCount: 3 },
-          { uuid: 'u2', name: 'priv', state: 'PRIVATE', sharedUrl: null, linkCount: 1 },
+          { uuid: 'u1', name: 'main', state: 'SYNCED', sharedUrl: 'nh://x', linkCount: null },
+          { uuid: 'u2', name: 'priv', state: 'PRIVATE', sharedUrl: null, linkCount: null },
         ],
         storage: { backend: 'opfs' },
       });
@@ -1203,6 +1203,8 @@ describe('Run ADAM in this browser', () => {
       const diagnostics = await core.browserDiagnostics();
       const [json] = diagnostics.split('\n\n');
       expect(JSON.parse(json).agent.did).toBe('did:key:z1');
+      // The status view never pulls a full snapshot just to count links.
+      expect(client.perspective.snapshotByUUID).not.toHaveBeenCalled();
       expect(diagnostics).toContain('[log] one');
       expect(diagnostics).toContain('[log] two');
     });
