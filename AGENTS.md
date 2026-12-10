@@ -14,7 +14,7 @@ before you work there.
 | `cli/`, `rust-client/` | `ad4m` CLI binary; Rust client for the executor's WS RPC |
 | `ad4m-literal/` | `Literal`, the `literal:` URL codec; pure Rust, builds for wasm32; `ad4m-client` re-exports it |
 | `web-executor-link-test/` | a cdylib that proves the web executor links; `scripts/web-executor/check.sh` builds it. Empty on native |
-| `web-executor/` | the web executor: `ad4m-executor` for wasm32 behind `boot`, `connect`, `dispatch`, and `js/` (`WorkerSocket` for `Ad4mClient`, Worker/Node/browser entries); build `scripts/web-executor/build.sh`, tests `node tests/web-executor/{smoke,client.test,worker-death.test}.mjs`. Empty on native |
+| `web-executor/` | the web executor: `ad4m-executor` for wasm32 behind `boot`, `connect`, and `js/` (`WorkerSocket` for `Ad4mClient`, Worker/Node/browser entries); build `scripts/web-executor/build.sh` (`build.sh node test` for worker-death), tests `set -e; for f in smoke client.test worker-death.test host-faults.test worker-socket.test; do node tests/web-executor/$f.mjs; done`. Empty on native |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |

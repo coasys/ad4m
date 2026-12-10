@@ -4,16 +4,17 @@
 // `workerData.files` is a directory the core's files persist in (node-file-store.ts).
 
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 import { parentPort, workerData } from 'node:worker_threads'
 import { serveCore, type WebExecutorCore } from './worker.ts'
 import { directoryFileStore } from './node-file-store.ts'
 
 const options = (workerData ?? {}) as { glue?: string; quiet?: boolean; files?: string }
 if (options.quiet) {
-  console.error = () => {}
-  console.warn = () => {}
+  // The core's records go to console.error/warn/log/info/debug/trace by level: drop them all.
+  for (const level of ['error', 'warn', 'log', 'info', 'debug', 'trace'] as const) console[level] = () => {}
 }
-const glue = options.glue ?? new URL('../pkg/node/web_executor.js', import.meta.url).pathname
+const glue = options.glue ?? fileURLToPath(new URL('../pkg/node/web_executor.js', import.meta.url))
 const core = createRequire(import.meta.url)(glue) as WebExecutorCore
 const port = parentPort!
 const served = serveCore(core, {

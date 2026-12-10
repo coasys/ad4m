@@ -1,17 +1,34 @@
 //! The link verdicts of the web executor, through its public entry points (`boot`,
-//! `dispatch`), as a page sees them. The signature is checked for real on wasm32; every
+//! `web::session::connect`), as a page sees them. The signature is checked for real on wasm32; every
 //! signer's log is unknown (no key map in the tab). See `web/stubs/AGENTS.md`.
 #![cfg(target_arch = "wasm32")]
 
 use rust_executor::agent::{create_signed_expression_anchored, AgentContext};
 use rust_executor::types::Link;
-use rust_executor::web::boot::{boot, dispatch};
+use rust_executor::web::boot::boot;
+use rust_executor::web::session::connect;
 use serde_json::{json, Value};
 use wasm_bindgen_test::wasm_bindgen_test;
 
+/// One call on a fresh operator connection (no token), as a page's socket makes it.
 async fn call(method: &str, params: Value) -> Value {
     let frame = json!({ "id": 1, "type": method, "params": params }).to_string();
-    let reply: Value = serde_json::from_str(&dispatch(frame).await).expect("a JSON reply frame");
+    let (tx, rx) = futures::channel::oneshot::channel::<String>();
+    let tx = std::cell::RefCell::new(Some(tx));
+    let socket = connect(
+        "",
+        move |frame| {
+            if let Some(tx) = tx.borrow_mut().take() {
+                let _ = tx.send(frame);
+            }
+        },
+        |_session_ended| {},
+    )
+    .expect("connect");
+    assert!(socket.send(frame), "the connection is open");
+    let reply = rx.await.expect("a reply frame");
+    drop(socket);
+    let reply: Value = serde_json::from_str(&reply).expect("a JSON reply frame");
     match reply.get("result") {
         Some(result) => result.clone(),
         None => panic!("{method} failed: {reply}"),

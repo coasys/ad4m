@@ -275,41 +275,6 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
             // reintroduce a migration keyed on SHACL property shapes, never a
             // blanket rewrite.
 
-            // Rebuild SPARQL index from existing links
-            // Skip SPARQL rebuild if persistent store already has data
-            if p.sparql_store.has_data() {
-                log::info!(
-                    "✅ SPARQL store for perspective {} already has data, skipping rebuild",
-                    handle_clone.uuid
-                );
-            } else {
-                match p.get_links(&LinkQuery::default()).await {
-                    Ok(links) => {
-                        if !links.is_empty() {
-                            log::info!(
-                                "🔄 SPARQL REBUILD: Syncing {} links for perspective {}",
-                                links.len(),
-                                handle_clone.uuid
-                            );
-                            if let Err(e) = p.sync_existing_links_to_sparql(&links) {
-                                log::error!(
-                                    "Failed to sync links to SPARQL for perspective {}: {}",
-                                    handle_clone.uuid,
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "Failed to get links for SPARQL sync in perspective {}: {}",
-                            handle_clone.uuid,
-                            e
-                        );
-                    }
-                }
-            }
-
             // Atomically check-and-insert to prevent race condition
             // (In case multiple initializations were spawned before any completed)
             let should_start_tasks = {
@@ -872,8 +837,8 @@ pub async fn import_perspective(
     // would convert back at the store boundary. Missing status defaults to
     // Local, matching the previous decorate path (not Shared).
     // A link in the store's own metadata vocabulary is skipped, as
-    // `SparqlStore::reload` and `import_links_file` skip it: no store keeps
-    // one, and the write path refuses it, which would fail the whole import.
+    // `import_links_file` skips it: no store keeps one, and the write path
+    // refuses it, which would fail the whole import.
     let additions: Vec<crate::types::LinkExpression> = instance
         .links
         .into_iter()

@@ -3,9 +3,18 @@
 //   const host = await startWebExecutor()
 //   const ad4m = new Ad4mClient('http://web-executor', '', { webSocketImpl: host.WorkerSocket })
 //
-// Every WorkerSocket is one operator connection in the core (no token, decision 6).
+// Each WorkerSocket is one connection in the core, for the token in its URL (`?token=`); an
+// empty token is the operator.
 
 import { Worker } from 'node:worker_threads'
+
+// This entry (and the Worker) are TypeScript that Node runs by default type stripping, from 22.18.
+{
+  const [major, minor] = process.versions.node.split('.').map(Number)
+  if (major < 22 || (major === 22 && minor < 18)) {
+    throw new Error(`the web executor on Node needs Node 22.18 or later (type stripping); this is ${process.versions.node}`)
+  }
+}
 import { WorkerHost } from './WorkerSocket.ts'
 import { plannedStop } from './stop.ts'
 
@@ -57,8 +66,8 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   worker.on('message', (message) => host.receive(message))
   worker.on('error', (error) => host.died(`web executor Worker failed: ${error.message}`))
   worker.on('exit', (code) => host.died(`web executor Worker exited with code ${code}`))
-  host.boot(options.config ?? {}, options.logLevel, options.testFixture)
   try {
+    host.boot(options.config ?? {}, options.logLevel, options.testFixture)
     await host.ready
   } catch (error) {
     // The caller gets no handle to a Worker that did not boot: stop it here.

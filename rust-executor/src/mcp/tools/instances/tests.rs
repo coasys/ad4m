@@ -3576,8 +3576,6 @@ fn reifier_of(
 /// member who validly signs links in that vocabulary, on the reifier of
 /// someone else's mention, adds no second author, no later time and no "true"
 /// to a link whose signature failed; removals of those facts strip nothing.
-/// The same holds once the store is rebuilt from the links the perspective
-/// kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_links_cannot_write_or_erase_a_mentions_provenance() {
     use crate::agent::signatures::TestSigner;
@@ -3660,31 +3658,14 @@ async fn peer_links_cannot_write_or_erase_a_mentions_provenance() {
         .await
         .expect("the member's removals");
 
-    let only_the_writers_mention = |stage: &'static str| {
-        let perspective = perspective.clone();
-        let (writer, me) = (writer.did.clone(), me.did.clone());
-        async move {
-            let rows = mention_rows_of(&perspective, &me, &[]).await.mentions;
-            assert_eq!(ids_of(&rows), vec!["ad4m://post"], "{stage}: {rows:?}");
-            let mentions = rows[0]["__links"]["mentions"].as_array().unwrap();
-            assert_eq!(mentions.len(), 1, "{stage}: {rows:?}");
-            assert_eq!(mentions[0]["author"], writer.as_str(), "{stage}");
-            assert_eq!(
-                mentions[0]["timestamp"], "2026-10-01T12:01:00.000Z",
-                "{stage}"
-            );
-            assert_eq!(mentions[0]["proof"]["valid"], true, "{stage}");
-            assert_eq!(mentions[0]["data"]["target"], me.as_str(), "{stage}");
-        }
-    };
-    only_the_writers_mention("as the links arrived").await;
-
-    let kept = perspective
-        .get_links(&crate::types::LinkQuery::default())
-        .await
-        .unwrap();
-    perspective.sync_existing_links_to_sparql(&kept).unwrap();
-    only_the_writers_mention("after a rebuild from the kept links").await;
+    let rows = mention_rows_of(&perspective, &me.did, &[]).await.mentions;
+    assert_eq!(ids_of(&rows), vec!["ad4m://post"], "{rows:?}");
+    let mentions = rows[0]["__links"]["mentions"].as_array().unwrap();
+    assert_eq!(mentions.len(), 1, "{rows:?}");
+    assert_eq!(mentions[0]["author"], writer.did.as_str());
+    assert_eq!(mentions[0]["timestamp"], "2026-10-01T12:01:00.000Z");
+    assert_eq!(mentions[0]["proof"]["valid"], true);
+    assert_eq!(mentions[0]["data"]["target"], me.did.as_str());
 }
 
 // ── Containers (#1446): We's shapes as We writes them ───────────────────────

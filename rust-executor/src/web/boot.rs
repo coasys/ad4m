@@ -1,5 +1,5 @@
-//! The web executor's start, [`boot`], and its one-frame way in for tests, [`dispatch`]. The
-//! connections a page opens (the RPC socket's loop, events per connection) are `web::session`.
+//! The web executor's start, [`boot`]. The connections a page opens (the RPC socket's loop,
+//! events per connection) are `web::session`, the only way in for calls.
 //!
 //! `boot` does, in memory, the part of native `run()` (`lib_native.rs`) that ring 2 needs:
 //! the config, the database, the wallet, the agent service and the handler map. SQLite is on
@@ -10,10 +10,10 @@
 //! reload when the page restored it from a file store before `boot` (`rt::fs::restore`, phase
 //! A1); `boot` then reads the agent file in, locked. There is no HTTP server, no language runtime and no Holochain.
 //!
-//! The caller is the page that started the Worker. It is the operator, with no token
-//! (decision 6): the context is native's own for an empty token on a loopback listener of an
-//! executor without an admin credential ([`RequestContext::open`]), so the web executor adds
-//! no new way to become the operator. Any script on the page is the operator.
+//! A connection without a token is the operator: the context is native's own for an empty
+//! token on a loopback listener of an executor without an admin credential
+//! ([`RequestContext::open`]), so the web executor adds no new way to become the operator.
+//! `boot` checks that this holds. A token selects its own session (`web::session::connect`).
 //!
 //! No JS type is named here: the `web-executor` crate turns these into wasm-bindgen exports.
 
@@ -23,7 +23,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::{json, Value};
 
 use crate::agent::capabilities::ListenerReach;
 use crate::api::ws_handler::{build_handler_map, HandlerMap};
@@ -102,7 +101,6 @@ pub(crate) fn language_settings(address: &str) -> Option<serde_json::Value> {
 
 struct Core {
     handlers: Arc<HandlerMap>,
-    operator: Arc<RequestContext>,
 }
 
 thread_local! {
@@ -159,7 +157,6 @@ pub fn boot(config_json: &str) -> Result<(), String> {
     debug_assert!(operator.is_operator());
     let core = Core {
         handlers: Arc::new(build_handler_map()),
-        operator: Arc::new(operator),
     };
     CORE.with(|slot| *slot.borrow_mut() = Some(Rc::new(core)));
     SEED.with(|slot| *slot.borrow_mut() = boot_config.seed);
@@ -176,42 +173,6 @@ pub fn boot(config_json: &str) -> Result<(), String> {
 /// The handler map, once booted: every connection dispatches through it.
 pub(crate) fn handlers() -> Option<Arc<HandlerMap>> {
     CORE.with(|core| core.borrow().as_ref().map(|core| core.handlers.clone()))
-}
-
-/// One request frame in, its reply frame out, as on the RPC socket (`api/ws_rpc.rs`):
-/// `{"id", "type", "params"}` gives `{"id", "result"}` or `{"id", "error": {"code",
-/// "message", "data"?}}`. Never fails: a frame it cannot read, or a call before `boot`,
-/// answers with an error frame.
-///
-/// One frame, outside any connection: no `events.watch`, no `request.cancel`, and its context
-/// has no `connection_id`, so a live query opened here is bound to nothing. The smoke test's
-/// entry; a page uses `web::session::connect`.
-pub async fn dispatch(frame_json: String) -> String {
-    let frame: Value = match serde_json::from_str(&frame_json) {
-        Ok(frame) => frame,
-        Err(_) => return error_frame(&Value::Null, 400, "Invalid JSON"),
-    };
-    let id = frame.get("id").cloned().unwrap_or(Value::Null);
-    let Some(method) = frame.get("type").and_then(Value::as_str) else {
-        return error_frame(&id, 400, "Missing 'type' field");
-    };
-    let Some(core) = CORE.with(|core| core.borrow().clone()) else {
-        return error_frame(&id, 503, "the web executor is not booted");
-    };
-    let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
-    let reply = match core
-        .handlers
-        .dispatch(method, params, core.operator.clone())
-        .await
-    {
-        Ok(result) => json!({ "id": id, "result": result }),
-        Err(e) => json!({ "id": id, "error": e.to_wire() }),
-    };
-    reply.to_string()
-}
-
-fn error_frame(id: &Value, code: u16, message: &str) -> String {
-    json!({ "id": id, "error": { "code": code, "message": message } }).to_string()
 }
 
 // ── Attaching a link language ──

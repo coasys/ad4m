@@ -1,6 +1,7 @@
 //! The web executor: `ad4m-executor` built for wasm32, behind wasm-bindgen exports: `boot`,
-//! `connect` (one RPC connection, the Worker's `WorkerSocket`), `dispatch` (one frame, for
-//! tests), `on_panic`.
+//! `connect` (one RPC connection, the Worker's `WorkerSocket`), `on_panic`. A build with the
+//! `test-hooks` feature (`build.sh node test`) adds `panic_for_test`; a release build has no
+//! test-only export.
 //! The core's side is `rust_executor::web::boot`; this crate only turns it into JS calls and
 //! sends the core's log to the console. Empty on native.
 #![cfg(target_arch = "wasm32")]
@@ -62,9 +63,8 @@ pub fn boot(config_json: &str, log_level: Option<String>) -> Result<(), JsValue>
             .parse()
             .map_err(|_| JsValue::from_str(&format!("unknown log level {name:?}")))?,
     };
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(level);
-    }
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(level);
     boot::boot(config_json).map_err(|e| JsValue::from_str(&e))
 }
 
@@ -156,15 +156,6 @@ pub fn files_persistent() -> bool {
     rust_executor::rt::fs::is_persistent()
 }
 
-/// One request frame (`{"id", "type", "params"}`, a JSON string) in; resolves to its reply
-/// frame (`{"id", "result"}` or `{"id", "error"}`, a JSON string). Never rejects.
-#[wasm_bindgen]
-pub fn dispatch(frame_json: String) -> js_sys::Promise {
-    wasm_bindgen_futures::future_to_promise(async move {
-        Ok(JsValue::from_str(&boot::dispatch(frame_json).await))
-    })
-}
-
 /// One RPC connection: what a `WorkerSocket` holds in the Worker.
 #[wasm_bindgen]
 pub struct Connection {
@@ -190,25 +181,35 @@ impl Connection {
     }
 }
 
-/// Opens a connection as the operator (no token). Every frame the core sends on it (replies,
-/// `pong`, the events its `events.watch` asks for) goes to `on_frame(text)`; `on_closed()` runs
-/// once when the connection has ended. Throws a string before `boot`.
+/// Opens a connection for `token` (the socket URL's `?token=`; empty for the operator). Every
+/// frame the core sends on it (replies, `pong`, the events its `events.watch` asks for) goes
+/// to `on_frame(text)`; `on_closed(sessionEnded)` runs once when the connection has ended; `sessionEnded` is true
+/// when its token expired or was revoked (the socket then closes 1008, as native does). Throws
+/// `{code, reason}`, the close the socket gets, before `boot` and for a token that opens no
+/// session.
 #[wasm_bindgen]
 pub fn connect(
+    token: String,
     on_frame: js_sys::Function,
     on_closed: js_sys::Function,
 ) -> Result<Connection, JsValue> {
     let socket = rust_executor::web::session::connect(
+        &token,
         move |frame| {
             if let Err(e) = on_frame.call1(&JsValue::NULL, &JsValue::from_str(&frame)) {
                 log::warn!("on_frame threw: {e:?}");
             }
         },
-        move || {
-            let _ = on_closed.call0(&JsValue::NULL);
+        move |session_ended| {
+            let _ = on_closed.call1(&JsValue::NULL, &JsValue::from_bool(session_ended));
         },
     )
-    .map_err(|e| JsValue::from_str(&e))?;
+    .map_err(|refused| {
+        let error = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&error, &"code".into(), &refused.code.into());
+        let _ = js_sys::Reflect::set(&error, &"reason".into(), &refused.reason.into());
+        JsValue::from(error)
+    })?;
     Ok(Connection { socket })
 }
 
@@ -287,8 +288,10 @@ fn panic_hook(info: &std::panic::PanicHookInfo<'_>) {
     });
 }
 
-/// Panics with `message` in a task on the event loop, as a fault in the core would. Only for
-/// the test that a panic kills the Worker (`tests/web-executor/worker-death.test.mjs`).
+/// Panics with `message` in a task on the event loop, as a fault in the core would. Only in a
+/// `test-hooks` build, for the test that a panic kills the Worker
+/// (`tests/web-executor/worker-death.test.mjs`).
+#[cfg(feature = "test-hooks")]
 #[wasm_bindgen]
 pub fn panic_for_test(message: String) {
     wasm_bindgen_futures::spawn_local(async move { panic!("{message}") });

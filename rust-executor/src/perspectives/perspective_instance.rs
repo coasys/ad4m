@@ -969,7 +969,7 @@ impl PerspectiveInstance {
     /// its bare name (`find_class`: the least IRI of that name), loading it
     /// from the perspective's SHACL triples on cache miss. The cache keeps
     /// each key as asked; every write of SHACL (`register_shapes`, a synced
-    /// diff, a reload) clears all of it, so an IRI key and a name key never
+    /// diff) clears all of it, so an IRI key and a name key never
     /// hold a stale or another class's shape. Returns an `Arc<ModelShape>`
     /// shared across query and subscription re-evaluation.
     pub fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
@@ -1281,33 +1281,6 @@ impl PerspectiveInstance {
             batch_links,
             quad_count,
         }
-    }
-
-    /// Sync all existing links to the SPARQL (Oxigraph) store.
-    ///
-    /// Reloading the store replaces every triple in one shot, so any
-    /// `ModelShape` warmed before the reload may now reflect stale SHACL
-    /// metadata.  Flush the entire `shape_cache` so the next query
-    /// re-parses against the freshly-loaded triples.
-    pub fn sync_existing_links_to_sparql(
-        &self,
-        links: &[DecoratedLinkExpression],
-    ) -> Result<(), anyhow::Error> {
-        let link_exprs: Vec<LinkExpression> = links
-            .iter()
-            .map(|l| {
-                let mut le = LinkExpression::from(l.clone());
-                // The rusqlite source always records a status, so `None` here
-                // is a legacy anomaly. Default it to Shared at this boundary
-                // rather than letting one odd row abort the whole boot-time
-                // rebuild (the store refuses status-less inserts).
-                le.status = le.status.or(Some(LinkStatus::Shared));
-                le
-            })
-            .collect();
-        self.sparql_store.reload(link_exprs)?;
-        self.clear_shape_cache();
-        Ok(())
     }
 
     /// Attach this neighbourhood's link language as soon as it can be: at
@@ -7245,7 +7218,7 @@ impl PerspectiveInstance {
             });
             // After writes that only added links, read what they can add to
             // the kept read (late turns with old timestamps included, see
-            // `delta_read`). Anything else (no kept read, a removal or reload
+            // `delta_read`). Anything else (no kept read, a removal
             // since, a log that no longer reaches back, a scope query a delta
             // cannot follow) reads the whole transcript.
             let delta = match &kept {

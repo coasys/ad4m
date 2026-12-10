@@ -69,11 +69,39 @@ const LATE_PONG: Duration = Duration::from_secs(1);
 /// An RPC that takes longer than this from its arrival to its reply is logged.
 pub(crate) const SLOW_RPC: Duration = Duration::from_secs(2);
 
+/// What [`ConnStats::wrote`] needs of a frame, taken before the writer hands the frame off.
+#[derive(Clone, Copy)]
+pub(crate) struct Written {
+    pub(crate) len: usize,
+    pong: bool,
+}
+
+impl Written {
+    pub(crate) fn of(frame: &str) -> Self {
+        Self {
+            len: frame.len(),
+            pong: frame == PONG,
+        }
+    }
+}
+
 impl ConnStats {
     pub(crate) fn sent(&self, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         self.bytes_sent.fetch_add(bytes as u64, Relaxed);
         self.frames_sent.fetch_add(1, Relaxed);
+    }
+
+    /// The writer wrote a frame it measured with [`Written::of`] before the send: count it as
+    /// sent and, when it is a pong, pop the ping the reader recorded for it (logged when
+    /// late), so the ping queue does not grow. `queued` is the number of frames still waiting
+    /// in the writer. Both writers (the axum socket and the web executor's connection) call
+    /// it after each frame they wrote.
+    pub(crate) fn wrote(&self, frame: Written, ctx: Option<&RequestContext>, queued: usize) {
+        if frame.pong {
+            self.pong_left(ctx, queued);
+        }
+        self.sent(frame.len);
     }
 
     pub(crate) fn bytes_sent(&self) -> u64 {
@@ -527,14 +555,38 @@ fn outcome(response: &str) -> String {
         .map_or("ok".to_string(), |code| format!("error:{code}"))
 }
 
-/// Serve one connection until `incoming` ends or the token stops working:
-/// answer each client message and forward `events`, a stream built with the
-/// connection's [`Connection::interest`] and its `connection_id`. When the
+/// Serve one connection until `incoming` ends or the token stops working. A transport
+/// supplies only frames in (`incoming`) and frames out (the connection's `tx`): the event
+/// stream comes from the connection's own context. An authenticated session gets
+/// `build_event_stream` with the connection's [`Connection::interest`] and its
+/// `connection_id`; an anonymous one (no token, for example on an executor that has an admin
+/// credential) gets a stream that never yields. The stream carries the updates of the live
+/// queries this connection opens, watched or not.
+pub(crate) async fn serve<S>(conn: Connection, incoming: S)
+where
+    S: futures::Stream<Item = String>,
+{
+    let events: EventStream = if conn.ctx.session.is_authenticated() {
+        super::events_ws::build_event_stream(
+            conn.ctx.session.clone(),
+            conn.interest(),
+            conn.ctx.connection_id.clone(),
+        )
+        .await
+    } else {
+        Box::pin(futures::stream::pending())
+    };
+    serve_with_events(conn, incoming, events).await;
+}
+
+/// [`serve`] with a given event stream: answer each client message and forward `events`, a
+/// stream built with the connection's [`Connection::interest`] and its `connection_id`. Tests
+/// use it to supply a stream for a listener of their choice. When the
 /// client is gone the event task stops, the connection's subscriptions end,
 /// and calls still in flight finish and reply to `tx`. `events` ends when the
 /// token stops working (see `build_event_stream`), and that ends the session
 /// too.
-pub(crate) async fn serve<S>(conn: Connection, incoming: S, mut events: EventStream)
+pub(crate) async fn serve_with_events<S>(conn: Connection, incoming: S, mut events: EventStream)
 where
     S: futures::Stream<Item = String>,
 {

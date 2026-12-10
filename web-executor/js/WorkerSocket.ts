@@ -5,8 +5,10 @@
 //
 //   new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })
 //
-// The URL and token are ignored: every socket is one operator connection in the core
-// (decision 6). As a real socket, it opens on a later task (the client sets its handlers
+// The token is the URL's `?token=` (where `ApiClient` puts it): it selects the session and
+// its capabilities, as on the native socket; an empty one is the operator. A token that opens
+// no session gets the open and then the close native sends (1008, or 1013 for a locked
+// wallet). As a real socket, it opens on a later task (the client sets its handlers
 // first), and closes on a later task too.
 
 import { CLOSE_DEAD, type FromWorker, type ToWorker } from './protocol.ts'
@@ -125,11 +127,10 @@ export class WorkerHost implements SocketBackend {
     this.#resolveDead(reason)
   }
 
-  /** @internal */ _open(socket: SocketEnd): number | null {
+  /** @internal */ _register(socket: SocketEnd): number | null {
     if (this.#deadReason !== null) return null
     const cid = ++this.#nextCid
     this.#sockets.set(cid, socket)
-    this.#post({ op: 'connect', cid })
     return cid
   }
 
@@ -144,6 +145,28 @@ export class WorkerHost implements SocketBackend {
 
   /** @internal */ _post(message: ToWorker): void {
     this.#post(message)
+  }
+}
+
+/**
+ * The `?token=` of a socket URL, as the native socket reads it: empty only when the URL is
+ * valid and has none (the operator). Returns null for input that cannot be trusted to mean
+ * that: an unparsable URL, a malformed `%` escape in the query, or a repeated `token` key.
+ * The caller refuses those; they never become an operator session.
+ */
+function tokenOf(url: string): string | null {
+  try {
+    const parsed = new URL(url)
+    // Only socket-like schemes carry a token; a fragment would hide `?token=` from the query.
+    if (!['ws:', 'wss:', 'http:', 'https:'].includes(parsed.protocol) || parsed.hash !== '' || url.includes('#')) return null
+    const query = parsed.search.replace(/^\?/, '')
+    // URLSearchParams turns a bad escape into U+FFFD or keeps it raw; refuse it instead.
+    if (/%(?![0-9a-fA-F]{2})/.test(query)) return null
+    const values = parsed.searchParams.getAll('token')
+    if (values.length > 1) return null
+    return values[0] ?? ''
+  } catch {
+    return null
   }
 }
 
@@ -186,19 +209,25 @@ export function makeWorkerSocket(host: SocketBackend) {
 
     constructor(url: string) {
       this.url = url
+      this.#cid = host._register({
+        deliver: (text) => {
+          if (this.readyState === 1) this.#emit('message', { type: 'message', data: text })
+        },
+        ended: (code, reason, wasClean) => this.#ended(code, reason, wasClean),
+      })
       setTimeout(() => {
         if (this.readyState !== 0) return
-        const cid = host._open({
-          deliver: (text) => {
-            if (this.readyState === 1) this.#emit('message', { type: 'message', data: text })
-          },
-          ended: (code, reason, wasClean) => this.#ended(code, reason, wasClean),
-        })
-        if (cid === null) {
-          this.#ended(host.deadCode, host.deadReason ?? 'the web executor is dead', false)
+        if (this.#cid === null) {
+          this.#ended(host.deadCode, host.deadReason ?? 'the web executor is dead', host.deadCode === CLOSE_GOING_AWAY)
           return
         }
-        this.#cid = cid
+        const token = tokenOf(url)
+        if (token === null) {
+          // Fail closed: malformed input is refused (policy violation), never an operator.
+          this.#ended(1008, 'the socket URL has a malformed token', true)
+          return
+        }
+        host._post({ op: 'connect', cid: this.#cid, token })
         this.readyState = 1
         this.#emit('open', { type: 'open' })
       }, 0)
@@ -212,8 +241,9 @@ export function makeWorkerSocket(host: SocketBackend) {
 
     close(code = 1000, reason = ''): void {
       if (this.readyState >= 2) return
+      const connected = this.readyState === 1
       this.readyState = 2
-      if (this.#cid !== null) host._close(this.#cid, true)
+      if (this.#cid !== null) host._close(this.#cid, connected)
       setTimeout(() => this.#ended(code, reason, true), 0)
     }
 

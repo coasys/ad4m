@@ -55,7 +55,7 @@ fn fill_and_read(
                 ))
                 .unwrap();
         }
-        store.flush().unwrap();
+        store.store.flush().unwrap();
         for earlier in (0..=round).step_by(1 + round / 16) {
             assert_eq!(
                 store
