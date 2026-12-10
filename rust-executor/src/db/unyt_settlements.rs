@@ -938,14 +938,16 @@ mod tests {
         assert_eq!(target.get_user_credits("payer@t").unwrap(), 4.0);
     }
 
-    /// Positive case: a snapshot that names every target user with billing state restores.
-    /// A target-only user with a zero balance and no history does not block it.
+    /// Positive case: a snapshot that names every target user restores, including a
+    /// zero-balance one; an omitted zero-balance user is refused (see below).
     #[test]
-    fn a_snapshot_naming_every_billed_target_user_restores() {
+    fn a_snapshot_naming_every_target_user_restores() {
         let newer = db();
         user(&newer, "host@t");
         newer.add_user("payer@t", "did:key:payer", "hash").unwrap();
         newer.set_user_credits("payer@t", 4.0).unwrap();
+        newer.add_user("idle@t", "did:key:idle", "hash").unwrap();
+        newer.set_user_credits("idle@t", 0.0).unwrap();
         newer.record_unyt_settlement("net:a", "net", "{}").unwrap();
         let snapshot = newer.export_all_to_json().unwrap();
 
@@ -959,6 +961,84 @@ mod tests {
         target.import_from_json(snapshot, None).unwrap();
         assert_eq!(target.get_user_credits("payer@t").unwrap(), 4.0);
         assert_eq!(settlement(&target, "net:a").status, "pending");
+    }
+
+    /// Target with host@t and a zero-balance idle@t (no tracked request). Snapshot from
+    /// a db with host@t only.
+    fn target_with_idle_user_and_snapshot() -> (Ad4mDb, serde_json::Value) {
+        let old = db();
+        user(&old, "host@t");
+        old.record_unyt_settlement("net:old", "net", "{}").unwrap();
+        let snapshot = old.export_all_to_json().unwrap();
+        let target = db();
+        user(&target, "host@t");
+        target.add_user("idle@t", "did:key:idle", "hash").unwrap();
+        target.set_user_credits("idle@t", 0.0).unwrap();
+        (target, snapshot)
+    }
+
+    /// Lal P2 on ebc0d6997: a zero-balance user with no tracked request but a pending
+    /// ad-hoc settlement (rows are not per user) is omitted: refused, nothing changed.
+    #[test]
+    fn an_omitted_zero_balance_user_with_a_pending_ad_hoc_settlement_is_refused() {
+        let (target, snapshot) = target_with_idle_user_and_snapshot();
+        target
+            .record_unyt_settlement("net:adhoc", "net", "{}")
+            .unwrap();
+        let err = target
+            .import_from_json(snapshot, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("idle@t"), "{err}");
+        assert_eq!(settlement(&target, "net:adhoc").status, "pending");
+        assert!(target.get_unyt_settlement("net:old").unwrap().is_none());
+    }
+
+    /// Same, with spent ad-hoc dedup history: credited, then spent down to zero.
+    #[test]
+    fn an_omitted_zero_balance_user_with_spent_ad_hoc_dedup_history_is_refused() {
+        let (target, snapshot) = target_with_idle_user_and_snapshot();
+        target
+            .record_unyt_settlement("net:spent", "net", "{}")
+            .unwrap();
+        assert!(target
+            .settle_incoming_payment_for_did("net:spent", "did:key:idle", 2.0, None)
+            .unwrap()
+            .is_some());
+        target.set_user_credits("idle@t", 0.0).unwrap();
+        let err = target
+            .import_from_json(snapshot, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("idle@t"), "{err}");
+        assert_eq!(settlement(&target, "net:spent").status, "settled");
+        // The redelivery still credits nothing.
+        assert!(target
+            .settle_incoming_payment_for_did("net:spent", "did:key:idle", 2.0, None)
+            .unwrap()
+            .is_none());
+        assert_eq!(target.get_user_credits("idle@t").unwrap(), 0.0);
+    }
+
+    /// A missing or empty `users` section is refused atomically when the target has users.
+    #[test]
+    fn missing_or_empty_users_are_refused_with_nothing_changed() {
+        let (target, snapshot) = target_with_idle_user_and_snapshot();
+        target.set_user_credits("host@t", 5.0).unwrap();
+        target
+            .record_unyt_settlement("net:keep", "net", "{}")
+            .unwrap();
+        let mut no_users = snapshot.clone();
+        no_users.as_object_mut().unwrap().remove("users");
+        let mut empty_users = snapshot;
+        empty_users["users"] = serde_json::json!([]);
+        for snap in [no_users, empty_users] {
+            let err = target.import_from_json(snap, None).unwrap_err().to_string();
+            assert!(err.contains("host@t") && err.contains("idle@t"), "{err}");
+            assert_eq!(target.get_user_credits("host@t").unwrap(), 5.0);
+            assert_eq!(settlement(&target, "net:keep").status, "pending");
+            assert!(target.get_unyt_settlement("net:old").unwrap().is_none());
+        }
     }
 
     /// A bad user row fails the restore and rolls back balances, settlements and requests.
