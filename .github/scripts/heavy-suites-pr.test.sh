@@ -31,6 +31,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+[ "$body" = @- ] && body="$(cat)"
 echo "$method $url $body" >> "$FAKE_LOG"
 echo $(( $(cat "$FAKE_CLOCK") + ${FAKE_CURL_SECS:-0} )) > "$FAKE_CLOCK"
 answer() { [ -n "${2:-}" ] && exit 22; printf '%s' "$1"; exit 0; }
@@ -234,9 +235,9 @@ not_logged circleci.com "a skipped PR called CircleCI"
 logged 'GET https://api.github.com/repos/coasys/ad4m/pulls\?state=open&per_page=100&head=coasys%3Afeat%2Fx ' \
   "asked GitHub for the branch's PRs"
 event synchronize false feat/base
-check "push to a stacked PR: pending" 0 'pending: Not run: PR #30 targets feat/base, not dev' \
+check "push to a stacked PR: success (not needed)" 0 'success: Not needed: PR #30 targets feat/base, not dev' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
-statuses pending
+statuses success
 
 # No CI on a draft: the draft's pipeline halted every job, `build` (light) included, at its
 # "Draft gate" step. A ready PR whose heavy suites are not due (stacked) still needs its
@@ -252,9 +253,9 @@ draft_pipeline() { # <build step json>
 fx_reset
 event ready_for_review false feat/base
 draft_pipeline "$(draft_halted)"
-check "ready stacked PR, light jobs halted on the draft: new pipeline, status stays pending" 0 'started CircleCI pipeline 4242' \
+check "ready stacked PR, light jobs halted on the draft: new pipeline, status success (not needed)" 0 'started CircleCI pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
-statuses pending
+statuses success
 logged "$RUN_URL" "did not start a pipeline for the halted light jobs"
 logged 'GET https://circleci.com/api/v1.1/project/circleci/VRkXSnZDyBKHhkHKBHTmLj/W84Q4MGGTeZwizersNwxB4/10 ' \
   "did not read build's steps"
@@ -283,7 +284,7 @@ event ready_for_review false feat/base
 draft_running_then "$(draft_halted)"
 check "ready stacked PR, build at the Draft gate then halted: waits, one new pipeline" 0 'started CircleCI pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
-statuses pending
+statuses success
 [ "$(posts)" = 1 ] || { echo "  FAIL: want exactly one pipeline POST, got $(posts)"; FAILED=1; }
 fx_reset
 draft_pipeline "$(draft_halted)"
@@ -612,7 +613,7 @@ recovery "$RERUN"
 
 fx_reset
 event ready_for_review false feat/base
-check "ready for review, stacked: pending, no pipeline" 0 'pending: Not run: PR #30 targets feat/base' \
+check "ready for review, stacked: success, no pipeline" 0 'success: Not needed: PR #30 targets feat/base' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
 not_logged "$RUN_URL" "a stacked PR with no halted light jobs started a pipeline"
 event edited false dev '| .changes = {base: {ref: {from: "feat/base"}}}'
@@ -620,10 +621,71 @@ push_halted; new_pipeline "$NEW_RAN" running
 check "base changed to dev: new pipeline" 0 'success: .*pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 logged "$RUN_URL" "retarget to dev started no pipeline"
+echo "- mixed stack: the draft's event gets pending, not the ready PR's success"
+event synchronize true dev
+check "draft into dev, ready PR of the same branch into a stack base: pending" 0 'pending: Not run: PR #30 is a draft, PR #31 targets feat/base, not dev' \
+  FAKE_PULLS="[$(pr 30 true dev),$(pr 31 false feat/base)]" "${CCI[@]}"
+not_logged '"state":"success"' "the draft's event posted success from another PR's skip reason"
 event edited false feat/other '| .changes = {base: {ref: {from: "feat/base"}}}'
-check "base changed to another stack branch: pending" 0 '^pending:' \
+check "base changed to another stack branch: success" 0 '^success:' \
   FAKE_PULLS="[$(pr 30 false feat/other)]" "${CCI[@]}"
 not_logged "$RUN_URL" "a stack retarget with no halted light jobs started a pipeline"
+# A retarget keeps the head commit, so the stacked success above stays on it
+# until the run posts. The workflow's first step (before checkout, needing
+# nothing from it) posts pending at once; a run that fails to start posts error.
+WF="$DIR/../workflows/heavy-suites.yml"
+wf_block() { sed -n "/# begin: $1\$/,/# end: $1\$/p" "$WF" | sed 's/^          //'; }
+wf_step() { # <name> <state>: run the block against the fake curl, check the one status
+  : > "$TMP/curl.log"
+  # env -u BASH_ENV: CircleCI sets BASH_ENV to a file that resets PATH, which would
+  # put the real curl in front of the fake one (401 from api.github.com).
+  ( cd "$TMP" && env -u BASH_ENV PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/curl.log" FAKE_CLOCK="$TMP/clock" FAKE_DIR="$TMP/fx" \
+      GITHUB_TOKEN=t SHA="$SHA" RUN_URL=https://github.com/coasys/ad4m/actions/runs/77 \
+      API=https://api.github.com/repos/coasys/ad4m/statuses bash -e -c "$(wf_block "$1")" ) >/dev/null \
+    || { echo "  FAIL: workflow step $1 failed"; FAILED=1; }
+  logged "^POST https://api.github.com/repos/coasys/ad4m/statuses/$SHA " "$1 posted no status on the head commit"
+  statuses "$2"
+}
+echo "- retarget: pending at once, before checkout"
+[ -n "$(wf_block invalidate)" ] || { echo "  FAIL: no invalidate block in the workflow"; FAILED=1; }
+wf_step invalidate pending
+first_steps="$(sed -n '/^    steps:/,$p' "$WF" | grep -E '^      - (name|uses):' | head -2)"
+grep -q 'Invalidate the status on a retarget' <<<"$(head -1 <<<"$first_steps")" \
+  || { echo "  FAIL: the invalidate step is not the first step"; FAILED=1; }
+grep -A1 'name: Invalidate the status on a retarget' "$WF" | grep -q "if: github.event.action == 'edited'" \
+  || { echo "  FAIL: the invalidate step does not run on edited"; FAILED=1; }
+# The job's own if lets only base changes through as edited, so a title edit
+# never reaches the invalidate step.
+grep -q "github.event.action != 'edited' || github.event.changes.base" "$WF" \
+  || { echo "  FAIL: the job no longer filters edited to base changes"; FAILED=1; }
+echo "- retarget: the replacement evaluation is queued in the same run"
+grep -q 'run: bash .github/scripts/heavy-suites-pr.sh' "$WF" \
+  || { echo "  FAIL: the evaluation step is gone"; FAILED=1; }
+grep -E "^\s+(id: evaluate|- name: Status and CircleCI pipeline)" "$WF" | grep -q 'id: evaluate' \
+  || { echo "  FAIL: the evaluation step has no id evaluate"; FAILED=1; }
+echo "- failed start: error, not the old success"
+wf_step start-failed error
+grep -A1 'name: Status on a failed start' "$WF" | grep -q "if: failure() && steps.evaluate.outcome == 'skipped'" \
+  || { echo "  FAIL: the failed-start step does not run when the run fails before the script"; FAILED=1; }
+echo "- fork PR: neither direct status step runs"
+fork_guard="github.event.pull_request.head.repo.full_name == github.repository"
+for step in 'Invalidate the status on a retarget' 'Status on a failed start'; do
+  grep -A3 "name: $step" "$WF" | grep -E '^\s+if:' | grep -qF "$fork_guard" \
+    || { echo "  FAIL: step '$step' has no same-repository guard: a fork PR would try a status write"; FAILED=1; }
+done
+# Evaluate both if: expressions for a fork retarget whose start failed.
+fork_ctx='{"event":{"action":"edited","pull_request":{"head":{"repo":{"full_name":"someone/ad4m"}}}},"repository":"coasys/ad4m"}'
+for step in 'Invalidate the status on a retarget' 'Status on a failed start'; do
+  expr="$(grep -A3 "name: $step" "$WF" | grep -E '^\s+if:' | sed 's/^ *if: //')"
+  jexpr="$(sed -e "s/failure()/true/; s/steps.evaluate.outcome == 'skipped'/true/" \
+    -e "s/github\.event\.pull_request\.head\.repo\.full_name/.event.pull_request.head.repo.full_name/" \
+    -e "s/github\.event\.action/.event.action/; s/github\.repository/.repository/" \
+    -e "s/'/\"/g; s/&&/and/g" <<<"$expr")"
+  [ "$(jq -r "$jexpr" <<<"$fork_ctx")" = false ] \
+    || { echo "  FAIL: step '$step' runs for a fork PR ($expr)"; FAILED=1; }
+  [ "$(jq -r "$jexpr" <<<"${fork_ctx/someone/coasys}")" = true ] \
+    || { echo "  FAIL: step '$step' no longer runs for a same-repository PR ($expr)"; FAILED=1; }
+done
 event edited false dev '| .changes = {title: {from: "old"}}'
 check "title edit: nothing" 0 'not a base change' FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 [ -s "$TMP/curl.log" ] && { echo "  FAIL: a title edit made requests"; FAILED=1; }
