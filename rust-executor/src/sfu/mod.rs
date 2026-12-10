@@ -11,9 +11,23 @@
 //! str0m-to-str0m pipe transports. A caller that can reach other nodes
 //! (`acceptRedirect`) may be redirected to the least-loaded peer; an SDK
 //! client reaches only its own executor and is always served there.
+//!
+//! Two sides meet at one contract, [`contract`]:
+//! - The SFU service ([`SfuService`], [`server`], [`room`], [`cascade`]) owns
+//!   rooms, sessions, capacity, rosters and their revisions, the media loop,
+//!   simulcast and the cascade. It reads no executor state.
+//! - The executor side ([`client`], [`config_store`], [`ice_servers`] and the
+//!   RPC handlers in `api::sfu_ws`) owns RPC authorization, the call policy,
+//!   ICE credentials and the publishing of events to clients.
+//!
+//! The executor sends each [`contract::SfuRequest`] through [`SfuClient`],
+//! and the service sends each [`contract::SfuEvent`] to the sink the client
+//! started it with.
 
 pub mod cascade;
+pub mod client;
 pub mod config_store;
+pub mod contract;
 pub mod gossip;
 pub mod hosts;
 pub mod ice_servers;
@@ -25,8 +39,12 @@ pub mod server;
 pub mod types;
 
 mod service;
+mod service_requests;
 mod simulcast;
 
+pub use client::{get_sfu_client, SfuClient, SfuTransport};
+pub use config_store::MAX_MESH_PARTICIPANTS;
+pub use contract::{SfuError, SfuEvent, SfuReply, SfuRequest};
 // `SignalGossip` is not constructed yet: see `gossip::signal`.
 pub use gossip::{
     signal::{SignalGossip, SignalSender},
@@ -36,9 +54,7 @@ pub use gossip::{
 };
 pub use ice_servers::IceServerSetting;
 pub use reachability::{is_private_ip, SfuReachability};
-pub use service::{
-    get_sfu_service, CallJoinError, SfuCallError, SfuService, MAX_MESH_PARTICIPANTS,
-};
+pub use service::{SfuService, MAX_ROOM_CAPACITY};
 pub use types::{
     CallSessionInfo, IceServer, SfuAnswerRefusal, SfuAnswerResult, SfuCallRenegotiationOffer,
     SfuConfig, SfuDataMessage, SfuMigrateEvent, SfuParticipantInfo, SfuPipeRenegotiationAnswer,

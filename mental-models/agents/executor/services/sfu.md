@@ -15,11 +15,13 @@ The **SFU** (selective forwarding unit) is a WebRTC media server inside the exec
    |---|---|
    | `mesh` (default) | directly between participants; the executor forwards no media |
    | `designated` | this executor's SFU |
-   | `gateway` | this executor's SFU, as for `designated`: the SDK takes every non-`mesh` mode as "sfu" and joins its own executor's SFU ([Session.ts](../../../../core/src/neighbourhood/Session.ts)). `sfu.sfuPeerForNeighbourhood` returns the string `"gateway"` and `sfu.sfuPeersForNeighbourhood` returns `["gateway"]` (`sfu_peer_for_neighbourhood`, `sfu_peers_for_neighbourhood` in [service.rs](../../../../rust-executor/src/sfu/service.rs); SDK calls in [NeighbourhoodClient.ts](../../../../core/src/neighbourhood/NeighbourhoodClient.ts)) |
+   | `gateway` | this executor's SFU, as for `designated`: the SDK takes every non-`mesh` mode as "sfu" and joins its own executor's SFU ([Session.ts](../../../../core/src/neighbourhood/Session.ts)). `sfu.sfuPeerForNeighbourhood` returns the string `"gateway"` and `sfu.sfuPeersForNeighbourhood` returns `["gateway"]` (`sfu_peer_for_neighbourhood`, `sfu_peers_for_neighbourhood` in [client.rs](../../../../rust-executor/src/sfu/client.rs); SDK calls in [NeighbourhoodClient.ts](../../../../core/src/neighbourhood/NeighbourhoodClient.ts)) |
    | `cascaded` | this SFU and its configured cascade peers |
 
 3. A member calls `sfu.callJoin(neighbourhoodUrl, roomName, sdpOffer)`. The handler checks that the caller is a neighbourhood member (`member_did`) and returns an SDP answer. With `acceptRedirect`, the SFU may send the caller to the least-loaded SFU in the cascade.
 4. Cascade SFUs announce their capacity over TCP gossip (`sfu_cascade_listen`, `sfu_cascade_peers`, a static list of peers). They move media over str0m-to-str0m pipe transports. An SFU's identity in the cascade is the config string `sfu_local_did`, read in `run()` ([lib.rs](../../../../rust-executor/src/lib.rs)); it is separate from the executor's agent DID.
+
+The executor reaches the SFU only through one contract ([contract.rs](../../../../rust-executor/src/sfu/contract.rs)): it sends an `SfuRequest` through its `SfuClient` and gets an `SfuReply` or an `SfuError`; the SFU sends each `SfuEvent` (renegotiation offer, data, roster, session replaced, migrate) with the DIDs that get it, and the client publishes it to those agents. All of them are serde types. The SFU owns rooms, sessions, room capacity, rosters and their revisions, the media loop, simulcast and the cascade, and it reads no executor state. The executor owns the RPC checks (`member_did`, `require_owner`), the call policy, the ICE servers and the publishing of events. It sends each room open and join with the room capacity, four times the policy's `maxMeshParticipants` (`room_capacity` in [config_store.rs](../../../../rust-executor/src/sfu/config_store.rs)). Today the SFU runs in the executor's process (`SfuTransport::InProcess`).
 
 `sfu.getConfig` also returns the **ICE servers** callers use, from the executor setting `sfu_ice_servers`. For an entry that holds a TURN relay's shared `secret`, the executor mints the caller their own pair (TURN REST API: username `<expiry>:<DID>`, credential the base64 of an HMAC-SHA1 of it, valid 24 hours); the relay checks it with the same secret and never asks the executor. The secret stays in the executor, and the SFU's own media path does not use the list.
 
@@ -52,9 +54,11 @@ A simulcast sender sends one video as up to three layers, and the SFU forwards o
 <details><summary>Where in the code</summary>
 
 - [rust-executor/src/sfu/mod.rs](../../../../rust-executor/src/sfu/mod.rs): module map.
-- [rust-executor/src/sfu/service.rs](../../../../rust-executor/src/sfu/service.rs): `SfuService`, limits, `call_join`, `sfu_peer[s]_for_neighbourhood`.
+- [rust-executor/src/sfu/contract.rs](../../../../rust-executor/src/sfu/contract.rs): `SfuRequest`, `SfuReply`, `SfuError`, `SfuEvent`.
+- [rust-executor/src/sfu/client.rs](../../../../rust-executor/src/sfu/client.rs): `SfuClient`, `publish_to_clients`, `get_config`, `sfu_peer[s]_for_neighbourhood`.
+- [rust-executor/src/sfu/service.rs](../../../../rust-executor/src/sfu/service.rs), [service_requests.rs](../../../../rust-executor/src/sfu/service_requests.rs): `SfuService`, limits, `call_join`, `handle`.
 - [rust-executor/src/sfu/server.rs](../../../../rust-executor/src/sfu/server.rs), [room.rs](../../../../rust-executor/src/sfu/room.rs), [simulcast.rs](../../../../rust-executor/src/sfu/simulcast.rs): media loop.
-- [rust-executor/src/sfu/config_store.rs](../../../../rust-executor/src/sfu/config_store.rs): `CallPolicy` as a link.
+- [rust-executor/src/sfu/config_store.rs](../../../../rust-executor/src/sfu/config_store.rs): `CallPolicy` as a link, `call_policy`, `room_capacity`.
 - [rust-executor/src/sfu/cascade.rs](../../../../rust-executor/src/sfu/cascade.rs), [gossip/](../../../../rust-executor/src/sfu/gossip), [relay.rs](../../../../rust-executor/src/sfu/relay.rs), [reachability.rs](../../../../rust-executor/src/sfu/reachability.rs).
 - [rust-executor/src/api/sfu_ws.rs](../../../../rust-executor/src/api/sfu_ws.rs): `sfu.*` RPC, `member_did`, `require_owner`.
 - [rust-executor/src/sfu/types.rs](../../../../rust-executor/src/sfu/types.rs): `SfuConfig` and wire types.

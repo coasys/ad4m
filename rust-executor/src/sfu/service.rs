@@ -1,8 +1,11 @@
-//! SFU service — the top-level service that integrates with the executor.
+//! The SFU service: rooms, call sessions, capacity, rosters, the media loop
+//! and the cascade.
 //!
-//! Follows the same pattern as HolochainService, SurrealService, etc.
-//! Provides room management, peer authentication, and the interface
-//! consumed by the WS RPC handlers in `crate::api::sfu_ws`.
+//! The executor reaches it only through the contract in
+//! [`super::contract`]: [`SfuService::handle`] answers each request, and the
+//! service sends its events to the sink it was started with. The service
+//! reads no executor state: the executor checks membership, reads the call
+//! policy and sends the room capacity with the request.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -11,23 +14,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
-use once_cell::sync::OnceCell;
 use str0m::change::SdpOffer;
 use tokio::sync::RwLock;
 
 use super::cascade::{CascadeManager, CascadeSignal};
-use super::config_store;
+use super::contract::{SfuError, SfuEvent, SfuEventSink, SfuJoin, SfuJoinGate, SfuNodeStatus};
 use super::gossip::{CascadeGossip, GossipTarget};
-use super::ice_servers::IceServerSetting;
 use super::reachability::SfuReachability;
 use super::room::{ParticipantId, RoomError, RoomId, RoomManager, SessionAccess, SfuRoom};
 use super::server::{SfuCommand, SfuPeer, SfuServer, SfuServerConfig};
 use super::types::{
     SfuAnswerRefusal, SfuAnswerResult, SfuMigrateEvent, SfuResumeResult, TrackMapEntry,
 };
-
-/// Global SFU service instance.
-static SFU_SERVICE: OnceCell<Arc<SfuService>> = OnceCell::new();
 
 /// Most rooms one node holds at once. A join or `startRoom` that would open
 /// another is refused.
@@ -49,18 +47,11 @@ const SFU_LOOP_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CALLS_PER_DID: usize = 4;
 /// Longest device id a join may name: an opaque id, not a description.
 const MAX_DEVICE_ID_LEN: usize = 128;
-/// Upper bound on `maxMeshParticipants`. A room's SFU capacity is four times
-/// this, so it also bounds every room.
-pub const MAX_MESH_PARTICIPANTS: u32 = 32;
+/// The most sessions one room may hold. A request that names more, or none,
+/// is refused.
+pub const MAX_ROOM_CAPACITY: usize = 128;
 
-/// Get the global SFU service instance, if initialized.
-pub fn get_sfu_service() -> Option<Arc<SfuService>> {
-    SFU_SERVICE.get().cloned()
-}
-
-// Public types live in `super::types`.  Re-exported from the SFU module
-// root so external callers can `use crate::sfu::SfuConfig` etc.
-use super::types::{CallSessionInfo, SfuConfig, SfuParticipantInfo, SfuRoomInfo};
+use super::types::{CallSessionInfo, SfuParticipantInfo, SfuRoomInfo};
 
 /// Compute the max quality preference across a set of values.
 ///
@@ -83,128 +74,16 @@ fn max_quality_preference<'a>(values: impl Iterator<Item = &'a String>) -> Strin
     .to_string()
 }
 
-/// The policy `sfu.setConfig` stores for `config`, or why it refuses it.
-///
-/// Only `mode` and `maxMeshParticipants` are stored (`fallback` is not:
-/// nothing reads it). The other fields describe a deployment (executor
-/// settings), and ICE credentials must not go into a link every member syncs,
-/// so a config that sets them is refused rather than stored in part.
-fn call_policy(config: SfuConfig) -> Result<config_store::CallPolicy, String> {
-    match config.mode.as_str() {
-        "gateway" | "designated" | "mesh" | "cascaded" => {}
-        other => {
-            return Err(format!(
-                "Invalid SFU mode: '{}'. Must be 'gateway', 'designated', 'mesh', or 'cascaded'",
-                other
-            ))
-        }
-    }
-
-    let executor_fields: Vec<&str> = [
-        ("designatedPeer", config.designated_peer.is_some()),
-        ("sfuPeers", !config.sfu_peers.is_empty()),
-        (
-            "maxParticipantsPerNode",
-            config.max_participants_per_node.is_some(),
-        ),
-        ("preferredSfuDid", config.preferred_sfu_did.is_some()),
-        ("iceServers", !config.ice_servers.is_empty()),
-    ]
-    .into_iter()
-    .filter_map(|(name, set)| set.then_some(name))
-    .collect();
-    if !executor_fields.is_empty() {
-        return Err(format!(
-            "{} cannot be stored in the neighbourhood: SFU nodes, capacity and ICE servers are \
-             executor settings (--sfu-* flags, or the config file's sfu_* keys)",
-            executor_fields.join(", ")
-        ));
-    }
-
-    // A room's SFU capacity is four times this, so it bounds rooms too.
-    if !(2..=MAX_MESH_PARTICIPANTS).contains(&config.max_mesh_participants) {
-        return Err(format!(
-            "maxMeshParticipants must be between 2 and {}",
-            MAX_MESH_PARTICIPANTS
-        ));
-    }
-
-    Ok(config_store::CallPolicy {
-        mode: config.mode,
-        max_mesh_participants: config.max_mesh_participants,
-    })
-}
-
-/// Why [`SfuService::call_join`] refused a join.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CallJoinError {
-    /// The join's session key was replaced on its device by a later join
-    /// (another tab): the session must stop, not rebuild.
-    Replaced(String),
-    /// The caller's token stopped holding (revoked, removed or expired)
-    /// before the join reached the room: nothing changed.
-    Unauthorized(String),
-    /// Any other refusal or failure.
-    Failed(String),
-}
-
-impl std::fmt::Display for CallJoinError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CallJoinError::Replaced(m)
-            | CallJoinError::Unauthorized(m)
-            | CallJoinError::Failed(m) => f.write_str(m),
-        }
-    }
-}
-
-impl From<String> for CallJoinError {
-    fn from(message: String) -> Self {
-        CallJoinError::Failed(message)
-    }
-}
-
-impl From<RoomError> for CallJoinError {
+/// A join that the room refused: a replaced session key is
+/// [`SfuError::Replaced`], any other refusal [`SfuError::Failed`].
+impl From<RoomError> for SfuError {
     fn from(e: RoomError) -> Self {
         match e {
-            RoomError::Replaced => CallJoinError::Replaced(e.to_string()),
-            e => CallJoinError::Failed(e.to_string()),
+            RoomError::Replaced => SfuError::Replaced(e.to_string()),
+            e => SfuError::Failed(e.to_string()),
         }
     }
 }
-
-/// Why `call_answer_server_offer` or `call_resume` failed. A refused answer
-/// and a resume of a room or session that is gone are not this: those are
-/// ordinary replies. The capability guard is the handler's, before either
-/// call.
-#[derive(Debug)]
-pub enum SfuCallError {
-    /// The session belongs to another agent. The RPC is 403.
-    Forbidden(String),
-    /// The event loop did not answer. The RPC is 408.
-    Timeout(String),
-}
-
-impl SfuCallError {
-    pub fn status_code(&self) -> u16 {
-        match self {
-            SfuCallError::Forbidden(_) => 403,
-            SfuCallError::Timeout(_) => 408,
-        }
-    }
-}
-
-impl std::fmt::Display for SfuCallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SfuCallError::Forbidden(message) | SfuCallError::Timeout(message) => {
-                f.write_str(message)
-            }
-        }
-    }
-}
-
-impl std::error::Error for SfuCallError {}
 
 /// Enqueue `send` and wait for `rx` under one deadline. The deadline covers
 /// the enqueue: a full command queue waits inside `send`, and that wait is
@@ -213,7 +92,7 @@ async fn send_and_await<T, F>(
     timeout: Duration,
     send: F,
     rx: tokio::sync::oneshot::Receiver<T>,
-) -> Result<T, SfuCallError>
+) -> Result<T, SfuError>
 where
     F: Future<Output = Result<(), tokio::sync::mpsc::error::SendError<SfuCommand>>>,
 {
@@ -223,7 +102,7 @@ where
     };
     match tokio::time::timeout(timeout, queued).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(())) | Err(_) => Err(SfuCallError::Timeout(
+        Ok(Err(())) | Err(_) => Err(SfuError::Timeout(
             "the event loop did not answer in time".into(),
         )),
     }
@@ -233,7 +112,7 @@ where
 /// sender was dropped fails at once: the suite does not wait out the timeout.
 /// Production waits go through [`send_and_await`], which also covers the enqueue.
 #[cfg(test)]
-async fn loop_reply<T>(rx: tokio::sync::oneshot::Receiver<T>) -> Result<T, SfuCallError> {
+async fn loop_reply<T>(rx: tokio::sync::oneshot::Receiver<T>) -> Result<T, SfuError> {
     send_and_await(
         SFU_LOOP_REPLY_TIMEOUT,
         async { Ok::<(), tokio::sync::mpsc::error::SendError<SfuCommand>>(()) },
@@ -259,7 +138,8 @@ enum SessionGate {
     Forbidden,
 }
 
-/// The global SFU service, analogous to HolochainService.
+/// The SFU service. The executor holds it through
+/// [`super::client::SfuClient`].
 pub struct SfuService {
     server: SfuServer,
     rooms: Arc<RwLock<RoomManager>>,
@@ -285,8 +165,8 @@ pub struct SfuService {
     /// DIDs of the cascade peers this node was configured with
     /// (`--sfu-cascade-peers`).
     cascade_peer_dids: Vec<String>,
-    /// The ICE servers (STUN and TURN) this executor gives its callers.
-    ice_servers: Vec<IceServerSetting>,
+    /// Where the service sends its events.
+    events: SfuEventSink,
     /// Serialises [`Self::publish_roster`]: a roster read before another
     /// join must not be published after that join's roster. Held across
     /// the rooms lock that takes the next revision.
@@ -304,11 +184,12 @@ fn note_roster(changed: &mut Vec<(String, &'static str)>, room_id: String, reaso
     changed.push((room_id, reason));
 }
 
-async fn emit_roster(
+fn emit_roster(
+    events: &SfuEventSink,
     room_id: &RoomId,
     revision: u64,
     participants: Vec<super::SfuRosterParticipant>,
-    recipients: Vec<String>,
+    mut recipients: Vec<String>,
     reason: &'static str,
 ) {
     let roster = super::SfuRoomRoster {
@@ -321,13 +202,13 @@ async fn emit_roster(
         "SFU roster: {reason} room {room_id} revision {revision} sessions {}",
         roster.participants.len()
     );
-    crate::pubsub::get_global_pubsub()
-        .await
-        .publish_event(crate::events::Event::sfu_room_roster(&roster, recipients));
+    recipients.sort();
+    recipients.dedup();
+    events(SfuEvent::Roster { roster, recipients });
 }
 
 impl SfuService {
-    /// Start the SFU service and set the global instance.
+    /// Start the SFU service. It sends its events to `events`.
     ///
     /// `gossip` is the cluster transport — a [`NoopGossip`] for
     /// single-node executors, a [`TcpGossip`] (or future
@@ -340,11 +221,11 @@ impl SfuService {
     pub async fn start(
         config: SfuServerConfig,
         gossip: Arc<dyn CascadeGossip>,
+        events: SfuEventSink,
     ) -> Result<Arc<Self>, String> {
         let preferred_node = config.preferred_node.clone();
         let cascade_peer_dids = config.cascade_peer_dids.clone();
-        let ice_servers = config.ice_servers.clone();
-        let server = SfuServer::start(config)
+        let server = SfuServer::start(config, events.clone())
             .await
             .map_err(|e| format!("Failed to start SFU server: {}", e))?;
 
@@ -368,7 +249,7 @@ impl SfuService {
             reachability,
             preferred_node,
             cascade_peer_dids,
-            ice_servers,
+            events,
             roster_order: tokio::sync::Mutex::new(()),
             loop_reply_timeout_ms: AtomicU64::new(SFU_LOOP_REPLY_TIMEOUT.as_millis() as u64),
         });
@@ -427,10 +308,6 @@ impl SfuService {
                 svc.run_cascade_heartbeat().await;
             });
         }
-
-        SFU_SERVICE
-            .set(service.clone())
-            .map_err(|_| "SFU service already initialized".to_string())?;
 
         Ok(service)
     }
@@ -951,7 +828,6 @@ impl SfuService {
                     };
                     // Publish outside the lock
                     if !migrate_events.is_empty() {
-                        let pubsub = crate::pubsub::get_global_pubsub().await;
                         for evt in migrate_events {
                             info!(
                                 "SFU rebalance: migrating {} from {}:{} → {}",
@@ -960,7 +836,7 @@ impl SfuService {
                                 evt.room_name,
                                 evt.migrate_to_did
                             );
-                            pubsub.publish_event(crate::events::Event::sfu_migrate(&evt));
+                            (self.events)(SfuEvent::Migrate(evt));
                         }
                     }
                 }
@@ -1059,15 +935,17 @@ impl SfuService {
         sessions
     }
 
-    /// How many people a room in `neighbourhood_url` holds: four times the
-    /// space's mesh limit. A space with no policy gets the most any policy
-    /// may set — bounded, never unlimited. A cascade's per-node capacity
-    /// plays no part.
-    async fn room_capacity(neighbourhood_url: &str) -> usize {
-        config_store::stored_policy(neighbourhood_url)
-            .await
-            .map_or(MAX_MESH_PARTICIPANTS, |c| c.max_mesh_participants) as usize
-            * 4
+    /// `capacity` when a room may hold that many sessions: 1 to
+    /// [`MAX_ROOM_CAPACITY`]. The executor sends it from the call policy.
+    fn checked_capacity(capacity: usize) -> Result<usize, String> {
+        if (1..=MAX_ROOM_CAPACITY).contains(&capacity) {
+            Ok(capacity)
+        } else {
+            Err(format!(
+                "A room holds 1 to {} sessions, not {}",
+                MAX_ROOM_CAPACITY, capacity
+            ))
+        }
     }
 
     /// Tell everyone in `room_id` who is in it now: this node's sessions
@@ -1108,7 +986,14 @@ impl SfuService {
                 .collect(),
         };
         let revision = self.bump_roster_revision(room_id).await;
-        emit_roster(room_id, revision, snapshot.participants, recipients, reason).await;
+        emit_roster(
+            &self.events,
+            room_id,
+            revision,
+            snapshot.participants,
+            recipients,
+            reason,
+        );
     }
 
     /// The next revision for `room_id`. Caller holds `roster_order`, so this
@@ -1129,7 +1014,7 @@ impl SfuService {
         timeout: Duration,
         command: SfuCommand,
         rx: tokio::sync::oneshot::Receiver<T>,
-    ) -> Result<T, SfuCallError> {
+    ) -> Result<T, SfuError> {
         let send = self.server.command_tx.send(command);
         send_and_await(timeout, send, rx).await
     }
@@ -1201,24 +1086,23 @@ impl SfuService {
         Some(participants)
     }
 
-    /// Get the local address of the SFU server.
-    pub fn local_addr(&self) -> std::net::SocketAddr {
-        self.server.local_addr
-    }
-
-    /// Get the reachability probe result from startup.
-    pub fn reachability(&self) -> &SfuReachability {
-        &self.reachability
-    }
-
-    /// The public address offered next to the bind address, if any.
-    pub fn advertised_addr(&self) -> Option<std::net::SocketAddr> {
-        self.server.advertised.map(|a| a.addr)
-    }
-
-    /// The event loop's work counters.
-    pub fn media_counters(&self) -> &super::server::MediaCounters {
-        &self.server.counters
+    /// This node's addresses, reachability, media loop counters and cascade
+    /// settings.
+    pub fn node_status(&self) -> SfuNodeStatus {
+        let counters = &self.server.counters;
+        SfuNodeStatus {
+            node_did: self.gossip.local_did().to_string(),
+            reachability: self.reachability.label().to_string(),
+            is_public: self.reachability.is_public(),
+            detail: self.reachability.to_string(),
+            bind_address: self.server.local_addr.to_string(),
+            advertised_address: self.server.advertised.map(|a| a.addr.to_string()),
+            loop_iterations: counters.loop_iterations.load(Ordering::Relaxed),
+            datagrams_sent: counters.datagrams_sent.load(Ordering::Relaxed),
+            cascade_peers: self.cascade_peer_dids.clone(),
+            preferred_node: self.preferred_node.clone(),
+            max_participants_per_node: self.gossip.max_participants_per_node(),
+        }
     }
 
     // ---- Room management ----
@@ -1266,15 +1150,16 @@ impl SfuService {
         }
     }
 
-    /// Create or get an SFU room for a neighbourhood call.
+    /// Create or get an SFU room for a neighbourhood call. A room this
+    /// creates holds at most `capacity` sessions.
     pub async fn start_room(
         &self,
         neighbourhood_url: &str,
         room_name: &str,
+        capacity: usize,
     ) -> Result<SfuRoomInfo, String> {
         let room_id = RoomId::new(neighbourhood_url, room_name);
-        // Read before taking the rooms lock: it reads the neighbourhood's links.
-        let max = Self::room_capacity(neighbourhood_url).await;
+        let max = Self::checked_capacity(capacity)?;
         let mut rooms = self.rooms.write().await;
         if rooms.get_room(&room_id).is_none() {
             Self::check_new_room(&rooms, &room_id)?;
@@ -1348,7 +1233,7 @@ impl SfuService {
     /// device with its `session_key`, so it replaces its dead session rather
     /// than being refused. A join whose key a join with another key replaced
     /// on this device (an older tab that missed its notice) is refused with
-    /// [`CallJoinError::Replaced`]: it must stop, not take the call back.
+    /// [`SfuError::Replaced`]: it must stop, not take the call back.
     ///
     /// Cancel safe: the join runs to its end in a task of its own, so a
     /// caller that stops waiting (`request.cancel`, a closed socket) never
@@ -1358,61 +1243,50 @@ impl SfuService {
     /// `authorised` tells whether the caller's session still holds. The
     /// task asks once more when it holds the room, before changing it: a
     /// join whose token was revoked (or expired) meanwhile ends with
-    /// [`CallJoinError::Unauthorized`] and changes nothing. A caller that
+    /// [`SfuError::Unauthorized`] and changes nothing. A caller that
     /// only stopped waiting still holds, so its join completes.
-    #[allow(clippy::too_many_arguments)]
     pub async fn call_join(
         self: &Arc<Self>,
-        neighbourhood_url: &str,
-        room_name: &str,
-        agent_did: &str,
-        device_id: &str,
-        session_key: &str,
-        sdp_offer_json: &str,
-        accept_redirect: bool,
-        authorised: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> Result<CallSessionInfo, CallJoinError> {
+        join: SfuJoin,
+        authorised: SfuJoinGate,
+    ) -> Result<CallSessionInfo, SfuError> {
         let this = self.clone();
-        let (url, room, did, device, key, offer) = (
-            neighbourhood_url.to_string(),
-            room_name.to_string(),
-            agent_did.to_string(),
-            device_id.to_string(),
-            session_key.to_string(),
-            sdp_offer_json.to_string(),
-        );
-        tokio::spawn(async move {
-            this.join_call(
-                &url,
-                &room,
-                &did,
-                &device,
-                &key,
-                &offer,
-                accept_redirect,
-                &authorised,
-            )
+        tokio::spawn(async move { this.join_call(&join, authorised.as_ref()).await })
             .await
-        })
-        .await
-        .map_err(|e| CallJoinError::Failed(format!("SFU join failed: {}", e)))?
+            .map_err(|e| SfuError::Failed(format!("SFU join failed: {}", e)))?
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn join_call(
         &self,
-        neighbourhood_url: &str,
-        room_name: &str,
-        agent_did: &str,
-        device_id: &str,
-        session_key: &str,
-        sdp_offer_json: &str,
-        accept_redirect: bool,
+        join: &SfuJoin,
         authorised: &(dyn Fn() -> bool + Send + Sync),
-    ) -> Result<CallSessionInfo, CallJoinError> {
+    ) -> Result<CallSessionInfo, SfuError> {
+        let SfuJoin {
+            room:
+                super::contract::SfuRoomRef {
+                    neighbourhood_url,
+                    room_name,
+                },
+            agent_did,
+            device_id,
+            session_key,
+            sdp_offer: sdp_offer_json,
+            accept_redirect,
+            capacity,
+        } = join;
+        let (neighbourhood_url, room_name, agent_did, device_id, session_key, sdp_offer_json) = (
+            neighbourhood_url.as_str(),
+            room_name.as_str(),
+            agent_did.as_str(),
+            device_id.as_str(),
+            session_key.as_str(),
+            sdp_offer_json.as_str(),
+        );
+        let accept_redirect = *accept_redirect;
+        let max_per_room = Self::checked_capacity(*capacity)?;
         for (name, value) in [("deviceId", device_id), ("sessionKey", session_key)] {
             if value.is_empty() || value.chars().count() > MAX_DEVICE_ID_LEN {
-                return Err(CallJoinError::Failed(format!(
+                return Err(SfuError::Failed(format!(
                     "{} must be 1 to {} characters",
                     name, MAX_DEVICE_ID_LEN
                 )));
@@ -1451,7 +1325,6 @@ impl SfuService {
                 });
             }
         }
-        let max_per_room = Self::room_capacity(neighbourhood_url).await;
 
         // Parse SDP offer and create Rtc instance — do this BEFORE
         // creating the room or registering the participant so failures
@@ -1488,7 +1361,7 @@ impl SfuService {
             // join outlives its request). Asked under the lock, so a
             // revocation that came before the room changes stops the join.
             if !authorised() {
-                return Err(CallJoinError::Unauthorized(
+                return Err(SfuError::Unauthorized(
                     "The caller's token was revoked or expired before the join completed"
                         .to_string(),
                 ));
@@ -1503,7 +1376,7 @@ impl SfuService {
                 .filter(|r| r.id != room_id && r.has_did(agent_did))
                 .count();
             if other_calls >= MAX_CALLS_PER_DID {
-                return Err(CallJoinError::Failed(format!(
+                return Err(SfuError::Failed(format!(
                     "Already in {} calls on this node",
                     MAX_CALLS_PER_DID
                 )));
@@ -1542,7 +1415,7 @@ impl SfuService {
                         let _ = rooms.destroy_room(&room_id);
                     }
                 }
-                return Err(CallJoinError::Failed(format!(
+                return Err(SfuError::Failed(format!(
                     "Failed to add peer to SFU: {}",
                     e
                 )));
@@ -1558,14 +1431,12 @@ impl SfuService {
             );
             self.forget_quality_preference(&room_id.to_string(), old)
                 .await;
-            crate::pubsub::get_global_pubsub().await.publish_event(
-                crate::events::Event::sfu_session_replaced(&super::SfuSessionReplaced {
-                    target_did: agent_did.to_string(),
-                    neighbourhood_url: neighbourhood_url.to_string(),
-                    room_name: room_name.to_string(),
-                    participant_id: old.to_string(),
-                }),
-            );
+            (self.events)(SfuEvent::SessionReplaced(super::SfuSessionReplaced {
+                target_did: agent_did.to_string(),
+                neighbourhood_url: neighbourhood_url.to_string(),
+                room_name: room_name.to_string(),
+                participant_id: old.to_string(),
+            }));
         }
 
         // Build stream mapping from existing participants in the room.
@@ -1766,7 +1637,7 @@ impl SfuService {
         participant_id: &str,
         offer_id: &str,
         sdp_answer_json: &str,
-    ) -> Result<SfuAnswerResult, SfuCallError> {
+    ) -> Result<SfuAnswerResult, SfuError> {
         let deadline = tokio::time::Instant::now() + self.loop_reply_timeout();
         let pid = match self
             .session_gate_within(
@@ -1783,7 +1654,7 @@ impl SfuService {
                 return Ok(SfuAnswerResult::refused(SfuAnswerRefusal::UnknownSession));
             }
             SessionGate::Forbidden => {
-                return Err(SfuCallError::Forbidden(format!(
+                return Err(SfuError::Forbidden(format!(
                     "Session {participant_id} belongs to another agent"
                 )));
             }
@@ -1847,7 +1718,7 @@ impl SfuService {
         room_name: &str,
         agent_did: &str,
         participant_id: &str,
-    ) -> Result<SfuResumeResult, SfuCallError> {
+    ) -> Result<SfuResumeResult, SfuError> {
         let deadline = tokio::time::Instant::now() + self.loop_reply_timeout();
         let pid = match self
             .session_gate_within(
@@ -1862,7 +1733,7 @@ impl SfuService {
             SessionGate::Own(pid) => pid,
             SessionGate::Unknown => return Ok(SfuResumeResult::unlisted()),
             SessionGate::Forbidden => {
-                return Err(SfuCallError::Forbidden(format!(
+                return Err(SfuError::Forbidden(format!(
                     "Session {participant_id} belongs to another agent"
                 )));
             }
@@ -1891,13 +1762,13 @@ impl SfuService {
             };
             let revision = self.bump_roster_revision(&room_id).await;
             emit_roster(
+                &self.events,
                 &room_id,
                 revision,
                 participants.clone(),
                 vec![agent_did.to_string()],
                 "resume",
-            )
-            .await;
+            );
             SfuResumeResult::listed(
                 report.offer,
                 super::SfuResumeRoster {
@@ -1908,7 +1779,7 @@ impl SfuService {
         };
         match tokio::time::timeout_at(deadline, published).await {
             Ok(result) => Ok(result),
-            Err(_) => Err(SfuCallError::Timeout(
+            Err(_) => Err(SfuError::Timeout(
                 "the event loop did not answer in time".into(),
             )),
         }
@@ -2012,11 +1883,11 @@ impl SfuService {
         room_name: &str,
         agent_did: &str,
         participant_id: &str,
-    ) -> Result<SessionGate, SfuCallError> {
+    ) -> Result<SessionGate, SfuError> {
         let rooms = match tokio::time::timeout_at(deadline, self.rooms.read()).await {
             Ok(rooms) => rooms,
             Err(_) => {
-                return Err(SfuCallError::Timeout(
+                return Err(SfuError::Timeout(
                     "the event loop did not answer in time".into(),
                 ));
             }
@@ -2199,93 +2070,6 @@ impl SfuService {
         }
     }
 
-    // ---- SFU configuration ----
-
-    /// The neighbourhood's call config for `member`: its policy (`mode`,
-    /// `maxMeshParticipants`) from its links, the rest from this executor,
-    /// with TURN credentials of `member`'s own where an ICE server entry has a
-    /// shared secret.
-    /// Errors when the policy cannot be read and there is no earlier one to
-    /// answer (a failed membership check with nothing cached): an "unknown"
-    /// never becomes a silent "mesh".
-    pub async fn get_config(
-        &self,
-        neighbourhood_url: &str,
-        member: &str,
-    ) -> Result<SfuConfig, String> {
-        let now = std::time::SystemTime::now();
-        Ok(SfuConfig {
-            max_participants_per_node: Some(self.gossip.max_participants_per_node()),
-            sfu_peers: self.cascade_peer_dids.clone(),
-            preferred_sfu_did: self.preferred_node.clone(),
-            ice_servers: self
-                .ice_servers
-                .iter()
-                .map(|server| server.for_member(member, now))
-                .collect(),
-            ..config_store::read_policy(neighbourhood_url)
-                .await
-                .map_err(|e| e.to_string())?
-                .into_config()
-        })
-    }
-
-    /// Validate `config` and store its policy in the neighbourhood as a link
-    /// signed by `context`, replacing the one `context` stored before. The
-    /// caller checks that `context` is the creator.
-    pub async fn set_config(
-        &self,
-        neighbourhood_url: &str,
-        config: SfuConfig,
-        context: &crate::agent::AgentContext,
-    ) -> Result<(), String> {
-        let policy = call_policy(config)?;
-        config_store::write_policy(neighbourhood_url, &policy, context).await
-    }
-
-    /// The SFU node a client of this executor reaches under the
-    /// neighbourhood's mode: this node itself for `designated`, the
-    /// `"gateway"` sentinel for `gateway`, none otherwise.
-    /// Errors with `get_config` when the policy cannot be read: a peer
-    /// answered on a failed check could send a call to the wrong place.
-    pub async fn sfu_peer_for_neighbourhood(
-        &self,
-        neighbourhood_url: &str,
-    ) -> Result<Option<String>, String> {
-        Ok(
-            match config_store::read_policy(neighbourhood_url)
-                .await
-                .map_err(|e| e.to_string())?
-                .mode
-                .as_str()
-            {
-                "designated" => Some(self.gossip.local_did().to_string()),
-                "gateway" => Some("gateway".to_string()), // Sentinel — caller resolves gateway DID
-                _ => None,
-            },
-        )
-    }
-
-    /// The SFU nodes under the neighbourhood's mode: for `cascaded`, this
-    /// node and its configured cascade peers. Errors as `get_config` does.
-    pub async fn sfu_peers_for_neighbourhood(
-        &self,
-        neighbourhood_url: &str,
-    ) -> Result<Vec<String>, String> {
-        let policy = config_store::read_policy(neighbourhood_url)
-            .await
-            .map_err(|e| e.to_string())?;
-        let local = self.gossip.local_did().to_string();
-        Ok(match policy.mode.as_str() {
-            "cascaded" => std::iter::once(local)
-                .chain(self.cascade_peer_dids.iter().cloned())
-                .collect(),
-            "designated" => vec![local],
-            "gateway" => vec!["gateway".to_string()],
-            _ => vec![],
-        })
-    }
-
     /// Shut down the SFU service.
     pub async fn shutdown(&self) {
         let _ = self.server.command_tx.send(SfuCommand::Shutdown).await;
@@ -2318,14 +2102,18 @@ impl SfuService {
 /// A service of one test's own. Not installed in the global slot: a dead
 /// runtime there would answer every later RPC.
 #[cfg(test)]
-async fn fresh_test_service() -> Arc<SfuService> {
+pub(crate) async fn fresh_test_service() -> Arc<SfuService> {
     fresh_test_service_with(Arc::new(super::NoopGossip::new("did:node".into(), 8))).await
 }
 
 /// [`fresh_test_service`] on the given gossip transport.
 #[cfg(test)]
 async fn fresh_test_service_with(gossip: Arc<dyn CascadeGossip>) -> Arc<SfuService> {
-    let server = SfuServer::start(SfuServerConfig::default()).await.unwrap();
+    // The executor's sink: tests read the events from the executor pubsub.
+    let events: SfuEventSink = Arc::new(super::client::publish_to_clients);
+    let server = SfuServer::start(SfuServerConfig::default(), events.clone())
+        .await
+        .unwrap();
     Arc::new(SfuService {
         cascade_manager: Arc::new(RwLock::new(CascadeManager::new(
             "did:node".into(),
@@ -2339,24 +2127,10 @@ async fn fresh_test_service_with(gossip: Arc<dyn CascadeGossip>) -> Arc<SfuServi
         local_quality_preferences: RwLock::new(HashMap::new()),
         preferred_node: None,
         cascade_peer_dids: vec![],
-        ice_servers: vec![],
+        events,
         roster_order: tokio::sync::Mutex::new(()),
         loop_reply_timeout_ms: AtomicU64::new(SFU_LOOP_REPLY_TIMEOUT.as_millis() as u64),
     })
-}
-
-#[cfg(test)]
-impl SfuService {
-    /// The service the RPC handlers see. Set once; a later test reuses it.
-    /// The suite runs with `--test-threads=1`.
-    pub(crate) async fn install_for_rpc_tests() -> Arc<SfuService> {
-        if let Some(existing) = get_sfu_service() {
-            return existing;
-        }
-        let svc = fresh_test_service().await;
-        let _ = SFU_SERVICE.set(svc.clone());
-        get_sfu_service().unwrap_or(svc)
-    }
 }
 
 #[cfg(test)]
@@ -2385,10 +2159,32 @@ mod tests {
         serde_json::to_string(&change.apply().unwrap().0).unwrap()
     }
 
+    /// A join to room `r` of `url` with a fresh offer, no redirect and the
+    /// largest capacity.
+    fn join_request(url: &str, did: &str, device: &str, key: &str) -> SfuJoin {
+        SfuJoin {
+            room: super::super::contract::SfuRoomRef {
+                neighbourhood_url: url.into(),
+                room_name: "r".into(),
+            },
+            agent_did: did.into(),
+            device_id: device.into(),
+            session_key: key.into(),
+            sdp_offer: offer(),
+            accept_redirect: false,
+            capacity: MAX_ROOM_CAPACITY,
+        }
+    }
+
+    /// A gate whose caller always holds.
+    fn held() -> SfuJoinGate {
+        Arc::new(|| true)
+    }
+
     async fn join(svc: &Arc<SfuService>, url: &str, did: &str, device: &str) -> String {
         // A new tab: a session key of its own.
         let key = format!("key-{}", ParticipantId::next());
-        svc.call_join(url, "r", did, device, &key, &offer(), false, || true)
+        svc.call_join(join_request(url, did, device, &key), held())
             .await
             .unwrap()
             .participant_id
@@ -2871,14 +2667,8 @@ mod tests {
             let (svc, held) = (svc.clone(), held.clone());
             async move {
                 svc.call_join(
-                    url,
-                    "r",
-                    "did:a",
-                    "laptop",
-                    "key-revoked",
-                    &offer(),
-                    false,
-                    move || held.load(std::sync::atomic::Ordering::SeqCst),
+                    join_request(url, "did:a", "laptop", "key-revoked"),
+                    Arc::new(move || held.load(std::sync::atomic::Ordering::SeqCst)),
                 )
                 .await
             }
@@ -2891,10 +2681,7 @@ mod tests {
         drop(barrier);
 
         let refused = second.await.unwrap().unwrap_err();
-        assert!(
-            matches!(refused, CallJoinError::Unauthorized(_)),
-            "{refused:?}"
-        );
+        assert!(matches!(refused, SfuError::Unauthorized(_)), "{refused:?}");
         assert_eq!(sessions(&svc, url).await, vec![(p1, "did:a".to_string())]);
         let commands = commands_within(&mut rx, std::time::Duration::from_millis(200)).await;
         assert!(commands.is_empty(), "the media loop got {commands:?}");
@@ -3282,32 +3069,14 @@ mod tests {
         let first = test_service().await;
         let url = "neighbourhood://id-restart";
         let old = first
-            .call_join(
-                url,
-                "r",
-                "did:a",
-                "laptop",
-                "session-kept",
-                &offer(),
-                false,
-                || true,
-            )
+            .call_join(join_request(url, "did:a", "laptop", "session-kept"), held())
             .await
             .unwrap()
             .participant_id;
         crate::sfu::room::restart_participant_ids();
         let second = test_service().await;
         let fresh = second
-            .call_join(
-                url,
-                "r",
-                "did:a",
-                "phone",
-                "session-kept",
-                &offer(),
-                false,
-                || true,
-            )
+            .call_join(join_request(url, "did:a", "phone", "session-kept"), held())
             .await
             .unwrap()
             .participant_id;
@@ -3665,14 +3434,8 @@ mod tests {
         let join_task = tokio::spawn(async move {
             svc_join
                 .call_join(
-                    &url_join,
-                    "r",
-                    "did:b",
-                    "phone",
-                    "key-room-lock",
-                    &offer(),
-                    false,
-                    || true,
+                    join_request(&url_join, "did:b", "phone", "key-room-lock"),
+                    held(),
                 )
                 .await
         });
@@ -3721,7 +3484,7 @@ mod tests {
     async fn assert_408_within_deadline<T: std::fmt::Debug>(
         label: &str,
         deadline: Duration,
-        call: impl std::future::Future<Output = Result<T, SfuCallError>>,
+        call: impl std::future::Future<Output = Result<T, SfuError>>,
     ) {
         let started = std::time::Instant::now();
         let returned = tokio::time::timeout(Duration::from_secs(2), call).await;
@@ -3781,11 +3544,11 @@ mod tests {
             ];
             for (device, key, field) in cases {
                 let refused = svc
-                    .call_join(url, "r", "did:a", device, key, &offer(), false, || true)
+                    .call_join(join_request(url, "did:a", device, key), held())
                     .await
                     .unwrap_err();
                 assert!(
-                    matches!(&refused, CallJoinError::Failed(m) if m.contains(field)),
+                    matches!(&refused, SfuError::Failed(m) if m.contains(field)),
                     "{refused:?}"
                 );
             }
@@ -3793,7 +3556,7 @@ mod tests {
         assert!(sessions(&svc, url).await.is_empty());
         // The limit counts characters: 128 four-byte characters are 512 bytes and allowed.
         let long = "🎧".repeat(MAX_DEVICE_ID_LEN);
-        svc.call_join(url, "r", "did:a", &long, &long, &offer(), false, || true)
+        svc.call_join(join_request(url, "did:a", &long, &long), held())
             .await
             .unwrap();
     }
@@ -3808,7 +3571,7 @@ mod tests {
         let join_keyed = |key: &'static str| {
             let svc = svc.clone();
             async move {
-                svc.call_join(url, "r", "did:a", "phone", key, &offer(), false, || true)
+                svc.call_join(join_request(url, "did:a", "phone", key), held())
                     .await
                     .map(|s| s.participant_id)
             }
@@ -3819,7 +3582,7 @@ mod tests {
         let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
 
         let refused = join_keyed("K1").await.unwrap_err();
-        assert!(matches!(refused, CallJoinError::Replaced(_)), "{refused:?}");
+        assert!(matches!(refused, SfuError::Replaced(_)), "{refused:?}");
         assert_eq!(
             sessions(&svc, url).await,
             vec![(b.clone(), "did:a".to_string())]
@@ -3835,13 +3598,6 @@ mod tests {
         let replaced = published(&drain(&mut events), Topic::SfuSessionReplaced, url);
         assert_eq!(replaced.len(), 1, "{replaced:?}");
         assert_eq!(replaced[0]["participantId"], b.as_str());
-    }
-
-    fn config(mode: &str) -> SfuConfig {
-        SfuConfig {
-            mode: mode.into(),
-            ..Default::default()
-        }
     }
 
     /// The production departure path publishes through the real event stream,
@@ -3976,133 +3732,6 @@ mod tests {
             }
         }
         service.shutdown().await;
-    }
-
-    #[test]
-    fn set_config_stores_only_the_call_policy() {
-        let policy = call_policy(SfuConfig {
-            max_mesh_participants: 6,
-            ..config("designated")
-        })
-        .unwrap();
-        assert_eq!(policy.mode, "designated");
-        assert_eq!(policy.max_mesh_participants, 6);
-    }
-
-    /// Every caller gets the executor's ICE servers: a fixed entry as
-    /// configured, and for an entry with a shared secret a credential of their
-    /// own, never the secret.
-    #[tokio::test]
-    async fn get_config_returns_the_executors_ice_servers() {
-        let fixed = IceServerSetting {
-            urls: vec!["turn:turn.example.org:3478?transport=tcp".into()],
-            username: Some("caller".into()),
-            credential: Some("turn-password".into()),
-            secret: None,
-        };
-        let shared = IceServerSetting {
-            urls: vec!["turns:turn.example.org:443?transport=tcp".into()],
-            secret: Some("shared-relay-secret".into()),
-            ..Default::default()
-        };
-        let mut service = fresh_test_service().await;
-        Arc::get_mut(&mut service).unwrap().ice_servers = vec![fixed.clone(), shared.clone()];
-        let unix_now = || {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        };
-        let lifetime = crate::sfu::ice_servers::TURN_CREDENTIAL_LIFETIME.as_secs();
-
-        // A neighbourhood this node has not joined has the default policy.
-        let before = unix_now();
-        let config = service
-            .get_config("neighbourhood://ice-servers-config", "did:key:member")
-            .await
-            .unwrap();
-        let after = unix_now();
-
-        assert_eq!(config.mode, "mesh");
-        assert_eq!(config.ice_servers.len(), 2);
-        assert_eq!(config.ice_servers[0].urls, fixed.urls);
-        assert_eq!(config.ice_servers[0].username, fixed.username);
-        assert_eq!(config.ice_servers[0].credential, fixed.credential);
-
-        let minted = &config.ice_servers[1];
-        assert_eq!(minted.urls, shared.urls);
-        let username = minted.username.as_deref().unwrap();
-        let (expiry, member) = username.split_once(':').unwrap();
-        assert_eq!(member, "did:key:member");
-        let expiry: u64 = expiry.parse().unwrap();
-        assert!(
-            (before + lifetime..=after + lifetime).contains(&expiry),
-            "{expiry} is not {lifetime} s after {before}..={after}"
-        );
-        assert!(minted.credential.is_some());
-        let sent = serde_json::to_string(&config).unwrap();
-        assert!(!sent.contains("shared-relay-secret"), "{sent}");
-        assert!(!sent.contains("\"secret\""), "{sent}");
-        service.shutdown().await;
-    }
-
-    /// Node fields and ICE servers are refused, each by name, never stored
-    /// in part.
-    #[test]
-    fn set_config_refuses_executor_fields_and_ice_servers() {
-        let refused = |c: SfuConfig, field: &str| {
-            let err = call_policy(c).unwrap_err();
-            assert!(err.contains(field), "{err}");
-        };
-        refused(
-            SfuConfig {
-                designated_peer: Some("did:node".into()),
-                ..config("designated")
-            },
-            "designatedPeer",
-        );
-        refused(
-            SfuConfig {
-                sfu_peers: vec!["did:a".into()],
-                ..config("cascaded")
-            },
-            "sfuPeers",
-        );
-        refused(
-            SfuConfig {
-                max_participants_per_node: Some(9),
-                ..config("cascaded")
-            },
-            "maxParticipantsPerNode",
-        );
-        refused(
-            SfuConfig {
-                preferred_sfu_did: Some("did:a".into()),
-                ..config("cascaded")
-            },
-            "preferredSfuDid",
-        );
-        refused(
-            SfuConfig {
-                ice_servers: vec![crate::sfu::IceServer {
-                    urls: vec!["turn:t".into()],
-                    username: Some("u".into()),
-                    credential: Some("c".into()),
-                }],
-                ..config("designated")
-            },
-            "iceServers",
-        );
-    }
-
-    #[test]
-    fn set_config_refuses_an_unknown_mode_or_a_mesh_limit_out_of_range() {
-        assert!(call_policy(config("p2p")).is_err());
-        assert!(call_policy(SfuConfig {
-            max_mesh_participants: 1,
-            ..config("mesh")
-        })
-        .is_err());
     }
 
     /// T6 race: a pipe renegotiation offer (the one that adds the sessions'

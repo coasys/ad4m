@@ -11,7 +11,7 @@
 //!
 //! Nothing else of `SfuConfig` is stored here. Which nodes run an SFU, how
 //! big they are and which ICE servers callers use is executor config
-//! (`SfuService::get_config` adds it): ICE credentials never go into a link
+//! (`SfuClient::get_config` adds it): ICE credentials never go into a link
 //! every member syncs. A link that carries those fields is read for its
 //! policy only.
 
@@ -29,7 +29,11 @@ use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkQuery, LinkStatus};
 
 use super::types::SfuConfig;
-use super::MAX_MESH_PARTICIPANTS;
+use super::MAX_ROOM_CAPACITY;
+
+/// Upper bound on `maxMeshParticipants`. A room's SFU capacity is four times
+/// the mesh limit, so this bound keeps every room in the service's limit.
+pub const MAX_MESH_PARTICIPANTS: u32 = (MAX_ROOM_CAPACITY / 4) as u32;
 
 /// What the config link holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +62,65 @@ impl CallPolicy {
             ..Default::default()
         }
     }
+}
+
+/// The policy in `config`, once it is valid to store: a known mode, a mesh
+/// limit in range, and no executor field (SFU nodes, capacity, ICE servers).
+pub fn call_policy(config: SfuConfig) -> Result<CallPolicy, String> {
+    match config.mode.as_str() {
+        "gateway" | "designated" | "mesh" | "cascaded" => {}
+        other => {
+            return Err(format!(
+                "Invalid SFU mode: '{}'. Must be 'gateway', 'designated', 'mesh', or 'cascaded'",
+                other
+            ))
+        }
+    }
+
+    let executor_fields: Vec<&str> = [
+        ("designatedPeer", config.designated_peer.is_some()),
+        ("sfuPeers", !config.sfu_peers.is_empty()),
+        (
+            "maxParticipantsPerNode",
+            config.max_participants_per_node.is_some(),
+        ),
+        ("preferredSfuDid", config.preferred_sfu_did.is_some()),
+        ("iceServers", !config.ice_servers.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if !executor_fields.is_empty() {
+        return Err(format!(
+            "{} cannot be stored in the neighbourhood: SFU nodes, capacity and ICE servers are \
+             executor settings (--sfu-* flags, or the config file's sfu_* keys)",
+            executor_fields.join(", ")
+        ));
+    }
+
+    // A room's SFU capacity is four times this, so it bounds rooms too.
+    if !(2..=MAX_MESH_PARTICIPANTS).contains(&config.max_mesh_participants) {
+        return Err(format!(
+            "maxMeshParticipants must be between 2 and {}",
+            MAX_MESH_PARTICIPANTS
+        ));
+    }
+
+    Ok(CallPolicy {
+        mode: config.mode,
+        max_mesh_participants: config.max_mesh_participants,
+    })
+}
+
+/// How many sessions a room in `neighbourhood_url` holds: four times the
+/// space's mesh limit. A space with no policy gets the most any policy may
+/// set: bounded, never unlimited. A cascade's per-node capacity plays no
+/// part. The executor sends it with each room open and join.
+pub async fn room_capacity(neighbourhood_url: &str) -> usize {
+    stored_policy(neighbourhood_url)
+        .await
+        .map_or(MAX_MESH_PARTICIPANTS, |c| c.max_mesh_participants) as usize
+        * 4
 }
 
 /// Predicate of the config link. Its source is the neighbourhood URL.
@@ -579,11 +642,14 @@ mod tests {
         // No policy and no remote members to check (no link language here):
         // mesh, as a space with a member on another executor.
         assert_eq!(read_policy(&url).await.unwrap(), policy("mesh", 4));
+        // No stored policy: the largest room any policy may set.
+        assert_eq!(room_capacity(&url).await, MAX_ROOM_CAPACITY);
 
         write_policy(&url, &policy("cascaded", 6), &context)
             .await
             .unwrap();
         assert_eq!(stored_policy(&url).await, Some(policy("cascaded", 6)));
+        assert_eq!(room_capacity(&url).await, 24);
 
         write_policy(&url, &policy("mesh", 3), &context)
             .await
@@ -596,5 +662,87 @@ mod tests {
         assert_eq!(links.len(), 1, "the earlier config link was not removed");
 
         crate::perspectives::unregister_perspective(&uuid);
+    }
+
+    fn config(mode: &str) -> SfuConfig {
+        SfuConfig {
+            mode: mode.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn set_config_stores_only_the_call_policy() {
+        let policy = call_policy(SfuConfig {
+            max_mesh_participants: 6,
+            ..config("designated")
+        })
+        .unwrap();
+        assert_eq!(policy.mode, "designated");
+        assert_eq!(policy.max_mesh_participants, 6);
+    }
+
+    /// Node fields and ICE servers are refused, each by name, never stored
+    /// in part.
+    #[test]
+    fn set_config_refuses_executor_fields_and_ice_servers() {
+        let refused = |c: SfuConfig, field: &str| {
+            let err = call_policy(c).unwrap_err();
+            assert!(err.contains(field), "{err}");
+        };
+        refused(
+            SfuConfig {
+                designated_peer: Some("did:node".into()),
+                ..config("designated")
+            },
+            "designatedPeer",
+        );
+        refused(
+            SfuConfig {
+                sfu_peers: vec!["did:a".into()],
+                ..config("cascaded")
+            },
+            "sfuPeers",
+        );
+        refused(
+            SfuConfig {
+                max_participants_per_node: Some(9),
+                ..config("cascaded")
+            },
+            "maxParticipantsPerNode",
+        );
+        refused(
+            SfuConfig {
+                preferred_sfu_did: Some("did:a".into()),
+                ..config("cascaded")
+            },
+            "preferredSfuDid",
+        );
+        refused(
+            SfuConfig {
+                ice_servers: vec![crate::sfu::IceServer {
+                    urls: vec!["turn:t".into()],
+                    username: Some("u".into()),
+                    credential: Some("c".into()),
+                }],
+                ..config("designated")
+            },
+            "iceServers",
+        );
+    }
+
+    #[test]
+    fn set_config_refuses_an_unknown_mode_or_a_mesh_limit_out_of_range() {
+        assert!(call_policy(config("p2p")).is_err());
+        assert!(call_policy(SfuConfig {
+            max_mesh_participants: 1,
+            ..config("mesh")
+        })
+        .is_err());
+        assert!(call_policy(SfuConfig {
+            max_mesh_participants: MAX_MESH_PARTICIPANTS + 1,
+            ..config("mesh")
+        })
+        .is_err());
     }
 }

@@ -19,7 +19,7 @@ Email and the **runtime service** (bootstrap seed, trust and friend lists, notif
 | Service | Global | RPC handlers | Reached by languages |
 |---|---|---|---|
 | AI | `AIService::global_instance()` | `api/ai_ws.rs` (`ai.*`), `api/openai_compat/` (`/v1`) | no |
-| SFU | `get_sfu_service()` | `api/sfu_ws.rs` (`sfu.*`) | no |
+| SFU | `get_sfu_client()` | `api/sfu_ws.rs` (`sfu.*`) | no |
 | Holochain | `get_holochain_service()` and two softer accessors | none of its own | yes, 15 ops |
 | Billing / Unyt | free functions in `billing.rs`, `unyt_service.rs` | `api/hosting_ws.rs` (`hosting.*`), `runtime.unyt*`, `runtime.setHostRates` | not directly; the Unyt app through the Holochain ops |
 | Email | `EmailService` | through user signup and login | no |

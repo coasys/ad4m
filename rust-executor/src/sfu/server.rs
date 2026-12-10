@@ -23,8 +23,8 @@ use str0m::{net::Receive, Candidate, Event, IceConnectionState, Input, Output, R
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use super::contract::{SfuEvent, SfuEventSink};
 use super::hosts::{socket_for, MediaSockets};
-use super::ice_servers::IceServerSetting;
 use super::reachability::{assess, stun_reflexive, Advertised, SfuReachability};
 use super::relay::MediaRelay;
 use super::room::{random_upper_half_u64, ParticipantId, RoomId};
@@ -1139,10 +1139,8 @@ pub struct SfuServerConfig {
     pub public_ip: Option<std::net::IpAddr>,
     /// DID of the cascade node that takes redirected joins first.
     pub preferred_node: Option<String>,
-    /// DIDs of the configured cascade peers, as `sfu.getConfig` reports them.
+    /// DIDs of the configured cascade peers, as the service status reports them.
     pub cascade_peer_dids: Vec<String>,
-    /// The executor's `sfu_ice_servers`; `sfu.getConfig` reports them per member.
-    pub ice_servers: Vec<IceServerSetting>,
 }
 
 impl Default for SfuServerConfig {
@@ -1155,7 +1153,6 @@ impl Default for SfuServerConfig {
             public_ip: None,
             preferred_node: None,
             cascade_peer_dids: Vec::new(),
-            ice_servers: Vec::new(),
         }
     }
 }
@@ -1341,15 +1338,20 @@ pub struct SfuServer {
 
 impl SfuServer {
     /// Start the SFU server. Binds its UDP sockets and spawns the event loop on tokio.
-    pub async fn start(config: SfuServerConfig) -> Result<Self, std::io::Error> {
+    /// The event loop sends its events (renegotiation offers, data) to `events`.
+    pub async fn start(
+        config: SfuServerConfig,
+        events: SfuEventSink,
+    ) -> Result<Self, std::io::Error> {
         let sockets = MediaSockets::bind(config.bind_addr).await?;
-        Self::start_on(config, sockets).await
+        Self::start_on(config, sockets, events).await
     }
 
     /// Start the SFU server on sockets already bound.
     pub async fn start_on(
         config: SfuServerConfig,
         sockets: MediaSockets,
+        events: SfuEventSink,
     ) -> Result<Self, std::io::Error> {
         let fixed_port = config.bind_addr.port() != 0;
         let local_addr = sockets.primary();
@@ -1396,6 +1398,7 @@ impl SfuServer {
             command_rx,
             dead_peer_tx,
             counters.clone(),
+            events,
         ));
 
         Ok(Self {
@@ -1490,6 +1493,7 @@ impl SfuServer {
         mut command_rx: mpsc::Receiver<SfuCommand>,
         dead_peer_tx: mpsc::UnboundedSender<DeadPeer>,
         counters: Arc<MediaCounters>,
+        events: SfuEventSink,
     ) {
         let mut peers: HashMap<ParticipantId, SfuPeer> = HashMap::new();
         let mut relay = MediaRelay::new();
@@ -1728,8 +1732,10 @@ impl SfuServer {
                             &data,
                         );
                         let recipients = data_recipients(&peers, &origin_room, &participant_id);
-                        crate::pubsub::get_global_pubsub_sync()
-                            .publish_event(crate::events::Event::sfu_data(&payload, recipients));
+                        events(SfuEvent::Data {
+                            message: payload,
+                            recipients,
+                        });
                     }
                     Ok(SfuCommand::RestartIce { participant_id }) => {
                         let Some(peer) = peers.get_mut(&participant_id) else {
@@ -1749,7 +1755,7 @@ impl SfuServer {
                         reply,
                     }) => {
                         let report = if let Some(peer) = peers.get_mut(&participant_id) {
-                            resume_loop_reply(peer, Instant::now())
+                            resume_loop_reply(peer, Instant::now(), &events)
                         } else {
                             debug!("SFU: Resume for unknown participant {}", participant_id);
                             ResumeLoopReply {
@@ -1991,11 +1997,13 @@ impl SfuServer {
             }
 
             if !data_received.is_empty() {
-                let pubsub = crate::pubsub::get_global_pubsub_sync();
                 for (sender, payload) in data_received {
                     let room = RoomId::new(&payload.neighbourhood_url, &payload.room_name);
                     let recipients = data_recipients(&peers, &room, &sender);
-                    pubsub.publish_event(crate::events::Event::sfu_data(&payload, recipients));
+                    events(SfuEvent::Data {
+                        message: payload,
+                        recipients,
+                    });
                 }
             }
 
@@ -2091,6 +2099,7 @@ impl SfuServer {
                     &due.offer_id,
                     due.sdp,
                     due.track_mapping,
+                    &events,
                 );
             }
 
@@ -2122,6 +2131,7 @@ impl SfuServer {
                             &offer_id,
                             sdp_offer_json,
                             track_mapping,
+                            &events,
                         );
                     }
                 }
@@ -2146,6 +2156,7 @@ impl SfuServer {
                         &offer_id,
                         sdp_offer_json,
                         track_mapping,
+                        &events,
                     );
                 }
             }
@@ -2703,6 +2714,7 @@ fn publish_renegotiation_offer(
     offer_id: &str,
     sdp_offer_json: String,
     track_mapping: Vec<crate::sfu::TrackMapEntry>,
+    events: &SfuEventSink,
 ) -> Option<SfuCallRenegotiationOffer> {
     let client_offer = if peer.is_pipe {
         let payload = crate::sfu::SfuPipeRenegotiationOffer {
@@ -2723,8 +2735,7 @@ fn publish_renegotiation_offer(
             sdp_offer: sdp_offer_json,
             track_mapping,
         };
-        crate::pubsub::get_global_pubsub_sync()
-            .publish_event(crate::events::Event::sfu_renegotiation_offer(&payload));
+        events(SfuEvent::Renegotiation(payload.clone()));
         Some(payload)
     };
     if let Some(pending) = &peer.pending {
@@ -2756,7 +2767,7 @@ fn publish_renegotiation_offer(
 /// not a client session. A client whose RTC has already closed is not
 /// listed: the disconnect sweep removes it after this command drain, so a
 /// resume in the same tick would otherwise report it as resumable.
-fn resume_loop_reply(peer: &mut SfuPeer, now: Instant) -> ResumeLoopReply {
+fn resume_loop_reply(peer: &mut SfuPeer, now: Instant, events: &SfuEventSink) -> ResumeLoopReply {
     if peer.is_pipe {
         warn!("SFU: Resume for pipe {} ignored", peer.id);
         return ResumeLoopReply {
@@ -2778,7 +2789,7 @@ fn resume_loop_reply(peer: &mut SfuPeer, now: Instant) -> ResumeLoopReply {
     let offer = match peer.resume_offer(now) {
         Some((offer_id, sdp, track_mapping)) => {
             info!("SFU: peer {pid} resumed; pending offer {offer_id} sent again");
-            publish_renegotiation_offer(peer, &pid, &offer_id, sdp, track_mapping)
+            publish_renegotiation_offer(peer, &pid, &offer_id, sdp, track_mapping, events)
         }
         None => {
             info!("SFU: peer {pid} resumed; no offer pending");
@@ -3054,6 +3065,11 @@ pub fn parse_trickle_candidate(sdp: &str) -> Result<Option<Candidate>, str0m::er
 
 #[cfg(test)]
 mod tests {
+    /// A sink for a test that does not look at the server's events.
+    fn no_events() -> super::SfuEventSink {
+        std::sync::Arc::new(|_| {})
+    }
+
     use super::super::cascade::{CascadeManager, CascadeSignal};
     use super::*;
 
@@ -5808,14 +5824,14 @@ mod tests {
         offer_outbound_audio(&mut peer, now);
         let resends = peer.pending.as_ref().unwrap().resends;
         peer.rtc.disconnect();
-        let reply = resume_loop_reply(&mut peer, now);
+        let reply = resume_loop_reply(&mut peer, now, &no_events());
         assert!(!reply.listed, "a closed RTC is not resumable");
         assert!(reply.offer.is_none());
         assert!(peer.pending.is_some());
         assert_eq!(peer.pending.as_ref().unwrap().resends, resends);
 
         let (_caller, mut live) = connected_pair();
-        let reply = resume_loop_reply(&mut live, now);
+        let reply = resume_loop_reply(&mut live, now, &no_events());
         assert!(reply.listed);
         assert!(reply.offer.is_none());
     }
@@ -6397,11 +6413,14 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: SocketAddr::new(ip, port),
-            stun_server: Some(stun_addr.to_string()),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: SocketAddr::new(ip, port),
+                stun_server: Some(stun_addr.to_string()),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         assert_eq!(server.local_addr, SocketAddr::new(ip, port));
@@ -6421,10 +6440,13 @@ mod tests {
     /// connected, nothing was sent.
     #[tokio::test]
     async fn the_loop_counts_its_passes_on_an_idle_server() {
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         let passes = || server.counters.loop_iterations.load(Ordering::Relaxed);
@@ -6445,10 +6467,13 @@ mod tests {
     /// every datagram the socket accepted is counted.
     #[tokio::test]
     async fn the_datagrams_the_sfu_sent_are_counted() {
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         assert_eq!(server.counters.datagrams_sent.load(Ordering::Relaxed), 0);
@@ -6464,10 +6489,13 @@ mod tests {
     async fn a_taken_fixed_port_fails_with_a_message_that_names_it() {
         let taken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = taken.local_addr().unwrap().port();
-        let err = SfuServer::start(SfuServerConfig {
-            bind_addr: SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
-            ..Default::default()
-        })
+        let err = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .err()
         .expect("the port is taken");
@@ -6674,7 +6702,7 @@ mod tests {
         let sockets = MediaSockets::bind_with("0.0.0.0:0".parse().unwrap(), detect)
             .await
             .unwrap();
-        let server = SfuServer::start_on(SfuServerConfig::default(), sockets)
+        let server = SfuServer::start_on(SfuServerConfig::default(), sockets, no_events())
             .await
             .unwrap();
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
@@ -6693,10 +6721,13 @@ mod tests {
     /// and DTLS reach its own peer, and each is polled for its replies.
     #[tokio::test]
     async fn callers_connect_through_one_loop_at_the_same_time() {
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         let loopback = "127.0.0.1".parse::<std::net::IpAddr>().unwrap();
@@ -6712,10 +6743,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_preference_for_a_peer_that_left_leaves_nothing_behind() {
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         let gone = ParticipantId::next();
@@ -6744,10 +6778,13 @@ mod tests {
     /// the clock, and one that wakes on the command does not.
     #[tokio::test(start_paused = true)]
     async fn a_command_wakes_an_idle_loop_at_once() {
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         let ask = || async {
