@@ -58,7 +58,7 @@ const DEFAULT_MAX_TOKENS: u32 = 16_384;
 const REQUEST_TIMEOUT: Duration = super::http::CHAT_REQUEST_TIMEOUT;
 
 pub struct AnthropicChat {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     api_key: String,
     /// Fully-resolved messages endpoint, e.g. `https://api.anthropic.com/v1/messages`.
     endpoint: String,
@@ -67,13 +67,10 @@ pub struct AnthropicChat {
 impl AnthropicChat {
     pub fn new(api_key: &str, base_url: Url) -> Self {
         Self {
-            // `expect` rather than `unwrap_or_default`: the default client
-            // follows redirects, so falling back to it would quietly drop the
-            // policy. It cannot build either when this fails, and
-            // `Client::new` panics the same way.
-            http: super::http::credentialed_http(REQUEST_TIMEOUT)
-                .build()
-                .expect("the HTTP client builds"),
+            // Kept as a `Result`, never `unwrap_or_default` (the default client follows
+            // redirects) and never `expect` (a panic traps the Worker): a failed build
+            // is returned by every call.
+            http: super::http::credentialed_client(REQUEST_TIMEOUT),
             api_key: api_key.to_string(),
             endpoint: super::http::versioned_endpoint(base_url, "messages"),
         }
@@ -83,7 +80,7 @@ impl AnthropicChat {
 /// Which models this key can reach — `GET {base}/v1/models`, with an `x-api-key` header
 /// and the pinned wire version rather than a bearer token.
 pub struct AnthropicDiscover {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     /// The client's bound, kept for `fetch_json`'s send wrap on wasm32.
     timeout: Duration,
     api_key: String,
@@ -93,9 +90,7 @@ pub struct AnthropicDiscover {
 impl AnthropicDiscover {
     pub fn new(api_key: &str, base_url: Url, timeout: Duration) -> Self {
         Self {
-            http: super::http::credentialed_http(timeout)
-                .build()
-                .expect("the HTTP client builds"),
+            http: super::http::credentialed_client(timeout),
             timeout,
             api_key: api_key.to_string(),
             base_url,
@@ -108,8 +103,7 @@ impl AnthropicDiscover {
 impl Discover for AnthropicDiscover {
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>> {
         let endpoint = super::http::versioned_endpoint(self.base_url.clone(), "models");
-        let request = self
-            .http
+        let request = super::http::usable(&self.http)?
             .get(&endpoint)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", ANTHROPIC_VERSION);
@@ -357,8 +351,7 @@ impl AnthropicChat {
 
     /// POST the body, returning the response only if the status was a success.
     async fn send(&self, body: &MessagesRequest) -> Result<reqwest::Response> {
-        let request = self
-            .http
+        let request = super::http::usable(&self.http)?
             .post(&self.endpoint)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", ANTHROPIC_VERSION)

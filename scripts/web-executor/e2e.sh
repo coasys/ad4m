@@ -37,7 +37,7 @@ if [ ! -f "$DEPS/node_modules/playwright-core/package.json" ]; then
     npm install --prefix "$DEPS" --no-audit --no-fund "playwright-core@$PLAYWRIGHT_VERSION"
 fi
 if [ ! -f "$DEPS/node_modules/node-turn/package.json" ]; then
-    npm install --prefix "$DEPS" --no-audit --no-fund node-turn
+    pnpm add --dir "$DEPS" node-turn
 fi
 
 if [ ! -f web-executor/js/node_modules/brotli-wasm/package.json ]; then

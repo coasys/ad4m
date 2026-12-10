@@ -31,12 +31,21 @@ pub(crate) const CHAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 ///
 /// The timeout is a parameter rather than something a caller may add, because
 /// reqwest's default is none at all.
-pub(crate) fn credentialed_http(timeout: Duration) -> reqwest::ClientBuilder {
+pub fn credentialed_http(timeout: Duration) -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder();
-    // wasm32: reqwest's fetch backend exposes no redirect control — a credentialed request
-    // follows the fetch default (a redirect keeps its headers, cross-origin included).
-    // `is_transport_safe` still keeps keys off plain HTTP; the redirect refusal has no
-    // wasm equivalent.
+    // wasm32: reqwest's fetch backend exposes no redirect control, so `redirect_guard`
+    // wraps the page's `fetch` and makes every request that carries a credential header
+    // `redirect: 'error'`: a redirect rejects the send instead of forwarding the key.
+    // Fail closed: when the guard cannot be installed the builder carries an invalid
+    // `User-Agent`, so `build()` errors and no credentialed request is ever sent.
+    #[cfg(target_arch = "wasm32")]
+    let builder = match redirect_guard::install() {
+        Ok(()) => builder,
+        Err(error) => {
+            log::error!("credentialed requests are refused: {error}");
+            builder.user_agent("redirect guard not installed\n")
+        }
+    };
     #[cfg(not(target_arch = "wasm32"))]
     let builder = builder
         .redirect(reqwest::redirect::Policy::none())
@@ -46,6 +55,122 @@ pub(crate) fn credentialed_http(timeout: Duration) -> reqwest::ClientBuilder {
     #[cfg(target_arch = "wasm32")]
     let _ = timeout;
     builder
+}
+
+/// The credentialed client, or why none can be built. On wasm32 this is the install failure
+/// of the redirect guard. Providers keep the `Result` and surface it from each call
+/// ([`usable`]), so a failed install is an error the caller sees and never a panic.
+pub fn credentialed_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    credentialed_http(timeout)
+        .build()
+        .map_err(|e| format!("credentialed HTTP client unavailable: {e}"))
+}
+
+/// The client behind a [`credentialed_client`] result, as an error the caller can return.
+pub fn usable(client: &Result<reqwest::Client, String>) -> anyhow::Result<&reqwest::Client> {
+    client.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// wasm32's redirect refusal for credentialed requests.
+///
+/// reqwest's fetch backend builds a `Request` with fetch's default `redirect: 'follow'`
+/// and gives the caller no way to change it. The send reaches the realm's global `fetch`,
+/// so [`install`](redirect_guard::install) wraps that once: a `Request` carrying
+/// `x-api-key` or `Authorization` is rebuilt with `redirect: 'error'` before it is sent,
+/// and the browser rejects the fetch on a 3xx instead of re-sending the headers.
+/// It fails closed: if the wrapper cannot be installed (and read back) `credentialed_http`
+/// yields a builder whose `build()` errors, and if a protected request cannot be built the
+/// fetch is rejected rather than sent as it was.
+#[cfg(target_arch = "wasm32")]
+pub mod redirect_guard {
+    use js_sys::{Array, Function, Object, Reflect};
+    use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+
+    thread_local! {
+        static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Whether `input` is a `Request` with a credential header.
+    fn carries_credential(input: &JsValue) -> bool {
+        let Ok(headers) = Reflect::get(input, &"headers".into()) else {
+            return false;
+        };
+        let Ok(get) = Reflect::get(&headers, &"get".into()) else {
+            return false;
+        };
+        let Some(get) = get.dyn_ref::<Function>() else {
+            return false;
+        };
+        ["x-api-key", "authorization"].iter().any(|name| {
+            get.call1(&headers, &(*name).into())
+                .is_ok_and(|value| !value.is_null() && !value.is_undefined())
+        })
+    }
+
+    /// `input` with `redirect: 'error'` when it carries a credential, `None` when it does
+    /// not. `Err` when it does and the protected request cannot be built: the caller must
+    /// then send nothing. `global` supplies `Request`.
+    fn guarded(global: &JsValue, input: &JsValue) -> Result<Option<JsValue>, JsValue> {
+        if !carries_credential(input) {
+            return Ok(None);
+        }
+        let request = Reflect::get(global, &"Request".into())?;
+        let request: &Function = request
+            .dyn_ref()
+            .ok_or_else(|| JsValue::from_str("Request is not a constructor"))?;
+        let init = Object::new();
+        Reflect::set(&init, &"redirect".into(), &"error".into())?;
+        // `new Request(request, {redirect})` keeps the method, headers and body.
+        Reflect::construct(request, &Array::of2(input, &init)).map(Some)
+    }
+
+    /// Replace `global.fetch` with the guarding wrapper, and check it took. `Err` leaves
+    /// nothing guarded.
+    pub fn wrap(global: &JsValue) -> Result<(), String> {
+        let original: Function = Reflect::get(global, &"fetch".into())
+            .map_err(|_| "no fetch to guard".to_string())?
+            .dyn_into()
+            .map_err(|_| "fetch is not a function".to_string())?;
+        let wrapper = Closure::<dyn FnMut(JsValue, JsValue) -> JsValue>::new({
+            let global = global.clone();
+            move |input: JsValue, init: JsValue| {
+                let input = match guarded(&global, &input) {
+                    Ok(guarded) => guarded.unwrap_or(input),
+                    // Fail closed: a credentialed request that cannot be protected is
+                    // rejected, never sent as it was.
+                    Err(error) => return js_sys::Promise::reject(&error).into(),
+                };
+                let args = if init.is_undefined() {
+                    Array::of1(&input)
+                } else {
+                    Array::of2(&input, &init)
+                };
+                original
+                    .apply(&global, &args)
+                    .unwrap_or_else(|e| js_sys::Promise::reject(&e).into())
+            }
+        });
+        let set = Reflect::set(global, &"fetch".into(), wrapper.as_ref());
+        let took = matches!(set, Ok(true))
+            && Reflect::get(global, &"fetch".into()).is_ok_and(|now| now == *wrapper.as_ref());
+        if !took {
+            return Err("could not replace fetch".to_string());
+        }
+        wrapper.forget();
+        Ok(())
+    }
+
+    /// Guard the realm's `fetch` once per thread. `INSTALLED` is set only after the guard
+    /// is in place; a failure is returned every call, and [`credentialed_http`](super::credentialed_http)
+    /// then builds no working client.
+    pub fn install() -> Result<(), String> {
+        if INSTALLED.with(|installed| installed.get()) {
+            return Ok(());
+        }
+        wrap(&js_sys::global())?;
+        INSTALLED.with(|installed| installed.set(true));
+        Ok(())
+    }
 }
 
 /// `request.send()`, giving up after `timeout` where reqwest cannot.
