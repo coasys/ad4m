@@ -637,7 +637,9 @@ WF="$DIR/../workflows/heavy-suites.yml"
 wf_block() { sed -n "/# begin: $1\$/,/# end: $1\$/p" "$WF" | sed 's/^          //'; }
 wf_step() { # <name> <state>: run the block against the fake curl, check the one status
   : > "$TMP/curl.log"
-  ( cd "$TMP" && env PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/curl.log" FAKE_CLOCK="$TMP/clock" FAKE_DIR="$TMP/fx" \
+  # env -u BASH_ENV: CircleCI sets BASH_ENV to a file that resets PATH, which would
+  # put the real curl in front of the fake one (401 from api.github.com).
+  ( cd "$TMP" && env -u BASH_ENV PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/curl.log" FAKE_CLOCK="$TMP/clock" FAKE_DIR="$TMP/fx" \
       GITHUB_TOKEN=t SHA="$SHA" RUN_URL=https://github.com/coasys/ad4m/actions/runs/77 \
       API=https://api.github.com/repos/coasys/ad4m/statuses bash -e -c "$(wf_block "$1")" ) >/dev/null \
     || { echo "  FAIL: workflow step $1 failed"; FAILED=1; }
