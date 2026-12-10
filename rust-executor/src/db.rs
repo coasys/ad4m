@@ -2773,14 +2773,14 @@ impl Ad4mDb {
 
     /// Fails closed, before any billing write: the restore replaces the whole settlement
     /// ledger and request history, so a target user that is not in the snapshot would keep
-    /// a balance whose dedup history is gone, and a redelivered payment could credit it a
-    /// second time. Any target user with a non-zero balance or a
-    /// tracked payment request who is not named in the snapshot's `users` refuses the
-    /// import. A snapshot without `users` names nobody, so it is refused whenever the
-    /// target holds such a user; an explicit empty list behaves the same. A zero balance
-    /// without tracked requests (every new user) does not block: settlement rows do not
-    /// name their user, so the only state such a user can lose is the dedup of untracked
-    /// payments already spent down to zero.
+    /// state that depended on the replaced history. Settlement rows do not name their user
+    /// (ad-hoc settlements and their dedup history are global), so per-user detection of
+    /// "has history" is impossible: a zero-balance user with no tracked request can still
+    /// own a pending ad-hoc settlement or a spent ad-hoc dedup row. Therefore ANY target
+    /// user not named in the snapshot's `users` refuses the import, whatever their
+    /// balance. A missing or empty `users` section names nobody, so it is refused whenever
+    /// the target has users. The executor's main agent is not a `users` row, so it never
+    /// blocks a restore.
     fn refuse_target_only_billing_users(
         &self,
         snapshot_users: Option<&[serde_json::Value]>,
@@ -2790,13 +2790,9 @@ impl Ad4mDb {
             .iter()
             .filter_map(|u| u.get("username").and_then(|n| n.as_str()))
             .collect();
-        let mut stmt = self.conn.prepare(
-            "SELECT u.username FROM users u
-              WHERE COALESCE(u.remaining_credits, 0) != 0
-                 OR EXISTS (SELECT 1 FROM payment_requests p
-                             WHERE p.agent_did = u.did AND u.did != '')
-              ORDER BY u.username",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT username FROM users ORDER BY username")?;
         let missing: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?
@@ -2806,8 +2802,9 @@ impl Ad4mDb {
         if !missing.is_empty() {
             return Err(anyhow::anyhow!(
                 "Import refused: the snapshot replaces the whole billing history but does not \
-                 contain these users, who hold a balance or payment history here: {}. \
-                 Restore a snapshot that includes them; nothing was changed",
+                 contain these users of this executor: {}. Settlement history is not per \
+                 user, so every user must be in the snapshot. Restore a snapshot that \
+                 includes them; nothing was changed",
                 missing.join(", ")
             ));
         }
@@ -5403,7 +5400,12 @@ mod tests {
             n
         };
         let data = serde_json::json!({
-            "users": [{ "username": "alice@test", "did": "did:key:alice", "password_hash": "x" }],
+            // A billing restore must name every target user (#2075), the legacy
+            // DID-less row too.
+            "users": [
+                { "username": "alice@test", "did": "did:key:alice", "password_hash": "x" },
+                { "username": "nodid@test", "did": "", "password_hash": "x" },
+            ],
             "unyt_settlements": [],
             "notifications": [
                 notification("current", serde_json::json!({ "owner_did": "did:key:bob" })),
