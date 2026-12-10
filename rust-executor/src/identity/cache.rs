@@ -1704,16 +1704,25 @@ impl KelCache {
         {
             return;
         }
+        let mut evicted = None;
         if outcome.len() >= REFRESHED_BOUND && !outcome.contains_key(scid) {
-            let oldest = outcome
+            evicted = outcome
                 .iter()
                 .min_by_key(|(_, (n, _))| *n)
                 .map(|(scid, _)| scid.clone());
-            if let Some(oldest) = oldest {
-                outcome.remove(&oldest);
+            if let Some(oldest) = &evicted {
+                outcome.remove(oldest);
             }
         }
         outcome.insert(scid.to_string(), (attempt, failed));
+        drop(outcome);
+        // A throttle entry never outlives its outcome: a forgotten failure with a kept
+        // "fresh" mark would let the retry skip the fetch and lose the failure.
+        if let Some(oldest) = evicted {
+            if let Ok(mut refreshed) = self.refreshed.lock() {
+                refreshed.remove(&oldest);
+            }
+        }
     }
 
     pub fn refreshed_within(&self, scid: &str, now: u64, window: u64) -> bool {
@@ -1962,6 +1971,28 @@ pub(crate) mod tests {
         assert!(cache.refreshed_within("junk0", now, 60));
         assert!(cache.refreshed_within("another", now, 60));
         assert_eq!(cache.refreshed.lock().unwrap().len(), REFRESHED_BOUND);
+    }
+
+    /// Evicting a log's attempt outcome drops its throttle entry too, so the next access
+    /// refetches instead of reporting fresh with the pending failure forgotten.
+    #[test]
+    fn an_evicted_outcome_takes_its_throttle_entry_with_it() {
+        let cache = trusting();
+        let now = 1_000_000;
+        cache.note_refreshed("L", now);
+        cache.note_outcome("L", 1, true);
+        assert!(cache.last_refresh_failed("L"));
+        assert!(cache.refreshed_within("L", now, 60));
+        for i in 0..REFRESHED_BOUND as u64 {
+            let scid = format!("other{i}");
+            cache.note_refreshed(&scid, now);
+            cache.note_outcome(&scid, 2 + i, false);
+        }
+        assert!(!cache.last_refresh_failed("L"), "L's outcome was evicted");
+        assert!(
+            !cache.refreshed_within("L", now, 60),
+            "its throttle entry went with it, so the retry refetches"
+        );
     }
 
     /// An expired "no log" answer is no answer — `lookup` already reads the
