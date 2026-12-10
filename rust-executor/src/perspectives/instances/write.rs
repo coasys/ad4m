@@ -372,14 +372,14 @@ pub(crate) async fn create_with(
     for (name, members) in &validated.collections {
         if call_constructor
             || perspective
-                .has_call_action(&class_name, name, "ad4m://setter")
+                .has_interaction_command(&class_name, name, "ad4m://setter")
                 .await
                 .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?
         {
             initial_values.insert(name.clone(), Value::Array(members.clone()));
             called_collections.insert(name.clone());
         } else if perspective
-            .has_call_action(&class_name, name, "ad4m://adder")
+            .has_interaction_command(&class_name, name, "ad4m://adder")
             .await
             .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?
         {

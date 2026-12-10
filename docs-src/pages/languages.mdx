@@ -529,8 +529,8 @@ mark.
 
 ### Writing through calls
 
-A mounted class writes with call actions instead of link actions:
-`{ action: "call", source, predicate, target }`. `predicate` is the
+A mounted class writes with interaction commands instead of link actions:
+`{ action: "interact", source, predicate, target }`. `predicate` is the
 interaction name, and `target` is a JSON object as text. The decorators
 and the derive generate this form from setters, adders, removers,
 constructors and destructors.

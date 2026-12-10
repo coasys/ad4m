@@ -930,7 +930,7 @@ impl Connection {
             // `ctx_token` still stops the call's eval, and the call ends
             // with it.
             let ((response, model_fields), phases) = crate::call_diag::timed(crate::call_diag::model::collect(async {
-                let result = crate::perspectives::perspective_instance::complete_started_call_actions(async {
+                let result = crate::perspectives::perspective_instance::complete_started_interaction_commands(async {
                     // Waits for a turn, cancellably: `request.cancel` drops the
                     // wait with the call's future; the connection closing ends
                     // it on `ctx_token` — a queued live query has nobody left

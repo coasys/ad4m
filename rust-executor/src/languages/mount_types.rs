@@ -35,7 +35,7 @@ pub struct MountSnapshot {
     pub entries: Vec<MountEntry>,
 }
 
-/// What a `call` action's interaction returns: the address of the primary
+/// What a `interact` command's interaction returns: the address of the primary
 /// expression it touched (required of a `create`), plus the records that
 /// changed or were removed — the same `changed`/`removed` delta a signal
 /// push carries (design §3.4). Addresses carry no `<lang>://` prefix.

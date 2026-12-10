@@ -75,7 +75,7 @@ async fn fixed_endpoint_does_not_make_required_membership_fresh() {
         .unwrap();
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["properties"][4]["min_count"] = json!(1);
-    shape["properties"][4]["remover"] = json!([{"action":"call","source":format!("{lang}://project"),"predicate":"removeChildren","target":"{\"id\":\"t1\"}"}]);
+    shape["properties"][4]["remover"] = json!([{"action": "interact","source":format!("{lang}://project"),"predicate":"removeChildren","target":"{\"id\":\"t1\"}"}]);
     perspective
         .register_shape_json(
             &shape.to_string(),
@@ -195,7 +195,7 @@ async fn parent_preflight(harness: bool) {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["properties"][4]["adder"] = json!([
-        {"action":"call","source":"this","predicate":"update","target":"{}"},
+        {"action": "interact","source":"this","predicate":"update","target":"{}"},
         {"action":"addLink","source":"this","predicate":"mounttest://child","target":"value"}
     ]);
     let p = mount_thing_perspective(&shape.to_string()).await;
@@ -224,7 +224,7 @@ async fn create_partial_effects(harness: bool, throw_in_constructor: bool) {
     if throw_in_constructor {
         shape["constructor_actions"][0]["target"] = json!("{\"failAfterWrite\":true}");
     } else {
-        shape["properties"][4]["adder"] = json!([{ "action":"call", "source":"this", "predicate":"update", "target":"{\"fail\":\"parent failure\"}" }]);
+        shape["properties"][4]["adder"] = json!([{ "action": "interact", "source":"this", "predicate":"update", "target":"{\"fail\":\"parent failure\"}" }]);
     }
     let p = mount_thing_perspective(&shape.to_string()).await;
     interact(

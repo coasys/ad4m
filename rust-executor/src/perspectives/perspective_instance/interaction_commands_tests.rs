@@ -1,4 +1,4 @@
-//! `call` actions on a shape (design §3): the constructor, a property's
+//! `interact` commands on a shape (design §3): the constructor, a property's
 //! setter and the destructor call into a language instead of writing
 //! links. `mount-test` stands in for Acorn's language; its `project`
 //! address records every call it served, which these tests read back.
@@ -214,7 +214,7 @@ async fn a_constructor_must_return_an_address() {
     // `calls` exists on `project` but answers an array, not a delta: no
     // address to name the new instance.
     shape["constructor_actions"] = json!([{
-        "action": "call",
+        "action": "interact",
         "source": format!("{lang}://project"),
         "predicate": "calls",
         "target": "{}"
@@ -260,7 +260,7 @@ async fn a_managed_users_calls_run_as_that_user() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
-    let alice_did = "did:key:z6MkAliceCallActionUser";
+    let alice_did = "did:key:z6MkAliceInteractionCommandUser";
     let alice = AgentContext::managed(alice_did.to_string());
 
     // The constructor, a setter and the destructor each run as Alice (#1775).
@@ -360,7 +360,7 @@ async fn a_request_without_expression_update_may_not_make_a_call() {
 
 #[test]
 fn a_call_result_parses_or_says_why_not() {
-    use super::call_actions::parse_call_result;
+    use super::interaction_commands::parse_call_result;
 
     let none = parse_call_result(None);
     assert_eq!(
@@ -819,7 +819,7 @@ async fn execute_commands_refuses_a_call_before_writing_anything() {
                 local: None,
             },
             Command {
-                action: Action::Call,
+                action: Action::Interact,
                 source: Some(format!("{lang}://class/MountThing")),
                 predicate: Some("create".to_string()),
                 target: Some("{}".to_string()),
@@ -832,7 +832,7 @@ async fn execute_commands_refuses_a_call_before_writing_anything() {
         .execute_commands(commands(), "test://base".to_string(), vec![], None, &ctx)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("call"), "{err}");
+    assert!(err.to_string().contains("interaction command"), "{err}");
     assert_eq!(
         link_count(&p).await,
         before,
@@ -850,7 +850,7 @@ async fn execute_commands_refuses_a_call_before_writing_anything() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("call"), "{err}");
+    assert!(err.to_string().contains("interaction command"), "{err}");
     p.commit_batch(batch, &ctx).await.unwrap();
     assert_eq!(link_count(&p).await, before, "the batch staged the addLink");
     assert!(calls(&lang).await.is_empty(), "the call ran");
@@ -862,7 +862,7 @@ async fn execute_commands_refuses_a_call_before_writing_anything() {
 #[test]
 fn a_call_run_names_the_classes_it_writes_for() {
     let command: Command = serde_json::from_value(json!({
-        "action": "call",
+        "action": "interact",
         "source": "lang://project",
         "predicate": "update",
         "target": "{}",
@@ -874,9 +874,9 @@ fn a_call_run_names_the_classes_it_writes_for() {
     let mut groups = BTreeMap::new();
     PerspectiveInstance::group_call(&mut groups, &command, None, Map::new(), "Task.title").unwrap();
     PerspectiveInstance::group_call(&mut groups, &command, None, Map::new(), "Note.body").unwrap();
-    let runs: Vec<call_actions::CallRun> = groups
+    let runs: Vec<interaction_commands::CallRun> = groups
         .into_values()
-        .map(call_actions::CallGroup::into_run)
+        .map(interaction_commands::CallGroup::into_run)
         .collect();
     assert_eq!(runs.len(), 1);
     assert_eq!(
@@ -890,7 +890,7 @@ fn a_call_run_names_the_classes_it_writes_for() {
 #[test]
 fn an_identical_call_of_two_classes_is_one_call() {
     let command: Command = serde_json::from_value(json!({
-        "action": "call", "source": "this", "predicate": "update", "target": "{}",
+        "action": "interact", "source": "this", "predicate": "update", "target": "{}",
     }))
     .unwrap();
     let mut a =

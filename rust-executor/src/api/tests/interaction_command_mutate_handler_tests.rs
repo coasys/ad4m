@@ -99,7 +99,7 @@ async fn abstract_update_checks_batch_before_resolving() {
 async fn destructors_keep_distinct_params_and_deduplicate_identical_calls() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
-    let action = |component: &str| json!({"action":"call","source":"this","predicate":"update","target":json!({"component":component}).to_string()});
+    let action = |component: &str| json!({"action": "interact","source":"this","predicate":"update","target":json!({"component":component}).to_string()});
     shape["destructor_actions"] = json!([action("a")]);
     let p = mount_thing_perspective(&shape.to_string()).await;
     let id = call("perspective.mutate", create_params(&p.0))

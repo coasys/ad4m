@@ -1,5 +1,5 @@
-//! `call` actions on a shape (design §3): a constructor, setter or
-//! destructor entry `{ "action": "call", "source": <url|"this">,
+//! `interact` commands on a shape (design §3): a constructor, setter or
+//! destructor entry `{ "action": "interact", "source": <url|"this">,
 //! "predicate": <interaction name>, "target": <JSON object text> }` calls
 //! into a language instead of writing links. `create_subject`,
 //! `update_subject` and `remove_subject` submit calls to this runner. In mutate,
@@ -30,7 +30,7 @@ tokio::task_local! {
     /// Whether the caller of the request in flight holds `expression:update`.
     /// Set per RPC call and MCP tool call (`with_interact_grant`). Unset in
     /// executor code that is not a request (tests, flows): the agent check
-    /// in `run_call_actions` still applies there.
+    /// in `run_interaction_commands` still applies there.
     static CALLER_MAY_INTERACT: bool;
 }
 
@@ -72,24 +72,27 @@ pub(crate) async fn track_call_effects<F: std::future::Future>(
 
 tokio::task_local! {
     // The socket may drop a mutation only until its first interaction attempt.
-    static COMPLETE_CALL_ACTIONS: Cell<bool>;
+    static COMPLETE_INTERACTION_COMMANDS: Cell<bool>;
 }
 
 /// Cancellation before language effects drops the handler. Once an interaction
 /// is attempted, keep polling it so its minted ids or partial-effects error reach
 /// the caller. The cancellation branch and the write run on the same task.
-pub(crate) async fn complete_started_call_actions<F, C>(write: F, cancelled: C) -> Option<F::Output>
+pub(crate) async fn complete_started_interaction_commands<F, C>(
+    write: F,
+    cancelled: C,
+) -> Option<F::Output>
 where
     F: std::future::Future,
     C: std::future::Future,
 {
-    COMPLETE_CALL_ACTIONS
+    COMPLETE_INTERACTION_COMMANDS
         .scope(Cell::new(false), async {
             tokio::pin!(write);
             tokio::select! {
                 biased;
                 _ = cancelled => {
-                    if COMPLETE_CALL_ACTIONS.with(Cell::get) {
+                    if COMPLETE_INTERACTION_COMMANDS.with(Cell::get) {
                         Some(write.await)
                     } else {
                         None
@@ -117,7 +120,7 @@ tokio::task_local! {
     static DEFERRED_CALLS: RefCell<Vec<CallRun>>;
 }
 
-pub(crate) async fn defer_call_actions<F: std::future::Future>(
+pub(crate) async fn defer_interaction_commands<F: std::future::Future>(
     write: F,
 ) -> (F::Output, DeferredCalls) {
     DEFERRED_CALLS
@@ -137,7 +140,7 @@ impl DeferredCalls {
         agent: &AgentContext,
     ) -> Result<(), AnyError> {
         perspective
-            .run_call_actions(&self.0, Some(batch), agent)
+            .run_interaction_commands(&self.0, Some(batch), agent)
             .await?;
         Ok(())
     }
@@ -154,7 +157,7 @@ pub async fn with_interact_grant<F: std::future::Future>(granted: bool, request:
 /// the writer: whatever the language signs or writes during it is
 /// the writer's, a managed user's own Holochain cell included. A request
 /// also needs `expression:update`, as `expression.interact` does.
-pub(crate) fn check_call_caller(_context: &AgentContext) -> Result<(), AnyError> {
+pub(crate) fn check_interaction_caller(_context: &AgentContext) -> Result<(), AnyError> {
     if matches!(CALLER_MAY_INTERACT.try_with(|granted| *granted), Ok(false)) {
         return Err(anyhow!(
             "a write that calls a language needs the expression:update capability"
@@ -300,12 +303,12 @@ impl PerspectiveInstance {
             .get_constructor_actions(class)
             .await?
             .iter()
-            .any(|c| c.action == Action::Call))
+            .any(|c| c.action == Action::Interact))
     }
 
     /// Whether a stored action list calls a language. Used by the validated
     /// core before taking the direct collection-link path.
-    pub(crate) async fn has_call_action(
+    pub(crate) async fn has_interaction_command(
         &self,
         class: &str,
         property: &str,
@@ -314,7 +317,7 @@ impl PerspectiveInstance {
         Ok(self
             .get_property_actions_from_shacl(class, property, action)
             .await?
-            .is_some_and(|actions| actions.iter().any(|c| c.action == Action::Call)))
+            .is_some_and(|actions| actions.iter().any(|c| c.action == Action::Interact)))
     }
 
     /// Check an action list before another part of the op can call a language.
@@ -363,7 +366,7 @@ impl PerspectiveInstance {
             }
             if calls.is_empty() {
                 return Err(anyhow!(
-                    "action list of {where_} no longer contains call actions"
+                    "action list of {where_} no longer contains interaction commands"
                 ));
             }
             for command in calls {
@@ -373,11 +376,11 @@ impl PerspectiveInstance {
             }
         }
         let calls: Vec<_> = groups.into_values().map(CallGroup::into_run).collect();
-        self.run_call_actions(&calls, batch, agent).await?;
+        self.run_interaction_commands(&calls, batch, agent).await?;
         Ok(())
     }
 
-    /// Split `commands` into call actions and link actions. A list that
+    /// Split `commands` into interaction commands and link actions. A list that
     /// contains a call must contain only calls — anything else would be a
     /// silently dropped write, so it is an error naming the list
     /// (`where_`, e.g. `MountThing.title`, `MountThing.constructor`).
@@ -385,10 +388,10 @@ impl PerspectiveInstance {
         commands: Vec<Command>,
         where_: &str,
     ) -> Result<(Vec<Command>, Vec<Command>), AnyError> {
-        if !commands.iter().any(|c| c.action == Action::Call) {
+        if !commands.iter().any(|c| c.action == Action::Interact) {
             return Ok((Vec::new(), commands));
         }
-        if commands.iter().any(|c| c.action != Action::Call) {
+        if commands.iter().any(|c| c.action != Action::Interact) {
             return Err(anyhow!(
                 "action list of {where_} mixes call and link actions"
             ));
@@ -396,7 +399,7 @@ impl PerspectiveInstance {
         Ok((commands, Vec::new()))
     }
 
-    /// The JSON object a call action's `target` contributes (usually
+    /// The JSON object an interaction command's `target` contributes (usually
     /// "{}"), under which the caller's values are merged. Empty is `{}`;
     /// anything that is not a JSON object is an authoring error, not a
     /// parameter to substitute into.
@@ -409,7 +412,7 @@ impl PerspectiveInstance {
             Some(text) => match serde_json::from_str::<Value>(text) {
                 Ok(Value::Object(map)) => Ok(map),
                 _ => Err(anyhow!(
-                    "call action of {where_} has a target that is not a JSON object: {text:?}"
+                    "interaction command of {where_} has a target that is not a JSON object: {text:?}"
                 )),
             },
         }
@@ -427,25 +430,25 @@ impl PerspectiveInstance {
             "this" => instance
                 .ok_or_else(|| {
                     anyhow!(
-                        "call action of {where_} has source \"this\" but there is no instance yet"
+                        "interaction command of {where_} has source \"this\" but there is no instance yet"
                     )
                 })?
                 .to_string(),
             "" => {
                 return Err(anyhow!(
-                    "call action of {where_} has no source expression URL"
+                    "interaction command of {where_} has no source expression URL"
                 ))
             }
             source => source.to_string(),
         };
         LanguageController::parse_expr_url(&source)
-            .map_err(|error| anyhow!("call action of {where_}: {error}"))?;
+            .map_err(|error| anyhow!("interaction command of {where_}: {error}"))?;
         let name = command
             .predicate
             .clone()
             .filter(|name| !name.trim().is_empty())
             .ok_or_else(|| {
-                anyhow!("call action of {where_} has no predicate to name the interaction")
+                anyhow!("interaction command of {where_} has no predicate to name the interaction")
             })?;
         Ok((source, name))
     }
@@ -506,19 +509,19 @@ impl PerspectiveInstance {
         Ok(())
     }
 
-    /// Refuse a call-bearing write before resolving any link values: custom
+    /// Refuse an interaction-bearing write before resolving any link values: custom
     /// resolvers create expressions and cannot undo them when admission fails.
     pub(crate) fn check_call_admission(
         batch_id: Option<&str>,
         context: &AgentContext,
     ) -> Result<(), AnyError> {
-        check_call_caller(context)?;
+        check_interaction_caller(context)?;
         if batch_id.is_some_and(|id| {
             !OWNED_CALL_BATCH
                 .try_with(|owned| owned == id)
                 .unwrap_or(false)
         }) {
-            return Err(anyhow!("call actions cannot run inside a batch"));
+            return Err(anyhow!("interaction commands cannot run inside a batch"));
         }
         Ok(())
     }
@@ -527,7 +530,7 @@ impl PerspectiveInstance {
     /// `apply_call_delta`. A caller batch is refused before the first
     /// call: a language call cannot be rolled back with the batch's
     /// links. Returns the answers in call order.
-    pub(super) async fn run_call_actions(
+    pub(super) async fn run_interaction_commands(
         &self,
         calls: &[CallRun],
         batch_id: Option<&str>,
@@ -549,7 +552,7 @@ impl PerspectiveInstance {
         for run in calls {
             let answer = self.execute_call(run, context).await?;
             let (lang, _) = LanguageController::parse_expr_url(&run.source)
-                .map_err(|e| anyhow!("call action source {:?}: {e}", run.source))?;
+                .map_err(|e| anyhow!("interaction command source {:?}: {e}", run.source))?;
             if let Some(why) = &answer.malformed {
                 log::warn!(
                     "call {} on {}: the call succeeded but its result is not a delta ({why}); \
@@ -595,7 +598,7 @@ impl PerspectiveInstance {
         let _ = CALL_EFFECTS.try_with(|effects| {
             let mut effects = effects.borrow_mut();
             effects.attempted = true;
-            let _ = COMPLETE_CALL_ACTIONS.try_with(|complete| complete.set(true));
+            let _ = COMPLETE_INTERACTION_COMMANDS.try_with(|complete| complete.set(true));
         });
         let result = LanguageController::global_instance()
             .expression_interact(
@@ -629,7 +632,7 @@ impl PerspectiveInstance {
         Ok(answer)
     }
 
-    /// Where the delta a `call` returns becomes links. A stub until A4:
+    /// Where the delta an `interact` returns becomes links. A stub until A4:
     /// the call is made and the delta parsed, nothing is written.
     async fn apply_call_delta(
         &self,
@@ -638,7 +641,7 @@ impl PerspectiveInstance {
         _context: &AgentContext,
     ) {
         log::debug!(
-            "call action on {lang_address}: delta of {} changed / {} removed not applied yet (A4)",
+            "interaction command on {lang_address}: delta of {} changed / {} removed not applied yet (A4)",
             delta.changed.len(),
             delta.removed.len()
         );
@@ -675,7 +678,7 @@ impl PerspectiveInstance {
             calls.push(call);
         }
         let answers = self
-            .run_call_actions(&calls, batch_id.as_deref(), context)
+            .run_interaction_commands(&calls, batch_id.as_deref(), context)
             .await?;
         let first = answers.first();
         let Some(address) = first.and_then(|a| a.delta.address.clone()) else {

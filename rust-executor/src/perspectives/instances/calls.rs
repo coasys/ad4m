@@ -1,4 +1,4 @@
-//! Validated collection call actions shared by mutate and the single writes.
+//! Validated collection interaction commands shared by mutate and the single writes.
 use super::{
     class_properties, coerce_scalar, require_instance, resolve_writable_class,
     validate::resolve_collection, InstanceError, Pending, WriteStep,
@@ -101,7 +101,7 @@ pub(super) async fn prepare_collections(
             .await
             .map_err(failed)?;
         let calls_language = perspective
-            .has_call_action(&shape.target_class, property, action)
+            .has_interaction_command(&shape.target_class, property, action)
             .await
             .map_err(failed)?;
         let mut values = Vec::with_capacity(items.len());

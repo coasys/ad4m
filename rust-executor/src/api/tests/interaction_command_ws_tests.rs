@@ -111,7 +111,7 @@ async fn mutate_runs_a_managed_users_call_as_that_user() {
     let lang = load_mount_test_language().await;
     let shape = mount_thing_shape(&lang).await;
     let p = mount_thing_perspective(&shape).await;
-    let alice = "did:key:z6MkAliceCallActionUser";
+    let alice = "did:key:z6MkAliceInteractionCommandUser";
     crate::perspectives::get_perspective(&p.0)
         .unwrap()
         .persisted
@@ -180,7 +180,7 @@ async fn mutate_reports_a_malformed_constructor_result_without_an_address() {
     assert!(err.1.contains("names no address"), "{err:?}");
 }
 
-/// The delta applier is not part of call actions yet. Seed the mirrored flag as
+/// The delta applier is not part of interaction commands yet. Seed the mirrored flag as
 /// a mount would, so validated updates/deletes and row reads find the record.
 async fn mirror_flag(p: &Registered, id: &str) {
     crate::perspectives::get_perspective(&p.0)
@@ -245,7 +245,7 @@ async fn mutate_set_add_remove_and_delete_call_as_the_writer() {
     .await
     .unwrap();
     mirror_flag(&p, &id).await;
-    let alice = "did:key:z6MkAliceCallActionUser";
+    let alice = "did:key:z6MkAliceInteractionCommandUser";
     crate::perspectives::get_perspective(&p.0)
         .unwrap()
         .persisted
@@ -593,7 +593,7 @@ async fn m1b_malformed_adder_precedes_remover_call() {
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["properties"][4]["remover"] = shape["properties"][1]["setter"].clone();
     shape["properties"][4]["adder"] = json!([
-        {"action":"call","source":"this","predicate":"update","target":"{}"},
+        {"action": "interact","source":"this","predicate":"update","target":"{}"},
         {"action":"addLink","source":"this","predicate":"mounttest://child","target":"value"}
     ]);
     crate::perspectives::get_perspective(&p.0)
@@ -656,7 +656,7 @@ async fn m1b_invalid_call_source_precedes_remover_call() {
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["properties"][4]["remover"] = shape["properties"][1]["setter"].clone();
     shape["properties"][4]["adder"] = json!([
-        {"action":"call","source":"not-an-expression","predicate":"update","target":"{}"}
+        {"action": "interact","source":"not-an-expression","predicate":"update","target":"{}"}
     ]);
     crate::perspectives::get_perspective(&p.0)
         .unwrap()
@@ -695,11 +695,11 @@ async fn m1b_required_collection_allows_call_add_after_link_remove() {
     );
 }
 
-#[path = "call_action_mutate_guarantees_tests.rs"]
+#[path = "interaction_command_mutate_guarantees_tests.rs"]
 mod mutate_guarantees;
 
-#[path = "call_action_mutate_handler_tests.rs"]
+#[path = "interaction_command_mutate_handler_tests.rs"]
 mod mutate_handler;
 
-#[path = "call_action_ws_dispatch_tests.rs"]
+#[path = "interaction_command_ws_dispatch_tests.rs"]
 mod ws_dispatch;

@@ -131,7 +131,7 @@ async fn changed_collection_action_cannot_silently_drop_members() {
     .await;
     assert!(
         result.is_err(),
-        "changed call action silently succeeded: {result:?}"
+        "changed interaction command silently succeeded: {result:?}"
     );
     assert_eq!(call_count(&lang).await, 1);
     let snapshot = crate::languages::LanguageController::global_instance()

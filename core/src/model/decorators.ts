@@ -23,13 +23,13 @@ export interface PropertyMetadataEntry extends PropertyOptions {
  * the form mount-capable classes use (`mount.classes` in `defineLanguage`)
  * for a setter, an adder/remover, a constructor or a destructor.
  *
- * Emitted into SHACL as the action object the executor's call-action
+ * Emitted into SHACL as the action object the executor's interaction-command
  * engine reads:
- * `{ action: "call", source, predicate: interaction, target }` — `target`
+ * `{ action: "interact", source, predicate: interaction, target }` — `target`
  * is `params` JSON-stringified, and the executor merges the caller's
  * values over these defaults.
  */
-export interface CallActionOptions {
+export interface InteractionCommandOptions {
     /** The language interaction to invoke (the action's `predicate`). */
     interaction: string;
     /**
@@ -49,6 +49,9 @@ export interface CallActionOptions {
      */
     params?: Record<string, unknown>;
 }
+
+/** @deprecated Renamed to {@link InteractionCommandOptions}. */
+export type CallActionOptions = InteractionCommandOptions;
 
 /** Metadata stored for each relation via @HasMany / @HasOne / @BelongsToOne / @BelongsToMany */
 export interface RelationMetadataEntry {
@@ -70,9 +73,9 @@ export interface RelationMetadataEntry {
     /** No writer for this relation; see `RelationOptions.readOnly`. */
     readOnly?: boolean;
     /** Language-call adder — see `RelationOptions.adder`. */
-    adder?: CallActionOptions | CallActionOptions[];
+    adder?: InteractionCommandOptions | InteractionCommandOptions[];
     /** Language-call remover — see `RelationOptions.remover`. */
-    remover?: CallActionOptions | CallActionOptions[];
+    remover?: InteractionCommandOptions | InteractionCommandOptions[];
     /**
      * Whether to auto-generate a conformance filter when `target` is set.
      * Defaults to `true` — set to `false` to opt out of DB-level type filtering
@@ -368,10 +371,10 @@ export interface PropertyOptions {
      * `@Property({ through: "mounttest://title", setter: { interaction: "update" } })`.
      *
      * `save()` sends the value through `perspective.mutate`, which runs the
-     * stored call action as the writer. It requires `expression:update` and
+     * stored interaction command as the writer. It requires `expression:update` and
      * refuses caller-owned batches.
      */
-    setter?: CallActionOptions | CallActionOptions[];
+    setter?: InteractionCommandOptions | InteractionCommandOptions[];
 
     /**
      * Multi-valued property: the property shape is emitted as an
@@ -485,7 +488,7 @@ function applyPropertyMetadata(opts: PropertyOptions) {
         }
 
         if (opts.setter && opts.readOnly) {
-            throw new Error("SubjectProperty: `setter` call actions need a writable property — they cannot combine with `readOnly`")
+            throw new Error("SubjectProperty: `setter` interaction commands need a writable property — they cannot combine with `readOnly`")
         }
 
         // Write to WeakMap registry (keyed by constructor)
@@ -680,7 +683,7 @@ export interface ModelConfig {
      *  - no `sh:datatype` inference (an explicit `datatype` still emits),
      *  - `ad4m://writable` only when the property is actually writable,
      *  - no link actions anywhere — constructor/destructor/setter/adder/
-     *    remover emit only their declared `call` actions.
+     *    remover emit only their declared `interact` commands.
      */
     mount?: boolean;
 
@@ -695,7 +698,7 @@ export interface ModelConfig {
     /**
      * Language-call constructor actions: a create (`perspective.mutate`, `instance_create`)
      * on this class invokes the interaction(s) instead of writing links —
-     * the mount form of construction (`{ action: "call", source,
+     * the mount form of construction (`{ action: "interact", source,
      * predicate: interaction, target }`). A constructor has no instance
      * for `"this"`, so each entry needs a `source` — the language's class
      * URL, e.g. `"{language}://class/MountThing"` (the `{language}`
@@ -703,16 +706,16 @@ export interface ModelConfig {
      *
      * Declaring a call constructor replaces the per-property `addLink`
      * actions `initial` values would otherwise emit: the executor refuses
-     * action lists that mix `call` and link writes.
+     * action lists that mix `interact` and link writes.
      */
-    constructorActions?: CallActionOptions | CallActionOptions[];
+    constructorActions?: InteractionCommandOptions | InteractionCommandOptions[];
 
     /**
      * Language-call destructor actions (`source` defaults to `"this"`).
      * Same replacement rule as `constructorActions` for the auto
      * `removeLink` actions.
      */
-    destructorActions?: CallActionOptions | CallActionOptions[];
+    destructorActions?: InteractionCommandOptions | InteractionCommandOptions[];
 }
 
 /**
@@ -1044,17 +1047,17 @@ export interface RelationOptions {
      * Declaring either a call `adder` or a call `remover` drops BOTH
      * generated link lists — the relation has no link-write path at all,
      * not just the side that was declared. The SDK sends writes through
-     * `perspective.mutate`; the executor runs the declared call action.
+     * `perspective.mutate`; the executor runs the declared interaction command.
      * A whole-list set needs a setter; a call adder does not imply one.
      */
-    adder?: CallActionOptions | CallActionOptions[];
+    adder?: InteractionCommandOptions | InteractionCommandOptions[];
     /**
      * Language-call remover: removing a member invokes the given language
      * interaction(s) — emitted as `ad4m://remover` in place of `removeLink`.
      * Mutually exclusive with `readOnly` and with `getter`. See
      * `RelationOptions.adder`: declaring either drops both link lists.
      */
-    remover?: CallActionOptions | CallActionOptions[];
+    remover?: InteractionCommandOptions | InteractionCommandOptions[];
     /** Whether the link is stored locally (not shared on the network) */
     local?: boolean;
     /**
@@ -1262,7 +1265,7 @@ function resolveRelationArgs(
     // relation is read-only, and `readOnly` already means "no write".
     if ((opts.adder || opts.remover) && (opts.getter || opts.readOnly)) {
         throw new Error(
-            'Relation decorator: `adder`/`remover` call actions need a writable ' +
+            'Relation decorator: `adder`/`remover` interaction commands need a writable ' +
             'link predicate — they cannot combine with `getter` or `readOnly`.'
         );
     }
