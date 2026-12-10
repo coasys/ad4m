@@ -125,7 +125,7 @@ class FakePeerConnection {
 }
 
 import { RpcError } from "../apiClient"
-import { defaultDeviceId, SfuManager, type CallEnded, type SfuNeighbourhoodApi, type SfuParticipantState } from "./SfuManager"
+import { defaultDeviceId, SfuManager, sfuRefusal, type CallEnded, type SfuNeighbourhoodApi, type SfuParticipantState } from "./SfuManager"
 import type {
     CallSessionInfo,
     SfuAnswerResult,
@@ -134,6 +134,7 @@ import type {
     SfuDataMessage,
     SfuResumeResult,
     SfuRoomRoster,
+    SfuRoomTarget,
     SfuSessionReplaced,
     TrackMapEntry,
 } from "./SfuTypes"
@@ -274,7 +275,7 @@ function fakeApi() {
             for (const handler of rosterHandlers) handler(event)
         },
         sfuGetConfig: jest.fn(async (_url: string): Promise<SfuConfig> => callConfig()),
-        sfuCallJoin: jest.fn(async () => {
+        sfuCallJoin: jest.fn(async (..._args: Parameters<SfuNeighbourhoodApi["sfuCallJoin"]>) => {
             log.push("sfuCallJoin")
             return session()
         }),
@@ -324,7 +325,7 @@ function fakeApi() {
             reconnectHandlers.add(handler)
             return () => { reconnectHandlers.delete(handler) }
         }),
-        sfuCallResume: jest.fn(async (): Promise<SfuResumeResult> => {
+        sfuCallResume: jest.fn(async (..._args: Parameters<SfuNeighbourhoodApi["sfuCallResume"]>): Promise<SfuResumeResult> => {
             log.push("sfuCallResume")
             return resumeListed()
         }),
@@ -3699,6 +3700,158 @@ test("a resume refused with 403 that names no other agent still ends refused, wi
     expect(ended[0].reason).toBe("refused")
     expect(ended[0].error.message).toContain("Not a member of this neighbourhood")
     expect(api.sfuCallJoin).toHaveBeenCalledTimes(1)
+})
+
+// ── Room targets: one room across executors ─────────────────────────────────
+
+const ROOM_A: SfuRoomTarget = { url: "wss://sfu-a.example.org/sfu", executor: "did:exec:a", roomKey: "key-a" }
+const ROOM_B: SfuRoomTarget = { url: "wss://sfu-b.example.org/sfu", executor: "did:exec:b", roomKey: "key-b" }
+
+/** The executor's refusal of a room target, as `sfu.callJoin` and `sfu.callResume` send it. */
+function refusal(code: "sfu-unreachable" | "unknown-room" | "bad-room-key"): RpcError {
+    const status = { "sfu-unreachable": 502, "unknown-room": 404, "bad-room-key": 403 }[code]
+    return new RpcError(status, `refused: ${code}`, { code })
+}
+
+/** A manager with its `topology-changed` events recorded. */
+function roomManager(api: ReturnType<typeof fakeApi>, target?: SfuRoomTarget) {
+    const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE, target)
+    const topology: unknown[][] = []
+    manager.on("topology-changed", (...args: unknown[]) => topology.push(args))
+    const ended: CallEnded[] = []
+    manager.on("ended", (event: CallEnded) => ended.push(event))
+    return { manager, topology, ended }
+}
+
+test("sfuRefusal reads the code of a room refusal, and nothing else", () => {
+    expect(sfuRefusal(refusal("unknown-room"))).toBe("unknown-room")
+    expect(sfuRefusal(refusal("sfu-unreachable"))).toBe("sfu-unreachable")
+    expect(sfuRefusal(refusal("bad-room-key"))).toBe("bad-room-key")
+    expect(sfuRefusal(new RpcError(403, "Session P1 belongs to another agent"))).toBeNull()
+    expect(sfuRefusal(new RpcError(500, "x", { code: "other" }))).toBeNull()
+    expect(sfuRefusal(new Error("x"))).toBeNull()
+})
+
+test("a join without a target sends none, and names the room it opened in topology-changed and sfuRoom", async () => {
+    const api = fakeApi()
+    api.sfuCallJoin.mockResolvedValueOnce(session({ room: ROOM_A }))
+    const { manager, topology } = roomManager(api)
+    expect(manager.sfuRoom).toBeNull()
+
+    await manager.join(fakeStream())
+
+    expect(api.sfuCallJoin.mock.calls[0][5]).toBeUndefined()
+    expect(topology).toEqual([["sfu", ROOM_A]])
+    expect(manager.sfuRoom).toEqual(ROOM_A)
+})
+
+test("a join with a target sends it to the executor", async () => {
+    const api = fakeApi()
+    api.sfuCallJoin.mockResolvedValueOnce(session({ room: ROOM_B }))
+    const { manager, topology } = roomManager(api, ROOM_B)
+
+    await manager.join(fakeStream())
+
+    expect(api.sfuCallJoin.mock.calls[0][5]).toEqual(ROOM_B)
+    expect(topology).toEqual([["sfu", ROOM_B]])
+})
+
+test("a target whose room is closed (unknown-room) opens a new room through this executor", async () => {
+    const api = fakeApi()
+    api.sfuCallJoin
+        .mockRejectedValueOnce(refusal("unknown-room"))
+        .mockResolvedValueOnce(session({ room: ROOM_A }))
+    const { manager, topology } = roomManager(api, ROOM_B)
+    jest.spyOn(console, "info").mockImplementationOnce(() => {})
+
+    await manager.join(fakeStream())
+
+    expect(api.sfuCallJoin).toHaveBeenCalledTimes(2)
+    expect(api.sfuCallJoin.mock.calls[0][5]).toEqual(ROOM_B)
+    expect(api.sfuCallJoin.mock.calls[1][5]).toBeUndefined()
+    expect(topology).toEqual([["sfu", ROOM_A]])
+    expect(manager.sfuRoom).toEqual(ROOM_A)
+})
+
+test.each(["sfu-unreachable", "bad-room-key"] as const)(
+    "a target refused with %s rejects the join with an error that carries the code",
+    async (code) => {
+        const api = fakeApi()
+        api.sfuCallJoin.mockRejectedValueOnce(refusal(code))
+        const { manager, topology } = roomManager(api, ROOM_B)
+
+        const err = await manager.join(fakeStream()).then(() => null, (e: unknown) => e)
+
+        expect(sfuRefusal(err)).toBe(code)
+        expect(api.sfuCallJoin).toHaveBeenCalledTimes(1)
+        expect(topology).toEqual([])
+        expect(manager.getState().participantId).toBeNull()
+    },
+)
+
+test("a resume names the call's room, and a refusal of the room ends the call sfu-lost", async () => {
+    const api = fakeApi()
+    api.sfuCallJoin.mockResolvedValueOnce(session({ room: ROOM_B }))
+    api.sfuCallResume.mockRejectedValue(refusal("unknown-room"))
+    const { manager, ended } = roomManager(api, ROOM_B)
+    jest.spyOn(console, "error").mockImplementationOnce(() => {})
+    await manager.join(fakeStream())
+
+    api.emitReconnect()
+    await flush()
+    await flush()
+
+    expect(api.sfuCallResume.mock.calls[0][3]).toEqual(ROOM_B)
+    expect(ended).toHaveLength(1)
+    expect(ended[0].reason).toBe("sfu-lost")
+    expect(sfuRefusal((ended[0] as { error: Error }).error)).toBe("unknown-room")
+    expect(api.sfuCallJoin).toHaveBeenCalledTimes(1)
+    expect(manager.getState().participantId).toBeNull()
+})
+
+test("a rebuild that lands in the same room emits no topology-changed; one that moves emits the new room", async () => {
+    const api = fakeApi()
+    api.sfuCallJoin
+        .mockResolvedValueOnce(session({ room: ROOM_A }))
+        .mockResolvedValueOnce(session({ participantId: "P2", room: ROOM_A }))
+        .mockRejectedValueOnce(refusal("unknown-room"))
+        .mockResolvedValueOnce(session({ participantId: "P3", room: ROOM_B }))
+    const { manager, topology } = roomManager(api)
+    jest.spyOn(console, "info").mockImplementation(() => {})
+    try {
+        await manager.join(fakeStream())
+
+        await iceState("failed")
+        expect(api.sfuCallJoin).toHaveBeenCalledTimes(2)
+        expect(api.sfuCallJoin.mock.calls[1][5]).toEqual(ROOM_A)
+        expect(topology).toEqual([["sfu", ROOM_A]])
+
+        await iceState("failed")
+        expect(api.sfuCallJoin).toHaveBeenCalledTimes(4)
+        expect(api.sfuCallJoin.mock.calls[2][5]).toEqual(ROOM_A)
+        expect(api.sfuCallJoin.mock.calls[3][5]).toBeUndefined()
+        expect(topology).toEqual([["sfu", ROOM_A], ["sfu", ROOM_B]])
+        expect(manager.sfuRoom).toEqual(ROOM_B)
+    } finally {
+        jest.mocked(console.info).mockRestore()
+    }
+})
+
+test("a rebuild whose room's service is unreachable ends the call sfu-lost, without retries", async () => {
+    const api = fakeApi()
+    api.sfuCallJoin
+        .mockResolvedValueOnce(session({ room: ROOM_B }))
+        .mockRejectedValueOnce(refusal("sfu-unreachable"))
+    const { manager, ended } = roomManager(api, ROOM_B)
+    await manager.join(fakeStream())
+
+    await iceState("failed")
+    await flush()
+
+    expect(api.sfuCallJoin).toHaveBeenCalledTimes(2)
+    expect(ended).toHaveLength(1)
+    expect(ended[0].reason).toBe("sfu-lost")
+    expect(sfuRefusal((ended[0] as { error: Error }).error)).toBe("sfu-unreachable")
 })
 
 // ── Round 2: resumes before a rebuild do not pile up ────────────────────────

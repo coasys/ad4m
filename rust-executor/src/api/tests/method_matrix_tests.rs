@@ -639,8 +639,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "instanceUri": "i" }),
     ),
     ("perspective.flowFired", || json!({ "instances": ["i"] })),
-    // #712's SFU. `sfu.servesAllMembers` names its perspective in `uuid`; the reads without
-    // params take `{}`.
+    // #712's SFU. The reads without params take `{}`.
     ("sfu.startRoom", sfu_room),
     ("sfu.stopRoom", sfu_room),
     (

@@ -10,7 +10,7 @@
  * libwebrtc binding ends this participant rather than the run.
  */
 
-import { Ad4mClient, type Session } from "@coasys/ad4m";
+import { Ad4mClient, sfuRefusal, type Session, type SfuRoomTarget } from "@coasys/ad4m";
 import { Hearing, PauseWatch, SCREEN, Source, toneSource, videoSource, wrtc } from "./media.js";
 import type { Command, JoinOptions, Snapshot } from "./protocol.js";
 import { failNextOffer, installWebRtc, selectedLocalCandidates, selectedRemoteAddresses, sentMedia, useRelayOnly } from "./webrtc.js";
@@ -45,6 +45,7 @@ const PAUSE_RECENT_MS = 2_000;
 
 const state = {
   topology: null as string | null,
+  room: null as SfuRoomTarget | null,
   /** Who the session's events say is in the call: DID per participant (an agent on two devices is two). */
   roster: new Map<string, string>(),
   left: new Set<string>(),
@@ -81,6 +82,7 @@ async function snapshot(): Promise<Snapshot> {
     joined: session?.getState() === "active",
     state: session?.getState() ?? "none",
     topology: state.topology,
+    room: state.room,
     roster: [...state.roster.values()],
     participants: participants.map((p) => p.agentDid),
     left: [...state.left],
@@ -104,8 +106,9 @@ async function open(opts: JoinOptions): Promise<Session> {
   options = opts;
   if (opts.relayOnly) useRelayOnly();
   client ??= new Ad4mClient(`http://127.0.0.1:${opts.port}`, opts.token);
-  const perspective = (await client.perspective.all()).find((p) => p.sharedUrl === opts.neighbourhoodUrl);
-  if (!perspective) throw new Error(`no perspective for ${opts.neighbourhoodUrl}`);
+  const perspective = (await client.perspective.all()).find((p) =>
+    opts.perspectiveUuid ? p.uuid === opts.perspectiveUuid : p.sharedUrl === opts.neighbourhoodUrl);
+  if (!perspective) throw new Error(`no perspective for ${opts.perspectiveUuid ?? opts.neighbourhoodUrl}`);
   const proxy = perspective.getNeighbourhoodProxy();
 
   if (!session) {
@@ -118,8 +121,12 @@ async function open(opts: JoinOptions): Promise<Session> {
       topology: sfuConfig.mode === "mesh" ? "mesh" : "auto",
       sfuConfig,
       ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
+      ...(opts.sfu ? { sfu: opts.sfu } : {}),
     });
-    session.on("topology-changed", (topology: string) => { state.topology = topology; });
+    session.on("topology-changed", (topology: string, room?: SfuRoomTarget | null) => {
+      state.topology = topology;
+      state.room = room ?? null;
+    });
     session.on("participant-joined", (p: any) => { state.roster.set(keyOf(p), didOf(p)); state.left.delete(didOf(p)); receiveAll(); });
     session.on("participant-updated", () => receiveAll());
     session.on("stream-added", () => receiveAll());
@@ -206,7 +213,7 @@ process.on("message", async ({ id, command }: { id: number; command: Command }) 
     const result = await run(command);
     process.send!({ id, ok: true, result });
   } catch (error) {
-    process.send!({ id, ok: false, error: error instanceof Error ? error.message : String(error) });
+    process.send!({ id, ok: false, error: error instanceof Error ? error.message : String(error), refusal: sfuRefusal(error) });
   }
 });
 // The channel closes when the run that forked this process ends, however it ends (mocha

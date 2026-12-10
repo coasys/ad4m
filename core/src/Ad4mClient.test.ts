@@ -192,7 +192,6 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'neighbourhood.hasTelepresence': true,
     'neighbourhood.onlineAgents': [{ did: 'did:test:1', status: new Perspective() }],
     'sfu.status': { reachability: 'nat', isPublic: false, bindAddress: '127.0.0.1:9000', detail: 'nat', loopIterations: 0, datagramsSent: 0 },
-    'sfu.servesAllMembers': true,
     'neighbourhood.ownOnlineStatus': null,
     'neighbourhood.setOnlineStatus': true,
     'neighbourhood.sendSignal': true,
@@ -1111,12 +1110,6 @@ describe('NeighbourhoodClient', () => {
     test('ownOnlineStatus() returns null when the agent has set none', async () => {
         expect(await ad4m.neighbourhood.ownOnlineStatus('uuid-1')).toBeNull();
         expect(lastRpcCall!.type).toBe('neighbourhood.ownOnlineStatus');
-        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
-    });
-
-    test('sfuServesAllMembers() asks the executor about the perspective', async () => {
-        expect(await ad4m.neighbourhood.sfuServesAllMembers('uuid-1')).toBe(true);
-        expect(lastRpcCall!.type).toBe('sfu.servesAllMembers');
         expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
     });
 

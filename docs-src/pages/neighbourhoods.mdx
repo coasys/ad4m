@@ -320,10 +320,31 @@ new pair with each new connection. If that read fails or takes over 5 s, the
 connection uses the pair it has, which may have expired. For mesh, read `sfuConfig` when creating a
 session, not once per app install or page that lives for days.
 
-`createSession` reads the caller's DID (`client.agent.status()`) and the SFU
-status (`client.runtime.sfuStatus()`) together. The client keeps both: a later
-session reads them locally, `agent-status-changed` updates the DID, and a
-lost socket makes the next session ask the executor again.
+`createSession` reads the caller's DID (`client.agent.status()`). The client
+keeps it: a later session reads it locally, `agent-status-changed` updates it,
+and a lost socket makes the next session ask the executor again. With
+`topology: "auto"` and no `sfuConfig`, the session reads `sfu.getConfig`
+and uses its `mode`. A neighbourhood that stores no call policy gets
+`designated` from an executor with an SFU service, else `mesh`.
+
+An SFU call is in one room on one SFU service. When the session joins, it
+emits `topology-changed` with `"sfu"` and the room's target
+(`SfuRoomTarget`: the service's URL, the executor, the room's key), and
+`session.sfuRoom` holds it. Give the target to the members on other
+executors (as WE does with the call's activity), and they join the same
+room with `createSession(room, { sfu: target })`. Without a target, a
+session joins the room on its own executor's service, and opens it when it
+is not open. A refused target rejects `join()` with an error whose code
+`sfuRefusal(error)` returns:
+
+- `sfu-unreachable`: the target's service takes no joins from this
+  executor (it has no URL, and another executor runs it).
+- `bad-room-key`: the target's key is not the room's.
+- `unknown-room`: the room is not open. The session does not reject: it
+  opens a new room through its own executor, and emits its target.
+
+A resume sends the target too. When the service refuses the room on a
+resume or a rebuild, the call ends with `ended` and reason `sfu-lost`.
 
 - **Another device joins beside it.** The same agent on a phone and a laptop
   is two participants: everyone, the agent's other device included, hears

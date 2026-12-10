@@ -14,6 +14,8 @@ use std::sync::LazyLock;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use super::types::SfuRoomKey;
+
 /// A random `u64` with the high bit set (`>= 2^63`).
 ///
 /// Process-local id counters start here. A restarted process does not hand
@@ -124,6 +126,9 @@ pub struct SfuRoom {
     /// replaced, newest last, at most [`MAX_SUPERSEDED_KEYS`]: a session
     /// that was replaced never comes back by rebuilding itself.
     superseded: HashMap<(String, String), VecDeque<String>>,
+    /// The room's key, made when the room opens. Every join after the one
+    /// that opened the room must give it.
+    pub key: SfuRoomKey,
 }
 
 impl SfuRoom {
@@ -137,6 +142,7 @@ impl SfuRoom {
                 .as_millis() as u64,
             max_participants,
             superseded: HashMap::new(),
+            key: SfuRoomKey::random(),
         }
     }
 

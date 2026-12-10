@@ -451,4 +451,85 @@ pub struct CallSessionInfo {
     /// For track-to-DID attribution, use the `track_mapping` field on
     /// each renegotiation offer — the SDP mids are assigned there.
     pub stream_mapping: Vec<String>,
+    /// Where the joined room is, with its key: give it to the agents on
+    /// other executors, and they join the same room with it. The executor
+    /// sets it; the service does not. Absent for a redirect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub room: Option<SfuRoomTarget>,
+}
+
+/// The key of an open room. The SFU service makes a random key when a room
+/// opens, and every later join to the room must present it. It is a secret:
+/// its `Debug` form does not show it, so a log line never holds it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SfuRoomKey(String);
+
+impl SfuRoomKey {
+    /// A new random key: 32 random bytes as hex.
+    pub fn random() -> Self {
+        SfuRoomKey(hex::encode(rand::random::<[u8; 32]>()))
+    }
+
+    /// Whether `other` is this key. The time it takes does not depend on
+    /// where the two keys differ.
+    pub fn matches(&self, other: &SfuRoomKey) -> bool {
+        let (a, b) = (self.0.as_bytes(), other.0.as_bytes());
+        a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+    }
+}
+
+impl From<String> for SfuRoomKey {
+    fn from(key: String) -> Self {
+        SfuRoomKey(key)
+    }
+}
+
+impl std::fmt::Debug for SfuRoomKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SfuRoomKey(..)")
+    }
+}
+
+/// Where a call room is: the SFU service that holds it and the room's key.
+/// A `sfu.callJoin` with a target joins that room. Every successful join
+/// returns the target of its room (`CallSessionInfo.room`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SfuRoomTarget {
+    /// The URL at which other executors reach the service. Absent when the
+    /// service is local only: then only the executor `executor` can join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub url: Option<String>,
+    /// The DID of the executor whose agent opened the target: the executor
+    /// that runs the service when `url` is absent.
+    pub executor: String,
+    /// The room's key.
+    #[ts(type = "string")]
+    pub room_key: SfuRoomKey,
+}
+
+/// Why an executor refused a join or a resume to a room. The `code` of the
+/// RPC error's `data` ([`SfuRefusalData`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum SfuRefusal {
+    /// The target's service is local only, and it is on another executor.
+    SfuUnreachable,
+    /// The target's room is not open on its service (any more).
+    UnknownRoom,
+    /// The room is open, but the join did not give its key.
+    BadRoomKey,
+}
+
+/// The `data` of an RPC error that refused a join or a resume.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SfuRefusalData {
+    pub code: SfuRefusal,
 }

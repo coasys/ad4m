@@ -9,6 +9,8 @@ import { homedir, tmpdir } from "os";
 import { join } from "path";
 import WebSocket from "ws";
 import { sfuProcessEnv } from "../../utils/utils.js";
+import { InstrumentedClient } from "./client.js";
+import type { ScenarioContext } from "./scenario.js";
 
 /**
  * The snapshot is determined by whichever `deno_runtime` git revision is
@@ -304,4 +306,58 @@ export function stopExecutor(proc: ChildProcess): void {
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** The passphrase of the agent a node generates. */
+const NODE_PASSPHRASE = "wind-tunnel-test";
+/** How long a node may take to answer its health check after a start. */
+const NODE_START_TIMEOUT_MS = 120_000;
+
+/** One executor of a scenario that runs several, with what it needs to restart it. */
+export interface ExecutorNode {
+  config: ExecutorConfig;
+  proc: ChildProcess;
+  /** The operator's client, connected. */
+  admin: InstrumentedClient;
+}
+
+/** The config of node `name` of the scenario: its data and log in the scenario's directory. */
+export function nodeConfig(ctx: ScenarioContext, name: string, port: number): ExecutorConfig {
+  return {
+    branch: ctx.branch,
+    port,
+    dataPath: join(ctx.tmpDirBase, name),
+    adminToken: ctx.adminToken,
+    adamRepoPath: ctx.adamRepoPath,
+    buildDir: "",
+    logPath: join(ctx.tmpDirBase, `${name}.log`),
+  };
+}
+
+/** Starts a fresh executor, connects its operator and generates its agent. */
+export async function startNode(bin: string, config: ExecutorConfig): Promise<ExecutorNode> {
+  const proc = await startExecutor(bin, config);
+  await waitForHealth(config.port, NODE_START_TIMEOUT_MS, config.adminToken);
+  const admin = new InstrumentedClient({ port: config.port, adminToken: config.adminToken });
+  await admin.connect();
+  await admin.call("agent.generate", { passphrase: NODE_PASSPHRASE });
+  return { config, proc, admin };
+}
+
+/** Stops `node` gracefully and starts it again on its data, unlocked. */
+export async function restartNode(bin: string, node: ExecutorNode): Promise<void> {
+  await node.admin.disconnect();
+  await stopNode(node.proc);
+  node.proc = runExecutor(bin, node.config);
+  await waitForHealth(node.config.port, NODE_START_TIMEOUT_MS, node.config.adminToken);
+  await node.admin.connect();
+  await node.admin.call("agent.unlock", { passphrase: NODE_PASSPHRASE, holochain: false });
+}
+
+/** Sends SIGTERM (SIGKILL after 5 s) and resolves when the process exits. */
+export async function stopNode(proc: ChildProcess): Promise<void> {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = new Promise<void>((resolve) => proc.once("exit", () => resolve()));
+  stopExecutor(proc);
+  await exited;
 }

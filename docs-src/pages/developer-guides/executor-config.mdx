@@ -206,6 +206,15 @@ membership and gives them its own `sfu_ice_servers`. With `sfu_service_url`,
 do not set `sfu_service_listen` or `sfu_process`: `run` stops with an error
 that says so.
 
+A call room is on the service that its first join opened it on. That join
+returns the room's target (`CallSessionInfo.room`: the service's public URL,
+the executor, the room's key), and a member on another executor joins the
+same room with it (`createSession(room, { sfu })` in the SDK). A target
+without a URL names a service that listens for no executor: another executor
+refuses it with `sfu-unreachable`. A neighbourhood that stores no call policy
+uses `designated` on an executor with an SFU service (its own, or the one at
+`sfu_service_url`), so its calls go through the SFU.
+
 The executor that runs the service:
 
 ```json

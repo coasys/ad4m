@@ -18,7 +18,10 @@ use str0m::change::SdpOffer;
 use tokio::sync::RwLock;
 
 use super::cascade::{CascadeManager, CascadeSignal};
-use super::contract::{SfuError, SfuEvent, SfuEventSink, SfuJoin, SfuJoinGate, SfuNodeStatus};
+use super::contract::{
+    SfuError, SfuEvent, SfuEventSink, SfuJoin, SfuJoinGate, SfuJoined, SfuNodeStatus,
+    SfuStartedRoom,
+};
 use super::gossip::{CascadeGossip, GossipTarget, SfuGossipConfig};
 use super::reachability::SfuReachability;
 use super::room::{ParticipantId, RoomError, RoomId, RoomManager, SessionAccess, SfuRoom};
@@ -1174,17 +1177,19 @@ impl SfuService {
     }
 
     /// Create or get an SFU room for a neighbourhood call. A room this
-    /// creates holds at most `capacity` sessions.
+    /// creates holds at most `capacity` sessions, and its key comes back
+    /// with it. A room that was open already comes back without its key.
     pub async fn start_room(
         &self,
         neighbourhood_url: &str,
         room_name: &str,
         capacity: usize,
-    ) -> Result<SfuRoomInfo, String> {
+    ) -> Result<SfuStartedRoom, String> {
         let room_id = RoomId::new(neighbourhood_url, room_name);
         let max = Self::checked_capacity(capacity)?;
         let mut rooms = self.rooms.write().await;
-        if rooms.get_room(&room_id).is_none() {
+        let created = rooms.get_room(&room_id).is_none();
+        if created {
             Self::check_new_room(&rooms, &room_id)?;
         }
 
@@ -1193,7 +1198,10 @@ impl SfuService {
             .map_err(|e| e.to_string())?;
 
         let room = rooms.get_room(&room_id).unwrap();
-        let info = self.room_to_info(room);
+        let info = SfuStartedRoom {
+            room: self.room_to_info(room),
+            room_key: created.then(|| room.key.clone()),
+        };
         // Drop the write lock before awaiting the async announce.
         drop(rooms);
         // Broadcast the new room so cascade peers learn our capacity
@@ -1268,11 +1276,17 @@ impl SfuService {
     /// join whose token was revoked (or expired) meanwhile ends with
     /// [`SfuError::Unauthorized`] and changes nothing. A caller that
     /// only stopped waiting still holds, so its join completes.
+    ///
+    /// The room key: a join without a key opens the room and gets the key
+    /// the room makes. A join to an open room must give that key, else it is
+    /// refused with [`SfuError::BadRoomKey`]; a join with a key to a room
+    /// that is not open is refused with [`SfuError::UnknownRoom`]. Every
+    /// join that is served gets the key back.
     pub async fn call_join(
         self: &Arc<Self>,
         join: SfuJoin,
         authorised: SfuJoinGate,
-    ) -> Result<CallSessionInfo, SfuError> {
+    ) -> Result<SfuJoined, SfuError> {
         let this = self.clone();
         tokio::spawn(async move { this.join_call(&join, authorised.as_ref()).await })
             .await
@@ -1283,7 +1297,7 @@ impl SfuService {
         &self,
         join: &SfuJoin,
         authorised: &(dyn Fn() -> bool + Send + Sync),
-    ) -> Result<CallSessionInfo, SfuError> {
+    ) -> Result<SfuJoined, SfuError> {
         let SfuJoin {
             room:
                 super::contract::SfuRoomRef {
@@ -1298,6 +1312,7 @@ impl SfuService {
             capacity,
             // The hub checked the statement before the join came here.
             proof: _,
+            room_key,
         } = join;
         let (neighbourhood_url, room_name, agent_did, device_id, session_key, sdp_offer_json) = (
             neighbourhood_url.as_str(),
@@ -1340,13 +1355,17 @@ impl SfuService {
             if let Some(node) =
                 mgr.pick_redirect_node(&room_id.to_string(), local_count, preferred.as_deref())
             {
-                return Ok(CallSessionInfo {
-                    room_name: room_name.to_string(),
-                    neighbourhood_url: neighbourhood_url.to_string(),
-                    participant_id: String::new(),
-                    sdp_answer: String::new(),
-                    redirect_to: Some(node.did.clone()),
-                    stream_mapping: Vec::new(),
+                return Ok(SfuJoined {
+                    session: CallSessionInfo {
+                        room_name: room_name.to_string(),
+                        neighbourhood_url: neighbourhood_url.to_string(),
+                        participant_id: String::new(),
+                        sdp_answer: String::new(),
+                        redirect_to: Some(node.did.clone()),
+                        stream_mapping: Vec::new(),
+                        room: None,
+                    },
+                    room_key: None,
                 });
             }
         }
@@ -1380,13 +1399,29 @@ impl SfuService {
         // order the room made it: a session's peer is always added before
         // the removal of a later replacement, so the media loop holds the
         // sessions the room holds.
-        let replaced = {
+        let (replaced, key) = {
             let mut rooms = self.rooms.write().await;
             // The caller may have lost its token while the join waited (the
             // join outlives its request). Asked under the lock, so a
             // revocation that came before the room changes stops the join.
             if !authorised() {
                 return Err(SfuError::caller_revoked());
+            }
+            // The key, under the same lock that opens the room: of two joins
+            // without a key to a room that is not open, only one opens it.
+            match (rooms.get_room(&room_id), room_key) {
+                (Some(room), Some(key)) if room.key.matches(key) => {}
+                (Some(_), _) => {
+                    return Err(SfuError::BadRoomKey(format!(
+                        "Room {room_id} is open, and the join did not give its key"
+                    )))
+                }
+                (None, Some(_)) => {
+                    return Err(SfuError::UnknownRoom(format!(
+                        "Room {room_id} is not open on this SFU service"
+                    )))
+                }
+                (None, None) => {}
             }
             let created = rooms.get_room(&room_id).is_none();
             if created {
@@ -1442,7 +1477,8 @@ impl SfuService {
                     e
                 )));
             }
-            replaced
+            let key = rooms.get_room(&room_id).map(|room| room.key.clone());
+            (replaced, key)
         };
 
         // Tell the replaced session, and drop its preference.
@@ -1480,13 +1516,17 @@ impl SfuService {
         self.dial_known_nodes(&room_id).await;
         self.publish_roster(&room_id, None, "join").await;
 
-        Ok(CallSessionInfo {
-            room_name: room_name.to_string(),
-            neighbourhood_url: neighbourhood_url.to_string(),
-            participant_id: pid.to_string(),
-            sdp_answer,
-            redirect_to: None,
-            stream_mapping,
+        Ok(SfuJoined {
+            session: CallSessionInfo {
+                room_name: room_name.to_string(),
+                neighbourhood_url: neighbourhood_url.to_string(),
+                participant_id: pid.to_string(),
+                sdp_answer,
+                redirect_to: None,
+                stream_mapping,
+                room: None,
+            },
+            room_key: key,
         })
     }
 
@@ -2121,6 +2161,22 @@ impl SfuService {
     }
 }
 
+#[cfg(test)]
+impl SfuService {
+    /// The key of `room` while it is open, as an executor that holds the key
+    /// sends it.
+    pub(crate) async fn room_key_of(
+        &self,
+        room: &super::contract::SfuRoomRef,
+    ) -> Option<super::types::SfuRoomKey> {
+        self.rooms
+            .read()
+            .await
+            .get_room(&RoomId::new(&room.neighbourhood_url, &room.room_name))
+            .map(|room| room.key.clone())
+    }
+}
+
 /// A service of one test's own. Not installed in the global slot: a dead
 /// runtime there would answer every later RPC.
 #[cfg(test)]
@@ -2200,6 +2256,31 @@ mod tests {
                 expires_at_ms: 0,
                 signature: String::new(),
             },
+            room_key: None,
+        }
+    }
+
+    /// The key of room `r` of `url`, while it is open.
+    async fn room_key(svc: &SfuService, url: &str) -> Option<crate::sfu::SfuRoomKey> {
+        svc.rooms
+            .read()
+            .await
+            .get_room(&RoomId::new(url, "r"))
+            .map(|room| room.key.clone())
+    }
+
+    /// [`join_request`] with the key of room `r` while it is open, as an
+    /// executor that holds the key sends it.
+    async fn keyed_request(
+        svc: &SfuService,
+        url: &str,
+        did: &str,
+        device: &str,
+        key: &str,
+    ) -> SfuJoin {
+        SfuJoin {
+            room_key: room_key(svc, url).await,
+            ..join_request(url, did, device, key)
         }
     }
 
@@ -2211,9 +2292,10 @@ mod tests {
     async fn join(svc: &Arc<SfuService>, url: &str, did: &str, device: &str) -> String {
         // A new tab: a session key of its own.
         let key = format!("key-{}", ParticipantId::next());
-        svc.call_join(join_request(url, did, device, &key), held())
+        svc.call_join(keyed_request(svc, url, did, device, &key).await, held())
             .await
             .unwrap()
+            .session
             .participant_id
     }
 
@@ -2689,12 +2771,13 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         Arc::get_mut(&mut svc).unwrap().server.command_tx = tx;
         let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let request = keyed_request(&svc, url, "did:a", "laptop", "key-revoked").await;
         let barrier = svc.rooms.write().await;
         let second = tokio::spawn({
             let (svc, held) = (svc.clone(), held.clone());
             async move {
                 svc.call_join(
-                    join_request(url, "did:a", "laptop", "key-revoked"),
+                    request,
                     Arc::new(move || held.load(std::sync::atomic::Ordering::SeqCst)),
                 )
                 .await
@@ -3099,6 +3182,7 @@ mod tests {
             .call_join(join_request(url, "did:a", "laptop", "session-kept"), held())
             .await
             .unwrap()
+            .session
             .participant_id;
         crate::sfu::room::restart_participant_ids();
         let second = test_service().await;
@@ -3106,6 +3190,7 @@ mod tests {
             .call_join(join_request(url, "did:a", "phone", "session-kept"), held())
             .await
             .unwrap()
+            .session
             .participant_id;
         let resumed = second.call_resume(url, "r", "did:a", &old).await.unwrap();
         assert!(
@@ -3455,17 +3540,10 @@ mod tests {
         // The join queues behind this guard, then takes the write lock and
         // blocks on the full send. The RPCs start only once that has happened,
         // so a 408 from the full queue alone cannot pass the test.
+        let request = keyed_request(&svc, url, "did:b", "phone", "key-room-lock").await;
         let gate = svc.rooms.write().await;
         let svc_join = Arc::clone(&svc);
-        let url_join = url.to_string();
-        let join_task = tokio::spawn(async move {
-            svc_join
-                .call_join(
-                    join_request(&url_join, "did:b", "phone", "key-room-lock"),
-                    held(),
-                )
-                .await
-        });
+        let join_task = tokio::spawn(async move { svc_join.call_join(request, held()).await });
         tokio::task::yield_now().await;
         assert!(
             !join_task.is_finished(),
@@ -3598,9 +3676,10 @@ mod tests {
         let join_keyed = |key: &'static str| {
             let svc = svc.clone();
             async move {
-                svc.call_join(join_request(url, "did:a", "phone", key), held())
+                let request = keyed_request(&svc, url, "did:a", "phone", key).await;
+                svc.call_join(request, held())
                     .await
-                    .map(|s| s.participant_id)
+                    .map(|s| s.session.participant_id)
             }
         };
         let a = join_keyed("K1").await.unwrap();
@@ -3625,6 +3704,109 @@ mod tests {
         let replaced = published(&drain(&mut events), Topic::SfuSessionReplaced, url);
         assert_eq!(replaced.len(), 1, "{replaced:?}");
         assert_eq!(replaced[0]["participantId"], b.as_str());
+    }
+
+    /// The join that opens a room gets its key; every later join must give
+    /// it. A join without the key or with another key is refused and
+    /// changes nothing; the right key joins. Each served join gets the key.
+    #[tokio::test]
+    async fn a_room_admits_a_later_join_only_with_its_key() {
+        let svc = test_service().await;
+        let url = "neighbourhood://room-key";
+        let opened = svc
+            .call_join(join_request(url, "did:a", "laptop", "ka"), held())
+            .await
+            .unwrap();
+        let key = opened
+            .room_key
+            .clone()
+            .expect("the opening join gets the key");
+        assert!(key.matches(&room_key(&svc, url).await.unwrap()));
+
+        let refused = svc
+            .call_join(join_request(url, "did:b", "phone", "kb"), held())
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, SfuError::BadRoomKey(_)), "{refused:?}");
+        let wrong = SfuJoin {
+            room_key: Some(crate::sfu::SfuRoomKey::from("0".repeat(64))),
+            ..join_request(url, "did:b", "phone", "kb")
+        };
+        let refused = svc.call_join(wrong, held()).await.unwrap_err();
+        assert!(matches!(refused, SfuError::BadRoomKey(_)), "{refused:?}");
+        assert_eq!(
+            sessions(&svc, url).await,
+            vec![(opened.session.participant_id.clone(), "did:a".to_string())]
+        );
+
+        let keyed = SfuJoin {
+            room_key: Some(key.clone()),
+            ..join_request(url, "did:b", "phone", "kb")
+        };
+        let second = svc.call_join(keyed, held()).await.unwrap();
+        assert!(second.room_key.unwrap().matches(&key));
+        assert_eq!(sessions(&svc, url).await.len(), 2);
+    }
+
+    /// A key opens nothing: a join with a key to a room that is not open (one
+    /// that closed, or one of a service that started again) is refused as
+    /// an unknown room, and no room opens.
+    #[tokio::test]
+    async fn a_join_with_a_key_to_a_room_that_is_not_open_is_unknown_room() {
+        let first = test_service().await;
+        let url = "neighbourhood://room-key-restart";
+        let key = first
+            .call_join(join_request(url, "did:a", "laptop", "ka"), held())
+            .await
+            .unwrap()
+            .room_key
+            .unwrap();
+        let restarted = test_service().await;
+        let keyed = SfuJoin {
+            room_key: Some(key),
+            ..join_request(url, "did:b", "phone", "kb")
+        };
+        let refused = restarted.call_join(keyed, held()).await.unwrap_err();
+        assert!(matches!(refused, SfuError::UnknownRoom(_)), "{refused:?}");
+        assert!(room_key(&restarted, url).await.is_none(), "a room opened");
+    }
+
+    /// `start_room` opens a room with a key and returns it; asked again for
+    /// the open room, it does not return the key. A join then needs it.
+    #[tokio::test]
+    async fn start_room_returns_the_key_only_when_it_opens_the_room() {
+        let svc = test_service().await;
+        let url = "neighbourhood://room-key-start";
+        let started = svc.start_room(url, "r", MAX_ROOM_CAPACITY).await.unwrap();
+        let key = started.room_key.expect("the opening start gets the key");
+        let again = svc.start_room(url, "r", MAX_ROOM_CAPACITY).await.unwrap();
+        assert!(again.room_key.is_none());
+        let refused = svc
+            .call_join(join_request(url, "did:a", "laptop", "ka"), held())
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, SfuError::BadRoomKey(_)), "{refused:?}");
+        let keyed = SfuJoin {
+            room_key: Some(key),
+            ..join_request(url, "did:a", "laptop", "ka")
+        };
+        svc.call_join(keyed, held()).await.unwrap();
+    }
+
+    /// Two joins without a key race to open one room: one opens it, the
+    /// other is refused for the missing key.
+    #[tokio::test]
+    async fn of_two_joins_without_a_key_only_one_opens_the_room() {
+        let svc = test_service().await;
+        let url = "neighbourhood://room-key-race";
+        let (a, b) = tokio::join!(
+            svc.call_join(join_request(url, "did:a", "laptop", "ka"), held()),
+            svc.call_join(join_request(url, "did:b", "phone", "kb"), held()),
+        );
+        let refused: Vec<_> = [a, b].into_iter().filter_map(Result::err).collect();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(matches!(refused[0], SfuError::BadRoomKey(_)));
+        assert_eq!(sessions(&svc, url).await.len(), 1);
     }
 
     /// The production departure path publishes through the real event stream,

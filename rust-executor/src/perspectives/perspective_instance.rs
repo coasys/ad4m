@@ -102,6 +102,9 @@ mod stored_judgements;
 mod import;
 // Remote telepresence broadcasts, off the link-language queue's critical path.
 mod language_broadcasts;
+// Whether every member of a neighbourhood is hosted here, so a broadcast
+// needs no remote send.
+pub(crate) mod local_members;
 // Committing one queued pending-diff row, a batch at a time.
 mod commit_pending_row;
 // `perspective.status`: the records the loops keep, and the status read.
@@ -5097,7 +5100,7 @@ impl PerspectiveInstance {
                 let agents = hosted_status::unpack(remote_agents);
                 if let Some(url) = self.persisted.load().shared_url.clone() {
                     for agent in &agents {
-                        crate::sfu::config_store::saw_member(&url, &agent.did);
+                        local_members::saw_member(&url, &agent.did);
                     }
                 }
                 agents

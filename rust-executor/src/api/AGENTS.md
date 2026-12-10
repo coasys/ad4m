@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-253 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
+252 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 65, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -444,7 +444,6 @@ the guard checked:
 | `sfu.listRooms` | `Cap(neighbourhood:READ)` |
 | `sfu.qualityPreferences` | `Cap(neighbourhood:READ)` |
 | `sfu.sendData` | `Cap(neighbourhood:UPDATE)` |
-| `sfu.servesAllMembers` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `sfu.setConfig` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.sfuPeerForNeighbourhood` | `Cap(neighbourhood:READ)` |
 | `sfu.sfuPeersForNeighbourhood` | `Cap(neighbourhood:READ)` |

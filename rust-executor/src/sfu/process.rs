@@ -782,9 +782,10 @@ mod tests {
         assert!(status.bind_address.starts_with("127.0.0.1:"), "{status:?}");
 
         let a = Arc::new(TestSigner::generate());
-        let SfuReply::Session(session) = process.request(join(&a, "k1")).await.unwrap() else {
+        let SfuReply::Session(joined) = process.request(join(&a, "k1")).await.unwrap() else {
             panic!("a join is answered with a session");
         };
+        let session = joined.session;
         // The roster went into the sink before the reply came back.
         let Ok(SfuEvent::Roster { roster, recipients }) = seen.try_recv() else {
             panic!("the join's roster came before its reply");
@@ -1096,13 +1097,17 @@ mod tests {
             child
                 .send(&FromService::Reply {
                     id,
-                    result: Ok(SfuReply::Session(crate::sfu::CallSessionInfo {
-                        room_name: "r".into(),
-                        neighbourhood_url: "neighbourhood://process".into(),
-                        participant_id: "P9".into(),
-                        sdp_answer: "{}".into(),
-                        redirect_to: None,
-                        stream_mapping: vec![],
+                    result: Ok(SfuReply::Session(crate::sfu::contract::SfuJoined {
+                        session: crate::sfu::CallSessionInfo {
+                            room_name: "r".into(),
+                            neighbourhood_url: "neighbourhood://process".into(),
+                            participant_id: "P9".into(),
+                            sdp_answer: "{}".into(),
+                            redirect_to: None,
+                            stream_mapping: vec![],
+                            room: None,
+                        },
+                        room_key: Some(crate::sfu::SfuRoomKey::random()),
                     })),
                 })
                 .await;

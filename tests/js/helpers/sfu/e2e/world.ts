@@ -47,6 +47,8 @@ export interface WorldUser {
   token: string;
   did: string;
   client: Ad4mClient;
+  /** The perspective whose proxy creates this user's sessions; unset, the one shared at the call's neighbourhood. */
+  perspectiveUuid?: string;
 }
 
 export interface World {

@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use super::{SfuHub, LOCAL_CONN, RESUME_WINDOW};
 use crate::agent::signatures::TestSigner;
 use crate::sfu::client::tests::{
-    channel_sink, next_roster, room, session_of, signed_join, signed_resume,
+    channel_sink, keyed, next_roster, room, session_of, signed_join, signed_resume,
 };
 use crate::sfu::contract::{SfuError, SfuEvent, SfuJoinGate, SfuReply, SfuRequest, SfuSessionRef};
 use crate::sfu::statement::tests::proof_for;
@@ -38,7 +38,8 @@ fn connect(hub: &SfuHub) -> (u64, mpsc::UnboundedReceiver<SfuEvent>) {
     (hub.connect(sink), events)
 }
 
-/// `agent` joins `room_name` on `conn` with session key `key`.
+/// `agent` joins `room_name` on `conn` with session key `key`, with the
+/// room's key while the room is open.
 async fn join(
     hub: &SfuHub,
     conn: u64,
@@ -46,7 +47,7 @@ async fn join(
     room_name: &str,
     key: &str,
 ) -> String {
-    let request = signed_join(agent, &room(room_name), key, AUDIENCE);
+    let request = keyed(hub, signed_join(agent, &room(room_name), key, AUDIENCE)).await;
     session_of(hub.handle(conn, request, open()).await.unwrap())
 }
 

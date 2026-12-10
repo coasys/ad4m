@@ -65,7 +65,8 @@ function fakeMediaStream(): MediaStream {
 
 function fakeApi() {
     return {
-        sfuGetConfig: jest.fn(),
+        // The executor's call config with no stored policy and no SFU service.
+        sfuGetConfig: jest.fn().mockResolvedValue({ mode: "mesh", fallback: "mesh", maxMeshParticipants: 6, sfuPeers: [] }),
         sfuCallJoin: jest.fn(),
         sfuCallLeave: jest.fn(),
         sfuCallSetQualityPreference: jest.fn(),
@@ -137,13 +138,43 @@ describe("topology resolution", () => {
         expect(MeshManager).not.toHaveBeenCalled()
     })
 
-    // Apps show which topology a call runs on from this event, mesh and SFU alike.
-    it("emits topology-changed with 'sfu' once the SFU join completes", async () => {
+    // Apps show which topology a call runs on from this event, mesh and SFU alike. On the
+    // SFU path the manager emits it with the room target, which the app shares so that a
+    // member on another executor joins the same room; the session passes it on once.
+    it("passes on the manager's topology-changed with the room target", async () => {
+        const room = { url: "wss://sfu.example.org/sfu", executor: "did:exec:a", roomKey: "k1" }
+        mockSfuManagerInstance.join.mockImplementationOnce(async () => {
+            for (const [name, handler] of mockSfuManagerInstance.on.mock.calls) {
+                if (name === "topology-changed") handler("sfu", room)
+            }
+        })
         const session = createSession(baseConfig({ topology: "sfu" }))
-        const events: unknown[] = []
-        session.on("topology-changed", (topo: unknown) => events.push(topo))
+        const events: unknown[][] = []
+        session.on("topology-changed", (...args: unknown[]) => events.push(args))
         await session.join(fakeMediaStream())
-        expect(events).toEqual(["sfu"])
+        expect(events).toEqual([["sfu", room]])
+    })
+
+    it("names the SFU room of the manager as sfuRoom", async () => {
+        const room = { executor: "did:exec:a", roomKey: "k1" }
+        const session = createSession(baseConfig({ topology: "sfu" }))
+        expect(session.sfuRoom).toBeNull()
+        ;(mockSfuManagerInstance as any).sfuRoom = room
+        try {
+            await session.join(fakeMediaStream())
+            expect(session.sfuRoom).toEqual(room)
+            await session.leave()
+            expect(session.sfuRoom).toBeNull()
+        } finally {
+            delete (mockSfuManagerInstance as any).sfuRoom
+        }
+    })
+
+    it("gives the sfu option to the manager as the room to join", async () => {
+        const room = { url: "wss://sfu.example.org/sfu", executor: "did:exec:b", roomKey: "k2" }
+        const session = createSession(baseConfig({ topology: "sfu", sfu: room }))
+        await session.join(fakeMediaStream())
+        expect((SfuManager as unknown as jest.Mock).mock.calls[0][6]).toEqual(room)
     })
 
     it("resolves 'mesh' to mesh path", async () => {
@@ -166,64 +197,55 @@ describe("topology resolution", () => {
         expect(MeshManager).toHaveBeenCalled()
     })
 
-    // "auto" must not split a call: the SFU path reaches only this executor's
-    // SFU, so it is right only when every member is hosted here.
-    const PUBLIC_SFU = { reachability: "public", isPublic: true, bindAddress: "1.2.3.4:0", detail: "" }
-
-    it("resolves 'auto' to SFU when the local SFU is public and hosts every member", async () => {
-        const session = createSession(baseConfig({
-            topology: "auto",
-            localSfuStatus: PUBLIC_SFU,
-            sfuServesAllMembers: async () => true,
-        }))
+    // Without an `sfuConfig`, "auto" follows the executor's call config: with an SFU
+    // service and no stored policy, the executor says `designated`.
+    it("resolves 'auto' to SFU when the executor's config names an SFU mode", async () => {
+        const api = fakeApi()
+        api.sfuGetConfig.mockResolvedValue({ mode: "designated", fallback: "mesh", maxMeshParticipants: 6, sfuPeers: [] })
+        const session = createSession(baseConfig({ topology: "auto", api }))
         await session.join(fakeMediaStream())
+        expect(api.sfuGetConfig).toHaveBeenCalledWith("neighbourhood://test")
         expect(SfuManager).toHaveBeenCalled()
         expect(MeshManager).not.toHaveBeenCalled()
     })
 
-    it("resolves 'auto' to mesh when a member is hosted elsewhere, even with a public SFU", async () => {
-        const session = createSession(baseConfig({
-            topology: "auto",
-            localSfuStatus: PUBLIC_SFU,
-            sfuServesAllMembers: async () => false,
-            channel: fakeChannel(),
-        }))
+    it("resolves 'auto' to mesh when the executor's config is mesh", async () => {
+        const session = createSession(baseConfig({ topology: "auto", channel: fakeChannel() }))
         await session.join(fakeMediaStream())
         expect(MeshManager).toHaveBeenCalled()
         expect(SfuManager).not.toHaveBeenCalled()
     })
 
-    it("resolves 'auto' to mesh when the executor cannot say who it hosts", async () => {
+    it("resolves 'auto' to mesh when the executor's config cannot be read", async () => {
         const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
-        const session = createSession(baseConfig({
-            topology: "auto",
-            localSfuStatus: PUBLIC_SFU,
-            sfuServesAllMembers: async () => { throw new Error("rpc failed") },
-            channel: fakeChannel(),
-        }))
+        const api = fakeApi()
+        api.sfuGetConfig.mockRejectedValue(new Error("rpc failed"))
+        const session = createSession(baseConfig({ topology: "auto", api, channel: fakeChannel() }))
         await session.join(fakeMediaStream())
         expect(MeshManager).toHaveBeenCalled()
         expect(SfuManager).not.toHaveBeenCalled()
         consoleWarn.mockRestore()
     })
 
-    it("resolves 'auto' to mesh when the local SFU is not public", async () => {
+    // A room target is an open room: a member on another executor joins it on the SFU.
+    it("resolves 'auto' with an sfu room target to SFU without a config read", async () => {
+        const api = fakeApi()
         const session = createSession(baseConfig({
             topology: "auto",
-            localSfuStatus: { ...PUBLIC_SFU, reachability: "nat", isPublic: false },
-            sfuServesAllMembers: async () => true,
+            api,
+            sfu: { executor: "did:exec:b", roomKey: "k" },
             channel: fakeChannel(),
         }))
         await session.join(fakeMediaStream())
-        expect(MeshManager).toHaveBeenCalled()
-        expect(SfuManager).not.toHaveBeenCalled()
+        expect(SfuManager).toHaveBeenCalled()
+        expect(MeshManager).not.toHaveBeenCalled()
+        expect(api.sfuGetConfig).not.toHaveBeenCalled()
     })
 
     it("does not advertise its SFU in call presence", async () => {
         const setOnlineStatus = jest.fn().mockResolvedValue(true)
         const session = createSession(baseConfig({
             topology: "mesh",
-            localSfuStatus: PUBLIC_SFU,
             channel: fakeChannel(),
             setOnlineStatus,
         }))
@@ -733,6 +755,7 @@ describe("SFU path", () => {
             "neighbourhood://sfu",
             undefined, // sfuConfig
             "this-device", // deviceId: the SDK's default
+            undefined, // sfu: the room on this executor's service
         )
     })
 
@@ -871,14 +894,13 @@ describe("SFU path", () => {
     })
 
     it("a session destroyed while its topology resolves never joins", async () => {
-        let serves!: (all: boolean) => void
-        const session = createSession(baseConfig({
-            localSfuStatus: { isPublic: true },
-            sfuServesAllMembers: () => new Promise<boolean>((resolve) => { serves = resolve }),
-        }))
+        let answer!: (config: unknown) => void
+        const api = fakeApi()
+        api.sfuGetConfig.mockReturnValueOnce(new Promise((resolve) => { answer = resolve }))
+        const session = createSession(baseConfig({ api }))
         const joining = session.join(fakeMediaStream())
         await session.destroy()
-        serves(true)
+        answer({ mode: "designated", fallback: "mesh", maxMeshParticipants: 6, sfuPeers: [] })
 
         await expect(joining).rejects.toThrow(/destroyed/)
         expect(SfuManager).not.toHaveBeenCalled()

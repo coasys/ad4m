@@ -1,4 +1,5 @@
 import { Ad4mClient } from '../Ad4mClient'
+import * as SessionModule from '../neighbourhood/Session'
 
 type Msg = Record<string, any>
 
@@ -71,12 +72,27 @@ const join = (client = ad4m, uuid = 'p1') =>
     client.perspective.getNeighbourhoodProxy(uuid).createSession('room', { neighbourhoodUrl: 'neighbourhood://n' })
 
 describe('the caller DID and the SFU status, per client', () => {
-    it('two joins send agent.status and sfu.status once', async () => {
+    // A session needs only the caller's DID: the topology comes from the room
+    // target or the call config, not from the SFU status.
+    it('two joins send agent.status once and no sfu.status', async () => {
         await join()
         await join()
         await join(ad4m, 'p2')
         expect(asks('agent.status')).toBe(1)
-        expect(asks('sfu.status')).toBe(1)
+        expect(asks('sfu.status')).toBe(0)
+    })
+
+    it('createSession gives the sfu room target to the session', async () => {
+        const make = jest.spyOn(SessionModule, 'createSession')
+        const target = { url: 'wss://sfu.example.org/sfu', executor: 'did:exec:b', roomKey: 'k' }
+        try {
+            await ad4m.perspective.getNeighbourhoodProxy('p1')
+                .createSession('room', { neighbourhoodUrl: 'neighbourhood://n', sfu: target })
+            expect(make).toHaveBeenCalledTimes(1)
+            expect(make.mock.calls[0][0].sfu).toEqual(target)
+        } finally {
+            make.mockRestore()
+        }
     })
 
     it('getNeighbourhoodProxy returns one proxy per uuid', () => {
@@ -94,38 +110,31 @@ describe('the caller DID and the SFU status, per client', () => {
         expect(ad4m.perspective.getNeighbourhoodProxy('p1')).not.toBe(p1)
     })
 
-    it('both go out in one wave', async () => {
-        Sock.handle = () => new Promise(() => {}) // no answer yet
-        const joining = join()
-        joining.catch(() => {})
-        await settle()
-        expect(asks('agent.status')).toBe(1)
-        expect(asks('sfu.status')).toBe(1)
-    })
-
     it('an SFU that is not available is asked again', async () => {
         let up = false
         Sock.handle = (msg) => {
             if (msg.type === 'sfu.status') { if (!up) throw new Error('sfu not running'); return SFU }
             return status('did:test:me')
         }
-        await join() // a session works without the SFU status
+        await expect(ad4m.runtime.sfuStatus().then()).rejects.toThrow('sfu not running')
         expect(asks('sfu.status')).toBe(1)
         up = true
-        await join()
-        expect(asks('sfu.status')).toBe(2)
-        await join()
+        expect(await ad4m.runtime.sfuStatus()).toEqual(SFU)
         expect(asks('sfu.status')).toBe(2)
         expect(await ad4m.runtime.sfuStatus()).toEqual(SFU)
+        expect(asks('sfu.status')).toBe(2)
     })
 
     it('a reconnect refetches both', async () => {
         await join()
+        await ad4m.runtime.sfuStatus()
         await reconnect()
         await join()
+        await ad4m.runtime.sfuStatus()
         expect(asks('agent.status')).toBe(2)
         expect(asks('sfu.status')).toBe(2)
         await join()
+        await ad4m.runtime.sfuStatus()
         expect(asks('agent.status')).toBe(2)
         expect(asks('sfu.status')).toBe(2)
     })
@@ -200,8 +209,10 @@ describe('the caller DID and the SFU status, per client', () => {
 
     it('a lagged marker makes every entry stale', async () => {
         await join()
+        await ad4m.runtime.sfuStatus()
         Sock.instances[0].reply({ type: 'query-subscription-update', lagged: true })
         await join()
+        await ad4m.runtime.sfuStatus()
         expect(asks('agent.status')).toBe(2)
         expect(asks('sfu.status')).toBe(2)
     })

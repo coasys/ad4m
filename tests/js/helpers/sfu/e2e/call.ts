@@ -11,7 +11,11 @@ import { CAMERA, toneFor } from "./media.js";
 import { Participant } from "./participant.js";
 import type { JoinOptions, Size, Snapshot } from "./protocol.js";
 import { POLL_MS, sleep, within } from "./time.js";
+import type { SfuRoomTarget } from "@coasys/ad4m";
 import type { World } from "./world.js";
+
+/** What a call needs of its world: the users who may join, and the neighbourhoods' URLs. */
+export type CallWorld = Pick<World, "users" | "url">;
 
 /**
  * `holding`: the check runs inside `holds`, on a call that already worked,
@@ -45,7 +49,7 @@ export class Call {
    * `runsHolds` says whether `holds` waits out its period (helpers/sfu/e2e/sets.ts).
    */
   constructor(
-    private world: World,
+    private world: CallWorld,
     readonly neighbourhood: string,
     readonly room: string,
     private onStart: (participant: Participant) => void = () => {},
@@ -60,9 +64,14 @@ export class Call {
   /**
    * Bring `names` into the call: each starts a process and joins. Concurrently unless `oneByOne`.
    * `device` is the device they call from (unset: each process its own); `failOffer` makes the join fail;
-   * `relayOnly` lets their media take only the relay of the call's ICE servers.
+   * `relayOnly` lets their media take only the relay of the call's ICE servers;
+   * `sfu` is the room target they join with.
    */
-  async join(names: string[], { oneByOne = false, device, failOffer, relayOnly }: { oneByOne?: boolean; device?: string; failOffer?: boolean; relayOnly?: boolean } = {}): Promise<void> {
+  async join(
+    names: string[],
+    { oneByOne = false, device, failOffer, relayOnly, sfu }:
+      { oneByOne?: boolean; device?: string; failOffer?: boolean; relayOnly?: boolean; sfu?: SfuRoomTarget } = {},
+  ): Promise<void> {
     const joinOne = async (name: string) => {
       // A participant whose process ended (killed, or crashed) comes back as a new process.
       const existing = this.who(name, false);
@@ -71,6 +80,7 @@ export class Call {
         ...this.options(participant, device),
         ...(failOffer ? { failOffer } : {}),
         ...(relayOnly ? { relayOnly } : {}),
+        ...(sfu ? { sfu } : {}),
       });
       this.present.add(name);
     };
@@ -101,6 +111,7 @@ export class Call {
       tones: [...this.tones.values()],
       video: this.video,
       ...(device ? { deviceId: device } : {}),
+      ...(participant.user.perspectiveUuid ? { perspectiveUuid: participant.user.perspectiveUuid } : {}),
     };
   }
 

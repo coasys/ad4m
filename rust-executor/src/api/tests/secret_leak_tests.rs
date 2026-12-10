@@ -233,7 +233,6 @@ fn params(method: &str, fx: &Fixture) -> Value {
         "sfu.getConfig" | "sfu.sfuPeerForNeighbourhood" | "sfu.sfuPeersForNeighbourhood" => {
             json!({ "neighbourhoodUrl": "neighbourhood://leak" })
         }
-        "sfu.servesAllMembers" => json!({ "uuid": uuid }),
         "identity.log" => {
             json!({ "did": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" })
         }

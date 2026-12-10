@@ -70,8 +70,9 @@ pub use service::{SfuService, SfuServiceConfig, MAX_ROOM_CAPACITY};
 pub use types::{
     CallSessionInfo, IceServer, SfuAnswerRefusal, SfuAnswerResult, SfuCallRenegotiationOffer,
     SfuConfig, SfuDataMessage, SfuMigrateEvent, SfuParticipantInfo, SfuPipeRenegotiationAnswer,
-    SfuPipeRenegotiationOffer, SfuResumeResult, SfuResumeRoster, SfuRoomInfo, SfuRoomRoster,
-    SfuRosterParticipant, SfuSessionReplaced, TrackMapEntry,
+    SfuPipeRenegotiationOffer, SfuRefusal, SfuRefusalData, SfuResumeResult, SfuResumeRoster,
+    SfuRoomInfo, SfuRoomKey, SfuRoomRoster, SfuRoomTarget, SfuRosterParticipant,
+    SfuSessionReplaced, TrackMapEntry,
 };
 
 /// Detect this machine's LAN address: the IPv4 address of the interface its

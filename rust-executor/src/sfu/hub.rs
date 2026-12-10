@@ -456,9 +456,10 @@ impl SfuHub {
                 let claim = (join.room.clone(), join.agent_did.clone());
                 self.pend(conn, &claim, true);
                 let result = self.service.handle(request, authorised).await;
-                if let Ok(SfuReply::Session(session)) = &result {
-                    if !session.participant_id.is_empty() {
-                        self.own(conn, &session.participant_id, &claim.0, &claim.1);
+                if let Ok(SfuReply::Session(joined)) = &result {
+                    let pid = &joined.session.participant_id;
+                    if !pid.is_empty() {
+                        self.own(conn, pid, &claim.0, &claim.1);
                     }
                 }
                 self.pend(conn, &claim, false);

@@ -5,8 +5,9 @@
  * (`--sfu-service-public-url`, `--sfu-service-listen`). Executor 2 runs no
  * SFU service: it sends its users' calls to executor 1 (`--sfu-service-url`).
  * One user on each executor joins the same room, each through its own
- * executor. Executor 2 then restarts, and its user resumes the session
- * through the new executor process.
+ * executor: the user on executor 2 joins with the room target that the
+ * join on executor 1 returned. Executor 2 then restarts, and its user
+ * resumes the session with that target through the new executor process.
  *
  * Executor 1 follows `SFU_PROCESS` as the other scenarios do. Executor 2 never
  * runs the SFU in a process: it has no SFU service to run.
@@ -19,11 +20,9 @@
  *   - Media keeps arriving on both peers after the resume.
  */
 
-import { ChildProcess } from "node:child_process";
-import { join } from "node:path";
-import { InstrumentedClient } from "../client.js";
+import type { SfuRoomTarget } from "@coasys/ad4m";
 import { EventsClient, EventFrame } from "../events.js";
-import { ExecutorConfig, runExecutor, startExecutor, stopExecutor, waitForHealth } from "../executor.js";
+import { ExecutorNode, nodeConfig, restartNode, startNode, stopNode } from "../executor.js";
 import { WebRtcPeer } from "../peer.js";
 import { joinWithRenegotiation, RenegotiationWire } from "../renegotiation.js";
 import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
@@ -33,11 +32,9 @@ import { pollUntil } from "../../../utils/utils.js";
 
 const NEIGHBOURHOOD = "windtunnel://t22";
 const ROOM = "t22-shared-service";
-const PASSPHRASE = "wind-tunnel-test";
 const TONES = [440, 520];
 const ROSTER_TIMEOUT_MS = 30_000;
 const MEDIA_TIMEOUT_MS = 60_000;
-const RESTART_TIMEOUT_MS = 120_000;
 /** Bytes a peer must receive after a checkpoint to count as media that flows. */
 const MEDIA_BYTES = 20_000;
 
@@ -46,16 +43,9 @@ interface Participant {
   participantId: string;
 }
 
-/** One executor of the pair, with what the scenario needs to restart it. */
-interface Node {
-  config: ExecutorConfig;
-  proc: ChildProcess;
-  admin: InstrumentedClient;
-}
-
 /** One user in the call: their client, peer, wire and the rosters they saw. */
 interface Caller {
-  node: Node;
+  node: ExecutorNode;
   user: PeerSession;
   peer: WebRtcPeer;
   events?: EventsClient;
@@ -83,7 +73,7 @@ export const t22SharedService: Scenario = {
     const [port1, port2, servicePort] = await getFreePorts(3);
     registerPorts([port1, port2, servicePort]);
     const serviceUrl = `ws://127.0.0.1:${servicePort}`;
-    const nodes: Node[] = [];
+    const nodes: ExecutorNode[] = [];
     const callers: Caller[] = [];
 
     try {
@@ -118,6 +108,8 @@ export const t22SharedService: Scenario = {
         callers.push(caller);
       }
 
+      // The first join opens the room; the second joins it with the room's target.
+      let room: SfuRoomTarget | undefined;
       for (const caller of callers) {
         const joinStart = Date.now();
         const { session, wire } = await joinWithRenegotiation({
@@ -125,7 +117,16 @@ export const t22SharedService: Scenario = {
           node: { client: caller.user.client, token: caller.user.token, port: caller.node.config.port },
           neighbourhoodUrl: NEIGHBOURHOOD,
           roomName: ROOM,
+          room,
         });
+        if (!session.room) throw new Error(`T22: the join of ${caller.user.label} returned no room target`);
+        if (room && session.room.roomKey !== room.roomKey) {
+          throw new Error(`T22: the join of ${caller.user.label} landed in another room`);
+        }
+        if (!room && session.room.url !== serviceUrl) {
+          throw new Error(`T22: the room's target names ${session.room.url}, not the service's public URL ${serviceUrl}`);
+        }
+        room ??= session.room;
         caller.wire = wire;
         caller.participantId = session.participantId;
         caller.peer.startStats();
@@ -166,7 +167,7 @@ export const t22SharedService: Scenario = {
         listed: boolean;
         offer?: { offerId: string; sdpOffer: string };
         roster?: { revision: number; participants: Participant[] };
-      }>("sfu.callResume", { neighbourhoodUrl: NEIGHBOURHOOD, roomName: ROOM, participantId: remote.participantId });
+      }>("sfu.callResume", { neighbourhoodUrl: NEIGHBOURHOOD, roomName: ROOM, participantId: remote.participantId, target: room });
       metrics["restartAndResumeMs"] = Date.now() - restartStart;
       if (!resumed.listed) throw new Error("T22: the resume after the restart answered listed: false");
       const resumedIds = (resumed.roster?.participants ?? []).map((p) => p.participantId).sort();
@@ -210,45 +211,6 @@ export const t22SharedService: Scenario = {
     }
   },
 };
-
-function nodeConfig(ctx: ScenarioContext, name: string, port: number): ExecutorConfig {
-  return {
-    branch: ctx.branch,
-    port,
-    dataPath: join(ctx.tmpDirBase, name),
-    adminToken: ctx.adminToken,
-    adamRepoPath: ctx.adamRepoPath,
-    buildDir: "",
-    logPath: join(ctx.tmpDirBase, `${name}.log`),
-  };
-}
-
-async function startNode(bin: string, config: ExecutorConfig): Promise<Node> {
-  const proc = await startExecutor(bin, config);
-  await waitForHealth(config.port, RESTART_TIMEOUT_MS, config.adminToken);
-  const admin = new InstrumentedClient({ port: config.port, adminToken: config.adminToken });
-  await admin.connect();
-  await admin.call("agent.generate", { passphrase: PASSPHRASE });
-  return { config, proc, admin };
-}
-
-/** Stops `node` gracefully and starts it again on its data, unlocked. */
-async function restartNode(bin: string, node: Node): Promise<void> {
-  await node.admin.disconnect();
-  await stopNode(node.proc);
-  node.proc = runExecutor(bin, node.config);
-  await waitForHealth(node.config.port, RESTART_TIMEOUT_MS, node.config.adminToken);
-  await node.admin.connect();
-  await node.admin.call("agent.unlock", { passphrase: PASSPHRASE, holochain: false });
-}
-
-/** Sends SIGTERM (SIGKILL after 5 s) and resolves when the process exits. */
-async function stopNode(proc: ChildProcess): Promise<void> {
-  if (proc.exitCode !== null || proc.signalCode !== null) return;
-  const exited = new Promise<void>((resolve) => proc.once("exit", () => resolve()));
-  stopExecutor(proc);
-  await exited;
-}
 
 /** Records every roster event of the room on the caller's own executor. */
 async function watchRosters(caller: Caller): Promise<void> {

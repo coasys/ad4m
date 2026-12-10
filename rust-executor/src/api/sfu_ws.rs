@@ -6,7 +6,7 @@
 //!
 //! Two gates, in this order:
 //! - a capability, in each method's guard: reads (`getConfig`, `listRooms`, `sfuPeer*`, `status`,
-//!   `servesAllMembers`, `cascadeStatus`, `qualityPreferences`) need
+//!   `cascadeStatus`, `qualityPreferences`) need
 //!   `NEIGHBOURHOOD_READ`, writes
 //!   (`startRoom`, `stopRoom`, `setConfig`, `call*`, `addIceCandidate`,
 //!   `sendData`) need `NEIGHBOURHOOD_UPDATE`;
@@ -25,6 +25,9 @@
 //! The handlers reach the SFU service only through its contract
 //! ([`crate::sfu::contract`]) and the executor's [`SfuClient`]. They send
 //! the room capacity from the call policy ([`config_store::room_capacity`]).
+//! A join names the room to join as an [`SfuRoomTarget`], which can be on
+//! the service of another executor. The client sends each later request
+//! about the session to the service that the session lives on.
 //! The SFU service is *always* available — there's no feature gate.
 //! When `get_sfu_client()` returns None it means the service hasn't
 //! finished booting yet, which surfaces as a 503.
@@ -36,15 +39,16 @@ use std::sync::Arc;
 use ts_rs::TS;
 
 use crate::agent::capabilities::{NEIGHBOURHOOD_READ_CAPABILITY, NEIGHBOURHOOD_UPDATE_CAPABILITY};
+use crate::sfu::client::SfuCallJoin;
 use crate::sfu::config_store;
 use crate::sfu::contract::{
-    SfuAnswerOffer, SfuIceCandidate, SfuJoin, SfuQualityPreference, SfuResume, SfuRoomRef,
-    SfuSendData, SfuSessionRef, SfuStartRoom,
+    SfuAnswerOffer, SfuIceCandidate, SfuQualityPreference, SfuRoomRef, SfuSendData, SfuSessionRef,
+    SfuStartRoom,
 };
-use crate::sfu::statement::{agent_signer, now_ms, SfuAction, SfuStatement};
+use crate::sfu::statement::agent_signer;
 use crate::sfu::{
     get_sfu_client, CallSessionInfo, SfuAnswerResult, SfuCaller, SfuClient, SfuConfig, SfuError,
-    SfuReply, SfuRequest, SfuResumeResult, SfuRoomInfo,
+    SfuRefusalData, SfuReply, SfuRequest, SfuResumeResult, SfuRoomInfo, SfuRoomTarget,
 };
 use crate::types::RequestContext;
 
@@ -69,35 +73,44 @@ fn map_config_err(e: impl ToString) -> WsRpcError {
     WsRpcError::internal(e.to_string())
 }
 
-/// A service error as its RPC status: 409 for a replaced session, 401 for a
-/// token that stopped holding, 403 for another agent's session, 408 when
-/// the media loop does not answer, 500 otherwise.
+/// A service error as its RPC status ([`SfuError::status_code`]): 409 for a
+/// replaced session, 401 for a token that stopped holding, 403 for another
+/// agent's session or a wrong room key, 404 for a room that is not open,
+/// 408 when the service does not answer, 502 for a service this executor
+/// cannot reach, 500 otherwise. A refusal of a room target carries its code
+/// ([`SfuRefusalData`]) in `data`.
 fn map_sfu_err(e: SfuError) -> WsRpcError {
-    match e {
-        SfuError::Replaced(m) => WsRpcError::conflict(m),
-        SfuError::Unauthorized(m) => WsRpcError::unauthorized(m),
-        SfuError::Forbidden(m) => WsRpcError::forbidden(m),
-        SfuError::Timeout(message) => WsRpcError {
-            code: 408,
-            message,
-            data: None,
-        },
-        SfuError::Failed(m) => WsRpcError::internal(m),
+    let data = e
+        .refusal()
+        .and_then(|code| serde_json::to_value(SfuRefusalData { code }).ok());
+    WsRpcError {
+        code: e.status_code(),
+        message: e.message().to_string(),
+        data,
     }
 }
 
-/// Send a request that is not a join to the service.
+/// Send a request about no session to the executor's own service.
 async fn send(request: SfuRequest) -> Result<SfuReply, WsRpcError> {
     client()?.send(request).await.map_err(map_sfu_err)
+}
+
+/// Send a request about a session to the service the session lives on.
+async fn send_session(request: SfuRequest) -> Result<SfuReply, WsRpcError> {
+    client()?.send_session(request).await.map_err(map_sfu_err)
+}
+
+/// The DID of this executor, which a room target of its own service names.
+fn executor_did() -> Result<String, WsRpcError> {
+    crate::identity::key_login::executor_did()
+        .map_err(|e| WsRpcError::internal(format!("No executor DID: {e:?}")))
 }
 
 /// The reply's value as the RPC result.
 fn reply_value(reply: SfuReply) -> Result<Value, WsRpcError> {
     Ok(match reply {
-        SfuReply::Room(room) => serde_json::to_value(room)?,
         SfuReply::Rooms(rooms) => serde_json::to_value(rooms)?,
         SfuReply::Done(done) => Value::Bool(done),
-        SfuReply::Session(session) => serde_json::to_value(session)?,
         SfuReply::Answer(answer) => serde_json::to_value(answer)?,
         SfuReply::Resume(resume) => serde_json::to_value(resume)?,
         other => return Err(unexpected_reply(&other)),
@@ -229,13 +242,14 @@ async fn start_room(params: Value, ctx: Arc<RequestContext>) -> Result<Value, Ws
     let p: SfuRoomParams = parse(params)?;
     require_owner(&ctx, &p.neighbourhood_url)?;
     let capacity = config_store::room_capacity(&p.neighbourhood_url).await;
-    reply_value(
-        send(SfuRequest::StartRoom(SfuStartRoom {
+    let room = client()?
+        .start_room(SfuStartRoom {
             room: room_ref(p.neighbourhood_url, p.room_name),
             capacity,
-        }))
-        .await?,
-    )
+        })
+        .await
+        .map_err(map_sfu_err)?;
+    Ok(serde_json::to_value(room)?)
 }
 
 async fn stop_room(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -265,44 +279,36 @@ async fn call_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
     let p: SfuCallJoinParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     let client = client()?;
+    let executor = executor_did()?;
     let capacity = config_store::room_capacity(&p.neighbourhood_url).await;
     // The join outlives this future (cancel safe), so it asks the session
     // itself whether the token still holds.
     let caller = sfu_caller(&ctx);
-    let room = room_ref(p.neighbourhood_url, p.room_name);
-    let proof = SfuStatement::new(
-        SfuAction::Join,
-        &room,
-        &agent_did,
-        &p.session_key,
-        client.audience(),
-    )
-    .sign(&caller.signer, now_ms())
-    .map_err(map_sfu_err)?;
-    let reply = client
-        .request(
-            SfuRequest::Join(SfuJoin {
-                room,
+    let session = client
+        .join(
+            SfuCallJoin {
+                room: room_ref(p.neighbourhood_url, p.room_name),
                 agent_did,
                 device_id: p.device_id,
                 session_key: p.session_key,
                 sdp_offer: p.sdp_offer,
                 accept_redirect: p.accept_redirect.unwrap_or(false),
                 capacity,
-                proof,
-            }),
+            },
+            p.target.as_ref(),
+            &executor,
             &caller,
         )
         .await
         .map_err(map_sfu_err)?;
-    reply_value(reply)
+    Ok(serde_json::to_value(session)?)
 }
 
 async fn call_leave(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: SfuCallLeaveParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     reply_value(
-        send(SfuRequest::Leave(session_ref(
+        send_session(SfuRequest::Leave(session_ref(
             p.neighbourhood_url,
             p.room_name,
             agent_did,
@@ -319,7 +325,7 @@ async fn call_set_quality_preference(
     let p: SfuQualityPreferenceParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     reply_value(
-        send(SfuRequest::SetQualityPreference(SfuQualityPreference {
+        send_session(SfuRequest::SetQualityPreference(SfuQualityPreference {
             session: session_ref(
                 p.neighbourhood_url,
                 p.room_name,
@@ -402,7 +408,7 @@ async fn call_answer_server_offer(
     let p: SfuAnswerServerOfferParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     reply_value(
-        send(SfuRequest::AnswerServerOffer(SfuAnswerOffer {
+        send_session(SfuRequest::AnswerServerOffer(SfuAnswerOffer {
             session: session_ref(
                 p.neighbourhood_url,
                 p.room_name,
@@ -427,7 +433,7 @@ async fn call_restart_ice(params: Value, ctx: Arc<RequestContext>) -> Result<Val
     let p: SfuRestartIceParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     reply_value(
-        send(SfuRequest::RestartIce(session_ref(
+        send_session(SfuRequest::RestartIce(session_ref(
             p.neighbourhood_url,
             p.room_name,
             agent_did,
@@ -449,6 +455,7 @@ async fn call_resume(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     let p: SfuResumeParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     let client = client()?;
+    let executor = executor_did()?;
     let caller = sfu_caller(&ctx);
     let session = session_ref(
         p.neighbourhood_url,
@@ -456,18 +463,9 @@ async fn call_resume(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
         agent_did,
         p.participant_id,
     );
-    let proof = SfuStatement::new(
-        SfuAction::Resume,
-        &session.room,
-        &session.agent_did,
-        &session.participant_id,
-        client.audience(),
-    )
-    .sign(&caller.signer, now_ms())
-    .map_err(map_sfu_err)?;
     reply_value(
         client
-            .request(SfuRequest::Resume(SfuResume { session, proof }), &caller)
+            .resume(session, p.target.as_ref(), &executor, &caller)
             .await
             .map_err(map_sfu_err)?,
     )
@@ -484,7 +482,7 @@ async fn add_ice_candidate(params: Value, ctx: Arc<RequestContext>) -> Result<Va
     let p: SfuAddIceCandidateParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     reply_value(
-        send(SfuRequest::AddIceCandidate(SfuIceCandidate {
+        send_session(SfuRequest::AddIceCandidate(SfuIceCandidate {
             session: session_ref(
                 p.neighbourhood_url,
                 p.room_name,
@@ -517,7 +515,7 @@ async fn send_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
         p.data.into_bytes()
     };
     reply_value(
-        send(SfuRequest::SendData(SfuSendData {
+        send_session(SfuRequest::SendData(SfuSendData {
             session: session_ref(
                 p.neighbourhood_url,
                 p.room_name,
@@ -530,26 +528,6 @@ async fn send_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
         }))
         .await?,
     )
-}
-
-/// Whether every member of a neighbourhood is hosted on this executor, so all
-/// of them can join its SFU. A call's `auto` topology uses the SFU only then:
-/// a member on another executor could not join the same room. See
-/// [`crate::sfu::config_store::hosts_every_member`].
-async fn serves_all_members(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let perspective = super::perspectives_ws::guarded_perspective(&params).await?;
-    let shared_url = perspective
-        .persisted
-        .load()
-        .shared_url
-        .clone()
-        .ok_or_else(|| WsRpcError::bad_request("Not a neighbourhood".to_string()))?;
-    member_did(&ctx, &shared_url)?;
-    client()?;
-    let hosted = crate::sfu::config_store::hosts_every_member(&perspective)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    Ok(Value::Bool(hosted))
 }
 
 /// Read-only query: SFU service status including public reachability.
@@ -639,8 +617,7 @@ async fn quality_preferences(
 
 /// Every method checks its capability in its guard. A neighbourhood is named by URL, which
 /// no `Owner` reads, so the handlers that name one check membership on this executor
-/// themselves ([`member_did`], [`require_owner`], the config creator); `servesAllMembers`
-/// names a perspective, which its guard checks.
+/// themselves ([`member_did`], [`require_owner`], the config creator).
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     let read = || Guard::Cap(NEIGHBOURHOOD_READ_CAPABILITY.clone());
     let update = || Guard::Cap(NEIGHBOURHOOD_UPDATE_CAPABILITY.clone());
@@ -693,9 +670,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<NoParams, SfuStatus>("sfu.status", sfu_status)
         .read()
         .guard(read());
-    map.method::<SfuPerspectiveParams, bool>("sfu.servesAllMembers", serves_all_members)
-        .read()
-        .guard(Guard::perspective(neighbourhood_read));
     map.method::<NoParams, SfuCascadeStatus>("sfu.cascadeStatus", cascade_status)
         .read()
         .guard(read());
@@ -707,10 +681,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     .guard(read());
     map.method::<SfuEnsureMembershipParams, bool>("sfu.ensureMembership", ensure_membership)
         .guard(Guard::Operator);
-}
-
-fn neighbourhood_read(_: Vec<String>) -> crate::agent::capabilities::Capability {
-    NEIGHBOURHOOD_READ_CAPABILITY.clone()
 }
 
 // ── Contracts ──
@@ -752,6 +722,15 @@ pub struct SfuCallJoinParams {
     /// reaches only this executor.
     #[ts(optional)]
     pub accept_redirect: Option<bool>,
+    /// The room to join, as the `room` of another member's session gives
+    /// it: on its service, with its key. Without a target the executor
+    /// joins the room on its own service, and opens it when it is not open.
+    /// A refusal carries its code in the error data ([`SfuRefusalData`]):
+    /// `sfu-unreachable` for a service this executor cannot reach,
+    /// `unknown-room` for a room that is not open on the service,
+    /// `bad-room-key` for a wrong key.
+    #[ts(optional)]
+    pub target: Option<SfuRoomTarget>,
 }
 
 /// `sfu.callLeave`: the session to leave, as its join returned it.
@@ -818,6 +797,12 @@ pub struct SfuResumeParams {
     /// check is by DID: another device of the same agent may resume this
     /// session.
     pub participant_id: String,
+    /// The room of the session, as its join returned it. The executor sends
+    /// the resume to the service that the session lives on: the one its
+    /// join went to, else the service of this target. A refusal carries
+    /// its code as for `sfu.callJoin`.
+    #[ts(optional)]
+    pub target: Option<SfuRoomTarget>,
 }
 
 #[derive(Deserialize, TS)]
@@ -853,14 +838,6 @@ pub struct SfuSendDataParams {
     pub data: String,
     #[ts(optional)]
     pub binary: Option<bool>,
-}
-
-/// A neighbourhood by its perspective's UUID.
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct SfuPerspectiveParams {
-    pub uuid: String,
 }
 
 #[derive(Deserialize, TS)]
@@ -932,6 +909,24 @@ mod tests {
     use crate::api::tests::support::admin_ctx;
     use crate::api::ws_handler::build_handler_map;
     use serde_json::json;
+
+    /// A refusal of a room target carries its code in the error's `data`,
+    /// which the SDK reads. Other errors carry no data.
+    #[test]
+    fn a_refused_room_target_names_its_code_in_the_error_data() {
+        for (error, status, code) in [
+            (SfuError::Unreachable("x".into()), 502, "sfu-unreachable"),
+            (SfuError::UnknownRoom("x".into()), 404, "unknown-room"),
+            (SfuError::BadRoomKey("x".into()), 403, "bad-room-key"),
+        ] {
+            let mapped = map_sfu_err(error);
+            assert_eq!(mapped.code, status);
+            assert_eq!(mapped.data, Some(json!({ "code": code })));
+        }
+        let mapped = map_sfu_err(SfuError::Failed("x".into()));
+        assert_eq!(mapped.code, 500);
+        assert_eq!(mapped.data, None);
+    }
 
     /// Dispatch rejects params outside an `sfu.*` contract before the
     /// handler runs, so no SFU service is needed.
@@ -1079,7 +1074,6 @@ mod tests {
                 "sfu.getConfig",
                 "sfu.listRooms",
                 "sfu.qualityPreferences",
-                "sfu.servesAllMembers",
                 "sfu.sfuPeerForNeighbourhood",
                 "sfu.sfuPeersForNeighbourhood",
                 "sfu.status",
@@ -1137,31 +1131,25 @@ mod tests {
         let url = "neighbourhood://rpc-resume-403";
         let room = room_ref(url.into(), "r".into());
         let alice = Arc::new(crate::agent::signatures::TestSigner::generate());
-        let join = |agent: &str, key: &str, signer: &crate::sfu::statement::SfuSigner| {
-            SfuRequest::Join(SfuJoin {
-                room: room.clone(),
-                agent_did: agent.into(),
-                device_id: "laptop".into(),
-                session_key: key.into(),
-                sdp_offer: crate::sfu::client::tests::offer(),
-                accept_redirect: false,
-                capacity: crate::sfu::MAX_ROOM_CAPACITY,
-                proof: SfuStatement::new(SfuAction::Join, &room, agent, key, client.audience())
-                    .sign(signer, now_ms())
-                    .unwrap(),
-            })
+        let executor = executor_did().unwrap();
+        let join = |agent: &str, key: &str| SfuCallJoin {
+            room: room.clone(),
+            agent_did: agent.into(),
+            device_id: "laptop".into(),
+            session_key: key.into(),
+            sdp_offer: crate::sfu::client::tests::offer(),
+            accept_redirect: false,
+            capacity: crate::sfu::MAX_ROOM_CAPACITY,
         };
-        let SfuReply::Session(session) = client
-            .send(join(
-                &alice.did,
-                "key-rpc-403",
-                &crate::sfu::statement::tests::signer_of(&alice),
-            ))
+        let session = client
+            .join(
+                join(&alice.did, "key-rpc-403"),
+                None,
+                &executor,
+                &crate::sfu::client::tests::caller_of(&alice),
+            )
             .await
-            .unwrap()
-        else {
-            panic!("a join is answered with a session");
-        };
+            .unwrap();
 
         let map = build_handler_map();
         // The operator acts as the main agent, and passes the neighbourhood
@@ -1170,16 +1158,17 @@ mod tests {
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator),
         ));
         let bob_did = caller_did(&bob).unwrap();
-        let SfuReply::Session(own) = client
-            .request(
-                join(&bob_did, "key-rpc-own", &sfu_caller(&bob).signer),
+        // The second join uses the room key that the first one got.
+        let own = client
+            .join(
+                join(&bob_did, "key-rpc-own"),
+                None,
+                &executor,
                 &sfu_caller(&bob),
             )
             .await
-            .unwrap()
-        else {
-            panic!("a join is answered with a session");
-        };
+            .unwrap();
+        assert_eq!(own.room, session.room);
         let resumed = map
             .dispatch(
                 "sfu.callResume",

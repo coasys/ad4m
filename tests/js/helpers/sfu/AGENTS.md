@@ -8,7 +8,7 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | `test-sfu-turn`: calls through a real TURN relay with executor-minted credentials (under a minute after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-turn` does both); Docker | no CI job: run it by hand when `sfu_ice_servers`, credential minting or the SDK's ICE server handling changes |
 | `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
-| `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21, T22), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
+| `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21, T22, T23), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
 - **The SFU's two modes.** With `SFU_PROCESS=1`, every executor a suite
   starts runs its SFU service in a child process (`AD4M_SFU_PROCESS=true`,
@@ -27,11 +27,26 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 - **T22 shared SFU service.** Executor 1 listens for executors
   (`--sfu-service-public-url`, `--sfu-service-listen`); executor 2 uses its
   service (`--sfu-service-url`). A user on each joins one room through their
-  own executor; T22 waits for each user's roster event to list both sessions
-  and for each peer to hear the other's tone. Then executor 2 restarts on its
-  data (`runExecutor`, no init) and its user asks `sfu.callResume`, which must
-  answer `listed: true` with both sessions, and media must keep arriving.
-  Logs: `node1.log`, `node2.log` in the run directory.
+  own executor: the second join passes the room target (`target`) that the
+  first join returned (`room`), because the service takes a join to an open
+  room only with its key. T22 waits for each user's roster event to list both
+  sessions and for each peer to hear the other's tone. Then executor 2
+  restarts on its data (`runExecutor`, no init) and its user asks
+  `sfu.callResume` with the target, which must answer `listed: true` with
+  both sessions, and media must keep arriving. Logs: `node1.log`, `node2.log`
+  in the run directory.
+
+- **T23 one room across executors.** Three executors, each with its own SFU
+  service; executor 1's also listens for executors. Each user calls through
+  an SDK `Session` in an e2e participant process (`../e2e/participant.ts`,
+  driven by a `Call`), on a plain perspective (`perspectiveUuid`) because the
+  neighbourhood is synthetic. alice on executor 1 joins with default options;
+  her `topology-changed` gives the room target, and bob (executor 2) and
+  later carol (executor 3) join with it as `sfu`. All three must list and
+  hear each other. Then dave opens a room on executor 2's local-only service,
+  and erin on executor 1 joins with its target: `join()` must reject with
+  `sfu-unreachable` (`CommandError.refusal`). Logs: `node1.log` to
+  `node3.log` in the run directory.
 
 - **T21 executor logs.** T21 starts its own two executors. Each one's stdout
   and stderr go to `executor-node1.log` and `executor-node2.log` in the
@@ -572,7 +587,7 @@ description can arrive after a candidate that belongs to it, so a candidate
 whose ICE username fragment the applied description does not name is held.
 `core/src/neighbourhood/MeshManager.signalling.test.ts` pins these. T21's
 `mixed_audio_ms` is not a pair's handshake time: its clock starts after the
-roster and `sfuServesAllMembers` checks, so it is the audio wait left then, and
+roster check, so it is the audio wait left then, and
 a pair that waited for the sweep can show less than 10 s.
 
 Mesh codecs: the two browsers negotiate with each other. Before the mesh

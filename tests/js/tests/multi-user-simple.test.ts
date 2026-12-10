@@ -1946,13 +1946,12 @@ describe("Multi-User Simple integration tests", () => {
             return { client1, client2, did1, did2, perspective1, perspective2 };
         }
 
-        // Two users of one hosted executor start a call with default options
-        // (`auto`, which goes mesh without a public SFU). The mesh roster comes
-        // from presence, so each must see the other's in-call status through
-        // `onlineAgents`.
+        // Two users of one hosted executor start a mesh call. The mesh roster
+        // comes from presence, so each must see the other's in-call status
+        // through `onlineAgents`.
         it("two users on one executor find each other in a call session", async function () {
             this.timeout(120000);
-            const { client1, did1, did2, perspective1, perspective2 } = await twoCoLocatedUsers("call");
+            const { did1, did2, perspective1, perspective2 } = await twoCoLocatedUsers("call");
 
             const call1 = await joinCall(await perspective1.getNeighbourhoodProxy(), "co-located-room");
             const call2 = await joinCall(await perspective2.getNeighbourhoodProxy(), "co-located-room");
@@ -1960,8 +1959,6 @@ describe("Multi-User Simple integration tests", () => {
                 await pollUntil(() => call1.roster.has(did2) && call2.roster.has(did1), {
                     timeoutMs: 30000, label: "each user's call roster lists the other",
                 });
-                // Every member is hosted here, so `auto` may use this executor's SFU.
-                expect(await client1.neighbourhood.sfuServesAllMembers(perspective1.uuid)).to.be.true;
             } finally {
                 await call1.session.destroy();
                 await call2.session.destroy();
@@ -2506,9 +2503,6 @@ describe("Multi-User Simple integration tests", () => {
                     timeoutMs: 180000,
                     label: "every call roster lists the other two",
                 });
-                // Carol is on node 2, so `auto` must not use node 1's SFU.
-                const perspective1 = (await node1User1Client!.perspective.all()).find(p => p.sharedUrl === neighbourhoodUrl)!;
-                expect(await node1User1Client!.neighbourhood.sfuServesAllMembers(perspective1.uuid)).to.be.false;
             } finally {
                 console.log("rosters:", { alice: [...alice.roster], bob: [...bob.roster], carol: [...carol.roster] });
                 await alice.session.destroy();

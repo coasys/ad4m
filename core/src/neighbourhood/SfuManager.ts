@@ -34,8 +34,10 @@ import type {
     SfuConfig,
     SfuDataMessage,
     SfuQualityPreference,
+    SfuRefusal,
     SfuResumeResult,
     SfuRoomRoster,
+    SfuRoomTarget,
     SfuRosterParticipant,
     SfuSessionReplaced,
 } from "./SfuTypes"
@@ -48,12 +50,14 @@ import type {
 export interface SfuNeighbourhoodApi {
     /** The call config (`sfu.getConfig`); the manager reads its ICE servers. */
     sfuGetConfig(neighbourhoodUrl: string): Promise<SfuConfig>
+    /** Without `target`, the room on this executor's SFU service; with it, the target's room. */
     sfuCallJoin(
         neighbourhoodUrl: string,
         roomName: string,
         sdpOffer: string,
         deviceId: string,
         sessionKey: string,
+        target?: SfuRoomTarget,
     ): Promise<CallSessionInfo>
     sfuCallLeave(
         neighbourhoodUrl: string,
@@ -90,11 +94,13 @@ export interface SfuNeighbourhoodApi {
      *  first open). */
     onReconnect(callback: () => void): () => void
     /** This session's state on the executor (`sfu.callResume`): listed with
-     *  the pending offer and the room's roster, or not listed. */
+     *  the pending offer and the room's roster, or not listed. `target` is
+     *  the room the session joined. */
     sfuCallResume(
         neighbourhoodUrl: string,
         roomName: string,
         participantId: string,
+        target?: SfuRoomTarget,
     ): Promise<SfuResumeResult>
     sfuAddIceCandidate(
         neighbourhoodUrl: string,
@@ -144,6 +150,8 @@ export interface SfuParticipantState {
 }
 
 export type SfuEvent =
+    /** `("sfu", SfuRoomTarget | null)`: a join landed. A user's join always
+     *  sends it; a rebuild sends it only when the call moved to another room. */
     | "topology-changed"
     | "participant-joined"
     | "participant-left"
@@ -171,6 +179,22 @@ export type CallEnded =
      *  another agent's, or this agent is no longer a member of the
      *  neighbourhood; `error` carries the executor's message. */
     | { reason: "refused"; error: Error }
+    /** The call's SFU service refused the session's room (`sfuRefusal` of
+     *  `error`): `sfu-unreachable` or `bad-room-key` on a rejoin, or any
+     *  room refusal on a resume. Trying again does not help. */
+    | { reason: "sfu-lost"; error: Error }
+
+/**
+ * The code of an executor's refusal of a room target (`sfu.callJoin`,
+ * `sfu.callResume`), else `null`. `sfu-unreachable`: the room's service
+ * takes no joins from this executor. `unknown-room`: the room is not open
+ * any more. `bad-room-key`: the target's key is not the room's.
+ */
+export function sfuRefusal(err: unknown): SfuRefusal | null {
+    if (!(err instanceof RpcError)) return null
+    const code = (err.data as { code?: unknown } | undefined)?.code
+    return code === "sfu-unreachable" || code === "unknown-room" || code === "bad-room-key" ? code : null
+}
 
 export type SfuEventCallback = (...args: any[]) => void
 
@@ -188,6 +212,11 @@ interface CachedAnswer {
     sdpAnswer: string
     /** The executor took the answer: resends of its offer get nothing more. */
     accepted: boolean
+}
+
+/** Whether two room targets name the same room on the same service. */
+function sameRoom(a: SfuRoomTarget | null, b: SfuRoomTarget | null): boolean {
+    return a?.url === b?.url && a?.executor === b?.executor && a?.roomKey === b?.roomKey
 }
 
 /** A failure of the signalling socket, not of the call: the socket closed
@@ -339,6 +368,10 @@ export class SfuManager {
     private agentDid: string
     /** The device this manager calls from: a later join from it replaces this session. */
     private deviceId: string
+    /** The room this call is in, or joins: the target of the last join that
+     *  landed, else the one the manager was made with. `null`: the room on
+     *  this executor's SFU service. */
+    private room: SfuRoomTarget | null
     /** This call session's key: a rebuild joins with it again, a user's join
      *  makes a new one. The executor refuses a key a later join from this
      *  device replaced, so a tab that missed its notice cannot take the call back. */
@@ -455,12 +488,15 @@ export class SfuManager {
         sfuConfig?: SfuConfig,
         /** This device; unset, `defaultDeviceId()`. Apps outside a browser profile (Electron, tests) pass their own. */
         deviceId?: string,
+        /** The room to join, which a member on another executor shares; unset, the room on this executor's SFU service. */
+        sfuRoom?: SfuRoomTarget,
     ) {
         this.neighbourhood = neighbourhood
         this.neighbourhoodUrl = neighbourhoodUrl || ""
         this.roomId = roomId
         this.agentDid = agentDid
         this.deviceId = deviceId || defaultDeviceId()
+        this.room = sfuRoom ?? null
         this.state = {
             topology: "sfu",
             roomId,
@@ -490,8 +526,8 @@ export class SfuManager {
     }
 
     /**
-     * Rebuild the call after its connection failed: leave, then join again
-     * on this executor. Leaving first frees the old session's slot at once;
+     * Rebuild the call after its connection failed: leave, then join the
+     * call's room again. Leaving first frees the old session's slot at once;
      * the join would replace it anyway, as it comes from this device.
      * Another tab's join can still replace the old session before the leave
      * lands: that notice stops the rebuild wherever it is, and a session its
@@ -504,7 +540,8 @@ export class SfuManager {
      * `ended` with reason `gave-up`, until the user joins again. Within one rebuild, a join that fails because
      * the executor cannot be reached — a restart, an outage — is retried with backoff for up to
      * `REJOIN_WINDOW_MS`, so the call comes back on its own once it can. A window spent without a
-     * rejoin ends it the same way (`giveUp`).
+     * rejoin ends it the same way (`giveUp`). A rejoin that the room's service
+     * refuses (`sfuRefusal`) ends the call `sfu-lost` at once.
      */
     private async reconnect(): Promise<void> {
         const stream = this.state.localStream
@@ -556,6 +593,11 @@ export class SfuManager {
                             roomName: this.roomId,
                             participantId: previous ?? "",
                         })
+                        return
+                    }
+                    if (sfuRefusal(e)) {
+                        // The room's service takes this session no more: a retry gets the same.
+                        this.endCall({ reason: "sfu-lost", error: e as Error })
                         return
                     }
                     if (performance.now() + delay > deadline) {
@@ -809,13 +851,7 @@ export class SfuManager {
         this.subscribeServerEvents(pc, joined)
         let session: CallSessionInfo
         try {
-            session = await this.neighbourhood.sfuCallJoin(
-                this.neighbourhoodUrl,
-                this.roomId,
-                sdpOffer,
-                this.deviceId,
-                this.sessionKey,
-            )
+            session = await this.callJoin(sdpOffer)
         } catch (err) {
             // Settled either way: offers queued behind this join reach
             // `applyServerOffer`, which drops them for the abandoned connection.
@@ -835,6 +871,9 @@ export class SfuManager {
         }
         this.state.participantId = session.participantId
         this.heldIds.add(session.participantId)
+        const room = session.room ?? null
+        const moved = !sameRoom(this.room, room)
+        this.room = room
 
         try {
             const answer = JSON.parse(session.sdpAnswer)
@@ -851,6 +890,7 @@ export class SfuManager {
         }
         markJoined()
         this.watchReceiving(pc)
+        if (!this.reconnecting || moved) this.emit("topology-changed", "sfu", room)
 
         // Who was in the room when this join landed (`participantId:did`).
         // The roster event keeps it current from here.
@@ -877,6 +917,39 @@ export class SfuManager {
                 )
             })
         }
+    }
+
+    /**
+     * `sfu.callJoin` in this call's room. When the room of the target is not
+     * open any more (`unknown-room`), the join opens a new room through this
+     * executor: the member that joins first after the room closed starts it
+     * again, and the others join its target.
+     */
+    private async callJoin(sdpOffer: string): Promise<CallSessionInfo> {
+        const join = (...target: [SfuRoomTarget] | []) =>
+            this.neighbourhood.sfuCallJoin(
+                this.neighbourhoodUrl,
+                this.roomId,
+                sdpOffer,
+                this.deviceId,
+                this.sessionKey,
+                ...target,
+            )
+        const target = this.room
+        if (!target) return join()
+        try {
+            return await join(target)
+        } catch (err) {
+            if (sfuRefusal(err) !== "unknown-room") throw err
+            console.info("SFU: the call's room is closed; opening it again through this executor")
+            this.room = null
+            return join()
+        }
+    }
+
+    /** The room this call is in: the target a member on another executor joins with. `null` before a join landed in a room. */
+    get sfuRoom(): SfuRoomTarget | null {
+        return this.room
     }
 
     /** Drop the server-event subscriptions of the current join. */
@@ -1349,7 +1422,8 @@ export class SfuManager {
      * call's.
      * A 403 ends it: the executor refused this session's resume —
      * it is another agent's, or this agent lost its membership — and a
-     * refusal does not heal.
+     * refusal does not heal. A refusal of the session's room
+     * (`sfuRefusal`) ends it `sfu-lost`.
      */
     private resume(pc: RTCPeerConnection): void {
         const participantId = this.state.participantId
@@ -1373,7 +1447,14 @@ export class SfuManager {
             const askedAtOfferId = this.appliedOfferId
             let reply: { result: SfuResumeResult } | { error: unknown }
             try {
-                reply = { result: await this.neighbourhood.sfuCallResume(this.neighbourhoodUrl, this.roomId, participantId) }
+                reply = {
+                    result: await this.neighbourhood.sfuCallResume(
+                        this.neighbourhoodUrl,
+                        this.roomId,
+                        participantId,
+                        ...(this.room ? [this.room] : []),
+                    ),
+                }
             } catch (error) {
                 reply = { error }
             }
@@ -1433,6 +1514,11 @@ export class SfuManager {
             }
             if (isSocketFault(err)) {
                 console.warn("SFU: resuming the session failed with the socket; the next reconnect asks again:", err)
+                return
+            }
+            if (sfuRefusal(err)) {
+                console.error("SFU: the call's SFU service refused the session's room; the call ends:", err)
+                this.endCall({ reason: "sfu-lost", error: err as Error })
                 return
             }
             if (err instanceof RpcError && err.status === 403) {

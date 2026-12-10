@@ -19,6 +19,7 @@ import type {
     SfuResumeResult,
     SfuRoomInfo,
     SfuRoomRoster,
+    SfuRoomTarget,
     SfuSessionReplaced,
 } from "./SfuTypes"
 
@@ -189,6 +190,14 @@ export class NeighbourhoodClient {
      * `sessionKey` is the caller's random key for the session: a rebuild
      * sends it again; a key a later join from this device replaced is
      * refused with `RpcError` status 409, and that session must stop.
+     *
+     * Without `target`, the call joins the room on this executor's SFU
+     * service, and opens it when it is not open. With `target`, it joins the
+     * target's room, which can be on the service of another executor. The
+     * result's `room` is the room's target: a member on another executor
+     * joins with it. A refused target rejects with an `RpcError` whose
+     * `data.code` (see `sfuRefusal`) is `sfu-unreachable`, `unknown-room`
+     * or `bad-room-key`.
      */
     async sfuCallJoin(
         neighbourhoodUrl: string,
@@ -196,6 +205,7 @@ export class NeighbourhoodClient {
         sdpOffer: string,
         deviceId: string,
         sessionKey: string,
+        target?: SfuRoomTarget,
     ): Promise<CallSessionInfo> {
         return this.#apiClient.call("sfu.callJoin", {
             neighbourhoodUrl,
@@ -203,6 +213,7 @@ export class NeighbourhoodClient {
             sdpOffer,
             deviceId,
             sessionKey,
+            ...(target ? { target } : {}),
         })
     }
 
@@ -270,9 +281,19 @@ export class NeighbourhoodClient {
      *  offer and the room's sessions when it is listed. A session of another
      *  agent is 403; an event loop that does not answer is 408. Sent
      *  urgent: the reply must land inside the restart window it shares
-     *  with the resends it follows. */
-    async sfuCallResume(neighbourhoodUrl: string, roomName: string, participantId: string): Promise<SfuResumeResult> {
-        return this.#apiClient.call("sfu.callResume", { neighbourhoodUrl, roomName, participantId }, { urgent: true })
+     *  with the resends it follows. `target` is the room the session
+     *  joined: the executor asks the service of that room. */
+    async sfuCallResume(
+        neighbourhoodUrl: string,
+        roomName: string,
+        participantId: string,
+        target?: SfuRoomTarget,
+    ): Promise<SfuResumeResult> {
+        return this.#apiClient.call(
+            "sfu.callResume",
+            { neighbourhoodUrl, roomName, participantId, ...(target ? { target } : {}) },
+            { urgent: true },
+        )
     }
 
     /** Fires after the client's socket opened again after a drop. See {@link ApiClient.onReconnect}. */
@@ -429,19 +450,6 @@ export class NeighbourhoodClient {
                 migrateToDid: event.migrateToDid,
             })
         })
-    }
-
-    // ── SFU topology ───────────────────────────────────────────────────
-
-    /**
-     * Whether every member of the neighbourhood is hosted on this
-     * executor — the members its SFU can serve. A call's "auto" topology
-     * uses the SFU only then: anyone else could not join the same room.
-     *
-     * @param perspectiveId  The neighbourhood's perspective handle UUID.
-     */
-    async sfuServesAllMembers(perspectiveId: string): Promise<boolean> {
-        return this.#apiClient.call("sfu.servesAllMembers", { uuid: perspectiveId })
     }
 
     // ── SFU diagnostic / test-harness endpoints ────────────────────────

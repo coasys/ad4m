@@ -2,12 +2,12 @@
 //! runtime serves one call at a time, and on 2026-11-19 a job in one held
 //! it for 20 s at a time while every `sendBroadcast` — presence beats, mesh
 //! offers, ICE candidates — every `onlineAgents` and every `getConfig`
-//! behind it died waiting, and a failed `getConfig` membership check
-//! silently answered "mesh". These tests put a stub link language in place
+//! behind it died waiting. These tests put a stub link language in place
 //! whose calls sleep `STUB_DELAY`, past every deadline the callers have
 //! (`start_paused` makes the delay cost no real time), and check what the
 //! RPC paths answer while it is blocked.
 
+use super::local_members;
 use super::*;
 use crate::db::Ad4mDb;
 use crate::languages::capability::{register_capabilities, remove_capabilities, Capability};
@@ -15,7 +15,6 @@ use crate::languages::language_runtime::LanguageOperation;
 use crate::languages::language_runtime_handle::LanguageRuntimeHandle;
 use crate::languages::LanguageController;
 use crate::pubsub::get_global_pubsub;
-use crate::sfu::config_store::{read_policy, CallPolicy};
 use crate::test_utils::setup_wallet;
 use tokio::time::timeout;
 
@@ -25,7 +24,7 @@ use tokio::time::timeout;
 /// time and never reached by a shorter test timeout.
 const STUB_DELAY: Duration = Duration::from_secs(20);
 
-/// Shorter than the membership check's deadline, also for two calls in a row.
+/// Shorter than the member check's deadline, also for two calls in a row.
 const SLOW_DELAY: Duration = Duration::from_millis(500);
 
 /// What the stub does with a call it is asked to run.
@@ -35,8 +34,6 @@ enum StubMode {
     Serve,
     /// Sleep `STUB_DELAY` first, then answer — the 2026-11-19 block.
     Block,
-    /// Sleep `STUB_DELAY`, then fail — a language call that errors.
-    Fail,
     /// Sleep `SLOW_DELAY`, then answer: a call that ends inside the caller's
     /// deadline, leaving time for something to happen while it runs.
     Slow,
@@ -128,16 +125,12 @@ async fn stub_language(peers: Vec<String>, caps: &[Capability]) -> StubLanguage 
                     lost.push(request.response_tx);
                     continue;
                 }
-                let blocked = matches!(*mode.lock().unwrap(), StubMode::Block | StubMode::Fail);
-                if blocked {
+                let current = *mode.lock().unwrap();
+                if matches!(current, StubMode::Block) {
                     sleep(STUB_DELAY).await;
-                } else if matches!(*mode.lock().unwrap(), StubMode::Slow) {
+                } else if matches!(current, StubMode::Slow) {
                     sleep(SLOW_DELAY).await;
                 }
-                let reply = match *mode.lock().unwrap() {
-                    StubMode::Fail => Err("stub language is down".to_string()),
-                    _ => reply,
-                };
                 let _ = request.response_tx.send(reply);
             }
         });
@@ -253,25 +246,6 @@ fn offer() -> PerspectiveExpression {
         "v": 1, "call": "room:x", "to": "*",
         "kind": "description", "description": {"type": "offer", "sdp": "sdp"}
     }))
-}
-
-/// `read_policy`'s return type, either side of the change: the tests run
-/// against today's `CallPolicy` (red: no cache, errors become mesh) and
-/// the fixed `Result<CallPolicy>` alike.
-trait AsPolicyResult {
-    fn into_result(self) -> Result<CallPolicy, AnyError>;
-}
-
-impl AsPolicyResult for Result<CallPolicy, AnyError> {
-    fn into_result(self) -> Result<CallPolicy, AnyError> {
-        self
-    }
-}
-
-impl AsPolicyResult for CallPolicy {
-    fn into_result(self) -> Result<CallPolicy, AnyError> {
-        Ok(self)
-    }
 }
 
 fn test_setup() {
@@ -415,7 +389,7 @@ async fn queued_broadcasts_coalesce_beats_and_bound_the_burst() {
     crate::perspectives::unregister_perspective(&instance.uuid);
 }
 
-/// S6: when the membership check has verified every member is local, the
+/// S6: when the member check has verified every member is local, the
 /// remote send is skipped entirely.
 #[tokio::test(start_paused = true)]
 async fn a_broadcast_to_only_local_members_skips_the_language() {
@@ -432,11 +406,9 @@ async fn a_broadcast_to_only_local_members_skips_the_language() {
     let instance = neighbourhood(&stub, vec![crate::agent::did()]).await;
     let url = instance.persisted.load().shared_url.clone().unwrap();
 
-    // One policy read verifies "all hosted" and caches that verdict.
-    assert_eq!(
-        read_policy(&url).await.into_result().unwrap().mode,
-        "designated"
-    );
+    // One check verifies "all hosted" and keeps that verdict.
+    assert!(local_members::check(&instance, &url).await.unwrap());
+    assert!(local_members::every_member_local(&url));
 
     stub.set(StubMode::Block);
     let answered = timeout(
@@ -560,53 +532,10 @@ async fn online_agents_on_a_blocked_language_is_unknown_not_a_local_only_roster(
     crate::perspectives::unregister_perspective(&instance.uuid);
 }
 
-/// S8: after one good read, a blocked membership check keeps answering the
-/// same policy — every time — rather than waiting on the language or
-/// falling to "mesh".
-#[tokio::test(start_paused = true)]
-async fn a_blocked_policy_check_serves_the_last_policy() {
-    test_setup();
-    // No remote peers, the only owner is this executor's main agent: the
-    // neighbourhood's honest policy is this node's own SFU.
-    let stub = stub_language(
-        Vec::new(),
-        &[Capability::PeersRemote, Capability::TelepresenceGetAgents],
-    )
-    .await;
-    let instance = neighbourhood(&stub, vec![crate::agent::did()]).await;
-    let url = instance.persisted.load().shared_url.clone().unwrap();
-
-    let first = timeout(Duration::from_secs(3), read_policy(&url))
-        .await
-        .expect("the first policy read waited on the language")
-        .into_result()
-        .expect("the first policy read failed");
-    assert_eq!(
-        first.mode, "designated",
-        "setup: expected the honest policy"
-    );
-
-    stub.set(StubMode::Block);
-    for i in 0..10 {
-        let policy = timeout(Duration::from_secs(3), read_policy(&url))
-            .await
-            .unwrap_or_else(|_| panic!("policy read {i} waited on the blocked language"))
-            .into_result()
-            .unwrap_or_else(|e| panic!("policy read {i} failed: {e}"));
-        assert_eq!(
-            policy.mode, "designated",
-            "policy read {i} did not serve the last policy"
-        );
-    }
-
-    stub.stop().await;
-    crate::perspectives::unregister_perspective(&instance.uuid);
-}
-
-/// A member this executor does not host signals while the membership check
-/// runs, before any policy is cached: the check's "every member local" is
-/// out of date when it returns. It must not be cached, or broadcasts skip
-/// the remote member for the cache's lifetime.
+/// A member this executor does not host signals while the member check
+/// runs: the check's "every member local" is out of date when it returns.
+/// It must not be kept, or broadcasts skip the remote member for the
+/// verdict's lifetime.
 #[tokio::test(start_paused = true)]
 async fn a_remote_member_seen_during_the_check_is_not_lost() {
     test_setup();
@@ -621,26 +550,27 @@ async fn a_remote_member_seen_during_the_check_is_not_lost() {
 
     let read = tokio::spawn({
         let url = url.clone();
-        async move { read_policy(&url).await.into_result() }
+        let instance = instance.clone();
+        async move { local_members::check(&instance, &url).await }
     });
     // Time stands still while this task yields: the check is in the
     // language, and stays there until the sighting is made.
     while stub.scripts().is_empty() {
         tokio::task::yield_now().await;
     }
-    crate::sfu::config_store::saw_member(&url, "did:key:remote-member");
+    local_members::saw_member(&url, "did:key:remote-member");
 
-    let policy = timeout(Duration::from_secs(3), read)
+    let local = timeout(Duration::from_secs(3), read)
         .await
-        .expect("the policy read waited past its deadline")
+        .expect("the check waited past its deadline")
         .unwrap()
-        .expect("the policy read failed");
-    assert_eq!(
-        policy.mode, "mesh",
+        .expect("the check failed");
+    assert!(
+        !local,
         "a check that started before a remote member showed up answered every member local"
     );
     assert!(
-        !crate::sfu::config_store::every_member_local(&url),
+        !local_members::every_member_local(&url),
         "broadcasts skip the remote member that signalled during the check"
     );
 
@@ -662,12 +592,11 @@ async fn only_a_verified_signal_counts_as_a_remote_member() {
     let instance = neighbourhood(&stub, vec![crate::agent::did()]).await;
     let handle = instance.persisted.snapshot();
     let url = handle.shared_url.clone().unwrap();
-    let policy = read_policy(&url).await.into_result().unwrap();
-    assert_eq!(
-        policy.mode, "designated",
-        "setup: expected the honest policy"
+    assert!(
+        local_members::check(&instance, &url).await.unwrap(),
+        "setup: every member is local"
     );
-    assert!(crate::sfu::config_store::every_member_local(&url));
+    assert!(local_members::every_member_local(&url));
 
     let signed = |valid: bool| {
         let mut signal = signal_from(
@@ -680,83 +609,17 @@ async fn only_a_verified_signal_counts_as_a_remote_member() {
     };
     crate::perspectives::publish_telepresence_signal(handle.clone(), signed(false), None);
     assert!(
-        crate::sfu::config_store::every_member_local(&url),
+        local_members::every_member_local(&url),
         "a signal whose signature failed ended the every-member-local verdict"
-    );
-    assert_eq!(
-        read_policy(&url).await.into_result().unwrap().mode,
-        "designated"
     );
 
     crate::perspectives::publish_telepresence_signal(handle, signed(true), None);
     assert!(
-        !crate::sfu::config_store::every_member_local(&url),
+        !local_members::every_member_local(&url),
         "a verified signal from a remote member left the verdict in place"
     );
 
     stub.stop().await;
-    crate::perspectives::unregister_perspective(&instance.uuid);
-}
-
-/// S8: a failed check with no earlier value answers an error — never a
-/// "mesh" the check did not compute.
-#[tokio::test(start_paused = true)]
-async fn a_failed_policy_check_without_an_earlier_one_errors() {
-    test_setup();
-    let stub = stub_language(
-        vec!["did:key:remote".to_string()],
-        &[Capability::PeersRemote, Capability::TelepresenceGetAgents],
-    )
-    .await;
-    let instance = neighbourhood(&stub, vec![crate::agent::did()]).await;
-    let url = instance.persisted.load().shared_url.clone().unwrap();
-    stub.set(StubMode::Fail);
-
-    let policy = timeout(Duration::from_secs(60), read_policy(&url))
-        .await
-        .expect("the policy read waited past its deadline")
-        .into_result();
-    assert!(
-        policy.is_err(),
-        "a failed check with no earlier policy answered {policy:?} instead of an error"
-    );
-
-    stub.stop().await;
-    crate::perspectives::unregister_perspective(&instance.uuid);
-}
-
-/// No link language: the policy for a neighbourhood with no remote
-/// members is still "mesh", as before — no error where there was none.
-#[tokio::test(start_paused = true)]
-async fn a_policy_read_without_a_link_language_stays_mesh() {
-    test_setup();
-    let url = format!("neighbourhood://{}", Uuid::new_v4());
-    let handle = PerspectiveHandle {
-        uuid: Uuid::new_v4().to_string(),
-        name: Some("telepresence-test".to_string()),
-        shared_url: Some(url.clone()),
-        neighbourhood: Some(DecoratedNeighbourhoodExpression {
-            author: crate::agent::did(),
-            data: crate::types::domain::Neighbourhood {
-                link_language: "QmNotInstalled".to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
-        state: PerspectiveState::Synced,
-        owners: Some(vec![crate::agent::did()]),
-    };
-    Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
-    let instance = PerspectiveInstance::new(handle, None);
-    crate::perspectives::register_perspective(instance.uuid.clone(), instance.clone());
-
-    let policy = timeout(Duration::from_secs(3), read_policy(&url))
-        .await
-        .expect("the policy read waited on something")
-        .into_result()
-        .expect("a neighbourhood without a link language changed: it must not error");
-    assert_eq!(policy.mode, "mesh");
-
     crate::perspectives::unregister_perspective(&instance.uuid);
 }
 
@@ -831,9 +694,9 @@ async fn only_a_beat_of_the_same_sender_device_and_call_is_superseded() {
     crate::perspectives::unregister_perspective(&instance.uuid);
 }
 
-/// A remote member who joins after a membership check found everyone local
+/// A remote member who joins after a member check found everyone local
 /// gets the next signal: its first signal here ends the "every member local"
-/// verdict, which would otherwise skip the remote send for the cache's 60 s.
+/// verdict, which would otherwise skip the remote send for the verdict's 60 s.
 #[tokio::test(start_paused = true)]
 async fn a_remote_member_who_joins_inside_the_cache_window_gets_the_next_signal() {
     test_setup();
@@ -847,9 +710,8 @@ async fn a_remote_member_who_joins_inside_the_cache_window_gets_the_next_signal(
     .await;
     let instance = neighbourhood(&stub, vec![crate::agent::did()]).await;
     let url = instance.persisted.load().shared_url.clone().unwrap();
-    assert_eq!(
-        read_policy(&url).await.into_result().unwrap().mode,
-        "designated",
+    assert!(
+        local_members::check(&instance, &url).await.unwrap(),
         "setup: everyone is local"
     );
     instance.send_broadcast(offer(), false).await.unwrap();
@@ -963,45 +825,73 @@ async fn teardown_during_a_hung_send_ends_the_drain_task() {
     stub.stop().await;
 }
 
-/// S8, past the cache's 60 s: a blocked membership check still answers the
-/// last policy within its own time-box, not after the language's stall.
-/// And once the language serves again, the expired entry is checked anew.
+/// The drain task checks the members once its sends are out: an all-local
+/// neighbourhood pays the first remote send, then none while the verdict
+/// holds. When the verdict is old, the next broadcast goes out and the
+/// drain task checks again, so a remote member that joined meanwhile is
+/// found.
 #[tokio::test(start_paused = true)]
-async fn an_expired_policy_with_a_blocked_check_serves_the_last_policy() {
+async fn the_drain_task_checks_the_members_after_its_sends() {
     test_setup();
     let stub = stub_language(
         Vec::new(),
-        &[Capability::PeersRemote, Capability::TelepresenceGetAgents],
+        &[
+            Capability::PeersRemote,
+            Capability::TelepresenceSendBroadcast,
+        ],
     )
     .await;
     let instance = neighbourhood(&stub, vec![crate::agent::did()]).await;
     let url = instance.persisted.load().shared_url.clone().unwrap();
-    assert_eq!(
-        read_policy(&url).await.into_result().unwrap().mode,
-        "designated",
-        "setup: expected the honest policy"
+    assert!(local_members::check_due(&url), "setup: no verdict yet");
+
+    instance.send_broadcast(offer(), false).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !local_members::every_member_local(&url) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the drain task did not check the members");
+    let scripts = stub.scripts();
+    let sent = scripts
+        .iter()
+        .position(|s| s.contains("telepresenceSendBroadcast"));
+    let checked = scripts.iter().position(|s| s.contains("peersRemote"));
+    assert!(
+        matches!((sent, checked), (Some(sent), Some(checked)) if sent < checked),
+        "the check did not run behind the send: {scripts:?}"
     );
 
-    sleep(Duration::from_secs(61)).await;
-    stub.set(StubMode::Block);
-    let policy = timeout(Duration::from_secs(3), read_policy(&url))
-        .await
-        .expect("a policy read past the cache's lifetime waited on the blocked language")
-        .into_result()
-        .expect("a policy read past the cache's lifetime failed");
-    assert_eq!(policy.mode, "designated");
+    instance.send_broadcast(offer(), false).await.unwrap();
+    assert_eq!(
+        stub.send_count(),
+        1,
+        "a broadcast with a fresh all-local verdict reached the language"
+    );
 
-    // The language serves again and a remote member is there: the expired
-    // entry does not hide it.
-    stub.set(StubMode::Serve);
+    // A remote member joins and does not signal. After the verdict's
+    // lifetime, a broadcast goes out and the next check finds the member.
     stub.set_peers(vec!["did:key:remote".to_string()]);
-    sleep(Duration::from_secs(61)).await;
-    let policy = timeout(Duration::from_secs(3), read_policy(&url))
-        .await
-        .expect("the policy read waited")
-        .into_result()
-        .expect("the policy read failed");
-    assert_eq!(policy.mode, "mesh", "the expired entry hid a remote member");
+    sleep(local_members::VERDICT_TTL).await;
+    assert!(!local_members::every_member_local(&url));
+    instance.send_broadcast(offer(), false).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while local_members::check_due(&url) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the drain task did not check the members again");
+    assert_eq!(
+        stub.send_count(),
+        2,
+        "the broadcast after the verdict's lifetime did not go out"
+    );
+    assert!(
+        !local_members::every_member_local(&url),
+        "the check missed the remote member"
+    );
 
     stub.stop().await;
     crate::perspectives::unregister_perspective(&instance.uuid);

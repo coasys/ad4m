@@ -260,6 +260,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **SFU room** (`SfuRoom`): One call on the executor's SFU, keyed by neighbourhood URL and room name. The bare word "room" is ambiguous: write "SFU room" or "link-server room". Example: "`sfu.callJoin` puts the caller in the SFU room." [SFU](agents/executor/services/sfu.md)
 
+**SFU room target** (`SfuRoomTarget`, `CallSessionInfo.room`, `SessionCreateOptions.sfu`): Where an SFU room is: the URL of its SFU service (none for a local-only service), the executor that opened the target, and the room's key, which the service mints when it opens the room. Every join returns it, and a member on another executor joins the same room with it. Example: "Bob's executor sends his join to the service that the SFU room target names." [SFU](agents/executor/services/sfu.md)
+
 **SFU statement** (`SfuStatement`, signing domain `coasys:sfu-join:v1`): The statement an agent's key signs so that an executor can join or resume the agent's session on an SFU service. It names the service, the SFU room, the session and an expiry. Example: "The shared SFU service checks the SFU statement against the agent's `did:key`." [SFU](agents/executor/services/sfu.md)
 
 **Signal** (`PerspectiveInstance::send_signal`, `neighbourhood.sendSignal`): A signed payload that the link language sends to one agent of a neighbourhood and does not store. A Holochain signal is a different thing ([Holochain service](agents/executor/services/holochain.md)). Example: "Alice sends Bob a signal with an offer for the call." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)

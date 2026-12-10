@@ -19,9 +19,12 @@
  * on `@roamhq/wrtc` with synthetic audio:
  *
  *   co-located: alice + bob on node 1 → rosters list each other → audio both
- *     ways → `sfuServesAllMembers` is true → bob leaves → alice sees him go.
+ *     ways → bob leaves → alice sees him go.
  *   mixed: alice + bob on node 1, carol on node 2 → every roster lists the
- *     other two → `sfuServesAllMembers` is false → audio on every pair.
+ *     other two → audio on every pair.
+ *
+ * Every session asks for mesh: the path whose roster comes from online
+ * statuses, which is what T21 tests.
  *
  * The mixed audio check also guards a second bug it found: the executor signed
  * an unsigned signal over each link's `status`, which p-diff-sync does not
@@ -34,10 +37,10 @@
  *
  * Asserts:
  *   - Co-located: each roster lists the other within 30 s; the session runs
- *     mesh; audio frames arrive both ways; `sfuServesAllMembers` is true.
+ *     mesh; audio frames arrive both ways.
  *   - Leave: once bob leaves, alice's session reports `participant-left` for him.
- *   - Mixed: every roster lists the other two within 180 s;
- *     `sfuServesAllMembers` is false; audio frames arrive on every pair.
+ *   - Mixed: every roster lists the other two within 180 s; audio frames
+ *     arrive on every pair.
  */
 
 import { ChildProcess, fork } from "node:child_process";
@@ -103,7 +106,7 @@ export interface T21Config {
 export const t21ColocatedCall: Scenario = {
   id: "t21",
   name: "Co-located users in a call",
-  description: "Two users on one executor, then two plus a remote user, call through real neighbourhoods with default session options",
+  description: "Two users on one executor, then two plus a remote user, call through real neighbourhoods in mesh sessions",
   managesOwnEnvironment: true,
 
   async run(ctx: ScenarioContext): Promise<ScenarioResult> {
@@ -311,7 +314,7 @@ interface Call {
   stopCounting: () => void;
 }
 
-/** Join `room` in `neighbourhoodUrl` as `user`, with default session options and a tone. */
+/** Join `room` in `neighbourhoodUrl` as `user`, in a mesh session with a tone. */
 async function joinWithAudio(user: CallUser, neighbourhoodUrl: string, room: string, toneHz: number): Promise<Call> {
   const client = new Ad4mClient(baseUrl(user.port), user.token);
   const perspective = (await client.perspective.all()).find((p) => p.sharedUrl === neighbourhoodUrl);
@@ -328,7 +331,7 @@ async function joinWithAudio(user: CallUser, neighbourhoodUrl: string, room: str
   };
   // createSession is a call on this client, so the signal subscription is on the wire ahead of it.
   proxy.addSignalHandler(countSignal);
-  const session = await proxy.createSession(room);
+  const session = await proxy.createSession(room, { topology: "mesh" });
   const audio = syntheticAudio(toneHz);
   const call: Call = {
     user, client, perspectiveUuid: perspective.uuid, session, topology: null,
@@ -488,8 +491,6 @@ export async function runColocatedCall(config: T21Config): Promise<ScenarioResul
     metrics["colocated_rosters"] = rosters(colocated);
     await check("colocated.topology", async () => {
       metrics["colocated_topology"] = colocated.map((c) => c.topology);
-      // A NAT'd executor's SFU is not public, so default options go mesh:
-      // the path whose roster comes from online statuses.
       if (!colocated.every((c) => c.topology === "mesh")) {
         throw new Error(`expected mesh, got ${JSON.stringify(metrics["colocated_topology"])}`);
       }
@@ -506,11 +507,6 @@ export async function runColocatedCall(config: T21Config): Promise<ScenarioResul
     } else {
       failures.push("colocated.audio: not measured, the co-located call never formed");
     }
-    await check("colocated.sfuServesAllMembers", async () => {
-      const serves = await alice.client.neighbourhood.sfuServesAllMembers(alice.perspectiveUuid);
-      metrics["colocated_sfu_serves_all_members"] = serves;
-      if (serves !== true) throw new Error(`expected true for two users on one executor, got ${serves}`);
-    });
     if (rosterOk) {
       await check("colocated.leave", async () => {
         for (const call of colocated) stopSinks(call);
@@ -540,11 +536,6 @@ export async function runColocatedCall(config: T21Config): Promise<ScenarioResul
     });
     metrics["mixed_rosters"] = rosters(mixed);
     metrics["mixed_topology"] = mixed.map((c) => c.topology);
-    await check("mixed.sfuServesAllMembers", async () => {
-      const serves = await mixed[0].client.neighbourhood.sfuServesAllMembers(mixed[0].perspectiveUuid);
-      metrics["mixed_sfu_serves_all_members"] = serves;
-      if (serves !== false) throw new Error(`expected false with a member on node 2, got ${serves}`);
-    });
     if (rosterOk) {
       await check("mixed.audio", async () => {
         try {
