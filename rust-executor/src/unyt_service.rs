@@ -631,35 +631,104 @@ pub fn get_membrane_proof() -> Option<String> {
 /// Returns the agent pubkey in Holochain's native string format (e.g. "uhCAk...").
 /// If a key was already generated, returns the stored one.
 pub async fn get_or_create_agent_key() -> Result<String, AnyError> {
-    // Check if we already have one stored (and it's valid)
-    if let Some(existing) = crate::db_backend::db_backend()
-        .get_setting("unyt_agent_key")
-        .unwrap_or(None)
-    {
-        // Validate it's in the correct format
+    get_or_create_agent_key_with(
+        || {
+            crate::db_backend::db_backend()
+                .get_setting("unyt_agent_key")
+                .unwrap_or(None)
+        },
+        |key| crate::db_backend::db_backend().set_setting("unyt_agent_key", key),
+        || async {
+            let hc = crate::holochain_service::holochain_service_once_started()
+                .await
+                .ok_or_else(|| deno_core::anyhow::anyhow!("Holochain service not available"))?;
+            let agent_key = hc.new_sign_keypair_random().await?;
+            // Holochain's native Display format: "u" + base64url_no_pad(39 bytes)
+            Ok(agent_key.to_string())
+        },
+    )
+    .await
+}
+
+lazy_static! {
+    /// Serializes read-or-create-and-persist of the Unyt agent key: concurrent first
+    /// `runtime.unytAgentKey` calls would otherwise each generate a key, and the last
+    /// write would silently replace the one an earlier caller already got a provision for.
+    static ref AGENT_KEY_INIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
+}
+
+/// The body of [`get_or_create_agent_key`] with the store and the key generator injected
+/// (tests). Under [`AGENT_KEY_INIT_LOCK`] it re-reads the stored key, so every caller gets
+/// the one persisted key.
+async fn get_or_create_agent_key_with<G, S, N, F>(
+    get: G,
+    set: S,
+    generate: N,
+) -> Result<String, AnyError>
+where
+    G: Fn() -> Option<String>,
+    S: Fn(&str) -> Result<(), AnyError>,
+    N: FnOnce() -> F,
+    F: std::future::Future<Output = Result<String, AnyError>>,
+{
+    let _guard = AGENT_KEY_INIT_LOCK.lock().await;
+    if let Some(existing) = get() {
         if holochain::prelude::AgentPubKey::try_from(existing.as_str()).is_ok() {
             return Ok(existing);
         }
         warn!("Stored Unyt agent key is in invalid format, regenerating...");
     }
-
-    let hc = match crate::holochain_service::holochain_service_once_started().await {
-        Some(hc) => hc,
-        None => {
-            return Err(deno_core::anyhow::anyhow!(
-                "Holochain service not available"
-            ))
-        }
-    };
-
-    let agent_key = hc.new_sign_keypair_random().await?;
-    // Use Holochain's native Display format: "u" + base64url_no_pad(39 bytes)
-    let key_str = agent_key.to_string();
-
-    crate::db_backend::db_backend().set_setting("unyt_agent_key", &key_str)?;
-
+    let key_str = generate().await?;
+    set(&key_str)?;
     info!("Generated and stored Unyt agent key: {}", key_str);
     Ok(key_str)
+}
+
+#[cfg(test)]
+mod agent_key_init_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    /// Lal P2 (#2075): N concurrent first calls on a fresh store return one key, and
+    /// exactly one key is generated and persisted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_calls_return_the_one_persisted_key() {
+        let store: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+        let writes: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let generated = Arc::new(AtomicU8::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let (store, writes, generated) = (store.clone(), writes.clone(), generated.clone());
+            tasks.push(tokio::spawn(async move {
+                let get_store = store.clone();
+                get_or_create_agent_key_with(
+                    move || get_store.lock().unwrap().clone(),
+                    move |key| {
+                        writes.lock().unwrap().push(key.to_string());
+                        *store.lock().unwrap() = Some(key.to_string());
+                        Ok(())
+                    },
+                    move || async move {
+                        let n = generated.fetch_add(1, Ordering::SeqCst) + 1;
+                        // Widen the race window: without the lock every task gets here.
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        Ok(holochain::prelude::AgentPubKey::from_raw_32(vec![n; 32]).to_string())
+                    },
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        let mut keys = Vec::new();
+        for t in tasks {
+            keys.push(t.await.unwrap());
+        }
+        assert!(keys.iter().all(|k| k == &keys[0]), "{keys:?}");
+        assert_eq!(generated.load(Ordering::SeqCst), 1);
+        assert_eq!(*writes.lock().unwrap(), vec![keys[0].clone()]);
+        assert_eq!(store.lock().unwrap().as_deref(), Some(keys[0].as_str()));
+    }
 }
 
 // ---------------------------------------------------------------------------

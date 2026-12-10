@@ -939,6 +939,80 @@ mod tests {
         assert_eq!(settlement(&target, "net:uhCkkR").status, "settled");
     }
 
+    /// Lal P2 (#2075): a complete older snapshot taken before a user existed must not
+    /// strip that user's dedup history while their balance stays. The import is refused
+    /// before any write, names the user, and a redelivery still credits nothing twice.
+    #[test]
+    fn a_snapshot_without_a_target_user_with_history_is_refused_and_changes_nothing() {
+        let old = db();
+        user(&old, "host@t");
+        old.set_user_credits("host@t", 3.0).unwrap();
+        old.record_unyt_settlement("net:old", "net", "{}").unwrap();
+        let snapshot = old.export_all_to_json().unwrap();
+
+        let target = db();
+        user(&target, "host@t");
+        target.set_user_credits("host@t", 3.0).unwrap();
+        target.add_user("payer@t", "did:key:payer", "hash").unwrap();
+        target.set_user_credits("payer@t", 0.0).unwrap();
+        target
+            .create_payment_request("did:key:payer", "4", "uhCkkT")
+            .unwrap();
+        target
+            .record_unyt_settlement("net:uhCkkT", "net", "{}")
+            .unwrap();
+        assert!(target
+            .settle_incoming_payment_for_did("net:uhCkkT", "did:key:payer", 4.0, Some("uhCkkT"))
+            .unwrap()
+            .is_some());
+
+        let mut no_users = snapshot.clone();
+        no_users.as_object_mut().unwrap().remove("users");
+        let mut empty_users = snapshot.clone();
+        empty_users["users"] = serde_json::json!([]);
+        for snap in [snapshot, no_users, empty_users] {
+            let err = target.import_from_json(snap, None).unwrap_err().to_string();
+            assert!(err.contains("payer@t"), "{err}");
+            assert_eq!(target.get_user_credits("payer@t").unwrap(), 4.0);
+            assert_eq!(target.get_user_credits("host@t").unwrap(), 3.0);
+            assert_eq!(settlement(&target, "net:uhCkkT").status, "settled");
+            assert!(target.get_unyt_settlement("net:old").unwrap().is_none());
+            assert_eq!(request_status(&target, "uhCkkT"), "completed");
+        }
+        // The redelivery is still a no-op.
+        assert!(!target
+            .record_unyt_settlement("net:uhCkkT", "net", "{}")
+            .unwrap());
+        assert!(target
+            .settle_incoming_payment_for_did("net:uhCkkT", "did:key:payer", 4.0, Some("uhCkkT"))
+            .unwrap()
+            .is_none());
+        assert_eq!(target.get_user_credits("payer@t").unwrap(), 4.0);
+    }
+
+    /// Positive case: a snapshot that names every target user with billing state restores.
+    /// A target-only user with a zero balance and no history does not block it.
+    #[test]
+    fn a_snapshot_naming_every_billed_target_user_restores() {
+        let newer = db();
+        user(&newer, "host@t");
+        newer.add_user("payer@t", "did:key:payer", "hash").unwrap();
+        newer.set_user_credits("payer@t", 4.0).unwrap();
+        newer.record_unyt_settlement("net:a", "net", "{}").unwrap();
+        let snapshot = newer.export_all_to_json().unwrap();
+
+        let target = db();
+        user(&target, "host@t");
+        target.add_user("payer@t", "did:key:payer", "hash").unwrap();
+        target.set_user_credits("payer@t", 9.0).unwrap();
+        target.add_user("idle@t", "did:key:idle", "hash").unwrap();
+        target.set_user_credits("idle@t", 0.0).unwrap();
+
+        target.import_from_json(snapshot, None).unwrap();
+        assert_eq!(target.get_user_credits("payer@t").unwrap(), 4.0);
+        assert_eq!(settlement(&target, "net:a").status, "pending");
+    }
+
     /// A bad user row fails the restore and rolls back balances, settlements and requests.
     #[test]
     fn a_bad_user_row_rolls_back_the_whole_billing_restore() {
