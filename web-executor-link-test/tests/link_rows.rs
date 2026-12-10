@@ -44,12 +44,12 @@ fn targets(store: &SparqlStore) -> Vec<(String, Option<LinkStatus>, Option<u64>)
 async fn booted() {
     thread_local!(static BOOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
     if !BOOTED.with(|b| b.replace(true)) {
-        db::open_storage(true).await;
+        db::open_storage(true).await.expect("open_storage");
         boot::boot("{}").expect("boot");
     }
 }
 
-fn rows(uuid: &str) -> Vec<(LinkExpression, bool)> {
+fn rows(uuid: &str) -> Vec<rust_executor::db::LinkRow> {
     rust_executor::db_backend::db_backend()
         .get_link_rows(uuid)
         .expect("read rows")
@@ -83,7 +83,7 @@ async fn links_written_through_the_mirror_come_back_in_a_new_store() {
     // A new, empty store: what a restarted Worker has before the rebuild.
     let store = SparqlStore::new(None).expect("in-memory store");
     assert!(targets(&store).is_empty());
-    assert_eq!(link_rows::restore(uuid, &store).expect("restore"), 2);
+    assert_eq!(link_rows::restore(uuid, &store).expect("restore").rows, 2);
     assert_eq!(targets(&store), targets(&live));
     assert_eq!(
         targets(&store),
@@ -95,12 +95,15 @@ async fn links_written_through_the_mirror_come_back_in_a_new_store() {
 
     // Another perspective's rows stay out.
     let other = SparqlStore::new(None).expect("in-memory store");
-    assert_eq!(link_rows::restore("another", &other).expect("restore"), 0);
+    assert_eq!(
+        link_rows::restore("another", &other).expect("restore").rows,
+        0
+    );
 
     // Dropping the perspective's rows leaves nothing to restore.
     link_rows::forget(uuid).unwrap();
     let empty = SparqlStore::new(None).expect("in-memory store");
-    assert_eq!(link_rows::restore(uuid, &empty).expect("restore"), 0);
+    assert_eq!(link_rows::restore(uuid, &empty).expect("restore").rows, 0);
 }
 
 /// Lal P1 (#2092): the row holds the proof the store kept and never loses `own`.
@@ -127,17 +130,17 @@ async fn a_row_holds_the_proof_the_store_kept_and_keeps_own() {
     let stored = rows(uuid);
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(
-        stored[0].0.proof.signature, "00",
+        stored[0].link.proof.signature, "00",
         "the kept proof, not the resubmitted one"
     );
-    assert!(stored[0].1, "own is not downgraded");
+    assert!(stored[0].own, "own is not downgraded");
 
     // An import's resync keeps `own` and the kept proof, in one write.
     link_rows::resync(uuid, &live).unwrap();
     let stored = rows(uuid);
     assert_eq!(stored.len(), 1, "{stored:?}");
-    assert_eq!(stored[0].0.proof.signature, "00");
-    assert!(stored[0].1, "a resync keeps own");
+    assert_eq!(stored[0].link.proof.signature, "00");
+    assert!(stored[0].own, "a resync keeps own");
 }
 
 /// Lal P2 (#2092): rows are keyed on the target as the store normalises it.
@@ -151,7 +154,7 @@ async fn a_removal_by_the_canonical_spelling_removes_the_row() {
     live.add_link(&raw).unwrap();
     link_rows::mirror(uuid, &live, &[], std::slice::from_ref(&raw), true).unwrap();
     // The signed bytes are kept as they were signed.
-    assert_eq!(rows(uuid)[0].0.data.target, "literal:string:a b");
+    assert_eq!(rows(uuid)[0].link.data.target, "literal:string:a b");
 
     let canonical = link("literal:string:a%20b", LinkStatus::Shared);
     live.remove_link(&canonical).unwrap();
@@ -159,5 +162,5 @@ async fn a_removal_by_the_canonical_spelling_removes_the_row() {
     link_rows::mirror(uuid, &live, std::slice::from_ref(&canonical), &[], false).unwrap();
 
     let store = SparqlStore::new(None).expect("in-memory store");
-    assert_eq!(link_rows::restore(uuid, &store).expect("restore"), 0);
+    assert_eq!(link_rows::restore(uuid, &store).expect("restore").rows, 0);
 }

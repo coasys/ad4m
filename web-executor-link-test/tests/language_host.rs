@@ -6,7 +6,11 @@
 //! One queue per language: a call that never returns blocks only its own
 //! language, a queued caller gets the busy error once the running call passes
 //! the deadline, a new call fails at once, and a request whose caller gave up
-//! is never served.
+//! is never served. Concurrent calls (`CallKind::Concurrent`, the exports
+//! native marks) run beside the ordered call — a held ordered call does not
+//! hold a read — up to `MAX_CONCURRENT_CALLS` in flight per language; a
+//! concurrent call that still holds no slot at its deadline gets the
+//! not-started error.
 #![cfg(target_arch = "wasm32")]
 
 use std::cell::{Cell, RefCell};
@@ -437,6 +441,197 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
             "a call whose caller gave up was served: {served:?}"
         );
     }
+}
+
+/// A language whose ordered call parks while concurrent reads run beside it.
+const PARKED: &str = "QmWebParkedLanguage";
+/// A language with every concurrent slot held, for the not-started deadline.
+const FULL: &str = "QmWebFullLanguage";
+/// A language whose full lane frees after a waiting caller gave up.
+const GAVE_UP: &str = "QmWebGaveUpLanguage";
+
+/// A concurrent call whose caller gives up while it waits for a slot is never
+/// served once a slot frees (#2128 review): the cancel is checked again at the
+/// actual start, as the ordered path and native `LanguageRuntime::begin` do.
+#[wasm_bindgen_test]
+async fn a_concurrent_call_cancelled_while_waiting_for_a_slot_never_runs() {
+    boot_host();
+    host::register_language_with_deadline(
+        GAVE_UP,
+        HashSet::from([Capability::ExpressionGet]),
+        Duration::from_secs(10),
+    );
+    for _ in 0..host::MAX_CONCURRENT_CALLS {
+        rt::spawn(async move {
+            let _ = host::call_concurrent(GAVE_UP, "sleep", vec![json!(300)]).await;
+        });
+    }
+    rt::time::timeout(Duration::from_secs(5), async {
+        while served()
+            .iter()
+            .filter(|s| s.starts_with(&format!("{GAVE_UP}:sleep:")))
+            .count()
+            < host::MAX_CONCURRENT_CALLS
+        {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the lane never filled");
+
+    // The caller gives up while every slot is held: its future is dropped.
+    let gave_up = rt::time::timeout(
+        Duration::from_millis(50),
+        host::call_concurrent(GAVE_UP, "expressionGet", vec![json!("gave-up://read")]),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the lane was not full");
+
+    // The slots free; a later call still gets one and is served.
+    let later = rt::time::timeout(
+        Duration::from_secs(5),
+        host::call_concurrent(GAVE_UP, "expressionGet", vec![json!("gave-up://later")]),
+    )
+    .await
+    .expect("a later call never got a slot")
+    .expect("the later call answers");
+    assert_eq!(later["data"]["url"], "gave-up://later");
+    assert!(
+        !served().iter().any(|s| s.contains("gave-up://read")),
+        "a call whose caller gave up was served: {:?}",
+        served()
+    );
+}
+
+/// `CallKind::Concurrent` runs beside the language's ordered call, as
+/// native's language runtime serves the same exports: `get_expression` (the
+/// helper route, `language::expression_get`) answers while `hold` keeps the
+/// ordered call parked, and an ordered call behind it still waits its turn.
+#[wasm_bindgen_test]
+async fn a_concurrent_call_runs_beside_the_running_ordered_call() {
+    boot_host();
+    host::register_language(PARKED, HashSet::from([Capability::ExpressionGet]));
+    HOLD_STARTED.with(|s| s.set(None));
+    let (release, wait) = futures::channel::oneshot::channel();
+    HOLD_WAIT.with(|h| *h.borrow_mut() = Some(wait));
+    HOLD_RELEASE.with(|h| *h.borrow_mut() = Some(release));
+    // `hold` parks the ordered queue until the test releases it — the shape
+    // of a long-running install or commit.
+    let running = rt::spawn(async move {
+        let _ = host::call(PARKED, "hold", vec![]).await;
+    });
+    rt::time::timeout(Duration::from_secs(5), async {
+        while HOLD_STARTED.with(|s| s.get()).is_none() {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the running call never reached the host");
+
+    // The concurrent read — the controller's own route
+    // (`language::expression_get` → `call_concurrent`) — answers while the
+    // ordered call holds the queue. Serialized behind `hold`, this await
+    // would never end.
+    let expression = rt::time::timeout(
+        Duration::from_secs(5),
+        LanguageController::global_instance().get_expression(PARKED, "parked://concurrent"),
+    )
+    .await
+    .expect("the concurrent read waited behind the parked ordered call")
+    .expect("the registered host answers expressionGet")
+    .expect("the fixture holds the expression");
+    assert_eq!(expression["data"]["url"], "parked://concurrent");
+
+    // An ordered call still takes its place behind the parked one: admitted
+    // onto the queue, but not served until `hold` ends.
+    let admitted = host::enqueued_calls(PARKED);
+    let queued = rt::spawn(async move {
+        host::call(PARKED, "expressionGet", vec![json!("parked://queued")]).await
+    });
+    rt::time::timeout(Duration::from_secs(5), async {
+        while host::enqueued_calls(PARKED) == admitted {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the ordered call was never admitted");
+    assert!(
+        !served().iter().any(|s| s.contains("parked://queued")),
+        "the ordered call ran beside the parked one"
+    );
+
+    // Release the parked call: it ends, then the queued ordered call runs.
+    if let Some(release) = HOLD_RELEASE.with(|h| h.borrow_mut().take()) {
+        let _ = release.send(());
+    }
+    rt::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the released call never ended")
+        .expect("the running task did not panic");
+    let answer = rt::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .expect("the queued call never answered")
+        .expect("the queued task did not panic")
+        .expect("the queued call answers after the parked one ends");
+    assert_eq!(answer["data"]["url"], "parked://queued");
+}
+
+/// A concurrent call that still holds no slot once its deadline passes gets
+/// the not-started error (native's answer for a call the runtime did not
+/// start in time) — and a full lane blocks only concurrent callers, never
+/// the ordered queue.
+#[wasm_bindgen_test]
+async fn a_concurrent_call_without_a_slot_errors_at_the_deadline() {
+    boot_host();
+    host::register_language_with_deadline(
+        FULL,
+        HashSet::from([Capability::ExpressionGet]),
+        Duration::from_millis(100),
+    );
+    // Fill every concurrent slot with a parked sleep.
+    for _ in 0..host::MAX_CONCURRENT_CALLS {
+        rt::spawn(async move {
+            let _ = host::call_concurrent(FULL, "sleep", vec![json!(30_000)]).await;
+        });
+    }
+    rt::time::timeout(Duration::from_secs(5), async {
+        while served()
+            .iter()
+            .filter(|s| s.starts_with(&format!("{FULL}:sleep:")))
+            .count()
+            < host::MAX_CONCURRENT_CALLS
+        {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the lane never filled");
+
+    // The next concurrent call waits for a slot that never frees: at the
+    // language's deadline it gets the not-started error, and its request
+    // never reaches the host.
+    let error = rt::time::timeout(
+        Duration::from_secs(5),
+        host::call_concurrent(FULL, "expressionGet", vec![json!("full://read")]),
+    )
+    .await
+    .expect("the waiting call never answered")
+    .expect_err("a call that never got a slot gets the deadline error");
+    let message = error.to_string();
+    assert!(
+        message.contains("did not start the call within the call deadline"),
+        "{message}"
+    );
+    assert!(
+        !served().iter().any(|s| s.contains("full://read")),
+        "a call that never started was served"
+    );
+
+    // The ordered queue is untouched: it still takes calls.
+    let answer = host::call(FULL, "expressionGet", vec![json!("full://ordered")])
+        .await
+        .expect("the ordered queue still answers with the lane full");
+    assert_eq!(answer["data"]["url"], "full://ordered");
 }
 
 /// A language whose `sleep` holds the queue while a diff emit lands.

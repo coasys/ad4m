@@ -20,8 +20,10 @@ JS calls and sends the core's `log` records to the console.
   `WorkerSocket.ts` (`WorkerHost`, and the WebSocket surface `ApiClient` uses: each socket is
   one connection), `worker.ts` (the Worker's side), `node.ts` + `node-worker.ts`
   (`worker_threads`), `browser.ts` + `browser-worker.ts` (a module Worker; `startTabExecutor` shares one Worker per
-  origin), `multitab.ts` (Web Locks leader election and the BroadcastChannel relay followers'
-  sockets take; `tests/web-executor/multitab.test.mjs`), `protocol.ts`
+  origin), `multitab.ts` (Web Locks leader election, liveness pings and tab-lock-steal takeover
+  (`steal` and `signal` exclude each other — a steal is unabortable) of a frozen leader — only
+  the tab lock is stolen; the Worker's storage lock never is (`browser-worker.ts`) — and the
+  BroadcastChannel relay followers' sockets take; `tests/web-executor/multitab.test.mjs`), `protocol.ts`
   (the messages), `language-host.ts` (the page's languages behind the fixed export table;
   `serveCore` registers the host at boot, and the one test fixture only when the boot
   message's `testFixture` asks for it — `node.ts`'s test option, never a production boot),
@@ -48,11 +50,18 @@ JS calls and sends the core's `log` records to the console.
   `languageLanguageOnly` scopes it to the language language alone. A boot
   with no seed: no system languages, and install-by-address errors when asked.
 - The web RPC surface (`rust-executor/src/api/mod_wasm.rs`): `agent.*`, `perspective.*`,
-  `language.get` (the only `language.*`: install-by-address — `languages_ws` points at
-  `languages_ws_wasm.rs` there) and the native `neighbourhood.*` set (`join`, `publish`
-  and the telepresence family). The modules `no_handlers!` lists register nothing, so
-  their methods answer method-not-found; calls into a language itself (`expressionGet`,
-  commits) are host-channel calls, not RPCs.
+  `expression.*` (the native handlers: `get`, `getRaw`, `getMany`, `create` run on the
+  channel-backed languages; `interact`/`interactions` answer that interactions are not
+  available in the web executor), `language.get` and `language.applyTemplate` (the only
+  `language.*`: install-by-address — `languages_ws` points at `languages_ws_wasm.rs`
+  there), `runtime.linkLanguageTemplates` and the native `neighbourhood.*` set (`join`,
+  `publish` and the telepresence family). The other methods the SDK knows answer 501
+  "not supported in the web executor" (`unsupported_wasm.rs`); the modules
+  `no_handlers!` lists register nothing of their own, and a method name outside the SDK
+  answers method-not-found. Calls into a language itself (`expressionGet`, commits) are
+  host-channel calls, not RPCs: ordered calls run one at a time per language while the
+  exports native marks `CallKind::Concurrent` run beside them, up to
+  `MAX_CONCURRENT_CALLS` (`rust-executor/src/web/languages/mod.rs`).
 - Install-by-address (`rust-executor/src/web/languages/install.rs`, native
   `languages/mod.rs`): two trust paths. Hash-only (`install_language`: joins, the seed's
   pins, `knownLinkLanguages`) checks only that the fetched source hashes to the requested
@@ -90,11 +99,13 @@ JS calls and sends the core's `log` records to the console.
   failed-init semantics, neighbourhood publish/join and link sync over the repo's
   link-server).
 - Real browser (headless Chromium, playwright-core): `bash scripts/web-executor/e2e.sh`
-  (`tests/web-executor/e2e/`: reload on OPFS, the two-tab leader change, two browser
-  contexts, a neighbourhood through the link-server). Not run by CI: no CI job provisions a
-  Chromium browser; run locally. Expected result: 4 pass, 0 skipped — the brotli shim
-  (`js/brotli-shim.ts`) supplies Wasm brotli where `CompressionStream('brotli')` is
-  unavailable, so the neighbourhood test no longer skips.
+  (`tests/web-executor/e2e/`: reload on OPFS, the two-tab leader change, a frozen leader
+  flagged `unresponsive` and taken over (the page busy-blocks on a SharedArrayBuffer a
+  pre-armed Worker flips on a broadcast — `?coi=1` gets the isolation that needs), two browser
+  contexts, a neighbourhood through the link-server, the Connect boot paths). Not run by CI:
+  no CI job provisions a Chromium browser; run locally. Expected result: 10 pass, 0 skipped —
+  the brotli shim (`js/brotli-shim.ts`) supplies Wasm brotli where
+  `CompressionStream('brotli')` is unavailable, so the neighbourhood test no longer skips.
 - Persistence: in a browser the agent file and profiles are written through to IndexedDB
   (`file-store.ts`), and the database (perspectives, links) lives in OPFS SAHPool, else an
   IndexedDB snapshot (`rust-executor/src/web/db.rs`). A reload keeps the agent (locked

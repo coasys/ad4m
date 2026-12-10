@@ -59,7 +59,9 @@ const cases = [
     child.stdout.on('data', (d) => { out += d; });
     const code = await within(10000, new Promise((resolve) => child.on('exit', resolve)), 'exit of the host process')
       .catch((e) => { child.kill('SIGKILL'); throw e; });
-    if (!/^rejected: web executor did not boot/.test(out.trim())) throw new Error(`start: ${out.trim()}`);
+    // Other lines (the boot's phase timings) may come first: the start's answer is the last.
+    const answer = out.trim().split('\n').at(-1);
+    if (!/^rejected: web executor did not boot/.test(answer)) throw new Error(`start: ${out.trim()}`);
     if (code !== 0) throw new Error(`host process exit ${code}`);
     return 'start rejected, Worker stopped, host process ended';
   }],
