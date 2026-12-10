@@ -344,3 +344,56 @@ test("mount.classes: parent_shapes use the URI the executor derives from target_
     // parent at `other://ParentRecShape` (`{namespace of target_class}{local}Shape`).
     assert.deepEqual(byName.NsChild.parent_shapes, ["other://ParentRecShape"]);
 });
+
+test("resolveMountCallSources: legacy \"call\" commands are still resolved; link commands stay unchanged", () => {
+    const link = { action: "addLink", source: "{language}://keep", predicate: "p", target: "{language}://keep" };
+    const rm = { action: "removeLink", source: "{language}://keep", predicate: "p", target: "{language}://keep" };
+    const shape = {
+        constructor_actions: [{ action: "call", source: "{language}://class/Legacy", predicate: "create", target: "{\"to\":\"{language}://t\"}" }],
+        properties: [{ path: "p", setter: [link], remover: [rm] }],
+    };
+    const out = resolveMountCallSources(shape, "langabc") as any;
+    assert.equal(out.constructor_actions[0].action, "call");
+    assert.equal(out.constructor_actions[0].source, "langabc://class/Legacy");
+    assert.equal(out.constructor_actions[0].target, '{"to":"langabc://t"}');
+    assert.deepEqual(out.properties[0].setter[0], link);
+    assert.deepEqual(out.properties[0].remover[0], rm);
+});
+
+test("mount.classes: a class whose only placeholder is in a legacy \"call\" command discovers the address", async () => {
+    class LegacyOnly {
+        static className = "LegacyOnly";
+        static generateSHACL() {
+            return {
+                name: "LegacyOnly",
+                shape: {
+                    toJSON: () => ({
+                        node_shape_uri: "l://LegacyOnlyShape",
+                        target_class: "l://LegacyOnly",
+                        constructor_actions: [
+                            { action: "call", source: "{language}://class/LegacyOnly", predicate: "create", target: "{language}://seed" },
+                        ],
+                        properties: [{ path: "l://n", setter: [{ action: "setSingleTarget", source: "this", predicate: "l://n", target: "value" }] }],
+                    }),
+                },
+            };
+        }
+    }
+    let asked = 0;
+    const lang = defineLanguage({
+        name: "m",
+        async init() {},
+        mount: {
+            classes: [LegacyOnly as any],
+            version: "1",
+            snapshot: emptySnapshot,
+            languageAddress() { asked++; return "legacyaddr"; },
+        },
+    });
+    const shapes = await lang.mountShapes!();
+    const ctor = (shapes.shapes[0].shape as any).constructor_actions[0];
+    assert.equal(asked, 1);
+    assert.equal(ctor.source, "legacyaddr://class/LegacyOnly");
+    assert.equal(ctor.target, "legacyaddr://seed");
+    assert.equal((shapes.shapes[0].shape as any).properties[0].setter[0].target, "value");
+});

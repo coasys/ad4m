@@ -190,9 +190,14 @@ export interface LanguageSpec {
     mount?: MountCapability | MountClassesSpec;
 }
 
-/** A link action the placeholder applies to. Other actions stay as written. */
+/** A link action the placeholder applies to. Other actions stay as written.
+ *  `"interact"` is canonical; `"call"` is the legacy spelling the executor
+ *  still accepts (serde alias), so classes generated before the rename keep
+ *  their `{language}` discovery and resolution. */
 function isInteractionCommand(action: unknown): action is { source?: unknown; target?: unknown } {
-    return !!action && typeof action === "object" && (action as { action?: unknown }).action === "interact";
+    if (!action || typeof action !== "object") return false;
+    const kind = (action as { action?: unknown }).action;
+    return kind === "interact" || kind === "call";
 }
 
 /**
@@ -200,6 +205,7 @@ function isInteractionCommand(action: unknown): action is { source?: unknown; ta
  * with the language's own address. A class is decorated before it knows
  * which language mounts it, so `source: "{language}://class/X"` defers the
  * address to `mountShapes()` time. An action whose `action` is not `"interact"`
+ * (or its legacy alias `"call"`)
  * is returned unchanged, including literal `{language}` text in `source` or
  * `target`. Returns a new shape; the `generateSHACL()` output (which callers
  * may memoize) is never mutated.
