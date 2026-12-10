@@ -23,7 +23,8 @@ socket: /api/v1/ws (the only event socket)
 
 | Events | Audience |
 |---|---|
-| `link-added`, `link-removed`, `link-updated`, `perspective-added`, `-removed`, `-updated`, `sync-state-change`, `auto-processor-neighbourhood-state` | the perspective's owners, or the main agent for an unowned perspective (`event_recipients`); one event for all of them, and no payload names an owner |
+| `link-added`, `link-removed`, `link-updated`, `sync-state-change`, `auto-processor-neighbourhood-state` | the perspective's owners, or the main agent for an unowned perspective (`event_recipients`); one event for all of them, and no payload names an owner |
+| `perspective-added`, `perspective-removed`, `perspective-updated` | those same recipients, and the operator (`Audience::DidsAndOperator`, `publish_list_event`). `perspective.all` lists every perspective to the operator |
 | `query-subscription-update` | the subscriber, if it is one of those, and only on the RPC connection that opened the live query, whatever its event interest |
 | `signal` | the recipient DID; a signal without a recipient goes once to each owner, each copy naming that owner as `recipient` ([Presence and signals](../../perspectives/neighbourhoods/presence-and-signals.md)) |
 | `agent-status-changed`, `agent-updated`, `transcription-text` | the one agent the event names |
@@ -35,12 +36,12 @@ socket: /api/v1/ws (the only event socket)
 | `ai-session-changed` | the session's owner |
 | `ai-endpoint-status` | the main agent |
 | `ai-local-progress`, `config-changed` | the operator |
-| `identity-fork` | the local agents that speak for the identity ([Person identity](../identity/person-identity/README.md)) |
+| `identity-fork` | the local agents bound to the identity, bots included ([Person identity](../identity/person-identity/README.md)) |
 | `link-ticket`, `inbox-message` ([Person identity](../identity/person-identity/README.md)) | the operator on this machine, and the custody service |
 | `model-status`, other exceptions | everyone |
 
 1. Only an authenticated session (operator, custody service or a grant) gets a stream. An anonymous socket gets none.
-2. `Session::may_receive`: a DID audience matches the DID that the session acts as (`acts_as_did`). The operator acts as the main agent, so it gets the main agent's events, not other agents'. The session must also hold the event's capability: the one that the RPC method for the same data checks (`Topic::capability`). A per-perspective event needs the query capability on its perspective, a signal neighbourhood READ on it. A custody session is the exception ([Custody channel](../identity/person-identity/client-flows/custody-channel.md)).
+2. `Session::may_receive`: a DID audience matches the DID that the session acts as (`acts_as_did`). The operator acts as the main agent, so a DID audience gives it the main agent's events, not other agents'. Perspective list events also go to every operator session. The session must also hold the event's capability: the one that the RPC method for the same data checks (`Topic::capability`). A per-perspective event needs the query capability on its perspective, a signal neighbourhood READ on it. A custody session is the exception ([Custody channel](../identity/person-identity/client-flows/custody-channel.md)).
 3. `events.watch` replaces the socket's interest; `events.unwatch` clears it. Some event types carry `perspectiveUuid` (`EventSpec.scoped`). For those, a list of UUIDs narrows the interest to those perspectives.
 4. A socket that falls more than 10 000 events behind loses them. It then gets `{ "type": "query-subscription-update", "lagged": true }`, and the client resyncs its live queries. Other lost events are only logged.
 5. `event_specs()` names every event and its payload type, keyed by `Topic`. A unit test writes them to the SDK's `Events.ts`.

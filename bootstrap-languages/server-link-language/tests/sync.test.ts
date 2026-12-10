@@ -906,12 +906,14 @@ describe("sync: the pull", () => {
         assert.deepEqual(await executorView(), roomView(server));
     });
 
-    it("performSync never throws: it logs and reports LinkLanguageInstalledButNotSynced on failure", async () => {
+    // The executor's sync loop records a rejected sync() as `sync.lastError` and the
+    // perspective as not synced; a sync() that resolved after a failed pull read as a success.
+    it("performSync rejects with the error of a failed pull", async () => {
         const { transport } = setup();
         transport.route(() => true, () => jsonResponse({ error: "server error" }, 500));
 
-        assert.deepEqual(await syncModule.performSync(), nothing);
-        assert.ok(syncStates.includes("LinkLanguageInstalledButNotSynced"));
+        await assert.rejects(syncModule.performSync(), /server error/);
+        assert.ok(!syncStates.includes("Synced"));
     });
 
     for (const what of ["fails", "succeeds"] as const) {
@@ -921,7 +923,7 @@ describe("sync: the pull", () => {
             const { transport, server } = setup({ onPostSync: async () => granted() });
             if (what === "fails") transport.route(() => true, () => jsonResponse({ error: "down" }, 500));
 
-            await syncModule.performSync();
+            await syncModule.performSync().catch(() => undefined);
             await grants; // the test fails on its timeout when onPostSync never runs
 
             if (what === "fails") {
@@ -1042,5 +1044,80 @@ describe("sync: what the room holds", () => {
 
         await syncModule.catchUp();
         assert.deepEqual(await syncModule.missing([link]), [link]);
+    });
+});
+
+describe("sync: syncStatus (perspectiveSyncStatus)", () => {
+    it("before any pull it names the cursor 0 and no held entry, and leaves out the head and the pull time", () => {
+        setup();
+        assert.deepEqual(syncModule.syncStatus(), { cursor: 0, heldEntries: 0 });
+    });
+
+    it("after a pull it names the cursor, the room's head and when the pull ended", async () => {
+        const { server } = setup();
+        for (const link of manyLinks(3)) await server.commit({ additions: [link] }, TEST_KEY);
+        const before = Date.now();
+
+        await syncModule.catchUp();
+
+        const status = syncModule.syncStatus();
+        assert.equal(status.cursor, 3);
+        assert.equal(status.roomHead, 3);
+        assert.equal(status.heldEntries, 0);
+        assert.ok(status.lastPullAt >= before && status.lastPullAt <= Date.now(), `${status.lastPullAt}`);
+    });
+
+    it("a push moves the head, and an entry no key opens counts as held", async () => {
+        const { server } = setup();
+        keyRing = null;
+        cursorAt(server, 0);
+        await syncModule.receivePush(await server.commit({ additions: [makeLink()] }, TEST_KEY));
+
+        assert.deepEqual(syncModule.syncStatus(), { cursor: 1, roomHead: 1, heldEntries: 1 });
+    });
+
+    it("a /sync answer older than a push does not lower the head the push named", async () => {
+        const { server, transport } = setup();
+        await server.commit({ additions: [makeLink()] }, TEST_KEY);
+        await syncModule.catchUp();
+        const pushed = await server.commit({ additions: [makeLink({ source: "pushed" })] }, TEST_KEY);
+        // The push lands while `/sync?since=1` is out; its answer names the head before it.
+        transport.route(
+            (url, method) => method === "GET" && new URL(url).pathname.endsWith("/sync"),
+            async () => {
+                await syncModule.receivePush(pushed);
+                return jsonResponse({ entries: [], sequence: 1, next: null });
+            },
+        );
+
+        await syncModule.catchUp();
+
+        assert.deepEqual(syncModule.syncStatus().roomHead, 2);
+    });
+
+    it("a server that lost entries lowers the head", async () => {
+        const { server } = setup();
+        for (const link of manyLinks(2)) await server.commit({ additions: [link] }, TEST_KEY);
+        await syncModule.catchUp();
+        assert.equal(syncModule.syncStatus().roomHead, 2);
+        server.log = [];
+        server.live.clear();
+
+        await syncModule.catchUp();
+
+        assert.deepEqual(syncModule.syncStatus(), { cursor: 0, roomHead: 0, heldEntries: 0, lastPullAt: syncModule.syncStatus().lastPullAt });
+    });
+
+    it("a failed pull leaves the last good pull's time", async () => {
+        const { server, transport } = setup();
+        await syncModule.catchUp();
+        const good = syncModule.syncStatus().lastPullAt;
+        assert.equal(typeof good, "number");
+        await server.commit({ additions: [makeLink()] }, TEST_KEY);
+        transport.route((url) => new URL(url).pathname.endsWith("/sync"), () => jsonResponse({ error: "down" }, 500));
+
+        await assert.rejects(() => syncModule.catchUp());
+
+        assert.equal(syncModule.syncStatus().lastPullAt, good);
     });
 });

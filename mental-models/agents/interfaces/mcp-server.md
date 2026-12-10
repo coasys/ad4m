@@ -19,14 +19,15 @@ Authentication (per MCP session, `McpContext.caller`, a `Caller`):
 
 Listeners: the server runs in its own thread when `enable_mcp` is set, on `mcp_port` (default 3001). It adds HTTPS on `mcp_port + 1` when TLS is configured.
 
-Binding (`resolve_host`, `resolve_plain_host`, `start_tls_listener`), with no `MCP_HOST`:
+Binding (`host_following_localhost`, `resolve_host`, `resolve_plain_host`, `start_tls_listener`), with no `MCP_HOST`. `localhost` is on by default ([Executor config](../executor/config.md)).
 
-| Admin credential | TLS | Plain listener | HTTPS listener (`mcp_port + 1`) |
-|---|---|---|---|
-| none | any | `127.0.0.1` | not started |
-| set | not configured | `0.0.0.0` | not started |
-| set | configured, HTTPS bound | `127.0.0.1` | `0.0.0.0` |
-| set | configured, HTTPS not bound (port clash with the RPC HTTPS port, no port above, bind error) | `0.0.0.0` | not started |
+| Admin credential | TLS | `localhost` | Plain listener | HTTPS listener (`mcp_port + 1`) |
+|---|---|---|---|---|
+| none | any | any | `127.0.0.1` | not started |
+| set | not configured | on | `127.0.0.1` | not started |
+| set | not configured | off | `0.0.0.0` | not started |
+| set | configured, HTTPS bound | any | `127.0.0.1` | `0.0.0.0` |
+| set | configured, HTTPS not bound (port clash with the RPC HTTPS port, no port above, bind error) | any | `0.0.0.0` | not started |
 
 An explicit `MCP_HOST` environment variable sets the plain listener's address in every row; without a credential and off loopback it only logs a warning. The HTTPS listener always binds `0.0.0.0` (`resolve_host`, `start_tls_listener` in [server.rs](../../../rust-executor/src/mcp/server.rs)).
 
@@ -42,7 +43,7 @@ An **agent session** (`perspective.runAgent`, `PerspectiveProxy.runAgent`) runs 
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/mcp/server.rs](../../../rust-executor/src/mcp/server.rs): `McpContext`, `McpServerConfig`, `start_mcp_server`, `resolve_host`, `resolve_plain_host`, the TLS listener.
+- [rust-executor/src/mcp/server.rs](../../../rust-executor/src/mcp/server.rs): `McpContext`, `McpServerConfig`, `start_mcp_server`, `host_following_localhost`, `resolve_host`, `resolve_plain_host`, the TLS listener.
 - [rust-executor/src/mcp/caller.rs](../../../rust-executor/src/mcp/caller.rs): `Caller` (`resolve`, `sign_in`).
 - [rust-executor/src/mcp/tools/mod.rs](../../../rust-executor/src/mcp/tools/mod.rs): `Ad4mMcpHandler`, `AUTH_TOOLS`, `admit_tool_call`, `listed_tools`, `session`, `get_agent_context`, `call_method`, `admit_method`.
 - [rust-executor/src/mcp/tools/auth.rs](../../../rust-executor/src/mcp/tools/auth.rs): login and capability tools, `auth_status`.

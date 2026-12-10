@@ -1,6 +1,6 @@
 # Billing and hosting
 
-**Billing** charges **compute credits** to managed agents for link writes and AI calls. Credits sit on the agent's `users` row, found by DID, and every charge goes into `compute_log`. **Hosting** is the executor's offer to managed agents: **host rates** per operation, a hot wallet, and credit top-ups paid through the **Unyt** DNA on the [Holochain service](holochain.md). **Free hosting** is on by default, and then nothing is billed. The Unyt DNA joins **HoloFuel MainNet** by default.
+**Billing** charges **compute credits** to managed agents for link writes and AI calls. Credits sit on the agent's `users` row, found by DID. `bill_compute` writes each charge into `compute_log`. `reserve_credits` deducts and writes no row. **Hosting** is the executor's offer to managed agents: **host rates** per operation, a hot wallet, and credit top-ups paid through the **Unyt** DNA on the [Holochain service](holochain.md). **Free hosting** is on by default, and then nothing is billed. The Unyt DNA joins **HoloFuel MainNet** by default.
 
 **Why:** A hosted executor serves many managed agents on the operator's hardware and AI keys. Billing makes that cost visible and bounded per agent. Free hosting as the default means a personal executor never bills. Payments use a Holochain currency DNA, so they need no payment provider.
 
@@ -8,17 +8,17 @@
 
 <details><summary>How it works</summary>
 
-Charging a link write:
+Charging a link write has two deductions. Both run only for a managed agent. Free hosting, or free access on that agent, skips both.
 
-1. Before the write, `check_compute_credits(did)` allows it when free hosting is on, the agent has free access, or credits > 0.
-2. After the write, `bill_compute(did, amount, operation, summary)` deducts and logs (`deduct_credits_and_log`).
-3. Only managed agents are billed. `add_link` and the other write paths call billing only when `AgentContext::managed_did()` is set. The RPC checks (`check_credits`, `reserve_credits`) allow a caller without a managed agent before they read the free-hosting flag. A flag that cannot be read refuses the call.
+1. `bill_compute` deducts the host rate and writes a `compute_log` row (`deduct_credits_and_log`). `add_link` and `update_link` do this for one link. `add_links` does it when the write is not in a batch. `link_mutations` does it for additions only. `check_compute_credits` runs before the write and allows it when free hosting is on, the agent has free access, or credits > 0.
+2. `reserve_credits` deducts `DEFAULT_LINK_WRITE` (0.25) through `deduct_agent_credits_if_available` and writes no `compute_log` row. These methods call it after the write: `perspective.addLink` (one), `perspective.addLinks` (each addition; the handler calls `link_mutations`), `perspective.linkMutations` (each addition and each removal), `perspective.addLinkExpression` (one; it does not call `bill_compute`), `perspective.mutate` (each completed op), `perspective.runInterpretation` and `perspective.runInterpretationWithHarness` (each base). `perspective.updateLink` does not call `reserve_credits`.
 
-Only local link writes (`add_link`, `add_links`, `link_mutations`, `update_link`), the AI handlers and the OpenAI-compatible routes bill. Links that arrive from link languages, Holochain gossip, SFU media and language `httpFetch` are not billed.
+The RPC checks (`check_credits`, `reserve_credits`) allow a caller without a managed agent before they read the free-hosting flag. A flag that cannot be read refuses the call. AI handlers and the OpenAI-compatible routes also bill, through `bill_compute`. Links that arrive from link languages, Holochain gossip, SFU media and language `httpFetch` are not billed.
 
 | Operation | Amount |
 |---|---|
-| link write | `host_rates["link write"]`, default 0.25 |
+| link write (`bill_compute`) | `host_rates["link write"]`, default 0.25, one `compute_log` row |
+| link write (`reserve_credits`) | `DEFAULT_LINK_WRITE`, 0.25, no `compute_log` row |
 | AI call (`bill_ai_operation`) | units × `host_rates[model name]`; 0 if the model has no price |
 
 Top-up:
@@ -32,7 +32,7 @@ Top-up:
 Network and settlement:
 
 - **MainNet is the default.** With nothing stored, the alliance DNA v1.0.1 joins MainNet (`JoiningConfig::mainnet()`). The seed, progenitor and joining-server signer are the values `GET https://1-0-0-joining.unyt.co/v1/info` publishes. That document has no network URLs. Bootstrap, relay and auth URLs are the pinned fallback unless the operator sets `AD4M_UNYT_MAINNET_BOOTSTRAP_URL`, `AD4M_UNYT_MAINNET_RELAY_URL` or `AD4M_UNYT_MAINNET_AUTH_URL`. The DNA file is pinned to a sha256 in `build.rs`.
-- **Joining goes through the hosting index; the executor checks what the index relays.** The hosting index (coasys/adam-executor-index, `hosting.ad4m.dev`) holds the Unyt partner API key. A host signs up there with email (`ad4m unyt host-signup`, `verify-email`). The index asks the joining service for a proof for the executor's Unyt agent key (`runtime.unytAgentKey`) and returns the provision. The executor never calls the joining service. `runtime.unytJoin` (`unyt_join.rs`) accepts the provision only when:
+- **Joining goes through the hosting index; the executor checks what the index relays.** The hosting index (coasys/adam-executor-index, `hosting.ad4m.dev`) holds the Unyt partner API key. A host signs up there with email (`ad4m unyt host-signup`, `verify-email`). The index asks the joining service for a proof for the executor's Unyt agent key (`runtime.unytAgentKey`) and returns the provision. The first `runtime.unytAgentKey` creates the key once: creation runs under one lock that re-reads the stored key, so concurrent first calls all get the one persisted key. The executor never calls the joining service. `runtime.unytJoin` (`unyt_join.rs`) accepts the provision only when:
   - the signer is pinned (MainNet's, or an operator-set `AD4M_UNYT_TRUSTED_SIGNERS`) and is the same key the DNA properties name;
   - the ed25519 signature over the proof data verifies;
   - the proof is for our agent key;
@@ -58,7 +58,7 @@ Backup and restore:
 - `export_all_to_json` writes the users (with `remaining_credits`) and every `unyt_settlements` row.
 - **An import restores balances, the settlement ledger and the tracked payment requests as one snapshot.** When the import data has `users`, `unyt_settlements` or `payment_requests`, `import_from_json` opens one transaction, writes the snapshot's users (`INSERT OR REPLACE`), deletes every existing `unyt_settlements` and `payment_requests` row and inserts the snapshot's rows, then commits. The billing block runs before any other section of the import, so any failure in it fails the import with nothing written: a snapshot without an explicit `unyt_settlements` array (a missing section is not an empty ledger, and neither is `null`), a user row that cannot be parsed or stored (no username, no did, not an object, a `remaining_credits` that is neither a number nor null), a settlement row whose status is not one of `pending` / `settled` / `ignored` or is no string at all, or without `tx_json` / `network_id`, or a bad request row. Sections imported after the billing block log their own row errors and do not roll the billing restore back.
 - Why: a mixed state pays wrongly. A local `settled` row, or a local `completed` request, over an older imported balance blocks a credit the balance does not contain (a completed request makes the poll close its settlement without a credit); a local `pending` row under an imported balance that already contains the payment credits it twice. After a restore, a payment the snapshot has as pending is settled by the poll or a redelivery, once, and its request ends completed; one the snapshot has as settled is never credited again.
-- Limit: the restore is for a full billing snapshot. An export from before the settlement table existed carries balances and no ledger, so it is refused rather than restored without its dedup rows. Users that are not in the snapshot keep their balances, but lose their settlement rows and tracked requests; a payment of theirs that is redelivered after the restore would be credited again. A request whose agent cannot be resolved (a legacy row naming a user email not in the snapshot) is dropped.
+- Limit: the restore is for a full billing snapshot. An export from before the settlement table existed carries balances and no ledger, so it is refused rather than restored without its dedup rows. Every target user must be in the snapshot's `users`: any user of the target that the snapshot omits refuses the import before any write, whatever their balance, and the error names them. Settlement rows (ad-hoc ones included) do not name their user, so the executor cannot tell which users a replaced ledger would strip of a pending settlement or spent dedup history; an omitted user is therefore never safe. A snapshot without `users` or with an empty list is refused whenever the target has users. The executor's main agent is not a `users` row and never blocks a restore. A request whose agent cannot be resolved (a legacy row naming a user email not in the snapshot) is dropped.
 
 Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled` (the operator, or a grant on the main agent that holds `*`), `hosting.wallet` (refuses user sessions). A user sets its own hot-wallet address with `hosting.setHotWallet` and reads its own hosting info with `hosting.info`.
 
