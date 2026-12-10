@@ -27,7 +27,7 @@ use serde_json::{json, Value as JsonValue};
 use tokio::sync::Notify;
 use wasm_bindgen::JsValue;
 
-use super::{call, call_language_loader, language, language_hash, set_language_name};
+use super::{call_concurrent, call_language_loader, language, language_hash, set_language_name};
 use crate::api::events_ws::BootProgressEvent;
 use crate::events::{Audience, Event, Topic};
 use crate::languages::error::LanguageError;
@@ -354,6 +354,73 @@ pub fn install_running(address: &str) -> bool {
     install_record(address)
         .map(|record| matches!(&*record.state.lock().unwrap(), InstallState::Running { .. }))
         .unwrap_or(false)
+}
+
+/// Every language the boot plan or an install record knows, for Connect's
+/// "ADAM status" panel: `[{address, name, state, error}]`, the plan's order
+/// first. `state` is `pending` (the plan names it; nothing started),
+/// `loading` (the install record runs), `ready` or `failed` (with `error`);
+/// a registered address with no record is `ready` — a local load or a test
+/// fixture that never went through install-by-address. `name` is the
+/// verified meta's or the registered bundle's.
+pub fn languages_status() -> JsonValue {
+    let mut languages = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |address: &str| {
+        if !seen.insert(address.to_string()) {
+            return;
+        }
+        let record = install_record(address);
+        let (state, error) = record
+            .as_ref()
+            .map(|record| match &*record.state.lock().unwrap() {
+                InstallState::Running { .. } => ("loading", None),
+                InstallState::Loaded => ("ready", None),
+                InstallState::Failed(error) => ("failed", Some(error.clone())),
+            })
+            .unwrap_or_else(|| {
+                if super::is_registered(address) {
+                    ("ready", None)
+                } else {
+                    ("pending", None)
+                }
+            });
+        let name = record
+            .and_then(|record| record.meta.lock().unwrap().clone())
+            .map(|meta| meta.name)
+            .filter(|name| !name.is_empty())
+            .or_else(|| super::language_name(address));
+        languages.push(json!({
+            "address": address,
+            "name": name,
+            "state": state,
+            "error": error,
+        }));
+    };
+    let planned = BOOT_PLAN.with(|plan| {
+        let mut ordered: Vec<(String, u32)> = plan
+            .borrow()
+            .iter()
+            .map(|(address, (index, _))| (address.clone(), *index))
+            .collect();
+        ordered.sort_by_key(|(_, index)| *index);
+        ordered
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect::<Vec<_>>()
+    });
+    for address in planned {
+        push(&address);
+    }
+    INSTALLS.with(|installs| {
+        for address in installs.borrow().keys() {
+            push(address);
+        }
+    });
+    for address in super::registered_addresses() {
+        push(&address);
+    }
+    json!(languages)
 }
 
 // ── Entry points ──
@@ -853,7 +920,7 @@ fn meta_data(expression: &Expression<JsonValue>) -> JsonValue {
 /// `languageGetSource` on the store: the bundle's text. An absent or empty
 /// answer is refused the way native's fetch refuses the nullish strings.
 async fn fetch_source(language_language: &str, address: &str) -> Result<String, String> {
-    let result = call(language_language, LANGUAGE_GET_SOURCE, vec![json!(address)])
+    let result = call_concurrent(language_language, LANGUAGE_GET_SOURCE, vec![json!(address)])
         .await
         .map_err(|e| format!("Failed to get language source: {e}"))?;
     let source = match result {

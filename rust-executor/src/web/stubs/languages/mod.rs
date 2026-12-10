@@ -10,7 +10,9 @@
 //! in `crate::language_host::install` — `language_by_ref`, `install_language`
 //! and `load_core_system_languages` delegate to it, and `get_agent_language`
 //! answers the seed's `agentLanguage` pin. Still absent: the icon
-//! eval (`get_language_icons` answers `None`s) and the settings writes.
+//! eval (`get_language_icons` answers `None`s), the settings writes and
+//! expression interactions (`expression_interact*` answer not-available — the
+//! host's export table has no interaction dispatch).
 //! `literal` is a URL codec shared with native: `expression_create` signs and encodes,
 //! `get_expression` decodes and re-verifies the proof, as native does on every read.
 
@@ -225,11 +227,41 @@ impl LanguageController {
         crate::language_host::language::expression_get(lang_address, expression_address).await
     }
 
+    /// `expression_interactions` on native. The web host's export table has no
+    /// `interactions`/`expressionInteract` dispatch, so a language loaded here
+    /// cannot answer them: an error, not an empty list — an empty list would
+    /// tell a caller the language holds no interaction where native would
+    /// have asked it.
+    pub async fn expression_interactions(
+        &self,
+        url: &str,
+    ) -> Result<Vec<crate::types::InteractionMeta>, LanguageError> {
+        Err(LanguageError::RuntimeError {
+            address: url.to_string(),
+            message: crate::web::stubs::NotAvailable("expression interactions").to_string(),
+        })
+    }
+
+    /// `expression_interact` on native: unsupported for the same reason as
+    /// `expression_interactions`.
+    pub async fn expression_interact(
+        &self,
+        url: &str,
+        _call: &crate::types::InteractionCall,
+        _agent: &AgentContext,
+    ) -> Result<Option<String>, LanguageError> {
+        Err(LanguageError::RuntimeError {
+            address: url.to_string(),
+            message: crate::web::stubs::NotAvailable("expression interactions").to_string(),
+        })
+    }
+
     /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native
     /// `verify_expression_proof` does on every read. Whatever the URL carried in those fields is
-    /// overwritten. The check is `identity::check_signed_own`, the stubs' one real-work path:
-    /// a good signature counts for an author that is one of this executor's agents; any other
-    /// signer is `cantCheck` (no key log here), so not valid. A value that is not a signed
+    /// overwritten. The check is `agent::signatures::verify`, as native: `identity::check_signed`,
+    /// no own-write exception (the envelope came from the caller, not from this call). Here no
+    /// key log exists, so a good signature from any author, a local key included, is
+    /// `cantCheck`, so not valid. A value that is not a signed
     /// envelope, or a malformed one, reads invalid.
     fn verify_literal_proof(expression: &mut JsonValue) {
         let valid =
@@ -238,10 +270,10 @@ impl LanguageController {
                 Ok(mut expr) => {
                     // Native signs over alphabetically sorted keys.
                     expr.data = sort_json_value(&expr.data);
-                    hex::decode(&expr.proof.signature).is_ok()
-                        && crate::identity::check_signed_own(&expr, None, None)
-                            .verdict
-                            .counts()
+                    // The call native makes: the non-own judgement, the same for any author. A
+                    // supplied envelope was not signed by this call, so a local key earns no
+                    // own-write exception; with no key log here a good signature is `cantCheck`.
+                    crate::agent::signatures::verify(&expr).unwrap_or(false)
                 }
                 Err(_) => false,
             };

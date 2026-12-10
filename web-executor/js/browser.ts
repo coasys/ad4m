@@ -8,6 +8,7 @@
 // import.meta.url)` is the pattern Vite, webpack and esbuild follow).
 
 import { WorkerHost } from './WorkerSocket.ts'
+import type { BootProgress } from './protocol.ts'
 import { requestPersistentStorage } from './file-store.ts'
 import { startTab, type Tab } from './multitab.ts'
 import { plannedStop } from './stop.ts'
@@ -38,10 +39,16 @@ export interface WebExecutorOptions {
    */
   assets?: Record<string, string>
   /**
+   * Called for every `{op:'progress'}` the Worker posts, from the first ('wasm'): wired
+   * before `boot` so the early phases reach it — assigning `host.onProgress` after
+   * `startWebExecutor` resolves would miss everything up to 'ready'.
+   */
+  onProgress?: (update: BootProgress) => void
+  /**
    * Gets the Worker's host right after it is created, before the boot finishes: boot progress
    * and the early ops reach the caller from there. `startTabExecutor` uses it.
    */
-  onHost?: (host: WorkerHost) => void
+  onHost?: (host: WorkerHost, abort: () => void) => void
 }
 
 export interface StorageStatus {
@@ -83,19 +90,34 @@ export interface WebExecutor {
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
   const url = options.workerUrl ?? new URL('./browser-worker.ts', import.meta.url)
   const { name, persist } = resolveExecutorName(options)
+  const workerAt = performance.now()
   const worker = new Worker(url, { type: 'module', name: JSON.stringify({ name, persist, assets: options.assets }) })
   const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
-  options.onHost?.(host)
   worker.addEventListener('message', (event) => host.receive(event.data))
   // A script that does not load (404, CSP, cross-origin) fires `error` with no message.
   worker.addEventListener('error', (event) =>
     host.died(`web executor Worker failed: ${event.message || `could not load ${String(url)}`}`))
   worker.addEventListener('messageerror', () => host.died('web executor Worker sent a message that could not be read'))
+  // The Worker's first progress post ends the worker-start measurement: script fetched and
+  // evaluated (its own phases — 'wasm' on — follow). This watches once, hands the post on,
+  // and leaves `onProgress` to the caller's.
+  let started = false
+  host.onProgress = (update) => {
+    if (!started) {
+      started = true
+      console.log(`[ad4m boot] phase worker-start took ${Math.round(performance.now() - workerAt)} ms`)
+    }
+    try { options.onProgress?.(update) } catch {}
+  }
+  // After the timing hook: `onHost` (startTabExecutor's attach) chains onto it.
+  options.onHost?.(host, () => { worker.terminate(); host.died('the web executor boot was aborted: this tab lost the leader lock') })
   host.boot(options.config ?? {}, options.logLevel)
   try {
     await host.ready
+    console.log('[ad4m boot] worker started')
   } catch (error) {
+    console.error(`[ad4m boot] worker failed: ${error instanceof Error ? error.message : String(error)}`)
     // The caller gets no handle to a Worker that did not boot: stop it here.
     worker.terminate()
     throw error
@@ -113,7 +135,16 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
 }
 
 /** `name` also names the Web Lock and BroadcastChannel: one leader per name. */
-export type TabExecutorOptions = WebExecutorOptions
+export interface TabExecutorOptions extends WebExecutorOptions {
+  /** How often a follower pings the lock holder (default 2000 ms; `multitab.ts`). */
+  pingMs?: number
+  /** Leader silence past this flags `tab.leader.unresponsive` (default 3000 ms). */
+  silentMs?: number
+  /** Leader silence past this takes the lock over (default 6000 ms). */
+  takeoverMs?: number
+  /** `false`: take over only on `tab.takeover()` (the status panel's button), never on silence. */
+  autoTakeover?: boolean
+}
 
 /**
  * The web executor shared by every tab of this origin (phase A4): the tab that holds the Web
@@ -132,11 +163,18 @@ export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
   const tab = startTab({
     lockName: names.lock,
     channelName: names.channel,
+    pingMs: options.pingMs,
+    silentMs: options.silentMs,
+    takeoverMs: options.takeoverMs,
+    autoTakeover: options.autoTakeover,
     startLeader: async (attach) => {
-      const executor = await startWebExecutor({ ...options, name, onHost: attach })
+      const executor = await startWebExecutor({ ...options, name, onProgress: undefined, onHost: attach })
       return { host: executor.host, stop: () => executor.terminate() }
     },
   })
+  // The caller's hook as the tab's listener: every update reaches it, the Worker's early
+  // posts (through `startLeader`'s attach hook) and the leader's later ones alike.
+  tab.onProgress = options.onProgress ?? null
   // A tab that goes away stops its Worker (flush, closed ack), then lets go of the lock;
   // `pagehide` also tells the followers (a crash does not: they learn it from the next
   // leader's announcement). At `pagehide` this is best effort: the browser may end the page

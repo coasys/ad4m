@@ -127,3 +127,53 @@ Calls that need no language answer while installs run; calls that need a
 specific language wait on that language's install future alone (30 s timeout,
 clear error). The worker stays responsive — verify/hash and module eval yield
 between steps.
+
+## After (`data/web-asset-cache`): the executor files cached, every step timed
+
+Measured by the e2e case `connect: a warm reload boots from the asset cache`
+(Playwright, `/usr/bin/chromium`, the package source through a routed tarball
+fetch). `t` is ms from page start; `[ad4m boot]` lines are the page's and the
+Worker's own timings. Localhost numbers — a real ~1 s tarball download makes
+the warm/cold gap that much wider.
+
+### Cold boot (fresh Cache Storage)
+
+| t (ms) | event |
+|---:|---|
+| 86 | progress `download` — cache miss (13 ms), tarball fetch starts |
+| 142 | progress `verify` — fetched (33 ms), untarred (22 ms), digests (17 ms) |
+| 159 | progress `worker` — digests checked, Worker spawning |
+| 177 | `wasm` — wasm-compile 23 ms, instantiate 1 ms |
+| 206 | `boot` — files 1 ms, storage 5 ms, core.boot 107 ms |
+| 313 | **`ready`** — RPC answers; `[ad4m boot] cache-write 31 ms` floated meanwhile |
+
+### Warm reload (digest-keyed Cache Storage hit)
+
+| t (ms) | event |
+|---:|---|
+| 35 | progress `download` **status `cached`** — cache hit, 5 files, 11 ms; **zero fetches** |
+| 38 | progress `worker` |
+| 48 | `wasm` — wasm-compile 22 ms, instantiate 1 ms |
+| 77 | `boot` — files 2 ms, storage 5 ms, core.boot 26 ms |
+| 103 | **`ready`** — 3.0x faster than cold here; the skipped ~1 s download is the real win |
+
+One tarball fetch across both boots; the warm Worker runs from a blob: URL of
+the cached bytes. No compiled-module cache: Chromium refuses `WebAssembly.Module`
+in IndexedDB (`DataCloneError`), and `WebAssembly.compile` is lazy anyway
+(~20–30 ms here — background tier-up continues past it).
+
+### Wasm size (`web_executor_bg.wasm`)
+
+| stage | before (default release) | after (LTO + codegen-units=1) |
+|---|---:|---:|
+| cargo release | 20,310,614 (19.4 MiB) | 16,994,507 (16.2 MiB) |
+| wasm-bindgen | 18,427,974 (17.6 MiB) | 15,347,003 (14.6 MiB) |
+| wasm-opt -Oz | 14,919,070 (14.2 MiB) | **13,087,588 (12.5 MiB), −12.3%** |
+| gzip -9 | 5,906,612 (5.6 MiB) | 5,401,041 (5.2 MiB), −8.6% |
+
+The workspace has no `[profile.release]`: rustc defaults (opt-level 3, no LTO,
+no strip; panic=abort is the wasm32 default regardless). The LTO and
+codegen-unit overrides ride `CARGO_PROFILE_RELEASE_*` env vars inside
+`scripts/web-executor/build.sh`, so native builds keep their defaults.
+`opt-level=z` was not taken: an unmeasured runtime-perf risk for at most a
+small further shrink on top of LTO.
