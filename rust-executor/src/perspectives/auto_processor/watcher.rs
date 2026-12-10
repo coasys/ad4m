@@ -741,17 +741,31 @@ impl TickOutcome {
 /// claim its batch and then fail. Tests answer through [`test_hooks`]
 /// (available unless a test says otherwise): the stand-in interpretation
 /// needs no model.
+///
+/// On the web executor no model ever runs a pass: the interpretation engine
+/// is stubbed there ([`crate::web::stubs`]), whatever LLM is configured.
+/// `false` here backs the loop off before a claim and its abandoned-pass
+/// error, so a configured model does not produce that error per pass; the
+/// warning the error carries is said once, not per auto-processor.
 pub async fn model_available() -> bool {
     #[cfg(test)]
     {
         test_hooks::model_available()
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
     {
         match crate::ai_service::AIService::global_instance().await {
             Ok(ai) => ai.default_llm_ready().await,
             Err(_) => false,
         }
+    }
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!("AI interpretation is not available in the web executor");
+        });
+        false
     }
 }
 
