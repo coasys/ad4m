@@ -211,6 +211,14 @@ pub fn restore(
 ) -> Result<RestoreStats, anyhow::Error> {
     let read_at = crate::rt::time::Instant::now();
     let rows = crate::db_backend::db_backend().get_link_rows(perspective_uuid)?;
+    // Removed links' receipts first: a proof received again after its link was deleted is
+    // judged against its first receipt, not the restart's clock.
+    let receipts: Vec<(String, String, u64)> = crate::db_backend::db_backend()
+        .get_link_receipts(perspective_uuid)?
+        .into_iter()
+        .map(|r| (r.key, r.signature, r.received_at))
+        .collect();
+    store.restore_receipts(&receipts)?;
     let read_ms = read_at.elapsed().as_millis() as u64;
 
     crate::agent::signatures::verify_meter::take();
