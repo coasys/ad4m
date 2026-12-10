@@ -105,8 +105,9 @@ not_logged "no token makes no request" '.'
 check "no workflow id: says so" 'CIRCLE_WORKFLOW_ID is not set' CIRCLE_WORKFLOW_ID=
 
 # --- a PR branch: cancels the other queued and running jobs, every page.
+PASSING=("GET /project/$SLUG/11 v1-running.json" "GET /project/$SLUG/14 v1-running.json" "GET /project/$SLUG/15 v1-running.json")
 routes "GET /workflow/$WF workflow.json" "GET /workflow/$WF/job jobs-1.json" \
-  "GET /workflow/$WF/job?page-token=p2 jobs-2.json" "POST /cancel ok.json"
+  "GET /workflow/$WF/job?page-token=p2 jobs-2.json" "${PASSING[@]}" "POST /cancel ok.json"
 check "a failure on a PR branch cancels the others" '^3 other job\(s\) cancelled$' FAIL_FAST_NIGHTLY=false
 logged "reads the workflow with the token" "^GET $API/workflow/$WF$"
 logged "sends the token" '^  header: Circle-Token: cctok$'
@@ -123,7 +124,8 @@ has "names what it cancelled" '^cancelled integration-tests-js \(job 11\)$'
 # Job 10 runs fail_fast while job 11 has failed too, and the other way round.
 routes "GET /workflow/$WF workflow.json" "GET /workflow/$WF/job jobs-1.json" \
   "GET /workflow/$WF/job?page-token=p2 jobs-2.json" "GET /project/$SLUG/11 v1-failing.json" \
-  "GET /project/$SLUG/10 v1-failing.json" "GET /project/$SLUG/14 v1-running.json" "POST /cancel ok.json"
+  "GET /project/$SLUG/10 v1-failing.json" "GET /project/$SLUG/14 v1-running.json" \
+  "GET /project/$SLUG/15 v1-running.json" "POST /cancel ok.json"
 check "job 10: a failing job 11 is kept" '^2 other job\(s\) cancelled$'
 has "names the kept job" '^kept integration-tests-js \(job 11\): it failed too$'
 logged "reads job 11's steps" "^GET $API_V1/project/$SLUG/11$"
@@ -136,11 +138,28 @@ check "job 11: a failing job 10 is kept" '^1 other job\(s\) cancelled$' CIRCLE_B
 not_logged "does not cancel job 10" '/job/10/cancel'
 not_logged "does not cancel itself (job 11)" '/job/11/cancel'
 
+# --- steps that cannot be read may hide a failure: the job is kept, in both orders.
+echo '{"message":"Build not found"}' > "$FIX/v1-not-found.json"
+echo '{"steps":[]}' > "$FIX/v1-no-steps.json"
+echo 'not json' > "$FIX/v1-bad.json"
+for answer in none v1-not-found.json v1-no-steps.json v1-bad.json; do
+  for pair in "10 11" "11 10"; do
+    set -- $pair
+    other=()
+    [ "$answer" = none ] || other=("GET /project/$SLUG/$2 $answer")
+    routes "GET /workflow/$WF workflow.json" "GET /workflow/$WF/job jobs-both.json" \
+      ${other[@]+"${other[@]}"} "GET /project/$SLUG/14 v1-running.json" "POST /cancel ok.json"
+    check "job $1: job $2 with unread steps ($answer) is kept" '^1 other job\(s\) cancelled$' CIRCLE_BUILD_NUM=$1
+    has "says why job $2 is kept ($answer)" "^kept .* \\(job $2\\): its steps could not be read$"
+    not_logged "does not cancel job $2 ($answer)" "/job/$2/cancel"
+  done
+done
+
 # --- API failures: never fail the step.
 routes
 check "an unreadable workflow cancels nothing" "^cannot read workflow $WF: "
 not_logged "no cancel without the workflow" 'POST'
-routes "GET /workflow/$WF workflow.json" "GET /workflow/$WF/job jobs-1.json"
+routes "GET /workflow/$WF workflow.json" "GET /workflow/$WF/job jobs-1.json" "GET /project/$SLUG/11 v1-running.json"
 check "a cancel that fails is reported, the rest go on" '^0 other job\(s\) cancelled$'
 has "reports the failed cancel" '^could not cancel integration-tests-js \(job 11\)$'
 has "reports the failed page" "^cannot list the jobs of workflow $WF$"

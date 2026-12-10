@@ -63,7 +63,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   cancelled job never start. The failed job is not cancelled, so its check stays
   "failed" and names the cause; the others show "canceled". A job that already has a
   failed step (from the v1.1 job API) is not cancelled either, so two jobs that fail
-  at the same moment both keep their "failed" check. dev, staging, main, tags
+  at the same moment both keep their "failed" check. Nor is a job whose steps cannot
+  be read (an HTTP error, bad JSON, no steps): it may have failed. dev, staging, main, tags
   and the nightly run every job to its end (dev red issues, publishes, nightly
   numbers). The token is the project environment variable `CIRCLECI_API_TOKEN` (a
   CircleCI API token that can cancel jobs in the project), not a context, for the
