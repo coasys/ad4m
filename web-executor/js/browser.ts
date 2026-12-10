@@ -69,9 +69,12 @@ export interface WebExecutor {
 }
 
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
-  const url = options.workerUrl ?? new URL('./browser-worker.ts', import.meta.url)
   const { name, persist } = resolveExecutorName(options)
-  const worker = new Worker(url, { type: 'module', name: JSON.stringify({ name, persist }) })
+  const workerOptions: WorkerOptions = { type: 'module', name: JSON.stringify({ name, persist }) }
+  // The inline `new Worker(new URL(...), ...)` is the shape bundlers recognise as a Worker entry.
+  const worker = options.workerUrl != null
+    ? new Worker(options.workerUrl, workerOptions)
+    : new Worker(new URL('./browser-worker.ts', import.meta.url), workerOptions)
   const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.addEventListener('message', (event) => host.receive(event.data))
