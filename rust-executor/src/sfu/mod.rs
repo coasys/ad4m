@@ -22,7 +22,9 @@
 //!
 //! The executor sends each [`contract::SfuRequest`] through [`SfuClient`],
 //! and the service sends each [`contract::SfuEvent`] to the sink the client
-//! started it with.
+//! started it with. The service runs in the executor's process, or with
+//! `--sfu-process` in a child process of its own ([`process`]), with the
+//! same contract over the child's stdin and stdout.
 
 pub mod cascade;
 pub mod client;
@@ -32,6 +34,7 @@ pub mod gossip;
 pub mod hosts;
 pub mod ice_servers;
 pub(crate) mod pipe_bus;
+pub mod process;
 pub mod reachability;
 pub mod relay;
 pub mod room;
@@ -50,11 +53,12 @@ pub use gossip::{
     signal::{SignalGossip, SignalSender},
     tcp::GossipPeer,
     tcp::TcpGossip,
-    CascadeGossip, GossipTarget, NoopGossip,
+    CascadeGossip, GossipTarget, NoopGossip, SfuGossipConfig,
 };
 pub use ice_servers::IceServerSetting;
+pub use process::SfuProcess;
 pub use reachability::{is_private_ip, SfuReachability};
-pub use service::{SfuService, MAX_ROOM_CAPACITY};
+pub use service::{SfuService, SfuServiceConfig, MAX_ROOM_CAPACITY};
 pub use types::{
     CallSessionInfo, IceServer, SfuAnswerRefusal, SfuAnswerResult, SfuCallRenegotiationOffer,
     SfuConfig, SfuDataMessage, SfuMigrateEvent, SfuParticipantInfo, SfuPipeRenegotiationAnswer,

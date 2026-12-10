@@ -19,7 +19,7 @@ use tokio::sync::RwLock;
 
 use super::cascade::{CascadeManager, CascadeSignal};
 use super::contract::{SfuError, SfuEvent, SfuEventSink, SfuJoin, SfuJoinGate, SfuNodeStatus};
-use super::gossip::{CascadeGossip, GossipTarget};
+use super::gossip::{CascadeGossip, GossipTarget, SfuGossipConfig};
 use super::reachability::SfuReachability;
 use super::room::{ParticipantId, RoomError, RoomId, RoomManager, SessionAccess, SfuRoom};
 use super::server::{SfuCommand, SfuPeer, SfuServer, SfuServerConfig};
@@ -138,6 +138,15 @@ enum SessionGate {
     Forbidden,
 }
 
+/// Everything the SFU service needs to start, in the process it runs in:
+/// the media server's addresses and the cascade settings.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SfuServiceConfig {
+    pub server: SfuServerConfig,
+    pub gossip: SfuGossipConfig,
+}
+
 /// The SFU service. The executor holds it through
 /// [`super::client::SfuClient`].
 pub struct SfuService {
@@ -208,6 +217,15 @@ fn emit_roster(
 }
 
 impl SfuService {
+    /// Build the gossip transport `config` asks for, then [`Self::start`].
+    pub async fn launch(
+        config: SfuServiceConfig,
+        events: SfuEventSink,
+    ) -> Result<Arc<Self>, String> {
+        let gossip = config.gossip.build().await;
+        Self::start(config.server, gossip, events).await
+    }
+
     /// Start the SFU service. It sends its events to `events`.
     ///
     /// `gossip` is the cluster transport — a [`NoopGossip`] for
@@ -1361,10 +1379,7 @@ impl SfuService {
             // join outlives its request). Asked under the lock, so a
             // revocation that came before the room changes stops the join.
             if !authorised() {
-                return Err(SfuError::Unauthorized(
-                    "The caller's token was revoked or expired before the join completed"
-                        .to_string(),
-                ));
+                return Err(SfuError::caller_revoked());
             }
             let created = rooms.get_room(&room_id).is_none();
             if created {

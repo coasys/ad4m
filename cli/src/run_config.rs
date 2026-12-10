@@ -380,6 +380,11 @@ pub struct RunArgs {
         value_parser = non_empty(StringValueParser::new())
     )]
     pub sfu_preferred_node: Option<String>,
+    /// Run the SFU service (rooms, sessions, the media loop, the cascade) in
+    /// a child process with its own CPU budget. RPC auth, the call policy
+    /// and ICE credentials stay on the executor. Default: in-process.
+    #[arg(long, action, env = "AD4M_SFU_PROCESS", value_parser = non_empty(BoolValueParser::new()))]
+    pub sfu_process: Option<bool>,
     /// The identity store's base URL (`identity.storeUrl`), given to the agent language.
     /// Default: the store the network's seed names (`identityStore` in the seed `init`
     /// wrote; this build's seed names `https://store.ad4m.dev`); without one, no store.
@@ -490,6 +495,7 @@ impl RunArgs {
                 .context("invalid --sfu-ice-servers / AD4M_SFU_ICE_SERVERS")?;
             file.sfu_ice_servers = Some(servers);
         }
+        overlay(&mut file.sfu_process, &self.sfu_process);
         overlay(&mut file.log_dir, &self.log_dir);
         overlay(&mut file.public_origins, &self.public_origins);
         if self.identity_store_url.is_some()
@@ -1021,6 +1027,13 @@ pub(crate) mod tests {
             r#"[{"urls":["stun:stun.c.example:3478"]}]"#,
         ),
         (
+            "/sfu_process",
+            "AD4M_SFU_PROCESS",
+            "--sfu-process",
+            "false",
+            "true",
+        ),
+        (
             "/identity/storeUrl",
             "AD4M_IDENTITY_STORE_URL",
             "--identity-store-url",
@@ -1102,6 +1115,7 @@ pub(crate) mod tests {
                 urls: vec!["stun:stun.a.example:3478".into()],
                 ..Default::default()
             }]),
+            sfu_process: Some(true),
             identity: Some(rust_executor::config_file::IdentityFileSettings {
                 store_url: Some("http://127.0.0.1:8080".into()),
                 store_keys: Some(vec!["z6MkA".into()]),
@@ -1572,7 +1586,7 @@ pub(crate) mod tests {
             checked += 1;
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(checked, 51, "every flag of run has a variable");
+        assert_eq!(checked, 52, "every flag of run has a variable");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

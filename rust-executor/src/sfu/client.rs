@@ -6,6 +6,10 @@
 //! and written through [`config_store`]) and the ICE servers its callers use,
 //! with TURN credentials of each member's own. RPC authorization stays in the
 //! handlers (`api::sfu_ws`).
+//!
+//! The service runs in the executor's process ([`SfuTransport::InProcess`])
+//! or in a child process ([`SfuTransport::Process`], `--sfu-process`). The
+//! requests, replies and events are the same in both.
 
 use std::sync::Arc;
 
@@ -15,10 +19,9 @@ use super::config_store;
 use super::contract::{
     SfuError, SfuEvent, SfuEventSink, SfuJoinGate, SfuNodeStatus, SfuReply, SfuRequest, SfuResult,
 };
-use super::gossip::CascadeGossip;
 use super::ice_servers::IceServerSetting;
-use super::server::SfuServerConfig;
-use super::service::SfuService;
+use super::process::SfuProcess;
+use super::service::{SfuService, SfuServiceConfig};
 use super::types::SfuConfig;
 use crate::events::Event;
 
@@ -35,6 +38,10 @@ pub enum SfuTransport {
     /// service calls [`publish_to_clients`] for each event, in order with the
     /// replies.
     InProcess(Arc<SfuService>),
+    /// The service runs in a child process ([`super::process`]). Requests
+    /// and events cross its stdin and stdout, and the events go to
+    /// [`publish_to_clients`] in order with the replies.
+    Process(Arc<SfuProcess>),
 }
 
 /// The executor's handle on the SFU service.
@@ -64,25 +71,86 @@ impl SfuClient {
     /// Start the service in this process, with its events going to
     /// [`publish_to_clients`], and make the client the executor's.
     pub async fn start_in_process(
-        config: SfuServerConfig,
-        gossip: Arc<dyn CascadeGossip>,
+        config: SfuServiceConfig,
         ice_servers: Vec<IceServerSetting>,
     ) -> Result<Arc<SfuClient>, String> {
         let events: SfuEventSink = Arc::new(publish_to_clients);
-        let service = SfuService::start(config, gossip, events).await?;
+        let service = SfuService::launch(config, events).await?;
+        Ok(Self::install(SfuTransport::InProcess(service), ice_servers))
+    }
+
+    /// Start the service in a child process, with its events going to
+    /// [`publish_to_clients`], and make the client the executor's. Fails
+    /// when the first child does not start.
+    pub async fn start_process(
+        config: SfuServiceConfig,
+        ice_servers: Vec<IceServerSetting>,
+    ) -> Result<Arc<SfuClient>, String> {
+        let process = SfuProcess::start(config, Arc::new(publish_to_clients)).await?;
+        Ok(Self::install(SfuTransport::Process(process), ice_servers))
+    }
+
+    fn install(transport: SfuTransport, ice_servers: Vec<IceServerSetting>) -> Arc<SfuClient> {
         let client = Arc::new(SfuClient {
-            transport: SfuTransport::InProcess(service),
+            transport,
             ice_servers,
         });
         let _ = SFU_CLIENT.set(client.clone());
-        Ok(client)
+        client
     }
 
-    /// Send `request` to the service. A join asks `authorised` under the room
-    /// lock, before it changes the room.
+    /// Send `request` to the service. A join asks `authorised` before it
+    /// changes the room: the in-process service asks it under the room lock.
+    /// Over a process the gate does not cross, so the client asks it before
+    /// it sends the join and again on the reply, and leaves the new session
+    /// when it no longer holds.
     pub async fn request(&self, request: SfuRequest, authorised: SfuJoinGate) -> SfuResult {
         match &self.transport {
             SfuTransport::InProcess(service) => service.handle(request, authorised).await,
+            SfuTransport::Process(process) => {
+                let SfuRequest::Join(join) = request else {
+                    return process.request(request).await;
+                };
+                if !authorised() {
+                    return Err(SfuError::caller_revoked());
+                }
+                // The join and the leave that may follow it run on a task of
+                // their own, so a caller that goes away cannot leave a
+                // session of a revoked caller in the room.
+                let process = Arc::clone(process);
+                tokio::spawn(async move {
+                    let room = join.room.clone();
+                    let agent_did = join.agent_did.clone();
+                    let reply = process.request(SfuRequest::Join(join)).await?;
+                    let joined = match &reply {
+                        SfuReply::Session(session) if !session.participant_id.is_empty() => {
+                            Some(session.participant_id.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(participant_id) = joined {
+                        if !authorised() {
+                            let left = process
+                                .request(SfuRequest::Leave(super::contract::SfuSessionRef {
+                                    room,
+                                    agent_did,
+                                    participant_id,
+                                }))
+                                .await;
+                            if let Err(e) = left {
+                                log::warn!(
+                                    "SFU: could not leave the session of a revoked caller: {}",
+                                    e
+                                );
+                            }
+                            return Err(SfuError::caller_revoked());
+                        }
+                    }
+                    Ok(reply)
+                })
+                .await
+                .unwrap_or_else(|e| Err(SfuError::Failed(format!("The join failed: {e}"))))
+            }
         }
     }
 
@@ -217,16 +285,26 @@ impl SfuClient {
             ice_servers,
         }
     }
+
+    /// A client of a test's own on a service in `process`. Not installed in
+    /// the global slot.
+    pub(crate) fn for_process_tests(process: Arc<SfuProcess>) -> Self {
+        SfuClient {
+            transport: SfuTransport::Process(process),
+            ice_servers: vec![],
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sfu::contract::{SfuJoin, SfuRoomRef};
+    use crate::sfu::server::SfuServerConfig;
     use std::sync::Mutex;
 
     /// A browser's offer: one audio section, as a caller sends to join.
-    fn offer() -> String {
+    pub(crate) fn offer() -> String {
         let mut caller = str0m::Rtc::builder().build(std::time::Instant::now());
         let mut change = caller.sdp_api();
         change.add_media(

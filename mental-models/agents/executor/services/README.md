@@ -35,7 +35,7 @@ The order in which `run()` starts the services is on [Executor startup](../start
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/lib.rs](../../../../rust-executor/src/lib.rs): `run()`, `holochain_signal_receiver`, `build_sfu_gossip`.
+- [rust-executor/src/lib.rs](../../../../rust-executor/src/lib.rs): `run()`, `holochain_signal_receiver`.
 - [rust-executor/src/ai_service/](../../../../rust-executor/src/ai_service), [rust-executor/src/sfu/](../../../../rust-executor/src/sfu), [rust-executor/src/holochain_service/](../../../../rust-executor/src/holochain_service).
 - [rust-executor/src/billing.rs](../../../../rust-executor/src/billing.rs), [rust-executor/src/unyt_service.rs](../../../../rust-executor/src/unyt_service.rs), [rust-executor/src/email_service.rs](../../../../rust-executor/src/email_service.rs).
 - [rust-executor/src/runtime_service/mod.rs](../../../../rust-executor/src/runtime_service/mod.rs): `BootstrapSeed`, `RuntimeService`; [runtime_service_extension.rs](../../../../rust-executor/src/runtime_service/runtime_service_extension.rs): its ops; [api/runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs): `runtime.*`.

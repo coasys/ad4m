@@ -239,6 +239,13 @@ pub enum SfuError {
 }
 
 impl SfuError {
+    /// The join's caller lost its token before the join completed.
+    pub fn caller_revoked() -> Self {
+        SfuError::Unauthorized(
+            "The caller's token was revoked or expired before the join completed".to_string(),
+        )
+    }
+
     /// The RPC status code of this error.
     pub fn status_code(&self) -> u16 {
         match self {
@@ -324,9 +331,11 @@ impl SfuEvent {
 /// makes the events, and it must not block: the media loop calls it.
 pub type SfuEventSink = Arc<dyn Fn(SfuEvent) + Send + Sync>;
 
-/// Tells whether the caller of a join is still authorised. The in-process
-/// service asks it under the room lock, before the join changes the room.
-/// It is not part of the wire contract.
+/// Tells whether the caller of a join is still authorised. It is not part of
+/// the wire contract. The in-process service asks it under the room lock,
+/// before the join changes the room. The process transport
+/// ([`super::process`]) asks it before it sends the join and again when the
+/// reply comes, and leaves the new session when it no longer holds.
 pub type SfuJoinGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[cfg(test)]

@@ -1117,7 +1117,8 @@ pub struct ResumeLoopReply {
 }
 
 /// Configuration for the SFU server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SfuServerConfig {
     /// Address to bind the UDP socket on.  The IP becomes the ICE host
     /// candidate in every SDP answer, so it must equal the address

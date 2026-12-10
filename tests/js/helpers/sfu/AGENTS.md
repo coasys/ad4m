@@ -10,6 +10,17 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
+- **The SFU's two modes.** With `SFU_PROCESS=1`, every executor a suite
+  starts runs its SFU service in a child process (`AD4M_SFU_PROCESS=true`,
+  `sfuProcessEnv` in `../../utils/utils.ts`, which `spawnExecutor`,
+  `executor.ts` and `cascade.ts` add to the executor's environment). Unset,
+  the SFU runs in the executor's process. Run every suite above in both modes
+  when a change touches the SFU or its process link
+  (`rust-executor/src/sfu/process.rs`). `sfu-capacity` fails when the mode it
+  asked for is not the one that runs, and in process mode it adds the child's
+  CPU to the executor's and also reports it alone
+  (`sfu_capacity.sfu_process_cpu_percent`, a series with `sfu: "process"`).
+
 - **T21 executor logs.** T21 starts its own two executors. Each one's stdout
   and stderr go to `executor-node1.log` and `executor-node2.log` in the
   scenario run directory `ctx.tmpDirBase` (`<tmpdir>/ad4m-sfu-test-t21-*`,
