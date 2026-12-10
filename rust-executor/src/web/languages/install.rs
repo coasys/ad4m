@@ -179,6 +179,32 @@ fn emit_progress(
         .and_then(|address| BOOT_PLAN.with(|plan| plan.borrow().get(address).copied()))
         .map(|(index, total)| (Some(index), Some(total)))
         .unwrap_or((None, None));
+    emit(phase, language, status, index, total, error, detail);
+}
+
+/// The counted update of a step that is no language install: a perspective's
+/// rows restored or proofs rejudged (`index` of `total`), the boot plan's
+/// "perspective n of m", a space's `synced`. `status` names which counter
+/// `index`/`total` is when a phase carries more than one.
+pub(crate) fn emit_step(
+    phase: &str,
+    status: Option<&str>,
+    index: Option<u32>,
+    total: Option<u32>,
+    detail: Option<String>,
+) {
+    emit(phase, None, status, index, total, None, detail);
+}
+
+fn emit(
+    phase: &str,
+    language: Option<String>,
+    status: Option<&str>,
+    index: Option<u32>,
+    total: Option<u32>,
+    error: Option<String>,
+    detail: Option<String>,
+) {
     let progress = BootProgressEvent {
         phase: phase.to_string(),
         language,

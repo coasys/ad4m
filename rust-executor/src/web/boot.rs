@@ -190,6 +190,33 @@ pub fn boot(config_json: &str) -> Result<(), String> {
         }
     });
 
+    // The key-log cache and the resolver behind the link verdicts, as native
+    // `run()` starts them after the database. The cache's database is the
+    // same `ad4m_db.sqlite` under OPFS; under the file-store backend the
+    // snapshot holds only `Ad4mDb`'s own connection, so the cache is in
+    // memory and rebuilt from the store (a cache loses nothing but reads).
+    let kel_path = match crate::web::db::backend() {
+        Some(crate::web::db::Backend::Opfs) => std::path::PathBuf::from(crate::web::db::DB_FILE),
+        _ => std::path::PathBuf::from(":memory:"),
+    };
+    let identity_settings = crate::identity::IdentitySettings::from_config(
+        &crate::config::get_global_config(),
+        boot_config
+            .seed
+            .as_ref()
+            .and_then(|seed| seed.identity_store.as_ref()),
+    );
+    // As native start: a bad store URL or key (an empty seed `identityStore.url`, a malformed
+    // key) stops the boot, before the cache opens or any task starts.
+    identity_settings
+        .check()
+        .map_err(|e| format!("identity settings: {e}"))?;
+    crate::identity::init(&kel_path, &identity_settings).map_err(|e| format!("identity: {e}"))?;
+    // The local identities' logs load on the event loop (it reads the cache,
+    // which an empty database answers empty): `identity::init`'s STARTED is
+    // set, so the link paths never wait on this.
+    crate::rt::spawn(crate::identity::load_local_identities());
+
     // The perspectives the database kept (phase A2), as native `run()` opens them. Their
     // links come from the database's `link` rows where any are left (the SPARQL migration);
     // the Oxigraph stores themselves are in memory and are rebuilt from SQLite link rows at boot.

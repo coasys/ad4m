@@ -477,7 +477,10 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   (`marked_since`, their logs read back into the map first so the links are judged with
   them) and then every link stored with a person (`Recheck::Logged`), so a lost change of a
   log already evicted is still made up for — including a link stored `valid` with no person
-  whose log only arrived inside the lost window. `reset`
+  whose log only arrived inside the lost window. `Logged` also pages the `valid` links stored
+  without a person (`valid_links_without_person`): a file-store restart restores a row's
+  verdict but not its person (`write_link_quads_kept`) and opens the KEL cache empty, so the
+  boot sweep finds those signers through the key index. `reset`
   drops a log's rows with the rest of its copy. The journal stays small: a mark is one row
   per `(key, scid)` (a repeated mark, such as a revoked key reported again when its evicted log
   is read back, is `ON CONFLICT DO NOTHING`), and `run_recheck` retires rows a lag sweep passed

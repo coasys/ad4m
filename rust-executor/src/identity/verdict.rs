@@ -133,13 +133,15 @@ impl LinkVerdict {
 }
 
 /// The version of the judge a persisted verdict carries (`versioned`): `1` since verdicts
-/// were persisted with the link rows.
+/// were persisted with the link rows; `2` since the web executor's judge reads the signer's
+/// real key log through the agent language — a `1` verdict was judged with `SignerLog`
+/// always `Unknown` and is decided again on the next load.
 ///
 /// The web executor keeps the store's `ad4m:linkVerdict` with each link row it mirrors to
 /// SQLite, so a restart reloads the store without re-judging every proof. A row whose
 /// verdict another version wrote is judged once more on load and re-persisted; changing how
 /// [`judge`] decides means bumping this number.
-pub const VERIFIER_VERSION: u32 = 1;
+pub const VERIFIER_VERSION: u32 = 2;
 
 /// What the signer's log says, as the key map holds it.
 #[derive(Clone, Copy, Debug)]

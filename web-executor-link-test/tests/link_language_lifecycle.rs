@@ -112,6 +112,10 @@ fn recording_host() -> js_sys::Function {
                 wasm_bindgen_futures::spawn_local(async move {
                     match serve(&language, &export, &args_json).await {
                         Ok(text) => {
+                            // The host's reply envelope (`language-host.ts`:
+                            // `{ok, undefined}`); the fixture never answers
+                            // `undefined`.
+                            let text = format!("{{\"ok\":{text},\"undefined\":false}}");
                             let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(&text));
                         }
                         Err(message) => {

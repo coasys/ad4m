@@ -26,6 +26,13 @@ pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
 
+/// `crate::languages::language_runtime` on wasm32. No language isolate runs
+/// here: `CallKind` is the scheduling kind of the host channel
+/// (`crate::language_host`), re-exported under the native path.
+pub mod language_runtime {
+    pub(crate) use crate::language_host::CallKind;
+}
+
 /// `crate::languages::language_runtime_handle` on wasm32. No language runs here, so there is
 /// no per-language queue: a host task is spawned on the tab's executor.
 pub mod language_runtime_handle {
@@ -206,6 +213,23 @@ impl LanguageController {
             })?;
         Ok(Language::new(address))
     }
+
+    /// `agent_language_for` on native: the agent language for a call that
+    /// only it may serve (an identity capability). Native's
+    /// `language_for_capability` check is vacuous here — the address is the
+    /// seed's `agentLanguage` pin itself — and `call_export`'s `has` check
+    /// reads what the language actually advertised.
+    pub async fn agent_language_for(
+        &self,
+        _cap: capability::Capability,
+    ) -> Result<Language, LanguageError> {
+        self.get_agent_language().await
+    }
+
+    /// `forget_agent_profile` on native: the agent-language profile cache
+    /// drops `did`'s entry after a write. The web executor keeps no such
+    /// cache: nothing to forget.
+    pub async fn forget_agent_profile(&self, _did: &str) {}
 
     /// `expressionGet` on a registered language. `literal` decodes its expression part and
     /// re-verifies the proof, as native `get_expression` does on every read: `proof.valid` /
