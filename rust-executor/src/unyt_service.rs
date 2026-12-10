@@ -110,6 +110,35 @@ fn set_install_error(error: Option<String>) {
     *INSTALL_ERROR.lock().unwrap() = error;
 }
 
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The routing key of a cell: hex dna_hash:hex agent_key.
+pub fn cell_id_key(cell_id: &holochain::prelude::CellId) -> String {
+    format!(
+        "{}:{}",
+        hex_of(cell_id.dna_hash().get_raw_39()),
+        hex_of(cell_id.agent_pubkey().get_raw_39())
+    )
+}
+
+/// The conductor signal router's Unyt branch: a signal from the routed alliance cell goes
+/// to [`handle_signal`], bound to its source cell. Returns whether it was taken.
+pub async fn route_alliance_signal(cell_id: &holochain::prelude::CellId, payload: &str) -> bool {
+    if !is_alliance_cell(&cell_id_key(cell_id)).await {
+        return false;
+    }
+    let payload_json: JsonValue = serde_json::from_str(payload).unwrap_or(JsonValue::Null);
+    // The source cell, taken now: the settlement is bound to it, whatever cell is
+    // routed by the time the task runs.
+    let source_dna_hash = cell_id.dna_hash().to_string();
+    tokio::spawn(async move {
+        handle_signal(&source_dna_hash, &payload_json).await;
+    });
+    true
+}
+
 /// Check if a cell_id_key (hex dna_hash:hex agent_key) belongs to the alliance DNA.
 pub async fn is_alliance_cell(cell_id_key: &str) -> bool {
     let lock = ALLIANCE_DNA_HASH.read().await;
@@ -744,11 +773,10 @@ pub const MAINNET_JOINING_URL: &str = "https://1-0-0-joining.unyt.co/v1";
 
 /// The network the alliance DNA joins: its DNA modifiers and its network services. It comes
 /// from the joining service (the provision of a join, `GET /v1/join/{session}/provision`, or
-/// `GET /v1/info`), stored by [`set_joining_response`]. Until one is stored, the pinned MainNet
-/// values ([`JoiningConfig::mainnet`]), with bootstrap, relay and auth URLs replaced when
+/// `GET /v1/info`), stored with the provision by `runtime.unytJoin`. Until one is stored, the
+/// MainNet values ([`JoiningConfig::mainnet`]), with bootstrap, relay and auth URLs replaced when
 /// `AD4M_UNYT_MAINNET_BOOTSTRAP_URL`, `AD4M_UNYT_MAINNET_RELAY_URL` or
-/// `AD4M_UNYT_MAINNET_AUTH_URL` is set. `GET /v1/info` publishes the seed and the keys, not
-/// those URLs.
+/// `AD4M_UNYT_MAINNET_AUTH_URL` is set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoiningConfig {
     pub network_seed: String,
@@ -927,6 +955,9 @@ async fn ensure_live_cell_unchanged(dna_hash: &str, generation: u64) -> Result<(
 /// any other network, or of a cell that is not available, stays pending; it is never
 /// handed to another cell.
 async fn ensure_live_cell(dna_hash: &str) -> Result<(), AnyError> {
+    if let Some(reason) = gate_dna_hash().and_then(|current| reinstall_reason(dna_hash, &current)) {
+        return Err(anyhow::anyhow!(reason));
+    }
     match live_alliance_dna_hash().await {
         Some(live) if live == dna_hash => Ok(()),
         Some(live) => Err(anyhow::anyhow!(
@@ -938,46 +969,20 @@ async fn ensure_live_cell(dna_hash: &str) -> Result<(), AnyError> {
     }
 }
 
-/// The stored joining config, or MainNet when none is stored. It names the network of the
-/// NEXT install; the installed cell's network is [`installed_network_dna_hash`].
+/// The joining config of the stored provision, or MainNet when none is stored. It names
+/// the network of the NEXT install; the installed cell's network is
+/// [`installed_network_dna_hash`].
 pub fn joining_config() -> JoiningConfig {
     if let Some(provision) = crate::unyt_join::stored_provision() {
         return provision.config;
     }
-    crate::db_backend::db_backend()
-        .get_setting("unyt_joining_config")
-        .ok()
-        .flatten()
-        .and_then(|json| serde_json::from_str::<JoiningConfig>(&json).ok())
-        .unwrap_or_else(|| {
-            let (bootstrap_url, relay_url, auth_server_url) =
-                crate::unyt_join::mainnet_network_urls(|k| std::env::var(k).ok());
-            let mut config = JoiningConfig::mainnet();
-            config.bootstrap_url = bootstrap_url;
-            config.relay_url = relay_url;
-            config.auth_server_url = auth_server_url;
-            config
-        })
-}
-
-/// Stores the network a joining-service response names ([`JoiningConfig::from_response`]),
-/// and the alliance role's membrane proof when it carries one. The next install uses both.
-pub fn set_joining_response(response: &JsonValue) -> Result<JoiningConfig, AnyError> {
-    let config = JoiningConfig::from_response(response)?;
-    crate::db_backend::db_backend()
-        .set_setting("unyt_joining_config", &serde_json::to_string(&config)?)?;
-    if let Some(proof) = response
-        .pointer(&format!("/roles/{UNYT_CELL_NAME}/membrane_proof"))
-        .and_then(JsonValue::as_str)
-    {
-        set_membrane_proof(proof)?;
-    }
-    set_install_error(None);
-    info!(
-        "Stored Unyt joining config: seed {}, bootstrap {}",
-        config.network_seed, config.bootstrap_url
-    );
-    Ok(config)
+    let (bootstrap_url, relay_url, auth_server_url) =
+        crate::unyt_join::mainnet_network_urls(|k| std::env::var(k).ok());
+    let mut config = JoiningConfig::mainnet();
+    config.bootstrap_url = bootstrap_url;
+    config.relay_url = relay_url;
+    config.auth_server_url = auth_server_url;
+    config
 }
 
 /// Fetch a challenge from the hc-auth `/now` endpoint, sign it with the unyt
@@ -1073,8 +1078,7 @@ async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError>
     Ok(auth_material)
 }
 
-/// One value: "<binding>\n<material>". The older keys `unyt_auth_material` (plain) and
-/// `unyt_auth_material_for` are ignored, so material from before counts as absent.
+/// One value: "<binding>\n<material>".
 const AUTH_MATERIAL_KEY: &str = "unyt_auth_bound";
 
 /// A settings value, with an empty string read as absent (there is no delete).
@@ -1092,8 +1096,7 @@ fn auth_binding(dna_hash: &str, auth_server_url: &str) -> String {
 }
 
 /// Auth material stored for the space of `dna_hash` and the current auth server.
-/// Material without a binding (stored before it existed), for another DNA hash or from
-/// another auth server counts as absent.
+/// Material for another DNA hash or from another auth server counts as absent.
 pub fn bound_auth_material(dna_hash: &str) -> Option<String> {
     bound_auth_material_for(dna_hash, &joining_config().auth_server_url)
 }
@@ -1106,10 +1109,44 @@ pub fn bound_auth_material_for(dna_hash: &str, auth_server_url: &str) -> Option<
 }
 
 /// Startup consumes this pair without re-reading the joining config for the endpoints.
-pub fn space_override_snapshot(dna_hash: &str) -> (JoiningConfig, Option<String>) {
+/// `None` when the installed cell `dna_hash` is not the current alliance DNA
+/// ([`reinstall_reason`]): it gets no bootstrap, relay or auth override (fail closed).
+pub fn space_override_snapshot(dna_hash: &str) -> Option<(JoiningConfig, Option<String>)> {
+    if reinstall_reason(dna_hash, &current_dna_hash()).is_some() {
+        return None;
+    }
     let config = joining_config();
     let material = bound_auth_material_for(dna_hash, &config.auth_server_url);
-    (config, material)
+    Some((config, material))
+}
+
+/// The DNA hash of the bundled alliance DNA v1.0.1 with MainNet's modifiers, as
+/// `GET https://1-0-0-joining.unyt.co/v1/info` publishes it.
+pub const MAINNET_DNA_HASH: &str = "uhC0kOBWuVS8XSQI7R2XR8ejKufABXyMGyTETbfEzrC6GPd_2hlSf";
+
+/// The DNA hash the installed alliance cell must have: the stored provision's, else MainNet's.
+pub fn current_dna_hash() -> String {
+    crate::unyt_join::stored_provision()
+        .map(|provision| provision.dna_hash)
+        .unwrap_or_else(|| MAINNET_DNA_HASH.to_string())
+}
+
+/// Why the installed cell `installed` needs a reinstall, or `None` when it is the current DNA.
+/// An executor upgraded from an older alliance DNA keeps its old cell; that cell must not get
+/// the current network's endpoints, and Unyt settles nothing on it until a join or reinstall.
+pub fn reinstall_reason(installed: &str, current: &str) -> Option<String> {
+    (installed != current).then(|| {
+        format!(
+            "Unyt needs reinstall: the installed alliance DNA {installed} is not the current {current}; \
+             it is not joined and settles nothing until it reinstalls"
+        )
+    })
+}
+
+/// The settlement gate: the DNA a row's cell must have. The same in tests and in
+/// production, so test fixtures run the real MainNet or stored-provision hash.
+fn gate_dna_hash() -> Option<String> {
+    Some(current_dna_hash())
 }
 
 /// Binding and material go into one setting, in one write, so a crash cannot leave
@@ -1270,12 +1307,14 @@ pub(crate) async fn capture_dna_hash() -> Result<String, AnyError> {
     let dna_hash = hash.to_string();
     // Never mark an install/auth setup successful with a stale persisted override key.
     crate::db_backend::db_backend().set_setting("unyt_dna_hash", &dna_hash)?;
-    *ALLIANCE_DNA_HASH.write().await = Some(
-        hash.get_raw_39()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    );
+    // Route the observed cell's signals before any refusal (#2182): an ad-hoc payment has
+    // no request row to recover it, so a dropped signal is a lost payment. Routing only
+    // records it; the settlement gate still refuses an old DNA.
+    *ALLIANCE_DNA_HASH.write().await = Some(hex_of(hash.get_raw_39()));
+    // An old alliance DNA: install and auth setup fail, and the error is the Unyt status.
+    if let Some(reason) = reinstall_reason(&dna_hash, &current_dna_hash()) {
+        return Err(anyhow!(reason));
+    }
     Ok(dna_hash)
 }
 
@@ -2750,6 +2789,13 @@ mod joining_tests {
 
 #[cfg(test)]
 mod tests {
+    /// One poll, then every retry task it spawned has finished: tests read final state.
+    async fn poll_and_await_retries() {
+        for retry in check_pending_payments().await {
+            retry.await.expect("a poll retry task panicked");
+        }
+    }
+
     use super::*;
     use crate::db::Ad4mDb;
     use crate::holochain_service::interface::{
@@ -2804,12 +2850,24 @@ mod tests {
         let db = crate::db_backend::db_backend();
         db.set_setting(crate::unyt_join::PROVISION_SETTING, "")
             .unwrap();
-        db.set_setting(
-            "unyt_joining_config",
-            &serde_json::to_string(&JoiningConfig::mainnet()).unwrap(),
-        )
-        .unwrap();
         forget_bootstrap_auth();
+    }
+
+    /// Stores `config` the only way the executor reads it: as the stored provision.
+    fn store_test_joining_config(config: &JoiningConfig) {
+        let provision = crate::unyt_join::StoredProvision {
+            config: config.clone(),
+            membrane_proof: String::new(),
+            // The current DNA, so the space override applies to the installed MainNet cell.
+            dna_hash: MAINNET_DNA_HASH.to_string(),
+            agent_key: String::new(),
+        };
+        crate::db_backend::db_backend()
+            .set_setting(
+                crate::unyt_join::PROVISION_SETTING,
+                &serde_json::to_string(&provision).unwrap(),
+            )
+            .unwrap();
     }
 
     /// The bootstrap-auth tests share the global settings table: run them one at a time.
@@ -2824,10 +2882,14 @@ mod tests {
         let _guard = AUTH_TEST_LOCK.lock().await;
         auth_test_db();
         let db = crate::db_backend::db_backend();
-        // Old node: material from the old test-net auth server, old DNA hash.
-        db.set_setting("unyt_auth_material", "old-testnet-material")
-            .unwrap();
+        // Material bound to the old DNA hash.
         db.set_setting("unyt_dna_hash", "uhC0kOLDTESTNET").unwrap();
+        store_bound_auth_material(
+            "uhC0kOLDTESTNET",
+            &joining_config().auth_server_url,
+            "old-material",
+        )
+        .unwrap();
         // The replace-join path, as reinstall() runs it.
         forget_bootstrap_auth();
         db.set_setting("unyt_dna_hash", "uhC0kMAINNET").unwrap();
@@ -2845,16 +2907,15 @@ mod tests {
         assert_eq!(bound_auth_material("uhC0kOLDTESTNET"), None);
     }
 
-    /// Material stored without a binding (before this fix), or bound to another DNA
-    /// hash, does not count: an upgraded node renews it even without reinstall().
+    /// Material bound to another DNA hash does not count: the node renews it even
+    /// without reinstall().
     #[tokio::test]
-    async fn unbound_or_foreign_auth_material_is_renewed() {
+    async fn foreign_auth_material_is_renewed() {
         let _guard = AUTH_TEST_LOCK.lock().await;
         auth_test_db();
         let db = crate::db_backend::db_backend();
-        db.set_setting("unyt_auth_material", "old-testnet-material")
+        store_bound_auth_material("uhC0kOTHER", &joining_config().auth_server_url, "other")
             .unwrap();
-        db.set_setting(AUTH_MATERIAL_KEY, "").unwrap();
         db.set_setting("unyt_dna_hash", "uhC0kMAINNET").unwrap();
         assert_eq!(bound_auth_material("uhC0kMAINNET"), None);
 
@@ -2894,20 +2955,42 @@ mod tests {
         let _guard = AUTH_TEST_LOCK.lock().await;
         auth_test_db();
         let old = joining_config();
-        store_bound_auth_material("cell", &old.auth_server_url, "material-A").unwrap();
-        let snapshot = space_override_snapshot("cell");
+        store_bound_auth_material(MAINNET_DNA_HASH, &old.auth_server_url, "material-A").unwrap();
+        let snapshot = space_override_snapshot(MAINNET_DNA_HASH).unwrap();
         let mut next = old.clone();
         next.auth_server_url = "https://auth-B.test".into();
         next.bootstrap_url = "https://bootstrap-B.test".into();
-        crate::db_backend::db_backend()
-            .set_setting(
-                "unyt_joining_config",
-                &serde_json::to_string(&next).unwrap(),
-            )
-            .unwrap();
+        store_test_joining_config(&next);
         assert_eq!(snapshot.0, old);
         assert_eq!(snapshot.1.as_deref(), Some("material-A"));
-        assert_eq!(space_override_snapshot("cell"), (next, None));
+        assert_eq!(
+            space_override_snapshot(MAINNET_DNA_HASH),
+            Some((next, None))
+        );
+    }
+
+    /// #2182: an executor upgraded from an older alliance DNA keeps its old cell. With no
+    /// stored joining config, that cell gets no MainNet bootstrap/relay/auth override and
+    /// the status says it needs a reinstall; the current MainNet DNA still gets its override.
+    #[tokio::test]
+    async fn an_old_dna_cell_gets_no_mainnet_override_and_needs_reinstall() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        auth_test_db();
+        assert!(crate::unyt_join::stored_provision().is_none());
+        let old = "uhC0kOLDALLIANCEDNA";
+        store_bound_auth_material(old, &joining_config().auth_server_url, "old").unwrap();
+        assert_eq!(space_override_snapshot(old), None);
+        let reason = reinstall_reason(old, &current_dna_hash()).unwrap();
+        assert!(reason.starts_with("Unyt needs reinstall"), "{reason}");
+        assert!(reason.contains(old) && reason.contains(MAINNET_DNA_HASH));
+
+        let (config, material) = space_override_snapshot(MAINNET_DNA_HASH).unwrap();
+        assert_eq!(config, JoiningConfig::mainnet());
+        assert_eq!(material, None);
+        assert_eq!(
+            reinstall_reason(MAINNET_DNA_HASH, &current_dna_hash()),
+            None
+        );
     }
 
     #[tokio::test]
@@ -2966,12 +3049,7 @@ mod tests {
         let mut next = old.clone();
         next.auth_server_url = "https://different-auth.test".into();
         next.bootstrap_url = "https://different-bootstrap.test".into();
-        crate::db_backend::db_backend()
-            .set_setting(
-                "unyt_joining_config",
-                &serde_json::to_string(&next).unwrap(),
-            )
-            .unwrap();
+        store_test_joining_config(&next);
         setup_bootstrap_auth_with(&fake).await.unwrap();
         assert_eq!(
             *fake.created_for.lock().unwrap(),
@@ -2982,12 +3060,7 @@ mod tests {
         assert!(bound_auth_material_for("same-cell", &next.auth_server_url).is_some());
         // Bootstrap/relay changes must also reapply even when the credential is reusable.
         next.relay_url = "https://different-relay.test".into();
-        crate::db_backend::db_backend()
-            .set_setting(
-                "unyt_joining_config",
-                &serde_json::to_string(&next).unwrap(),
-            )
-            .unwrap();
+        store_test_joining_config(&next);
         setup_bootstrap_auth_with(&fake).await.unwrap();
         assert_eq!(fake.created_for.lock().unwrap().len(), 2);
         assert_eq!(*fake.restarts.lock().unwrap(), 3);
@@ -3288,24 +3361,47 @@ mod tests {
     /// The DNA hash of the installed alliance cell: the network this fixture's
     /// settlements, HF unit index and retries are namespaced by. Every fixture is its
     /// own network.
+    /// A cell of `dna_hash` was installed by a join: the stored provision names the same
+    /// DNA, so the settlement gate ([`current_dna_hash`]) accepts it, as in production.
     fn set_installed_network(dna_hash: &str) -> String {
+        set_old_installed_network(dna_hash);
+        store_current_provision(dna_hash);
+        dna_hash.to_owned()
+    }
+
+    /// A join stored the provision for `dna_hash`: the current DNA of the settlement gate.
+    fn store_current_provision(dna_hash: &str) {
+        crate::unyt_join::store_provision(&crate::unyt_join::StoredProvision {
+            config: JoiningConfig::mainnet(),
+            membrane_proof: "cHJvb2Y=".into(),
+            dna_hash: dna_hash.to_owned(),
+            agent_key: "uhCAkInstalled".into(),
+        })
+        .unwrap();
+    }
+
+    /// A cell of `dna_hash` is installed with no provision naming it (an upgraded
+    /// executor, or a provision for the NEXT install): the gate refuses its rows unless it
+    /// is the MainNet DNA.
+    fn set_old_installed_network(dna_hash: &str) -> String {
         crate::db_backend::db_backend()
             .set_setting("unyt_dna_hash", dna_hash)
             .unwrap();
         dna_hash.to_owned()
     }
 
-    /// Stores a joining config whose network seed is `seed`: the network of the NEXT
+    /// Stores a provision whose network seed is `seed`: the network of the NEXT
     /// install, which no test here installs.
     fn set_joining_seed(seed: &str) -> String {
-        let mut joining = JoiningConfig::mainnet();
-        joining.network_seed = seed.to_owned();
-        crate::db_backend::db_backend()
-            .set_setting(
-                "unyt_joining_config",
-                &serde_json::to_string(&joining).unwrap(),
-            )
-            .unwrap();
+        let mut config = JoiningConfig::mainnet();
+        config.network_seed = seed.to_owned();
+        crate::unyt_join::store_provision(&crate::unyt_join::StoredProvision {
+            config,
+            membrane_proof: "cHJvb2Y=".into(),
+            dna_hash: format!("uhC0kNext{seed}"),
+            agent_key: "uhCAkNext".into(),
+        })
+        .unwrap();
         seed.to_owned()
     }
 
@@ -3432,7 +3528,7 @@ mod tests {
 
         // No tracked payment request exists, so this poll can only succeed by retrying
         // the settlement recorded by handle_signal.
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         wait_for_credits(&email, 12.5).await;
         let settled = crate::db_backend::db_backend()
             .get_unyt_settlement(&id)
@@ -3441,7 +3537,7 @@ mod tests {
         assert_eq!(settled.status, "settled");
 
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let credits_after_duplicate = crate::db_backend::db_backend()
             .get_user_credits(&email)
             .unwrap();
@@ -3533,13 +3629,13 @@ mod tests {
                 .status,
             "pending"
         );
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         wait_for_credits(&email, 7.25).await;
 
         // Redelivery after another restart finds the settled row and pays nothing.
         Ad4mDb::init_global_instance(db_path.to_str().unwrap()).unwrap();
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let credits_after_duplicate = crate::db_backend::db_backend()
             .get_user_credits(&email)
             .unwrap();
@@ -3626,7 +3722,7 @@ mod tests {
         crate::db_backend::db_backend()
             .set_setting(&format!("unyt_hf_unit_index:{network_b}"), "0")
             .unwrap();
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let row = crate::db_backend::db_backend()
             .get_unyt_settlement(&id)
             .unwrap()
@@ -3643,7 +3739,7 @@ mod tests {
 
         // Back on its own network, the same pending settlement settles correctly.
         set_installed_network(&network_a);
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         wait_for_credits(&email, 12.5).await;
 
         restore_conductor(running, was_installed).await;
@@ -3890,9 +3986,7 @@ mod tests {
 
         // Later polls find nothing left to pay; every retry they start is awaited, so the
         // assertions below see the state after those retries, not before them.
-        for retry in check_pending_payments().await {
-            retry.await.unwrap();
-        }
+        poll_and_await_retries().await;
         for retry in retry_due_settlements().await {
             retry.await.unwrap();
         }
@@ -4104,7 +4198,7 @@ mod tests {
                 .unwrap();
         });
 
-        check_pending_payments().await;
+        poll_and_await_retries().await;
 
         // The tracked payment was credited in the same poll, not behind the backlog.
         assert_eq!(
@@ -4182,6 +4276,159 @@ mod tests {
         }
     }
 
+    /// #2182: the conductor runs an old alliance cell and no joining config is stored. A
+    /// payment signal from that cell is recorded but settles nothing: no credit, no attempt,
+    /// no conductor call; the row stays pending until a join or reinstall.
+    #[tokio::test]
+    async fn an_old_dna_cell_settles_nothing() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, _did, wallet) = unyt_user(&tag);
+        let old_cell = set_old_installed_network(&format!("uhC0kOldDna{tag}"));
+        let db = crate::db_backend::db_backend();
+        db.set_setting(&hf_unit_index_key(&old_cell), "2").unwrap();
+        let (receiver, running, was_installed) = install_mock_conductor().await;
+        let calls = count_conductor_calls(receiver);
+        let live = LiveCell::set(&old_cell);
+
+        let tx = json!({ "id": format!("tx-{tag}"), "proposal": format!("p-{tag}"),
+            "tx_type": "Accept", "amount": { "2": "5" }, "counterparty": [wallet] });
+        handle_signal(&old_cell, &tx).await;
+        let id = namespaced_settlement_id(&old_cell, &format!("p-{tag}"));
+        poll_and_await_retries().await;
+        process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
+        let row = db.get_unyt_settlement(&id).unwrap();
+        let credits = db.get_user_credits(&email).unwrap();
+        drop(live);
+        restore_conductor(running, was_installed).await;
+
+        let row = row.expect("the old-DNA signal was not recorded as a pending row");
+        assert_eq!(row.status, "pending", "an old-DNA row was settled");
+        assert_eq!(row.attempts, 0);
+        assert_eq!(credits, 0.0, "an old-DNA cell credited a payment");
+        assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    /// #2182, the routing boundary on a fresh start: no cell is routed yet and the
+    /// conductor runs an old alliance cell. Startup capture refuses the old DNA, yet a
+    /// payment signal from that cell, delivered through the conductor signal router, is
+    /// recorded as a durable pending row. The settlement gate still refuses it: no credit,
+    /// no attempt, no zome call.
+    #[tokio::test]
+    async fn a_fresh_start_on_an_old_dna_still_routes_and_records_its_signals() {
+        use holochain::conductor::api::{AppInfo, CellInfo};
+        use holochain::prelude::{
+            AgentPubKey, AppManifest, AppManifestV0Builder, AppStatus, CellId, DnaHash,
+            DnaModifiers,
+        };
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, _did, wallet) = unyt_user(&tag);
+        let old_cell_id = CellId::new(
+            DnaHash::from_raw_32(uuid::Uuid::new_v4().as_bytes().repeat(2)),
+            AgentPubKey::from_raw_32(vec![0xAB; 32]),
+        );
+        let old_cell = old_cell_id.dna_hash().to_string();
+        assert!(reinstall_reason(&old_cell, &current_dna_hash()).is_some());
+        let db = crate::db_backend::db_backend();
+        db.set_setting(&hf_unit_index_key(&old_cell), "2").unwrap();
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let zome_calls = Arc::new(StdMutex::new(0usize));
+        let counted = zome_calls.clone();
+        let served = old_cell_id.clone();
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                match envelope.request {
+                    HolochainServiceRequest::GetAppInfo(app_id, response) => {
+                        let mut info = AppInfo {
+                            installed_app_id: app_id.clone(),
+                            cell_info: Default::default(),
+                            status: AppStatus::Enabled,
+                            agent_pub_key: served.agent_pubkey().clone(),
+                            manifest: AppManifest::V0(
+                                AppManifestV0Builder::default()
+                                    .name(app_id)
+                                    .description(None)
+                                    .roles(vec![])
+                                    .build()
+                                    .unwrap(),
+                            ),
+                            installed_at: holochain_timestamp::Timestamp::ZERO,
+                        };
+                        info.cell_info.insert(
+                            UNYT_CELL_NAME.into(),
+                            vec![CellInfo::new_provisioned(
+                                served.clone(),
+                                DnaModifiers {
+                                    network_seed: String::new(),
+                                    properties: ().try_into().unwrap(),
+                                },
+                                UNYT_CELL_NAME.into(),
+                            )],
+                        );
+                        let _ = response.send(HolochainServiceResponse::GetAppInfo(Ok(Some(info))));
+                    }
+                    HolochainServiceRequest::CallZomeFunction { response, .. } => {
+                        *counted.lock().unwrap() += 1;
+                        let _ = response.send(HolochainServiceResponse::CallZomeFunction(Err(
+                            deno_core::anyhow::anyhow!("no conductor call expected"),
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        // A fresh start: nothing is routed yet.
+        let routed_before = ALLIANCE_DNA_HASH.write().await.take();
+
+        let captured = capture_dna_hash().await;
+        let tx = json!({ "id": format!("tx-{tag}"), "proposal": format!("p-{tag}"),
+            "tx_type": "Accept", "amount": { "2": "5" }, "counterparty": [wallet] });
+        let routed = route_alliance_signal(&old_cell_id, &tx.to_string()).await;
+        let id = namespaced_settlement_id(&old_cell, &format!("p-{tag}"));
+        let recorded = tokio::time::timeout(Duration::from_secs(5), async {
+            while db.get_unyt_settlement(&id).unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok();
+        poll_and_await_retries().await;
+        process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
+        let row = db.get_unyt_settlement(&id).unwrap();
+        let credits = db.get_user_credits(&email).unwrap();
+        *ALLIANCE_DNA_HASH.write().await = routed_before;
+        restore_conductor(running, was_installed).await;
+
+        let error = captured.expect_err("startup capture accepted an old DNA");
+        assert_eq!(
+            Some(error.to_string()),
+            reinstall_reason(&old_cell, &current_dna_hash())
+        );
+        assert!(
+            routed,
+            "the old alliance cell's signal was not routed to Unyt"
+        );
+        assert!(recorded, "the routed signal left no durable row");
+        let row = row.expect("the old-DNA signal was not recorded as a pending row");
+        assert_eq!(row.status, "pending", "an old-DNA row was settled");
+        assert_eq!(row.attempts, 0);
+        assert_eq!(credits, 0.0, "an old-DNA cell credited a payment");
+        assert_eq!(*zome_calls.lock().unwrap(), 0);
+    }
+
     /// A replace-join is in flight. The conductor already routes the new
     /// cell B while the persisted `unyt_dna_hash` still names the old cell A. A signal from
     /// A is recorded under A and never settled while B runs; a signal from B is recorded
@@ -4205,13 +4452,15 @@ mod tests {
         db.set_setting(&hf_unit_index_key(&new_cell), "2").unwrap();
         let (receiver, running, was_installed) = install_mock_conductor().await;
         let calls = count_conductor_calls(receiver);
+        // The replace-join stored B's provision before the conductor routes B.
+        store_current_provision(&new_cell);
         let live = LiveCell::set(&new_cell);
 
         let from_old = json!({ "id": format!("old-tx-{tag}"), "proposal": format!("old-{tag}"),
             "tx_type": "Accept", "amount": { "0": "7", "2": "70" }, "counterparty": [wallet] });
         handle_signal(&old_cell, &from_old).await;
         let old_id = namespaced_settlement_id(&old_cell, &format!("old-{tag}"));
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let id = old_id.clone();
         process_settlement(&id, &from_old, SettlementDriver::PollRetry).await;
         let old_row = db.get_unyt_settlement(&old_id).unwrap().unwrap();
@@ -4467,7 +4716,7 @@ mod tests {
         Ad4mDb::with_global_instance(|d| {
             d.create_payment_request(&did, "2.5", request_hash).unwrap()
         });
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let pending = db.get_pending_payment_requests().unwrap();
         let credits = db.get_user_credits(&email).unwrap();
         drop(live);
@@ -4509,14 +4758,16 @@ mod tests {
         let id = namespaced_settlement_id(&source, &format!("p-{tag}"));
         let live = LiveCell::set(&other);
         handle_signal(&source, &tx).await;
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let waiting = db.get_unyt_settlement(&id).unwrap().unwrap();
         let credits_waiting = db.get_user_credits(&email).unwrap();
         drop(live);
 
-        // The source cell runs again: the poll settles the row under its own network.
+        // A join back to the source cell makes it current and running again: the poll
+        // settles the row under its own network.
+        store_current_provision(&source);
         let live = LiveCell::set(&source);
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         wait_until("the row to settle on its own cell", || {
             db.get_unyt_settlement(&id).unwrap().unwrap().status == "settled"
         })
@@ -4573,7 +4824,8 @@ mod tests {
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
         let (email, _did, wallet) = unyt_user(&tag);
-        let network = set_installed_network(&format!("uhC0kUnytMany{tag}"));
+        // MainNet positive control: no provision stored, the gate is MainNet.
+        let network = set_old_installed_network(MAINNET_DNA_HASH);
         let db = crate::db_backend::db_backend();
         db.set_setting(&format!("unyt_hf_unit_index:{network}"), "2")
             .unwrap();
@@ -4602,7 +4854,7 @@ mod tests {
         let before = db.get_user_credits(&email).unwrap();
 
         handle_signal(&installed_network_dna_hash().unwrap(), &first).await;
-        check_pending_payments().await;
+        poll_and_await_retries().await;
         let after = db.get_user_credits(&email).unwrap();
         let first_status = db.get_unyt_settlement(&first_id).unwrap().unwrap().status;
         let claims = SETTLEMENT_CLAIMS.lock().unwrap().len();
@@ -4616,8 +4868,9 @@ mod tests {
     }
 
     /// Provenance: the joining config names the NEXT install. When it changes before a
-    /// reinstall, signals of the installed cell are still namespaced, read and retried
-    /// under the installed network.
+    /// reinstall, signals of the installed cell are still namespaced under the installed
+    /// network, but settle nothing while the stored DNA disagrees (production's gate).
+    /// Once the installed cell is current again, they are read and credited under it.
     #[tokio::test]
     async fn a_changed_joining_config_does_not_move_the_installed_network() {
         let _restore_db = DbRestore(
@@ -4685,18 +4938,52 @@ mod tests {
             ))
             .unwrap();
 
-        check_pending_payments().await;
+        // The stored provision now names another DNA, so the installed cell needs a
+        // reinstall: as in production, its rows stay pending and nothing is credited.
+        poll_and_await_retries().await;
+        let gated_signal = db
+            .get_unyt_settlement(&namespaced_settlement_id(
+                &installed,
+                &format!("proposal-new-{tag}"),
+            ))
+            .unwrap()
+            .expect("the signal row exists");
+        let gated_pending = db.get_unyt_settlement(&pending_id).unwrap().unwrap();
+        let gated_credits = db.get_user_credits(&email).unwrap();
+
+        // The intended current cell is the installed one again (the join is reverted to
+        // it): the poll credits both rows under the installed network's HF index.
+        set_installed_network(&installed);
+        poll_and_await_retries().await;
         wait_for_credits(&email, 8.0).await;
         let pending_status = db.get_unyt_settlement(&pending_id).unwrap().unwrap().status;
+        let signal_status = db
+            .get_unyt_settlement(&namespaced_settlement_id(
+                &installed,
+                &format!("proposal-new-{tag}"),
+            ))
+            .unwrap()
+            .unwrap()
+            .status;
         restore_conductor(running, was_installed).await;
 
         let signal_row = signal_row.expect("the signal is recorded under the installed network");
         assert_eq!(signal_row.network_id, installed);
-        assert_eq!(signal_row.status, "settled");
+        assert_eq!(
+            signal_row.status, "pending",
+            "no credit while the DNA disagrees"
+        );
+        assert_eq!(gated_signal.status, "pending");
+        assert_eq!(gated_pending.status, "pending");
+        assert_eq!(
+            gated_credits, 0.0,
+            "an installed cell that is not current credited"
+        );
         assert!(
             foreign_row.is_none(),
             "nothing is recorded under the next network"
         );
+        assert_eq!(signal_status, "settled");
         assert_eq!(
             pending_status, "settled",
             "the poll retries the installed network's row"
@@ -4779,18 +5066,14 @@ mod tests {
             db.execute_batch("DROP TRIGGER fail_unyt_settlement_insert;")
                 .unwrap()
         });
-        for retry in check_pending_payments().await {
-            retry.await.unwrap();
-        }
+        poll_and_await_retries().await;
         let row = db.get_unyt_settlement(&id).unwrap().expect("recorded");
         let credits_after_poll = db.get_user_credits(&email).unwrap();
         let still_buffered = UNRECORDED_SETTLEMENTS.lock().unwrap().ids.contains(&id);
 
         // A redelivery and another poll add nothing.
         handle_signal(&installed, &transaction).await;
-        for retry in check_pending_payments().await {
-            retry.await.unwrap();
-        }
+        poll_and_await_retries().await;
         let credits_after_duplicate = db.get_user_credits(&email).unwrap();
 
         restore_conductor(running, was_installed).await;

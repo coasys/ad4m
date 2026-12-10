@@ -339,31 +339,30 @@ impl IndexClient {
         format!("{}{}", self.base, path)
     }
 
-    /// Only a 404 means an older index. Network/503/malformed terms fail closed.
-    pub async fn terms(&self) -> Result<Option<BetaTerms>> {
+    /// The index's beta terms. Any failure (404, network, 503, malformed terms) fails
+    /// closed: there is no signup without terms.
+    pub async fn terms(&self) -> Result<BetaTerms> {
         let res = self.http.get(self.url("/terms")).send().await?;
-        if res.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
         let body = json_or_error(res, "beta terms").await?;
         let terms: BetaTerms = serde_json::from_value(body).context("invalid beta terms")?;
         if terms.version.trim().is_empty() || terms.text.trim().is_empty() {
             bail!("index returned empty beta terms");
         }
-        Ok(Some(terms))
+        Ok(terms)
     }
 
     pub async fn register(
         &self,
         email: &str,
         password: &str,
-        accepted: Option<&BetaTerms>,
+        accepted: &BetaTerms,
     ) -> Result<HostSession> {
-        let mut payload = json!({ "email": email, "password": password });
-        if let Some(terms) = accepted {
-            payload["acceptTerms"] = json!(true);
-            payload["termsVersion"] = json!(terms.version);
-        }
+        let payload = json!({
+            "email": email,
+            "password": password,
+            "acceptTerms": true,
+            "termsVersion": accepted.version,
+        });
         let res = self
             .http
             .post(self.url("/hosts/register"))
@@ -622,13 +621,9 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         } => {
             let index = IndexClient::new(&index)?;
             let terms = index.terms().await?;
-            if let Some(terms) = &terms {
-                accept_beta_terms(terms, accept_terms)?;
-            } else {
-                println!("This index has no /terms endpoint (404); continuing with legacy signup.");
-            }
+            accept_beta_terms(&terms, accept_terms)?;
             let password = read_password()?;
-            let s = index.register(&email, &password, terms.as_ref()).await?;
+            let s = index.register(&email, &password, &terms).await?;
             save_session(&path, &s)?;
             println!(
                 "Registered host {} on {}. A 6-digit code was sent to {}: run `ad4m unyt verify-email --code <code>`.",
@@ -766,7 +761,8 @@ mod tests {
         let m = server
             .mock("POST", "/hosts/register")
             .match_body(mockito::Matcher::Json(
-                json!({ "email": "a@b.c", "password": "longpassword" }),
+                json!({ "email": "a@b.c", "password": "longpassword",
+                        "acceptTerms": true, "termsVersion": "beta-v1" }),
             ))
             .with_status(201)
             .with_body(r#"{"hostId":"h1","authToken":"tok","membraneProof":null}"#)
@@ -774,7 +770,14 @@ mod tests {
             .await;
         let s = IndexClient::new(&server.url())
             .unwrap()
-            .register("a@b.c", "longpassword", None)
+            .register(
+                "a@b.c",
+                "longpassword",
+                &BetaTerms {
+                    version: "beta-v1".into(),
+                    text: "terms".into(),
+                },
+            )
             .await
             .unwrap();
         m.assert_async().await;
@@ -1175,10 +1178,10 @@ mod tests {
                 "email":"a@b.c", "password":"longpassword", "acceptTerms":true, "termsVersion":"beta-v1"
             }))).with_body(r#"{"hostId":"h1","authToken":"tok"}"#).create_async().await;
         let index = IndexClient::new(&server.url()).unwrap();
-        let terms = index.terms().await.unwrap().unwrap();
+        let terms = index.terms().await.unwrap();
         accept_beta_terms(&terms, true).unwrap();
         let got = index
-            .register("a@b.c", "longpassword", Some(&terms))
+            .register("a@b.c", "longpassword", &terms)
             .await
             .unwrap();
         assert_eq!(got, session(&server));
@@ -1187,12 +1190,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_missing_terms_are_legacy_not_server_errors_or_invalid_terms() {
-        for (status, body, legacy) in [
-            (404, "", true),
-            (503, r#"{"error":"unavailable"}"#, false),
-            (200, r#"{"version":"","text":""}"#, false),
-            (200, r#"{"version":"beta-v1"}"#, false),
+    async fn missing_unavailable_or_invalid_terms_fail_closed() {
+        for (status, body) in [
+            (404, ""),
+            (503, r#"{"error":"unavailable"}"#),
+            (200, r#"{"version":"","text":""}"#),
+            (200, r#"{"version":"beta-v1"}"#),
         ] {
             let mut server = mockito::Server::new_async().await;
             let request = server
@@ -1202,11 +1205,7 @@ mod tests {
                 .create_async()
                 .await;
             let got = IndexClient::new(&server.url()).unwrap().terms().await;
-            if legacy {
-                assert!(got.unwrap().is_none());
-            } else {
-                assert!(got.is_err());
-            }
+            assert!(got.is_err(), "status {status} must fail closed");
             request.assert_async().await;
         }
     }
