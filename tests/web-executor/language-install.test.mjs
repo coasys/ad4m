@@ -39,10 +39,10 @@
 
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { createRequire } from 'node:module';
 import path from 'node:path';
+import { languageHash, makeSigner } from './language-test-helpers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
@@ -69,45 +69,8 @@ const waitFor = async (what, check, timeoutMs = 5000, pollMs = 100) => {
 
 const URL_ = 'http://web-executor.invalid';
 
-// ── The content address ──
-//
-// CIDv1 (raw codec 0x00) of a sha2-256 multihash over the bundle's bytes,
-// base58btc with the "Qm" prefix — the algorithm host_hash
-// (rust-executor/src/web/languages/mod.rs) and
-// bootstrap-languages/local/generate-seed.mjs compute. A language's
-// address is the hash of its source: fetched bytes verify themselves.
-
-const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-
-const base58Encode = (bytes) => {
-  const digits = [0];
-  for (const byte of bytes) {
-    let carry = byte;
-    for (let j = 0; j < digits.length; j++) {
-      carry += digits[j] << 8;
-      digits[j] = carry % 58;
-      carry = (carry / 58) | 0;
-    }
-    while (carry > 0) {
-      digits.push(carry % 58);
-      carry = (carry / 58) | 0;
-    }
-  }
-  let result = '';
-  for (const byte of bytes) {
-    if (byte !== 0) break;
-    result += BASE58_ALPHABET[0];
-  }
-  for (let i = digits.length - 1; i >= 0; i--) result += BASE58_ALPHABET[digits[i]];
-  return result;
-};
-
-const languageHash = (content) => {
-  const sha256 = createHash('sha256').update(content, 'utf8').digest();
-  const multihash = Buffer.concat([Buffer.from([0x12, 0x20]), sha256]);
-  const cidBytes = Buffer.concat([Buffer.from([0x01, 0x00]), multihash]);
-  return 'Qm' + 'z' + base58Encode(cidBytes);
-};
+// The content address (`languageHash`) and the meta signer (`makeSigner`)
+// live in language-test-helpers.mjs.
 
 // The CIDv1 format (`cidv1_content_hash`, rust-executor/src/content_hash.rs):
 // raw codec 0x55, base32-lower multibase ("b" prefix), so "bafkrei…". The
@@ -126,53 +89,6 @@ const cidv1Hash = (content) => {
 };
 // Pinned by `content_hash::tests::cidv1_hello_world_is_pinned` on the Rust side.
 const NATIVE_CIDV1_HELLO_WORLD = 'bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e';
-
-// ── The meta signature ──
-//
-// `agent::create_signed_expression`: the signature is ed25519 over
-// SHA-256(serialized data + timestamp), and the proof verifies against the
-// author's did:key. `serialized data` is serde_json's: keys in file order.
-// Every meta this test writes has its `data` built in sorted-key order,
-// so the stored JSON, the signature input and the executor's
-// re-serialization are all the same bytes.
-
-const canonicalJson = (value) => JSON.stringify(sortKeys(value));
-const sortKeys = (value) => {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.keys(value).sort().map((key) => [key, sortKeys(value[key])]),
-    );
-  }
-  return value;
-};
-
-// A did:key signer, built on the link-server's own @noble/ed25519 and the
-// did:key codec of its dist/auth.js (`did:key:z` + base58btc(0xed01 ‖
-// pubkey) — the same key format agent::PatchedKeyPair verifies).
-const makeSigner = async () => {
-  const require = createRequire(path.join(root, 'link-server/package.json'));
-  const ed = require('@noble/ed25519');
-  const { publicKeyToDid, signHex } = await import(
-    pathToFileURL(path.join(root, 'link-server/dist/auth.js')).href
-  );
-  const privateKey = ed.utils.randomPrivateKey();
-  const publicKey = await ed.getPublicKeyAsync(privateKey);
-  const did = publicKeyToDid(publicKey);
-  return {
-    did,
-    sign: async (data) => {
-      const timestamp = new Date().toISOString();
-      const message = createHash('sha256').update(canonicalJson(data)).update(timestamp).digest();
-      return {
-        author: did,
-        timestamp,
-        data,
-        proof: { key: `${did}#signing`, signature: await signHex(privateKey, message) },
-      };
-    },
-  };
-};
 
 // The `data` of a language meta expression, in the sorted key order the
 // signature and the executor's re-serialization share.
@@ -312,8 +228,8 @@ async function setUp() {
   ({ startWebExecutor } = await import(path.join(root, 'web-executor/js/node.ts')));
 
   linkServer = await spawnLinkServer();
-  publisher = await makeSigner();
-  stranger = await makeSigner();
+  publisher = await makeSigner(root);
+  stranger = await makeSigner(root);
 
   // The system languages: local bootstrap sources, loaded by address.
   const localDir = path.join(root, 'bootstrap-languages/local');

@@ -1203,6 +1203,8 @@ describe('Run ADAM in this browser', () => {
       const diagnostics = await core.browserDiagnostics();
       const [json] = diagnostics.split('\n\n');
       expect(JSON.parse(json).agent.did).toBe('did:key:z1');
+      // The status view never pulls a full snapshot just to count links.
+      expect((client.perspective as any).snapshotByUUID).toBeUndefined();
       expect(diagnostics).toContain('[log] one');
       expect(diagnostics).toContain('[log] two');
     });

@@ -17,7 +17,7 @@
 //
 //   bash scripts/web-executor/build.sh         # once: web-executor/pkg/node
 //   (cd core && pnpm run build)                # once: core/lib
-//   (cd link-server && npm run build)          # once: dist/
+//   (cd link-server && pnpm run build)         # once: dist/
 //   node tests/web-executor/attach-reload.test.mjs
 //
 // The cases (order matters — they share the store and the link server):
@@ -28,12 +28,11 @@
 //     from the cached bundle (install-by-address), with no page attach.
 //   * others()/onlineAgents()/setOnlineStatus answer — no RPC 500.
 
-import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { createRequire } from 'node:module';
 import path from 'node:path';
+import { languageHash, makeSigner } from './language-test-helpers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
@@ -59,74 +58,6 @@ const waitFor = async (what, check, timeoutMs = 5000, pollMs = 100) => {
 };
 
 const URL_ = 'http://web-executor.invalid';
-const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-
-const base58Encode = (bytes) => {
-  const digits = [0];
-  for (const byte of bytes) {
-    let carry = byte;
-    for (let j = 0; j < digits.length; j++) {
-      carry += digits[j] << 8;
-      digits[j] = carry % 58;
-      carry = (carry / 58) | 0;
-    }
-    while (carry > 0) {
-      digits.push(carry % 58);
-      carry = (carry / 58) | 0;
-    }
-  }
-  let result = '';
-  for (const byte of bytes) {
-    if (byte !== 0) break;
-    result += BASE58_ALPHABET[0];
-  }
-  for (let i = digits.length - 1; i >= 0; i--) result += BASE58_ALPHABET[digits[i]];
-  return result;
-};
-
-// The legacy-format content address (`languageHash` in language-install.test.mjs):
-// a joined neighbourhood's `linkLanguage` names the bundle's hash in this form.
-const languageHash = (content) => {
-  const sha256 = createHash('sha256').update(content, 'utf8').digest();
-  const multihash = Buffer.concat([Buffer.from([0x12, 0x20]), sha256]);
-  const cidBytes = Buffer.concat([Buffer.from([0x01, 0x00]), multihash]);
-  return 'Qm' + 'z' + base58Encode(cidBytes);
-};
-
-const canonicalJson = (value) => JSON.stringify(sortKeys(value));
-const sortKeys = (value) => {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.keys(value).sort().map((key) => [key, sortKeys(value[key])]),
-    );
-  }
-  return value;
-};
-
-const makeSigner = async () => {
-  const require = createRequire(path.join(root, 'link-server/package.json'));
-  const ed = require('@noble/ed25519');
-  const { publicKeyToDid, signHex } = await import(
-    pathToFileURL(path.join(root, 'link-server/dist/auth.js')).href
-  );
-  const privateKey = ed.utils.randomPrivateKey();
-  const publicKey = await ed.getPublicKeyAsync(privateKey);
-  const did = publicKeyToDid(publicKey);
-  return {
-    did,
-    sign: async (data) => {
-      const timestamp = new Date().toISOString();
-      const message = createHash('sha256').update(canonicalJson(data)).update(timestamp).digest();
-      return {
-        author: did,
-        timestamp,
-        data,
-        proof: { key: `${did}#signing`, signature: await signHex(privateKey, message) },
-      };
-    },
-  };
-};
 
 const languageMetaData = (address, author, name) => ({
   address,
@@ -152,7 +83,7 @@ async function setUp() {
   ({ startWebExecutor } = await import(path.join(root, 'web-executor/js/node.ts')));
 
   linkServer = await spawnLinkServer();
-  publisher = await makeSigner();
+  publisher = await makeSigner(root);
 
   const localDir = path.join(root, 'bootstrap-languages/local');
   const sources = {
@@ -267,20 +198,22 @@ const cases = [
     if (!status.isInitialized || status.isUnlocked) {
       fail(`agent after restart: ${JSON.stringify(status)}`);
     }
-    const handle = await handleOf(ad4mB, perspB.uuid);
-    if (!handle) fail('the joined perspective did not come back');
-    if (handle.state !== 'SYNCED') fail(`state after restart: ${handle.state}`);
+    const handle0 = await handleOf(ad4mB, perspB.uuid);
+    if (!handle0) fail('the joined perspective did not come back');
     // The bug's signature: the stored neighbourhood reaches the handle — a
     // restore that dropped it would leave link_language unset forever while
     // state stays Synced.
-    if (handle.neighbourhood?.data?.linkLanguage !== linkAddress) {
-      fail(`restored neighbourhood: ${JSON.stringify(handle.neighbourhood)}`);
+    if (handle0.neighbourhood?.data?.linkLanguage !== linkAddress) {
+      fail(`restored neighbourhood: ${JSON.stringify(handle0.neighbourhood)}`);
     }
     // The agent reloads locked; a page unlocks it before the calls below. The
     // unlock also settles the language's `init`, which retries "main key not
     // found" until the agent unlocks — against the link server's rate limit.
     const unlock = await ad4mB.agent.unlock('attach-b-pass', false);
     if (!unlock.isUnlocked) fail('agent did not unlock');
+    // The attach runs in the background and passes through
+    // installed-but-not-synced, so wait, bounded, for the eventual SYNCED state.
+    const handle = await waitSynced(ad4mB, perspB.uuid, 'sync after restart', 60000);
     return `state ${handle.state}, linkLanguage ${linkAddress.slice(0, 18)}…`;
   }],
   ['after restart: link-language calls answer (no RPC 500)', async () => {

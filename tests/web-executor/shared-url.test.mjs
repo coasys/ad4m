@@ -9,15 +9,14 @@
 //   bash scripts/web-executor/build.sh         # once: web-executor/pkg/node
 //   (cd core && pnpm run build)                # once: core/lib
 //   (cd ad4m-ldk/js && pnpm run build)         # once: lib/
-//   (cd link-server && npm install && npm run build)  # once: dist/
+//   (cd link-server && pnpm install && pnpm run build)  # once: dist/
 //   node tests/web-executor/shared-url.test.mjs
 
-import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { createRequire } from 'node:module';
 import path from 'node:path';
+import { languageHash, makeSigner } from './language-test-helpers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
@@ -44,75 +43,6 @@ const waitFor = async (what, check, timeoutMs = 30000, pollMs = 100) => {
 
 const URL_ = 'http://web-executor.invalid';
 const PASSPHRASE = 'shared-url-pass';
-
-// ── The content address ── (as language-install.test.mjs)
-const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-
-const base58Encode = (bytes) => {
-  const digits = [0];
-  for (const byte of bytes) {
-    let carry = byte;
-    for (let j = 0; j < digits.length; j++) {
-      carry += digits[j] << 8;
-      digits[j] = carry % 58;
-      carry = (carry / 58) | 0;
-    }
-    while (carry > 0) {
-      digits.push(carry % 58);
-      carry = (carry / 58) | 0;
-    }
-  }
-  let result = '';
-  for (const byte of bytes) {
-    if (byte !== 0) break;
-    result += BASE58_ALPHABET[0];
-  }
-  for (let i = digits.length - 1; i >= 0; i--) result += BASE58_ALPHABET[digits[i]];
-  return result;
-};
-
-const languageHash = (content) => {
-  const sha256 = createHash('sha256').update(content, 'utf8').digest();
-  const multihash = Buffer.concat([Buffer.from([0x12, 0x20]), sha256]);
-  const cidBytes = Buffer.concat([Buffer.from([0x01, 0x00]), multihash]);
-  return 'Qm' + 'z' + base58Encode(cidBytes);
-};
-
-// ── The meta signature ── (as language-install.test.mjs)
-const canonicalJson = (value) => JSON.stringify(sortKeys(value));
-const sortKeys = (value) => {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.keys(value).sort().map((key) => [key, sortKeys(value[key])]),
-    );
-  }
-  return value;
-};
-
-const makeSigner = async () => {
-  const require = createRequire(path.join(root, 'link-server/package.json'));
-  const ed = require('@noble/ed25519');
-  const { publicKeyToDid, signHex } = await import(
-    pathToFileURL(path.join(root, 'link-server/dist/auth.js')).href
-  );
-  const privateKey = ed.utils.randomPrivateKey();
-  const publicKey = await ed.getPublicKeyAsync(privateKey);
-  const did = publicKeyToDid(publicKey);
-  return {
-    did,
-    sign: async (data) => {
-      const timestamp = new Date().toISOString();
-      const message = createHash('sha256').update(canonicalJson(data)).update(timestamp).digest();
-      return {
-        author: did,
-        timestamp,
-        data,
-        proof: { key: `${did}#signing`, signature: await signHex(privateKey, message) },
-      };
-    },
-  };
-};
 
 const languageMetaData = (address, author, name) => ({
   address,
@@ -158,7 +88,7 @@ async function setUp() {
   ({ startWebExecutor } = await import(path.join(root, 'web-executor/js/node.ts')));
 
   linkServer = await spawnLinkServer();
-  publisher = await makeSigner();
+  publisher = await makeSigner(root);
 
   const localDir = path.join(root, 'bootstrap-languages/local');
   const sources = {
