@@ -15,6 +15,11 @@ docs/
 docs-src/
 mental-models/
 
+# PROOF ONLY (never merged): the CI files this proof branch changes, so its
+# diff from dev counts as docs only.
+.circleci/
+.github/
+
 # Licence and changelog.
 LICENSE
 CHANGELOG
