@@ -155,7 +155,8 @@ builds it on a PR that touches it, and uploads nothing. A repository admin sets 
 
 Every release file gets its `.sha256` line from `scripts/release-checksum.sh`. A job whose
 signing or deploy secret is not set fails and names it. `build-we.yml` runs the same builds
-unsigned, uploading nothing, on a PR that touches `we` or how it is built. `bump-we.yml`
+unsigned, uploading nothing, on a PR that touches `we` or how it is built; its `ios` job also
+runs the phone app's XCTest suite on a simulator. `bump-we.yml`
 keeps one PR moving `we` to WE `dev`'s head. `agent-tools-release.yml` publishes the agent
 tools the executor compiles in, on an `agent-tools-v<version>` tag. `publish-images.yml` tests and pushes the `identity-store`
 and `link-server` images on their own tags, and writes the digest into the tag's release

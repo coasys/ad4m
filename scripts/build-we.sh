@@ -36,7 +36,7 @@
 #   android       WE_RELEASE_STORE_FILE, WE_RELEASE_STORE_PASSWORD, WE_RELEASE_KEY_ALIAS,
 #                 WE_RELEASE_KEY_PASSWORD (without them: the debug APK)
 #   ios           IOS_PROVISION_PROFILE, the path of an App Store profile whose certificate is in
-#                 the keychain (without it: a simulator build)
+#                 the keychain (without it: a simulator build and the XCTest suite)
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -261,6 +261,16 @@ $drift"
         -destination 'generic/platform=iOS Simulator' -derivedDataPath "$work/derived" \
         "${store_settings[@]}" CODE_SIGNING_ALLOWED=NO build
       check_plist_store "$work/derived/Build/Products/Debug-iphonesimulator/App.app/Info.plist"
+      # The XCTest suite (AppTests) on the first available iPhone simulator. Signed to run locally,
+      # not CODE_SIGNING_ALLOWED=NO: the Keychain tests need a signed test host.
+      sim="$(xcrun simctl list devices available iPhone -j |
+        node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")).devices;
+          const s=Object.keys(d).filter(r=>r.includes("iOS")).sort().reverse().flatMap(r=>d[r]);
+          if(!s.length) process.exit(1); console.log(s[0].udid)')" ||
+        fail "no iPhone simulator is available for the iOS tests"
+      xcodebuild -project App.xcodeproj -scheme App -configuration Debug \
+        -destination "id=$sim" -derivedDataPath "$work/derived" \
+        "${store_settings[@]}" test
     else
       security cms -D -i "$IOS_PROVISION_PROFILE" >"$work/profile.plist"
       profile_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$work/profile.plist"; }
