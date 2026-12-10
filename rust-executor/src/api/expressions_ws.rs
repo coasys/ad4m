@@ -223,23 +223,31 @@ async fn interact_expression(params: Value, ctx: Arc<RequestContext>) -> Result<
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     let read = || Guard::Cap(EXPRESSION_READ_CAPABILITY.clone());
+    // `expression.*` is `.long()`: a language call may run for as long as a
+    // file upload or a store fetch takes, so the client window is the long
+    // one. A shorter timeout rejects client-side while the call runs on,
+    // leaving a write ambiguous.
     map.method::<ExpressionUrlRequest, Option<ExpressionRendered>>(
         "expression.get",
         get_expression,
     )
     .read()
+    .long()
     .guard(read());
     map.method::<ExpressionUrlRequest, Option<String>>("expression.getRaw", get_raw_expression)
         .read()
+        .long()
         .guard(read());
     map.method::<ExpressionManyRequest, Vec<Option<ExpressionManyEntry>>>(
         "expression.getMany",
         get_many_expressions,
     )
     .read()
+    .long()
     .guard(read());
     // The caller signs the new expression as itself (`ctx.acts_as()`).
     map.method::<CreateExpressionRequest, String>("expression.create", create_expression)
+        .long()
         .guard(Guard::Cap(EXPRESSION_CREATE_CAPABILITY.clone()));
     // The web executor answers both 501 (`api/unsupported_wasm.rs`): its
     // language host has no interaction dispatch.
