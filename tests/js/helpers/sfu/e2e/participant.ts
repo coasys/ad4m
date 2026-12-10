@@ -2,7 +2,7 @@
 
 import { ChildProcess, fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import type { SfuQualityPreference, SfuRefusal } from "@coasys/ad4m";
+import type { SfuQualityPreference, SfuRefusal, SfuRoomTarget } from "@coasys/ad4m";
 import type { Command, JoinOptions, Snapshot } from "./protocol.js";
 import type { WorldUser } from "./world.js";
 
@@ -101,7 +101,7 @@ export class Participant {
 
   join(options: JoinOptions): Promise<void> { return this.send({ kind: "join", options }); }
   open(options: JoinOptions): Promise<void> { return this.send({ kind: "open", options }); }
-  rejoin(): Promise<void> { return this.send({ kind: "rejoin" }); }
+  rejoin(sfu?: SfuRoomTarget): Promise<void> { return this.send({ kind: "rejoin", sfu }); }
   leave(): Promise<void> { return this.send({ kind: "leave" }); }
   mute(media: "audio" | "video"): Promise<void> { return this.send({ kind: "mute", media }); }
   unmute(media: "audio" | "video"): Promise<void> { return this.send({ kind: "unmute", media }); }

@@ -81,9 +81,10 @@ pub struct SfuJoin {
     /// The agent's signed statement for this join ([`super::statement`]),
     /// with the session key as its session.
     pub proof: SfuProof,
-    /// The key of the room. A join without a key opens the room, and is
-    /// refused when the room is open: [`SfuError::BadRoomKey`]. A join with
-    /// a key is refused when the room is not open: [`SfuError::UnknownRoom`].
+    /// The key the agent holds for the room it joins, and the only thing
+    /// that gets it into a room another session holds. A key no open room of
+    /// this name has opens a room with that key. A join without a key opens a
+    /// room of its own and gets its key back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_key: Option<SfuRoomKey>,
 }
@@ -147,8 +148,8 @@ pub struct SfuSendData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "request", content = "params", rename_all = "camelCase")]
 pub enum SfuRequest {
-    /// Open a room, or get the room that is open. Reply: [`SfuReply::Room`],
-    /// with the room's key when this request opened the room.
+    /// Open the first room of a name, or get it when it is open. Reply:
+    /// [`SfuReply::Room`].
     StartRoom(SfuStartRoom),
     /// Close a room and end its sessions. Reply: [`SfuReply::Done`].
     StopRoom(SfuRoomRef),
@@ -233,7 +234,7 @@ pub struct SfuSessionPreference {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "reply", content = "value", rename_all = "camelCase")]
 pub enum SfuReply {
-    Room(SfuStartedRoom),
+    Room(SfuRoomInfo),
     Rooms(Vec<SfuRoomInfo>),
     Done(bool),
     Session(SfuJoined),
@@ -242,17 +243,6 @@ pub enum SfuReply {
     Status(SfuNodeStatus),
     CascadePipes(Vec<SfuPipeInfo>),
     QualityPreferences(Vec<SfuSessionPreference>),
-}
-
-/// The reply to [`SfuRequest::StartRoom`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SfuStartedRoom {
-    #[serde(flatten)]
-    pub room: SfuRoomInfo,
-    /// The room's key, only when this request opened the room.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room_key: Option<SfuRoomKey>,
 }
 
 /// The reply to [`SfuRequest::Join`].
@@ -281,10 +271,6 @@ pub enum SfuError {
     Forbidden(String),
     /// The media loop did not answer in time.
     Timeout(String),
-    /// A join with a key to a room that is not open.
-    UnknownRoom(String),
-    /// A join to an open room without its key, or with another key.
-    BadRoomKey(String),
     /// The executor cannot reach the service of the join's target: the
     /// service is local only and on another executor, or its link does not
     /// open.
@@ -308,8 +294,6 @@ impl SfuError {
             SfuError::Unauthorized(_) => 401,
             SfuError::Forbidden(_) => 403,
             SfuError::Timeout(_) => 408,
-            SfuError::UnknownRoom(_) => 404,
-            SfuError::BadRoomKey(_) => 403,
             SfuError::Unreachable(_) => 502,
             SfuError::Failed(_) => 500,
         }
@@ -319,8 +303,6 @@ impl SfuError {
     /// room. The RPC error carries it as its `data.code`.
     pub fn refusal(&self) -> Option<SfuRefusal> {
         match self {
-            SfuError::UnknownRoom(_) => Some(SfuRefusal::UnknownRoom),
-            SfuError::BadRoomKey(_) => Some(SfuRefusal::BadRoomKey),
             SfuError::Unreachable(_) => Some(SfuRefusal::SfuUnreachable),
             _ => None,
         }
@@ -332,8 +314,6 @@ impl SfuError {
             | SfuError::Unauthorized(m)
             | SfuError::Forbidden(m)
             | SfuError::Timeout(m)
-            | SfuError::UnknownRoom(m)
-            | SfuError::BadRoomKey(m)
             | SfuError::Unreachable(m)
             | SfuError::Failed(m) => m,
         }
@@ -551,14 +531,7 @@ mod tests {
             created_at_ms: 1,
         };
         let replies: Vec<SfuResult> = vec![
-            Ok(SfuReply::Room(SfuStartedRoom {
-                room: room_info.clone(),
-                room_key: Some(SfuRoomKey::from("rk".to_string())),
-            })),
-            Ok(SfuReply::Room(SfuStartedRoom {
-                room: room_info.clone(),
-                room_key: None,
-            })),
+            Ok(SfuReply::Room(room_info.clone())),
             Ok(SfuReply::Rooms(vec![room_info])),
             Ok(SfuReply::Done(true)),
             Ok(SfuReply::Session(SfuJoined {
@@ -570,6 +543,7 @@ mod tests {
                     redirect_to: None,
                     stream_mapping: vec!["P0:did:b".into()],
                     room: None,
+                    room_instance: Some("i1".into()),
                 },
                 room_key: Some(SfuRoomKey::from("rk".to_string())),
             })),
@@ -582,6 +556,7 @@ mod tests {
                     revision: 3,
                     participants: vec![],
                 },
+                Some("i1".into()),
             ))),
             Ok(SfuReply::Status(SfuNodeStatus {
                 node_did: "did:node".into(),
@@ -610,8 +585,6 @@ mod tests {
             Err(SfuError::Unauthorized("revoked".into())),
             Err(SfuError::Forbidden("another agent".into())),
             Err(SfuError::Timeout("late".into())),
-            Err(SfuError::UnknownRoom("closed".into())),
-            Err(SfuError::BadRoomKey("no key".into())),
             Err(SfuError::Unreachable("local only".into())),
             Err(SfuError::Failed("full".into())),
         ];
@@ -623,7 +596,7 @@ mod tests {
             .filter_map(|r| r.as_ref().err())
             .map(SfuError::status_code)
             .collect();
-        assert_eq!(codes, [409, 401, 403, 408, 404, 403, 502, 500]);
+        assert_eq!(codes, [409, 401, 403, 408, 502, 500]);
         let refusals: Vec<Option<SfuRefusal>> = replies
             .iter()
             .filter_map(|r| r.as_ref().err())
@@ -636,21 +609,14 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(SfuRefusal::UnknownRoom),
-                Some(SfuRefusal::BadRoomKey),
                 Some(SfuRefusal::SfuUnreachable),
                 None
             ]
         );
         // The refusal codes the SDK reads.
         assert_eq!(
-            serde_json::to_value([
-                SfuRefusal::UnknownRoom,
-                SfuRefusal::BadRoomKey,
-                SfuRefusal::SfuUnreachable
-            ])
-            .unwrap(),
-            serde_json::json!(["unknown-room", "bad-room-key", "sfu-unreachable"])
+            serde_json::to_value(SfuRefusal::SfuUnreachable).unwrap(),
+            serde_json::json!("sfu-unreachable")
         );
         // A key never shows in a debug form, so a log line cannot hold it.
         let join = SfuJoin {
@@ -688,8 +654,11 @@ mod tests {
                 message: SfuDataMessage::new(
                     "did:b".into(),
                     "P2".into(),
-                    "neighbourhood://n".into(),
-                    "r".into(),
+                    crate::sfu::room::RoomId {
+                        neighbourhood_url: "neighbourhood://n".into(),
+                        room_name: "r".into(),
+                        instance: Some("i1".into()),
+                    },
                     "chat".into(),
                     false,
                     b"hi",
@@ -700,6 +669,7 @@ mod tests {
                 roster: SfuRoomRoster {
                     neighbourhood_url: "neighbourhood://n".into(),
                     room_name: "r".into(),
+                    room_instance: Some("i1".into()),
                     revision: 4,
                     participants: vec![SfuRosterParticipant {
                         agent_did: "did:a".into(),

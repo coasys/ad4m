@@ -180,7 +180,7 @@ export type CallEnded =
      *  neighbourhood; `error` carries the executor's message. */
     | { reason: "refused"; error: Error }
     /** The call's SFU service refused the session's room (`sfuRefusal` of
-     *  `error`): `sfu-unreachable` or `bad-room-key` on a rejoin, or any
+     *  `error`): `sfu-unreachable` on a rejoin, or any
      *  room refusal on a resume. Trying again does not help. */
     | { reason: "sfu-lost"; error: Error }
 
@@ -188,13 +188,11 @@ export type CallEnded =
  * The code of an executor's refusal of a room target (`sfu.callJoin`,
  * `sfu.callResume`), else `null`. `sfu-unreachable`: the room's service
  * takes no joins from this executor, or the executor cannot connect to it.
- * `unknown-room`: the room is not open
- * any more. `bad-room-key`: the target's key is not the room's.
  */
 export function sfuRefusal(err: unknown): SfuRefusal | null {
     if (!(err instanceof RpcError)) return null
     const code = (err.data as { code?: unknown } | undefined)?.code
-    return code === "sfu-unreachable" || code === "unknown-room" || code === "bad-room-key" ? code : null
+    return code === "sfu-unreachable" ? code : null
 }
 
 export type SfuEventCallback = (...args: any[]) => void
@@ -373,6 +371,9 @@ export class SfuManager {
      *  landed, else the one the manager was made with. `null`: the room on
      *  this executor's SFU service. */
     private room: SfuRoomTarget | null
+    /** The session's `roomInstance`: its service may hold more rooms of this
+     *  name, and their rosters and data are not this call's. */
+    private roomInstance: string | undefined
     /** This call session's key: a rebuild joins with it again, a user's join
      *  makes a new one. The executor refuses a key a later join from this
      *  device replaced, so a tab that missed its notice cannot take the call back. */
@@ -872,6 +873,7 @@ export class SfuManager {
         }
         this.state.participantId = session.participantId
         this.heldIds.add(session.participantId)
+        this.roomInstance = session.roomInstance
         const room = session.room ?? null
         const moved = !sameRoom(this.room, room)
         this.room = room
@@ -921,31 +923,19 @@ export class SfuManager {
     }
 
     /**
-     * `sfu.callJoin` in this call's room. When the room of the target is not
-     * open any more (`unknown-room`), the join opens a new room through this
-     * executor: the member that joins first after the room closed starts it
-     * again, and the others join its target.
+     * `sfu.callJoin` in this call's room. A rebuild sends the room's target
+     * again: when that room has closed meanwhile, the service opens it with
+     * the same key, so everyone in the call meets there again.
      */
-    private async callJoin(sdpOffer: string): Promise<CallSessionInfo> {
-        const join = (...target: [SfuRoomTarget] | []) =>
-            this.neighbourhood.sfuCallJoin(
-                this.neighbourhoodUrl,
-                this.roomId,
-                sdpOffer,
-                this.deviceId,
-                this.sessionKey,
-                ...target,
-            )
-        const target = this.room
-        if (!target) return join()
-        try {
-            return await join(target)
-        } catch (err) {
-            if (sfuRefusal(err) !== "unknown-room") throw err
-            console.info("SFU: the call's room is closed; opening it again through this executor")
-            this.room = null
-            return join()
-        }
+    private callJoin(sdpOffer: string): Promise<CallSessionInfo> {
+        return this.neighbourhood.sfuCallJoin(
+            this.neighbourhoodUrl,
+            this.roomId,
+            sdpOffer,
+            this.deviceId,
+            this.sessionKey,
+            ...(this.room ? ([this.room] as const) : []),
+        )
     }
 
     /** The room this call is in: the target a member on another executor joins with. `null` before a join landed in a room. */
@@ -1249,10 +1239,11 @@ export class SfuManager {
         )
         this.rosterUnsubscribe = this.neighbourhood.subscribeSfuRoomRoster((roster) => {
             if (!ours(roster) || this.state.peerConnection !== pc) return
-            if (roster.revision <= this.rosterRevision) return
-            this.rosterRevision = roster.revision
+            // Which room of the name is ours is known once the join returns.
             void joined.then(() => {
-                if (this.state.peerConnection !== pc) return
+                if (this.state.peerConnection !== pc || roster.roomInstance !== this.roomInstance) return
+                if (roster.revision <= this.rosterRevision) return
+                this.rosterRevision = roster.revision
                 this.applyRoster(roster.participants, true)
                 this.noticeRoster(pc, roster.participants, roster.revision)
             })
@@ -1835,6 +1826,7 @@ export class SfuManager {
         }
         this.dataChannelUnsubscribe = this.neighbourhood.subscribeSfuDataChannel((message) => {
             if (message.senderParticipantId && message.senderParticipantId === this.state.participantId) return
+            if (message.roomInstance !== this.roomInstance) return
             callback(message)
         })
         return () => {

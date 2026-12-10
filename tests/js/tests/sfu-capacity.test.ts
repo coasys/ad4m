@@ -2,8 +2,9 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import path from "node:path";
+import type { SfuRoomTarget } from "@coasys/ad4m";
 import {
-  joinCall, launch, openTab, receiveProblems, report, servePage,
+  joinCall, launch, openTab, receiveProblems, report, roomOf, servePage,
   type BrowserUser, type Launched,
 } from "../helpers/sfu/browser/browsers.js";
 import type { PageReport } from "../helpers/sfu/browser/page.js";
@@ -214,12 +215,15 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
         }
         // Everyone joins one right after the other, as people do at a meeting's start.
         const room = `capacity-${size}-${Date.now()}`;
+        // The first tab opens the call's SFU room; the others join it, as from the call's pin.
+        let sfuRoom: SfuRoomTarget | undefined;
         for (const user of users) {
           const w = world!.users[user.name];
           await within(joinCall(user, {
             executorUrl: `http://127.0.0.1:${w.port}`, token: w.token, neighbourhoodUrl: world!.url("sfu"),
-            room, name: user.name, video: { width: VIDEO_W, height: VIDEO_H },
+            room, name: user.name, video: { width: VIDEO_W, height: VIDEO_H }, sfu: sfuRoom,
           }), JOIN_TIMEOUT_MS, `${user.name}'s join`);
+          sfuRoom ??= await roomOf(user, JOIN_TIMEOUT_MS);
         }
 
         // Until every tab receives every other, from fresh packets and frames.

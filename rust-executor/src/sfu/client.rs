@@ -158,24 +158,18 @@ pub struct SfuClient {
     events: SfuEventSink,
     /// One link per URL of another service, made on first use.
     links: StdMutex<HashMap<String, Arc<SfuLink>>>,
-    /// The keys of the rooms that the joins of this executor opened or
-    /// joined, by service and room. The least recently used key goes first.
-    room_keys: StdMutex<LruCache<(String, SfuRoomRef), SfuRoomKey>>,
     /// Where each session of this executor lives. Shared with the links.
     sessions: Arc<SfuSessions>,
-    /// Held by a join without a room key, so that of two joins on this
-    /// executor only one opens the room and the other uses its key.
-    opening: tokio::sync::Mutex<()>,
 }
 
-/// How many room keys and sessions the client keeps.
+/// How many sessions the client keeps.
 const KEPT: NonZeroUsize = match NonZeroUsize::new(4096) {
     Some(kept) => kept,
     None => panic!("the limit is not zero"),
 };
 
-/// A join as the RPC handler asks for it. The client adds the room key and
-/// the statement for the service that it sends the join to.
+/// A join as the RPC handler asks for it. The client adds the statement for
+/// the service that it sends the join to, and the room key of the target.
 pub struct SfuCallJoin {
     pub room: SfuRoomRef,
     pub agent_did: String,
@@ -271,9 +265,7 @@ impl SfuClient {
             audience,
             events,
             links: StdMutex::new(HashMap::new()),
-            room_keys: StdMutex::new(LruCache::new(KEPT)),
             sessions,
-            opening: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -316,17 +308,19 @@ impl SfuClient {
         SfuTransport::Link(link)
     }
 
-    /// The service of a room target, as this executor reaches it: the own
-    /// service without a target, the target's URL, or the own service when
-    /// the target is a local-only service of this executor. A local-only
-    /// service of another executor is [`SfuError::Unreachable`].
+    /// The service of a room target, as this executor reaches it: the
+    /// target's URL, or the own service when the target is a local-only
+    /// service of this executor. A local-only service of another executor is
+    /// [`SfuError::Unreachable`]. Without a target: the service `named` by
+    /// the call policy, else the own service.
     fn service_of(
         &self,
         target: Option<&SfuRoomTarget>,
+        named: Option<String>,
         executor: &str,
     ) -> Result<String, SfuError> {
         match target {
-            None => Ok(self.audience.clone()),
+            None => Ok(named.unwrap_or_else(|| self.audience.clone())),
             Some(SfuRoomTarget { url: Some(url), .. }) => Ok(url.clone()),
             Some(target) if target.executor == executor => Ok(self.audience.clone()),
             Some(target) => Err(SfuError::Unreachable(format!(
@@ -336,38 +330,15 @@ impl SfuClient {
         }
     }
 
-    /// The key of `room` on `service` that this executor holds.
-    fn room_key(&self, service: &str, room: &SfuRoomRef) -> Option<SfuRoomKey> {
-        self.room_keys
-            .lock()
-            .expect("room keys poisoned")
-            .get(&(service.to_string(), room.clone()))
-            .cloned()
-    }
-
-    fn keep_room_key(&self, service: &str, room: &SfuRoomRef, key: SfuRoomKey) {
-        self.room_keys
-            .lock()
-            .expect("room keys poisoned")
-            .put((service.to_string(), room.clone()), key);
-    }
-
-    fn drop_room_key(&self, service: &str, room: &SfuRoomRef) {
-        self.room_keys
-            .lock()
-            .expect("room keys poisoned")
-            .pop(&(service.to_string(), room.clone()));
-    }
-
-    /// Join a call for `caller`: in the room of `target` on its service, or
-    /// without a target in the room on the own service. `executor` is the
-    /// DID of this executor.
+    /// Join a call for `caller`: in the room of `target` on its service, with
+    /// the room key of the target. Without a target the join has no key and
+    /// opens a room, on the service that the neighbourhood's call policy
+    /// names, else on the own service. `executor` is the DID of this
+    /// executor.
     ///
-    /// The join gives the room key of the target, else the key this
-    /// executor holds for the room. A join without a key opens the room and
-    /// gets its key. When the key that this executor holds is of a room that
-    /// closed, the join opens the room again. The answer names the room as
-    /// a target, which a member on another executor joins with.
+    /// The executor keeps no room key: an agent presents the key it holds.
+    /// The answer names the room as a target, which the agent and every
+    /// other member joins with.
     pub async fn join(
         &self,
         join: SfuCallJoin,
@@ -375,31 +346,24 @@ impl SfuClient {
         executor: &str,
         caller: &SfuCaller,
     ) -> Result<CallSessionInfo, SfuError> {
-        let service = self.service_of(target, executor)?;
-        let joined = match target.map(|target| target.room_key.clone()) {
-            Some(key) => self.join_on(&service, &join, Some(key), caller).await?,
-            None => match self.room_key(&service, &join.room) {
-                Some(key) => match self.join_on(&service, &join, Some(key), caller).await {
-                    Err(SfuError::UnknownRoom(_)) => {
-                        self.drop_room_key(&service, &join.room);
-                        self.open(&service, &join, caller).await?
-                    }
-                    other => other?,
-                },
-                None => self.open(&service, &join, caller).await?,
-            },
+        let named = match target {
+            Some(_) => None,
+            None => config_store::stored_policy(&join.room.neighbourhood_url)
+                .await
+                .and_then(|policy| policy.service),
         };
+        let service = self.service_of(target, named, executor)?;
+        let key = target.map(|target| target.room_key.clone());
         let SfuJoined {
             mut session,
             room_key,
-        } = joined;
+        } = self.join_on(&service, &join, key, caller).await?;
         if session.participant_id.is_empty() {
             return Ok(session);
         }
         let room_key = room_key.ok_or_else(|| {
             SfuError::Failed("The SFU service answered a join without the room key".into())
         })?;
-        self.keep_room_key(&service, &join.room, room_key.clone());
         session.room = Some(SfuRoomTarget {
             url: (service != LOCAL_AUDIENCE).then_some(service),
             executor: target
@@ -408,24 +372,6 @@ impl SfuClient {
             room_key,
         });
         Ok(session)
-    }
-
-    /// A join without a target and without a key this executor holds. The
-    /// lock makes a second such join wait, and then use the key of the
-    /// first.
-    async fn open(
-        &self,
-        service: &str,
-        join: &SfuCallJoin,
-        caller: &SfuCaller,
-    ) -> Result<SfuJoined, SfuError> {
-        let _opening = self.opening.lock().await;
-        let key = self.room_key(service, &join.room);
-        let joined = self.join_on(service, join, key, caller).await?;
-        if let Some(key) = &joined.room_key {
-            self.keep_room_key(service, &join.room, key.clone());
-        }
-        Ok(joined)
     }
 
     /// Send `join` with `room_key` to `service`, signed for that service.
@@ -473,7 +419,7 @@ impl SfuClient {
     ) -> SfuResult {
         let service = match self.sessions.service_of(&session) {
             Some(service) => service,
-            None => self.service_of(target, executor)?,
+            None => self.service_of(target, None, executor)?,
         };
         let proof = SfuStatement::new(
             SfuAction::Resume,
@@ -491,18 +437,11 @@ impl SfuClient {
         .await
     }
 
-    /// Open a room on the own service before anybody joins it. The client
-    /// keeps the key when this request opened the room, so the joins of
-    /// this executor use it.
+    /// Open a room on the own service before anybody joins it. The first join
+    /// without a key takes it and gets its key.
     pub async fn start_room(&self, start: SfuStartRoom) -> Result<SfuRoomInfo, SfuError> {
-        let room = start.room.clone();
         match self.send(SfuRequest::StartRoom(start)).await? {
-            SfuReply::Room(started) => {
-                if let Some(key) = started.room_key {
-                    self.keep_room_key(&self.audience, &room, key);
-                }
-                Ok(started.room)
-            }
+            SfuReply::Room(room) => Ok(room),
             other => Err(unexpected("startRoom", &other)),
         }
     }
@@ -618,6 +557,7 @@ impl SfuClient {
         let status = self.status().await.map_err(|e| e.to_string())?;
         let now = std::time::SystemTime::now();
         Ok(SfuConfig {
+            executor_service: (self.audience != LOCAL_AUDIENCE).then(|| self.audience.clone()),
             max_participants_per_node: Some(status.max_participants_per_node),
             sfu_peers: status.cascade_peers,
             preferred_sfu_did: status.preferred_node,
@@ -1254,13 +1194,14 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// A join without a target opens the room on the own service and names
-    /// it as a target with the room's key. A second join on the same
-    /// executor needs no target: the executor holds the key. A target with
-    /// a wrong key is refused with `bad-room-key`, and the target of a
-    /// local-only service on another executor with `sfu-unreachable`.
+    /// A join without a target opens a room and names it as a target with the
+    /// room's key. The executor keeps no key: another of its agents without the
+    /// target gets a room of its own, and joins the first room only with the
+    /// target. A target with another key reaches no open room: it opens one
+    /// with that key. The target of a local-only service on another executor
+    /// is refused with `sfu-unreachable`.
     #[tokio::test]
-    async fn a_join_without_a_target_opens_the_room_and_names_its_target() {
+    async fn a_join_without_a_target_opens_a_room_that_only_its_target_reaches() {
         let (sink, _events) = channel_sink();
         let hub = SfuHub::for_tests(sink, LOCAL_AUDIENCE, RESUME_WINDOW).await;
         let client = SfuClient::for_tests(hub.clone(), vec![]);
@@ -1288,7 +1229,7 @@ pub(crate) mod tests {
             hub.service().room_key_of(&room).await
         );
 
-        let second = client
+        let own = client
             .join(
                 call_join(&bob, &room, "b"),
                 None,
@@ -1297,30 +1238,46 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(second.room, Some(target.clone()));
+        assert!(own.room_instance.is_some(), "bob got alice's room");
+        assert_ne!(own.room.unwrap().room_key, target.room_key);
+        assert!(own.stream_mapping.is_empty(), "bob reached alice");
+
+        let joined = client
+            .join(
+                call_join(&bob, &room, "b"),
+                Some(&target),
+                "did:exec:a",
+                &caller_of(&bob),
+            )
+            .await
+            .unwrap();
+        assert_eq!(joined.room, Some(target.clone()));
         assert_eq!(rooms_on(&hub).await, vec![("target-own".to_string(), 2)]);
 
-        let wrong = SfuRoomTarget {
+        let other = SfuRoomTarget {
             room_key: SfuRoomKey::random(),
             ..target.clone()
         };
-        let refused = client
+        let apart = client
             .join(
                 call_join(&carol, &room, "c"),
-                Some(&wrong),
+                Some(&other),
                 "did:exec:a",
                 &caller_of(&carol),
             )
             .await
-            .unwrap_err();
-        assert_eq!(refused.refusal(), Some(SfuRefusal::BadRoomKey), "{refused}");
+            .unwrap();
+        assert!(apart.stream_mapping.is_empty(), "carol reached a room");
+        assert_eq!(apart.room, Some(other));
+        let before = rooms_on(&hub).await;
 
+        let dave = Arc::new(TestSigner::generate());
         let refused = client
             .join(
-                call_join(&carol, &room, "c"),
+                call_join(&dave, &room, "d"),
                 Some(&target),
                 "did:exec:b",
-                &caller_of(&carol),
+                &caller_of(&dave),
             )
             .await
             .unwrap_err();
@@ -1331,10 +1288,80 @@ pub(crate) mod tests {
         );
         assert_eq!(
             rooms_on(&hub).await,
-            vec![("target-own".to_string(), 2)],
+            before,
             "a refused join added a session"
         );
         hub.service().shutdown().await;
+    }
+
+    /// A join without a target goes to the service that the neighbourhood's
+    /// call policy names, from an executor with a service of its own, and the
+    /// answer's target names that URL. `sfu.getConfig` reports the policy's
+    /// service, and the executor's own public one only when it has one.
+    #[tokio::test]
+    async fn a_join_without_a_target_goes_to_the_service_the_policy_names() {
+        use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+        use crate::types::DecoratedNeighbourhoodExpression;
+
+        let (named_sink, _named_events) = channel_sink();
+        let (named_hub, url) = listening_hub(named_sink, RESUME_WINDOW).await;
+        let (own_sink, _own_events) = channel_sink();
+        let own_hub = SfuHub::for_tests(own_sink, LOCAL_AUDIENCE, RESUME_WINDOW).await;
+        let own = SfuClient::for_tests(own_hub.clone(), vec![]);
+
+        let (perspective, _shapes, context) = setup_perspective_no_llm(&[]).await;
+        let space = format!("neighbourhood://sfu-policy/{}", uuid::Uuid::new_v4());
+        let uuid = perspective
+            .persisted
+            .update(|handle| {
+                handle.shared_url = Some(space.clone());
+                handle.neighbourhood = Some(DecoratedNeighbourhoodExpression {
+                    author: crate::agent::did(),
+                    ..Default::default()
+                });
+                handle.uuid.clone()
+            })
+            .await;
+        crate::perspectives::register_perspective(uuid.clone(), perspective.clone());
+        let policy = config_store::CallPolicy {
+            service: Some(url.clone()),
+            ..Default::default()
+        };
+        config_store::write_policy(&space, &policy, &context)
+            .await
+            .unwrap();
+
+        let alice = Arc::new(TestSigner::generate());
+        let room = SfuRoomRef {
+            neighbourhood_url: space.clone(),
+            room_name: "named".into(),
+        };
+        let joined = own
+            .join(
+                call_join(&alice, &room, "a"),
+                None,
+                "did:exec:a",
+                &caller_of(&alice),
+            )
+            .await
+            .unwrap();
+        let target = joined.room.unwrap();
+        assert_eq!(target.url.as_deref(), Some(url.as_str()));
+        assert_eq!(target.executor, "did:exec:a");
+        assert_eq!(rooms_on(&named_hub).await, vec![("named".to_string(), 1)]);
+        assert!(rooms_on(&own_hub).await.is_empty(), "a room opened here");
+
+        let config = own.get_config(&space, "did:key:member").await.unwrap();
+        assert_eq!(config.service.as_deref(), Some(url.as_str()));
+        assert_eq!(config.executor_service, None);
+        let (remote_sink, _remote_events) = channel_sink();
+        let using_it = SfuClient::for_remote_tests(&url, remote_sink);
+        let config = using_it.get_config(&space, "did:key:member").await.unwrap();
+        assert_eq!(config.executor_service.as_deref(), Some(url.as_str()));
+
+        crate::perspectives::unregister_perspective(&uuid);
+        named_hub.service().shutdown().await;
+        own_hub.service().shutdown().await;
     }
 
     /// A target with a URL sends the join to that service, not the own one,
@@ -1412,11 +1439,10 @@ pub(crate) mod tests {
         a_hub.service().shutdown().await;
     }
 
-    /// The key that an executor holds is of a room that closed: a join
-    /// without a target opens the room again with a new key. A join with
-    /// the old target is refused with `unknown-room`.
+    /// A join with the target of a room that closed opens it again with the
+    /// same key; a join without a target gets a key of its own.
     #[tokio::test]
-    async fn a_join_with_the_key_of_a_closed_room_opens_it_again() {
+    async fn the_target_of_a_closed_room_opens_it_again() {
         let (sink, _events) = channel_sink();
         let hub = SfuHub::for_tests(sink, LOCAL_AUDIENCE, RESUME_WINDOW).await;
         let client = SfuClient::for_tests(hub.clone(), vec![]);
@@ -1443,7 +1469,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(hub.service().room_key_of(&room).await.is_none());
 
-        let refused = client
+        let again = client
             .join(
                 call_join(&bob, &room, "b"),
                 Some(&old),
@@ -1451,31 +1477,30 @@ pub(crate) mod tests {
                 &caller_of(&bob),
             )
             .await
-            .unwrap_err();
+            .unwrap();
+        assert_eq!(again.room, Some(old.clone()));
         assert_eq!(
-            refused.refusal(),
-            Some(SfuRefusal::UnknownRoom),
-            "{refused}"
+            Some(old.room_key.clone()),
+            hub.service().room_key_of(&room).await
         );
 
         let new = client
             .join(
-                call_join(&bob, &room, "b"),
+                call_join(&alice, &room, "a"),
                 None,
                 "did:exec:a",
-                &caller_of(&bob),
+                &caller_of(&alice),
             )
             .await
             .unwrap()
             .room
             .unwrap();
         assert_ne!(new.room_key, old.room_key, "the new room has a new key");
-        assert_eq!(Some(new.room_key), hub.service().room_key_of(&room).await);
         hub.service().shutdown().await;
     }
 
-    /// `start_room` keeps the key of the room it opens, so the first join
-    /// on this executor needs no target.
+    /// The first join without a target takes the room that `start_room`
+    /// opened, and gets its key.
     #[tokio::test]
     async fn a_started_room_takes_a_join_without_a_target() {
         let (sink, _events) = channel_sink();

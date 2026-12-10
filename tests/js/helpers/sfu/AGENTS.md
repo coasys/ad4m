@@ -8,7 +8,7 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | `test-sfu-turn`: calls through a real TURN relay with executor-minted credentials (under a minute after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-turn` does both); Docker | no CI job: run it by hand when `sfu_ice_servers`, credential minting or the SDK's ICE server handling changes |
 | `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
-| `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21, T22, T23), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
+| `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21, T22, T23, T24), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
 - **The SFU's two modes.** With `SFU_PROCESS=1`, every executor a suite
   starts runs its SFU service in a child process (`AD4M_SFU_PROCESS=true`,
@@ -29,8 +29,7 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   (`--sfu-service-public-url`, `--sfu-service-listen`); executor 2 uses its
   service (`--sfu-service-url`). A user on each joins one room through their
   own executor: the second join passes the room target (`target`) that the
-  first join returned (`room`), because the service takes a join to an open
-  room only with its key. T22 waits for each user's roster event to list both
+  first join returned (`room`): only its key leads to that room. T22 waits for each user's roster event to list both
   sessions and for each peer to hear the other's tone. Then executor 2
   restarts on its data (`runExecutor`, no init) and its user asks
   `sfu.callResume` with the target, which must answer `listed: true` with
@@ -48,6 +47,22 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   and erin on executor 1 joins with its target: `join()` must reject with
   `sfu-unreachable` (`CommandError.refusal`). Logs: `node1.log` to
   `node3.log` in the run directory.
+
+- **The call pin in the harness.** A join without a room target opens a room
+  of its own, so the harness hands the room on, as an app does from the
+  call's pin: `Call.join` and `rejoin` pass the room of someone already in the
+  call, and in an empty call the first participant joins alone. The browser
+  suites pass the first tab's room (`roomOf`), and `InstrumentedClient`
+  keeps the pin per call and shares it between the users of one node.
+
+- **T24 the policy names the service.** Three Holochain executors with a
+  user each, and a fourth that is a member of no neighbourhood. bob
+  (executor B, which serves its SFU) writes a call policy naming B's service
+  in one neighbourhood and the fourth executor's in another. In each, alice
+  (executor A) joins without a target: the room must be on the named service,
+  and carol (executor C) joins with it. Only the named service may list the
+  room. Needs the test languages prepared in Holochain mode. Logs:
+  `t24-<user>.log` and `external.log` in the run directory.
 
 - **T21 executor logs.** T21 starts its own two executors. Each one's stdout
   and stderr go to `executor-node1.log` and `executor-node2.log` in the

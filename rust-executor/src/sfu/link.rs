@@ -226,7 +226,8 @@ impl Open {
 /// roster without a lost session.
 #[derive(Default)]
 struct Rosters {
-    rooms: HashMap<SfuRoomRef, Vec<SfuRosterParticipant>>,
+    /// Keyed by room and instance.
+    rooms: HashMap<(SfuRoomRef, Option<String>), Vec<SfuRosterParticipant>>,
     /// The highest revision carried. One sequence covers every room.
     revision: u64,
 }
@@ -238,31 +239,42 @@ impl Rosters {
             neighbourhood_url: roster.neighbourhood_url.clone(),
             room_name: roster.room_name.clone(),
         };
+        let key = (room, roster.room_instance.clone());
         if roster.participants.is_empty() {
-            self.rooms.remove(&room);
+            self.rooms.remove(&key);
         } else {
-            self.rooms.insert(room, roster.participants.clone());
+            self.rooms.insert(key, roster.participants.clone());
         }
     }
 
     /// The roster of `session`'s room without it, newer than every roster
     /// carried, for its agent.
     fn without(&mut self, session: &SfuSessionRef) -> SfuEvent {
-        let participants: Vec<SfuRosterParticipant> = self
+        // A room's roster arrives before the reply that made the session, so
+        // the one that lists it is known.
+        let (room_instance, participants) = self
             .rooms
-            .get(&session.room)
-            .map(|participants| {
-                participants
+            .iter()
+            .find(|((room, _), participants)| {
+                *room == session.room
+                    && participants
+                        .iter()
+                        .any(|p| p.participant_id == session.participant_id)
+            })
+            .map(|((_, instance), participants)| {
+                let rest = participants
                     .iter()
                     .filter(|p| p.participant_id != session.participant_id)
                     .cloned()
-                    .collect()
+                    .collect();
+                (instance.clone(), rest)
             })
             .unwrap_or_default();
         self.revision += 1;
         let roster = SfuRoomRoster {
             neighbourhood_url: session.room.neighbourhood_url.clone(),
             room_name: session.room.room_name.clone(),
+            room_instance,
             revision: self.revision,
             participants,
         };

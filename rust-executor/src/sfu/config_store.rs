@@ -1,7 +1,8 @@
 //! A neighbourhood's call policy, stored as a link in the neighbourhood.
 //!
 //! The policy is the part of the call config every member's client must
-//! agree on: `mode` and `maxMeshParticipants`. It is a link
+//! agree on: `mode`, `maxMeshParticipants` and the SFU `service` that holds
+//! the space's rooms. It is a link
 //! `<neighbourhood url> ad4m://sfu_config <literal:json:…>`, shared like any
 //! other link, so every member's executor reads the same policy and it
 //! survives restarts. Any member can add links, so only one author counts:
@@ -18,6 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{did_for_context, AgentContext};
+use crate::config_file::is_websocket_url;
 use crate::perspectives::all_perspectives;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkQuery, LinkStatus};
@@ -35,6 +37,9 @@ pub const MAX_MESH_PARTICIPANTS: u32 = (MAX_ROOM_CAPACITY / 4) as u32;
 pub struct CallPolicy {
     pub mode: String,
     pub max_mesh_participants: u32,
+    /// [`SfuConfig::service`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 impl Default for CallPolicy {
@@ -43,6 +48,7 @@ impl Default for CallPolicy {
         CallPolicy {
             mode: defaults.mode,
             max_mesh_participants: defaults.max_mesh_participants,
+            service: defaults.service,
         }
     }
 }
@@ -53,13 +59,15 @@ impl CallPolicy {
         SfuConfig {
             mode: self.mode,
             max_mesh_participants: self.max_mesh_participants,
+            service: self.service,
             ..Default::default()
         }
     }
 }
 
 /// The policy in `config`, once it is valid to store: a known mode, a mesh
-/// limit in range, and no executor field (SFU nodes, capacity, ICE servers).
+/// limit in range, a `ws://` or `wss://` service if any, and no executor field
+/// (SFU nodes, capacity, ICE servers).
 pub fn call_policy(config: SfuConfig) -> Result<CallPolicy, String> {
     match config.mode.as_str() {
         "gateway" | "designated" | "mesh" | "cascaded" => {}
@@ -80,6 +88,7 @@ pub fn call_policy(config: SfuConfig) -> Result<CallPolicy, String> {
         ),
         ("preferredSfuDid", config.preferred_sfu_did.is_some()),
         ("iceServers", !config.ice_servers.is_empty()),
+        ("executorService", config.executor_service.is_some()),
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
@@ -100,9 +109,18 @@ pub fn call_policy(config: SfuConfig) -> Result<CallPolicy, String> {
         ));
     }
 
+    if let Some(service) = config.service.as_deref() {
+        if !is_websocket_url(service) {
+            return Err(format!(
+                "service must be a ws:// or wss:// URL, not '{service}'"
+            ));
+        }
+    }
+
     Ok(CallPolicy {
         mode: config.mode,
         max_mesh_participants: config.max_mesh_participants,
+        service: config.service,
     })
 }
 
@@ -155,14 +173,16 @@ fn from_literal(target: &str) -> Option<CallPolicy> {
     Some(CallPolicy {
         mode: config.mode,
         max_mesh_participants: config.max_mesh_participants,
+        service: config.service,
     })
 }
 
 /// The policy that counts among `links`: the newest validly signed one by
 /// `creator` that parses. Timestamps are RFC 3339 in UTC, so they order as
 /// strings. `maxMeshParticipants` is clamped to the range `setConfig`
-/// accepts: a link written past that check (by hand, or by another build)
-/// must not set a room's capacity.
+/// accepts, and a `service` that is no WebSocket URL is dropped: a link
+/// written past that check (by hand, or by another build) must not set a
+/// room's capacity or send a join elsewhere.
 fn creators_latest(links: &[DecoratedLinkExpression], creator: &str) -> Option<CallPolicy> {
     links
         .iter()
@@ -172,6 +192,7 @@ fn creators_latest(links: &[DecoratedLinkExpression], creator: &str) -> Option<C
         .map(|(_, mut policy)| {
             policy.max_mesh_participants =
                 policy.max_mesh_participants.clamp(2, MAX_MESH_PARTICIPANTS);
+            policy.service = policy.service.filter(|url| is_websocket_url(url));
             policy
         })
 }
@@ -290,6 +311,7 @@ mod tests {
         CallPolicy {
             mode: mode.into(),
             max_mesh_participants,
+            service: None,
         }
     }
 
@@ -383,6 +405,43 @@ mod tests {
         assert_eq!(read(0), 2);
         assert_eq!(read(4_000_000_000), MAX_MESH_PARTICIPANTS);
         assert_eq!(read(8), 8);
+    }
+
+    /// The service of a policy survives the link, `setConfig` stores only a
+    /// WebSocket URL, and a hand-written link cannot inject anything else.
+    #[test]
+    fn the_policy_names_a_websocket_service_or_none() {
+        let named = |service: &str| CallPolicy {
+            service: Some(service.into()),
+            ..policy("designated", 4)
+        };
+        let written = |service: &str| {
+            let target = to_literal(&named(service)).unwrap();
+            let links = [link(
+                "did:creator",
+                "2026-10-01T00:00:00.000Z",
+                target,
+                true,
+            )];
+            creators_latest(&links, "did:creator").unwrap()
+        };
+        for url in ["ws://sfu.example.org:9000", "wss://sfu.example.org/sfu"] {
+            assert_eq!(written(url), named(url));
+            assert_eq!(
+                call_policy(named(url).into_config()).unwrap().service,
+                Some(url.to_string())
+            );
+        }
+        for url in ["", "https://sfu.example.org", "local", "file:///etc"] {
+            assert_eq!(written(url), policy("designated", 4), "{url}");
+            let refused = call_policy(named(url).into_config()).unwrap_err();
+            assert!(refused.contains("ws://"), "{refused}");
+        }
+        let own = SfuConfig {
+            executor_service: Some("wss://sfu.example.org".into()),
+            ..config("designated")
+        };
+        assert!(call_policy(own).unwrap_err().contains("executorService"));
     }
 
     /// The creator's write lands as a link in the neighbourhood's perspective,

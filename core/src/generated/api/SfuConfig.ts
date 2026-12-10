@@ -2,10 +2,11 @@
 import type { IceServer } from "./IceServer";
 
 /**
- * A neighbourhood's call configuration. Only `mode` and
- * `maxMeshParticipants` are stored in the neighbourhood (see
- * `sfu::config_store`); `sfu.getConfig` fills the node fields and
- * `iceServers` from the executor, and `sfu.setConfig` refuses them.
+ * A neighbourhood's call configuration. Only `mode`,
+ * `maxMeshParticipants` and `service` are stored in the neighbourhood (see
+ * `sfu::config_store`); `sfu.getConfig` fills the node fields,
+ * `executorService` and `iceServers` from the executor, and `sfu.setConfig`
+ * refuses them.
  */
 export type SfuConfig = { 
 /**
@@ -13,8 +14,8 @@ export type SfuConfig = {
  */
 mode: "mesh" | "designated" | "gateway" | "cascaded", 
 /**
- * Not stored, and `sfu.setConfig` refuses it: a client always joins
- * its own executor's SFU.
+ * Not stored, and `sfu.setConfig` refuses it: `service` names where
+ * the rooms live.
  */
 designatedPeer?: string, 
 /**
@@ -25,6 +26,20 @@ fallback: "mesh" | "designated" | "gateway" | "cascaded",
  * Maximum participants before mesh is degraded.
  */
 maxMeshParticipants: number, 
+/**
+ * The SFU service that the space's rooms live on, a `ws://` or
+ * `wss://` URL: the public URL of an executor that serves its SFU, a
+ * member's or not. A join without a room target goes there. Without it
+ * such a join goes to the joiner's executor's service. Stored in the
+ * neighbourhood.
+ */
+service?: string, 
+/**
+ * The URL of the SFU service this executor uses, when other executors
+ * can reach it (`sfu_service_public_url`, or `sfu_service_url`), as
+ * `sfu.getConfig` reports it. Not stored in the neighbourhood.
+ */
+executorService?: string, 
 /**
  * This node's cascade peers (`--sfu-cascade-peers`), as
  * `sfu.getConfig` reports them. Not stored in the neighbourhood.

@@ -116,12 +116,12 @@ export interface SessionCreateOptions {
      * The SFU room to join: the target that another member's session reported
      * (`topology-changed`, `session.sfuRoom`). The executor joins that room on its service,
      * also when the service is not its own. With `topology: "auto"`, a target selects the SFU.
-     * Without one, the session joins the room on this executor's service and opens it.
+     * Without one, the session opens a room of its own, on the service the call policy names,
+     * else on this executor's: pass the target to be in the same room as another member.
      *
-     * When the service does not know the room any more (`unknown-room`), the session opens a
-     * new room through this executor. When the executor cannot reach the service
-     * (`sfu-unreachable`) or the key is wrong (`bad-room-key`), `join()` rejects with an
-     * error whose code `sfuRefusal(err)` returns.
+     * A target whose room has closed opens it again with the same key, so everyone with the
+     * target still meets there. When the executor cannot reach the service
+     * (`sfu-unreachable`), `join()` rejects with an error whose code `sfuRefusal(err)` returns.
      */
     sfu?: SfuRoomTarget
 }

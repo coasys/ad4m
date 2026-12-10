@@ -13,6 +13,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { SfuRoomTarget } from "@coasys/ad4m";
 import { chromium, firefox, webkit, type Browser, type BrowserContext, type BrowserType, type Page } from "playwright-core";
 import { installCallHarness, PAGE, type Inbound, type JoinArgs, type PageReport } from "./page.js";
 
@@ -149,6 +150,14 @@ export async function openTab(browser: Browser, kind: BrowserKind, name: string,
 
 export async function joinCall(user: BrowserUser, args: JoinArgs): Promise<void> {
   await user.page.evaluate((a) => (window as any).__call.join(a), args);
+}
+
+/** The SFU room the tab joined: what an app pins in the call for the others to join. */
+export async function roomOf(user: BrowserUser, timeoutMs = 60_000): Promise<SfuRoomTarget> {
+  const handle = await user.page.waitForFunction(() => (window as any).__call.joined(), undefined, { polling: 100, timeout: timeoutMs });
+  const { room, error } = (await handle.jsonValue()) as { room: SfuRoomTarget | null; error: string | null };
+  if (!room) throw new Error(`${user.name}'s ${user.kind} tab did not join: ${error}`);
+  return room;
 }
 
 /** The device id the SDK keeps in the tab's profile (`defaultDeviceId`), or null before a join made one. */

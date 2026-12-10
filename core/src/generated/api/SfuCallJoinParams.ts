@@ -27,11 +27,10 @@ sessionKey: string,
 acceptRedirect?: boolean, 
 /**
  * The room to join, as the `room` of another member's session gives
- * it: on its service, with its key. Without a target the executor
- * joins the room on its own service, and opens it when it is not open.
- * A refusal carries its code in the error data ([`SfuRefusalData`]):
- * `sfu-unreachable` for a service this executor cannot reach,
- * `unknown-room` for a room that is not open on the service,
- * `bad-room-key` for a wrong key.
+ * it: on its service, with its key; the service opens a room with that
+ * key when none has it. Without a target the join opens a room on the
+ * service the call policy names, else on this executor's. A refusal
+ * carries its code in the error data ([`SfuRefusalData`]):
+ * `sfu-unreachable` for a service this executor cannot reach.
  */
 target?: SfuRoomTarget, };

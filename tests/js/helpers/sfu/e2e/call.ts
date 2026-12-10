@@ -65,7 +65,9 @@ export class Call {
    * Bring `names` into the call: each starts a process and joins. Concurrently unless `oneByOne`.
    * `device` is the device they call from (unset: each process its own); `failOffer` makes the join fail;
    * `relayOnly` lets their media take only the relay of the call's ICE servers;
-   * `sfu` is the room target they join with.
+   * `sfu` is the room target they join with. Unset, each joins the room of someone already in the
+   * call, as an app does from the call's pin; in an empty call the first joins alone, and the others
+   * join its room.
    */
   async join(
     names: string[],
@@ -80,12 +82,36 @@ export class Call {
         ...this.options(participant, device),
         ...(failOffer ? { failOffer } : {}),
         ...(relayOnly ? { relayOnly } : {}),
-        ...(sfu ? { sfu } : {}),
+        ...(await this.targetFor(name, sfu)),
       });
       this.present.add(name);
     };
-    if (oneByOne) for (const name of names) await joinOne(name);
-    else await Promise.all(names.map(joinOne));
+    if (oneByOne) {
+      for (const name of names) await joinOne(name);
+      return;
+    }
+    let together = names;
+    if (!sfu && names.length > 1 && !(await this.roomOfOthers(names[0]))) {
+      await joinOne(names[0]);
+      together = names.slice(1);
+    }
+    await Promise.all(together.map(joinOne));
+  }
+
+  /** The `sfu` join option for `name`: `given`, else the room of someone else in the call. */
+  private async targetFor(name: string, given?: SfuRoomTarget): Promise<{ sfu?: SfuRoomTarget }> {
+    const sfu = given ?? (await this.roomOfOthers(name));
+    return sfu ? { sfu } : {};
+  }
+
+  /** The SFU room of someone in the call other than `name`; none in an empty or a mesh call. */
+  private async roomOfOthers(name: string): Promise<SfuRoomTarget | undefined> {
+    for (const other of this.present) {
+      if (other === name) continue;
+      const { room } = await this.who(other).snapshot();
+      if (room) return room;
+    }
+    return undefined;
   }
 
   /** `name` opens the space's call session on `device` without joining, as a tab that shows the space. */
@@ -139,7 +165,7 @@ export class Call {
   }
 
   async rejoin(name: string): Promise<void> {
-    await this.who(name).rejoin();
+    await this.who(name).rejoin(await this.roomOfOthers(name));
     this.present.add(name);
   }
 

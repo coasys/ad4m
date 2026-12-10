@@ -31,6 +31,8 @@ if (typeof (globalThis as any).addEventListener !== "function") {
 
 let client: Ad4mClient | null = null;
 let session: Session | null = null;
+/** The room target `session` was made with, as JSON. */
+let sessionTarget: string | undefined;
 let options: JoinOptions | null = null;
 let tone: Source | null = null;
 let camera: Source | null = null;
@@ -111,7 +113,14 @@ async function open(opts: JoinOptions): Promise<Session> {
   if (!perspective) throw new Error(`no perspective for ${opts.perspectiveUuid ?? opts.neighbourhoodUrl}`);
   const proxy = perspective.getNeighbourhoodProxy();
 
+  // A session joins the target it was made with: an app that joins another
+  // room's target makes a new session.
+  if (session?.getState() === "idle" && opts.sfu && JSON.stringify(opts.sfu) !== sessionTarget) {
+    await session.destroy();
+    session = null;
+  }
   if (!session) {
+    sessionTarget = JSON.stringify(opts.sfu);
     // As an app does (WE's call adapter): the space's stored policy decides the topology.
     // The executor always has a config, so an error here is a failure to report,
     // not a reason to join in mesh.
@@ -172,7 +181,7 @@ async function run(command: Command): Promise<unknown> {
       await open(command.options);
       return;
     case "rejoin":
-      return join(options!);
+      return join({ ...options!, ...(command.sfu ? { sfu: command.sfu } : {}) });
     case "leave":
       await session?.leave();
       state.roster.clear();

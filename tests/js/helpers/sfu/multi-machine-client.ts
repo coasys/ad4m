@@ -41,6 +41,9 @@ interface ClientArgs {
   outputDir: string;
   label: string;
   audioToneHz: number;
+  /** The room every machine joins: the executor's DID and the room's key. */
+  executorDid: string;
+  roomKey: string;
 }
 
 function parseArgs(): ClientArgs {
@@ -59,6 +62,8 @@ function parseArgs(): ClientArgs {
     outputDir: get("--output-dir", "/tmp/sfu-verify"),
     label: get("--label", hostname()),
     audioToneHz: Number(get("--tone-hz", "440")),
+    executorDid: get("--executor-did", ""),
+    roomKey: get("--room-key", ""),
   };
 }
 
@@ -152,6 +157,7 @@ async function main(): Promise<void> {
       },
       neighbourhoodUrl: args.neighbourhoodUrl,
       roomName: args.roomName,
+      room: { executor: args.executorDid, roomKey: args.roomKey },
     });
     result.joinDurationMs = joinMs;
     result.participantId = session.participantId;

@@ -56,7 +56,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Call** (SDK `Session` in `core/src/neighbourhood/Session.ts`, `createSession`, `SessionTopology`): An audio and video connection among members of a neighbourhood. Media goes directly between the participants (mesh) or through the executor's SFU. In RPC pages, "method call" names a request to an RPC method. Example: "Three members join the call through the SFU." [Neighbourhood calls](perspectives/neighbourhoods/calls.md)
 
-**Call policy** (`CallPolicy`, `SfuConfig`, link predicate `ad4m://sfu_config`): A link by the neighbourhood creator that sets the neighbourhood's call mode and mesh size. The call modes are `mesh`, `designated`, `gateway` and `cascaded`. Example: "The call policy sets the call mode `designated`." [SFU](agents/executor/services/sfu.md)
+**Call policy** (`CallPolicy`, `SfuConfig`, link predicate `ad4m://sfu_config`): A link by the neighbourhood creator that sets the neighbourhood's call mode and mesh size, and can name the SFU service for its rooms. The call modes are `mesh`, `designated`, `gateway` and `cascaded`. Example: "The call policy sets the call mode `designated`." [SFU](agents/executor/services/sfu.md)
 
 **Bot** (`KeyLife::Bot`, `byBot`): A device key that a person's key log lists with the **bot mark**, and the agent that signs with it. It does not speak for the person. Example: "The bot writes a link, and the link has `person` and `byBot`." [Bots](agents/identity/person-identity/bots.md)
 
@@ -258,9 +258,9 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Session** (`Session` in `agent/session.rs`): The identity of a connection: a principal, its capabilities and its grant. The executor checks it again on each request and each event. The SDK's call object `Session` in `core/src/neighbourhood/Session.ts` is a call, and an MCP session holds one session. Example: "The executor opens a session from the token on each socket." [Sessions](agents/access/sessions.md)
 
-**SFU room** (`SfuRoom`): One call on the executor's SFU, keyed by neighbourhood URL and room name. The bare word "room" is ambiguous: write "SFU room" or "link-server room". Example: "`sfu.callJoin` puts the caller in the SFU room." [SFU](agents/executor/services/sfu.md)
+**SFU room** (`SfuRoom`): One call on an SFU service, with a neighbourhood URL, a room name and its own room key. The bare word "room" is ambiguous: write "SFU room" or "link-server room". Example: "`sfu.callJoin` puts the caller in the SFU room." [SFU](agents/executor/services/sfu.md)
 
-**SFU room target** (`SfuRoomTarget`, `CallSessionInfo.room`, `SessionCreateOptions.sfu`): Where an SFU room is: the URL of its SFU service (none for a local-only service), the executor that opened the target, and the room's key, which the service mints when it opens the room. Every join returns it, and a member on another executor joins the same room with it. Example: "Bob's executor sends his join to the service that the SFU room target names." [SFU](agents/executor/services/sfu.md)
+**SFU room target** (`SfuRoomTarget`, `CallSessionInfo.room`, `SessionCreateOptions.sfu`): Where an SFU room is: the URL of its SFU service (none for a local-only service), the executor whose join returned the target, and the room's key, which the service mints for a join that carries none. The key outlives its room: a join with it opens the room again. Every join returns the target, and a member on another executor joins the same room with it. Example: "Bob's executor sends his join to the service that the SFU room target names." [SFU](agents/executor/services/sfu.md)
 
 **SFU statement** (`SfuStatement`, signing domain `coasys:sfu-join:v1`): The statement an agent's key signs so that an executor can join or resume the agent's session on an SFU service. It names the service, the SFU room, the session and an expiry. Example: "The shared SFU service checks the SFU statement against the agent's `did:key`." [SFU](agents/executor/services/sfu.md)
 

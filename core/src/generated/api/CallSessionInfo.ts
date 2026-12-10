@@ -5,7 +5,14 @@ import type { SfuRoomTarget } from "./SfuRoomTarget";
  * Result of a `call_join` — SDP answer + optional cascade redirect +
  * stream mapping for the joining peer.
  */
-export type CallSessionInfo = { roomName: string, neighbourhoodUrl: string, participantId: string, sdpAnswer: string, 
+export type CallSessionInfo = { roomName: string, neighbourhoodUrl: string, participantId: string, 
+/**
+ * Which room of this name the session is in. One name can hold several
+ * rooms at once, opened by joins that named none; each roster and data
+ * message carries the same value. Not a secret. Absent for the first
+ * room of the name.
+ */
+roomInstance?: string, sdpAnswer: string, 
 /**
  * When set, the join was not served here: the caller should join this
  * DID's SFU node instead (cascade load redirect). Only a `callJoin` with

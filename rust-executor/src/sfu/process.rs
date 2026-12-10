@@ -706,6 +706,7 @@ mod tests {
         let roster = SfuRoomRoster {
             neighbourhood_url: room().neighbourhood_url,
             room_name: room().room_name,
+            room_instance: None,
             revision: 5,
             participants: vec![participant(&lost_session), participant(&kept_session)],
         };
@@ -784,6 +785,7 @@ mod tests {
                         revision: 1,
                         participants: vec![participant(&kept_session)],
                     },
+                    None,
                 )
             };
             second
@@ -904,6 +906,7 @@ mod tests {
                                 redirect_to: None,
                                 stream_mapping: vec![],
                                 room: None,
+                                room_instance: None,
                             },
                             room_key: Some(crate::sfu::SfuRoomKey::random()),
                         })),

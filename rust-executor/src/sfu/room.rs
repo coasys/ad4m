@@ -1,7 +1,9 @@
 //! Room and session management for the SFU.
 //!
-//! A room maps 1:1 to a call session within a neighbourhood.
-//! Rooms are keyed by (neighbourhood URL, room ID).
+//! A room is one call session within a neighbourhood, under a neighbourhood
+//! URL and a room name. One name can hold several instances at once, each
+//! with its own key: a join without a key never gets into a room another
+//! session holds.
 //!
 //! A participant is one session: an agent's DID on one device. The same
 //! agent on another device is another participant; a join from the same
@@ -61,18 +63,28 @@ impl fmt::Display for ParticipantId {
     }
 }
 
-/// Unique identifier for a room, composed of neighbourhood URL and room name.
+/// Unique identifier for a room: neighbourhood URL, room name and, for an
+/// instance beside the first one of that name, its tag.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RoomId {
     pub neighbourhood_url: String,
     pub room_name: String,
+    /// `None` for the first instance, the one `start_room` opens and a
+    /// cascade pipes. Sent to clients, so they tell the instances of one
+    /// name apart.
+    pub instance: Option<String>,
 }
+
+/// Parts the instance tag from the name in a [`RoomId`]'s `Display` form. A
+/// room name may not hold it.
+pub const INSTANCE_SEPARATOR: char = '\u{1f}';
 
 impl RoomId {
     pub fn new(neighbourhood_url: impl Into<String>, room_name: impl Into<String>) -> Self {
         Self {
             neighbourhood_url: neighbourhood_url.into(),
             room_name: room_name.into(),
+            instance: None,
         }
     }
 
@@ -91,7 +103,11 @@ impl RoomId {
 
 impl fmt::Display for RoomId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.neighbourhood_url, self.room_name)
+        write!(f, "{}:{}", self.neighbourhood_url, self.room_name)?;
+        match &self.instance {
+            Some(tag) => write!(f, "{INSTANCE_SEPARATOR}{tag}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -126,8 +142,8 @@ pub struct SfuRoom {
     /// replaced, newest last, at most [`MAX_SUPERSEDED_KEYS`]: a session
     /// that was replaced never comes back by rebuilding itself.
     superseded: HashMap<(String, String), VecDeque<String>>,
-    /// The room's key, made when the room opens. Every join after the one
-    /// that opened the room must give it.
+    /// The room's key: the key of the join that opened the room, else made
+    /// then. Every later join must give it to get into this room.
     pub key: SfuRoomKey,
 }
 
@@ -196,11 +212,7 @@ impl SfuRoom {
         if let Some((old, old_key)) = &replaced {
             self.participants.remove(old);
             if *old_key != session_key {
-                let keys = self.superseded.entry(device.clone()).or_default();
-                if keys.len() >= MAX_SUPERSEDED_KEYS {
-                    keys.pop_front();
-                }
-                keys.push_back(old_key.clone());
+                self.supersede(device.clone(), old_key.clone());
             }
         }
         let (agent_did, device_id) = device;
@@ -220,6 +232,15 @@ impl SfuRoom {
         );
 
         Ok(replaced.map(|(old, _)| old))
+    }
+
+    /// Remember that a later join replaced the session key `key` of `device`.
+    fn supersede(&mut self, device: (String, String), key: String) {
+        let keys = self.superseded.entry(device).or_default();
+        if keys.len() >= MAX_SUPERSEDED_KEYS {
+            keys.pop_front();
+        }
+        keys.push_back(key);
     }
 
     /// Mark a participant as able to follow a redirect to another node.
@@ -381,6 +402,128 @@ impl RoomManager {
     /// List all active rooms.
     pub fn list_rooms(&self) -> Vec<&SfuRoom> {
         self.rooms.values().collect()
+    }
+
+    /// Every instance of the room name `neighbourhood_url`, `room_name`.
+    pub fn instances<'a>(
+        &'a self,
+        neighbourhood_url: &'a str,
+        room_name: &'a str,
+    ) -> impl Iterator<Item = &'a SfuRoom> {
+        self.rooms.values().filter(move |room| {
+            room.id.neighbourhood_url == neighbourhood_url && room.id.room_name == room_name
+        })
+    }
+
+    /// The room a join to this name goes to. The instance that has the
+    /// join's key; else, with a key no instance has or with none, the first
+    /// instance when it holds no session, else an instance of its own. The
+    /// caller gives a room it opens, or takes empty, the join's key. So the
+    /// service hands a key only to the session that opens its room, and the
+    /// agents that hold one key meet in one room, also after it closed.
+    pub fn join_target(
+        &self,
+        neighbourhood_url: &str,
+        room_name: &str,
+        key: Option<&SfuRoomKey>,
+    ) -> RoomId {
+        let keyed = key.and_then(|key| {
+            self.instances(neighbourhood_url, room_name)
+                .find(|room| room.key.matches(key))
+        });
+        if let Some(room) = keyed {
+            return room.id.clone();
+        }
+        let mut id = RoomId::new(neighbourhood_url, room_name);
+        if self.rooms.get(&id).is_some_and(|room| !room.is_empty()) {
+            id.instance = Some(format!("{:x}", random_upper_half_u64()));
+        }
+        id
+    }
+
+    /// The instance of this name that holds the session `participant_id`,
+    /// else the first one, where the caller finds no such session.
+    pub fn room_of_session(
+        &self,
+        neighbourhood_url: &str,
+        room_name: &str,
+        participant_id: &str,
+    ) -> RoomId {
+        ParticipantId::parse(participant_id)
+            .and_then(|pid| {
+                self.instances(neighbourhood_url, room_name)
+                    .find(|room| room.participants.contains_key(&pid))
+            })
+            .map(|room| room.id.clone())
+            .unwrap_or_else(|| RoomId::new(neighbourhood_url, room_name))
+    }
+
+    /// [`SfuRoom::add_participant`] to the open room `id`, with the rules
+    /// that hold across the instances of its name: one session per device, a
+    /// replaced session key stays replaced, and [`MAX_DEVICES_PER_DID`].
+    /// Returns every session this one replaced, with the room it left.
+    pub fn add_session(
+        &mut self,
+        id: &RoomId,
+        pid: ParticipantId,
+        agent_did: &str,
+        device_id: &str,
+        session_key: &str,
+    ) -> Result<Vec<(RoomId, ParticipantId)>, RoomError> {
+        let device = (agent_did.to_string(), device_id.to_string());
+        let mut other_devices = 0;
+        let mut elsewhere = Vec::new();
+        for room in self.instances(&id.neighbourhood_url, &id.room_name) {
+            if room
+                .superseded
+                .get(&device)
+                .is_some_and(|keys| keys.iter().any(|key| key == session_key))
+            {
+                return Err(RoomError::Replaced);
+            }
+            for p in room.participants.values() {
+                if p.agent_did != agent_did {
+                    continue;
+                }
+                if p.device_id != device_id {
+                    other_devices += 1;
+                } else if room.id != *id {
+                    elsewhere.push((room.id.clone(), p.id.clone()));
+                }
+            }
+        }
+        if other_devices >= MAX_DEVICES_PER_DID {
+            return Err(RoomError::TooManyDevices);
+        }
+        let room = self.rooms.get_mut(id).ok_or(RoomError::NotFound)?;
+        let here = room.add_participant(
+            pid,
+            device.0.clone(),
+            device.1.clone(),
+            session_key.to_string(),
+        )?;
+        let mut replaced: Vec<_> = here.map(|old| (id.clone(), old)).into_iter().collect();
+        for (other, old) in elsewhere {
+            let Some(room) = self.rooms.get_mut(&other) else {
+                continue;
+            };
+            let mut keys = room.superseded.remove(&device).unwrap_or_default();
+            if let Some(gone) = room.participants.remove(&old) {
+                if gone.session_key != session_key {
+                    keys.push_back(gone.session_key);
+                }
+            }
+            if room.is_empty() {
+                self.rooms.remove(&other);
+            }
+            if let Some(room) = self.rooms.get_mut(id) {
+                for key in keys {
+                    room.supersede(device.clone(), key);
+                }
+            }
+            replaced.push((other, old));
+        }
+        Ok(replaced)
     }
 }
 

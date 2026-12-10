@@ -156,26 +156,26 @@ export const t21ColocatedCall: Scenario = {
  * The prepared test languages this scenario needs, or an error saying how to
  * prepare them. Returns the p-diff-sync template address.
  */
-function checkPreparedLanguages(): string {
+export function checkPreparedLanguages(scenario = "T21"): string {
   const prepare = "Prepare them first: `pnpm run prepare-test` in tests/js (Holochain mode, as test-multi-user-with-setup.sh does).";
   const seed = JSON.parse(readFileSync(BOOTSTRAP_SEED, "utf8"));
   if (!seed.languageLanguageBundle) {
-    throw new Error(`T21: ${BOOTSTRAP_SEED} has no language-language bundle, so the test languages are not prepared. ${prepare}`);
+    throw new Error(`${scenario}: ${BOOTSTRAP_SEED} has no language-language bundle, so the test languages are not prepared. ${prepare}`);
   }
   const publisher = path.join(TST_TMP, "agents", "p", "ad4m", "agent.json");
   if (!existsSync(publisher) || !seed.trustedAgents?.includes(JSON.parse(readFileSync(publisher, "utf8")).did)) {
-    throw new Error(`T21: the agent that published the test languages is not a trusted agent in ${BOOTSTRAP_SEED}. ${prepare}`);
+    throw new Error(`${scenario}: the agent that published the test languages is not a trusted agent in ${BOOTSTRAP_SEED}. ${prepare}`);
   }
   const hash = existsSync(DIFF_SYNC_HASH) ? readFileSync(DIFF_SYNC_HASH, "utf8").trim() : "";
   if (!hash || !existsSync(path.join(TST_TMP, "languages", `meta-${hash}.json`))) {
-    throw new Error(`T21: the p-diff-sync template "${hash}" is not published in ${TST_TMP}/languages. ${prepare}`);
+    throw new Error(`${scenario}: the p-diff-sync template "${hash}" is not published in ${TST_TMP}/languages. ${prepare}`);
   }
   // Prepared in local mode, "perspective-diff-sync" is the local link
   // language, which syncs nothing between executors.
   const prepared = path.join(TST_TMP, "languages", "perspective-diff-sync", "build", "bundle.js");
   const local = path.join(REPO_ROOT, "bootstrap-languages", "local", "link-language.js");
   if (existsSync(local) && existsSync(prepared) && readFileSync(prepared).equals(readFileSync(local))) {
-    throw new Error(`T21: the test languages were prepared in local mode (no Holochain), so node 2 cannot reach node 1. ${prepare}`);
+    throw new Error(`${scenario}: the test languages were prepared in local mode (no Holochain), so node 2 cannot reach node 1. ${prepare}`);
   }
   return hash;
 }
@@ -245,19 +245,7 @@ async function startEnvironment(diffSyncHash: string, runDir: string): Promise<{
     const colocatedUrl = await shareNeighbourhood(diffSyncHash, alice.client, [bob.client], "T21 co-located");
     const mixedUrl = await shareNeighbourhood(diffSyncHash, alice.client, [bob.client, carol.client], "T21 mixed");
 
-    // As in the multi-user suite: nothing reports when K2 is ready for an
-    // agent-info exchange, so repeat it a few times.
-    for (let attempt = 1; attempt <= 5; attempt++) {
-      try {
-        const infos1 = await nodes[0].admin.runtime.hcAgentInfos();
-        const infos2 = await nodes[1].admin.runtime.hcAgentInfos();
-        await nodes[0].admin.runtime.hcAddAgentInfos(infos2);
-        await nodes[1].admin.runtime.hcAddAgentInfos(infos1);
-      } catch (error) {
-        console.log(`[t21] agent info exchange attempt ${attempt} failed:`, error);
-      }
-      if (attempt < 5) await sleep(3000);
-    }
+    await exchangeAgentInfos(nodes.map((node) => node.admin));
 
     return {
       config: {
@@ -269,6 +257,27 @@ async function startEnvironment(diffSyncHash: string, runDir: string): Promise<{
   } catch (error) {
     await stop();
     throw error;
+  }
+}
+
+/**
+ * Make the Holochain conductors of these executors know each other. As in the
+ * multi-user suite: nothing reports when K2 is ready for an agent-info
+ * exchange, so repeat it a few times.
+ */
+export async function exchangeAgentInfos(admins: Ad4mClient[]): Promise<void> {
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const infos = await Promise.all(admins.map((admin) => admin.runtime.hcAgentInfos()));
+      for (const [i, admin] of admins.entries()) {
+        for (const [j, others] of infos.entries()) {
+          if (i !== j) await admin.runtime.hcAddAgentInfos(others);
+        }
+      }
+    } catch (error) {
+      console.log(`agent info exchange attempt ${attempt} failed:`, error);
+    }
+    if (attempt < 5) await sleep(3000);
   }
 }
 

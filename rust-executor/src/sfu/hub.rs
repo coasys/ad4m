@@ -101,6 +101,8 @@ impl JoinBucket {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Owned {
     room: SfuRoomRef,
+    /// Which room of that name ([`super::room::RoomId`]).
+    instance: Option<String>,
     agent_did: String,
 }
 
@@ -245,12 +247,13 @@ impl Routes {
                 conn.deliver(narrowed(&event, mine));
             }
         }
-        // Every roster lists every session of the room on this node: one it
+        // Every roster lists every session of its room on this node: one it
         // leaves out has ended.
         if let SfuEvent::Roster { roster, .. } = &event {
             for conn in state.conns.values_mut() {
                 conn.sessions.retain(|pid, owned| {
                     owned.room != room
+                        || owned.instance != roster.room_instance
                         || roster.participants.iter().any(|p| p.participant_id == *pid)
                 });
             }
@@ -456,7 +459,8 @@ impl SfuHub {
                 if let Ok(SfuReply::Session(joined)) = &result {
                     let pid = &joined.session.participant_id;
                     if !pid.is_empty() {
-                        self.own(conn, pid, &claim.0, &claim.1);
+                        let instance = joined.session.room_instance.clone();
+                        self.own(conn, pid, &claim.0, instance, &claim.1);
                     }
                 }
                 self.pend(conn, &claim, false);
@@ -490,7 +494,8 @@ impl SfuHub {
                 let result = self.service.handle(request.clone(), authorised).await;
                 if let Ok(SfuReply::Resume(reply)) = &result {
                     if reply.listed && self.owner(&s.participant_id).is_none() {
-                        self.own(conn, &s.participant_id, &s.room, &s.agent_did);
+                        let instance = reply.room_instance.clone();
+                        self.own(conn, &s.participant_id, &s.room, instance, &s.agent_did);
                     }
                 }
                 result
@@ -532,12 +537,20 @@ impl SfuHub {
         }
     }
 
-    fn own(&self, conn: ConnId, pid: &str, room: &SfuRoomRef, agent_did: &str) {
+    fn own(
+        &self,
+        conn: ConnId,
+        pid: &str,
+        room: &SfuRoomRef,
+        instance: Option<String>,
+        agent_did: &str,
+    ) {
         if let Some(c) = self.routes.lock().conns.get_mut(&conn) {
             c.sessions.insert(
                 pid.to_string(),
                 Owned {
                     room: room.clone(),
+                    instance,
                     agent_did: agent_did.to_string(),
                 },
             );

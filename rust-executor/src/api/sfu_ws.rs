@@ -75,7 +75,7 @@ fn map_config_err(e: impl ToString) -> WsRpcError {
 
 /// A service error as its RPC status ([`SfuError::status_code`]): 409 for a
 /// replaced session, 401 for a token that stopped holding, 403 for another
-/// agent's session or a wrong room key, 404 for a room that is not open,
+/// agent's session, 404 when no open room has the key,
 /// 408 when the service does not answer, 502 for a service this executor
 /// cannot reach, 500 otherwise. A refusal of a room target carries its code
 /// ([`SfuRefusalData`]) in `data`.
@@ -719,12 +719,11 @@ pub struct SfuCallJoinParams {
     #[ts(optional)]
     pub accept_redirect: Option<bool>,
     /// The room to join, as the `room` of another member's session gives
-    /// it: on its service, with its key. Without a target the executor
-    /// joins the room on its own service, and opens it when it is not open.
-    /// A refusal carries its code in the error data ([`SfuRefusalData`]):
-    /// `sfu-unreachable` for a service this executor cannot reach,
-    /// `unknown-room` for a room that is not open on the service,
-    /// `bad-room-key` for a wrong key.
+    /// it: on its service, with its key; the service opens a room with that
+    /// key when none has it. Without a target the join opens a room on the
+    /// service the call policy names, else on this executor's. A refusal
+    /// carries its code in the error data ([`SfuRefusalData`]):
+    /// `sfu-unreachable` for a service this executor cannot reach.
     #[ts(optional)]
     pub target: Option<SfuRoomTarget>,
 }
@@ -910,15 +909,9 @@ mod tests {
     /// which the SDK reads. Other errors carry no data.
     #[test]
     fn a_refused_room_target_names_its_code_in_the_error_data() {
-        for (error, status, code) in [
-            (SfuError::Unreachable("x".into()), 502, "sfu-unreachable"),
-            (SfuError::UnknownRoom("x".into()), 404, "unknown-room"),
-            (SfuError::BadRoomKey("x".into()), 403, "bad-room-key"),
-        ] {
-            let mapped = map_sfu_err(error);
-            assert_eq!(mapped.code, status);
-            assert_eq!(mapped.data, Some(json!({ "code": code })));
-        }
+        let mapped = map_sfu_err(SfuError::Unreachable("x".into()));
+        assert_eq!(mapped.code, 502);
+        assert_eq!(mapped.data, Some(json!({ "code": "sfu-unreachable" })));
         let mapped = map_sfu_err(SfuError::Failed("x".into()));
         assert_eq!(mapped.code, 500);
         assert_eq!(mapped.data, None);
@@ -1154,11 +1147,11 @@ mod tests {
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator),
         ));
         let bob_did = caller_did(&bob).unwrap();
-        // The second join uses the room key that the first one got.
+        // The second join presents the target that the first one got.
         let own = client
             .join(
                 join(&bob_did, "key-rpc-own"),
-                None,
+                session.room.as_ref(),
                 &executor,
                 &sfu_caller(&bob),
             )

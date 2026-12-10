@@ -2415,6 +2415,7 @@ mod event_spec_tests {
                     sender_participant_id: "P1".into(),
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
+                    room_instance: None,
                     channel_label: "c".into(),
                     binary: false,
                     data: "x".into(),
@@ -2425,6 +2426,7 @@ mod event_spec_tests {
                 serde_json::to_value(crate::sfu::SfuRoomRoster {
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
+                    room_instance: None,
                     revision: 1,
                     participants: vec![crate::sfu::SfuRosterParticipant {
                         agent_did: "did:a".into(),

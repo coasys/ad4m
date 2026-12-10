@@ -1,6 +1,6 @@
 # SFU
 
-The **SFU** (selective forwarding unit) is a WebRTC media server of the executor, built on `str0m`. It holds **SFU rooms**, keyed by neighbourhood URL and room name. Each participant sends its media once, and the SFU forwards it to the others. It does not transcode, so every participant's connection negotiates only codecs that every browser decodes: Opus, VP8 and VP9. A neighbourhood's **call policy** decides whether its calls use the SFU. The SFUs of several executors can form a **cascade** and pipe media between them.
+The **SFU** (selective forwarding unit) is a WebRTC media server of the executor, built on `str0m`. It holds **SFU rooms**, each with a neighbourhood URL, a room name and its own room key. Each participant sends its media once, and the SFU forwards it to the others. It does not transcode, so every participant's connection negotiates only codecs that every browser decodes: Opus, VP8 and VP9. A neighbourhood's **call policy** decides whether its calls use the SFU, and can name the SFU service that holds their rooms. The SFUs of several executors can form a **cascade** and pipe media between them.
 
 **Why:** In a **mesh** call every participant uploads its stream to every other participant, which fails beyond a few people. An SFU on an always-on executor needs one upload per participant. Media needs native UDP sockets and real-time code, so the SFU is in the executor, not in a language. How an app opens a call is on [Neighbourhood calls](../../../perspectives/neighbourhoods/calls.md).
 
@@ -8,20 +8,20 @@ The **SFU** (selective forwarding unit) is a WebRTC media server of the executor
 
 <details><summary>How it works</summary>
 
-1. The call policy is a link `<neighbourhood url> ad4m://sfu_config <literal:json:{mode, maxMeshParticipants}>`. Only validly signed links by the **neighbourhood creator** count; the newest wins. The link syncs like any shared link.
+1. The call policy is a link `<neighbourhood url> ad4m://sfu_config <literal:json:{mode, maxMeshParticipants, service?}>`. Only validly signed links by the **neighbourhood creator** count; the newest wins. The link syncs like any shared link. `service` is the `ws://` or `wss://` public URL of an SFU service, run by a member's executor or by anyone else; a stored value that is no such URL does not count.
 2. `mode` takes one of four values:
 
    | `mode` | Media path |
    |---|---|
    | `mesh` | directly between participants; the executor forwards no media |
-   | `designated` | this executor's SFU |
+   | `designated` | the SFU service the policy names, else this executor's |
    | `gateway` | this executor's SFU, as for `designated`: the SDK takes every non-`mesh` mode as "sfu" and joins its own executor's SFU ([Session.ts](../../../../core/src/neighbourhood/Session.ts)). `sfu.sfuPeerForNeighbourhood` returns the string `"gateway"` and `sfu.sfuPeersForNeighbourhood` returns `["gateway"]` (`sfu_peer_for_neighbourhood`, `sfu_peers_for_neighbourhood` in [client.rs](../../../../rust-executor/src/sfu/client.rs); SDK calls in [NeighbourhoodClient.ts](../../../../core/src/neighbourhood/NeighbourhoodClient.ts)) |
    | `cascaded` | this SFU and its configured cascade peers |
 
    A neighbourhood that stores no policy gets `designated`; an executor with no SFU service answers no call config (`read_policy` in [config_store.rs](../../../../rust-executor/src/sfu/config_store.rs)).
 
-3. A member calls `sfu.callJoin(neighbourhoodUrl, roomName, sdpOffer, target?)`. The handler checks that the caller is a neighbourhood member (`member_did`) and returns an SDP answer and the **SFU room target** of the room (`room`). The service mints the room's key when it opens the room, and never logs it. A join to an open room must carry the key: the executor keeps the keys of the rooms its users joined, and a join with a target carries the target's key. Without a target the join goes to the executor's own service, and opens the room when it is not open. A target with a URL sends the join to that service. A target without one names a local-only service, which takes joins only from its own executor. A refusal carries a code in the RPC error data (`SfuRefusalData`): `sfu-unreachable` (a local-only service of another executor, or a service the executor cannot connect to), `unknown-room` (no such room on the service) or `bad-room-key`. The executor sends each later request about the session (answer, ICE candidate, leave, resume) to the service that the join went to (`service_for` in [client.rs](../../../../rust-executor/src/sfu/client.rs)). With `acceptRedirect`, the SFU may send the caller to the least-loaded SFU in the cascade.
-4. Cascade SFUs announce their capacity over TCP gossip (`sfu_cascade_listen`, `sfu_cascade_peers`, a static list of peers). They move media over str0m-to-str0m pipe transports. An SFU's identity in the cascade is the config string `sfu_local_did`, read in `run()` ([lib.rs](../../../../rust-executor/src/lib.rs)); it is separate from the executor's agent DID.
+3. A member calls `sfu.callJoin(neighbourhoodUrl, roomName, sdpOffer, target?)`. The handler checks that the caller is a neighbourhood member (`member_did`) and returns an SDP answer and the **SFU room target** of the room (`room`). The room key and the agent's statement admit a join: the service mints the key for a join without one and never logs it, and no executor keeps it. A join with a target carries the target's key and reaches the room that has it; when none does, it opens a room with that key, so the holders of a key meet again after their room closed or the service restarted. A join without a target goes to the service the policy names, else to the executor's own (`sfu_service_url`'s, when set). It gets a room that holds no session: the one of that name if it is empty, else a further one. So two members who join without a target at once get two rooms, and an app moves them to one by passing on a target. A target with a URL sends the join to that service. A target without one names a local-only service, which takes joins only from its own executor. A refusal carries a code in the RPC error data (`SfuRefusalData`): `sfu-unreachable` (a local-only service of another executor, or a service the executor cannot connect to). The executor sends each later request about the session (answer, ICE candidate, leave, resume) to the service that the join went to (`service_for` in [client.rs](../../../../rust-executor/src/sfu/client.rs)). With `acceptRedirect`, the SFU may send the caller to the least-loaded SFU in the cascade.
+4. Cascade SFUs announce their capacity over TCP gossip (`sfu_cascade_listen`, `sfu_cascade_peers`, a static list of peers). They move media over str0m-to-str0m pipe transports. An SFU's identity in the cascade is the config string `sfu_local_did`, read in `run()` ([lib.rs](../../../../rust-executor/src/lib.rs)); it is separate from the executor's agent DID. The cascade knows a room by neighbourhood and name, so it connects only the first room of a name on each node, and each node's room has its own key.
 
 The executor reaches the SFU only through one contract ([contract.rs](../../../../rust-executor/src/sfu/contract.rs)): it sends an `SfuRequest` through its `SfuClient` and gets an `SfuReply` or an `SfuError`; the SFU sends each `SfuEvent` (renegotiation offer, data, roster, session replaced, migrate) with the DIDs that get it, and the client publishes it to those agents. All of them are serde types. The SFU owns rooms, sessions, room capacity, rosters and their revisions, the media loop, simulcast and the cascade, and it reads no executor state. The executor owns the RPC checks (`member_did`, `require_owner`), the call policy, the ICE servers and the publishing of events. It sends each room open and join with the room capacity, four times the policy's `maxMeshParticipants` (`room_capacity` in [config_store.rs](../../../../rust-executor/src/sfu/config_store.rs)).
 
@@ -58,8 +58,8 @@ A simulcast sender sends one video as up to three layers, and the SFU forwards o
 | Limit | Value |
 |---|---|
 | rooms per executor | 256 |
-| rooms per neighbourhood | 16 |
-| calls per DID | 4 |
+| room names per neighbourhood | 16 |
+| room names per DID | 4 |
 | mesh size | ≤ 32 |
 | empty room closes after | 10 minutes |
 

@@ -35,6 +35,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+/// Whether `url` names a WebSocket, as the URL of an SFU service does.
+pub(crate) fn is_websocket_url(url: &str) -> bool {
+    url.starts_with("ws://") || url.starts_with("wss://")
+}
+
 /// Why a config file or a secret could not be used. The messages name files
 /// and variables, never a secret's value.
 #[derive(Debug)]
@@ -648,10 +653,7 @@ impl ExecutorConfigFile {
     /// The `sfu_service_*` keys: an executor either uses another executor's
     /// service, or runs its own and may let others use it.
     fn check_sfu_service(&self) -> Result<(), ConfigFileError> {
-        let websocket = |url: &Option<String>| {
-            url.as_ref()
-                .is_none_or(|url| url.starts_with("ws://") || url.starts_with("wss://"))
-        };
+        let websocket = |url: &Option<String>| url.as_deref().is_none_or(is_websocket_url);
         if !websocket(&self.sfu_service_url) || !websocket(&self.sfu_service_public_url) {
             return Err(ConfigFileError::SfuService(
                 "sfu_service_url and sfu_service_public_url are ws:// or wss:// URLs",

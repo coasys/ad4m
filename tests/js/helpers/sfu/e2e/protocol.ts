@@ -37,7 +37,8 @@ export type Command =
   | { kind: "join"; options: JoinOptions }
   /** Create the session, as a tab that shows the space, without joining the call. */
   | { kind: "open"; options: JoinOptions }
-  | { kind: "rejoin" }
+  /** Join again after a leave, to the room the call has now (`sfu`), as an app does from the call's pin. */
+  | { kind: "rejoin"; sfu?: SfuRoomTarget }
   | { kind: "leave" }
   | { kind: "mute"; media: "audio" | "video" }
   | { kind: "unmute"; media: "audio" | "video" }

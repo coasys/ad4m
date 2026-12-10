@@ -558,6 +558,7 @@ mod tests {
                 &SfuRoomRoster {
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
+                    room_instance: None,
                     revision: 1,
                     participants: vec![
                         SfuRosterParticipant {
@@ -576,8 +577,11 @@ mod tests {
                 &SfuDataMessage::new(
                     "did:bob".into(),
                     "P2".into(),
-                    "n".into(),
-                    "r".into(),
+                    crate::sfu::room::RoomId {
+                        neighbourhood_url: "n".into(),
+                        room_name: "r".into(),
+                        instance: None,
+                    },
                     "chat".into(),
                     false,
                     b"hi",

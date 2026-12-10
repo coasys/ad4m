@@ -332,21 +332,33 @@ An SFU call is in one room on one SFU service. When the session joins, it
 emits `topology-changed` with `"sfu"` and the room's target
 (`SfuRoomTarget`: the service's URL, the executor, the room's key), and
 `session.sfuRoom` holds it. Give the target to the members on other
-executors (as WE does with the call's activity), and they join the same
-room with `createSession(room, { sfu: target })`. Without a target, a
-session joins the room on its own executor's service, and opens it when it
-is not open. A refused target rejects `join()` with an error whose code
-`sfuRefusal(error)` returns:
+members (as WE does with the call's activity), and they join the same
+room with `createSession(room, { sfu: target })`. The target's key and the
+agent's own signature are what admit a join: no executor keeps the key.
+Without a target, a session opens a room of its own, also when another
+member's room of that name is open, so every member who is to be in one call
+needs the target, also on one executor. Two members who join at the same
+moment get two rooms and no error; an app moves them to one by following one
+target.
 
-- `sfu-unreachable`: the target's service takes no joins from this
-  executor (it has no URL, and another executor runs it), or this
-  executor cannot connect to it.
-- `bad-room-key`: the target's key is not the room's.
-- `unknown-room`: the room is not open. The session does not reject: it
-  opens a new room through its own executor, and emits its target.
+The neighbourhood's creator chooses where rooms open with the call policy
+(`sfu.setConfig`): `service` is the public `ws://` or `wss://` URL of an SFU
+service, run by a member's executor or by someone who is no member, such as a
+hosting platform. Without `service`, a room opens on the service of the
+executor whose member joins first. `sfu.getConfig` returns `service`, and as
+`executorService` the public URL of this executor's own service when it has
+one.
 
-A resume sends the target too. When the service refuses the room on a
-resume or a rebuild, the call ends with `ended` and reason `sfu-lost`.
+A target outlives its room: when the room has closed, as after a restart of
+the service, a join with the target opens a room with the same key, and
+everyone who holds the target meets there again.
+
+A refused target rejects `join()` with an error whose code
+`sfuRefusal(error)` returns. `sfu-unreachable`, the one code: the target's
+service takes no joins from this executor (it has no URL, and another
+executor runs it), or this executor cannot connect to it. A resume sends
+the target too. When the service refuses the room on a resume or a
+rebuild, the call ends with `ended` and reason `sfu-lost`.
 
 - **Another device joins beside it.** The same agent on a phone and a laptop
   is two participants: everyone, the agent's other device included, hears

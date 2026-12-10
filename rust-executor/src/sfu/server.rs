@@ -1726,8 +1726,7 @@ impl SfuServer {
                         let payload = crate::sfu::types::SfuDataMessage::new(
                             origin_did.clone(),
                             participant_id.to_string(),
-                            origin_room.neighbourhood_url.clone(),
-                            origin_room.room_name.clone(),
+                            origin_room.clone(),
                             channel_label.clone(),
                             binary,
                             &data,
@@ -1905,8 +1904,7 @@ impl SfuServer {
                                     let payload = crate::sfu::types::SfuDataMessage::new(
                                         origin_did,
                                         pid.to_string(),
-                                        origin_room.neighbourhood_url,
-                                        origin_room.room_name,
+                                        origin_room,
                                         label,
                                         relay_binary,
                                         &relay_data,
@@ -1999,7 +1997,8 @@ impl SfuServer {
 
             if !data_received.is_empty() {
                 for (sender, payload) in data_received {
-                    let room = RoomId::new(&payload.neighbourhood_url, &payload.room_name);
+                    let mut room = RoomId::new(&payload.neighbourhood_url, &payload.room_name);
+                    room.instance = payload.room_instance.clone();
                     let recipients = data_recipients(&peers, &room, &sender);
                     events(SfuEvent::Data {
                         message: payload,

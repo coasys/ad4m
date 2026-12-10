@@ -4,4 +4,4 @@
  * Why an executor refused a join or a resume to a room. The `code` of the
  * RPC error's `data` ([`SfuRefusalData`]).
  */
-export type SfuRefusal = "sfu-unreachable" | "unknown-room" | "bad-room-key";
+export type SfuRefusal = "sfu-unreachable";

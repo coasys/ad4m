@@ -140,14 +140,8 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
         users[name] = { name, port, token: `${spec.id}-admin`, did: (await admin.agent.status()).did!, client: admin };
         continue;
       }
-      const email = `${spec.id}-${name}@example.com`;
-      const created = await admin.agent.createUser(email, "password");
-      if (!created.success) throw new Error(`creating ${name} failed: ${created.error}`);
-      await admin.runtime.setUserFreeAccess(email, true);
-      const token = await admin.agent.loginUser(email, "password");
-      const client = new Ad4mClient(baseUrl(port), token);
-      clients.push(client);
-      users[name] = { name, port, token, did: (await client.agent.status()).did!, client };
+      users[name] = await managedUser(admin, port, `${spec.id}-${name}@example.com`, name);
+      clients.push(users[name].client);
     }
     phase(`create ${spec.users.length} users`);
 
@@ -200,8 +194,20 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
   }
 }
 
+/** The operator `admin` creates a user of its executor at `port`, and that user logs in. */
+export async function managedUser(admin: Ad4mClient, port: number, email: string, name: string): Promise<WorldUser> {
+  const created = await admin.agent.createUser(email, "password");
+  if (!created.success) throw new Error(`creating ${name} failed: ${created.error}`);
+  await admin.runtime.setUserFreeAccess(email, true);
+  const token = await admin.agent.loginUser(email, "password");
+  const client = new Ad4mClient(baseUrl(port), token);
+  return { name, port, token, did: (await client.agent.status()).did!, client };
+}
+
 /** `owner` publishes a neighbourhood on a fresh clone of the link language; `joiners` join it. */
-async function shareNeighbourhood(linkLanguage: string, owner: Ad4mClient, joiners: Ad4mClient[], name: string): Promise<string> {
+export async function shareNeighbourhood(
+  linkLanguage: string, owner: Ad4mClient, joiners: Ad4mClient[], name: string, timeoutMs = 60_000,
+): Promise<string> {
   const perspective = await owner.perspective.add(name);
   const language = await owner.languages.applyTemplateAndPublish(linkLanguage, JSON.stringify({ uid: randomUUID(), name }));
   const url = await owner.neighbourhood.publishFromPerspective(perspective.uuid, language.address, new Perspective([]));
@@ -213,6 +219,6 @@ async function shareNeighbourhood(linkLanguage: string, owner: Ad4mClient, joine
       if (!ready.includes(state as string)) return false;
     }
     return true;
-  }, { timeoutMs: 60_000, intervalMs: 100, label: `link language of "${name}" installed for every member` });
+  }, { timeoutMs, intervalMs: 100, label: `link language of "${name}" installed for every member` });
   return url;
 }

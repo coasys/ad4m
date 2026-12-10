@@ -191,13 +191,14 @@ export class NeighbourhoodClient {
      * sends it again; a key a later join from this device replaced is
      * refused with `RpcError` status 409, and that session must stop.
      *
-     * Without `target`, the call joins the room on this executor's SFU
-     * service, and opens it when it is not open. With `target`, it joins the
+     * Without `target`, the call opens a room on the SFU service the call
+     * policy names, else on this executor's. With `target`, it joins the
      * target's room, which can be on the service of another executor. The
      * result's `room` is the room's target: a member on another executor
-     * joins with it. A refused target rejects with an `RpcError` whose
-     * `data.code` (see `sfuRefusal`) is `sfu-unreachable`, `unknown-room`
-     * or `bad-room-key`.
+     * joins with it. A target whose room has closed opens it again with the
+     * same key. A target on a service the executor cannot reach rejects with
+     * an `RpcError` whose `data.code` (see `sfuRefusal`) is
+     * `sfu-unreachable`.
      */
     async sfuCallJoin(
         neighbourhoodUrl: string,
