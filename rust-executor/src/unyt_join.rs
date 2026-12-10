@@ -36,8 +36,9 @@
 //! The CLI saves the provision before submitting it and reuses it on retry for the same
 //! account, index and agent key. The index alone talks to the joining service using its
 //! partner credential; the client and executor never receive that credential. The executor
-//! independently authenticates the proof. Network URLs are not signed by the proof and are
-//! pinned locally, not trusted merely because they appear in `network_config`.
+//! independently authenticates the proof. Network URLs are taken from the joining service's
+//! `network_config`; the proof does not sign them yet, so a host outside `unyt.co` gets a loud
+//! warning (still used), and a URL the provision leaves out comes from the pinned set.
 //!
 //! Joining starts the alliance install in the background, not a transfer of funds. Once
 //! ready, the service automatically handles payment signals and polls tracked payments and
@@ -58,8 +59,8 @@ pub const PROVISION_SETTING: &str = "unyt_joining_provision";
 
 /// Extra trusted joining-service signers, comma-separated (test networks only).
 pub const TRUSTED_SIGNERS_ENV: &str = "AD4M_UNYT_TRUSTED_SIGNERS";
-/// The network URLs of a test network (a signer from [`TRUSTED_SIGNERS_ENV`]). Operator config:
-/// the proof does not sign `network_config`, so the index cannot choose them.
+/// The fallback network URLs of a test network (a signer from [`TRUSTED_SIGNERS_ENV`]), set by
+/// the operator. They fill only a URL the provision's `network_config` leaves out.
 pub const TEST_BOOTSTRAP_URL_ENV: &str = "AD4M_UNYT_BOOTSTRAP_URL";
 pub const TEST_RELAY_URL_ENV: &str = "AD4M_UNYT_RELAY_URL";
 pub const TEST_AUTH_URL_ENV: &str = "AD4M_UNYT_AUTH_URL";
@@ -92,9 +93,10 @@ pub fn mainnet_network_urls(lookup: impl Fn(&str) -> Option<String>) -> (String,
     )
 }
 
-/// The network URLs this executor uses with proofs of `signer`: MainNet's pinned URLs for the
-/// MainNet signer (each one replaced when the matching `AD4M_UNYT_MAINNET_*` variable is set),
-/// the operator's for a test signer. `None` when a test signer has no URLs set.
+/// The fallback network URLs for proofs of `signer`: MainNet's pinned URLs for the MainNet
+/// signer (each one replaced when the matching `AD4M_UNYT_MAINNET_*` variable is set), the
+/// operator's for a test signer. They fill only a URL the provision leaves out (the
+/// provision's `network_config` comes first). `None` when a test signer has no URLs set.
 pub fn network_urls_for_signer(signer: &str) -> Option<(String, String, String)> {
     let mainnet = JoiningConfig::mainnet();
     if signer == mainnet.joining_server_signer {
@@ -239,13 +241,44 @@ pub fn verify_proof(
     Ok(())
 }
 
+/// The domain the Unyt network services live under. A provision URL outside it still works,
+/// with a loud warning: the proof does not sign `network_config` (yet), so such a URL can
+/// only be told apart from a tampered one by the operator.
+pub const UNYT_DOMAIN: &str = "unyt.co";
+
+/// A network URL from a provision must parse and use https (http only for loopback). A host
+/// outside [`UNYT_DOMAIN`] is logged as a warning, not refused.
+fn check_network_url(key: &str, url: &str) -> Result<(), AnyError> {
+    let parsed = url::Url::parse(url)
+        .map_err(|e| anyhow!("the provision's network_config.{key} {url} is not a URL: {e}"))?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1";
+    match parsed.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        other => {
+            return Err(anyhow!(
+                "the provision's network_config.{key} {url} uses {other}; only https is accepted"
+            ))
+        }
+    }
+    let trimmed = host.trim_end_matches('.');
+    if !(trimmed == UNYT_DOMAIN || trimmed.ends_with(&format!(".{UNYT_DOMAIN}"))) {
+        log::warn!(
+            "!!! UNYT NETWORK URL OUTSIDE {UNYT_DOMAIN}: network_config.{key} = {url}. It is used as the joining service sent it, but the membrane proof does not sign network URLs, so this cannot be told apart from a tampered provision. Check it. !!!"
+        );
+    }
+    Ok(())
+}
+
 /// Authenticates a provision (the hosting index's `request-membrane-proof` answer, or a raw
 /// joining-service provision). `dna_hash_for` computes the DNA hash a config gives the
 /// bundled DNA ([`crate::unyt_service::alliance_dna_hash`] in production).
 ///
-/// The proof signs agent and DNA, not `network_config`. So the bootstrap, relay and auth URLs
-/// come from `urls_for_signer` (see [`network_urls_for_signer`]), and a provision that names
-/// other URLs is refused.
+/// The proof signs agent and DNA, not `network_config`. The bootstrap, relay and auth URLs
+/// are still taken from `network_config` (the joining service's answer, relayed by the
+/// index). A URL whose host is not under [`UNYT_DOMAIN`] is used too, with a loud warning.
+/// `urls_for_signer` (see [`network_urls_for_signer`]) fills a URL the provision leaves out.
 pub async fn authenticate_provision<F, Fut, U>(
     response: &JsonValue,
     agent_key: &str,
@@ -266,29 +299,33 @@ where
             trusted.join(", ")
         ));
     }
-    let (bootstrap, relay, auth) = urls_for_signer(&config.joining_server_signer).ok_or_else(|| {
-        anyhow!(
-            "no network URLs are configured for signer {} (set {TEST_BOOTSTRAP_URL_ENV}, {TEST_RELAY_URL_ENV}, {TEST_AUTH_URL_ENV})",
-            config.joining_server_signer
-        )
-    })?;
-    if let Some(net) = response.get("network_config") {
-        for (key, expected) in [
-            ("bootstrap_url", &bootstrap),
-            ("relay_url", &relay),
-            ("auth_server_url", &auth),
-        ] {
-            if let Some(given) = net.get(key).and_then(JsonValue::as_str) {
-                if !given.is_empty()
-                    && given.trim_end_matches('/') != expected.trim_end_matches('/')
-                {
-                    return Err(anyhow!(
-                        "the provision's network_config.{key} {given} differs from this network's {expected}; the proof does not cover network URLs, so they are not taken from the index"
-                    ));
-                }
-            }
+    // URLs: the joining service's `network_config` wins (Nico 2026-12-10: trust what Unyt
+    // sends). The pinned URLs of the signer fill only a field it leaves out.
+    let pinned = urls_for_signer(&config.joining_server_signer);
+    let given = |key: &str| {
+        response
+            .get("network_config")
+            .and_then(|n| n.get(key))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let pick = |key: &str, fallback: Option<&String>| -> Result<String, AnyError> {
+        if let Some(url) = given(key) {
+            check_network_url(key, &url)?;
+            return Ok(url);
         }
-    }
+        fallback.cloned().ok_or_else(|| {
+            anyhow!(
+                "the provision has no network_config.{key} and no {key} is configured for signer {} (set {TEST_BOOTSTRAP_URL_ENV}, {TEST_RELAY_URL_ENV}, {TEST_AUTH_URL_ENV})",
+                config.joining_server_signer
+            )
+        })
+    };
+    let bootstrap = pick("bootstrap_url", pinned.as_ref().map(|p| &p.0))?;
+    let relay = pick("relay_url", pinned.as_ref().map(|p| &p.1))?;
+    let auth = pick("auth_server_url", pinned.as_ref().map(|p| &p.2))?;
     config.bootstrap_url = bootstrap;
     config.relay_url = relay;
     config.auth_server_url = auth;
@@ -694,22 +731,34 @@ mod tests {
         ))
     }
 
-    /// A genuine proof relayed with other network URLs: refused, URL by URL.
+    /// The provision's network URLs are used, also outside unyt.co (with a warning); a URL it
+    /// leaves out comes from the signer's pinned set; a non-https URL is refused.
     #[tokio::test]
-    async fn network_urls_the_proof_does_not_cover_are_not_taken_from_the_index() {
+    async fn network_urls_come_from_the_provision() {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &f.dna);
-        for key in ["bootstrap_url", "relay_url", "auth_server_url"] {
-            let mut resp = index_response(&f, &proof, &f.signer);
-            resp["network_config"][key] = json!("https://evil.test");
-            let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
-            assert!(err.to_string().contains(key), "{key}: {err}");
-        }
-        // Left out: the signer's URLs are used.
+        let mut resp = index_response(&f, &proof, &f.signer);
+        resp["network_config"] = json!({
+            "bootstrap_url": "https://1-0-0-bootstrap.unyt.co",
+            "relay_url": "https://elsewhere.example/relay",
+            "auth_server_url": "https://1-0-0-auth.unyt.co"
+        });
+        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        assert_eq!(p.config.bootstrap_url, "https://1-0-0-bootstrap.unyt.co");
+        assert_eq!(p.config.relay_url, "https://elsewhere.example/relay");
+        assert_eq!(p.config.auth_server_url, "https://1-0-0-auth.unyt.co");
+
+        // Left out: the signer's URLs fill the gap.
         let mut resp = index_response(&f, &proof, &f.signer);
         resp.as_object_mut().unwrap().remove("network_config");
         let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
         assert_eq!(p.config.auth_server_url, "https://auth.test");
+
+        // Plain http to a public host is refused.
+        let mut resp = index_response(&f, &proof, &f.signer);
+        resp["network_config"]["relay_url"] = json!("http://relay.unyt.co");
+        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        assert!(err.to_string().contains("relay_url"), "{err}");
     }
 
     /// MainNet's signer gets MainNet's pinned URLs; a test signer only the operator's.
