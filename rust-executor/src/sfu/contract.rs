@@ -286,7 +286,8 @@ pub enum SfuError {
     /// A join to an open room without its key, or with another key.
     BadRoomKey(String),
     /// The executor cannot reach the service of the join's target: the
-    /// service is local only, and it is on another executor.
+    /// service is local only and on another executor, or its link does not
+    /// open.
     Unreachable(String),
     /// Any other refusal or failure.
     Failed(String),

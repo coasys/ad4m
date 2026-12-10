@@ -338,7 +338,8 @@ is not open. A refused target rejects `join()` with an error whose code
 `sfuRefusal(error)` returns:
 
 - `sfu-unreachable`: the target's service takes no joins from this
-  executor (it has no URL, and another executor runs it).
+  executor (it has no URL, and another executor runs it), or this
+  executor cannot connect to it.
 - `bad-room-key`: the target's key is not the room's.
 - `unknown-room`: the room is not open. The session does not reject: it
   opens a new room through its own executor, and emits its target.

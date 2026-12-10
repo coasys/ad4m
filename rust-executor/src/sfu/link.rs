@@ -1,0 +1,603 @@
+//! The link between an executor and an SFU service in another process: the
+//! service's child process ([`super::process`]) or a service on another
+//! executor ([`super::remote`]). Both carry the same messages over a stream
+//! of their own, one JSON message per frame:
+//! - each [`SfuRequest`] crosses as a [`ToService::Request`] with an id, and
+//!   its [`SfuResult`] comes back as a [`FromService::Reply`] with the same
+//!   id. The executor waits [`REQUEST_TIMEOUT`] for a reply;
+//! - each [`SfuEvent`] of the service comes back as a [`FromService::Event`],
+//!   in order with the replies, and goes to the executor's event sink.
+//!
+//! [`SfuLink`] is the executor's end. It opens its stream through an
+//! [`Opener`]: the child process spawns a child and frames lines on its
+//! stdin and stdout, a remote service connects a WebSocket and frames text
+//! messages. All else is the same for both.
+//!
+//! **A lost link.** When the stream ends, every request that waits for a
+//! reply fails, and the link opens again after a pause that grows while
+//! links end soon after they open. Until then a request fails at once, as a
+//! failure and not as a refusal. A stream that does not open at all is
+//! [`SfuError::Unreachable`]. Once open, the link resumes each session that
+//! the executor holds on this service ([`super::client::SfuSessions`]), with
+//! a fresh statement of its agent. A session whose resume the service
+//! refuses (a new child knows no session; a remote service ends the
+//! sessions of a connection that does not come back in its resume window)
+//! is lost: the link sends its agent the room's roster without it. The SDK
+//! sees that its session is not listed, asks `sfu.callResume`, gets
+//! `listed: false`, and rebuilds or ends the call.
+//!
+//! The service side of the same messages is [`serve_message`].
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant};
+
+use futures::future::BoxFuture;
+use log::{info, warn};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+
+use super::client::SfuSessions;
+use super::contract::{
+    SfuError, SfuEvent, SfuEventSink, SfuNodeStatus, SfuReply, SfuRequest, SfuResult, SfuResume,
+    SfuRoomRef, SfuSessionRef,
+};
+use super::hub::{ConnId, SfuHub};
+use super::service::SfuServiceConfig;
+use super::statement::{now_ms, SfuAction, SfuStatement};
+use super::types::{SfuRoomRoster, SfuRosterParticipant};
+
+/// How long the executor waits for the reply to one request.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A link that stayed open this long was stable: the next pause before the
+/// link opens again is the first pause again. After a shorter link the
+/// pause doubles.
+const STABLE_RUN: Duration = Duration::from_secs(60);
+
+/// Executor to service, one per frame.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ToService {
+    /// The first message to a child process: start the service with this
+    /// config. A service that runs already ignores it.
+    Start { config: SfuServiceConfig },
+    /// One request. The reply has the same `id`.
+    Request { id: u64, request: SfuRequest },
+}
+
+/// Service to executor, one per frame.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum FromService {
+    /// The answer of a child process to [`ToService::Start`]: the node
+    /// status of the started service, or why it did not start.
+    Started {
+        result: Result<SfuNodeStatus, String>,
+    },
+    /// The result of the request with this `id`.
+    Reply { id: u64, result: SfuResult },
+    /// One event of the service.
+    Event { event: SfuEvent },
+}
+
+// ── The service's side ─────────────────────────────────────────────────────
+
+/// A sink that sends each event of the service to `out`.
+pub(crate) fn event_sink(out: &mpsc::UnboundedSender<FromService>) -> SfuEventSink {
+    let out = out.clone();
+    Arc::new(move |event| {
+        let _ = out.send(FromService::Event { event });
+    })
+}
+
+/// Answer one message from the executor at connection `conn` of `hub`. A
+/// request runs on a task of its own, so requests run side by side, and its
+/// reply goes to `out` after the events it made: `out` carries both. A
+/// message that is not readable gets a failure when it has an id; anything
+/// else has nobody waiting for it.
+pub(crate) fn serve_message(
+    hub: &Arc<SfuHub>,
+    conn: ConnId,
+    message: &[u8],
+    out: &mpsc::UnboundedSender<FromService>,
+) {
+    match serde_json::from_slice::<ToService>(message) {
+        Ok(ToService::Request { id, request }) => {
+            let (hub, out) = (Arc::clone(hub), out.clone());
+            tokio::spawn(async move {
+                // The executor asks the join gate before it sends the join
+                // and again on the reply.
+                let result = hub.handle(conn, request, Arc::new(|| true)).await;
+                let _ = out.send(FromService::Reply { id, result });
+            });
+        }
+        Ok(ToService::Start { .. }) => {
+            warn!("SFU: connection {conn} sent a start message to a running service; ignored")
+        }
+        Err(e) => {
+            warn!(
+                "SFU: connection {conn} sent an unreadable message ({e}): {}",
+                String::from_utf8_lossy(message)
+            );
+            let id = serde_json::from_slice::<serde_json::Value>(message)
+                .ok()
+                .and_then(|value| value.get("id").and_then(|id| id.as_u64()));
+            if let Some(id) = id {
+                let _ = out.send(FromService::Reply {
+                    id,
+                    result: Err(SfuError::Failed(format!(
+                        "The SFU service could not read the request: {e}"
+                    ))),
+                });
+            }
+        }
+    }
+}
+
+// ── The executor's side ────────────────────────────────────────────────────
+
+/// One open stream to a service, as channels. Dropping `to_service` closes
+/// the stream; `from_service` ends when the stream ends.
+pub(crate) struct SfuStream {
+    pub to_service: mpsc::UnboundedSender<ToService>,
+    pub from_service: mpsc::UnboundedReceiver<FromService>,
+}
+
+/// Opens a stream to the service. A service that cannot be reached is
+/// [`SfuError::Unreachable`].
+pub(crate) type Opener =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<SfuStream, SfuError>> + Send + Sync>;
+
+/// The pauses before a lost link opens again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Backoff {
+    pub first: Duration,
+    pub max: Duration,
+}
+
+type Waiters = HashMap<u64, oneshot::Sender<SfuResult>>;
+
+/// One open stream with the requests that wait for their replies.
+struct Open {
+    /// `None` once the executor closed the stream.
+    to_service: StdMutex<Option<mpsc::UnboundedSender<ToService>>>,
+    /// `None` once the stream ended.
+    waiting: StdMutex<Option<Waiters>>,
+    since: Instant,
+}
+
+impl Open {
+    fn is_open(&self) -> bool {
+        self.waiting.lock().expect("waiting poisoned").is_some()
+    }
+
+    fn take_waiter(&self, id: u64) -> Option<oneshot::Sender<SfuResult>> {
+        self.waiting
+            .lock()
+            .expect("waiting poisoned")
+            .as_mut()
+            .and_then(|waiting| waiting.remove(&id))
+    }
+
+    async fn request(&self, id: u64, request: SfuRequest, service: &str) -> SfuResult {
+        let (tx, rx) = oneshot::channel();
+        match self.waiting.lock().expect("waiting poisoned").as_mut() {
+            Some(waiting) => waiting.insert(id, tx),
+            None => return Err(ended(service)),
+        };
+        let sent = self
+            .to_service
+            .lock()
+            .expect("to_service poisoned")
+            .as_ref()
+            .is_some_and(|out| out.send(ToService::Request { id, request }).is_ok());
+        if !sent {
+            self.take_waiter(id);
+            return Err(ended(service));
+        }
+        match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ended(service)),
+            Err(_) => {
+                self.take_waiter(id);
+                Err(SfuError::Timeout(format!(
+                    "The SFU service {service} did not answer in time"
+                )))
+            }
+        }
+    }
+
+    /// Close the stream. The reader then sees its end.
+    fn close(&self) {
+        self.to_service.lock().expect("to_service poisoned").take();
+    }
+
+    /// The stream ended: fail every waiting request.
+    fn end(&self) {
+        self.close();
+        // Dropping the waiters fails their requests.
+        self.waiting.lock().expect("waiting poisoned").take();
+    }
+}
+
+/// The last roster of each room this link carried, so that it can send the
+/// roster without a lost session.
+#[derive(Default)]
+struct Rosters {
+    rooms: HashMap<SfuRoomRef, Vec<SfuRosterParticipant>>,
+    /// The highest revision carried. One sequence covers every room.
+    revision: u64,
+}
+
+impl Rosters {
+    fn note(&mut self, roster: &SfuRoomRoster) {
+        self.revision = self.revision.max(roster.revision);
+        let room = SfuRoomRef {
+            neighbourhood_url: roster.neighbourhood_url.clone(),
+            room_name: roster.room_name.clone(),
+        };
+        if roster.participants.is_empty() {
+            self.rooms.remove(&room);
+        } else {
+            self.rooms.insert(room, roster.participants.clone());
+        }
+    }
+
+    /// The roster of `session`'s room without it, newer than every roster
+    /// carried, for its agent.
+    fn without(&mut self, session: &SfuSessionRef) -> SfuEvent {
+        let participants: Vec<SfuRosterParticipant> = self
+            .rooms
+            .get(&session.room)
+            .map(|participants| {
+                participants
+                    .iter()
+                    .filter(|p| p.participant_id != session.participant_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.revision += 1;
+        let roster = SfuRoomRoster {
+            neighbourhood_url: session.room.neighbourhood_url.clone(),
+            room_name: session.room.room_name.clone(),
+            revision: self.revision,
+            participants,
+        };
+        self.note(&roster);
+        SfuEvent::Roster {
+            roster,
+            recipients: vec![session.agent_did.clone()],
+        }
+    }
+}
+
+/// The executor's link to one SFU service in another process.
+pub struct SfuLink {
+    /// The service: its URL, or [`super::statement::LOCAL_AUDIENCE`] for the
+    /// executor's own child. The audience of the resume statements.
+    service: String,
+    open: Opener,
+    events: SfuEventSink,
+    sessions: Arc<SfuSessions>,
+    /// Open the link again after a loss even when the executor holds no
+    /// session on the service: the executor's own child, which also serves
+    /// other executors and its media socket.
+    always_open: bool,
+    backoff: Backoff,
+    /// The next pause before the link opens again.
+    pause: StdMutex<Duration>,
+    current: tokio::sync::Mutex<Option<Arc<Open>>>,
+    /// Set from the loss of a link until the link is open again and has
+    /// resumed its sessions.
+    reopening: AtomicBool,
+    closed: AtomicBool,
+    rosters: StdMutex<Rosters>,
+    next_id: AtomicU64,
+    /// Counts the streams opened, for the tests.
+    opened: AtomicU64,
+}
+
+impl SfuLink {
+    /// A link to `service` whose streams come from `open` and whose events
+    /// go to `events`. It opens on the first request, or with
+    /// [`Self::open_now`].
+    pub(crate) fn new(
+        service: &str,
+        open: Opener,
+        events: SfuEventSink,
+        sessions: Arc<SfuSessions>,
+        always_open: bool,
+        backoff: Backoff,
+    ) -> Arc<SfuLink> {
+        Arc::new(SfuLink {
+            service: service.to_string(),
+            open,
+            events,
+            sessions,
+            always_open,
+            backoff,
+            pause: StdMutex::new(backoff.first),
+            current: tokio::sync::Mutex::new(None),
+            reopening: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            rosters: StdMutex::new(Rosters::default()),
+            next_id: AtomicU64::new(1),
+            opened: AtomicU64::new(0),
+        })
+    }
+
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sessions(&self) -> &Arc<SfuSessions> {
+        &self.sessions
+    }
+
+    /// How many times a stream was opened.
+    pub fn opened(&self) -> u64 {
+        self.opened.load(Ordering::SeqCst)
+    }
+
+    /// Send `request` and wait for its reply, opening the link first when
+    /// it is not open.
+    pub async fn request(self: &Arc<Self>, request: SfuRequest) -> SfuResult {
+        let open = self.connect().await?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        open.request(id, request, &self.service).await
+    }
+
+    /// Open the link now. Fails as a request would.
+    pub(crate) async fn open_now(self: &Arc<Self>) -> Result<(), SfuError> {
+        self.connect().await.map(|_| ())
+    }
+
+    /// The open stream, or a new one. While a lost link waits to open
+    /// again, fail at once.
+    async fn connect(self: &Arc<Self>) -> Result<Arc<Open>, SfuError> {
+        let mut current = self.current.lock().await;
+        if let Some(open) = current.as_ref().filter(|open| open.is_open()) {
+            return Ok(open.clone());
+        }
+        // Not a refusal: the client tries again, and the link resumes its
+        // sessions once it is open.
+        if self.reopening.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
+            return Err(SfuError::Failed(format!(
+                "The link to the SFU service {} is not open: it opens again",
+                self.service
+            )));
+        }
+        let open = self.start_stream().await?;
+        *current = Some(open.clone());
+        Ok(open)
+    }
+
+    /// Open a stream and read it until it ends.
+    async fn start_stream(self: &Arc<Self>) -> Result<Arc<Open>, SfuError> {
+        let SfuStream {
+            to_service,
+            mut from_service,
+        } = (self.open)().await?;
+        let opened = self.opened.fetch_add(1, Ordering::SeqCst) + 1;
+        info!(
+            "SFU: link {opened} to the SFU service {} is open",
+            self.service
+        );
+        let open = Arc::new(Open {
+            to_service: StdMutex::new(Some(to_service)),
+            waiting: StdMutex::new(Some(HashMap::new())),
+            since: Instant::now(),
+        });
+        let (reader, link) = (open.clone(), Arc::downgrade(self));
+        tokio::spawn(async move {
+            while let Some(message) = from_service.recv().await {
+                let Some(this) = link.upgrade() else {
+                    break;
+                };
+                this.receive(&reader, message);
+            }
+            match link.upgrade() {
+                Some(this) => this.lost(&reader),
+                None => reader.end(),
+            }
+        });
+        Ok(open)
+    }
+
+    /// Give a reply to its waiter and an event to the sink.
+    fn receive(&self, open: &Open, message: FromService) {
+        match message {
+            FromService::Reply { id, result } => {
+                if let Some(waiter) = open.take_waiter(id) {
+                    let _ = waiter.send(result);
+                }
+            }
+            FromService::Event { event } => {
+                if let SfuEvent::Roster { roster, .. } = &event {
+                    self.rosters.lock().expect("rosters poisoned").note(roster);
+                }
+                (self.events)(event);
+            }
+            FromService::Started { .. } => {
+                warn!("SFU: the service {} started again; ignored", self.service)
+            }
+        }
+    }
+
+    /// The stream of `open` ended: fail its requests, and open the link
+    /// again unless the executor closed it.
+    fn lost(self: &Arc<Self>, open: &Open) {
+        let start = !self.reopening.swap(true, Ordering::SeqCst);
+        open.end();
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        warn!("SFU: the link to the SFU service {} ended", self.service);
+        if open.since.elapsed() >= STABLE_RUN {
+            *self.pause.lock().expect("pause poisoned") = self.backoff.first;
+        }
+        if start {
+            tokio::spawn(Self::reopen(Arc::downgrade(self)));
+        }
+    }
+
+    /// Open the link again and resume its sessions; after a failure, pause
+    /// and try again. Stop when the link is closed, or when it need not
+    /// open and the executor holds no session on the service.
+    async fn reopen(link: Weak<SfuLink>) {
+        loop {
+            let pause = {
+                let Some(this) = link.upgrade() else {
+                    return;
+                };
+                let mut pause = this.pause.lock().expect("pause poisoned");
+                let now = *pause;
+                *pause = (now * 2).min(this.backoff.max);
+                now
+            };
+            tokio::time::sleep(pause).await;
+            let Some(this) = link.upgrade() else {
+                return;
+            };
+            if this.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            if !this.always_open && this.sessions.on(&this.service).is_empty() {
+                this.reopening.store(false, Ordering::SeqCst);
+                return;
+            }
+            let opened = {
+                let mut current = this.current.lock().await;
+                match this.start_stream().await {
+                    Ok(open) => {
+                        *current = Some(open.clone());
+                        Ok(open)
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match opened {
+                Ok(open) if this.closed.load(Ordering::SeqCst) => {
+                    open.end();
+                    return;
+                }
+                Ok(open) => {
+                    if this.resume_all(&open).await {
+                        this.reopening.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                Err(e) => warn!("SFU: {e}; trying again in {pause:?} or more"),
+            }
+        }
+    }
+
+    /// Resume every session the executor holds on this service over
+    /// `open`. A session whose resume the service refuses is lost: forget
+    /// it and send its agent the roster without it. False when the link
+    /// failed on the way, so the caller tries again.
+    async fn resume_all(&self, open: &Open) -> bool {
+        for (session, signer) in self.sessions.on(&self.service) {
+            let proof = signer
+                .ok_or_else(|| "no signer".to_string())
+                .and_then(|signer| {
+                    SfuStatement::new(
+                        SfuAction::Resume,
+                        &session.room,
+                        &session.agent_did,
+                        &session.participant_id,
+                        &self.service,
+                    )
+                    .sign(&signer, now_ms())
+                    .map_err(|e| e.to_string())
+                });
+            let resumed = match proof {
+                Ok(proof) => {
+                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    let resume = SfuRequest::Resume(SfuResume {
+                        session: session.clone(),
+                        proof,
+                    });
+                    match open.request(id, resume, &self.service).await {
+                        Ok(SfuReply::Resume(reply)) => reply.listed,
+                        Ok(_) | Err(SfuError::Forbidden(_)) | Err(SfuError::Unauthorized(_)) => {
+                            false
+                        }
+                        Err(e) => {
+                            warn!(
+                                "SFU: resuming session {} failed: {e}",
+                                session.participant_id
+                            );
+                            return false;
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("SFU: cannot resume session {}: {e}", session.participant_id);
+                    false
+                }
+            };
+            if !resumed {
+                self.lose(&session);
+            }
+        }
+        true
+    }
+
+    /// `session` is gone from the service: forget it, and send its agent the
+    /// roster without it.
+    fn lose(&self, session: &SfuSessionRef) {
+        info!(
+            "SFU: session {} is no longer on the SFU service {}",
+            session.participant_id, self.service
+        );
+        self.sessions.unplace(session);
+        let roster = self
+            .rosters
+            .lock()
+            .expect("rosters poisoned")
+            .without(session);
+        (self.events)(roster);
+    }
+
+    /// Close the stream and open no other. The child of a process stops when
+    /// its stdin closes.
+    #[cfg(test)]
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(current) = self.current.try_lock() {
+            if let Some(open) = current.as_ref() {
+                open.end();
+            }
+        }
+    }
+
+    /// Close the stream, as if the network dropped it or the child ended.
+    #[cfg(test)]
+    pub(crate) async fn drop_stream(&self) {
+        if let Some(open) = self.current.lock().await.as_ref() {
+            open.close();
+        }
+    }
+}
+
+/// The stream tasks hold the open stream, not the link: without this the
+/// stream stays open after the link is gone.
+impl Drop for SfuLink {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(open) = self.current.get_mut() {
+            open.end();
+        }
+    }
+}
+
+fn ended(service: &str) -> SfuError {
+    SfuError::Failed(format!(
+        "The link to the SFU service {service} ended before it answered"
+    ))
+}

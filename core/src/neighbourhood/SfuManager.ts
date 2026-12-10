@@ -187,7 +187,8 @@ export type CallEnded =
 /**
  * The code of an executor's refusal of a room target (`sfu.callJoin`,
  * `sfu.callResume`), else `null`. `sfu-unreachable`: the room's service
- * takes no joins from this executor. `unknown-room`: the room is not open
+ * takes no joins from this executor, or the executor cannot connect to it.
+ * `unknown-room`: the room is not open
  * any more. `bad-room-key`: the target's key is not the room's.
  */
 export function sfuRefusal(err: unknown): SfuRefusal | null {

@@ -4,9 +4,9 @@
 //! runs its SFU service with this listener: other executors (with
 //! `sfu_service_url` set to the public URL) connect to it over a WebSocket
 //! and send the same contract their own service would get. Each text frame
-//! carries one message of [`super::process`]: a [`ToService::Request`] from
-//! the executor, a [`FromService::Reply`] or [`FromService::Event`] from the
-//! service. A [`ToService::Start`] on a network connection is refused.
+//! carries one message of [`super::link`]: a request from the executor, a
+//! reply or an event from the service ([`serve_message`]). The service
+//! ignores a start message.
 //!
 //! The listener follows the executor's TLS practice: with the executor's
 //! `tls` certificate and key it serves `wss`, else cleartext `ws` for a TLS
@@ -26,9 +26,8 @@ use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use super::contract::{SfuError, SfuEventSink};
 use super::hub::SfuHub;
-use super::process::{FromService, ToService};
+use super::link::{event_sink, serve_message, FromService};
 
 /// The certificate and key of the listener, PEM files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,13 +121,7 @@ async fn upgrade(ws: WebSocketUpgrade, State(hub): State<Arc<SfuHub>>) -> Respon
 async fn serve_connection(hub: Arc<SfuHub>, socket: WebSocket) {
     let (mut sender, mut receiver) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<FromService>();
-    let sink: SfuEventSink = {
-        let out_tx = out_tx.clone();
-        Arc::new(move |event| {
-            let _ = out_tx.send(FromService::Event { event });
-        })
-    };
-    let conn = hub.connect(sink);
+    let conn = hub.connect(event_sink(&out_tx));
     info!("SFU: executor connection {conn} opened");
     // One channel carries the events and the replies, so a reply goes out
     // after the events its request made.
@@ -152,33 +145,7 @@ async fn serve_connection(hub: Arc<SfuHub>, socket: WebSocket) {
             Message::Close(_) => break,
             _ => continue,
         };
-        match serde_json::from_str::<ToService>(&text) {
-            Ok(ToService::Request { id, request }) => {
-                let (hub, out_tx) = (hub.clone(), out_tx.clone());
-                // Requests run side by side, as on the executor's own service.
-                tokio::spawn(async move {
-                    let result = hub.handle(conn, request, Arc::new(|| true)).await;
-                    let _ = out_tx.send(FromService::Reply { id, result });
-                });
-            }
-            Ok(ToService::Start { .. }) => {
-                warn!("SFU: connection {conn} sent a start message; closing it");
-                break;
-            }
-            Err(e) => {
-                let id = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|value| value.get("id").and_then(|id| id.as_u64()));
-                if let Some(id) = id {
-                    let _ = out_tx.send(FromService::Reply {
-                        id,
-                        result: Err(SfuError::Failed(format!(
-                            "The SFU service could not read the request: {e}"
-                        ))),
-                    });
-                }
-            }
-        }
+        serve_message(&hub, conn, text.as_bytes(), &out_tx);
     }
     info!("SFU: executor connection {conn} closed");
     hub.disconnect(conn);

@@ -26,7 +26,7 @@
 //! service runs in the executor's process, with `--sfu-process` in a child
 //! process of its own ([`process`]), or on another executor that listens
 //! for executors ([`listener`], [`remote`]). The contract is the same on
-//! each. A join or a resume carries a statement its agent signed
+//! each; the child and the remote service share one link ([`link`]). A join or a resume carries a statement its agent signed
 //! ([`statement`]).
 
 pub mod cascade;
@@ -37,6 +37,7 @@ pub mod gossip;
 pub mod hosts;
 pub mod hub;
 pub mod ice_servers;
+pub mod link;
 pub mod listener;
 pub(crate) mod pipe_bus;
 pub mod process;
@@ -64,7 +65,6 @@ pub use gossip::{
     CascadeGossip, GossipTarget, NoopGossip, SfuGossipConfig,
 };
 pub use ice_servers::IceServerSetting;
-pub use process::SfuProcess;
 pub use reachability::{is_private_ip, SfuReachability};
 pub use service::{SfuService, SfuServiceConfig, MAX_ROOM_CAPACITY};
 pub use types::{

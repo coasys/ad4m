@@ -17,9 +17,10 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   the SFU runs in the executor's process. T22's second executor is the
   exception: it uses the first one's SFU service (`sfu_service_url`) and
   runs none, so it always gets `AD4M_SFU_PROCESS=false`. Run every suite
-  above in both modes when a change touches the SFU, its process link
-  (`rust-executor/src/sfu/process.rs`) or its link to other executors
-  (`hub.rs`, `listener.rs`, `remote.rs`, `statement.rs`). `sfu-capacity` fails when the mode it
+  above in both modes when a change touches the SFU, its link
+  (`rust-executor/src/sfu/link.rs`), its process (`process.rs`) or its
+  link to other executors (`hub.rs`, `listener.rs`, `remote.rs`,
+  `statement.rs`). `sfu-capacity` fails when the mode it
   asked for is not the one that runs, and in process mode it adds the child's
   CPU to the executor's and also reports it alone
   (`sfu_capacity.sfu_process_cpu_percent`, a series with `sfu: "process"`).

@@ -8,12 +8,18 @@
 //! handlers (`api::sfu_ws`).
 //!
 //! The executor's own service runs in its process
-//! ([`SfuTransport::InProcess`]), in a child process
-//! ([`SfuTransport::Process`], `--sfu-process`), or on another executor
-//! ([`SfuTransport::Remote`], `sfu_service_url`). The client also reaches
-//! the services of other URLs ([`SfuClient::request_to`]), with one
-//! connection per URL. The requests, replies and events are the same over
-//! each transport.
+//! ([`SfuTransport::InProcess`]), or in another process over an [`SfuLink`]
+//! ([`SfuTransport::Link`]): a child process (`--sfu-process`,
+//! [`super::process`]) or another executor (`sfu_service_url`,
+//! [`super::remote`]). The client also reaches the services of other URLs
+//! ([`SfuClient::request_to`]), with one link per URL. The requests,
+//! replies and events are the same over each transport.
+//!
+//! **Where a session lives.** The client keeps one map ([`SfuSessions`]) of
+//! each session that a join or resume of this executor made: its service,
+//! and the signer of its agent. The later requests about the session go to
+//! that service, and a link that opens again resumes the sessions of its
+//! service with their signers.
 //!
 //! **The join gate.** One rule for every transport: the client asks the
 //! caller's gate before it sends a join and again when the reply comes, and
@@ -35,11 +41,11 @@ use super::contract::{
 };
 use super::hub::{SfuHub, LOCAL_CONN};
 use super::ice_servers::IceServerSetting;
-use super::process::SfuProcess;
-use super::remote::SfuRemote;
+use super::link::SfuLink;
 use super::service::SfuServiceConfig;
 use super::statement::{now_ms, SfuAction, SfuSigner, SfuStatement, LOCAL_AUDIENCE};
 use super::types::{CallSessionInfo, SfuConfig, SfuRoomInfo, SfuRoomKey, SfuRoomTarget};
+use super::{process, remote};
 use crate::events::Event;
 
 static SFU_CLIENT: OnceCell<Arc<SfuClient>> = OnceCell::new();
@@ -56,14 +62,10 @@ pub enum SfuTransport {
     /// hub as [`LOCAL_CONN`], and the hub gives each event to
     /// [`publish_to_clients`], in order with the replies.
     InProcess(Arc<SfuHub>),
-    /// The service runs in a child process ([`super::process`]). Requests
-    /// and events cross its stdin and stdout, and the events go to
-    /// [`publish_to_clients`] in order with the replies.
-    Process(Arc<SfuProcess>),
-    /// The service runs on another executor ([`super::remote`]). Requests
-    /// and events cross one WebSocket, and the events go to
-    /// [`publish_to_clients`] in order with the replies.
-    Remote(Arc<SfuRemote>),
+    /// The service runs in another process: the executor's child, or
+    /// another executor. Requests and events cross the link's stream, and
+    /// the events go to [`publish_to_clients`] in order with the replies.
+    Link(Arc<SfuLink>),
 }
 
 impl SfuTransport {
@@ -72,15 +74,73 @@ impl SfuTransport {
     async fn raw(&self, request: SfuRequest, gate: SfuJoinGate) -> SfuResult {
         match self {
             SfuTransport::InProcess(hub) => hub.handle(LOCAL_CONN, request, gate).await,
-            SfuTransport::Process(process) => process.request(request).await,
-            SfuTransport::Remote(remote) => remote.request(request).await,
+            SfuTransport::Link(link) => link.request(request).await,
         }
     }
 }
 
+/// A session that a join or resume of this executor made.
+#[derive(Clone)]
+struct Placed {
+    /// The service it lives on.
+    service: String,
+    /// The signer of its agent; `None` for a request without a caller.
+    signer: Option<SfuSigner>,
+}
+
+/// The sessions of this executor's agents on every service, with the
+/// signer that resumes each. The least recently used session goes first.
+pub(crate) struct SfuSessions {
+    sessions: StdMutex<LruCache<SfuSessionRef, Placed>>,
+}
+
+impl SfuSessions {
+    pub(crate) fn new() -> Arc<SfuSessions> {
+        Arc::new(SfuSessions {
+            sessions: StdMutex::new(LruCache::new(KEPT)),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LruCache<SfuSessionRef, Placed>> {
+        self.sessions.lock().expect("sessions poisoned")
+    }
+
+    /// The service that `session` lives on, when this executor made it.
+    pub(crate) fn service_of(&self, session: &SfuSessionRef) -> Option<String> {
+        self.lock()
+            .get(session)
+            .map(|placed| placed.service.clone())
+    }
+
+    /// Record that `session` lives on `service`, resumed with `signer`.
+    pub(crate) fn place(&self, session: SfuSessionRef, service: &str, signer: Option<SfuSigner>) {
+        self.lock().put(
+            session,
+            Placed {
+                service: service.to_string(),
+                signer,
+            },
+        );
+    }
+
+    /// Forget `session`.
+    pub(crate) fn unplace(&self, session: &SfuSessionRef) {
+        self.lock().pop(session);
+    }
+
+    /// The sessions on `service`, with their signers.
+    pub(crate) fn on(&self, service: &str) -> Vec<(SfuSessionRef, Option<SfuSigner>)> {
+        self.lock()
+            .iter()
+            .filter(|(_, placed)| placed.service == service)
+            .map(|(session, placed)| (session.clone(), placed.signer.clone()))
+            .collect()
+    }
+}
+
 /// The caller of a join or a resume: its gate ([`SfuJoinGate`]) and the
-/// signer of its agent, with which the client resumes the session after a
-/// lost connection to a remote service.
+/// signer of its agent, with which a link resumes the session after it
+/// opens again.
 #[derive(Clone)]
 pub struct SfuCaller {
     pub authorised: SfuJoinGate,
@@ -96,20 +156,19 @@ pub struct SfuClient {
     audience: String,
     /// Where the events of every service go.
     events: SfuEventSink,
-    /// One connection per service URL, opened on first use.
-    remotes: StdMutex<HashMap<String, Arc<SfuRemote>>>,
+    /// One link per service URL, made on first use.
+    links: StdMutex<HashMap<String, Arc<SfuLink>>>,
     /// The keys of the rooms that the joins of this executor opened or
     /// joined, by service and room. The least recently used key goes first.
     room_keys: StdMutex<LruCache<(String, SfuRoomRef), SfuRoomKey>>,
-    /// The service of each session that is not on the own service. The
-    /// later requests about the session go there.
-    placed: StdMutex<LruCache<SfuSessionRef, String>>,
+    /// Where each session of this executor lives. Shared with the links.
+    sessions: Arc<SfuSessions>,
     /// Held by a join without a room key, so that of two joins on this
     /// executor only one opens the room and the other uses its key.
     opening: tokio::sync::Mutex<()>,
 }
 
-/// How many room keys and placed sessions the client keeps.
+/// How many room keys and sessions the client keeps.
 const KEPT: NonZeroUsize = match NonZeroUsize::new(4096) {
     Some(kept) => kept,
     None => panic!("the limit is not zero"),
@@ -158,6 +217,8 @@ impl SfuClient {
             SfuTransport::InProcess(hub),
             ice_servers,
             audience,
+            Arc::new(publish_to_clients),
+            SfuSessions::new(),
         )))
     }
 
@@ -173,11 +234,15 @@ impl SfuClient {
             .as_ref()
             .map(|listen| listen.public_url.clone())
             .unwrap_or_else(|| LOCAL_AUDIENCE.to_string());
-        let process = SfuProcess::start(config, Arc::new(publish_to_clients)).await?;
+        let events: SfuEventSink = Arc::new(publish_to_clients);
+        let sessions = SfuSessions::new();
+        let link = process::link(config, &audience, events.clone(), sessions.clone()).await?;
         Ok(Self::install(Self::new(
-            SfuTransport::Process(process),
+            SfuTransport::Link(link),
             ice_servers,
             audience,
+            events,
+            sessions,
         )))
     }
 
@@ -186,27 +251,36 @@ impl SfuClient {
     /// request.
     pub fn start_remote(url: &str, ice_servers: Vec<IceServerSetting>) -> Arc<SfuClient> {
         let events: SfuEventSink = Arc::new(publish_to_clients);
-        let remote = SfuRemote::new(url, events);
+        let sessions = SfuSessions::new();
+        let link = remote::link(url, events.clone(), sessions.clone());
         Self::install(Self::new(
-            SfuTransport::Remote(remote),
+            SfuTransport::Link(link),
             ice_servers,
             url.to_string(),
+            events,
+            sessions,
         ))
     }
 
-    fn new(transport: SfuTransport, ice_servers: Vec<IceServerSetting>, audience: String) -> Self {
-        let mut remotes = HashMap::new();
-        if let SfuTransport::Remote(remote) = &transport {
-            remotes.insert(remote.url().to_string(), remote.clone());
+    fn new(
+        transport: SfuTransport,
+        ice_servers: Vec<IceServerSetting>,
+        audience: String,
+        events: SfuEventSink,
+        sessions: Arc<SfuSessions>,
+    ) -> Self {
+        let mut links = HashMap::new();
+        if let SfuTransport::Link(link) = &transport {
+            links.insert(link.service().to_string(), link.clone());
         }
         SfuClient {
             transport,
             ice_servers,
             audience,
-            events: Arc::new(publish_to_clients),
-            remotes: StdMutex::new(remotes),
+            events,
+            links: StdMutex::new(links),
             room_keys: StdMutex::new(LruCache::new(KEPT)),
-            placed: StdMutex::new(LruCache::new(KEPT)),
+            sessions,
             opening: tokio::sync::Mutex::new(()),
         }
     }
@@ -226,32 +300,41 @@ impl SfuClient {
 
     /// Send `request` to the executor's own service for `caller`.
     pub async fn request(&self, request: SfuRequest, caller: &SfuCaller) -> SfuResult {
-        self.on(self.transport.clone(), request, Some(caller)).await
+        self.on(&self.audience, request, Some(caller)).await
     }
 
-    /// Send `request` to the service at `url`, over the one connection of
-    /// this executor to that URL: the executor's own service when `url` is
-    /// its audience, else a connection the client opens on first use and
-    /// keeps. The statement of a join or resume names `url` as its audience.
+    /// Send `request` to the service at `url`, over the one link of this
+    /// executor to that URL: the executor's own service when `url` is its
+    /// audience, else a link the client makes on first use and keeps. The
+    /// statement of a join or resume names `url` as its audience.
     pub async fn request_to(
         &self,
         url: &str,
         request: SfuRequest,
         caller: Option<&SfuCaller>,
     ) -> SfuResult {
-        let transport = if url == self.audience {
-            self.transport.clone()
-        } else {
-            SfuTransport::Remote(self.remote(url))
-        };
-        self.on(transport, request, caller).await
+        self.on(url, request, caller).await
     }
 
     /// Send a request to the executor's own service without a caller: no
-    /// gate, and a session it makes on a remote service is not resumed
-    /// after a lost connection.
+    /// gate, and a session it makes is not resumed when a link opens again.
     pub async fn send(&self, request: SfuRequest) -> SfuResult {
-        self.on(self.transport.clone(), request, None).await
+        self.on(&self.audience, request, None).await
+    }
+
+    /// The transport to `service`.
+    fn transport_to(&self, service: &str) -> SfuTransport {
+        if service == self.audience {
+            return self.transport.clone();
+        }
+        let link = self
+            .links
+            .lock()
+            .expect("links poisoned")
+            .entry(service.to_string())
+            .or_insert_with(|| remote::link(service, self.events.clone(), self.sessions.clone()))
+            .clone();
+        SfuTransport::Link(link)
     }
 
     /// The service of a room target, as this executor reaches it: the own
@@ -300,30 +383,9 @@ impl SfuClient {
     /// The service that `session` lives on: the one its join or resume went
     /// to, else the own service.
     fn service_for(&self, session: &SfuSessionRef) -> String {
-        self.placed
-            .lock()
-            .expect("placed sessions poisoned")
-            .get(session)
-            .cloned()
+        self.sessions
+            .service_of(session)
             .unwrap_or_else(|| self.audience.clone())
-    }
-
-    /// Record that `session` lives on `service`. The own service needs no
-    /// entry.
-    fn place(&self, session: SfuSessionRef, service: &str) {
-        let mut placed = self.placed.lock().expect("placed sessions poisoned");
-        if service == self.audience {
-            placed.pop(&session);
-        } else {
-            placed.put(session, service.to_string());
-        }
-    }
-
-    fn unplace(&self, session: &SfuSessionRef) {
-        self.placed
-            .lock()
-            .expect("placed sessions poisoned")
-            .pop(session);
     }
 
     /// Join a call for `caller`: in the room of `target` on its service, or
@@ -367,14 +429,6 @@ impl SfuClient {
             SfuError::Failed("The SFU service answered a join without the room key".into())
         })?;
         self.keep_room_key(&service, &join.room, room_key.clone());
-        self.place(
-            SfuSessionRef {
-                room: join.room,
-                agent_did: join.agent_did,
-                participant_id: session.participant_id.clone(),
-            },
-            &service,
-        );
         session.room = Some(SfuRoomTarget {
             url: (service != LOCAL_AUDIENCE).then_some(service),
             executor: target
@@ -446,13 +500,7 @@ impl SfuClient {
         executor: &str,
         caller: &SfuCaller,
     ) -> SfuResult {
-        let placed = self
-            .placed
-            .lock()
-            .expect("placed sessions poisoned")
-            .get(&session)
-            .cloned();
-        let service = match placed {
+        let service = match self.sessions.service_of(&session) {
             Some(service) => service,
             None => self.service_of(target, executor)?,
         };
@@ -464,22 +512,12 @@ impl SfuClient {
             &service,
         )
         .sign(&caller.signer, now_ms())?;
-        let result = self
-            .request_to(
-                &service,
-                SfuRequest::Resume(SfuResume {
-                    session: session.clone(),
-                    proof,
-                }),
-                Some(caller),
-            )
-            .await;
-        match &result {
-            Ok(SfuReply::Resume(reply)) if reply.listed => self.place(session, &service),
-            Ok(_) => self.unplace(&session),
-            Err(_) => {}
-        }
-        result
+        self.request_to(
+            &service,
+            SfuRequest::Resume(SfuResume { session, proof }),
+            Some(caller),
+        )
+        .await
     }
 
     /// Send a request about one session (answer, ICE, quality, data,
@@ -491,12 +529,7 @@ impl SfuClient {
             .as_ref()
             .map(|session| self.service_for(session))
             .unwrap_or_else(|| self.audience.clone());
-        let leave = matches!(request, SfuRequest::Leave(_));
-        let result = self.request_to(&service, request, None).await;
-        if let (true, Some(session), Ok(_)) = (leave, &session, &result) {
-            self.unplace(session);
-        }
-        result
+        self.request_to(&service, request, None).await
     }
 
     /// Open a room on the own service before anybody joins it. The client
@@ -515,26 +548,19 @@ impl SfuClient {
         }
     }
 
-    /// The connection to `url`, made on first use.
-    fn remote(&self, url: &str) -> Arc<SfuRemote> {
-        self.remotes
-            .lock()
-            .expect("remotes poisoned")
-            .entry(url.to_string())
-            .or_insert_with(|| SfuRemote::new(url, self.events.clone()))
-            .clone()
-    }
-
-    /// Send `request` over `transport` with the gate rule: a join asks the
+    /// Send `request` to `service` with the gate rule: a join asks the
     /// caller's gate before it is sent and again on the reply, and leaves
-    /// the new session when the gate no longer holds. On a remote service
-    /// the client also keeps the list of sessions to resume.
+    /// the new session when the gate no longer holds. The client records
+    /// in its map of sessions each session that a join or resume placed on
+    /// `service`, and removes each one that a leave or a refused resume
+    /// ended.
     async fn on(
         &self,
-        transport: SfuTransport,
+        service: &str,
         request: SfuRequest,
         caller: Option<&SfuCaller>,
     ) -> SfuResult {
+        let transport = self.transport_to(service);
         let gate: SfuJoinGate = caller
             .map(|caller| caller.authorised.clone())
             .unwrap_or_else(|| Arc::new(|| true));
@@ -544,6 +570,8 @@ impl SfuClient {
                     return Err(SfuError::caller_revoked());
                 }
                 let signer = caller.map(|caller| caller.signer.clone());
+                let sessions = self.sessions.clone();
+                let service = service.to_string();
                 // The join and the leave that may follow it run on a task of
                 // their own, so a caller that goes away cannot leave a
                 // session of a revoked caller in the room.
@@ -571,9 +599,7 @@ impl SfuClient {
                         }
                         return Err(SfuError::caller_revoked());
                     }
-                    if let (SfuTransport::Remote(remote), Some(signer)) = (&transport, signer) {
-                        remote.remember(session, signer);
-                    }
+                    sessions.place(session, &service, signer);
                     Ok(reply)
                 })
                 .await
@@ -582,26 +608,24 @@ impl SfuClient {
             SfuRequest::Resume(resume) => {
                 let session = resume.session.clone();
                 let result = transport.raw(SfuRequest::Resume(resume), gate).await;
-                if let SfuTransport::Remote(remote) = &transport {
-                    match &result {
-                        Ok(SfuReply::Resume(reply)) if reply.listed => {
-                            if let Some(caller) = caller {
-                                remote.remember(session, caller.signer.clone());
-                            }
-                        }
-                        Ok(_) | Err(SfuError::Forbidden(_)) | Err(SfuError::Unauthorized(_)) => {
-                            remote.forget(&session.participant_id)
-                        }
-                        Err(_) => {}
+                match &result {
+                    Ok(SfuReply::Resume(reply)) if reply.listed => self.sessions.place(
+                        session,
+                        service,
+                        caller.map(|caller| caller.signer.clone()),
+                    ),
+                    Ok(_) | Err(SfuError::Forbidden(_)) | Err(SfuError::Unauthorized(_)) => {
+                        self.sessions.unplace(&session)
                     }
+                    Err(_) => {}
                 }
                 result
             }
             SfuRequest::Leave(session) => {
-                let pid = session.participant_id.clone();
+                let left = session.clone();
                 let result = transport.raw(SfuRequest::Leave(session), gate).await;
-                if let (SfuTransport::Remote(remote), Ok(_)) = (&transport, &result) {
-                    remote.forget(&pid);
+                if result.is_ok() {
+                    self.sessions.unplace(&left);
                 }
                 result
             }
@@ -725,34 +749,40 @@ impl SfuClient {
     /// A client of a test's own on `hub`. Not installed in the global slot.
     pub(crate) fn for_tests(hub: Arc<SfuHub>, ice_servers: Vec<IceServerSetting>) -> Self {
         let audience = hub.audience().to_string();
-        Self::new(SfuTransport::InProcess(hub), ice_servers, audience)
+        Self::new(
+            SfuTransport::InProcess(hub),
+            ice_servers,
+            audience,
+            Arc::new(publish_to_clients),
+            SfuSessions::new(),
+        )
     }
 
-    /// A client of a test's own on a service in `process`. Not installed in
-    /// the global slot.
-    pub(crate) fn for_process_tests(process: Arc<SfuProcess>) -> Self {
-        Self::new(
-            SfuTransport::Process(process),
-            vec![],
-            LOCAL_AUDIENCE.to_string(),
-        )
+    /// A client of a test's own whose service is at the other end of
+    /// `link`. Not installed in the global slot.
+    pub(crate) fn for_link_tests(link: Arc<SfuLink>, events: SfuEventSink) -> Self {
+        let audience = link.service().to_string();
+        let sessions = link.sessions().clone();
+        Self::new(SfuTransport::Link(link), vec![], audience, events, sessions)
     }
 
     /// A client of a test's own whose service is the one at `url`, with its
     /// events going to `events`. Not installed in the global slot.
     pub(crate) fn for_remote_tests(url: &str, events: SfuEventSink) -> Self {
-        let mut client = Self::new(
-            SfuTransport::Remote(SfuRemote::new(url, events.clone())),
+        let sessions = SfuSessions::new();
+        let link = remote::link(url, events.clone(), sessions.clone());
+        Self::new(
+            SfuTransport::Link(link),
             vec![],
             url.to_string(),
-        );
-        client.events = events;
-        client
+            events,
+            sessions,
+        )
     }
 
-    /// The connection to `url`, when the client opened one.
-    pub(crate) fn remote_for(&self, url: &str) -> Option<Arc<SfuRemote>> {
-        self.remotes.lock().unwrap().get(url).cloned()
+    /// The link to `url`, when the client made one.
+    pub(crate) fn remote_for(&self, url: &str) -> Option<Arc<SfuLink>> {
+        self.links.lock().unwrap().get(url).cloned()
     }
 }
 
@@ -1065,7 +1095,7 @@ pub(crate) mod tests {
         // The executor's own service did not see the session.
         assert!(local_hub.owned_by(LOCAL_CONN).is_empty());
 
-        remote.drop_link().await;
+        remote.drop_stream().await;
         assert_eq!(
             next_roster(&mut events, &alice.did).await,
             vec![pid.clone()]
@@ -1133,6 +1163,99 @@ pub(crate) mod tests {
         assert_eq!(client.remote_for(&url).unwrap().opened(), 1);
         assert_eq!(remote_hub.owned_by(1), vec![pid]);
         remote_hub.service().shutdown().await;
+    }
+
+    /// When the link to a remote service opens again and the service no
+    /// longer lists a session, the session is lost: the client forgets it,
+    /// and its agent alone gets the room's roster without it, newer than the
+    /// rosters before.
+    #[tokio::test]
+    async fn a_session_the_service_does_not_list_after_a_reconnect_is_lost() {
+        let (service_sink, _service_events) = channel_sink();
+        let (remote_hub, url) = listening_hub(service_sink, RESUME_WINDOW).await;
+        let (sink, mut events) = channel_sink();
+        let client = SfuClient::for_remote_tests(&url, sink);
+        let alice = Arc::new(TestSigner::generate());
+        let room = room("lost");
+        let for_alice = |event: SfuEvent| match event {
+            SfuEvent::Roster { roster, recipients } if recipients == vec![alice.did.clone()] => {
+                Some(roster)
+            }
+            _ => None,
+        };
+
+        let pid = session_of(
+            client
+                .request(
+                    signed_join(&alice, &room, "key-1", &url),
+                    &caller_of(&alice),
+                )
+                .await
+                .unwrap(),
+        );
+        // The roster came before the reply.
+        let joined = for_alice(events.try_recv().unwrap()).expect("the join's roster");
+        let session = SfuSessionRef {
+            room: room.clone(),
+            agent_did: alice.did.clone(),
+            participant_id: pid.clone(),
+        };
+        assert_eq!(
+            client.sessions.service_of(&session).as_deref(),
+            Some(url.as_str())
+        );
+
+        // The service ends the session without the client.
+        remote_hub
+            .handle(1, SfuRequest::Leave(session.clone()), Arc::new(|| true))
+            .await
+            .unwrap();
+
+        // The link forgets the session before it sends the roster without
+        // it, so the first roster for alice after that is the link's.
+        client.remote_for(&url).unwrap().drop_stream().await;
+        let without = loop {
+            let event = events.recv().await.expect("the sink is open");
+            if let Some(roster) = for_alice(event) {
+                if client.sessions.service_of(&session).is_none() {
+                    break roster;
+                }
+            }
+        };
+        assert!(without.participants.is_empty(), "{without:?}");
+        assert!(without.revision > joined.revision, "{without:?}");
+        assert_eq!(client.sessions.service_of(&session), None);
+        assert_eq!(client.remote_for(&url).unwrap().opened(), 2);
+        remote_hub.service().shutdown().await;
+    }
+
+    /// A service that does not answer the connect refuses the join as
+    /// unreachable: status 502 with the `sfu-unreachable` refusal.
+    #[tokio::test]
+    async fn a_join_to_a_service_that_cannot_be_reached_is_refused_as_unreachable() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let (sink, _events) = channel_sink();
+        let local_hub = SfuHub::for_tests(sink, LOCAL_AUDIENCE, RESUME_WINDOW).await;
+        let client = SfuClient::for_tests(local_hub.clone(), vec![]);
+        let alice = Arc::new(TestSigner::generate());
+
+        let refused = client
+            .request_to(
+                &url,
+                signed_join(&alice, &room("unreachable"), "key-1", &url),
+                Some(&caller_of(&alice)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, SfuError::Unreachable(_)), "{refused:?}");
+        assert_eq!(refused.status_code(), 502);
+        assert_eq!(
+            refused.refusal(),
+            Some(crate::sfu::types::SfuRefusal::SfuUnreachable)
+        );
+        local_hub.service().shutdown().await;
     }
 
     /// `agent`'s join of `room` with session key `key`, as `sfu.callJoin`
