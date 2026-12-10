@@ -453,6 +453,12 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         panic!("{}", message);
     }
 
+    if let Err(reason) = config.check_ui_dir() {
+        return refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, reason).into(),
+        );
+    }
+
     // The wallet's keys are in this process's memory once unlocked.
     #[cfg(target_os = "linux")]
     if let Err(e) = exit::forbid_core_dumps() {

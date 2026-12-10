@@ -239,7 +239,7 @@ pub enum AuthState {
 /// (`err.downcast_ref::<ConnectError>()`).
 #[derive(Debug)]
 pub enum ConnectError {
-    /// No candidate URL answered `GET /health` as an AD4M executor.
+    /// No candidate URL answered `GET /api/v1/health` as an AD4M executor.
     ExecutorNotFound { tried: Vec<String> },
     /// `user.requestVerification` or `user.create` answered `success: false`.
     Refused { message: String },
@@ -297,7 +297,7 @@ pub trait Rpc {
 /// Where the flow gets health checks and sockets from.
 pub trait ExecutorIo {
     type Rpc: Rpc;
-    /// `Ok(())` only when `base_url` answers `GET /health` `{"status":"ok"}`.
+    /// `Ok(())` only when `base_url` answers `GET /api/v1/health` `{"status":"ok"}`.
     fn healthy<'a>(&'a self, base_url: &'a str) -> impl Future<Output = Result<()>> + Send + 'a;
     /// Open an RPC socket to `base_url`; `token` may be empty.
     fn rpc<'a>(
@@ -351,7 +351,7 @@ impl<T: Rpc + ?Sized> Rpc for Arc<T> {
     }
 }
 
-/// The production `ExecutorIo`: `reqwest` for `/health`, `WsRpcClient` for RPC.
+/// The production `ExecutorIo`: `reqwest` for `/api/v1/health`, `WsRpcClient` for RPC.
 pub struct WsIo {
     http: reqwest::Client,
 }
@@ -388,7 +388,7 @@ impl ExecutorIo for WsIo {
 
     async fn healthy<'a>(&'a self, base_url: &'a str) -> Result<()> {
         // TS `checkConnection`: 200 + `{status:"ok"}`.
-        let url = format!("{}/health", base_url.trim_end_matches('/'));
+        let url = format!("{}/api/v1/health", base_url.trim_end_matches('/'));
         let res = self.http.get(&url).send().await?;
         if !res.status().is_success() {
             return Err(anyhow!("Health check returned {}", res.status()));
@@ -956,7 +956,7 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
     /// Ordered candidates, each with whether it was chosen (pinned) rather
     /// than discovered: explicit url → explicit port → this app's pinned
     /// remembered URL → `~/.ad4m/executor-port` → this app's discovered
-    /// remembered URL → the default port. First `/health` win.
+    /// remembered URL → the default port. First `/api/v1/health` win.
     fn candidates(&self) -> Result<Vec<(String, bool)>> {
         let mut out: Vec<(String, bool)> = Vec::new();
         let mut push = |u: String, pinned: bool| {
@@ -1741,6 +1741,7 @@ mod tests {
             let mut buf = [0u8; 1024];
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            assert!(req.starts_with("get /api/v1/health "), "{req}");
             assert!(req.contains("host: localhost"), "{req}");
             let body = r#"{"status":"ok"}"#;
             let reply = format!(

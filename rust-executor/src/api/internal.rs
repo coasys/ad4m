@@ -33,7 +33,7 @@ fn verify_internal_token(headers: &HeaderMap) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// POST /internal/shutdown — graceful shutdown triggered by the platform.
+/// POST /api/v1/internal/shutdown — graceful shutdown triggered by the platform.
 ///
 /// Sequence:
 /// 1. Verify INTERNAL_API_TOKEN

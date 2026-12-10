@@ -139,7 +139,7 @@ describe("Executor config file", () => {
         const anonymous = new Ad4mClient(baseUrl(apiPort));
         await expect(anonymous.agent.status()).to.be.rejectedWith("Capability is not matched");
 
-        const health = await httpsGet(`https://localhost:${tlsPort}/health`, cert);
+        const health = await httpsGet(`https://localhost:${tlsPort}/api/v1/health`, cert);
         expect(JSON.parse(health)).to.deep.equal({ status: "ok" });
 
         const mcp = await initializeMcp(`http://127.0.0.1:${mcpPort}/mcp`);

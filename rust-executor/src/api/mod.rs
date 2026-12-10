@@ -1,7 +1,9 @@
 //! API module — WebSocket RPC + minimal HTTP endpoints.
 //!
-//! All SDK operations go through the WebSocket at `/api/v1/ws`.
-//! The only HTTP routes are health, info, and binary audio feed.
+//! All SDK operations go through the WebSocket at `/api/v1/ws`. The other HTTP routes are
+//! health, info, metrics, the hosting service's shutdown, the binary audio feed and the
+//! OpenAI-compatible API. Every route is under `/api/`: the other paths belong to the web app
+//! that the executor serves when `ui_dir` is set (`ui`).
 
 pub mod auth;
 pub mod errors;
@@ -12,6 +14,7 @@ pub mod internal;
 pub mod metrics;
 pub mod openai_compat;
 pub mod types;
+mod ui;
 pub mod ws_rpc;
 
 #[cfg(test)]
@@ -41,7 +44,7 @@ use crate::Ad4mConfig;
 use auth::AppState;
 use axum::{
     extract::DefaultBodyLimit,
-    http::Method,
+    http::{Method, Uri},
     response::Json,
     routing::{get, post},
     serve::{Listener, ListenerExt, TapIo},
@@ -81,25 +84,24 @@ pub fn api_router(state: AppState) -> Router {
     // Without it, Chrome blocks requests from localhost:3030 → localhost:12000.
     // We use axum middleware (runs after CORS layer) to ensure it appears on all responses.
 
-    // Root info endpoint
-    let root = Router::new()
-        .route(
-            "/",
-            get(|| async {
-                Json(json!({
-                    "name": "AD4M Executor",
-                    "version": *crate::globals::AD4M_VERSION,
-                    "api": "/api/v1",
-                    "transport": "websocket",
-                    "ws": "/api/v1/ws"
-                }))
-            }),
-        )
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
-        // Resource counters in the Prometheus text format, for the operator only
-        .route("/metrics", get(metrics::metrics))
-        // Internal platform → executor endpoint (INTERNAL_API_TOKEN auth)
-        .route("/internal/shutdown", post(internal::internal_shutdown));
+    // Every route is under `/api/`; the other paths are the web app's, when there is one.
+    let root = Router::new().route(
+        "/api/v1",
+        get(|| async {
+            Json(json!({
+                "name": "AD4M Executor",
+                "version": *crate::globals::AD4M_VERSION,
+                "ws": "/api/v1/ws"
+            }))
+        }),
+    );
+    let root = match state.ui_dir.clone() {
+        Some(dir) => root.fallback(move |method: Method, uri: Uri| {
+            let dir = dir.clone();
+            async move { ui::serve(&dir, method, uri).await }
+        }),
+        None => root,
+    };
 
     // The WS handler map, shared with the MCP tools that wrap an RPC method.
     let handler_map = ws_handler::shared_handler_map();
@@ -113,15 +115,14 @@ pub fn api_router(state: AppState) -> Router {
             .route(
                 "/ai/transcription/feed",
                 post(ai_ws::feed_transcription_stream),
-            ),
+            )
+            .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+            // Resource counters in the Prometheus text format, for the operator only
+            .route("/metrics", get(metrics::metrics))
+            // Internal platform → executor endpoint (INTERNAL_API_TOKEN auth)
+            .route("/internal/shutdown", post(internal::internal_shutdown)),
     )
-    // ── OpenAI-compatible /v1 surface ──
-    //
-    // Mounted at both `/v1` (the canonical OpenAI path) and
-    // `/api/v1/openai/v1` (for proxies that hard-code the `/api/v1`
-    // prefix from the native AD4M surface).  Both share the same
-    // handlers + AppState.
-    .nest("/v1", openai_compat::router())
+    // ── OpenAI-compatible surface ──
     .nest("/api/v1/openai/v1", openai_compat::router())
     // ── State + Middleware ──
     .with_state(state)
@@ -232,6 +233,7 @@ pub async fn start_server(config: Ad4mConfig) -> Result<(), AnyError> {
         .ok_or_else(|| deno_core::anyhow::anyhow!("API port not configured"))?;
     let state = AppState {
         admin_credential: config.admin_credential.clone(),
+        ui_dir: config.ui_dir.as_ref().map(std::path::PathBuf::from),
     };
 
     // A bad certificate or key is not fatal: the API keeps serving on 127.0.0.1,

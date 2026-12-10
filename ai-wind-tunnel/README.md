@@ -44,7 +44,7 @@ A cell is one of:
 Every call goes through the executor exactly as an app's would: the endpoint and the model
 are registered with `ai.addEndpoint` and `ai.addModel` (Ollama models are pulled with
 `ai.pullModel`, which is part of the test), then requests go through the SDK's `ai.*` RPCs
-and the `/v1` OpenAI-compatible API.
+and the OpenAI-compatible API (the `/v1/...` paths below are under `/api/v1/openai`).
 
 | Service | Checks (all must hold) | Metrics |
 |---|---|---|
@@ -194,7 +194,7 @@ app's `ai.prompt` has no way to (it sends no `max_tokens` and no thinking switch
   length 4) and one slot (`-np 1`): at 64k the draft's recurrent-state cache does not fit
   in 24 GB beside the model when the server keeps the default 4 slots. The message is one
   flag value, not several words.
-- Ollama requests send `reasoning_effort: "none"`: the executor passes `/v1` chat through to
+- Ollama requests send `reasoning_effort: "none"`: the executor passes OpenAI-shaped chat through to
   Ollama's OpenAI route, where the reasoning otherwise fills `max_tokens` and no content
   comes. Ollama's `/v1/completions` applies the chat template and thinks whatever the
   request says (only its native raw `/api/generate` continues text), so the Ollama completion

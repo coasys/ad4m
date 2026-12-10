@@ -18,6 +18,13 @@ export type Ad4mConnectOptions = {
   mobile?: boolean;
   // Multi-user options
   multiUser?: boolean;
+  /**
+   * URL of the executor this app signs its users in to, e.g. `window.location.origin` for an app
+   * the executor serves itself. While no token is held (none stored, or the executor refused it) and
+   * the user has not chosen where to connect, Connect opens on sign-up/sign-in for this URL if a
+   * multi-user executor answers there, else on the connection options. It also pre-fills the manual
+   * URL input of the host browser.
+   */
   remoteUrl?: string;
   userEmail?: string;
   userPassword?: string;

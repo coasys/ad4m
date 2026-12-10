@@ -303,6 +303,10 @@ pub struct ExecutorConfigFile {
     /// The folder of the executor's own rotated log files. Unset: stdout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_dir: Option<String>,
+    /// The folder of a static web build the API serves on its own port, for a public
+    /// multi-user executor. Everything in it is public. It must hold an `index.html`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_dir: Option<String>,
     /// The origins clients reach this executor at (`scheme://host[:port]`, e.g.
     /// `https://ad4m.example.org`). A key login or a session renewal is accepted only when its
     /// signed statement's `audience` is one of them. Unset on a loopback-only listener: this
@@ -702,6 +706,7 @@ impl ExecutorConfigFile {
             identity_store_keys: self.identity.as_ref().and_then(|i| i.store_keys.clone()),
             identity_allow_private_src: self.identity.as_ref().and_then(|i| i.allow_private_src),
             log_dir: self.log_dir.clone(),
+            ui_dir: self.ui_dir.clone(),
             public_origins: self.public_origins.clone(),
             ai_settings: (self.ai_endpoints.is_some()
                 || self.ai_models.is_some()

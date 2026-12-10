@@ -564,8 +564,8 @@ describe('Ad4mConnect', () => {
   });
 
   describe('connect() — token and unchecked URLs', () => {
-    // ApiClient puts the token in the socket URL, so it must not reach a URL /health has not accepted.
-    it('opens no socket to a URL other than the stored one until /health accepts it', async () => {
+    // ApiClient puts the token in the socket URL, so it must not reach a URL /api/v1/health has not accepted.
+    it('opens no socket to a URL other than the stored one until /api/v1/health accepts it', async () => {
       const { checkConnection } = await import('./utils');
       let releaseHealth!: () => void;
       (checkConnection as any).mockImplementationOnce(() => new Promise<void>((resolve) => (releaseHealth = resolve)));
@@ -584,7 +584,7 @@ describe('Ad4mConnect', () => {
       expect(conn.authState).toBe('authenticated');
     });
 
-    it('never opens a socket to an unchecked URL that fails /health', async () => {
+    it('never opens a socket to an unchecked URL that fails /api/v1/health', async () => {
       const { checkConnection } = await import('./utils');
       (checkConnection as any).mockRejectedValueOnce(new Error('Not an AD4M executor'));
       setLocal('ad4m-token', 'remote-jwt');
@@ -834,6 +834,20 @@ describe('Ad4mConnect', () => {
       const result = await conn.createAccount('new@test.com', 'password');
       expect(result).toBe(true);
       expect(conn.token).toBe('jwt-from-login');
+    });
+
+    // A reload sends the stored token to the stored URL, so the two must name the same executor.
+    it('stores the issuing URL with the token, even when the connect after the login fails', async () => {
+      const { checkConnection } = await import('./utils');
+      setLocal('ad4m-url', 'https://old.example');
+      const conn = new Ad4mConnect(defaultOptions);
+      conn.url = 'https://new.example';
+      (checkConnection as any).mockRejectedValueOnce(new Error('Not an AD4M executor'));
+
+      expect(await conn.loginWithPassword('test@test.com', 'password')).toBe(false);
+
+      expect(getLocal('ad4m-token')).toBe('jwt-from-login');
+      expect(getLocal('ad4m-url')).toBe('https://new.example');
     });
   });
 

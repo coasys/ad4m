@@ -402,7 +402,7 @@ pub(crate) async fn resolve_writable_class(
 
 /// Run a model query for `class_name` under `stop` and return
 /// `(instances, total_count)`: the client call's gate bounds the query's
-/// evaluations and counts it (`GET /metrics`) once for the call, however many
+/// evaluations and counts it (`GET /api/v1/metrics`) once for the call, however many
 /// model queries run under the gate.
 pub(crate) async fn run_model_query_stopped(
     stop: &EvalStop,

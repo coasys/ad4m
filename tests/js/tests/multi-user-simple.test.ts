@@ -395,7 +395,7 @@ describe("Multi-User Simple integration tests", () => {
 
         async function getMetrics(token?: string) {
             const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-            const response = await fetch(`${baseUrl(apiPort)}/metrics`, { headers });
+            const response = await fetch(`${baseUrl(apiPort)}/api/v1/metrics`, { headers });
             return { status: response.status, body: await response.text() };
         }
 
@@ -416,7 +416,7 @@ describe("Multi-User Simple integration tests", () => {
             const lines = admin.body.split("\n");
             const value = (prefix: string) => {
                 const line = lines.find((l) => l.startsWith(prefix));
-                expect(line, `${prefix} in /metrics`).to.not.be.undefined;
+                expect(line, `${prefix} in /api/v1/metrics`).to.not.be.undefined;
                 return Number(line!.split(" ").pop());
             };
             expect(value(`ad4m_perspective_links_added_total{perspective="${perspective.uuid}"}`)).to.equal(2);

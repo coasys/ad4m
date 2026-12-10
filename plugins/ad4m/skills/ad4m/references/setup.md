@@ -293,7 +293,7 @@ ad4m-executor run --app-data-path ~/.ad4m --port 12000 \
 | Holochain conductor `IoError(internal)` | Corrupted conductor DB | Nuke `h/c/` directory, re-generate agent |
 | Port already in use | Previous instance running | Kill old process, clean lair files |
 | 404 on neighbourhood join | Version mismatch or expired link | Ensure same AD4M version as neighbourhood creator |
-| Cannot connect to executor | Executor not running or wrong port | `curl http://localhost:12000/health` to verify — substitute your `executorUrl` host/port when not in managed mode (`/health` and `/` are the only general-purpose HTTP routes; everything else is WS-RPC) |
+| Cannot connect to executor | Executor not running or wrong port | `curl http://localhost:12000/api/v1/health` to verify — substitute your `executorUrl` host/port when not in managed mode (`/api/v1/health` and `/api/v1` are the general-purpose HTTP routes; AD4M operations are WS-RPC) |
 | Waker not firing | WS not accessible, bad query, or (remote path) `executorUrl` unset so the waker is pointed at localhost | Check `ws://<executorUrl host:port>/api/v1/ws` (events arrive on the RPC socket) and waker logs — the address to probe is the one in your `executorUrl`, which on a remote box is **not** `localhost:12000`. Confirm `executorUrl` is set in the plugin config (Scenario 2) |
 | Messages "uninitialized" | Property set after creation (race) | Pass all initial values at creation — `instance_create(..., properties={...})` (static tools) or `{class}_create` with every property up front (legacy dynamic tools). Never a create followed by a separate set call. |
 | Channel query returns empty | SHACL still syncing | Wait 3-5 min for Holochain gossip, then retry |

@@ -152,7 +152,7 @@ impl PerspectiveInstance {
     }
 
     /// The subscriber of each live subscription (a managed agent's DID; `None` for the main
-    /// agent), for the gauges of `GET /metrics`.
+    /// agent), for the gauges of `GET /api/v1/metrics`.
     pub(crate) async fn subscription_subscribers(&self) -> Vec<Option<String>> {
         self.subscribed_queries
             .lock()

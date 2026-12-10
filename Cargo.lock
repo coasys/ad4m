@@ -163,6 +163,7 @@ dependencies = [
  "lru 0.12.5",
  "maplit",
  "memchr",
+ "mime_guess",
  "mockito",
  "multibase",
  "multihash",

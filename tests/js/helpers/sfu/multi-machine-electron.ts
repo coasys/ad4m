@@ -122,7 +122,7 @@ async function startExecutor(
   const maxAttempts = process.env.SHARED_SPACE === "true" ? 180 : 60;
   for (let i = 0; i < maxAttempts; i++) {
     try {
-      execSync(`curl -sf http://127.0.0.1:${port}/health >/dev/null 2>&1`, { timeout: 2000 });
+      execSync(`curl -sf http://127.0.0.1:${port}/api/v1/health >/dev/null 2>&1`, { timeout: 2000 });
       return proc;
     } catch {}
     await sleep(500);

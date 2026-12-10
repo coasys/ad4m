@@ -185,6 +185,11 @@ pub struct Ad4mConfig {
     pub custody_credential: Option<Secret>,
     /// The folder of the executor's own rotated log files (`--log-dir`). Unset: stdout.
     pub log_dir: Option<String>,
+    /// The folder of a static web build the API serves on its own port (`--ui-dir`): its files,
+    /// and its `index.html` at `/` and at every other path outside `/api/` that is no file
+    /// (`api::ui`). Meant for a public multi-user executor, whose users then open its URL in a
+    /// browser. The folder is public. Unset: no web app, and those paths answer 404.
+    pub ui_dir: Option<String>,
     /// The config file the executor started with (`--config`): the file `runtime.setConfig`
     /// writes. Unset: no file, and `runtime.setConfig` answers 409.
     pub config_file: Option<PathBuf>,
@@ -455,6 +460,18 @@ impl Ad4mConfig {
             return Ok(());
         }
         Err(NO_ADMIN_CREDENTIAL_ERROR.to_string())
+    }
+
+    /// A `ui_dir` without an `index.html` (a missing folder, a build that did not run) would
+    /// serve nothing at `/`: refused. `run` calls it.
+    pub fn check_ui_dir(&self) -> Result<(), String> {
+        match &self.ui_dir {
+            Some(dir) if !std::path::Path::new(dir).join("index.html").is_file() => Err(format!(
+                "Refusing to start: ui_dir {dir} has no index.html. Point --ui-dir (AD4M_UI_DIR, \
+                 `ui_dir` in the config file) at the folder of a built web app, or start without it."
+            )),
+            _ => Ok(()),
+        }
     }
 
     pub fn get_json(&self) -> String {
@@ -847,6 +864,7 @@ impl Ad4mConfig {
             custody_channel: None,
             custody_credential: None,
             log_dir: None,
+            ui_dir: None,
             config_file: None,
             pinned_config_keys: Vec::new(),
             config_overrides: serde_json::Map::new(),
@@ -985,6 +1003,24 @@ mod tests {
         };
         assert!(single_user.check_admin_credential().is_ok());
         assert!(MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR.contains("--admin-credential"));
+    }
+
+    /// A `ui_dir` that is missing or has no `index.html` is refused, naming the folder.
+    #[test]
+    fn a_ui_dir_without_an_index_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |ui_dir: &std::path::Path| Ad4mConfig {
+            ui_dir: Some(ui_dir.to_str().unwrap().to_string()),
+            ..with_credential(Some("secret"), None)
+        };
+        for refused in [dir.path().join("missing"), dir.path().to_path_buf()] {
+            let error = with(&refused).check_ui_dir().unwrap_err();
+            assert!(error.contains(refused.to_str().unwrap()), "{error}");
+            assert!(error.contains("index.html"), "{error}");
+        }
+        std::fs::write(dir.path().join("index.html"), "<!doctype html>").unwrap();
+        assert!(with(dir.path()).check_ui_dir().is_ok());
+        assert!(with_credential(Some("secret"), None).check_ui_dir().is_ok());
     }
 
     /// The custody channel refuses multi-user mode, whichever came first; each alone passes.

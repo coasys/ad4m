@@ -237,7 +237,7 @@ export async function waitForHealth(
   const start = performance.now();
   const deadline = start + timeoutMs;
 
-  const healthUrl = `http://127.0.0.1:${port}/health`;
+  const healthUrl = `http://127.0.0.1:${port}/api/v1/health`;
 
   while (performance.now() < deadline) {
     try {

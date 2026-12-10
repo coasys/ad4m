@@ -1,4 +1,7 @@
-//! OpenAI-compatible HTTP/WS API surface mounted at `/v1`.
+//! OpenAI-compatible HTTP/WS API surface, mounted at `/api/v1/openai`.
+//!
+//! The `/v1/...` paths named in this module are OpenAI's route names. The executor serves
+//! them under that prefix: `/v1/models` is `/api/v1/openai/v1/models`.
 //!
 //! Translates the OpenAI JSON schema to and from the existing
 //! [`crate::ai_service::AIService`].  The native WS-RPC `ai.*` methods are

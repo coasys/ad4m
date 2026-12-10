@@ -10,6 +10,8 @@ use crate::types::RequestContext;
 #[derive(Clone)]
 pub struct AppState {
     pub admin_credential: Option<Secret>,
+    /// The folder of the web app the router serves (`ui_dir`). Unset: none.
+    pub ui_dir: Option<std::path::PathBuf>,
 }
 
 /// REST and the OpenAI-compatible API open a session per request from the `Authorization`
@@ -127,7 +129,7 @@ mod session_tests {
         let token = crate::user_management::generate_user_jwt(email, "test").unwrap();
 
         let request = axum::http::Request::builder()
-            .uri("/v1/models")
+            .uri("/api/v1/openai/v1/models")
             .header("Authorization", format!("Bearer {token}"))
             .extension(ListenerReach::Network)
             .body(())
@@ -135,6 +137,7 @@ mod session_tests {
         let (mut parts, _) = request.into_parts();
         let state = AppState {
             admin_credential: Some("the-admin-credential".into()),
+            ui_dir: None,
         };
         let ctx = RequestContext::from_request_parts(&mut parts, &state)
             .await
@@ -157,7 +160,7 @@ mod session_tests {
     /// What the HTTP extractor makes of a request that carries `token`.
     async fn extract(token: &str) -> Result<RequestContext, ApiError> {
         let mut request = axum::http::Request::builder()
-            .uri("/v1/models")
+            .uri("/api/v1/openai/v1/models")
             .extension(ListenerReach::Network);
         if !token.is_empty() {
             request = request.header("Authorization", format!("Bearer {token}"));
@@ -165,6 +168,7 @@ mod session_tests {
         let (mut parts, _) = request.body(()).unwrap().into_parts();
         let state = AppState {
             admin_credential: Some("the-admin-credential".into()),
+            ui_dir: None,
         };
         RequestContext::from_request_parts(&mut parts, &state).await
     }

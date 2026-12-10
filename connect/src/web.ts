@@ -215,6 +215,8 @@ export class Ad4mConnectElement extends LitElement {
   private openedDueToCreditDepletion = false;
   /** Aborts the background retry of the stored session (see `connectWhenReachable`). */
   private storedSessionRetry: AbortController | null = null;
+  /** The user has picked where to go: from then on Connect does not pick `remoteUrl` for them. */
+  private userChose = false;
 
   /** Stop retrying the stored session: it connected, or the user chose another way. */
   private stopStoredSessionRetry() {
@@ -236,9 +238,14 @@ export class Ad4mConnectElement extends LitElement {
     this.core.addEventListener('authstatechange', (e: any) => {
       if (e.detail !== 'locked') this.stopStoredSessionRetry();
       if (e.detail === 'unauthenticated') {
-        // Token expired or invalid - show connection options
-        this.currentView = "connection-options";
-        this.modalOpen = true;
+        // Only a refused token is discarded. A held one (the executor failed to answer) belongs to
+        // the executor at `core.url`, so Connect must not move on to another by itself.
+        if (!this.userChose && !this.core.token) {
+          void this.showStart();
+        } else {
+          this.currentView = "connection-options";
+          this.modalOpen = true;
+        }
       } else if (e.detail === 'authenticated') {
         // Successfully authenticated - switch to dashboard and close modal
         this.currentView = "logged-in-dashboard";
@@ -289,10 +296,49 @@ export class Ad4mConnectElement extends LitElement {
           .then((client) => { if (client) this.storedSessionConnected(); });
       });
     } else {
-      // No token - show connection options
-      this.currentView = "connection-options";
-      this.modalOpen = true;
+      void this.showStart();
     }
+  }
+
+  /**
+   * The first screen when no token is held and the user has not chosen where to go: sign-in for
+   * `remoteUrl` when a multi-user executor answers there, else the connection options. The modal
+   * stays closed until that executor has answered, so the user is not shown one screen and then
+   * another.
+   */
+  private async showStart() {
+    const remoteUrl = this.core.options.remoteUrl;
+    const answers = !!remoteUrl && (await this.isMultiUserExecutor(remoteUrl));
+    // A choice or a session made while the executor was asked makes its answer obsolete.
+    if (this.userChose || this.core.token) return;
+    if (answers) this.openRemoteAuthentication(remoteUrl!);
+    else this.currentView = "connection-options";
+    this.modalOpen = true;
+  }
+
+  /** Whether a multi-user AD4M executor answers at `url`. Leaves the connection as it is. */
+  private async isMultiUserExecutor(url: string): Promise<boolean> {
+    try {
+      await checkConnection(wsUrlToHttpBase(url));
+      if (!(await this.core.isValidAd4mAPI(url))) throw new Error("Server is reachable but doesn't appear to be an AD4M executor");
+      if (!(await this.core.isMultiUser(url))) throw new Error('The executor is not in multi-user mode');
+      return true;
+    } catch (error) {
+      console.error('[Ad4m Connect UI] Remote connection failed:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Sign-up/sign-in for the executor at `url`. A hosted node at another URL is forgotten, so the
+   * form and a later login describe this executor. The login stores the URL (`core.connect`).
+   */
+  private openRemoteAuthentication(url: string) {
+    const isElsewhere = (host: RemoteHost | null) => !!host && wsUrlToHttpBase(host.url) !== wsUrlToHttpBase(url);
+    if (isElsewhere(this.selectedHost)) this.selectedHost = null;
+    if (isElsewhere(this.core.connectedHost)) this.core.clearConnectedHost();
+    this.core.url = url;
+    this.currentView = "remote-authentication";
   }
 
   /** The stored session connected, at load or on a later retry: a hosted node tracks its credits. */
@@ -304,26 +350,25 @@ export class Ad4mConnectElement extends LitElement {
   }
 
   private async changePort(event: CustomEvent) {
+    this.userChose = true;
     this.core.port = event.detail.port;
     setLocal("ad4m-port", this.core.port.toString());
     this.requestUpdate();
   }
 
   private async connectLocalNode() {
+    this.userChose = true;
     this.stopStoredSessionRetry();
-    // First, try same-origin (works when Vite dev server proxies /health to executor)
+    // First, try same-origin (works when Vite dev server proxies /api to executor)
     try {
-      const probeRes = await fetch(window.location.origin + '/health', { signal: AbortSignal.timeout(2000) });
-      if (!probeRes.ok) throw new Error('probe failed');
-      const body = await probeRes.json();
-      if (body?.status !== 'ok') throw new Error('not an ad4m executor');
+      await checkConnection(window.location.origin, 2000);
       this.core.url = window.location.origin;
       setLocal("ad4m-url", this.core.url);
       console.log('[Ad4m Connect UI] Using same-origin proxy:', this.core.url);
     } catch {
       // Fall back to direct connection
       const host = window.location.hostname === '127.0.0.1' ? '127.0.0.1' : 'localhost';
-      // Unchecked: connect() stores it once /health accepts it.
+      // Unchecked: connect() stores it once /api/v1/health accepts it.
       this.core.url = `http://${host}:${this.core.port}`;
     }
     
@@ -345,6 +390,7 @@ export class Ad4mConnectElement extends LitElement {
   // --- Hosting handlers ---
 
   private async browseHosts() {
+    this.userChose = true;
     this.hostsLoading = true;
     this.hostsError = null;
     this.currentView = "host-browser";
@@ -451,23 +497,6 @@ export class Ad4mConnectElement extends LitElement {
 
   // --- Remote authentication handlers (kept for remote-authentication view) ---
 
-  private async connectRemoteNode(e: CustomEvent) {
-    // Legacy direct-URL connection (kept for backward compat if needed)
-    this.stopStoredSessionRetry();
-    this.core.url = e.detail.remoteUrl;
-
-    try {
-      await checkConnection(wsUrlToHttpBase(e.detail.remoteUrl));
-      const isValidAd4mApi = await this.core.isValidAd4mAPI();
-      if (!isValidAd4mApi) throw new Error("Server is reachable but doesn't appear to be an AD4M executor");
-      setLocal("ad4m-url", this.core.url);
-
-      this.currentView = "remote-authentication";
-    } catch (error) {
-      console.error('[Ad4m Connect UI] Remote connection failed:', error);
-    }
-  }
-
   private async emailLogin(e: CustomEvent) {
     try {
       this.remoteAuthLoading = true;
@@ -517,6 +546,7 @@ export class Ad4mConnectElement extends LitElement {
   }
 
   private async disconnect() {
+    this.userChose = true;
     await this.core.disconnect();
     window.location.reload();
   }
@@ -534,6 +564,7 @@ export class Ad4mConnectElement extends LitElement {
   private handleBack() {
     const target = this.backTarget;
     if (target) {
+      this.userChose = true;
       if (this.currentView === "remote-authentication") {
         this.resetRemoteAuthState();
       }
@@ -569,7 +600,7 @@ export class Ad4mConnectElement extends LitElement {
           .appname=${this.core.options.appInfo.name}
           .appiconpath=${this.core.options.appInfo.iconPath}
           .verificationError=${this.verificationError}
-          @back=${() => { this.currentView = "connection-options" }}
+          @back=${this.handleBack}
           @request-capability=${() => this.core.requestCapability(true)}
           @verify-code=${this.verifyLocalAd4mCode}
           @clear-verification-error=${() => { this.verificationError = false; }}
@@ -586,7 +617,7 @@ export class Ad4mConnectElement extends LitElement {
           .lastHostId=${this.core.connectedHost?.id ?? null}
           .defaultUrl=${this.core.options.remoteUrl ?? ''}
           @select-host=${this.selectHost}
-          @back=${() => { this.currentView = "connection-options" }}
+          @back=${this.handleBack}
           @retry=${this.retryFetchHosts}
         ></host-browser>
       `;
@@ -597,7 +628,7 @@ export class Ad4mConnectElement extends LitElement {
         <host-detail
           .host=${this.selectedHost!}
           @proceed-to-auth=${this.proceedToAuth}
-          @back=${() => { this.currentView = "host-browser" }}
+          @back=${this.handleBack}
         ></host-detail>
       `;
     }
@@ -611,9 +642,7 @@ export class Ad4mConnectElement extends LitElement {
           .emailCodeError=${this.emailCodeError}
           .passwordError=${this.passwordError}
           .accountCreationError=${this.accountCreationError}
-          @back=${() => {
-            this.currentView = this.selectedHost ? "host-detail" : "connection-options";
-          }}
+          @back=${this.handleBack}
           @email-login=${this.emailLogin}
           @verify-email-code=${this.verifyEmailCode}
           @password-login=${this.passwordLogin}

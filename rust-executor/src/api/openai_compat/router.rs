@@ -1,6 +1,6 @@
 //! axum router for the OpenAI-compatible surface.
 //!
-//! Mount under `/v1` from the top-level [`api_router`](super::super::api_router).
+//! Mounted under `/api/v1/openai/v1` by the top-level [`api_router`](super::super::api_router).
 //! All endpoints share the existing [`AppState`](crate::api::auth::AppState)
 //! so JWT extraction, capabilities, and admin credentials work the same
 //! way as the native WS-RPC surface.
@@ -14,7 +14,7 @@ use axum::{
 use super::{audio, chat, embeddings, models, realtime};
 use crate::api::auth::AppState;
 
-/// Build the `/v1` router.  Mounted by [`super::super::api_router`].
+/// Build the OpenAI-compatible router.  Mounted by [`super::super::api_router`].
 ///
 /// The router is intentionally minimal — every endpoint delegates to a
 /// dedicated handler module so reviewers can audit one phase at a time.

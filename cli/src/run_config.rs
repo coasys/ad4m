@@ -277,6 +277,12 @@ pub struct RunArgs {
     /// run; five runs kept). Default: stdout.
     #[arg(long, env = "AD4M_LOG_DIR", value_parser = non_empty(StringValueParser::new()))]
     pub log_dir: Option<String>,
+    /// Serve the web app in this folder (a static build with an `index.html`) on the API port:
+    /// its files, and `index.html` at `/` and at every other path outside `/api/`. For a public
+    /// multi-user executor, whose users open its URL in a browser. Everything in the folder is
+    /// public. Default: none, and every path outside `/api/` answers 404.
+    #[arg(long, env = "AD4M_UI_DIR", value_parser = non_empty(StringValueParser::new()))]
+    pub ui_dir: Option<String>,
     /// An origin clients reach this executor at (`public_origins`), e.g.
     /// `https://ad4m.example.org`; repeat it or separate with commas. A key login or a session
     /// renewal is accepted only when its signed statement's audience names one of them — the
@@ -491,6 +497,7 @@ impl RunArgs {
             file.sfu_ice_servers = Some(servers);
         }
         overlay(&mut file.log_dir, &self.log_dir);
+        overlay(&mut file.ui_dir, &self.ui_dir);
         overlay(&mut file.public_origins, &self.public_origins);
         if self.identity_store_url.is_some()
             || self.identity_store_keys.is_some()
@@ -580,6 +587,7 @@ impl RunArgs {
             ),
             ("multi_user_config", self.enable_multi_user.is_some() || tls),
             ("log_dir", self.log_dir.is_some()),
+            ("ui_dir", self.ui_dir.is_some()),
             ("public_origins", self.public_origins.is_some()),
         ]
         .into_iter()
@@ -1034,6 +1042,7 @@ pub(crate) mod tests {
             "true",
             "false",
         ),
+        ("/ui_dir", "AD4M_UI_DIR", "--ui-dir", "/b/ui", "/c/ui"),
         (
             "/log_dir",
             "AD4M_LOG_DIR",
@@ -1108,6 +1117,7 @@ pub(crate) mod tests {
                 allow_private_src: Some(false),
             }),
             log_dir: Some("/a/logs".into()),
+            ui_dir: Some("/a/ui".into()),
             public_origins: Some(vec!["https://a.example".into()]),
             local_ai_dir: Some("/store-a".into()),
             local_ai_autostart: Some(true),
@@ -1572,7 +1582,7 @@ pub(crate) mod tests {
             checked += 1;
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(checked, 51, "every flag of run has a variable");
+        assert_eq!(checked, 52, "every flag of run has a variable");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

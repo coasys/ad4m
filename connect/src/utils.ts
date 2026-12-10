@@ -135,9 +135,16 @@ export function compareVersions(a: string, b: string): number {
   return aPre.localeCompare(bPre, undefined, { numeric: true });
 }
 
-/** Convert a WebSocket URL to an HTTP base URL. */
+/**
+ * The HTTP base URL of an executor, from its URL in any form: `ws(s)://` becomes `http(s)://`, and the
+ * WS-RPC endpoint (`/api/v1/ws`) and a trailing slash are dropped, since `/api/v1/health` and the client's own
+ * endpoint are paths under the base.
+ */
 export function wsUrlToHttpBase(wsUrl: string): string {
-  return wsUrl.replace(/^ws(s?):\/\//, (_, s) => `http${s}://`);
+  return wsUrl
+    .replace(/^ws(s?):\/\//, (_, s) => `http${s}://`)
+    .replace(/\/+$/, '')
+    .replace(/\/api\/v1\/ws$/, '');
 }
 
 /** Check that the AD4M executor is reachable at the given HTTP base URL. */
@@ -145,7 +152,7 @@ export async function checkConnection(baseUrl: string, timeout = 10000): Promise
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
-    const res = await fetch(`${baseUrl}/health`, { signal: controller.signal });
+    const res = await fetch(`${baseUrl}/api/v1/health`, { signal: controller.signal });
     if (!res.ok) throw new Error(`Health check returned ${res.status}`);
     const body = await res.json();
     if (body?.status !== 'ok') throw new Error('Not an AD4M executor');

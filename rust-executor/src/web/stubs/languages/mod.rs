@@ -58,7 +58,7 @@ pub struct SystemLanguageAddresses {
 pub struct LanguageController;
 
 impl LanguageController {
-    /// No language runtime runs, so there are no call counters (`GET /metrics`).
+    /// No language runtime runs, so there are no call counters (`GET /api/v1/metrics`).
     pub async fn call_stats(&self) -> Vec<crate::metrics::LanguageRow> {
         Vec::new()
     }

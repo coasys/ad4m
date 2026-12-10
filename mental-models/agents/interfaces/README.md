@@ -21,8 +21,8 @@ Callers reach the executor through two servers. The **RPC API** is one WebSocket
 | Launcher UI | `@coasys/ad4m` | same | admin credential |
 | Operator script / CLI | `ad4m` → `ad4m-client` | same | admin credential or app grant |
 | AI agent (Claude Code, OpenClaw, …) | any MCP client | `http(s)://host:3001` (TLS on 3002) | admin credential, app grant or user token, via tools or `Authorization` |
-| OpenAI-compatible client | any | `/v1/*`, `/api/v1/openai/v1/*` | `Authorization: Bearer` |
-| Hosting service | — | `/health` (open), `/internal/shutdown` | `INTERNAL_API_TOKEN` for the shutdown |
+| OpenAI-compatible client | any | `/api/v1/openai/v1/*` | `Authorization: Bearer` |
+| Hosting service | — | `/api/v1/health` (open), `/api/v1/internal/shutdown` | `INTERNAL_API_TOKEN` for the shutdown |
 
 Both servers open a `Session` with `Session::open`: the RPC API one per socket, the MCP server one per MCP session. MCP tools that wrap an RPC method run its guard ([Access checks](../access/checks.md)).
 

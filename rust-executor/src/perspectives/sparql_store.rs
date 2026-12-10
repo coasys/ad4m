@@ -81,7 +81,7 @@ pub struct EvalStop {
     /// live-query-opening slot too. Empty for internal evals (background
     /// loops, tests).
     permits: Vec<Arc<tokio::sync::OwnedSemaphorePermit>>,
-    /// The client query this eval runs for (`GET /metrics`): it counts as in flight until
+    /// The client query this eval runs for (`GET /api/v1/metrics`): it counts as in flight until
     /// the gate and every eval under it have ended. `None` for internal evals.
     timer: Option<Arc<crate::metrics::QueryTimer>>,
 }
@@ -312,7 +312,7 @@ pub(crate) fn query_deadline() -> Duration {
 /// the query's own. Drop the gate to stop the eval.
 ///
 /// The call counts as one query of `perspective` and of the caller's agent
-/// (`GET /metrics`) from the slot on, until its evals have ended.
+/// (`GET /api/v1/metrics`) from the slot on, until its evals have ended.
 pub(crate) async fn query_gate(
     ctx: &crate::types::domain::RequestContext,
     perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,

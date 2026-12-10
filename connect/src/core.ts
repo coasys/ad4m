@@ -431,9 +431,7 @@ export default class Ad4mConnect extends EventTarget {
     this.notifyAuthChange('unauthenticated');
     
     // Clear hosting state
-    this.connectedHost = null;
-    this.stopCreditSubscription();
-    removeLocal('ad4m-last-host');
+    this.clearConnectedHost();
 
     // Update connection state
     this.notifyConnectionChange('not-connected');
@@ -508,6 +506,13 @@ export default class Ad4mConnect extends EventTarget {
   setConnectedHost(host: RemoteHost): void {
     this.connectedHost = host;
     setLocal('ad4m-last-host', JSON.stringify({ id: host.id, url: host.url, name: host.name, location: host.location }));
+  }
+
+  /** Forget the hosted node: it is no longer the executor this app talks to. */
+  clearConnectedHost(): void {
+    this.connectedHost = null;
+    this.stopCreditSubscription();
+    removeLocal('ad4m-last-host');
   }
 
   // Embedded mode
@@ -704,9 +709,9 @@ export default class Ad4mConnect extends EventTarget {
   }
 
   // Remote authentication
-  async isValidAd4mAPI(): Promise<boolean> {
+  async isValidAd4mAPI(url = this.url): Promise<boolean> {
     try {
-      await this.withTempClient(this.url, async (client) => await client.runtime.info());
+      await this.withTempClient(url, async (client) => await client.runtime.info());
       return true;
     } catch (error) {
       console.error("[Ad4m Connect] Failed to verify AD4M API:", error);
@@ -714,9 +719,9 @@ export default class Ad4mConnect extends EventTarget {
     }
   }
 
-  async isMultiUser(): Promise<boolean> {
+  async isMultiUser(url = this.url): Promise<boolean> {
     try {
-      return await this.withTempClient(this.url, async (client) => await client.runtime.multiUserEnabled());
+      return await this.withTempClient(url, async (client) => await client.runtime.multiUserEnabled());
     } catch (error) {
       console.error("[Ad4m Connect] Failed to detect multi-user mode:", error);
       // If multi-user query fails, assume single-user mode
@@ -733,11 +738,20 @@ export default class Ad4mConnect extends EventTarget {
     }
   }
 
+  /**
+   * Keep a token that the executor at `this.url` issued, with that URL: a reload must send the
+   * token only to the executor that issued it, even when the `connect()` after the login fails.
+   */
+  private keepToken(token: string): void {
+    this.token = token;
+    setLocal("ad4m-token", token);
+    setLocal("ad4m-url", this.url);
+  }
+
   async verifyEmailCode(email: string, code: string): Promise<boolean> {
     try {
       const token = await this.withTempClient(this.url, async (client) => await client.agent.verifyEmailCode(email, code, "login"));
-      this.token = token;
-      setLocal("ad4m-token", this.token);
+      this.keepToken(token);
       await this.connect();
       return true;
     } catch (e) {
@@ -749,8 +763,7 @@ export default class Ad4mConnect extends EventTarget {
   async loginWithPassword(email: string, password: string): Promise<boolean> {
     try {
       const token = await this.withTempClient(this.url, async (client) => await client.agent.loginUser(email, password));
-      this.token = token;
-      setLocal("ad4m-token", this.token);
+      this.keepToken(token);
       await this.connect();
       return true;
     } catch (e) {
@@ -769,8 +782,7 @@ export default class Ad4mConnect extends EventTarget {
         else throw new Error(result.error || "Failed to create account");
       });
 
-      this.token = token;
-      setLocal("ad4m-token", this.token);
+      this.keepToken(token);
       await this.connect();
       return true;
     } catch (e) {

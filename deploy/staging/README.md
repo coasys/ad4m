@@ -58,8 +58,10 @@ Every 10 minutes `update.sh` fetches the head of the `staging` branch (by
 its full ref name; a tag called `origin/staging` does not count). When it has
 moved, the script builds it, stops the executor, snapshots the data
 directory, points `current` at the new build, runs `ad4m-executor init`,
-starts the executor and waits up to 180 s for `/health` and an unlocked
-agent. A node that never had an agent passes on `/health` alone; once an
+starts the executor and waits up to 180 s for `/api/v1/health` and an unlocked
+agent. A build from before the executor routes moved under `/api/` answers
+`/health` instead, which the gate accepts too, so a rollback can start one. An
+executor that never had an agent passes on the health route alone; once an
 agent has been unlocked, a build that finds none fails. If the new build
 does not get there, the script stops it, restores the snapshot, points
 `current` back at the build that ran before and starts that again. If a step
@@ -100,7 +102,8 @@ service user without root.
    WebSocket upgrade to `127.0.0.1:12400`, sets `X-Forwarded-*` (once
    coasys/ad4m#1179 lands, they make the executor see every proxied request
    as a network caller; until then it ignores them, which does not matter
-   here because the admin credential is set), returns 404 for `/internal/`,
+   here because the admin credential is set), returns 404 for `/api/v1/internal/` (and `/internal/`, for a rollback to a
+   build from before the route move),
    sends `X-Robots-Tag: noindex`, and does not expose MCP. It sets
    `client_max_body_size 50m`, so the executor enforces its own body limits
    (guide, "Behind a reverse proxy"). Check:
@@ -249,7 +252,7 @@ service user without root.
 2. The HTTP server:
 
    ```bash
-   curl -fsS http://127.0.0.1:12400/health
+   curl -fsS http://127.0.0.1:12400/api/v1/health
    ```
 
    Expected: `{"status":"ok"}`.

@@ -165,7 +165,7 @@ export class InstrumentedClient {
 
   async health(): Promise<TimedResult<any>> {
     return this.timed(async () => {
-      const res = await fetch(`${this.baseUrl}/health`);
+      const res = await fetch(`${this.baseUrl}/api/v1/health`);
       if (!res.ok) throw new Error(`Health HTTP ${res.status}`);
       return await res.json();
     });

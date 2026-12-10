@@ -86,7 +86,7 @@ users at once), reads (a SPARQL count, all users at once, 5 rounds), events (eac
 language (all users join; the first writes; time until every member sees it), 30 s idle CPU,
 and a restart on the same data (time to ready, and from ready to each user's first answer).
 RSS and threads come from `/proc` every second; open perspectives and SPARQL stores from the
-executor's `/metrics`.
+executor's `/api/v1/metrics`.
 
 - Run it: `pnpm run prepare-test-local` once, then `pnpm run test:agent-scale` in `tests/js`
   (`pnpm run test-main-agent-scale` does both). `AGENT_SCALE_COUNTS=10,20` for a short run,

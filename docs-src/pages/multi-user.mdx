@@ -328,8 +328,8 @@ When connecting to a remote multi-user host, `ad4m-connect` automatically presen
 
 ### Connecting to a Remote Host
 
-To allow users to connect to a remote multi-user host, enable the `hosting` option. You
-can also set `remoteUrl` to pre-fill the host URL for convenience:
+To allow users to choose a remote multi-user host, enable the `hosting` option. If your app
+signs its users in to one executor, set `remoteUrl` to its URL:
 
 ```typescript
 import Ad4mConnect from "@coasys/ad4m-connect";
@@ -343,7 +343,7 @@ const ui = Ad4mConnect({
   capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
   // Show the "Remote Node" option alongside "Local Node"
   hosting: true,
-  // Pre-fill the manual URL input on the host browser screen
+  // Open on sign-up/sign-in for this executor
   remoteUrl: "wss://ad4m-hosting.example.com:12001/api/v1/ws",
 });
 
@@ -356,7 +356,13 @@ ui.connect().then((client) => {
 | Option      | Type      | Description                                                                                                                                     |
 | ----------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `hosting`   | `boolean` | Shows a "Remote Node" option on the connection screen alongside the default "Local Node" option                                                 |
-| `remoteUrl` | `string`  | Pre-fills the manual URL input on the host browser screen (e.g. `wss://host:12001/api/v1/ws`). The user still needs to click "Connect" to proceed |
+| `remoteUrl` | `string`  | The executor your app signs its users in to (e.g. `https://host:12001`; a `wss://…/api/v1/ws` URL is read as that base). With no stored token, or one the executor refuses, `ad4m-connect` opens on **Remote Authentication** for it if a multi-user executor answers there, else on **Connection Options**. Also pre-fills the manual URL input on the host browser screen |
+
+An app that the executor serves itself passes its own origin, and needs no `hosting` option:
+
+```typescript
+remoteUrl: window.location.origin,
+```
 
 #### User-Facing Flow
 

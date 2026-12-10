@@ -1,5 +1,5 @@
 /**
- * What each cell does. Every measured call goes through the executor: `/v1` for the
+ * What each cell does. Every measured call goes through the executor: `/api/v1/openai/v1` for the
  * OpenAI-shaped API and the SDK's `ai.*` RPCs (task prompts, embeddings, transcription
  * streams). With `directV1` the same request also goes straight to the provider, so the
  * executor's overhead is a number.

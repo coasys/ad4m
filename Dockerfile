@@ -437,6 +437,6 @@ EXPOSE 12000
 EXPOSE 3001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl -sf http://localhost:12000/ || exit 1
+    CMD curl -sf http://localhost:12000/api/v1/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

@@ -52,3 +52,5 @@ pub mod support;
 pub mod transcription_feed_tests;
 #[cfg(test)]
 pub mod types_tests;
+#[cfg(test)]
+mod ui_tests;

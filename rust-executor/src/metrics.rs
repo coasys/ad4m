@@ -1,4 +1,4 @@
-//! Resource counters of the executor, and their Prometheus text form (`GET /metrics`).
+//! Resource counters of the executor, and their Prometheus text form (`GET /api/v1/metrics`).
 //!
 //! What a hosted executor needs to see per tenant: which perspective, which user and which
 //! language uses the queries, the writes and the language calls.
@@ -131,7 +131,7 @@ pub fn user(did: &str) -> Arc<UserCounters> {
         .clone()
 }
 
-/// Runs `request` with `did` as the caller whose link writes count (`GET /metrics`). The
+/// Runs `request` with `did` as the caller whose link writes count (`GET /api/v1/metrics`). The
 /// DID's counters are looked up — created on first sight — when the scope opens, on every
 /// call it wraps, whether or not the call writes.
 pub async fn as_caller<F: std::future::Future>(did: Option<&str>, request: F) -> F::Output {

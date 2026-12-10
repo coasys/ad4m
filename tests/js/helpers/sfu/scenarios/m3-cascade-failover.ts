@@ -130,7 +130,7 @@ export const m3CascadeFailover: Scenario = {
       let aDead = false;
       for (let waited = 0; waited < 5000; waited += 250) {
         try {
-          const res = await fetch(`http://127.0.0.1:${nodeA.port}/health`);
+          const res = await fetch(`http://127.0.0.1:${nodeA.port}/api/v1/health`);
           if (!res.ok) {
             aDead = true;
             break;

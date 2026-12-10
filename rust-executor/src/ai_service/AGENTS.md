@@ -24,7 +24,7 @@ A client is `Send + Sync` and takes concurrent requests: `llms` holds one `ChatM
 (`providers::chat_client(endpoint)`, the remote model id, the endpoint) per LLM, `embedders`
 one `Embedder` per embedding model, both keyed by model id. There is no per-model thread.
 `ChatModel::chat` / `chat_stream` and `embed_batch` take a slot of the endpoint's
-`max_concurrent` (none by default), so the cap holds for tasks, the harness and `/v1` alike.
+`max_concurrent` (none by default), so the cap holds for tasks, the harness and the OpenAI-compatible API alike.
 A model whose client does not build is not kept by `add_model`; at `load` it logs and stays
 without one. Transcription and speech build their clients per stream / request.
 
@@ -49,13 +49,13 @@ The registry of upstream model servers (an endpoint owns URL, key, capabilities,
   stores nothing when the URL moved meanwhile; an `OPEN_AI_AUDIO` server whose listing is
   a 404 serves its registered models), `after_failed_request` (a refused connection or
   key re-checks the endpoint at once, a 404 publishes the model `MISSING`; called by
-  `/v1`, `ChatModel`, `embed_batch` and the transcription stream worker, so a client
+  the OpenAI-compatible API, `ChatModel`, `embed_batch` and the transcription stream worker, so a client
   keeps its connection error typed as `http::UpstreamUnreachable`), Ollama `pull_model` /
   `delete_upstream_model` (`model-status`, at most 4/s, a failure's detail names no URL),
   and the per-request limits: `request_timeout` (the endpoint's, else the route's
   default) and `request_slot` (a semaphore only when the operator set `max_concurrent`;
   none by default). Which calls hold them:
-  - `/v1` forwards (`passthrough::send`): the slot, and the timeout from the slot wait on
+  - OpenAI-compatible API forwards (`passthrough::send`): the slot, and the timeout from the slot wait on
     (default 300 s for chat, 120 s for speech); a forwarded stream instead gets at most 30 s
     to its response headers (less when less of the timeout is left after the slot wait),
     then the timeout between two chunks, the first body chunk included.
@@ -177,7 +177,7 @@ The executor still runs no model in-process: `local/` installs and supervises mo
   the operator gets "No default <TYPE> model on this executor: set up local AI
   (launcher Settings → AI, or ai.localInstall) or register a model on an endpoint"; any
   other caller, and the executor's own embeds (`None`), "… ask the operator to set up local
-  AI". `/v1` has no default (404). On macOS the install that sets up transcription fetches
+  AI". The OpenAI-compatible API has no default (404). On macOS the install that sets up transcription fetches
   ONNX Runtime for the speech gate (`onnx_runtime::fetch_pinned`; `plan_for` counts its
   size); a failed fetch does not fail the install, and a stream never fetches it and runs
   ungated without it.
@@ -187,7 +187,7 @@ The executor still runs no model in-process: `local/` installs and supervises mo
 
 ## Transcription
 
-`transcription.rs` holds the endpoint path and what streams and `/v1` share:
+`transcription.rs` holds the endpoint path and what streams and the OpenAI-compatible API share:
 
 - A stream (`endpoint_transcriber` builds its client) runs a `RemoteStream` worker: each fed utterance becomes a 16 kHz mono PCM16 WAV and one
   `providers::audio::RemoteTranscribe` call. The worker takes utterances from a channel
@@ -245,5 +245,5 @@ edges; item 7 moves harness + interpretation + flows + auto_processor into `agen
   `core/src/ai/recommendedModels.ts`, the local AI models in `local/manifest.json` and
   `ai-wind-tunnel/recommendations.json`; don't scatter new ones in Rust code.
 - Streaming responses the executor answers itself (Anthropic, the text tool fallback) go
-  through `prompt_messages_stream`. `/v1` forwards a model on an
+  through `prompt_messages_stream`. The OpenAI-compatible API forwards a model on an
   OpenAI-shaped endpoint itself (`api/openai_compat/passthrough.rs`).

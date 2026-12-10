@@ -10,7 +10,7 @@ Startup has two phases. First, `rust_executor::run(config)` starts the services 
 
 **Phase 1: `run(config)`**, in the order of the statements in `lib.rs`. This page owns the boot order.
 
-1. Graceful-stop channel and SIGINT/SIGTERM/SIGHUP handler; the lock on the data folder (`exit::hold_data_folder`, file `executor.lock`: a second executor on the same folder exits 79); logging; the parent watch (if `exit_with_parent`); the soft open-file limit raised towards 65 536, at most the hard limit (`fd_limit::raise_fd_limit_at_startup`); `config.prepare()` (defaults); `check_admin_credential()`. The check panics without a credential unless `insecure_no_admin_credential` is set; with `enable_multi_user` it panics without a credential even then. Then core dumps off (Linux), the PID file, the stdin watch (if `watch_stdin`).
+1. Graceful-stop channel and SIGINT/SIGTERM/SIGHUP handler; the lock on the data folder (`exit::hold_data_folder`, file `executor.lock`: a second executor on the same folder exits 79); logging; the parent watch (if `exit_with_parent`); the soft open-file limit raised towards 65 536, at most the hard limit (`fd_limit::raise_fd_limit_at_startup`); `config.prepare()` (defaults); `check_admin_credential()`. The check panics without a credential unless `insecure_no_admin_credential` is set; with `enable_multi_user` it panics without a credential even then. A `ui_dir` without an `index.html` is refused (`check_ui_dir`, exit 78). Then core dumps off (Linux), the PID file, the stdin watch (if `watch_stdin`).
 2. Wallet backend and DB backend: local or shared ([Executor data](data.md)). Hosted mode restores perspective snapshots, then refuses an `internal_api_token` equal to the admin credential.
 3. Data directories under `<app_data>/ad4m/`; `Ad4mDb` (`ad4m_db.sqlite`); AI turns left `running` become `interrupted`; `RuntimeService` (bootstrap seed); the grants (`grants::load_at_start`; the executor does not start without them); the key-log cache (`identity::init`); the multi-user flag, turned on if `enable_multi_user` is set. A start with multi-user mode on in the database (from `user.setMultiUserEnabled` on an earlier run) and no admin credential, or with `custody_channel` and multi-user mode, is refused (exit 78). With `--custody-channel`, `ad4m-executor run` first reads the custody credential from stdin ([Custody channel](../identity/person-identity/client-flows/custody-channel.md)).
 4. AI settings from the config file, `AIService`, then `AgentService` (loads `agent.json` if it exists), the end of the grants whose device key the cached key log refuses ([Key login](../identity/key-login.md)), the AI health loop and local AI autostart, `migrate_notification_owners` (a notification owner given as an email becomes a DID).
@@ -29,7 +29,7 @@ A refused start returns a thread that ends at once with the reason; `exit_when_a
 **Shutdown:**
 
 1. `runtime.quit`, `runtime.restart`, SIGINT/SIGTERM/SIGHUP, a closed stdin (`watch_stdin`) or a parent that is gone (`exit_with_parent`) → `exit::request_shutdown` → `SHUTDOWN_TX` → `clean_up_before_exit` stops the conductor and the local AI runtimes, removes the PID file, and exits with the `ExitReason` code: 0, or 75 for `runtime.restart`. After a signal, a second signal or 4 s (`SHUTDOWN_DEADLINE`) exits 1 without the cleanup.
-2. In hosted mode, `POST /internal/shutdown` (with `INTERNAL_API_TOKEN`) takes a final perspective snapshot, stops the local AI runtimes and exits 0.
+2. In hosted mode, `POST /api/v1/internal/shutdown` (with `INTERNAL_API_TOKEN`) takes a final perspective snapshot, stops the local AI runtimes and exits 0.
 
 </details>
 
@@ -40,7 +40,7 @@ A refused start returns a thread that ends at once with the reason; `exit_when_a
 - [rust-executor/src/api/agent_ws.rs](../../../rust-executor/src/api/agent_ws.rs): `generate_agent`, `unlock_main_agent`, `spawn_main_agent_publish`.
 - [rust-executor/src/holochain_service/conductor_startup.rs](../../../rust-executor/src/holochain_service/conductor_startup.rs): `spawn_conductor_startup`, `ConductorStartup::load_core_languages`.
 - [rust-executor/src/api/mod.rs](../../../rust-executor/src/api/mod.rs): `start_server`, `bind_api_listeners`.
-- [rust-executor/src/api/internal.rs](../../../rust-executor/src/api/internal.rs): `/internal/shutdown`.
+- [rust-executor/src/api/internal.rs](../../../rust-executor/src/api/internal.rs): `/api/v1/internal/shutdown`.
 - [cli/src/ad4m_executor.rs](../../../cli/src/ad4m_executor.rs): `init` and `run` subcommands.
 - [docs-src/headless-executor.md](../../../docs-src/headless-executor.md), [docs-src/running-an-executor.md](../../../docs-src/running-an-executor.md).
 

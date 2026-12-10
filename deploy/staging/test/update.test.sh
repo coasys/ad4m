@@ -81,7 +81,16 @@ esac
 EOF
 cat >"$T/stubs/curl" <<'EOF'
 #!/usr/bin/env bash
-[[ -f $STUB_DIR/running ]]
+# The health route of the running build answers {"status":"ok"}; any other URL
+# is a 404. A build marked old-routes-<sha> is from before the routes moved
+# under /api/ and answers /health only.
+[[ -f $STUB_DIR/running ]] || exit 22
+sha=$(cat "$STUB_DIR/running")
+route=/api/v1/health
+[[ -f $STUB_DIR/old-routes-$sha ]] && route=/health
+url=${*: -1}
+[[ /${url#*://*/} == "$route" ]] || exit 22
+echo '{"status":"ok"}'
 EOF
 cat >"$T/stubs/node" <<'EOF'
 #!/usr/bin/env bash
@@ -361,7 +370,7 @@ check "a failed first deploy stops staging" [ "$(jq -r .last_result "$T/state2/s
 check "and leaves no current build" [ ! -e "$T/state2/current" ]
 check "and no data dir" [ ! -e "$T/data2" ]
 
-# 13. A node that never had an agent passes the gate on /health alone.
+# 13. A node that never had an agent passes the gate on /api/v1/health alone.
 export AD4M_STAGING_STATE=$T/state3 AD4M_STAGING_DATA=$T/data3 AD4M_STAGING_SRC=$T/src3
 echo no-agent >"$T/agent"
 rm "$T/bad-$(git -C "$T/work" rev-parse HEAD)"
@@ -817,6 +826,43 @@ check "a deploy calls the stub for staging and prod" \
   bash -c "grep -q 'deploy-link-server staging $link23' '$T/calls' && grep -q 'deploy-link-server prod $link23' '$T/calls'"
 check "and clears pending after both" \
   [ "$(jq -r .link_server_pending "$T/state23/status.json")" = null ]
+
+# 34. Across the move of the executor routes under /api/: a build from before
+# it answers only /health. Deploying the first build after it, then rolling
+# back by hand, starts the old build again and passes its gate.
+export AD4M_STAGING_STATE=$T/state24 AD4M_STAGING_DATA=$T/data24 AD4M_STAGING_SRC=$T/src24
+old24=$(commit "before the route move" "AD4M_UNLOCK_PASSPHRASE_FILE")
+touch "$T/old-routes-$old24"
+run
+check "a build with the old health route deploys" \
+  [ "$(jq -r .deployed_sha "$T/state24/status.json")" = "$old24" ]
+new24=$(commit "after the route move" "AD4M_UNLOCK_PASSPHRASE_FILE")
+run
+check "the first build with the new health route deploys" \
+  [ "$(jq -r .deployed_sha "$T/state24/status.json")" = "$new24" ]
+run rollback
+check "a rollback to the old build passes its gate" \
+  [ "$(jq -r .last_result "$T/state24/status.json")" = "rolled_back by hand: $new24; $old24 runs again" ]
+check "and records the old build as deployed" \
+  [ "$(jq -r .deployed_sha "$T/state24/status.json")" = "$old24" ]
+check "and leaves no deploy in flight" \
+  [ "$(jq -r .in_flight "$T/state24/status.json")" = null ]
+check "and the old build runs" [ "$(cat "$T/running")" = "$old24" ]
+
+# 35. A failed deploy across the move rolls back to the old build automatically.
+export AD4M_STAGING_STATE=$T/state25 AD4M_STAGING_DATA=$T/data25 AD4M_STAGING_SRC=$T/src25
+old25=$(commit "before the route move, again" "AD4M_UNLOCK_PASSPHRASE_FILE")
+touch "$T/old-routes-$old25"
+run
+bad25=$(commit "after the move, never unlocks" "AD4M_UNLOCK_PASSPHRASE_FILE")
+touch "$T/bad-$bad25"
+run
+check "a failed deploy rolls back to the old build" \
+  [ "$(jq -r .deployed_sha "$T/state25/status.json")/$(jq -r .last_failed_sha "$T/state25/status.json")" = "$old25/$bad25" ]
+check "and its result says the old build runs again" \
+  [ "$(jq -r .last_result "$T/state25/status.json")" = "rolled_back: $bad25 failed the gate; $old25 runs again" ]
+check "and leaves no deploy in flight" \
+  [ "$(jq -r .in_flight "$T/state25/status.json")" = null ]
 
 echo "$failures failed"
 ((failures == 0))
