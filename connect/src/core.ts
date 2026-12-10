@@ -656,8 +656,7 @@ export default class Ad4mConnect extends EventTarget {
           name: p.name ?? null,
           state: p.state ?? '',
           sharedUrl: p.neighbourhood ? (p.sharedUrl ?? null) : null,
-          linkCount: await this.ad4mClient!.perspective.snapshotByUUID(p.uuid)
-            .then((snapshot) => snapshot?.links.length ?? null)
+          linkCount: await this.ad4mClient!.perspective.linkCountByUUID(p.uuid)
             .catch(() => null),
         })));
       } catch {

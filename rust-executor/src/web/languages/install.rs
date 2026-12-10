@@ -132,6 +132,15 @@ thread_local! {
     /// m". Installs the plan does not name (a join's link language, a
     /// `language.get`) carry no index.
     static BOOT_PLAN: RefCell<HashMap<String, (u32, u32)>> = RefCell::new(HashMap::new());
+
+    /// Addresses whose verified bundle proved it needs a Holochain conductor,
+    /// which the web executor does not run ([`load_bundle`]). Once marked, an
+    /// address's `Failed` record is never re-run ([`ensure_install`]): every
+    /// caller gets the recorded error instead of another fetch that ends the
+    /// same way, and `ensure_link_language` stops on it rather than retrying
+    /// an install that cannot ever succeed here.
+    static UNINSTALLABLE: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
 }
 
 // ── Boot progress ──
@@ -147,6 +156,14 @@ pub fn register_progress_sink(call: js_sys::Function) -> Result<(), String> {
         *slot.borrow_mut() = Some(call);
         Ok(())
     })
+}
+
+/// Whether `address`'s fetched bundle proved it needs a Holochain conductor
+/// (marked in [`load_bundle`]): the address cannot ever load here, so its
+/// `Failed` record answers callers directly and `ensure_link_language` stops
+/// retrying it.
+pub fn uninstallable(address: &str) -> bool {
+    UNINSTALLABLE.with(|set| set.borrow().contains(address))
 }
 
 /// The addresses whose install records are `Running` right now.
@@ -302,10 +319,17 @@ fn ensure_install(address: &str, pipeline: Pipeline) -> Arc<InstallRecord> {
             let mut state = record.state.lock().unwrap();
             match &*state {
                 InstallState::Failed(_) => {
-                    *state = InstallState::Running {
-                        done: Arc::new(Notify::new()),
-                    };
-                    (record.clone(), true)
+                    if uninstallable(address) {
+                        // The bundle proved it needs a conductor: a re-run
+                        // fails the same way, so the record stays `Failed`
+                        // and the caller gets its error at once.
+                        (record.clone(), false)
+                    } else {
+                        *state = InstallState::Running {
+                            done: Arc::new(Notify::new()),
+                        };
+                        (record.clone(), true)
+                    }
                 }
                 InstallState::Running { .. } | InstallState::Loaded => (record.clone(), false),
             }
@@ -739,9 +763,12 @@ async fn run_pipeline(address: &str, pipeline: Pipeline) -> Result<Option<Langua
 
     // Everything below the language language is fetched through it.
     let first = ensure_install(&language_language, Pipeline::HashOnly);
-    wait_ready(&first)
-        .await
-        .map_err(|error| format!("the language language is not available: {error}"))?;
+    {
+        let _wait = crate::logging::span(format!("language.waitLL [{address}]"));
+        wait_ready(&first)
+            .await
+            .map_err(|error| format!("the language language is not available: {error}"))?;
+    }
 
     match pipeline {
         Pipeline::HashOnly => run_hash_only(address, &language_language)
@@ -808,7 +835,10 @@ async fn verified_source(address: &str, language_language: &str) -> Result<Strin
         log::warn!("the cached bundle for {address} did not verify; fetching it again");
     }
     yield_now().await;
-    let source = fetch_source(language_language, address).await?;
+    let source = {
+        let _fetch = crate::logging::span(format!("language.fetchSource [{address}]"));
+        fetch_source(language_language, address).await?
+    };
     yield_now().await;
     require_requested_hash(address, &source)?;
     if let Err(error) = crate::web::fs::write(bundle_path(address), &source) {
@@ -938,6 +968,7 @@ async fn fetch_meta_expression(
     language_language: &str,
     address: &str,
 ) -> Result<Expression<JsonValue>, String> {
+    let _meta = crate::logging::span(format!("language.fetchMeta [{address}]"));
     let value = language::expression_get(language_language, address)
         .await
         .map_err(|e| e.to_string())?
@@ -1008,14 +1039,40 @@ fn trusted_agents(seed: &BootSeed) -> Vec<String> {
     trusted
 }
 
+/// Whether a verified bundle can only run under a Holochain conductor:
+/// the `var happ = ` DNA line a Holochain template carries (the marker
+/// `apply_template_and_publish` also refuses), or a `holochainRegisterDnas(`
+/// call — the `ad4m:host` export whose web shim only throws "Holochain is
+/// not available". The open paren names the call: a bundle that inlines the
+/// shim carries its definition (`const holochainRegisterDnas = ...`) and is
+/// not marked for it. Detecting it at load time turns a bundle that could
+/// never start into a fast, clear refusal.
+fn carries_holochain(source: &str) -> bool {
+    source.split('\n').any(|line| {
+        line.contains("var happ = ")
+            || (line.contains("holochainRegisterDnas(")
+                && !line.contains("function holochainRegisterDnas"))
+    })
+}
+
 /// A verified bundle to the page's loader: it imports the source,
 /// registers the module's exports under `address` and runs `init`. The
 /// settings are the seed's `languageSettings[address]` as `languageSettings()`
 /// answers them.
 async fn load_bundle(address: &str, source: &str) -> Result<(), String> {
+    if carries_holochain(source) {
+        UNINSTALLABLE.with(|set| {
+            set.borrow_mut().insert(address.to_string());
+        });
+        return Err(format!(
+            "language {address} needs Holochain, which the web executor does not run \
+             (its bundle carries a `var happ = ` DNA line or calls holochainRegisterDnas)"
+        ));
+    }
     let settings = boot::language_settings(address)
         .map(|settings| settings.to_string())
         .unwrap_or_else(|| "null".to_string());
+    let _load = crate::logging::span(format!("language.load [{address}]"));
     call_language_loader(address, source, &settings).await
 }
 

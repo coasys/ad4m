@@ -71,6 +71,34 @@ export default function perspectiveTests(testContext: TestContext) {
                 expect(snapshot.links.length).to.equal(0);
             })
 
+            it('answers linkCount equal to a snapshot\'s links.length', async () => {
+                const ad4mClient = testContext.ad4mClient!;
+
+                const create = await ad4mClient.perspective.add("test-link-count");
+                expect(await ad4mClient.perspective.linkCountByUUID(create.uuid)).to.equal(0);
+                expect(await create.linkCount()).to.equal(0);
+
+                const linkAdd = await create.add(new Link({
+                    source: "test://count-source",
+                    predicate: "test://count-predicate",
+                    target: "test://count-target"
+                }));
+                await create.add(new Link({
+                    source: "test://count-source",
+                    predicate: "test://count-predicate",
+                    target: "test://count-target-2"
+                }));
+
+                expect(await create.linkCount()).to.equal(2);
+                expect(await ad4mClient.perspective.linkCountByUUID(create.uuid))
+                    .to.equal((await create.snapshot()).links.length);
+
+                await create.remove(linkAdd);
+                expect(await create.linkCount()).to.equal(1);
+
+                expect(await ad4mClient.perspective.linkCountByUUID("does-not-exist")).to.be.null;
+            })
+
             it('can CRUD local perspective links with local link method', async () => {
                 const ad4mClient = testContext.ad4mClient!;
 

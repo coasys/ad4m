@@ -267,11 +267,40 @@ const RETRY_GATE_SOURCE = [
   'export async function teardown() {}',
 ].join('\n');
 
+// The gated link language: the same init-gate mechanism as `GATE_SOURCE`
+// under its own name and storage dir, so a neighbourhood join on B can
+// hold one install open while the test joins a second neighbourhood on
+// the live link language beside it.
+const GATE_LINK_SOURCE = [
+  'import { readStorageFile, writeStorageFile } from "ad4m:host"',
+  'export const name = "gate-link"',
+  'export async function init() {',
+  '  writeStorageFile("init-started", "1");',
+  '  for (;;) {',
+  '    try { if (readStorageFile("gate-open") === "open") return; } catch (_) {}',
+  '    await new Promise((resolve) => setTimeout(resolve, 25));',
+  '  }',
+  '}',
+  'export async function teardown() {}',
+].join('\n');
+
+// A Holochain link language's shape: the `var happ = ` DNA line a
+// Holochain template carries and a `holochainRegisterDnas` call — the two
+// markers `carries_holochain` refuses a verified bundle on. The web
+// executor runs no conductor, so this language can never load here.
+const HC_SOURCE = [
+  'import { holochainRegisterDnas } from "ad4m:host"',
+  'var happ = "the dna this language would install under a conductor";',
+  'export const name = "hc-link"',
+  'export async function init() { await holochainRegisterDnas([happ]) }',
+  'export async function teardown() {}',
+].join('\n');
+
 let Ad4mClient, Perspective, spawnLinkServer, buildServerLinkBundle, startWebExecutor;
 let store, neighbourhoodStoreDir, linkServer, publisher, stranger;
 let a, b, ad4mA, ad4mB, perspA, perspB;
 let addresses, sources, linkAddress, linkSource;
-let initGateDir, initRetryDir;
+let initGateDir, initRetryDir, gateLinkDir;
 const rmDirs = [];
 
 const room = { languageRoom: 'install-test-room' };
@@ -354,6 +383,25 @@ async function setUp() {
     languageMetaData(addresses.initRetry, publisher.did, 'init-retry'),
   ));
 
+  // The gated link language: installs on demand when a neighbourhood names
+  // it, its init held open by the test. Its own storage dir, so the gate is
+  // independent of `initGate`'s.
+  gateLinkDir = mkdtempSync(path.join(tmpdir(), 'ad4m-gate-link-'));
+  rmDirs.push(gateLinkDir);
+  addresses.gateLink = languageHash(GATE_LINK_SOURCE);
+  store.putBundle(addresses.gateLink, GATE_LINK_SOURCE);
+  store.putMeta(addresses.gateLink, await publisher.sign(
+    languageMetaData(addresses.gateLink, publisher.did, 'gate-link'),
+  ));
+
+  // The Holochain link language: a verified bundle the loader refuses —
+  // it can never run where no conductor exists.
+  addresses.hc = languageHash(HC_SOURCE);
+  store.putBundle(addresses.hc, HC_SOURCE);
+  store.putMeta(addresses.hc, await publisher.sign(
+    languageMetaData(addresses.hc, publisher.did, 'hc-link'),
+  ));
+
   // The shared neighbourhood store: publish writes `neighbourhood-<addr>.json`
   // here, the joiner reads it from here (File I/O storage mode).
   neighbourhoodStoreDir = mkdtempSync(path.join(tmpdir(), 'ad4m-nh-store-'));
@@ -375,6 +423,7 @@ async function setUp() {
       [addresses.neighbourhoodLanguage]: { storagePath: neighbourhoodStoreDir },
       [addresses.initGate]: { storagePath: initGateDir },
       [addresses.initRetry]: { storagePath: initRetryDir },
+      [addresses.gateLink]: { storagePath: gateLinkDir },
     },
   };
 
@@ -393,6 +442,21 @@ async function setUp() {
     fail(`agent dids: ${didA}, ${didB}`);
   }
 }
+
+// A neighbourhood expression written straight into the shared neighbourhood
+// store — the file `neighbourhood.publish` would leave (`neighbourhood-<hash>.json`),
+// without the publish's own link-language install, which for a bundle that cannot
+// load here would block or fail the publish itself. What these cases exercise is
+// the joiner's `ensure_link_language` and its install.
+const putNeighbourhood = async (linkLanguage) => {
+  const data = { linkLanguage, meta: { links: [] } };
+  const address = languageHash(JSON.stringify(data));
+  writeFileSync(
+    path.join(neighbourhoodStoreDir, `neighbourhood-${address}.json`),
+    JSON.stringify(await publisher.sign(data)),
+  );
+  return `neighbourhood://${address}`;
+};
 
 const handleOf = async (ad4m, uuid) =>
   (await ad4m.perspective.all()).find((p) => p.uuid === uuid);
@@ -730,6 +794,72 @@ const cases = [
     const handle = await ad4mA.languages.byAddress(lateAddress);
     if (handle.address !== lateAddress) fail(`late handle ${handle.address}`);
     return 'init-time call refused, load-time free';
+  }],
+  ['a stuck link-language install does not block another neighbourhood\'s attach', async () => {
+    // Two neighbourhoods, their expressions dropped into the shared store by
+    // hand: one naming the gate link language (its init holds until `gate-open`),
+    // one on the live server link language. B joins the gated one, and once its
+    // init is visibly running joins the live one — which must reach SYNCED on
+    // its own install record while the gated init still waits. (Installs are
+    // per address; this pins that a hanging install cannot hold a sibling's
+    // attach back.)
+    const gatedUrl = await putNeighbourhood(addresses.gateLink);
+    const gated = await ad4mB.neighbourhood.joinFromUrl(gatedUrl);
+    const gateStarted = path.join(gateLinkDir, 'init-started');
+    await waitFor('gated link-language init',
+      async () => existsSync(gateStarted) || null, 15000);
+    const liveUrl = await putNeighbourhood(linkAddress);
+    const live = await ad4mB.neighbourhood.joinFromUrl(liveUrl);
+    const handle = await waitSynced(ad4mB, live.uuid,
+      'live NH attach beside a stuck install', 60000);
+    const gatedState = (await handleOf(ad4mB, gated.uuid))?.state;
+    if (gatedState === 'SYNCED') {
+      fail(`the gated neighbourhood synced before its gate: ${gatedState}`);
+    }
+    // Open the gate: the install completes and the perspective attaches.
+    // INSTALLED_BUT_NOT_SYNCED only flashes — a bundle without PerspectiveSync
+    // has its sync loop mark the perspective SYNCED on the wake attach sends,
+    // so attach is read as "left the join state without failing".
+    writeFileSync(path.join(gateLinkDir, 'gate-open'), 'open');
+    const after = await waitFor('the gated neighbourhood to attach', async () => {
+      const state = (await handleOf(ad4mB, gated.uuid))?.state;
+      return (state === 'LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED' || state === 'SYNCED')
+        ? state : null;
+    }, 30000);
+    return `live NH ${handle.state} while a sibling install waited; the gated one attached after its gate`;
+  }],
+  ['a Holochain link language fails fast and the attach stops retrying', async () => {
+    // The verified bundle carries the conductor markers: the loader refuses
+    // it, the address latches uninstallable, and the joiner's
+    // `ensure_link_language` logs one refusal and stops — where the old path
+    // retried the install on every backoff until the perspective was
+    // abandoned.
+    const tail = async () => (await b.call('log.tail')).lines;
+    const hcUrl = await putNeighbourhood(addresses.hc);
+    const joined = await ad4mB.neighbourhood.joinFromUrl(hcUrl);
+    await waitFor('the uninstallable latch in B\'s log', async () =>
+      (await tail()).some((l) => l.includes('cannot run in the web executor')) || null,
+      15000);
+    await sleep(8000);
+    const attempts = (await tail())
+      .filter((l) => l.includes('language_by_address') && l.includes(addresses.hc));
+    if (attempts.length > 1) {
+      fail(`${attempts.length} install attempts on a latched address`);
+    }
+    const handle = await handleOf(ad4mB, joined.uuid);
+    if (handle?.state !== 'LINK_LANGUAGE_FAILED_TO_INSTALL') {
+      fail(`the neighbourhood's state: ${handle?.state}`);
+    }
+    // `language.get` on the latched address refuses at once, without
+    // re-running the pipeline — the store's files are gone now, so a re-run
+    // would answer "no source", not the Holochain refusal.
+    rmSync(path.join(store.dir, `bundle-${addresses.hc}.js`));
+    rmSync(path.join(store.dir, `meta-${addresses.hc}.json`));
+    const answer = await ad4mB.languages.byAddress(addresses.hc).then(
+      () => 'installed', (e) => `error: ${e.message}`,
+    );
+    if (!/Holochain/i.test(answer)) fail(`the latched get answered: ${answer}`);
+    return 'latched after one install; get refuses fast';
   }],
   ['teardown', async () => {
     await a?.terminate();

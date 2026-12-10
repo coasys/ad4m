@@ -1168,7 +1168,7 @@ describe('Run ADAM in this browser', () => {
           { uuid: 'u1', name: 'main', state: 'SYNCED', sharedUrl: 'nh://x', neighbourhood: {} },
           { uuid: 'u2', name: 'priv', state: 'PRIVATE', sharedUrl: null, neighbourhood: null },
         ]),
-        snapshotByUUID: vi.fn(async (uuid: string) => ({ links: uuid === 'u1' ? [{}, {}, {}] : [{}] })),
+        linkCountByUUID: vi.fn(async (uuid: string) => (uuid === 'u1' ? 3 : 1)),
       };
       tab.call.mockImplementation(async (name: string) => {
         switch (name) {
