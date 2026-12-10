@@ -156,7 +156,7 @@ pub struct SfuClient {
     audience: String,
     /// Where the events of every service go.
     events: SfuEventSink,
-    /// One link per service URL, made on first use.
+    /// One link per URL of another service, made on first use.
     links: StdMutex<HashMap<String, Arc<SfuLink>>>,
     /// The keys of the rooms that the joins of this executor opened or
     /// joined, by service and room. The least recently used key goes first.
@@ -229,11 +229,7 @@ impl SfuClient {
         config: SfuServiceConfig,
         ice_servers: Vec<IceServerSetting>,
     ) -> Result<Arc<SfuClient>, String> {
-        let audience = config
-            .listen
-            .as_ref()
-            .map(|listen| listen.public_url.clone())
-            .unwrap_or_else(|| LOCAL_AUDIENCE.to_string());
+        let audience = config.audience();
         let events: SfuEventSink = Arc::new(publish_to_clients);
         let sessions = SfuSessions::new();
         let link = process::link(config, &audience, events.clone(), sessions.clone()).await?;
@@ -269,16 +265,12 @@ impl SfuClient {
         events: SfuEventSink,
         sessions: Arc<SfuSessions>,
     ) -> Self {
-        let mut links = HashMap::new();
-        if let SfuTransport::Link(link) = &transport {
-            links.insert(link.service().to_string(), link.clone());
-        }
         SfuClient {
             transport,
             ice_servers,
             audience,
             events,
-            links: StdMutex::new(links),
+            links: StdMutex::new(HashMap::new()),
             room_keys: StdMutex::new(LruCache::new(KEPT)),
             sessions,
             opening: tokio::sync::Mutex::new(()),
@@ -298,28 +290,15 @@ impl SfuClient {
         &self.audience
     }
 
-    /// Send `request` to the executor's own service for `caller`.
-    pub async fn request(&self, request: SfuRequest, caller: &SfuCaller) -> SfuResult {
-        self.on(&self.audience, request, Some(caller)).await
-    }
-
-    /// Send `request` to the service at `url`, over the one link of this
-    /// executor to that URL: the executor's own service when `url` is its
-    /// audience, else a link the client makes on first use and keeps. The
-    /// statement of a join or resume names `url` as its audience.
-    pub async fn request_to(
-        &self,
-        url: &str,
-        request: SfuRequest,
-        caller: Option<&SfuCaller>,
-    ) -> SfuResult {
-        self.on(url, request, caller).await
-    }
-
-    /// Send a request to the executor's own service without a caller: no
-    /// gate, and a session it makes is not resumed when a link opens again.
+    /// Send `request` without a caller: one about a session (answer, ICE,
+    /// quality, data, leave) goes to the service the session lives on, every
+    /// other one to the executor's own service.
     pub async fn send(&self, request: SfuRequest) -> SfuResult {
-        self.on(&self.audience, request, None).await
+        let service = request
+            .session()
+            .and_then(|session| self.sessions.service_of(session))
+            .unwrap_or_else(|| self.audience.clone());
+        self.request_to(&service, request, None).await
     }
 
     /// The transport to `service`.
@@ -378,14 +357,6 @@ impl SfuClient {
             .lock()
             .expect("room keys poisoned")
             .pop(&(service.to_string(), room.clone()));
-    }
-
-    /// The service that `session` lives on: the one its join or resume went
-    /// to, else the own service.
-    fn service_for(&self, session: &SfuSessionRef) -> String {
-        self.sessions
-            .service_of(session)
-            .unwrap_or_else(|| self.audience.clone())
     }
 
     /// Join a call for `caller`: in the room of `target` on its service, or
@@ -520,18 +491,6 @@ impl SfuClient {
         .await
     }
 
-    /// Send a request about one session (answer, ICE, quality, data,
-    /// leave) to the service the session lives on. A request about no
-    /// session goes to the own service.
-    pub async fn send_session(&self, request: SfuRequest) -> SfuResult {
-        let session = request.session().cloned();
-        let service = session
-            .as_ref()
-            .map(|session| self.service_for(session))
-            .unwrap_or_else(|| self.audience.clone());
-        self.request_to(&service, request, None).await
-    }
-
     /// Open a room on the own service before anybody joins it. The client
     /// keeps the key when this request opened the room, so the joins of
     /// this executor use it.
@@ -548,13 +507,18 @@ impl SfuClient {
         }
     }
 
-    /// Send `request` to `service` with the gate rule: a join asks the
-    /// caller's gate before it is sent and again on the reply, and leaves
-    /// the new session when the gate no longer holds. The client records
-    /// in its map of sessions each session that a join or resume placed on
-    /// `service`, and removes each one that a leave or a refused resume
-    /// ended.
-    async fn on(
+    /// Send `request` to the service at `service`, a URL, over the one link
+    /// of this executor to that URL: the executor's own service when it is the
+    /// audience, else a link the client makes on first use and keeps. The
+    /// statement of a join or resume names the URL as its audience.
+    ///
+    /// The gate rule: a join asks the caller's gate before it is sent and
+    /// again on the reply, and leaves the new session when the gate no longer
+    /// holds. Without a caller there is no gate, and a session the request
+    /// makes is not resumed when a link opens again. The client records in its
+    /// map of sessions each session that a join or resume placed on `service`,
+    /// and removes each one that a leave or a refused resume ended.
+    pub async fn request_to(
         &self,
         service: &str,
         request: SfuRequest,
@@ -682,8 +646,7 @@ impl SfuClient {
     /// The SFU node a client of this executor reaches under the
     /// neighbourhood's mode: this node itself for `designated`, the
     /// `"gateway"` sentinel for `gateway`, none otherwise.
-    /// Errors as [`Self::get_config`] does when the policy cannot be read: a
-    /// peer answered on a failed check could send a call to the wrong place.
+    /// Errors when the service does not answer for its status.
     pub async fn sfu_peer_for_neighbourhood(
         &self,
         neighbourhood_url: &str,
@@ -697,8 +660,8 @@ impl SfuClient {
     }
 
     /// The SFU nodes under the neighbourhood's mode: for `cascaded`, this
-    /// node and its configured cascade peers. Errors as [`Self::get_config`]
-    /// does.
+    /// node and its configured cascade peers. Errors when the service does not
+    /// answer for its status.
     pub async fn sfu_peers_for_neighbourhood(
         &self,
         neighbourhood_url: &str,
@@ -780,9 +743,12 @@ impl SfuClient {
         )
     }
 
-    /// The link to `url`, when the client made one.
+    /// The link to `url`: the own one, or one the client made.
     pub(crate) fn remote_for(&self, url: &str) -> Option<Arc<SfuLink>> {
-        self.links.lock().unwrap().get(url).cloned()
+        match &self.transport {
+            SfuTransport::Link(link) if url == self.audience => Some(link.clone()),
+            _ => self.links.lock().unwrap().get(url).cloned(),
+        }
     }
 }
 
@@ -946,9 +912,10 @@ pub(crate) mod tests {
         let room = room("contract-join");
 
         let reply = client
-            .request(
+            .request_to(
+                client.audience(),
                 signed_join(&alice, &room, "key-1", client.audience()),
-                &caller_of(&alice),
+                Some(&caller_of(&alice)),
             )
             .await
             .unwrap();
@@ -978,9 +945,10 @@ pub(crate) mod tests {
 
         // A join signed for another service is refused.
         let refused = client
-            .request(
+            .request_to(
+                client.audience(),
                 signed_join(&alice, &room, "key-2", "wss://other.example"),
-                &caller_of(&alice),
+                Some(&caller_of(&alice)),
             )
             .await
             .unwrap_err();
@@ -1020,9 +988,10 @@ pub(crate) mod tests {
             signer: signer_of(&alice),
         };
         let refused = client
-            .request(
+            .request_to(
+                client.audience(),
                 signed_join(&alice, &room, "key-1", LOCAL_AUDIENCE),
-                &revoked,
+                Some(&revoked),
             )
             .await
             .unwrap_err();
@@ -1043,9 +1012,10 @@ pub(crate) mod tests {
             signer: signer_of(&alice),
         };
         let refused = client
-            .request(
+            .request_to(
+                client.audience(),
                 signed_join(&alice, &room, "key-2", LOCAL_AUDIENCE),
-                &revoked_later,
+                Some(&revoked_later),
             )
             .await
             .unwrap_err();
@@ -1137,9 +1107,10 @@ pub(crate) mod tests {
         assert_eq!(client.audience(), url);
         let pid = session_of(
             client
-                .request(
+                .request_to(
+                    client.audience(),
                     signed_join(&alice, &room, "key-1", client.audience()),
-                    &caller_of(&alice),
+                    Some(&caller_of(&alice)),
                 )
                 .await
                 .unwrap(),
@@ -1186,9 +1157,10 @@ pub(crate) mod tests {
 
         let pid = session_of(
             client
-                .request(
+                .request_to(
+                    client.audience(),
                     signed_join(&alice, &room, "key-1", &url),
-                    &caller_of(&alice),
+                    Some(&caller_of(&alice)),
                 )
                 .await
                 .unwrap(),
@@ -1430,7 +1402,7 @@ pub(crate) mod tests {
             matches!(resumed, SfuReply::Resume(ref r) if r.listed),
             "the resume did not reach the service of the session: {resumed:?}"
         );
-        let left = a.send_session(SfuRequest::Leave(session)).await.unwrap();
+        let left = a.send(SfuRequest::Leave(session)).await.unwrap();
         assert!(matches!(left, SfuReply::Done(true)), "{left:?}");
         assert_eq!(
             rooms_on(&remote_hub).await,
@@ -1563,14 +1535,7 @@ pub(crate) mod tests {
         };
         let lifetime = crate::sfu::ice_servers::TURN_CREDENTIAL_LIFETIME.as_secs();
 
-        // A neighbourhood this node has not joined has the default policy:
-        // `designated` when this process has an SFU client, which another
-        // test of the process can have set.
-        let default_mode = if get_sfu_client().is_some() {
-            "designated"
-        } else {
-            "mesh"
-        };
+        // A neighbourhood this node has not joined has the default policy.
         let before = unix_now();
         let config = client
             .get_config("neighbourhood://ice-servers-config", "did:key:member")
@@ -1578,7 +1543,7 @@ pub(crate) mod tests {
             .unwrap();
         let after = unix_now();
 
-        assert_eq!(config.mode, default_mode);
+        assert_eq!(config.mode, "designated");
         assert_eq!(config.max_participants_per_node, Some(8));
         assert_eq!(config.ice_servers.len(), 2);
         assert_eq!(config.ice_servers[0].urls, fixed.urls);

@@ -155,6 +155,17 @@ pub struct SfuServiceConfig {
     pub listen: Option<super::listener::SfuListenConfig>,
 }
 
+impl SfuServiceConfig {
+    /// The audience of the service's join statements: its public URL, or
+    /// [`LOCAL_AUDIENCE`] for a service no other executor reaches.
+    pub fn audience(&self) -> String {
+        self.listen
+            .as_ref()
+            .map(|listen| listen.public_url.clone())
+            .unwrap_or_else(|| super::statement::LOCAL_AUDIENCE.to_string())
+    }
+}
+
 /// The SFU service. The executor holds it through
 /// [`super::client::SfuClient`].
 pub struct SfuService {

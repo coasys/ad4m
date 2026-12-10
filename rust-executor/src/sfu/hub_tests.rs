@@ -11,7 +11,10 @@ use crate::agent::signatures::TestSigner;
 use crate::sfu::client::tests::{
     channel_sink, keyed, next_roster, room, session_of, signed_join, signed_resume,
 };
-use crate::sfu::contract::{SfuError, SfuEvent, SfuJoinGate, SfuReply, SfuRequest, SfuSessionRef};
+use crate::sfu::contract::{
+    SfuAnswerOffer, SfuError, SfuEvent, SfuIceCandidate, SfuJoinGate, SfuQualityPreference,
+    SfuReply, SfuRequest, SfuSendData, SfuSessionRef,
+};
 use crate::sfu::statement::tests::proof_for;
 use crate::sfu::statement::SfuAction;
 
@@ -148,6 +151,25 @@ async fn a_request_about_another_connections_session_is_refused() {
     for request in [
         SfuRequest::Leave(session(&alice, "owner", &a)),
         SfuRequest::RestartIce(session(&alice, "owner", &a)),
+        SfuRequest::AnswerServerOffer(SfuAnswerOffer {
+            session: session(&alice, "owner", &a),
+            offer_id: "offer".into(),
+            sdp_answer: "{}".into(),
+        }),
+        SfuRequest::AddIceCandidate(SfuIceCandidate {
+            session: session(&alice, "owner", &a),
+            candidate: "candidate".into(),
+        }),
+        SfuRequest::SetQualityPreference(SfuQualityPreference {
+            session: session(&alice, "owner", &a),
+            preference: "low".into(),
+        }),
+        SfuRequest::SendData(SfuSendData {
+            session: session(&alice, "owner", &a),
+            channel_label: "chat".into(),
+            data: vec![1],
+            binary: true,
+        }),
     ] {
         let refused = hub.handle(two, request, open()).await.unwrap_err();
         assert!(matches!(refused, SfuError::Forbidden(_)), "{refused:?}");

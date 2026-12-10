@@ -47,7 +47,7 @@ use super::contract::{
     SfuSessionRef,
 };
 use super::service::{SfuService, SfuServiceConfig};
-use super::statement::{now_ms, SfuAction, SfuStatement, LOCAL_AUDIENCE};
+use super::statement::{now_ms, SfuAction, SfuStatement};
 
 /// One connection of an executor to the service.
 pub type ConnId = u64;
@@ -274,10 +274,7 @@ impl SfuHub {
         local: SfuEventSink,
     ) -> Result<Arc<SfuHub>, String> {
         let listen = config.listen.clone();
-        let audience = listen
-            .as_ref()
-            .map(|l| l.public_url.clone())
-            .unwrap_or_else(|| LOCAL_AUDIENCE.to_string());
+        let audience = config.audience();
         let hub = Self::build(local, audience, RESUME_WINDOW, |sink| {
             SfuService::launch(config, sink)
         })
@@ -312,7 +309,7 @@ impl SfuHub {
         }))
     }
 
-    /// The service's audience: its public URL, or [`LOCAL_AUDIENCE`].
+    /// [`SfuServiceConfig::audience`] of the service.
     pub fn audience(&self) -> &str {
         &self.audience
     }
@@ -498,26 +495,6 @@ impl SfuHub {
                 }
                 result
             }
-            SfuRequest::Leave(s) | SfuRequest::RestartIce(s) => {
-                self.check_owner(conn, &s.participant_id)?;
-                self.service.handle(request, authorised).await
-            }
-            SfuRequest::AnswerServerOffer(r) => {
-                self.check_owner(conn, &r.session.participant_id)?;
-                self.service.handle(request, authorised).await
-            }
-            SfuRequest::AddIceCandidate(r) => {
-                self.check_owner(conn, &r.session.participant_id)?;
-                self.service.handle(request, authorised).await
-            }
-            SfuRequest::SetQualityPreference(r) => {
-                self.check_owner(conn, &r.session.participant_id)?;
-                self.service.handle(request, authorised).await
-            }
-            SfuRequest::SendData(r) => {
-                self.check_owner(conn, &r.session.participant_id)?;
-                self.service.handle(request, authorised).await
-            }
             SfuRequest::StopRoom(room) => {
                 let room = room.clone();
                 let result = self.service.handle(request, authorised).await;
@@ -528,11 +505,14 @@ impl SfuHub {
                 }
                 result
             }
-            SfuRequest::StartRoom(_)
-            | SfuRequest::ListRooms
-            | SfuRequest::Status
-            | SfuRequest::CascadeStatus
-            | SfuRequest::QualityPreferences => self.service.handle(request, authorised).await,
+            // Join and resume are above, so a session named here is one the
+            // request acts on.
+            _ => {
+                if let Some(session) = request.session() {
+                    self.check_owner(conn, &session.participant_id)?;
+                }
+                self.service.handle(request, authorised).await
+            }
         }
     }
 

@@ -388,6 +388,8 @@ pub enum SfuEvent {
 impl SfuRequest {
     /// The session a request about one session names.
     pub fn session(&self) -> Option<&SfuSessionRef> {
+        // No `_` arm: the hub checks the owner of the session named here, so
+        // each new request has to say which it names.
         match self {
             SfuRequest::Leave(session) | SfuRequest::RestartIce(session) => Some(session),
             SfuRequest::AnswerServerOffer(r) => Some(&r.session),
@@ -395,7 +397,13 @@ impl SfuRequest {
             SfuRequest::SetQualityPreference(r) => Some(&r.session),
             SfuRequest::SendData(r) => Some(&r.session),
             SfuRequest::Resume(r) => Some(&r.session),
-            _ => None,
+            SfuRequest::Join(_)
+            | SfuRequest::StartRoom(_)
+            | SfuRequest::StopRoom(_)
+            | SfuRequest::ListRooms
+            | SfuRequest::Status
+            | SfuRequest::CascadeStatus
+            | SfuRequest::QualityPreferences => None,
         }
     }
 }

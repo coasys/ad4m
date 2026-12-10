@@ -90,14 +90,10 @@ fn map_sfu_err(e: SfuError) -> WsRpcError {
     }
 }
 
-/// Send a request about no session to the executor's own service.
+/// Send a request to the service that holds the session it names, else to the
+/// executor's own service.
 async fn send(request: SfuRequest) -> Result<SfuReply, WsRpcError> {
     client()?.send(request).await.map_err(map_sfu_err)
-}
-
-/// Send a request about a session to the service the session lives on.
-async fn send_session(request: SfuRequest) -> Result<SfuReply, WsRpcError> {
-    client()?.send_session(request).await.map_err(map_sfu_err)
 }
 
 /// The DID of this executor, which a room target of its own service names.
@@ -308,7 +304,7 @@ async fn call_leave(params: Value, ctx: Arc<RequestContext>) -> Result<Value, Ws
     let p: SfuCallLeaveParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     reply_value(
-        send_session(SfuRequest::Leave(session_ref(
+        send(SfuRequest::Leave(session_ref(
             p.neighbourhood_url,
             p.room_name,
             agent_did,
@@ -325,7 +321,7 @@ async fn call_set_quality_preference(
     let p: SfuQualityPreferenceParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     reply_value(
-        send_session(SfuRequest::SetQualityPreference(SfuQualityPreference {
+        send(SfuRequest::SetQualityPreference(SfuQualityPreference {
             session: session_ref(
                 p.neighbourhood_url,
                 p.room_name,
@@ -408,7 +404,7 @@ async fn call_answer_server_offer(
     let p: SfuAnswerServerOfferParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     reply_value(
-        send_session(SfuRequest::AnswerServerOffer(SfuAnswerOffer {
+        send(SfuRequest::AnswerServerOffer(SfuAnswerOffer {
             session: session_ref(
                 p.neighbourhood_url,
                 p.room_name,
@@ -433,7 +429,7 @@ async fn call_restart_ice(params: Value, ctx: Arc<RequestContext>) -> Result<Val
     let p: SfuRestartIceParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     reply_value(
-        send_session(SfuRequest::RestartIce(session_ref(
+        send(SfuRequest::RestartIce(session_ref(
             p.neighbourhood_url,
             p.room_name,
             agent_did,
@@ -482,7 +478,7 @@ async fn add_ice_candidate(params: Value, ctx: Arc<RequestContext>) -> Result<Va
     let p: SfuAddIceCandidateParams = parse(params)?;
     let agent_did = member_did(&ctx, &p.neighbourhood_url)?;
     reply_value(
-        send_session(SfuRequest::AddIceCandidate(SfuIceCandidate {
+        send(SfuRequest::AddIceCandidate(SfuIceCandidate {
             session: session_ref(
                 p.neighbourhood_url,
                 p.room_name,
@@ -515,7 +511,7 @@ async fn send_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
         p.data.into_bytes()
     };
     reply_value(
-        send_session(SfuRequest::SendData(SfuSendData {
+        send(SfuRequest::SendData(SfuSendData {
             session: session_ref(
                 p.neighbourhood_url,
                 p.room_name,

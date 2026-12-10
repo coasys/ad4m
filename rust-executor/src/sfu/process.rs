@@ -863,7 +863,11 @@ mod tests {
         // Revoked before the join: refused, and the child gets nothing. The
         // status request after it is the next thing the child reads.
         let refused = client
-            .request(join(&a, "k1"), &caller(gate.clone()))
+            .request_to(
+                client.audience(),
+                join(&a, "k1"),
+                Some(&caller(gate.clone())),
+            )
             .await
             .unwrap_err();
         assert!(matches!(refused, SfuError::Unauthorized(_)), "{refused:?}");
@@ -882,43 +886,46 @@ mod tests {
         // Revoked while the join runs: the session is left again.
         holds.store(true, Ordering::SeqCst);
         let held = caller(gate);
-        let (joined, ()) = tokio::join!(client.request(join(&a, "k2"), &held), async {
-            let (id, request) = child.request().await;
-            assert!(matches!(request, SfuRequest::Join(_)), "{request:?}");
-            holds.store(false, Ordering::SeqCst);
-            child
-                .send(&FromService::Reply {
-                    id,
-                    result: Ok(SfuReply::Session(crate::sfu::contract::SfuJoined {
-                        session: crate::sfu::CallSessionInfo {
-                            room_name: "r".into(),
-                            neighbourhood_url: "neighbourhood://process".into(),
-                            participant_id: "P9".into(),
-                            sdp_answer: "{}".into(),
-                            redirect_to: None,
-                            stream_mapping: vec![],
-                            room: None,
-                        },
-                        room_key: Some(crate::sfu::SfuRoomKey::random()),
-                    })),
-                })
-                .await;
-            let (id, request) = child.request().await;
-            assert_eq!(
-                request,
-                SfuRequest::Leave(SfuSessionRef {
-                    room: room(),
-                    agent_did: a.did.clone(),
-                    participant_id: "P9".into(),
-                })
-            );
-            child
-                .send(&FromService::Reply {
-                    id,
-                    result: Ok(SfuReply::Done(true)),
-                })
-                .await;
-        });
+        let (joined, ()) = tokio::join!(
+            client.request_to(client.audience(), join(&a, "k2"), Some(&held)),
+            async {
+                let (id, request) = child.request().await;
+                assert!(matches!(request, SfuRequest::Join(_)), "{request:?}");
+                holds.store(false, Ordering::SeqCst);
+                child
+                    .send(&FromService::Reply {
+                        id,
+                        result: Ok(SfuReply::Session(crate::sfu::contract::SfuJoined {
+                            session: crate::sfu::CallSessionInfo {
+                                room_name: "r".into(),
+                                neighbourhood_url: "neighbourhood://process".into(),
+                                participant_id: "P9".into(),
+                                sdp_answer: "{}".into(),
+                                redirect_to: None,
+                                stream_mapping: vec![],
+                                room: None,
+                            },
+                            room_key: Some(crate::sfu::SfuRoomKey::random()),
+                        })),
+                    })
+                    .await;
+                let (id, request) = child.request().await;
+                assert_eq!(
+                    request,
+                    SfuRequest::Leave(SfuSessionRef {
+                        room: room(),
+                        agent_did: a.did.clone(),
+                        participant_id: "P9".into(),
+                    })
+                );
+                child
+                    .send(&FromService::Reply {
+                        id,
+                        result: Ok(SfuReply::Done(true)),
+                    })
+                    .await;
+            }
+        );
         let refused = joined.unwrap_err();
         assert!(matches!(refused, SfuError::Unauthorized(_)), "{refused:?}");
         process.close();

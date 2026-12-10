@@ -296,7 +296,7 @@ pub struct SfuLink {
     closed: AtomicBool,
     rosters: StdMutex<Rosters>,
     next_id: AtomicU64,
-    /// Counts the streams opened, for the tests.
+    /// Counts the streams opened.
     opened: AtomicU64,
 }
 
@@ -339,7 +339,8 @@ impl SfuLink {
     }
 
     /// How many times a stream was opened.
-    pub fn opened(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn opened(&self) -> u64 {
         self.opened.load(Ordering::SeqCst)
     }
 
@@ -363,8 +364,9 @@ impl SfuLink {
         if let Some(open) = current.as_ref().filter(|open| open.is_open()) {
             return Ok(open.clone());
         }
-        // Not a refusal: the client tries again, and the link resumes its
-        // sessions once it is open.
+        // Not a refusal: the SDK ends a call it rebuilds on a room refusal,
+        // and tries again on this. The link resumes its sessions once it is
+        // open.
         if self.reopening.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
             return Err(SfuError::Failed(format!(
                 "The link to the SFU service {} is not open: it opens again",

@@ -325,7 +325,8 @@ keeps it: a later session reads it locally, `agent-status-changed` updates it,
 and a lost socket makes the next session ask the executor again. With
 `topology: "auto"` and no `sfuConfig`, the session reads `sfu.getConfig`
 and uses its `mode`. A neighbourhood that stores no call policy gets
-`designated` from an executor with an SFU service, else `mesh`.
+`designated`. When the read fails, as on an executor with no SFU service, the
+session uses mesh.
 
 An SFU call is in one room on one SFU service. When the session joins, it
 emits `topology-changed` with `"sfu"` and the room's target

@@ -204,24 +204,18 @@ pub async fn stored_policy(neighbourhood_url: &str) -> Option<CallPolicy> {
     }
 }
 
-/// [`stored_policy`], or the policy of a neighbourhood with none:
-/// `designated` when this executor has an SFU service (in its process, in a
-/// child process, or the service of another executor at `sfu_service_url`),
-/// else `mesh`. Members on other executors join the same room with its
+/// [`stored_policy`], or `designated` for a neighbourhood with none. Only
+/// [`super::client::SfuClient`] reads it, so the executor has an SFU service:
+/// in its process, in a child process, or the one of another executor at
+/// `sfu_service_url`. Members on other executors join the same room with its
 /// room target, so the policy does not depend on where the members are.
 pub async fn read_policy(neighbourhood_url: &str) -> CallPolicy {
-    match stored_policy(neighbourhood_url).await {
-        Some(policy) => policy,
-        None => default_policy(super::client::get_sfu_client().is_some()),
-    }
-}
-
-/// The policy of a neighbourhood that stores none.
-fn default_policy(has_service: bool) -> CallPolicy {
-    CallPolicy {
-        mode: if has_service { "designated" } else { "mesh" }.to_string(),
-        ..Default::default()
-    }
+    stored_policy(neighbourhood_url)
+        .await
+        .unwrap_or_else(|| CallPolicy {
+            mode: "designated".to_string(),
+            ..Default::default()
+        })
 }
 
 /// Store `policy` as a shared link in the neighbourhood, signed as `context`,
@@ -372,14 +366,6 @@ mod tests {
         assert!(creators_latest(&links, "did:nobody").is_none());
     }
 
-    /// Without a stored policy, an executor with an SFU service uses it, and
-    /// one without uses mesh.
-    #[test]
-    fn the_default_policy_is_designated_only_with_a_service() {
-        assert_eq!(default_policy(true), policy("designated", 4));
-        assert_eq!(default_policy(false), policy("mesh", 4));
-    }
-
     #[test]
     fn a_stored_mesh_limit_outside_the_accepted_range_is_clamped() {
         let read = |n: u32| {
@@ -424,8 +410,8 @@ mod tests {
 
         assert_eq!(neighbourhood_creator(&url).await, Some(creator));
         assert!(stored_policy(&url).await.is_none());
-        // No stored policy: the default of this executor.
-        let default = default_policy(crate::sfu::get_sfu_client().is_some());
+        // No stored policy: the default.
+        let default = policy("designated", 4);
         assert_eq!(read_policy(&url).await, default);
         // A member on another executor changes nothing.
         crate::perspectives::perspective_instance::local_members::saw_member(
