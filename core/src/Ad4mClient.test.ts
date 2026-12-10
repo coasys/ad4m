@@ -24,8 +24,8 @@ const originalWebSocket = (global as any).WebSocket;
  *   user.multiUserEnabled, runtime.info, runtime.tlsDomain
  *
  * The only real HTTP endpoints on the server are:
- *   GET  /           — server info
- *   GET  /health     — health check
+ *   GET  /api/v1         — executor info
+ *   GET  /api/v1/health  — health check
  *   POST /api/v1/ai/transcription/feed — binary PCM audio (not JSON)
  */
 

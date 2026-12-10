@@ -186,9 +186,9 @@ pub struct Ad4mConfig {
     /// The folder of the executor's own rotated log files (`--log-dir`). Unset: stdout.
     pub log_dir: Option<String>,
     /// The folder of a static web build the API serves on its own port (`--ui-dir`): its files,
-    /// and its `index.html` at `/` and at every path that is no file and no API path
+    /// and its `index.html` at `/` and at every other path outside `/api/` that is no file
     /// (`api::ui`). Meant for a public multi-user executor, whose users then open its URL in a
-    /// browser. The folder is public. Unset: no web app, and `/` is the info endpoint.
+    /// browser. The folder is public. Unset: no web app, and those paths answer 404.
     pub ui_dir: Option<String>,
     /// The config file the executor started with (`--config`): the file `runtime.setConfig`
     /// writes. Unset: no file, and `runtime.setConfig` answers 409.

@@ -213,7 +213,7 @@ impl ServerHandler for Ad4mMcpHandler {
             .await
         {
             // The link writes the tool makes count for its caller's agent
-            // (`GET /metrics`), as they do for an RPC call
+            // (`GET /api/v1/metrics`), as they do for an RPC call
             // (`metrics::as_caller` in `HandlerMap::dispatch`).
             Ok(this) => {
                 let did = this.session().await.ok().and_then(|s| s.acts_as_did());
@@ -698,7 +698,7 @@ impl Ad4mMcpHandler {
 
     /// [`Self::get_readable_perspective`], and the gate its query runs under: the one every
     /// RPC query call gets (`sparql_store::query_gate`) — the configured deadline, and one
-    /// `GET /metrics` query counted for the call however many evaluations run under it.
+    /// `GET /api/v1/metrics` query counted for the call however many evaluations run under it.
     /// An MCP session has no RPC connection, so no `request.cancel` and no query slots.
     pub(crate) async fn gated_readable_perspective(
         &self,

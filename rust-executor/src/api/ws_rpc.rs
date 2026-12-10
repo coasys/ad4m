@@ -1485,7 +1485,10 @@ mod socket_tests {
         let before = call(&mut rpc, "1", "agent.status").await;
         assert_ne!(before["error"]["code"], 401, "{before}");
         let mut sockets = vec![("rpc", rpc)];
-        for (name, path) in [("second rpc", "/api/v1/ws"), ("realtime", "/v1/realtime")] {
+        for (name, path) in [
+            ("second rpc", "/api/v1/ws"),
+            ("realtime", "/api/v1/openai/v1/realtime"),
+        ] {
             let url = format!("ws://{addr}{path}?token={token}");
             sockets.push((name, tokio_tungstenite::connect_async(url).await.unwrap().0));
         }
@@ -1542,7 +1545,7 @@ mod socket_tests {
         for (name, path) in [
             ("rpc", "/api/v1/ws"),
             ("rpc watching events", "/api/v1/ws"),
-            ("realtime", "/v1/realtime"),
+            ("realtime", "/api/v1/openai/v1/realtime"),
         ] {
             let url = format!("ws://{addr}{path}?token={token}");
             sockets.push((name, tokio_tungstenite::connect_async(url).await.unwrap().0));
@@ -1739,7 +1742,7 @@ mod socket_tests {
         let mut ws = connect(addr, &token).await;
         let first = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
         let http = reqwest::Client::new()
-            .get(format!("http://{addr}/v1/models"))
+            .get(format!("http://{addr}/api/v1/openai/v1/models"))
             .bearer_auth(&token)
             .send()
             .await
@@ -1785,7 +1788,7 @@ mod socket_tests {
     #[tokio::test]
     async fn the_realtime_socket_closes_a_dead_token_with_1008() {
         let addr = start_server().await;
-        for path in ["/v1/realtime"] {
+        for path in ["/api/v1/openai/v1/realtime"] {
             let url = format!("ws://{addr}{path}?token=not-a-jwt");
             let mut ws = tokio_tungstenite::connect_async(url)
                 .await

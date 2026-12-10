@@ -400,10 +400,6 @@ start_we_server() {
 }
 
 :${we_port} {
-    handle /health {
-        reverse_proxy localhost:12000
-    }
-
     handle /api/* {
         reverse_proxy localhost:12000
     }

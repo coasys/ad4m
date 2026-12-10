@@ -13,8 +13,9 @@ use percent_encoding::percent_decode_str;
 use std::path::{Component, Path, PathBuf};
 use tokio_util::io::ReaderStream;
 
-/// First path segments that belong to the API: an unknown path under one is a 404, not the app.
-const API_SEGMENTS: [&str; 5] = ["api", "v1", "health", "metrics", "internal"];
+/// The first path segment that belongs to the API, which owns nothing else: an unknown path
+/// under it is a 404, not the app.
+const API_SEGMENT: &str = "api";
 
 /// Where a build puts its content-hashed files (Vite's `assets/`). A missing one is a 404, not
 /// `index.html`: a tab loaded before a new build asks for a chunk that is gone, and a page
@@ -32,7 +33,7 @@ pub(super) async fn serve(root: &Path, method: Method, uri: Uri) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     };
     let first = segments.first().map(String::as_str);
-    if first.is_some_and(|first| API_SEGMENTS.contains(&first)) {
+    if first == Some(API_SEGMENT) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let file = segments

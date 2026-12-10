@@ -1,9 +1,9 @@
-//! The language call counters `GET /metrics` reads (`crate::metrics::LanguageRow`).
+//! The language call counters `GET /api/v1/metrics` reads (`crate::metrics::LanguageRow`).
 
 use super::LanguageController;
 
 impl LanguageController {
-    /// The call counters of every loaded language (`GET /metrics`). An unloaded language is
+    /// The call counters of every loaded language (`GET /api/v1/metrics`). An unloaded language is
     /// not in the runtimes map, so it is not here.
     pub async fn call_stats(&self) -> Vec<crate::metrics::LanguageRow> {
         self.runtimes

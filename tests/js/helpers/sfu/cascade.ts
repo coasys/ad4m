@@ -79,7 +79,7 @@ async function waitForHealth(port: number, timeoutMs = 60_000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`);
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/health`);
       if (res.ok) return;
     } catch {
       /* not ready */

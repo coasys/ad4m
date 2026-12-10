@@ -20,7 +20,7 @@ export interface WtExecutor {
   client: Ad4mClient;
   apiPort: number;
   token: string;
-  /** `http://127.0.0.1:<port>/v1`. */
+  /** `http://127.0.0.1:<port>/api/v1/openai/v1`. */
   v1: string;
   binary: string;
   /** The commit the binary was built from, or "unknown". */
@@ -114,7 +114,7 @@ export async function startExecutor(log: (s: string) => void): Promise<WtExecuto
     client: ad4m,
     apiPort,
     token,
-    v1: `http://127.0.0.1:${apiPort}/v1`,
+    v1: `http://127.0.0.1:${apiPort}/api/v1/openai/v1`,
     binary,
     commit: executorCommit(binary),
     harnessCommit: gitCommit() ?? "unknown",

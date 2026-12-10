@@ -526,7 +526,7 @@ impl HandlerMap {
     ) -> Result<Value, WsRpcError> {
         let entry = self.entry(msg_type)?;
         let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
-            // The link writes the handler makes count for the caller's agent (`GET /metrics`).
+            // The link writes the handler makes count for the caller's agent (`GET /api/v1/metrics`).
             Ok(()) => {
                 let did = ctx.session.acts_as_did();
                 crate::metrics::as_caller(did.as_deref(), (entry.handler)(params, ctx)).await

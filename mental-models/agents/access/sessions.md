@@ -24,7 +24,7 @@ Refusal at the door, by transport:
 | Transport | Token from | Locked | Other refusal |
 |---|---|---|---|
 | RPC WebSocket `/api/v1/ws` | `?token=` | close 1013 | close 1008 |
-| REST, OpenAI-compatible `/v1` | `Authorization: Bearer`, or `?token=` | HTTP 503 | HTTP 401 |
+| REST, OpenAI-compatible `/api/v1/openai/v1` | `Authorization: Bearer`, or `?token=` | HTTP 503 | HTTP 401 |
 
 On the RPC WebSocket, the inline control messages `events.watch`, `events.unwatch` and `request.cancel` are answered before `Session::check()` runs. They read or change only the connection's own state. Every delivered event runs the check again.
 

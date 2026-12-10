@@ -21,9 +21,9 @@ fn two_free_ports() -> (u16, u16) {
     )
 }
 
-/// GET /health on 127.0.0.1:`port`.
+/// GET /api/v1/health on 127.0.0.1:`port`.
 async fn get_health(port: u16) -> Option<String> {
-    get(port, "/health").await
+    get(port, "/api/v1/health").await
 }
 
 /// GET `path` on 127.0.0.1:`port`. `None` while nothing answers there.
@@ -142,10 +142,10 @@ async fn a_good_tls_certificate_serves_the_api_over_https() {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap()
-        .get(format!("https://localhost:{tls_port}/health"))
+        .get(format!("https://localhost:{tls_port}/api/v1/health"))
         .send()
         .await
-        .expect("GET /health over HTTPS")
+        .expect("GET /api/v1/health over HTTPS")
         .text()
         .await
         .unwrap();

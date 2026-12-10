@@ -322,13 +322,14 @@ describe("isExecutorRunning", () => {
       if (String(url).includes("/mcp")) {
         return Promise.reject(new Error("ECONNREFUSED"));
       }
-      // Root info endpoint payload
+      // The info endpoint's payload, at its own path only
+      if (String(url) !== "http://localhost:12000/api/v1") {
+        return Promise.reject(new Error(`no route ${url}`));
+      }
       return Promise.resolve(
         fakeJsonResponse({
           name: "AD4M Executor",
           version: "0.12.0",
-          api: "/api/v1",
-          transport: "websocket",
           ws: "/api/v1/ws",
         }),
       );

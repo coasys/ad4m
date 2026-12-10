@@ -18,7 +18,7 @@ An **agent** is a DID with an Ed25519 key pair; the executor signs and stores da
  caller (app, launcher, CLI, MCP client)
    │  token: admin credential │ JWT (grant) │ custody credential │ none
    ▼
- Executor interfaces ── /api/v1/ws (RPC + events), MCP, /v1 (OpenAI-compatible)
+ Executor interfaces ── /api/v1/ws (RPC + events), MCP, /api/v1/openai (OpenAI-compatible)
    │
    ▼
  Access: Session::open ──► Principal = Operator │ Agent(AgentContext) │ Custody │ Anonymous

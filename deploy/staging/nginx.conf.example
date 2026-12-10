@@ -1,8 +1,8 @@
 # The vhost of /etc/nginx/sites-available/staging-ad4m-dev on marvin (enabled
 # via sites-enabled). Installing it needs root; see deploy/staging/README.md.
-# Below this header the live file matches this one line for line, the
-# /internal/ block (applied 2026-09-30) and client_max_body_size (applied
-# 2026-10-06) included.
+# Below this header the live file matches this one line for line,
+# client_max_body_size (applied 2026-10-06) included. The /api/v1/internal/
+# block replaces the /internal/ one: apply it with the build that moves the route.
 # staging.ad4m.dev: staging ad4m executor for the team (coasys/ad4m #1215). Tracks origin/staging,
 # redeployed by the ad4m-staging-update.timer (systemd --user, marvin). The executor listens on
 # 127.0.0.1:12400 only; MCP is not exposed. The admin credential is required.
@@ -35,7 +35,7 @@ server {
     }
 
     # The executor's platform-internal routes are not for the internet.
-    location /internal/ {
+    location /api/v1/internal/ {
         return 404;
     }
 

@@ -278,9 +278,9 @@ pub struct RunArgs {
     #[arg(long, env = "AD4M_LOG_DIR", value_parser = non_empty(StringValueParser::new()))]
     pub log_dir: Option<String>,
     /// Serve the web app in this folder (a static build with an `index.html`) on the API port:
-    /// its files, and `index.html` at `/` and at every other path outside the API. For a public
+    /// its files, and `index.html` at `/` and at every other path outside `/api/`. For a public
     /// multi-user executor, whose users open its URL in a browser. Everything in the folder is
-    /// public. Default: none, and `/` answers the executor's info.
+    /// public. Default: none, and every path outside `/api/` answers 404.
     #[arg(long, env = "AD4M_UI_DIR", value_parser = non_empty(StringValueParser::new()))]
     pub ui_dir: Option<String>,
     /// An origin clients reach this executor at (`public_origins`), e.g.

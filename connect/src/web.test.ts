@@ -88,7 +88,7 @@ describe('<ad4m-connect> with a remoteUrl', () => {
   const remoteUrl = 'https://executor.example';
   let element: Ad4mConnectElement | undefined;
 
-  /** `/health` answers as an AD4M executor does, or the request fails. */
+  /** `/api/v1/health` answers as an AD4M executor does, or the request fails. */
   const executorHealth = (reachable: boolean) =>
     vi.stubGlobal('fetch', vi.fn(async () => {
       if (!reachable) throw new TypeError('Failed to fetch');
@@ -130,14 +130,29 @@ describe('<ad4m-connect> with a remoteUrl', () => {
   it.each([
     'wss://executor.example/api/v1/ws',
     'https://executor.example/',
-  ])('asks the executor\'s own /health when remoteUrl is %s', async (given) => {
+  ])('asks the executor\'s own /api/v1/health when remoteUrl is %s', async (given) => {
     executorHealth(true);
     const core = coreFor({ remoteUrl: given });
 
     element = Ad4mConnectUI(core);
 
     await shows('remote-authentication');
-    expect(fetch).toHaveBeenCalledWith('https://executor.example/health', expect.anything());
+    expect(fetch).toHaveBeenCalledWith('https://executor.example/api/v1/health', expect.anything());
+  });
+
+  it('uses the page\'s own origin when the executor answers there', async () => {
+    executorHealth(true);
+    const core = coreFor({});
+    vi.spyOn(core, 'connect').mockResolvedValue({} as any);
+    element = Ad4mConnectUI(core);
+    await shows('connection-options');
+
+    await (element as any).connectLocalNode();
+
+    const { origin } = window.location;
+    expect(fetch).toHaveBeenCalledWith(`${origin}/api/v1/health`, expect.anything());
+    expect(core.url).toBe(origin);
+    expect(getLocal('ad4m-url')).toBe(origin);
   });
 
   it.each([

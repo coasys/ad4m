@@ -8,10 +8,12 @@ REST/WS shim. Split plan: spec item 6.
 | Route | Handler | Notes |
 |---|---|---|
 | `GET /api/v1/ws` | `ws_rpc.rs` | JSON-RPC-ish: `{type, id, ...params}` → `HandlerMap::dispatch`. Auth once at upgrade (`auth.rs`). Per-request cancel token (`request.cancel`). An `identity.publish` or `identity.cosignIncept` frame whose event names a member twice, or that repeats `params`, `events` or `event`, is refused from the frame's text (`identity_ws::duplicate_member_refusal`, 400 `invalid: DuplicateMember`): the params `Value` keeps only the last. The refusal comes after `HandlerMap::admit`, so a caller the guard refuses gets the access answer. **Also carries events** (`events_ws::build_event_stream`, filtered by `events.watch`) and the connection's live query updates; the only event socket |
-| `GET /health`, `POST /internal/shutdown` | `internal.rs` | `INTERNAL_API_TOKEN` |
-| `GET /metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
-| `GET /`, and every path that no route takes | `mod.rs`, `ui.rs` | Without `ui_dir`, `/` is the executor info object and the rest is 404. With it, GET and HEAD answer the folder's file, else `index.html` (404 for a missing file under `/assets/`). A path under `/api`, `/v1`, `/health`, `/metrics` or `/internal` is never a file of the web app: an HTTP route there must keep its first segment in `ui::API_SEGMENTS` |
-| `/v1/*`, `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
+| `GET /api/v1` | `mod.rs` | The executor info object: `name`, `version`, `ws`. Open |
+| `GET /api/v1/health` | `mod.rs` | Open |
+| `POST /api/v1/internal/shutdown` | `internal.rs` | `INTERNAL_API_TOKEN` |
+| `GET /api/v1/metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
+| every path outside `/api/` | `ui.rs` | The web app's. Without `ui_dir`, a 404. With it, GET and HEAD answer the folder's file, else `index.html` (404 for a missing file under `/assets/`). The API owns `/api/` alone: every route goes under it, and an unknown path there is a 404 |
+| `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
 
 Every connection the API accepts, cleartext or TLS, has `TCP_NODELAY` set. The socket writes
 small frames back to back, and with Nagle's algorithm on, the second frame waits for the
@@ -571,7 +573,7 @@ them against those two guards.
   for the main agent the operator and main-agent apps whose token holds it, for a managed agent
   that user's sessions (users hold AGENT_PERMIT), whether or not they subscribe to exceptions. Other exceptions go to everyone (`Event::exception`) with the
   exception subscription's capability.
-- Every socket (RPC, `/v1/realtime`) keeps the caller's `Arc<Session>` and calls
+- Every socket (RPC, `/api/v1/openai/v1/realtime`) keeps the caller's `Arc<Session>` and calls
   `Session::check()` again on each request and each delivered event, so revocation and expiry end
   an open connection. Tests build sessions with `Session::for_test(principal)` plus
   `.with_caps(..)`, `.with_did(..)`, `.with_grant(..)`, `.expiring_at(..)`, and contexts with
@@ -686,6 +688,9 @@ them against those two guards.
   errors yet.
 
 ## openai_compat/
+
+Mounted at `/api/v1/openai`. A `/v1/...` path named here is OpenAI's route name under that
+prefix.
 
 Wire translation over `AIService`, and an aggregator over the AI endpoints:
 `model_selector::resolve` gives `(Model, Option<Endpoint>)` (id, name, `default`,

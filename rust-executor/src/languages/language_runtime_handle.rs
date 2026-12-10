@@ -158,7 +158,7 @@ pub struct LanguageRuntimeHandle {
     /// output, so every call into it runs ordered, a concurrent-marked one
     /// included — `send` rewrites such a call's kind before it is sent.
     wasm: Arc<AtomicBool>,
-    /// The script calls into this language (`GET /metrics`), shared by every clone.
+    /// The script calls into this language (`GET /api/v1/metrics`), shared by every clone.
     pub(crate) call_stats: Arc<crate::metrics::LanguageCallStats>,
 }
 

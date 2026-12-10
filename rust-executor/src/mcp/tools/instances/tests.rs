@@ -5931,7 +5931,7 @@ async fn a_generated_write_on_a_unique_name_still_creates() {
     assert_eq!(out["class_name"], "Task", "{out}");
 }
 
-/// A managed user's MCP calls count on its DID (`GET /metrics`): the links its
+/// A managed user's MCP calls count on its DID (`GET /api/v1/metrics`): the links its
 /// `instance_create` writes on `ad4m_user_links_written_total`, and its
 /// `instance_query` as one query on the perspective's and the user's totals —
 /// the same caller scope and query gate an RPC call gets.

@@ -1,8 +1,9 @@
 //! API module — WebSocket RPC + minimal HTTP endpoints.
 //!
-//! All SDK operations go through the WebSocket at `/api/v1/ws`.
-//! The only HTTP routes are health, info, and binary audio feed, plus the files of a web app
-//! when `ui_dir` is set (`ui`).
+//! All SDK operations go through the WebSocket at `/api/v1/ws`. The other HTTP routes are
+//! health, info, metrics, the hosting service's shutdown, the binary audio feed and the
+//! OpenAI-compatible API. Every route is under `/api/`: the other paths belong to the web app
+//! that the executor serves when `ui_dir` is set (`ui`).
 
 pub mod auth;
 pub mod errors;
@@ -83,31 +84,23 @@ pub fn api_router(state: AppState) -> Router {
     // Without it, Chrome blocks requests from localhost:3030 → localhost:12000.
     // We use axum middleware (runs after CORS layer) to ensure it appears on all responses.
 
-    let root = Router::new()
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
-        // Resource counters in the Prometheus text format, for the operator only
-        .route("/metrics", get(metrics::metrics))
-        // Internal platform → executor endpoint (INTERNAL_API_TOKEN auth)
-        .route("/internal/shutdown", post(internal::internal_shutdown));
-
-    // `/`: the web app when there is one, else the info endpoint.
+    // Every route is under `/api/`; the other paths are the web app's, when there is one.
+    let root = Router::new().route(
+        "/api/v1",
+        get(|| async {
+            Json(json!({
+                "name": "AD4M Executor",
+                "version": *crate::globals::AD4M_VERSION,
+                "ws": "/api/v1/ws"
+            }))
+        }),
+    );
     let root = match state.ui_dir.clone() {
         Some(dir) => root.fallback(move |method: Method, uri: Uri| {
             let dir = dir.clone();
             async move { ui::serve(&dir, method, uri).await }
         }),
-        None => root.route(
-            "/",
-            get(|| async {
-                Json(json!({
-                    "name": "AD4M Executor",
-                    "version": *crate::globals::AD4M_VERSION,
-                    "api": "/api/v1",
-                    "transport": "websocket",
-                    "ws": "/api/v1/ws"
-                }))
-            }),
-        ),
+        None => root,
     };
 
     // The WS handler map, shared with the MCP tools that wrap an RPC method.
@@ -122,15 +115,14 @@ pub fn api_router(state: AppState) -> Router {
             .route(
                 "/ai/transcription/feed",
                 post(ai_ws::feed_transcription_stream),
-            ),
+            )
+            .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+            // Resource counters in the Prometheus text format, for the operator only
+            .route("/metrics", get(metrics::metrics))
+            // Internal platform → executor endpoint (INTERNAL_API_TOKEN auth)
+            .route("/internal/shutdown", post(internal::internal_shutdown)),
     )
-    // ── OpenAI-compatible /v1 surface ──
-    //
-    // Mounted at both `/v1` (the canonical OpenAI path) and
-    // `/api/v1/openai/v1` (for proxies that hard-code the `/api/v1`
-    // prefix from the native AD4M surface).  Both share the same
-    // handlers + AppState.
-    .nest("/v1", openai_compat::router())
+    // ── OpenAI-compatible surface ──
     .nest("/api/v1/openai/v1", openai_compat::router())
     // ── State + Middleware ──
     .with_state(state)

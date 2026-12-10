@@ -29,7 +29,7 @@ A refused start returns a thread that ends at once with the reason; `exit_when_a
 **Shutdown:**
 
 1. `runtime.quit`, `runtime.restart`, SIGINT/SIGTERM/SIGHUP, a closed stdin (`watch_stdin`) or a parent that is gone (`exit_with_parent`) → `exit::request_shutdown` → `SHUTDOWN_TX` → `clean_up_before_exit` stops the conductor and the local AI runtimes, removes the PID file, and exits with the `ExitReason` code: 0, or 75 for `runtime.restart`. After a signal, a second signal or 4 s (`SHUTDOWN_DEADLINE`) exits 1 without the cleanup.
-2. In hosted mode, `POST /internal/shutdown` (with `INTERNAL_API_TOKEN`) takes a final perspective snapshot, stops the local AI runtimes and exits 0.
+2. In hosted mode, `POST /api/v1/internal/shutdown` (with `INTERNAL_API_TOKEN`) takes a final perspective snapshot, stops the local AI runtimes and exits 0.
 
 </details>
 
@@ -40,7 +40,7 @@ A refused start returns a thread that ends at once with the reason; `exit_when_a
 - [rust-executor/src/api/agent_ws.rs](../../../rust-executor/src/api/agent_ws.rs): `generate_agent`, `unlock_main_agent`, `spawn_main_agent_publish`.
 - [rust-executor/src/holochain_service/conductor_startup.rs](../../../rust-executor/src/holochain_service/conductor_startup.rs): `spawn_conductor_startup`, `ConductorStartup::load_core_languages`.
 - [rust-executor/src/api/mod.rs](../../../rust-executor/src/api/mod.rs): `start_server`, `bind_api_listeners`.
-- [rust-executor/src/api/internal.rs](../../../rust-executor/src/api/internal.rs): `/internal/shutdown`.
+- [rust-executor/src/api/internal.rs](../../../rust-executor/src/api/internal.rs): `/api/v1/internal/shutdown`.
 - [cli/src/ad4m_executor.rs](../../../cli/src/ad4m_executor.rs): `init` and `run` subcommands.
 - [docs-src/headless-executor.md](../../../docs-src/headless-executor.md), [docs-src/running-an-executor.md](../../../docs-src/running-an-executor.md).
 

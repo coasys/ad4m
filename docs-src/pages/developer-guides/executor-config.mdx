@@ -108,9 +108,8 @@ unlock it after a start, with the admin credential.
 - `GET` and `HEAD` answer the file at the path. Any other path answers
   `index.html`, so the app can route it. A missing file under `/assets/` is a
   404.
-- `/` is the app's `index.html`, not the executor info object.
-- `/api`, `/v1`, `/health`, `/metrics` and `/internal` belong to the API; the
-  app cannot use them.
+- Only the paths under `/api/` belong to the executor; an unknown one is a 404.
+  Every other path, `/` included, is the app's.
 - Everyone who reaches the port can read every file in the folder, with no
   token. Symbolic links in the folder are followed.
 - Responses carry `Content-Type` and `Content-Length`. They carry no cache,
@@ -246,7 +245,7 @@ of `OLLAMA`, `LLAMA_SERVER`, `VLLM`, `OPEN_AI`, `ANTHROPIC`,
 `embeddings`, `transcription`, `speech`) defaults to the kind's.
 `request_timeout_secs` bounds one request to the endpoint, queueing
 included (default 300 for chat, 60 for embeddings, 120 for speech); a
-stream `/v1` forwards may be silent that long between two chunks, not
+stream the OpenAI-compatible API forwards may be silent that long between two chunks, not
 longer. An OpenAI-protocol chat client uses this setting for a stream
 too. A value above 600 seconds is kept. When the setting is unset, that
 client waits 600 seconds. `max_concurrent` lets at most that many requests through at once,
@@ -386,7 +385,7 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
 | 80 | the API port does not bind | pick another port and start again |
 | other, or a signal | a crash | restart with a delay |
 
-- **Readiness**: `GET /health` answers `{"status":"ok"}` once the API
+- **Readiness**: `GET /api/v1/health` answers `{"status":"ok"}` once the API
   listens, the last step of a start.
 - **`--watch-stdin true`**: the executor stops gracefully when its stdin
   reaches its end. The supervisor holds the pipe's write end and never

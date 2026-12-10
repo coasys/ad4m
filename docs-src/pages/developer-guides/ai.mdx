@@ -13,7 +13,7 @@ AD4M gives applications language models, embeddings, speech-to-text and text-to-
 - An **endpoint** is one model server: a kind, a URL, an optional key, its capabilities (chat, embeddings, transcription, speech) and its health, checked every minute.
 - A **model** is one model on an endpoint: a name, a type (`LLM`, `EMBEDDING`, `TRANSCRIPTION`, `SPEECH`), the endpoint, and the id the endpoint knows the model by (`remoteModel`).
 - Each type has a **default** model. AI tasks, semantic dedup and the interpretation engine use the defaults unless told otherwise.
-- `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/*` and `/v1/models` on the executor forward to the model's endpoint (OpenAI-compatible clients work against the executor unchanged).
+- `/api/v1/openai/v1/chat/completions`, `/embeddings`, `/audio/*` and `/models` (under the same prefix) on the executor forward to the model's endpoint. An OpenAI-compatible client works against the executor with `/api/v1/openai/v1` as its base URL.
 
 A fresh executor has no models. Features that need one answer that no model is configured until one is added.
 

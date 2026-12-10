@@ -114,12 +114,12 @@ class ProcSampler {
   }
 }
 
-/** One gauge of the executor's /metrics (Prometheus text), read as the operator. */
+/** One gauge of the executor's /api/v1/metrics (Prometheus text), read as the operator. */
 async function gauge(port: number, name: string): Promise<number> {
-  const response = await fetch(`${baseUrl(port)}/metrics`, { headers: { Authorization: `Bearer ${ADMIN_CREDENTIAL}` } });
-  expect(response.status, "/metrics as the operator").to.equal(200);
+  const response = await fetch(`${baseUrl(port)}/api/v1/metrics`, { headers: { Authorization: `Bearer ${ADMIN_CREDENTIAL}` } });
+  expect(response.status, "/api/v1/metrics as the operator").to.equal(200);
   const line = (await response.text()).split("\n").find((l) => l.startsWith(`${name} `));
-  expect(line, `${name} in /metrics`).to.not.equal(undefined);
+  expect(line, `${name} in /api/v1/metrics`).to.not.equal(undefined);
   return Number(line!.split(" ").pop());
 }
 

@@ -308,7 +308,7 @@ describe('checkConnection', () => {
     vi.restoreAllMocks();
   });
 
-  it('resolves when /health returns ok', async () => {
+  it('resolves when /api/v1/health returns ok', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
       json: () => Promise.resolve({ status: 'ok' }),
@@ -316,7 +316,7 @@ describe('checkConnection', () => {
 
     await expect(checkConnection('http://localhost:12000')).resolves.toBeUndefined();
     expect(fetch).toHaveBeenCalledWith(
-      'http://localhost:12000/health',
+      'http://localhost:12000/api/v1/health',
       expect.objectContaining({ signal: expect.any(AbortSignal) })
     );
   });

@@ -208,7 +208,7 @@ Expected: no output. `readlink ~/.local/share/ad4m/current` prints
 2. The HTTP server:
 
    ```bash
-   curl -fsS http://127.0.0.1:12000/health
+   curl -fsS http://127.0.0.1:12000/api/v1/health
    ```
 
    Expected: `{"status":"ok"}`. This only shows that the HTTP server is up;

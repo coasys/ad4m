@@ -116,10 +116,11 @@ existing keys and DID; unlock the existing agent instead (Step 4).
 ad4m --executor-url http://localhost:12000 -a "$(cat <admin-credential-file>)" agent generate --passphrase <passphrase>
 ```
 
-**There is no REST endpoint for this.** The executor's only HTTP routes are
-`/`, `/health`, `/metrics` (operator only, see "Resource metrics" below),
-`/internal/shutdown` and the binary audio feed — everything
-else, `agent.generate` included, is a WebSocket-RPC method (`api/mod.rs`).
+**There is no REST endpoint for this.** The executor's HTTP routes are all
+under `/api/v1`: the info object (`/api/v1`), `health`, `metrics` (operator
+only, see "Resource metrics" below), `internal/shutdown`, the binary audio feed
+and the OpenAI-compatible API (`openai/v1/*`) — everything else,
+`agent.generate` included, is a WebSocket-RPC method (`api/mod.rs`).
 The CLI above is the WS client; see `references/setup.md` → "WebSocket RPC API (Fallback)" to call it
 directly.
 
@@ -163,7 +164,7 @@ Before [#1059](https://github.com/coasys/ad4m/issues/1059) the empty token had f
 
 ```bash
 # Is the executor up at all? (this one really is an HTTP route)
-curl -s http://localhost:12000/health          # {"status":"ok"}
+curl -s http://localhost:12000/api/v1/health   # {"status":"ok"}
 
 # Agent status — WS-RPC `agent.status`, via the CLI
 ad4m --executor-url http://localhost:12000 agent status
@@ -173,7 +174,7 @@ ad4m --executor-url http://localhost:12000 agent status
 
 ### Resource metrics
 
-`GET /metrics` gives the executor's resource counters in the Prometheus text
+`GET /api/v1/metrics` gives the executor's resource counters in the Prometheus text
 format: per perspective (queries, query time, live subscriptions, subscription
 re-checks, links added and removed, store bytes on disk), per user DID
 (queries, query time, live subscriptions, links written, perspectives owned),
@@ -185,7 +186,7 @@ the admin credential as a bearer token. Any other caller gets 403.
 
 ```bash
 printf 'Authorization: Bearer %s\n' "$AD4M_ADMIN_CREDENTIAL" |
-  curl -s -H @- http://localhost:12000/metrics
+  curl -s -H @- http://localhost:12000/api/v1/metrics
 ```
 
 A Prometheus scrape job sets the same header with `authorization: { credentials_file: … }`.

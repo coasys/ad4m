@@ -1,4 +1,4 @@
-//! `GET /metrics`: the executor's resource counters in the Prometheus text format
+//! `GET /api/v1/metrics`: the executor's resource counters in the Prometheus text format
 //! (`crate::metrics`).
 //!
 //! The output names users by DID and perspectives by id, so it is personal data: only the
@@ -19,7 +19,7 @@ use crate::types::RequestContext;
 /// The content type of the Prometheus text exposition format.
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-/// `GET /metrics`, for the operator only.
+/// `GET /api/v1/metrics`, for the operator only.
 pub async fn metrics(ctx: RequestContext) -> Result<Response, ApiError> {
     if !ctx.is_operator() {
         return Err(ApiError::Forbidden(OPERATOR_ONLY.to_string()));
@@ -48,7 +48,7 @@ mod tests {
             ui_dir: None,
         })
         .layer(axum::Extension(reach));
-        let mut request = Request::builder().uri("/metrics");
+        let mut request = Request::builder().uri("/api/v1/metrics");
         if let Some(token) = token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }

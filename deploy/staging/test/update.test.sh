@@ -81,7 +81,8 @@ esac
 EOF
 cat >"$T/stubs/curl" <<'EOF'
 #!/usr/bin/env bash
-[[ -f $STUB_DIR/running ]]
+# The health route of the running build; any other URL is a 404.
+[[ -f $STUB_DIR/running && ${*: -1} == */api/v1/health ]]
 EOF
 cat >"$T/stubs/node" <<'EOF'
 #!/usr/bin/env bash
@@ -361,7 +362,7 @@ check "a failed first deploy stops staging" [ "$(jq -r .last_result "$T/state2/s
 check "and leaves no current build" [ ! -e "$T/state2/current" ]
 check "and no data dir" [ ! -e "$T/data2" ]
 
-# 13. A node that never had an agent passes the gate on /health alone.
+# 13. A node that never had an agent passes the gate on /api/v1/health alone.
 export AD4M_STAGING_STATE=$T/state3 AD4M_STAGING_DATA=$T/data3 AD4M_STAGING_SRC=$T/src3
 echo no-agent >"$T/agent"
 rm "$T/bad-$(git -C "$T/work" rev-parse HEAD)"

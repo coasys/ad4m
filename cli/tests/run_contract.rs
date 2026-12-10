@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 const BINARY: &str = env!("CARGO_BIN_EXE_ad4m-executor");
 const ADMIN: &str = "run-contract-admin-credential";
 const CUSTODY: &str = "run-contract-custody-credential-0123456789";
-/// How long an executor may take to answer `/health`.
+/// How long an executor may take to answer `/api/v1/health`.
 const READY: Duration = Duration::from_secs(120);
 /// How long a stop, or a refused start, may take to exit.
 const EXIT: Duration = Duration::from_secs(30);
@@ -180,7 +180,7 @@ impl Executor {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// Waits until `/health` answers on loopback; panics with the output if the executor exits
+    /// Waits until `/api/v1/health` answers on loopback; panics with the output if the executor exits
     /// first or is not ready in time.
     fn ready(&mut self) -> &mut Self {
         let started = Instant::now();
@@ -226,7 +226,7 @@ impl Executor {
     }
 }
 
-/// Whether `GET /health` on loopback answers `{"status":"ok"}`.
+/// Whether `GET /api/v1/health` on loopback answers `{"status":"ok"}`.
 fn health(port: u16) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
@@ -235,8 +235,9 @@ fn health(port: u16) -> bool {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let request =
-        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let request = format!(
+        "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }

@@ -129,7 +129,7 @@ mod session_tests {
         let token = crate::user_management::generate_user_jwt(email, "test").unwrap();
 
         let request = axum::http::Request::builder()
-            .uri("/v1/models")
+            .uri("/api/v1/openai/v1/models")
             .header("Authorization", format!("Bearer {token}"))
             .extension(ListenerReach::Network)
             .body(())
@@ -160,7 +160,7 @@ mod session_tests {
     /// What the HTTP extractor makes of a request that carries `token`.
     async fn extract(token: &str) -> Result<RequestContext, ApiError> {
         let mut request = axum::http::Request::builder()
-            .uri("/v1/models")
+            .uri("/api/v1/openai/v1/models")
             .extension(ListenerReach::Network);
         if !token.is_empty() {
             request = request.header("Authorization", format!("Bearer {token}"));

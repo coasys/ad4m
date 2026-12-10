@@ -13,8 +13,17 @@ const INDEX: &str = "<!doctype html><title>the app</title>";
 const SCRIPT: &str = "console.log('app')";
 const SECRET: &str = "outside the ui dir";
 
-/// A folder holding a build in `ui/`, with files named like API routes in it, and a file next
-/// to it that must not be served.
+/// The paths the API answered outside `/api`, which are all the web app's.
+const APP_PATHS: [&str; 5] = [
+    "/",
+    "/health",
+    "/metrics",
+    "/internal/shutdown",
+    "/v1/models",
+];
+
+/// A folder holding a build in `ui/`, with a file under `api/` in it, and a file next to it
+/// that must not be served.
 fn build() -> TempDir {
     let folder = tempfile::tempdir().unwrap();
     let write = |name: &str, content: &str| {
@@ -26,9 +35,8 @@ fn build() -> TempDir {
     write("ui/index.html", INDEX);
     write("ui/assets/app-1a2b.js", SCRIPT);
     write("ui/a file.txt", "spaced");
-    for shadow in ["health", "metrics", "v1/models", "api/v1/ws"] {
-        write(&format!("ui/{shadow}"), "a file of the build");
-    }
+    write("ui/api/v1/ws", "a file of the build");
+    write("ui/api/v1/nothing", "a file of the build");
     folder
 }
 
@@ -108,28 +116,80 @@ async fn a_path_that_is_no_file_answers_the_index_for_the_app_to_route() {
 }
 
 #[tokio::test]
-async fn the_api_wins_over_files_and_over_the_index() {
+async fn every_api_route_is_under_api_v1() {
     let _ = crate::db::Ad4mDb::init_global_instance(":memory:");
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
     let folder = build();
-    let app = router(Some(&folder.path().join("ui")));
+    let with = router(Some(&folder.path().join("ui")));
     let without = router(None);
 
-    // Every API route answers as it does with no web app, though the build has such files.
-    for path in ["/health", "/metrics", "/v1/models", "/api/v1/ws"] {
-        let answer = get(&app, path).await;
-        assert_eq!(answer, get(&without, path).await, "{path}");
-        assert!(!answer.2.contains("a file of the build"), "{path}");
-    }
-    assert!(get(&app, "/health").await.2.contains(r#""status":"ok""#));
+    for app in [&with, &without] {
+        let (status, _, body) = get(app, "/api/v1/health").await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::OK, r#"{"status":"ok"}"#)
+        );
 
-    // An unknown path of the API is not the app.
+        let (status, content_type, body) = get(app, "/api/v1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type, "application/json");
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            info,
+            serde_json::json!({
+                "name": "AD4M Executor",
+                "version": *crate::globals::AD4M_VERSION,
+                "ws": "/api/v1/ws"
+            })
+        );
+
+        // The operator reads the metrics; a token that opens no session does not.
+        let metrics = |token: &'static str| {
+            let request = Request::builder()
+                .uri("/api/v1/metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        let response = metrics("test123").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            crate::api::metrics::CONTENT_TYPE
+        );
+        let response = metrics("not-the-credential").await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // Without the internal token the executor refuses, and stays up.
+        let (status, _, _) = send(app, Method::POST, "/api/v1/internal/shutdown").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, content_type, _) = get(app, "/api/v1/openai/v1/models").await;
+        assert_ne!(status, StatusCode::NOT_FOUND);
+        assert_eq!(content_type, "application/json");
+    }
+
+    // A route wins over a file of the build with its name.
+    assert_eq!(
+        get(&with, "/api/v1/ws").await,
+        get(&without, "/api/v1/ws").await
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_path_under_api_is_never_the_app() {
+    let folder = build();
+    let app = router(Some(&folder.path().join("ui")));
+
+    // Not even a file of the build.
     for path in [
         "/api",
         "/api/v1/nothing",
         "/api/v1/openai/v1/nothing",
-        "/v1/nothing",
-        "/health/nothing",
-        "/internal/nothing",
+        "/api/health",
+        "/%61pi/v1/nothing",
     ] {
         let (status, _, body) = get(&app, path).await;
         assert_eq!(
@@ -138,6 +198,31 @@ async fn the_api_wins_over_files_and_over_the_index() {
             "{path}"
         );
     }
+}
+
+#[tokio::test]
+async fn every_path_outside_api_is_the_apps() {
+    let folder = build();
+    let app = router(Some(&folder.path().join("ui")));
+
+    for path in APP_PATHS {
+        let (status, _, body) = get(&app, path).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, INDEX), "{path}");
+        let (status, _, body) = send(&app, Method::POST, path).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::NOT_FOUND, ""),
+            "POST {path}"
+        );
+    }
+
+    // A file of the build with one of these names is served.
+    std::fs::write(folder.path().join("ui/health"), "the app's health").unwrap();
+    let (status, _, body) = get(&app, "/health").await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "the app's health")
+    );
 }
 
 #[tokio::test]
@@ -161,23 +246,17 @@ async fn nothing_outside_the_ui_dir_is_served() {
 }
 
 #[tokio::test]
-async fn without_a_ui_dir_the_root_is_the_info_endpoint() {
+async fn without_a_ui_dir_nothing_outside_api_answers() {
     let app = router(None);
 
-    let (status, content_type, body) = get(&app, "/").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(content_type, "application/json");
-    let info: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        info,
-        serde_json::json!({
-            "name": "AD4M Executor",
-            "version": *crate::globals::AD4M_VERSION,
-            "api": "/api/v1",
-            "transport": "websocket",
-            "ws": "/api/v1/ws"
-        })
-    );
-    let (status, _, _) = get(&app, "/join/space").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    for path in APP_PATHS.into_iter().chain(["/join/space"]) {
+        for method in [Method::GET, Method::POST] {
+            let (status, _, body) = send(&app, method.clone(), path).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::NOT_FOUND, ""),
+                "{method} {path}"
+            );
+        }
+    }
 }

@@ -19,13 +19,13 @@ Other routes in the same axum server:
 
 | Route | Purpose |
 |---|---|
-| `GET /` | open executor info: name, version, WebSocket path; with `ui_dir`, the web app's `index.html` |
-| other `GET` and `HEAD` paths | with `ui_dir`, the web app: its files, and `index.html` for the paths that it routes itself ([ui.rs](../../../rust-executor/src/api/ui.rs)) |
+| `GET /api/v1` | open executor info: name, version, WebSocket path |
+| `GET` and `HEAD` outside `/api/` | with `ui_dir`, the web app: its files, and `index.html` for the paths that it routes itself ([ui.rs](../../../rust-executor/src/api/ui.rs)); else 404 |
 | `POST /api/v1/ai/transcription/feed` | binary audio feed for a transcription stream |
-| `/v1/*`, `/api/v1/openai/v1/*` | OpenAI-compatible chat, embeddings, audio, realtime over `AIService` |
-| `GET /health` | open health check |
-| `GET /metrics` | resource counters, Prometheus text; the operator only ([metrics.rs](../../../rust-executor/src/api/metrics.rs)) |
-| `POST /internal/shutdown` | hosting service, `INTERNAL_API_TOKEN` |
+| `/api/v1/openai/v1/*` | OpenAI-compatible chat, embeddings, audio, realtime over `AIService` |
+| `GET /api/v1/health` | open health check |
+| `GET /api/v1/metrics` | resource counters, Prometheus text; the operator only ([metrics.rs](../../../rust-executor/src/api/metrics.rs)) |
+| `POST /api/v1/internal/shutdown` | hosting service, `INTERNAL_API_TOKEN` |
 
 Listeners: cleartext on `127.0.0.1:port` (or `0.0.0.0` with `localhost: false`). With TLS configured, HTTPS/WSS listens on `0.0.0.0:tls_port`, and the cleartext listener stays on `127.0.0.1`.
 

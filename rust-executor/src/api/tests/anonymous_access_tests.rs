@@ -150,7 +150,7 @@ async fn list_models_status_with_headers(
     headers: &[(&'static str, &str)],
 ) -> StatusCode {
     let _ = crate::db::Ad4mDb::init_global_instance(":memory:");
-    let mut request = Request::builder().uri("/v1/models");
+    let mut request = Request::builder().uri("/api/v1/openai/v1/models");
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -232,7 +232,9 @@ async fn a_forwarded_caller_on_a_loopback_http_route_is_anonymous() {
 /// Whether the HTTP extractor makes a request with no token on a listener with this reach
 /// the operator.
 async fn http_admin_flag(reach: ListenerReach, headers: &[(&'static str, &str)]) -> bool {
-    let mut request = Request::builder().uri("/v1/models").extension(reach);
+    let mut request = Request::builder()
+        .uri("/api/v1/openai/v1/models")
+        .extension(reach);
     for (name, value) in headers {
         request = request.header(*name, *value);
     }

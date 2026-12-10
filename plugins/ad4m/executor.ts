@@ -404,11 +404,9 @@ export async function isExecutorRunning(
       },
     ),
     probe(
-      // Root info endpoint — only HTTP route guaranteed to be reachable.
-      // All AD4M operations now go through the WebSocket at /api/v1/ws;
-      // the HTTP surface is intentionally minimal (`/`, `/health`, WS upgrades,
-      // and the audio transcription feed). See rust-executor/src/api/mod.rs.
-      `${httpUrl.replace(/\/+$/, "")}/`,
+      // Info endpoint. All AD4M operations go through the WebSocket at
+      // /api/v1/ws; see rust-executor/src/api/mod.rs for the HTTP routes.
+      `${httpUrl.replace(/\/+$/, "")}/api/v1`,
       { method: "GET" },
       // Positively identify the listener as AD4M Executor rather than
       // accepting any random HTTP 200 on port 12000.

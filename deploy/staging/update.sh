@@ -9,7 +9,7 @@
 #     | ok                        (fails --> last_failed_sha; the old build keeps running)
 #   stop -- snapshot data dir -- current -> releases/<sha>
 #     |                           (fails --> current back, old build started again)
-#   init -- start -- gate: /health and the agent unlocked, within 180 s
+#   init -- start -- gate: /api/v1/health and the agent unlocked, within 180 s
 #     | ok                        (fails --> stop, restore the snapshot,
 #   deployed_sha = <sha>                     current -> the old build, start;
 #                                 restore fails --> nothing runs, no current)
@@ -208,8 +208,8 @@ prune_snapshots() {
 # can no longer read, as the launcher does on every start.
 init_data() { "$STATE/current/ad4m-executor" init --data-path "$DATA"; }
 
-# /health only shows that the HTTP server is up; the agent has to unlock from
-# the passphrase file too. A node that never had an agent passes on /health
+# /api/v1/health only shows that the HTTP server is up; the agent has to unlock from
+# the passphrase file too. A node that never had an agent passes on /api/v1/health
 # alone; once an agent has been seen unlocked, a build that finds none fails.
 agent_state=
 # It probes at least once, so a slow machine cannot use up the time before
@@ -220,7 +220,7 @@ gate() {
   agent_state=
   deadline=$((SECONDS + GATE_SECONDS))
   while :; do
-    if curl -fsS --max-time 5 "$URL/health" >/dev/null 2>&1; then
+    if curl -fsS --max-time 5 "$URL/api/v1/health" >/dev/null 2>&1; then
       agent_state=$(AD4M_URL=$URL AD4M_ADMIN_CREDENTIAL_FILE=$CONFIG/secrets/admin-credential \
         timeout 30 node "$HERE/agent.mjs" status 2>/dev/null) || agent_state=
       [[ -n $agent_state && " $accept " == *" $agent_state "* ]] && return 0
