@@ -1590,98 +1590,258 @@ async fn the_fallback_sync_still_sends_a_minority_of_the_shared_set() {
     assert_eq!(fake.committed().len(), 30);
 }
 
-/// After a publish the creator sends every shared link the new room lacks:
-/// the links made before the neighbourhood existed were never sent.
-#[tokio::test(start_paused = true)]
-async fn the_push_after_publish_sends_the_whole_shared_set() {
-    let fake = Arc::new(FakeLanguage::default());
-    let perspective = neighbourhood_perspective(&fake).await;
-    store_many_shared(&perspective, "l", 100);
-    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
-
-    assert!(perspective.share_links_after_publish().await);
-
-    assert_eq!(fake.committed().len(), 100);
+/// A perspective as `publish` leaves it: state
+/// `NeighbourhoodCreationInitiated`, no link language yet (the perspective's
+/// own task attaches it), and `fake` as the language that will attach.
+async fn published_perspective(fake: &Arc<FakeLanguage>) -> PerspectiveInstance {
+    let perspective = neighbourhood_perspective(fake).await;
+    *perspective.link_language.write().await = None;
+    perspective
+        .persisted
+        .update(|h| {
+            h.state = PerspectiveState::NeighbourhoodCreationInitiated;
+            h.owners = Some(vec!["did:key:alice".to_string()]);
+        })
+        .await;
+    perspective
 }
 
-/// A shared set above `MAX_COMMIT_BYTES` goes after a publish in commits of at
-/// most the cap, and when that push fails it is queued in rows of at most the
-/// cap: no commit and no queued row holds the whole set.
+/// A language without `PerspectiveSync`: the sync loop writes `Synced` once
+/// and stops. The attach sets the language before it leaves
+/// `NeighbourhoodCreationInitiated`; a loop turn in between would have its
+/// one write held back and never write it again. The loop waits for the
+/// attach's wake instead.
 #[tokio::test(start_paused = true)]
-async fn a_large_shared_set_goes_and_queues_in_batches_of_the_cap() {
-    let prefix = format!("{}-", link_pad());
-
+async fn the_sync_loop_waits_for_the_attach_to_leave_the_creation_state() {
     let fake = Arc::new(FakeLanguage::default());
-    let perspective = neighbourhood_perspective(&fake).await;
-    store_many_shared(&perspective, &prefix, 3_000);
-    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
-    assert!(perspective.share_links_after_publish().await);
-    assert_eq!(fake.committed().len(), 3_000);
-    let bytes = fake.bytes.lock().unwrap().clone();
-    assert!(bytes.len() >= 3, "{bytes:?}");
-    assert!(bytes.iter().all(|b| *b <= MAX_COMMIT_BYTES), "{bytes:?}");
+    let perspective = published_perspective(&fake).await;
+    crate::perspectives::register_perspective(perspective.uuid.clone(), perspective.clone());
+    let remote = MissingRemote::holding(vec![]);
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+    let looping = perspective.clone();
+    let task = tokio::spawn(async move { looping.nh_sync_loop().await });
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        perspective.persisted.load().state,
+        PerspectiveState::NeighbourhoodCreationInitiated
+    );
 
-    let fake = Arc::new(FakeLanguage::default());
-    let perspective = neighbourhood_perspective(&fake).await;
-    store_many_shared(&perspective, &prefix, 3_000);
-    fake.fail_next.store(1, Ordering::SeqCst);
-    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
-    assert!(perspective.share_links_after_publish().await);
-    assert!(fake.committed().is_empty());
+    perspective
+        .write_perspective_state(PerspectiveState::LinkLanguageInstalledButNotSynced)
+        .await
+        .unwrap();
+    perspective.wakes.sync.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("the loop stops after its one write")
+        .unwrap();
+    assert_eq!(
+        perspective.persisted.load().state,
+        PerspectiveState::Synced,
+        "the loop's Synced lands once the attach left the creation state"
+    );
+    crate::perspectives::unregister_perspective(&perspective.uuid);
+}
+
+/// The targets of each queued row, one list per row, oldest first.
+fn queued_rows(perspective: &PerspectiveInstance) -> Vec<Vec<String>> {
     let (_, ids) =
         Ad4mDb::with_global_instance(|db| db.get_pending_diffs(&perspective.uuid, None)).unwrap();
-    assert!(ids.len() >= 3, "{ids:?}");
-    for id in &ids {
-        let row = Ad4mDb::with_global_instance(|db| {
-            db.get_pending_diffs_among(&perspective.uuid, &[*id])
+    ids.iter()
+        .map(|id| {
+            let row = Ad4mDb::with_global_instance(|db| {
+                db.get_pending_diffs_among(&perspective.uuid, &[*id])
+            })
+            .unwrap();
+            assert!(
+                serde_json::to_string(&row).unwrap().len() <= MAX_COMMIT_BYTES,
+                "a queued row is above the cap"
+            );
+            row.additions
+                .iter()
+                .map(|l| l.data.target.clone())
+                .collect()
         })
-        .unwrap();
-        assert!(serde_json::to_string(&row).unwrap().len() <= MAX_COMMIT_BYTES);
-    }
-    assert_eq!(queued_targets(&perspective).len(), 3_000);
+        .collect()
 }
 
-/// A push after publish whose second commit fails (a link server's rate
-/// limit) queues that batch and the ones after it, not the batch the room
-/// took: a large publish does not send its first commits twice.
+/// The links made before the neighbourhood existed were never sent, and the
+/// new room is empty: asking it which links it lacks is wasted work. When the
+/// link language attaches after a publish, `attach_link_language` queues every
+/// shared link once, in rows of at most `MAX_COMMIT_BYTES`, asks the language
+/// nothing and sends nothing itself. The pending-diffs loop sends them.
 #[tokio::test(start_paused = true)]
-async fn a_push_after_publish_that_fails_midway_queues_only_the_batches_not_sent() {
+async fn the_attach_after_a_publish_queues_the_shared_set_for_the_loop() {
+    let prefix = format!("{}-", link_pad());
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = published_perspective(&fake).await;
+    let mut shared: Vec<String> = store_many_shared(&perspective, &prefix, 3_000)
+        .into_iter()
+        .map(|l| l.data.target)
+        .collect();
+    shared.sort();
+    let remote = MissingRemote::holding(vec![]);
+
+    perspective
+        .attach_link_language(
+            &DecoratedNeighbourhoodExpression::default(),
+            missing_language(&fake, &remote),
+        )
+        .await;
+
+    assert!(
+        remote.ask_sizes().is_empty(),
+        "the language is asked nothing"
+    );
+    assert_eq!(fake.attempts(), 0, "the attach sends nothing itself");
+    let rows = queued_rows(&perspective);
+    assert!(rows.len() >= 3, "{} rows", rows.len());
+    let mut queued: Vec<String> = rows.into_iter().flatten().collect();
+    queued.sort();
+    assert_eq!(queued, shared, "each shared link is queued once");
+
+    let task = start_loop(&perspective);
+    run_until(Duration::from_secs(60), || pending(&perspective) == 0)
+        .await
+        .expect("the loop sends the queued links");
+    task.abort();
+    let mut committed = fake.committed();
+    committed.sort();
+    let expected: Vec<String> = shared.iter().map(|t| format!("+{t}")).collect();
+    assert_eq!(committed, expected, "each link is sent once");
+    assert!(fake
+        .bytes
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|b| *b <= MAX_COMMIT_BYTES));
+    assert!(
+        remote.ask_sizes().is_empty(),
+        "the loop asks nothing either"
+    );
+}
+
+/// The state decides whether the attach queues the shared links: a perspective
+/// in `NeighbourhoodCreationInitiated` (published here, links not queued yet)
+/// queues them; any other (it joined, or the links were queued before) queues
+/// none.
+#[tokio::test(start_paused = true)]
+async fn the_attach_queues_the_shared_set_only_in_the_creation_state() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = published_perspective(&fake).await;
+    store_many_shared(&perspective, "owed-", 5);
+    let remote = MissingRemote::holding(vec![]);
+    let nh = DecoratedNeighbourhoodExpression::default();
+    let set_state = |state: PerspectiveState| perspective.persisted.update(|h| h.state = state);
+
+    set_state(PerspectiveState::NeighbourhoodJoinInitiated).await;
+    perspective
+        .attach_link_language(&nh, missing_language(&fake, &remote))
+        .await;
+    assert!(
+        queued_rows(&perspective).is_empty(),
+        "a join queues nothing"
+    );
+
+    set_state(PerspectiveState::NeighbourhoodCreationInitiated).await;
+    perspective
+        .attach_link_language(&nh, missing_language(&fake, &remote))
+        .await;
+    let queued: usize = queued_rows(&perspective).iter().map(Vec::len).sum();
+    assert_eq!(queued, 5, "a publish queues the shared set");
+}
+
+/// While a queue write fails, the attach retries and the state stays
+/// `NeighbourhoodCreationInitiated`, also against a state another writer sets
+/// (the sync loop, or the link language's own `Synced`): after this state, a
+/// fallback pass refuses most of the shared set (`fallback_push_refused`) and
+/// a restart queues nothing, so links not queued here are never sent. The
+/// retry queues each shared link once, then the state moves on.
+#[tokio::test(start_paused = true)]
+async fn a_failed_queue_write_in_the_attach_is_retried_before_the_state_moves_on() {
+    let prefix = format!("{}-", link_pad());
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = published_perspective(&fake).await;
+    let mut shared: Vec<String> = store_many_shared(&perspective, &prefix, 3_000)
+        .into_iter()
+        .map(|l| l.data.target)
+        .collect();
+    shared.sort();
+    let remote = MissingRemote::holding(vec![]);
+    // The state change goes through the registered instance.
+    crate::perspectives::register_perspective(perspective.uuid.clone(), perspective.clone());
+    let sql = |sql: &str| Ad4mDb::with_global_instance(|db| db.execute_batch(sql)).unwrap();
+    // RAISE(FAIL) keeps the trigger's own insert, so the write fails once.
+    sql("CREATE TEMP TABLE failed_writes (n INTEGER); \
+         CREATE TEMP TRIGGER fail_second_queue_write BEFORE INSERT ON perspective_diff \
+         WHEN (SELECT count(*) FROM perspective_diff) = 1 \
+         AND NOT EXISTS (SELECT 1 FROM failed_writes) \
+         BEGIN INSERT INTO failed_writes VALUES (1); \
+         SELECT RAISE(FAIL, 'disk I/O error'); END;");
+
+    let nh = DecoratedNeighbourhoodExpression::default();
+    let attach = perspective.attach_link_language(&nh, missing_language(&fake, &remote));
+    // An attempt writes its rows with no await between them: one row queued
+    // is the state between the failed attempt and the retry.
+    let while_failed = async {
+        run_until(Duration::from_secs(60), || pending(&perspective) == 1)
+            .await
+            .expect("the second queue write fails");
+        // The pending-diffs loop and the fallback sync send only through the
+        // language: without it, no row leaves before the retry, which would
+        // queue that row's links again.
+        assert!(
+            !perspective.has_link_language().await,
+            "no sender has the language while the queueing retries"
+        );
+        for state in [
+            PerspectiveState::Synced,
+            PerspectiveState::LinkLanguageInstalledButNotSynced,
+        ] {
+            perspective.update_perspective_state(state).await.unwrap();
+            assert_eq!(
+                perspective.persisted.load().state,
+                PerspectiveState::NeighbourhoodCreationInitiated,
+                "the state waits for the shared links to be queued"
+            );
+        }
+    };
+    tokio::join!(attach, while_failed);
+    let state = perspective.persisted.load().state.clone();
+    assert_eq!(state, PerspectiveState::LinkLanguageInstalledButNotSynced);
+    // Once the links are queued, other writers move the state again.
+    perspective
+        .update_perspective_state(PerspectiveState::Synced)
+        .await
+        .unwrap();
+    assert_eq!(perspective.persisted.load().state, PerspectiveState::Synced);
+    crate::perspectives::unregister_perspective(&perspective.uuid);
+
+    let rows = queued_rows(&perspective);
+    assert!(rows.len() >= 3, "{} rows", rows.len());
+    let mut queued: Vec<String> = rows.into_iter().flatten().collect();
+    queued.sort();
+    assert_eq!(queued, shared, "each shared link is queued once");
+    assert!(
+        remote.ask_sizes().is_empty(),
+        "the language is asked nothing"
+    );
+    assert_eq!(fake.attempts(), 0, "the attach sends nothing itself");
+}
+
+/// A fallback pass that sends 3,000 large links (several batches), half the
+/// shared set, and whose first commit, while in flight, sees the user remove a
+/// link of a later batch: the store drops it and its removal is queued, as
+/// `remove_link` does. The later batch does not send it: the link server keeps
+/// no tombstone, so the addition after the removal would bring it back for
+/// every member.
+#[tokio::test(start_paused = true)]
+async fn a_link_removed_during_a_fallback_push_is_not_sent_by_a_later_batch() {
     let prefix = format!("{}-", link_pad());
     let fake = Arc::new(FakeLanguage::default());
     let perspective = neighbourhood_perspective(&fake).await;
-    store_many_shared(&perspective, &prefix, 3_000);
-    fake.fail_attempt.store(2, Ordering::SeqCst);
-    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
-
-    assert!(perspective.share_links_after_publish().await);
-    let committed: HashSet<String> = fake
-        .committed()
-        .iter()
-        .map(|c| c.trim_start_matches('+').to_string())
-        .collect();
-    let queued: HashSet<String> = queued_targets(&perspective).into_iter().collect();
-    assert!(
-        !committed.is_empty() && committed.len() < 3_000,
-        "{}",
-        committed.len()
-    );
-    assert!(
-        committed.is_disjoint(&queued),
-        "a committed link is queued again"
-    );
-    assert_eq!(committed.len() + queued.len(), 3_000);
-}
-
-/// A push after publish of 3,000 large links (several batches) whose first
-/// commit, while in flight, sees the user remove a link of a later batch: the
-/// store drops it and its removal is queued, as `remove_link` does. Returns
-/// the removed link.
-async fn push_after_publish_with_a_removal_during_the_first_batch(
-    fake: &Arc<FakeLanguage>,
-) -> (PerspectiveInstance, LinkExpression) {
-    let prefix = format!("{}-", link_pad());
-    let perspective = neighbourhood_perspective(fake).await;
-    let shared = store_many_shared(&perspective, &prefix, 3_000);
+    let held = store_many_shared(&perspective, "held-", 3_000);
+    let missing = store_many_shared(&perspective, &prefix, 3_000);
     let removed = Arc::new(std::sync::Mutex::new(None::<LinkExpression>));
     let store = perspective.sparql_store.clone();
     let uuid = perspective.uuid.clone();
@@ -1694,7 +1854,7 @@ async fn push_after_publish_with_a_removal_during_the_first_batch(
                 let mut removed = removed_in.lock().unwrap();
                 if removed.is_none() {
                     let in_first: HashSet<_> = diff.additions.iter().map(link_identity).collect();
-                    let later = shared
+                    let later = missing
                         .iter()
                         .find(|l| !in_first.contains(&link_identity(l)))
                         .expect("the push has more than one batch")
@@ -1711,23 +1871,16 @@ async fn push_after_publish_with_a_removal_during_the_first_batch(
                 fake_in.commit(diff)
             }),
         )
-        .with_test_render(Arc::new(|| Ok(Some(Perspective { links: vec![] })))),
+        .with_test_render(Arc::new(move || {
+            Ok(Some(Perspective {
+                links: held.clone(),
+            }))
+        })),
     );
 
-    assert!(perspective.share_links_after_publish().await);
+    assert!(perspective.ensure_public_links_are_shared().await);
+
     let removed = removed.lock().unwrap().clone().expect("a link was removed");
-    (perspective, removed)
-}
-
-/// A link removed while an earlier batch of the push after publish is in
-/// flight is not sent by a later batch: the link server keeps no tombstone,
-/// so the addition after the removal would bring it back for every member.
-#[tokio::test(start_paused = true)]
-async fn a_link_removed_during_the_push_after_publish_is_not_sent_by_a_later_batch() {
-    let fake = Arc::new(FakeLanguage::default());
-    let (_perspective, removed) =
-        push_after_publish_with_a_removal_during_the_first_batch(&fake).await;
-
     assert!(fake.attempts() >= 3, "{}", fake.attempts());
     assert!(
         !fake
@@ -1738,40 +1891,15 @@ async fn a_link_removed_during_the_push_after_publish_is_not_sent_by_a_later_bat
     assert_eq!(fake.committed().len(), 2_999);
 }
 
-/// When a later batch fails, the batches queued in its place do not hold a
-/// link removed while an earlier batch was in flight: the queue would send
-/// its addition after its removal and bring it back for every member.
-#[tokio::test(start_paused = true)]
-async fn a_link_removed_during_the_push_after_publish_is_not_queued_after_a_failure() {
-    let fake = Arc::new(FakeLanguage::default());
-    fake.fail_attempt.store(2, Ordering::SeqCst);
-    let (perspective, removed) =
-        push_after_publish_with_a_removal_during_the_first_batch(&fake).await;
-
-    let unsent =
-        Ad4mDb::with_global_instance(|db| db.get_unsent_additions(&perspective.uuid)).unwrap();
-    assert!(
-        !unsent.is_empty(),
-        "the batches after the failure are queued"
-    );
-    assert!(
-        !unsent
-            .iter()
-            .any(|l| link_identity(l) == link_identity(&removed)),
-        "the removed link is queued after its removal"
-    );
-    assert_eq!(fake.committed().len() + unsent.len(), 2_999);
-}
-
-/// A link removed while a failed push after publish queues the rest stays
+/// A link removed while the attach after a publish queues the shared set stays
 /// removed. A removal (`remove_link`) writes the store under `persist_lock`,
-/// then queues its removal; when that lands between the push's store check and
-/// its queue write, the removal is queued before the addition, the queue keeps
-/// the newest operation, and the link comes back for every member. The step
-/// between the check and the write removes the link at once when it can, else
-/// as soon as it can.
+/// then queues its removal; when that lands between the store check and the
+/// queue write of `queue_unsent_shared_links`, the removal is queued before
+/// the addition, the queue keeps the newest operation, and the link comes back
+/// for every member. The step between the check and the write removes the link
+/// at once when it can, else as soon as it can.
 #[tokio::test(start_paused = true)]
-async fn a_link_removed_while_a_failed_push_queues_the_rest_stays_removed() {
+async fn a_link_removed_while_the_publish_queues_the_shared_set_stays_removed() {
     fn remove(perspective: &PerspectiveInstance, link: &LinkExpression) {
         perspective.sparql_store.remove_link(link).unwrap();
         enqueue(
@@ -1781,10 +1909,8 @@ async fn a_link_removed_while_a_failed_push_queues_the_rest_stays_removed() {
     }
 
     let fake = Arc::new(FakeLanguage::default());
-    let perspective = neighbourhood_perspective(&fake).await;
+    let perspective = published_perspective(&fake).await;
     let shared = store_many_shared(&perspective, "shared-", 3);
-    fake.fail_next.store(1, Ordering::SeqCst);
-    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
     let removing = Arc::new(std::sync::Mutex::new(None));
     let (p, removed, removing_in) = (perspective.clone(), shared[1].clone(), removing.clone());
     crate::perspectives::fallback_sync::test_hooks::between_check_and_queue(move || {
@@ -1799,7 +1925,12 @@ async fn a_link_removed_while_a_failed_push_queues_the_rest_stays_removed() {
         }
     });
 
-    assert!(perspective.share_links_after_publish().await);
+    perspective
+        .attach_link_language(
+            &DecoratedNeighbourhoodExpression::default(),
+            rendering_language(&fake, vec![]),
+        )
+        .await;
     if let Some(removal) = removing.lock().unwrap().take() {
         removal.join().unwrap();
     }
@@ -1811,104 +1942,6 @@ async fn a_link_removed_while_a_failed_push_queues_the_rest_stays_removed() {
         vec![shared[0].data.target.clone(), shared[2].data.target.clone()],
         "the removed link is queued to be sent again"
     );
-}
-
-/// A push after publish whose second commit fails, and whose queue write of
-/// the rest fails after some of it is queued, loses no link: the push returns
-/// false, and `share_links_after_publish` queues every shared link no queued
-/// diff holds. The batch the room took is queued again; the link server takes
-/// each hash once. The first queue write fails on the last link (in the last
-/// batch) once; the fall-through's write of it goes through.
-#[tokio::test(start_paused = true)]
-async fn a_failed_queue_write_after_a_partial_push_loses_no_link() {
-    let prefix = format!("{}-", link_pad());
-    let fake = Arc::new(FakeLanguage::default());
-    let perspective = neighbourhood_perspective(&fake).await;
-    let shared = store_many_shared(&perspective, &prefix, 4_000);
-    fake.fail_attempt.store(2, Ordering::SeqCst);
-    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
-    let last = perspective
-        .sparql_store
-        .get_all_links(&EvalStop::none())
-        .unwrap()
-        .pop()
-        .map(|l| LinkExpression::from(l).data.target)
-        .unwrap();
-    // RAISE(FAIL) keeps the trigger's own insert: the trigger fails one write.
-    Ad4mDb::with_global_instance(|db| {
-        db.execute_batch(&format!(
-            "CREATE TEMP TABLE queue_failed (at INTEGER); \
-             CREATE TEMP TRIGGER fail_queue BEFORE INSERT ON perspective_diff \
-             WHEN instr(NEW.additions, '\"{last}\"') > 0 AND NOT EXISTS (SELECT 1 FROM queue_failed) \
-             BEGIN INSERT INTO queue_failed VALUES (1); SELECT RAISE(FAIL, 'disk full'); END;"
-        ))
-    })
-    .unwrap();
-
-    let shared_after_publish = perspective.share_links_after_publish().await;
-    Ad4mDb::with_global_instance(|db| {
-        db.execute_batch("DROP TRIGGER fail_queue; DROP TABLE queue_failed")
-    })
-    .unwrap();
-    assert!(shared_after_publish);
-    let committed: HashSet<String> = fake
-        .committed()
-        .iter()
-        .map(|c| c.trim_start_matches('+').to_string())
-        .collect();
-    let queued: HashSet<String> = queued_targets(&perspective).into_iter().collect();
-    assert!(!committed.is_empty(), "the first batch is sent");
-    assert!(
-        !committed.is_disjoint(&queued),
-        "the queue write of the rest failed, and the fall-through queued every unsent link, the sent batch too"
-    );
-    let lost: Vec<_> = shared
-        .iter()
-        .map(|l| &l.data.target)
-        .filter(|t| !committed.contains(*t) && !queued.contains(*t))
-        .collect();
-    assert!(
-        lost.is_empty(),
-        "{} links are neither sent nor queued",
-        lost.len()
-    );
-}
-
-/// The push after publish can fail: the language refuses the commit, or does
-/// not know the room yet (`render()` null while its first render is stored).
-/// The background fallback refuses a push of the whole set, so the creator's
-/// links go to the pending-diffs queue, which retries them (across restarts)
-/// until the language takes them.
-#[tokio::test(start_paused = true)]
-async fn a_failed_push_after_publish_leaves_the_shared_set_to_the_queue() {
-    for render_known in [true, false] {
-        let fake = Arc::new(FakeLanguage::default());
-        let perspective = neighbourhood_perspective(&fake).await;
-        store_many_shared(&perspective, "l", 100);
-        let language = if render_known {
-            fake.fail_next.store(1, Ordering::SeqCst);
-            rendering_language(&fake, vec![])
-        } else {
-            let f = fake.clone();
-            Language::with_test_commit(
-                "fake-link-language".to_string(),
-                Arc::new(move |diff| f.commit(diff)),
-            )
-            .with_test_render(Arc::new(|| Ok(None)))
-        };
-        *perspective.link_language.write().await = Some(language);
-
-        perspective.share_links_after_publish().await;
-        assert!(fake.committed().is_empty(), "render known: {render_known}");
-        assert_eq!(pending(&perspective), 1, "render known: {render_known}");
-
-        let task = start_loop(&perspective);
-        run_until(Duration::from_secs(60), || pending(&perspective) == 0)
-            .await
-            .expect("the queue sends the creator's links");
-        task.abort();
-        assert_eq!(fake.committed().len(), 100, "render known: {render_known}");
-    }
 }
 
 /// Staging.8 on a neighbourhood published before it: the link language is
@@ -2003,23 +2036,25 @@ async fn the_fallback_loop_waits_until_the_queue_is_empty() {
     assert_eq!(fake.committed(), vec!["+queued", "+missing"]);
 }
 
-/// A failed push after publish queues the shared links no queued or parked
-/// diff holds: a link already waiting in the queue is not queued twice, so
-/// the queue sends it once.
+/// The attach after a publish queues the shared links no queued or parked
+/// diff holds: a link already waiting in the queue (a commit made before the
+/// link language attached) is not queued twice, so the queue sends it once.
 #[tokio::test(start_paused = true)]
-async fn a_failed_push_after_publish_does_not_queue_a_queued_link_again() {
+async fn the_attach_after_a_publish_does_not_queue_a_queued_link_again() {
     let fake = Arc::new(FakeLanguage::default());
-    let perspective = neighbourhood_perspective(&fake).await;
+    let perspective = published_perspective(&fake).await;
     store_many_shared(&perspective, "l", 30);
     store_shared(&perspective, "queued");
     enqueue(&perspective, &add("queued"));
-    fake.fail_next.store(1, Ordering::SeqCst);
-    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
 
-    assert!(perspective.share_links_after_publish().await);
+    perspective
+        .attach_link_language(
+            &DecoratedNeighbourhoodExpression::default(),
+            rendering_language(&fake, vec![]),
+        )
+        .await;
 
-    let mut queued = queued_targets(&perspective);
-    queued.sort();
+    let queued: Vec<String> = queued_rows(&perspective).into_iter().flatten().collect();
     assert_eq!(queued.len(), 31, "{queued:?}");
     assert_eq!(queued.iter().filter(|t| *t == "queued").count(), 1);
 }
@@ -2381,20 +2416,4 @@ async fn the_store_copy_of_a_link_matches_the_remote_s_exact_strings() {
 
     assert_eq!(asked.lock().unwrap().len(), 3, "every copy is asked about");
     assert_eq!(fake.attempts(), 0, "{:?}", fake.committed());
-}
-
-/// The creator's push after publish takes the missing path too and sends the
-/// whole set: the refusal is for the background fallback only.
-#[tokio::test(start_paused = true)]
-async fn the_push_after_publish_asks_what_is_missing() {
-    let fake = Arc::new(FakeLanguage::default());
-    let perspective = neighbourhood_perspective(&fake).await;
-    store_many_shared(&perspective, "l", 600);
-    let remote = MissingRemote::holding(vec![]);
-    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
-
-    assert!(perspective.share_links_after_publish().await);
-
-    assert_eq!(remote.ask_sizes(), vec![500, 100, 500, 100]);
-    assert_eq!(fake.committed().len(), 600);
 }

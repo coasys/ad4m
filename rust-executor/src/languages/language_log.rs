@@ -11,12 +11,10 @@
 //! to no ring.
 
 use log::Level;
-use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use ts_rs::TS;
 
 /// The most lines a ring holds.
 pub(crate) const MAX_LINES: usize = 2_000;
@@ -36,17 +34,7 @@ static LAST_SEQ: LazyLock<AtomicU64> = LazyLock::new(|| {
     AtomicU64::new(micros)
 });
 
-/// The level of a line. Ordered from the most to the least severe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(export)]
-pub enum LanguageLogLevel {
-    Error,
-    Warn,
-    Info,
-    Debug,
-    Trace,
-}
+pub use super::report::{LanguageLog, LanguageLogLevel, LanguageLogLine};
 
 impl From<Level> for LanguageLogLevel {
     fn from(level: Level) -> Self {
@@ -58,33 +46,6 @@ impl From<Level> for LanguageLogLevel {
             Level::Trace => Self::Trace,
         }
     }
-}
-
-/// One line. `seq` rises with every line and is unique in the executor process: the lines of
-/// a restarted runtime come after the lines of the runtime before it. `at` is Unix
-/// milliseconds.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct LanguageLogLine {
-    #[ts(type = "number")]
-    pub seq: u64,
-    #[ts(type = "number")]
-    pub at: u64,
-    pub level: LanguageLogLevel,
-    pub text: String,
-}
-
-/// A page of the ring.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct LanguageLog {
-    /// The lines after `after`, oldest first, at `minLevel` or more severe.
-    pub lines: Vec<LanguageLogLine>,
-    /// The `after` of the next read: the newest `seq` the ring holds.
-    #[ts(type = "number")]
-    pub next: u64,
-    /// Lines after `after` left the ring before this read, or the runtime restarted since.
-    pub dropped: bool,
 }
 
 #[derive(Debug)]

@@ -1696,7 +1696,7 @@ describe('Multi-user and Hosting', () => {
     });
 });
 
-// ===================== UNYT / mHOT TESTS =====================
+// ===================== UNYT / HOLOFUEL (HF) TESTS =====================
 describe('Unyt Integration', () => {
     test('unytAgentKey() returns agent key', async () => {
         const key = await ad4m.runtime.unytAgentKey();

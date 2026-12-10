@@ -98,17 +98,7 @@ pub(crate) fn parse_sync_report(text: &str) -> Option<SyncReport> {
     fits.then_some(report)
 }
 
-/// A language's report on its sync: named strings, numbers and booleans.
-pub type SyncReport = std::collections::BTreeMap<String, SyncReportValue>;
-
-/// One value of a [`SyncReport`].
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(untagged)]
-pub enum SyncReportValue {
-    Bool(bool),
-    Number(f64),
-    Text(String),
-}
+pub use super::report::{SyncReport, SyncReportValue};
 
 fn parse_revision(js_result: String) -> Result<Option<String>, AnyError> {
     if let Ok(maybe_revision) = serde_json::from_str::<Option<ByteArray>>(&js_result) {
@@ -264,7 +254,7 @@ impl Language {
         let controller = LanguageController::global_instance();
         let script = r#"JSON.stringify((await language.perspectiveSyncCurrentRevision()) ?? null)"#;
 
-        // Ordered, as `render`: the fallback sync (`share_links_missing_remotely`)
+        // Ordered, as `render`: the fallback sync (`ensure_public_links_are_shared`)
         // reads both as a fence. Run beside an in-flight commit, they would miss
         // its links, and the pass would commit them again.
         let result = controller

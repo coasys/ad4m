@@ -3,15 +3,16 @@
 //! their last outcome here, in memory: the records start empty at every executor start.
 
 use super::PerspectiveInstance;
-use crate::languages::language::{Language, SyncReport};
-use crate::languages::language_log::{LanguageLog, LanguageLogLevel};
-use crate::languages::language_runtime::LanguageHeap;
+use crate::languages::language::Language;
+use crate::languages::report::{LanguageHeap, LanguageLog, LanguageLogLevel, SyncReport};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::languages::LanguageController;
 use crate::metrics::now_unix_ms;
 use crate::perspectives::sparql_store::EvalStop;
 use crate::types::{PerspectiveDiff, PerspectiveState};
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -19,11 +20,13 @@ use ts_rs::TS;
 
 /// How long the status waits for the language's heap figures and for its report. A
 /// language busy in a long call answers late, and the status leaves those fields out.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const LANGUAGE_ANSWER_DEADLINE: Duration = Duration::from_secs(1);
 
 /// How long the status reuses the measured size of the link language's storage directory.
 /// The walk costs a `stat` per file, the size changes slowly, and a UI polls the status every
 /// few seconds.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const STORAGE_SIZE_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// The state of one perspective. Times are Unix milliseconds; counters run from the
@@ -160,6 +163,7 @@ pub struct LanguageStatus {
 }
 
 /// A measured size of a language's storage directory (`PerspectiveInstance::language_storage`).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) struct StorageSize {
     address: String,
@@ -275,8 +279,19 @@ impl PerspectiveInstance {
         })
     }
 
+    /// The web executor runs no language and keeps no storage directory: the link
+    /// language is never loaded.
+    #[cfg(target_arch = "wasm32")]
+    async fn language_status(&self, _stop: &EvalStop, address: &str) -> LanguageStatus {
+        LanguageStatus {
+            address: address.to_string(),
+            ..Default::default()
+        }
+    }
+
     /// The link language at `address`: its runtime figures when it is loaded, and the size
     /// of its storage directory, unless `stop` fires first.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn language_status(&self, stop: &EvalStop, address: &str) -> LanguageStatus {
         let storage_bytes = self
             .language_storage_bytes(
@@ -327,6 +342,7 @@ impl PerspectiveInstance {
     /// most once per [`STORAGE_SIZE_MAX_AGE`], one walk at a time; 0 when the walk fails.
     /// `None` when `stop` fires first: a walk already started finishes and keeps its size
     /// for the next read.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn language_storage_bytes(
         &self,
         stop: &EvalStop,
@@ -365,17 +381,20 @@ impl PerspectiveInstance {
         min_level: Option<LanguageLogLevel>,
     ) -> Option<LanguageLog> {
         let address = self.persisted.snapshot().neighbourhood?.data.link_language;
-        let log = match LanguageController::global_instance()
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(runtime) = LanguageController::global_instance()
             .loaded_runtime(&address)
             .await
         {
-            Some(runtime) => runtime.log.read(after, min_level),
-            None => LanguageLog {
-                next: after.unwrap_or(0),
-                ..Default::default()
-            },
-        };
-        Some(log)
+            return Some(runtime.log.read(after, min_level));
+        }
+        // No runtime to read (always so in the web executor): an empty page.
+        #[cfg(target_arch = "wasm32")]
+        let _ = (address, min_level);
+        Some(LanguageLog {
+            next: after.unwrap_or(0),
+            ..Default::default()
+        })
     }
 }
 

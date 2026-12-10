@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 640 480">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="0.35">
+      <stop offset="0" stop-color="#1B1D3A"/>
+      <stop offset="0.55" stop-color="#2A1F55"/>
+      <stop offset="1" stop-color="#4A2A7A"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.12" cy="1" r="0.55">
+      <stop offset="0" stop-color="#2F6F5F" stop-opacity="0.6"/>
+      <stop offset="1" stop-color="#2F6F5F" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="0" y="0" width="640" height="480" rx="16" fill="url(#bg)"/>
+  <rect x="0" y="0" width="640" height="480" rx="16" fill="url(#glow)"/>
+
+  <g fill="none" stroke="#A78BFA" stroke-width="1.5">
+    <line x1="104" y1="64" x2="104" y2="456"/>
+    <line x1="320" y1="64" x2="320" y2="456"/>
+    <line x1="536" y1="64" x2="536" y2="456"/>
+
+    <line x1="104" y1="116" x2="314" y2="116"/>
+    <line x1="104" y1="180" x2="530" y2="180" stroke-dasharray="4 3"/>
+    <line x1="536" y1="244" x2="326" y2="244"/>
+    <line x1="104" y1="308" x2="530" y2="308" stroke-dasharray="4 3"/>
+    <line x1="104" y1="372" x2="314" y2="372"/>
+    <line x1="104" y1="436" x2="530" y2="436"/>
+  </g>
+  <g fill="#A78BFA">
+    <polygon points="320,116 311,112 311,120"/>
+    <polygon points="536,180 527,176 527,184"/>
+    <polygon points="320,244 329,240 329,248"/>
+    <polygon points="104,308 113,304 113,312"/>
+    <polygon points="536,308 527,304 527,312"/>
+    <polygon points="320,372 311,368 311,376"/>
+    <polygon points="536,436 527,432 527,440"/>
+    <circle cx="320" cy="436" r="3"/>
+  </g>
+
+  <g fill="#0B0B14" stroke="#A78BFA" stroke-width="1" stroke-dasharray="4 3">
+    <rect x="24" y="24" width="160" height="40"/>
+    <rect x="240" y="24" width="160" height="40"/>
+    <rect x="456" y="24" width="160" height="40"/>
+  </g>
+  <g font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#FFFFFF" text-anchor="middle">
+    <text x="104" y="49">Holder</text>
+    <text x="320" y="49">Identity store</text>
+    <text x="536" y="49">New device</text>
+  </g>
+
+  <g font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#FFFFFF" text-anchor="middle">
+    <text x="212" y="106">1. Open an offer</text>
+    <text x="428" y="170">2. Link, or scan a code</text>
+    <text x="428" y="234">3. Claim the offer</text>
+    <text x="212" y="298">4. Compare the <tspan font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="15">match code</tspan></text>
+    <text x="212" y="362">5. Confirm: add the key</text>
+    <text x="212" y="426">6. Master key, if chosen</text>
+    <text x="428" y="426">sealed, via its inbox</text>
+  </g>
+</svg>

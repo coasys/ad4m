@@ -22,8 +22,8 @@
 //! - "local" (default): [`LocalDb`]
 //! - "shared": [`SharedDb`]
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use serde_json::Value;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -35,6 +35,7 @@ use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
     Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, JoinAccept, JoinAdded,
     JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, PaymentRequest, PendingDiffCounts,
+    UnytSettlement,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -81,8 +82,6 @@ macro_rules! ad4m_db_methods {
             // Credits, free access and hot wallets of users and agents
             fn get_user_credits(&self, email: &str) -> Ad4mDbResult<f64>;
             fn set_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()>;
-            fn add_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()>;
-            fn add_agent_credits(&self, agent_did: &str, amount: f64) -> Ad4mDbResult<String>;
             fn deduct_agent_credits_if_available(
                 &self,
                 agent_did: &str,
@@ -126,7 +125,6 @@ macro_rules! ad4m_db_methods {
             fn set_host_rates(&self, rates: &[(String, f64)]) -> Ad4mDbResult<()>;
             fn get_host_rates(&self) -> Ad4mDbResult<Vec<(String, f64)>>;
             fn get_host_rate(&self, description: &str) -> Ad4mDbResult<Option<f64>>;
-            fn complete_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()>;
             fn reject_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()>;
             fn get_payment_request_by_hash(
                 &self,
@@ -146,6 +144,33 @@ macro_rules! ad4m_db_methods {
                 proposal_hash: &str
             ) -> Ad4mDbResult<Option<(String, String, String)>>;
             fn get_pending_sends(&self) -> Ad4mDbResult<Vec<(String, String, String)>>;
+
+            // Unyt settlements (db/unyt_settlements.rs): the durable queue and dedup
+            // guard for HoloFuel (HF) Accept/Receipt payments.
+            fn record_unyt_settlement(
+                &self,
+                id: &str,
+                network_id: &str,
+                tx_json: &str
+            ) -> Ad4mDbResult<bool>;
+            fn get_unyt_settlement(&self, id: &str) -> Ad4mDbResult<Option<UnytSettlement>>;
+            fn due_unyt_settlements(&self, network_id: &str, limit: i64) -> Ad4mDbResult<Vec<UnytSettlement>>;
+            fn settle_incoming_payment(
+                &self,
+                id: &str,
+                email: &str,
+                amount: f64,
+                request_hash: Option<&str>
+            ) -> Ad4mDbResult<bool>;
+            fn settle_incoming_payment_for_did(
+                &self,
+                id: &str,
+                did: &str,
+                amount: f64,
+                request_hash: Option<&str>
+            ) -> Ad4mDbResult<Option<String>>;
+            fn ignore_unyt_settlement(&self, id: &str) -> Ad4mDbResult<()>;
+            fn note_unyt_settlement_attempt(&self, id: &str) -> Ad4mDbResult<()>;
 
             // Email verification and rate limits
             fn create_verification_code(
@@ -412,6 +437,7 @@ macro_rules! ad4m_db_methods {
             fn join(&self, offer_id: &str) -> Ad4mDbResult<Option<JoinRow>>;
             fn set_join_accept(&self, offer_id: &str, accept: JoinAccept) -> Ad4mDbResult<bool>;
             fn cancel_join(&self, offer_id: &str, agent_did: &str) -> Ad4mDbResult<JoinCancel>;
+            fn accepted_joins(&self) -> Ad4mDbResult<Vec<(String, String)>>;
             // The pending unlinks of local agents' device keys (`identity.unlinkSelf`)
             fn set_unlink_intent(&self, agent_did: &str, scid: &str, set_at: u64) -> Ad4mDbResult<()>;
             fn unlink_intent(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;
@@ -768,6 +794,7 @@ impl DbBackend for LocalDb {
 /// method runs on the executor's SQLite database through `local`: the Worker holds only the
 /// records that executors share (users and perspective metadata, written and read through
 /// the key-value methods).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct SharedDb {
     base_url: String,
     token: String,
@@ -776,6 +803,7 @@ pub struct SharedDb {
     local: LocalDb,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const SHARED_DB_CACHE_TTL_SECS: u64 = 30;
 
 /// Cached single-row read from the platform DB.
@@ -793,11 +821,13 @@ const SHARED_DB_CACHE_TTL_SECS: u64 = 30;
 /// or add a shared invalidation channel (Worker-side write notifications).
 /// Do not simply raise the TTL; stale-read bugs of the form "data doesn't
 /// update until the user reconnects" are the failure mode.
+#[cfg(not(target_arch = "wasm32"))]
 struct CachedRow {
     data: Value,
-    fetched_at: std::time::Instant,
+    fetched_at: crate::rt::time::Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SharedDb {
     pub fn new(base_url: String, token: String) -> Self {
         SharedDb {
@@ -821,6 +851,7 @@ impl SharedDb {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DbBackend for SharedDb {
     ad4m_db_methods!(run_on_local_db);
 
@@ -902,7 +933,7 @@ impl DbBackend for SharedDb {
                 key,
                 CachedRow {
                     data: data.clone(),
-                    fetched_at: std::time::Instant::now(),
+                    fetched_at: crate::rt::time::Instant::now(),
                 },
             );
         }

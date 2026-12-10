@@ -1,0 +1,28 @@
+# The identity steps that do not depend on where they run: make an identity from new words,
+# restore one from its 12 words, and replace its master key with them. The desktop's custody
+# service (`ad4m-custody`, over the executor's RPC) and the phone (`ad4m-phone-custody`, over
+# the identity store's HTTPS through `ViaStore`) both run these, so the two say the same things
+# and take the same decisions.
+#
+# Generic over `ExecutorRpc`: transport-neutral, not backend-neutral (it is written against ad4m's
+# identity client). Nothing here names an executor process, a transport or Android. The boundary
+# test (`tests/boundary.rs`) keeps it so.
+#
+[package]
+name = "ad4m-identity-steps"
+version = "0.1.0"
+edition = "2021"
+description = "Make, restore and rotate-with-words: the identity steps the desktop and the phone share"
+publish = false
+
+[dependencies]
+ad4m-identity-client = { path = "../ad4m-identity-client" }
+ad4m-identity-core = { path = "../ad4m-identity-core", features = ["build", "words"] }
+serde = { version = "1", features = ["derive"] }
+zeroize = "1.8"
+# Its async lock, which waits under any executor (the desktop's tokio, the phone's `block_on`).
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+log = "0.4"
+
+[dev-dependencies]
+serde_json = "1"

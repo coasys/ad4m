@@ -6,8 +6,8 @@
 mod common;
 
 use ad4m_identity_core::{
-    error_code, event_hash, fold, fold_json, import, ChainError, DeviceKey, Event, FoldError,
-    FormatError, ImportOutcome, KelPolicy, KeyLife, EVENT_MAX_BYTES,
+    error_code, fold, fold_json, import, ChainError, DeviceKey, Event, FoldError, FormatError,
+    ImportOutcome, KelPolicy, KeyLife, EVENT_MAX_BYTES,
 };
 use common::*;
 use serde_json::json;
@@ -135,24 +135,10 @@ fn event_size_limit_is_inclusive() {
 }
 
 #[test]
-fn can_without_bot_mark() {
+fn a_bot_key_carries_no_scope() {
     assert_eq!(
-        policy_of(refuse("can without bot mark")),
-        FoldError::CanWithoutBotMark
-    );
-}
-
-#[test]
-fn expires_without_bot_mark() {
-    // A device key whose validity ends at a time is not part of the format: only a bot
-    // scope expires.
-    assert_eq!(
-        policy_of(refuse("expires without bot mark")),
-        FoldError::ExpiresWithoutBotMark
-    );
-    assert_eq!(
-        policy_of(refuse("expires without bot mark in incept")),
-        FoldError::ExpiresWithoutBotMark
+        format_of(refuse("a bot key carries no scope")),
+        FormatError::UnknownField("expires".into())
     );
 }
 
@@ -259,22 +245,6 @@ fn add_with_two_keys() {
 }
 
 #[test]
-fn bot_with_no_action() {
-    assert_eq!(
-        policy_of(refuse("bot with no action")),
-        FoldError::EmptyScope
-    );
-}
-
-#[test]
-fn bot_with_an_unknown_action() {
-    assert_eq!(
-        format_of(refuse("bot with an unknown action")),
-        FormatError::UnknownAction("admin".into())
-    );
-}
-
-#[test]
 fn unsupported_key_types() {
     assert_eq!(
         policy_of(refuse("X25519 key as a signing key")),
@@ -377,34 +347,26 @@ fn unlink_twice() {
 }
 
 #[test]
+fn rotate_unlinking_a_key_already_unlinked() {
+    assert_eq!(
+        policy_of(refuse("rotate unlinking a key already unlinked")),
+        FoldError::UnlinkedKey("d1".into())
+    );
+}
+
+#[test]
+fn rotate_unlinking_a_revoked_key() {
+    assert_eq!(
+        policy_of(refuse("rotate unlinking a revoked key")),
+        FoldError::RevokedKey("d1".into())
+    );
+}
+
+#[test]
 fn unlink_signed_by_another_device() {
     assert_eq!(
         policy_of(refuse("unlink signed by another device")),
         FoldError::MissingProof("m0".into())
-    );
-}
-
-#[test]
-fn scope_on_a_key_without_the_bot_mark() {
-    assert_eq!(
-        policy_of(refuse("scope on a key without the bot mark")),
-        FoldError::NotABot("d1".into())
-    );
-}
-
-#[test]
-fn scope_with_no_action() {
-    assert_eq!(
-        policy_of(refuse("scope with no action")),
-        FoldError::EmptyScope
-    );
-}
-
-#[test]
-fn scope_with_an_unknown_action() {
-    assert_eq!(
-        format_of(refuse("scope with an unknown action")),
-        FormatError::UnknownAction("admin".into())
     );
 }
 
@@ -513,25 +475,6 @@ fn empty_log() {
 }
 
 #[test]
-fn typed_big_integer_has_no_canonical_form() {
-    // A typed event cannot carry a float, but it can carry a u64 above 2^53 − 1: the module
-    // refuses it before the policy runs.
-    let mut event = incept_event(vec![device(1, KeyLife::Standing)]);
-    if let ad4m_identity_core::Op::Incept { add, .. } = &mut event.op {
-        add[0].life = bot(&["read"], u64::MAX);
-    }
-    assert!(event_hash(&event).is_err());
-    assert!(ad4m_identity_core::derive_scid(&event).is_err());
-    assert!(matches!(fold(&[event]), Err(ChainError::Malformed(_))));
-    assert!(ad4m_identity_core::build::incept_unsigned(
-        &mk(&master(0)),
-        next(1),
-        vec![device(1, bot(&["read"], 1 << 53))]
-    )
-    .is_err());
-}
-
-#[test]
 fn serde_parsing_is_strict() {
     let log = Log::new();
     let mut value = json(&log.events[0]);
@@ -540,12 +483,12 @@ fn serde_parsing_is_strict() {
     let text = serde_json::to_string(&log.events[0]).unwrap();
     let back: Event = serde_json::from_str(&text).unwrap();
     assert_eq!(back, log.events[0]);
-    // A rotate leaves out an empty revoke, and refuses an explicit one.
+    // A rotate leaves out an empty unlink, and refuses an explicit one.
     let mut log = Log::new();
     log.rotate(&[], false);
     let mut rotate = json(&log.events[1]);
-    assert!(rotate.get("revoke").is_none());
-    rotate["revoke"] = json!([]);
+    assert!(rotate.get("unlink").is_none());
+    rotate["unlink"] = json!([]);
     assert!(matches!(
         Event::from_json(&rotate),
         Err(FoldError::Format(FormatError::NotCanonical(_)))
@@ -560,9 +503,8 @@ fn device_key_round_trips_its_two_flat_forms() {
             json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1")}),
         ),
         (
-            bot(&["read", "join"], 1_700_000_000),
-            json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"), "kind": "bot",
-                   "can": ["read", "join"], "expires": 1_700_000_000u64}),
+            KeyLife::Bot,
+            json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"), "kind": "bot"}),
         ),
     ];
     for (life, wire) in forms {
@@ -570,15 +512,11 @@ fn device_key_round_trips_its_two_flat_forms() {
         assert_eq!(serde_json::to_value(&key).unwrap(), wire);
         assert_eq!(serde_json::from_value::<DeviceKey>(wire).unwrap(), key);
     }
-    let can_no_kind = json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"),
-                             "can": ["read"], "expires": 5});
-    assert!(serde_json::from_value::<DeviceKey>(can_no_kind).is_err());
-    let expires_no_kind = json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"),
-                                 "expires": 1_800_000_000u64});
-    assert!(serde_json::from_value::<DeviceKey>(expires_no_kind).is_err());
-    let bot_no_expiry = json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"),
-                               "kind": "bot", "can": ["read"]});
-    assert!(serde_json::from_value::<DeviceKey>(bot_no_expiry).is_err());
+    for field in ["can", "expires"] {
+        let mut scoped = json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"), "kind": "bot"});
+        scoped[field] = json!(5);
+        assert!(serde_json::from_value::<DeviceKey>(scoped).is_err());
+    }
 }
 
 #[test]

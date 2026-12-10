@@ -2,7 +2,7 @@
 import type { LanguageLogLine } from "./LanguageLogLine";
 
 /**
- * A page of the ring.
+ * A page of a runtime's log.
  */
 export type LanguageLog = { 
 /**

@@ -3,6 +3,7 @@ use crate::js_core::agent_extension::{forget_call_agent, register_call_agent};
 use crate::js_core::JsCore;
 use crate::languages::capability::{detection_script, parse_capability_list, Capability};
 use crate::languages::language_log::push_on_thread;
+pub use crate::languages::report::LanguageHeap;
 use crate::languages::LanguageContext;
 use futures::future::LocalBoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -106,20 +107,6 @@ pub(crate) enum LanguageOperation {
     /// The isolate's heap (`LanguageHeap` as JSON). Runs no JS: the loop answers it as it
     /// arrives, beside every call, so a language busy with a call still answers.
     HeapStats,
-}
-
-/// A language isolate's V8 heap, in bytes (`v8::HeapStatistics`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct LanguageHeap {
-    #[ts(type = "number")]
-    pub used_bytes: u64,
-    #[ts(type = "number")]
-    pub total_bytes: u64,
-    /// The heap size V8 stops at (out of memory).
-    #[ts(type = "number")]
-    pub limit_bytes: u64,
 }
 
 impl LanguageHeap {

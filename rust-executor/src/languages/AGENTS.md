@@ -12,6 +12,7 @@ Language in its own Deno isolate on its own OS thread. Split plan: spec item 9.
 | `language_runtime.rs` | One runtime = thread + `JsCore::new_for_language` + request channel; the request loop (ordered calls and reads, all on one task); each call's `AgentContext` registered for its script's agent token |
 | `language_runtime_handle.rs` | Cloneable handle: send JS source string, await result; `heap()`; `log`, the runtime's log ring. `spawn_host_task`: the executor work a language's diff or sync-state emit starts runs on the executor's runtime, one at a time in emit order (an ingest that waits on a key-log fetch must not be overtaken: a removal must follow its add); the queue has no bound and outlives the language's thread until it is empty, so a reload or removal drops no queued diff; a reloaded language's new queue starts after the old one is empty (`HOST_QUEUES`) |
 | `language_log.rs` | `LanguageLogRing`: one per runtime, at most 2,000 lines or 512 KB, in memory only. A line's `seq` comes from one process-wide counter, and a new ring takes one `seq` of its own as its base, so a restarted runtime's lines follow the earlier ring's and a reader's `after` from the earlier ring reads `dropped: true`. Fed by the script's `console.*` (`push_on_thread`, through the thread-local `set_thread_ring` sets at thread start) and by the runtime's own lines about the language (failed operation, long queue wait, deadline, busy or closed channel, event-loop error, failed bootstrap, heap-limit stop). Read by `perspective.languageLog` |
+| `report.rs` | The plain data a runtime reports to `perspective.status` and `perspective.languageLog` (`LanguageHeap`, `SyncReport`, `LanguageLog`); the web executor builds this file too |
 | `call_deadline_tests.rs` | Calls into one runtime through a real handle: the call deadline, send order, the agent a call signs as; `#[ignore]` benchmarks |
 | `runtime_status_tests.rs` | A live runtime's heap figures, the report size check in the language, and console lines of two runtimes each in their own ring |
 | `language.rs` | `Language` struct: executor-side view (name, address, adapters present) |
@@ -41,7 +42,7 @@ reads (`identityLog`, `keyOwner`, `listOffers`, `offerState`, the
 tolerates (MeshManager numbers offers and drops overtaken ones). Ordered stays:
 `commit` and `sync` (diff order, the sync cursor), `current_revision` and
 `render` (the fallback sync reads them as a fence behind an in-flight commit:
-`share_links_missing_remotely` would otherwise commit its links again),
+`ensure_public_links_are_shared` would otherwise commit its links again),
 `setLocalAgents`,
 `setOnlineStatus`, `expressionCreate`, `expressionInteract`, Holochain signal
 delivery, identity writes (`append`, `putAgent`, `openOffer`, `claimOffer`),

@@ -21,11 +21,11 @@
 //!
 //! [`PerspectiveInstance`]: crate::perspectives::perspective_instance::PerspectiveInstance
 
+use crate::rt::time::{Duration, Instant};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
-use std::time::{Duration, Instant};
 
 /// Counters of one perspective.
 #[derive(Debug, Default)]
@@ -60,8 +60,9 @@ impl PerspectiveCounters {
 
 /// The time now in Unix milliseconds.
 pub fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    use crate::rt::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
@@ -315,6 +316,7 @@ impl LanguageRow {
 /// directory of tens of files, so this is a few `stat`s per perspective. `None` when the walk
 /// cannot finish (an unreadable directory, entry, file or recursive size): a partial total
 /// is no measurement, so the renderer publishes no `store_bytes` for it.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn dir_bytes(dir: &std::path::Path) -> Option<u64> {
     let mut total = 0;
     for entry in std::fs::read_dir(dir).ok()? {
@@ -370,6 +372,10 @@ pub async fn snapshot() -> Snapshot {
             store_bytes: None,
         });
     }
+    // No store directories in the web executor (the stores live in the browser): no sizes.
+    #[cfg(target_arch = "wasm32")]
+    let _ = app_data;
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(base) = app_data {
         perspectives = tokio::task::spawn_blocking(move || {
             for row in &mut perspectives {

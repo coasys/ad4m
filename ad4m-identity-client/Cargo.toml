@@ -2,7 +2,7 @@
 name = "ad4m-identity-client"
 version = "0.1.0"
 edition = "2021"
-description = "The master-key side of did:scid:coasys:1 for apps: the vault, the master signer, and the create, link and revoke flows through the executor"
+description = "The master-key side of did:scid:coasys:1 for apps: the vault, the master signer, and the create, link and revoke flows through an executor or straight to the identity store"
 license = "CAL-1.0"
 homepage = "https://ad4m.dev"
 repository = "https://github.com/coasys/ad4m"
@@ -14,10 +14,18 @@ default = []
 test-vault = []
 # `ExecutorRpc` for `ad4m-client`'s WebSocket client (native only).
 ws = ["dep:ad4m-client"]
+# `ViaStore`: `ExecutorRpc` over the identity store's HTTPS routes, for a device with no
+# executor of its own (the phone). No transport of its own: the surface supplies `HttpClient`,
+# the device-key signer and the enc-key opener.
+store = []
 
 [[example]]
 name = "holder"
 required-features = ["ws", "test-vault"]
+
+[[test]]
+name = "store"
+required-features = ["store"]
 
 [dependencies]
 # The words make master keys here, never on a node (the executor enables `build` only).
@@ -47,6 +55,6 @@ identity-store = { path = "../identity-store" }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1.5"
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tempfile = "3.27.0"
 base64 = "0.22.1"
