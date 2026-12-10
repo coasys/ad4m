@@ -26,7 +26,7 @@ Four install paths exist:
 | `language_by_ref(addr)` | RPC `language.get`, model queries, MCP profile tool | proof valid; author trusted, or a template of a trusted source; then `install_language` |
 | `LanguageController::install_language(addr)` | neighbourhood publish, `ensure_link_language`, the background load after `applyTemplate` and the MCP clone, `applyTemplateLocal`, `language_by_ref` | hash only. One install per address at a time; a second caller waits, then finds the language loaded. A bundle on disk is only hash-checked. Otherwise one source request, then one meta request, each with a 30 s timeout (`LANGUAGE_FETCH_TIMEOUT`). A missing source fails the install; a missing meta does not |
 | `install_language_from_address(addr, true)` | system languages, known link languages at boot | hash only; one attempt |
-| `load_installed_languages` | boot | hash of the directory name (`load_language`). A mismatch is logged and that language is skipped |
+| `load_installed_languages` | boot | the bundle hashes to the directory name (`load_language`). A mismatch is logged and that language is skipped |
 
 Join does not install the link language. `install_neighbourhood_with_context` creates the perspective with state `NeighbourhoodJoinInitiated` and returns. `ensure_link_language` then installs it. A failed install sets `LinkLanguageFailedToInstall` and is retried after 0.5 s, doubling up to 30 s ([Neighbourhood sync](../../../perspectives/neighbourhoods/sync.md)).
 
