@@ -978,7 +978,8 @@ const cases = [
       if (!/phase cache took \d+ ms \(miss\)/.test(coldLog)) fail('the cold boot did not miss the cache');
       for (const phase of ['worker-start', 'wasm-compile', 'wasm-instantiate'])
         if (!new RegExp(`phase ${phase} took \\d+ ms`).test(coldLog)) fail(`the cold boot logs no ${phase}`);
-      if (!/phase cache took \d+ ms \(hit: 5 files\)/.test(warmLog)) fail(`the warm boot did not hit the cache: ${warmLog}`);
+      if (!new RegExp(`phase cache took \\d+ ms \\(hit: ${EXECUTOR_FILES.length} files\\)`).test(warmLog))
+        fail(`the warm boot did not hit the cache: ${warmLog}`);
       if (/phase download took|phase untar took|phase verify took/.test(warmLog))
         fail(`the warm boot redid the fetch, the untar or the verify: ${warmLog}`);
       if (!warmProgress.some((p) => p.phase === 'download' && p.status === 'cached'))
@@ -1078,10 +1079,11 @@ const cases = [
       await waitFor('client promise', () => c(() => globalThis.connectE2E.ready()));
 
       await page.locator('[aria-label="Open settings"]').click();
+      await page.locator('[data-testid=tab-ai]').click();
       await page.locator('[data-testid=ai-section]').waitFor({ timeout: 10000 });
       await page.locator('[data-testid=ai-scan]').click();
       // The detect probes run from the Worker against this machine's loopback ports.
-      const detected = page.locator('[data-testid=ai-detected]').filter({ hasText: '127.0.0.1' });
+      const detected = page.locator('[data-testid=ai-detected]').filter({ hasText: baseUrl });
       await detected.waitFor({ timeout: 60000 });
       if (!(await detected.textContent()).includes(baseUrl))
         fail(`detected ${await detected.textContent()}, want ${baseUrl}`);
