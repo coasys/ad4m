@@ -110,6 +110,35 @@ fn set_install_error(error: Option<String>) {
     *INSTALL_ERROR.lock().unwrap() = error;
 }
 
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The routing key of a cell: hex dna_hash:hex agent_key.
+pub fn cell_id_key(cell_id: &holochain::prelude::CellId) -> String {
+    format!(
+        "{}:{}",
+        hex_of(cell_id.dna_hash().get_raw_39()),
+        hex_of(cell_id.agent_pubkey().get_raw_39())
+    )
+}
+
+/// The conductor signal router's Unyt branch: a signal from the routed alliance cell goes
+/// to [`handle_signal`], bound to its source cell. Returns whether it was taken.
+pub async fn route_alliance_signal(cell_id: &holochain::prelude::CellId, payload: &str) -> bool {
+    if !is_alliance_cell(&cell_id_key(cell_id)).await {
+        return false;
+    }
+    let payload_json: JsonValue = serde_json::from_str(payload).unwrap_or(JsonValue::Null);
+    // The source cell, taken now: the settlement is bound to it, whatever cell is
+    // routed by the time the task runs.
+    let source_dna_hash = cell_id.dna_hash().to_string();
+    tokio::spawn(async move {
+        handle_signal(&source_dna_hash, &payload_json).await;
+    });
+    true
+}
+
 /// Check if a cell_id_key (hex dna_hash:hex agent_key) belongs to the alliance DNA.
 pub async fn is_alliance_cell(cell_id_key: &str) -> bool {
     let lock = ALLIANCE_DNA_HASH.read().await;
@@ -1278,16 +1307,14 @@ pub(crate) async fn capture_dna_hash() -> Result<String, AnyError> {
     let dna_hash = hash.to_string();
     // Never mark an install/auth setup successful with a stale persisted override key.
     crate::db_backend::db_backend().set_setting("unyt_dna_hash", &dna_hash)?;
+    // Route the observed cell's signals before any refusal (#2182): an ad-hoc payment has
+    // no request row to recover it, so a dropped signal is a lost payment. Routing only
+    // records it; the settlement gate still refuses an old DNA.
+    *ALLIANCE_DNA_HASH.write().await = Some(hex_of(hash.get_raw_39()));
     // An old alliance DNA: install and auth setup fail, and the error is the Unyt status.
     if let Some(reason) = reinstall_reason(&dna_hash, &current_dna_hash()) {
         return Err(anyhow!(reason));
     }
-    *ALLIANCE_DNA_HASH.write().await = Some(
-        hash.get_raw_39()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    );
     Ok(dna_hash)
 }
 
@@ -4286,6 +4313,120 @@ mod tests {
         assert_eq!(row.attempts, 0);
         assert_eq!(credits, 0.0, "an old-DNA cell credited a payment");
         assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    /// #2182, the routing boundary on a fresh start: no cell is routed yet and the
+    /// conductor runs an old alliance cell. Startup capture refuses the old DNA, yet a
+    /// payment signal from that cell, delivered through the conductor signal router, is
+    /// recorded as a durable pending row. The settlement gate still refuses it: no credit,
+    /// no attempt, no zome call.
+    #[tokio::test]
+    async fn a_fresh_start_on_an_old_dna_still_routes_and_records_its_signals() {
+        use holochain::conductor::api::{AppInfo, CellInfo};
+        use holochain::prelude::{
+            AgentPubKey, AppManifest, AppManifestV0Builder, AppStatus, CellId, DnaHash,
+            DnaModifiers,
+        };
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, _did, wallet) = unyt_user(&tag);
+        let old_cell_id = CellId::new(
+            DnaHash::from_raw_32(uuid::Uuid::new_v4().as_bytes().repeat(2)),
+            AgentPubKey::from_raw_32(vec![0xAB; 32]),
+        );
+        let old_cell = old_cell_id.dna_hash().to_string();
+        assert!(reinstall_reason(&old_cell, &current_dna_hash()).is_some());
+        let db = crate::db_backend::db_backend();
+        db.set_setting(&hf_unit_index_key(&old_cell), "2").unwrap();
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let zome_calls = Arc::new(StdMutex::new(0usize));
+        let counted = zome_calls.clone();
+        let served = old_cell_id.clone();
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                match envelope.request {
+                    HolochainServiceRequest::GetAppInfo(app_id, response) => {
+                        let mut info = AppInfo {
+                            installed_app_id: app_id.clone(),
+                            cell_info: Default::default(),
+                            status: AppStatus::Enabled,
+                            agent_pub_key: served.agent_pubkey().clone(),
+                            manifest: AppManifest::V0(
+                                AppManifestV0Builder::default()
+                                    .name(app_id)
+                                    .description(None)
+                                    .roles(vec![])
+                                    .build()
+                                    .unwrap(),
+                            ),
+                            installed_at: holochain_timestamp::Timestamp::ZERO,
+                        };
+                        info.cell_info.insert(
+                            UNYT_CELL_NAME.into(),
+                            vec![CellInfo::new_provisioned(
+                                served.clone(),
+                                DnaModifiers {
+                                    network_seed: String::new(),
+                                    properties: ().try_into().unwrap(),
+                                },
+                                UNYT_CELL_NAME.into(),
+                            )],
+                        );
+                        let _ = response.send(HolochainServiceResponse::GetAppInfo(Ok(Some(info))));
+                    }
+                    HolochainServiceRequest::CallZomeFunction { response, .. } => {
+                        *counted.lock().unwrap() += 1;
+                        let _ = response.send(HolochainServiceResponse::CallZomeFunction(Err(
+                            deno_core::anyhow::anyhow!("no conductor call expected"),
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        // A fresh start: nothing is routed yet.
+        let routed_before = ALLIANCE_DNA_HASH.write().await.take();
+
+        let captured = capture_dna_hash().await;
+        let tx = json!({ "id": format!("tx-{tag}"), "proposal": format!("p-{tag}"),
+            "tx_type": "Accept", "amount": { "2": "5" }, "counterparty": [wallet] });
+        let routed = route_alliance_signal(&old_cell_id, &tx.to_string()).await;
+        let id = namespaced_settlement_id(&old_cell, &format!("p-{tag}"));
+        let recorded = tokio::time::timeout(Duration::from_secs(5), async {
+            while db.get_unyt_settlement(&id).unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok();
+        poll_and_await_retries().await;
+        process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
+        let row = db.get_unyt_settlement(&id).unwrap();
+        let credits = db.get_user_credits(&email).unwrap();
+        *ALLIANCE_DNA_HASH.write().await = routed_before;
+        restore_conductor(running, was_installed).await;
+
+        let error = captured.expect_err("startup capture accepted an old DNA");
+        assert_eq!(
+            Some(error.to_string()),
+            reinstall_reason(&old_cell, &current_dna_hash())
+        );
+        assert!(
+            routed,
+            "the old alliance cell's signal was not routed to Unyt"
+        );
+        assert!(recorded, "the routed signal left no durable row");
+        let row = row.expect("the old-DNA signal was not recorded as a pending row");
+        assert_eq!(row.status, "pending", "an old-DNA row was settled");
+        assert_eq!(row.attempts, 0);
+        assert_eq!(credits, 0.0, "an old-DNA cell credited a payment");
+        assert_eq!(*zome_calls.lock().unwrap(), 0);
     }
 
     /// A replace-join is in flight. The conductor already routes the new
