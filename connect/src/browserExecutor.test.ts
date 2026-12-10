@@ -1046,7 +1046,7 @@ describe('Run ADAM in this browser', () => {
       log.mockClear();
       await new Ad4mConnect(packageOptions()).connectInBrowser();
       const lines = phases().join('\n');
-      expect(lines).toMatch(/phase cache took \d+ ms \(hit: 5 files\)/);
+      expect(lines).toMatch(new RegExp(`phase cache took \\d+ ms \\(hit: ${Object.keys(DIST).length} files\\)`));
       expect(lines).not.toMatch(/phase download took \d+ ms/);
       expect(lines).not.toMatch(/phase untar took \d+ ms/);
       log.mockRestore();

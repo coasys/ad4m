@@ -106,16 +106,17 @@ function hwcModule(): Promise<typeof import('./hwc/conductor.ts')> {
 }
 
 /**
- * The Worker's one conductor once HWC is enabled; rejects with the same
- * not-available error as the other unbridged calls while it is off. The
- * ribosome worker's URL resolves through this module's `currentWorkerAssets`
- * (hwc-conductor.js's bundled copy would not see `setWorkerAssets`) and is
- * handed to `configure`.
+ * The Worker's one conductor once HWC is enabled; throws the same
+ * not-available error as the other unbridged calls while it is off —
+ * synchronously, because the host contract's refusal must reach a caller
+ * that does not await. The ribosome worker's URL resolves through this
+ * module's `currentWorkerAssets` (hwc-conductor.js's bundled copy would not
+ * see `setWorkerAssets`) and is handed to `configure`.
  */
 function hwc(core: WebExecutorCore, languageHost: LanguageHost): Promise<HwcConductor> {
     const opts = hwcOptions
     if (opts === null) {
-        return Promise.reject(new Error('Holochain is not available in the web executor'))
+        throw new Error('Holochain is not available in the web executor')
     }
     hwcConductor ??= hwcModule().then(async (mod) => {
         const conductor = mod.getConductor(core, languageHost)
@@ -259,9 +260,10 @@ function makeHost(core: WebExecutorCore, languageHost: LanguageHost, address: st
                 recipientDid ?? null,
             ),
         // Holochain (the HWC zero-arc bridge): opt-in via the boot config's
-        // `holochain` object or `holochain.configure`; while it is off `hwc`
-        // rejects like the other unbridged calls, and a language that never
-        // calls these never loads the bridge nor spawns the ribosome worker.
+        // `holochain` object or `holochain.configure`; while it is off the
+        // calls throw the not-available error synchronously, as the stub did,
+        // and a language that never calls these never loads the bridge nor
+        // spawns the ribosome worker.
         holochainRegisterDnas: (dnas: { nick: string; bundle: string }[]) =>
             hwc(core, languageHost).then((c) => c.registerDnas(address, dnas)),
         holochainCall: (nick: string, zome: string, fn: string, args: unknown) =>
