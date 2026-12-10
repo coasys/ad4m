@@ -514,6 +514,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "filter": "ws_rpc=debug" }),
     ),
     ("runtime.setUnytMembraneProof", || json!({ "proof": "p" })),
+    ("runtime.unytJoin", || json!({ "provision": {} })),
     (
         "runtime.unytSendHot",
         || json!({ "recipient": "r", "amount": "1" }),
@@ -1242,6 +1243,10 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "identity.unwrapRecordKey",
             "runtime.quit",
             "runtime.restart",
+            "runtime.setUnytMembraneProof",
+            "runtime.unytJoin",
+            "runtime.unytReinstallDna",
+            "runtime.unytSendHot",
         ]
     );
 }
@@ -1527,8 +1532,10 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "runtime.setUnytMembraneProof",
             "runtime.unytAgentKey",
             "runtime.unytHotAgentPubkey",
+            "runtime.unytJoin",
             "runtime.unytReinstallDna",
             "runtime.unytSendHot",
+            "runtime.unytStatus",
             "runtime.unytWalletBalance",
             "runtime.unytWalletHistory",
             "sfu.ensureMembership",
