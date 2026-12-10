@@ -22,7 +22,7 @@ Other branches report nothing (`.circleci/scripts/dev-red.sh`).
 The token is the project environment variable `DEV_RED_GITHUB_TOKEN` (Issues:
 read and write on coasys/ad4m), not a context: a job that names a context does
 not start on a fork PR. Without it the step prints the issue text and passes.
-The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
+The CI step "Test paths-changed.sh, dev-red.sh and fail-fast.sh" runs the three scripts' tests;
 the first also checks that every skip-list entry matches a tracked file and none
 matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
@@ -54,6 +54,20 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
 ## PR pipeline (`build-and-test`)
 
+- A new push to a branch cancels the branch's older pipelines: the CircleCI project
+  setting "Auto-cancel redundant workflows" is on. It does not apply to dev, the
+  default branch, so every dev commit runs to the end.
+- Fail fast on a PR branch: every job of `build-and-test` ends with the `fail_fast`
+  command, an `on_fail` step. When the job fails, it cancels the other queued and
+  running jobs of its workflow (`.circleci/scripts/fail-fast.sh`); jobs that wait on a
+  cancelled job never start. The failed job is not cancelled, so its check stays
+  "failed" and names the cause; the others show "canceled". dev, staging, main, tags
+  and the nightly run every job to its end (dev red issues, publishes, nightly
+  numbers). The token is the project environment variable `CIRCLECI_API_TOKEN` (a
+  CircleCI API token that can cancel jobs in the project), not a context, for the
+  same reason as `DEV_RED_GITHUB_TOKEN`. Without it the step cancels nothing and
+  passes. A new job of `build-and-test` ends with `fail_fast` too: an `on_fail`
+  step sees only the steps before it.
 - "Build bootstrap languages" fails after 15 min without output. A normal run takes
   about 2 min, and its WASM cargo builds can wait up to 10 min, silent, on the host's
   shared `~/.cargo` package-cache lock.
@@ -301,8 +315,9 @@ Before you blame the disk, check these in order:
 1. The runner units. A paused unit looks like a hang.
 2. Unclaimed tasks per resource class:
    `runner.circleci.com/api/v3/runner/tasks?resource-class=...`.
-3. Superseded or duplicate workflows. Cancel them. Each push, including a temp
-   gate branch, starts a full pipeline, and CircleCI has no per-PR priority.
+3. Duplicate workflows. Cancel them. A new push cancels a branch's older
+   pipelines, but not on dev, and each branch, including a temp gate branch,
+   starts a full pipeline. CircleCI has no per-PR priority.
 
 ## Self-hosted runner failure signatures
 
