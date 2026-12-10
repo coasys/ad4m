@@ -20,6 +20,7 @@ The **web executor** is the wasm32 build of the executor crate (`ad4m-executor`,
 4. The crate takes the name `scryer_prolog` and re-exports `Term` and `LeafAnswer` from `web/scryer_types.rs`. No engine builds these values. `prolog_service` is the stub. A Prolog query on a perspective (`prolog_query_with_context`, `prolog_query_sdna`, `prolog_query_sdna_with_context`) returns empty matches when Prolog is disabled. It does not call the Prolog service.
 5. On wasm32, `SparqlStore::new(Some(path))` returns an error and `new(None)` opens an in-memory store. `flush` and `backup` are native-only. `SharedDb` and `SharedWallet` are native-only. `find_port` is native-only. jemalloc stats are zeros.
 6. [scripts/web-executor/check.sh](../../../../scripts/web-executor/check.sh) type-checks the crate for wasm32, links [web-executor-link-test](../../../../web-executor-link-test) as a cdylib, and prints the Wasm size. The export `ad4m_web_link_probe` opens an in-memory database and an in-memory store and builds the handler map. The script then runs that crate's tests under Node. A missing `wasm-bindgen-test-runner` fails the script. In-process boot is [Web executor boot](boot.md). A page's Worker is [Web executor transport](transport.md).
+7. [scripts/web-executor/e2e.sh](../../../../scripts/web-executor/e2e.sh) runs the browser build in headless Chromium through playwright-core ([tests/web-executor/e2e/](../../../../tests/web-executor/e2e)). esbuild bundles a test page and `browser-worker.ts`, and a local static server serves them with the Wasm. The page sends RPC frames over the executor's `WorkerSocket`. The cases are a reload, a leader change between two tabs, two browser contexts, and two contexts in one neighbourhood through a local link-server ([Executor data](../data.md)).
 
 </details>
 
@@ -30,6 +31,7 @@ The **web executor** is the wasm32 build of the executor crate (`ad4m-executor`,
 - [rust-executor/src/web/](../../../../rust-executor/src/web): `rt.rs`, `time.rs`, `fs.rs`, `boot.rs`, `session.rs`, `eval_watchdog.rs`, `scryer_types.rs`, `prolog_service/`, `stubs/`. Its [AGENTS.md](../../../../rust-executor/src/web/AGENTS.md) lists the files.
 - [web-executor/](../../../../web-executor): the wasm-bindgen entry. [scripts/web-executor/build.sh](../../../../scripts/web-executor/build.sh) builds it.
 - [web-executor-link-test/src/lib.rs](../../../../web-executor-link-test/src/lib.rs): `ad4m_web_link_probe`. Empty on native.
+- [tests/web-executor/e2e/](../../../../tests/web-executor/e2e): `page.ts` (the page's `e2e` object) and `run.mjs` (the build, the static server and the cases).
 - [scripts/web-executor/census.py](../../../../scripts/web-executor/census.py): counts direct uses of `tokio::spawn`, std clocks and threads. A call through `crate::rt` is not counted.
 - [scripts/web-executor/check-prolog-stub.py](../../../../scripts/web-executor/check-prolog-stub.py): checks that every `prolog_service::` path and every `scryer_prolog::` path the shared source uses is in the stand-ins.
 

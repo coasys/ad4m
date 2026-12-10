@@ -12,7 +12,9 @@
 //   {op: 'panic-for-test', message}  test builds only (feature test-hooks, pkg/node-test):
 //                                    a release core has no panic_for_test and ignores it
 //   {op: 'call', id, call, args}     a worker op the Worker's local-language surface answers
-//                                    (`localLanguage.load`, `linkLanguage.attach`, ...);
+//                                    (`localLanguage.load`, `linkLanguage.attach`,
+//                                    `files.flush`, `files.status`, `worker.close`
+//                                    (the planned stop's closed ack), ...);
 //                                    `id` matches its `reply`
 // Worker -> host:
 //   {op: 'ready'}                    the core booted

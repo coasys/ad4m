@@ -11,10 +11,17 @@
 import { closeReason, CLOSE_DEAD, CLOSE_TOKEN_ENDED, TOKEN_ENDED_REASON, type FromWorker, type ToWorker } from './protocol.ts'
 import { createLanguageHost, testLanguageFixture, TEST_FIXTURE_LANGUAGE } from './language-host.ts'
 import { localLanguageCalls, loadFetchedLanguage } from './local-language.ts'
+import type { FileStore } from './file-store.ts'
 
 /** The wasm-bindgen exports of the `web-executor` crate this file uses. */
 export interface WebExecutorCore {
   boot(config: string, logLevel?: string): void
+  restore_files(store: FileStore): Promise<number>
+  flush_files(): Promise<void>
+  files_persistent(): boolean
+  open_storage(persist: boolean): Promise<string>
+  storage_status(): string
+  flush_database(): Promise<void>
   connect(token: string, onFrame: (text: string) => void, onClosed: (sessionEnded: boolean) => void): CoreConnection
   on_panic(callback: (message: string) => void): void
   /** Only in a `test-hooks` build (`build.sh node test`); a release core has no such export. */
@@ -61,11 +68,25 @@ export interface ServedCore {
   fatal(error: unknown): boolean
 }
 
-export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
+/**
+ * `files` opens the store the core's files are restored from and written through to (phase
+ * A1), before the core boots; `null` (or no `files`) keeps them in memory only. A store that
+ * fails to open or load ends the boot: a page that asked for persistence must not run on an
+ * empty agent it would then write over its stored one.
+ */
+export function serveCore(
+  core: WebExecutorCore,
+  port: Port,
+  files?: () => Promise<FileStore | null>,
+  /** Runs after the `worker.close` ack was posted: the browser entry closes its Worker. */
+  closed?: () => void,
+): ServedCore {
   const connections = new Map<number, CoreConnection>()
   let calls: Record<string, (args: never) => Promise<unknown>> | null = null
   let booted = false
+  let booting = false
   let deadReason: string | null = null
+  let closing = false
   let panicMessage: string | null = null
   const waiting: ToWorker[] = []
 
@@ -105,6 +126,10 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
     switch (message.op) {
       case 'connect': guarded(() => {
         const cid = message.cid
+        if (closing) {
+          port.post({ op: 'closed', cid, code: 1001, reason: 'the web executor is stopping' })
+          return
+        }
         let connection: CoreConnection
         try {
           connection = core.connect(
@@ -164,41 +189,79 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
 
   port.listen((message) => {
     if (message.op === 'boot') {
-      if (booted) return
-      try {
-        core.boot(message.config, message.logLevel)
-        // The language host channel: typed language/export/args calls served
-        // one at a time. The fixture language exists only when the boot asks
-        // for it (`testFixture`, the Node entry's test option): a production
-        // boot never registers it.
-        const languageHost = createLanguageHost(core)
-        core.register_language_host((language, exportName, argsJson) =>
-          languageHost.call(language, exportName, argsJson),
-        )
-        // The install loader: the core calls it for a bundle that already
-        // verified (hash, and for a user-named address the meta's proof and
-        // author). local-language.ts imports it beside the host.
-        core.register_language_loader((address, source, settingsJson) =>
-          loadFetchedLanguage(core, languageHost, address, source, settingsJson),
-        )
-        // The worker ops the page calls (`localLanguage.load`, `linkLanguage.attach`):
-        // local-language.ts answers them through the language host and the core.
-        calls = localLanguageCalls(core, languageHost)
-        if (message.testFixture) {
-          languageHost.register(TEST_FIXTURE_LANGUAGE, testLanguageFixture(core))
-        }
-      } catch (error) {
-        if (!fatal(error)) die(`web executor did not boot: ${String((error as Error)?.message ?? error)}`)
-        return
-      }
-      booted = true
-      port.post({ op: 'ready' })
-      for (const queued of waiting.splice(0)) handle(queued)
+      if (booted || booting) return
+      booting = true
+      void bootWith(message)
       return
     }
     if (!booted) waiting.push(message)
     else handle(message)
   })
+
+  async function bootWith(message: Extract<ToWorker, { op: 'boot' }>) {
+    try {
+      const store = files ? await files() : null
+      if (store) await core.restore_files(store)
+      // Phase A2: where the database lives (OPFS, IndexedDB, a snapshot in the file store,
+      // else memory), chosen after the files are back (the snapshot is one) and before boot.
+      // No file store means the page asked for memory: the database stays there too (the
+      // core's default, so the boot stays synchronous).
+      if (store) await core.open_storage(true)
+    } catch (error) {
+      die(`web executor files did not load: ${String((error as Error)?.message ?? error)}`)
+      return
+    }
+    try {
+      core.boot(message.config, message.logLevel)
+      // The language host channel: typed language/export/args calls served
+      // one at a time. The fixture language exists only when the boot asks
+      // for it (`testFixture`, the Node entry's test option): a production
+      // boot never registers it.
+      const languageHost = createLanguageHost(core)
+      core.register_language_host((language, exportName, argsJson) =>
+        languageHost.call(language, exportName, argsJson),
+      )
+      // The install loader: the core calls it for a bundle that already
+      // verified (hash, and for a user-named address the meta's proof and
+      // author). local-language.ts imports it beside the host.
+      core.register_language_loader((address, source, settingsJson) =>
+        loadFetchedLanguage(core, languageHost, address, source, settingsJson),
+      )
+      // The worker ops the page calls (`localLanguage.load`, `linkLanguage.attach`):
+      // local-language.ts answers them through the language host and the core.
+      calls = {
+        ...localLanguageCalls(core, languageHost),
+        // Phase A1: wait for the file writes to reach the store (before a planned stop), and
+        // whether there is one.
+        // `files.flush` also writes the database's pending snapshot (phase A2).
+        'files.flush': () => core.flush_database(),
+        'files.status': async () => ({ persistent: core.files_persistent() }),
+        // Phase A2: the database's backend, `{ backend, persistent, skipped }`.
+        'storage.status': async () => JSON.parse(core.storage_status()),
+        // A planned stop (stop.ts): flush once more, end every connection, take no new one,
+        // and ack; the entry's `closed` then ends the Worker (its OPFS handles with it).
+        'worker.close': async () => {
+          await core.flush_database()
+          closing = true
+          for (const [cid, connection] of [...connections]) {
+            connections.delete(cid)
+            connection.close()
+          }
+          if (closed) setTimeout(closed, 0)
+          return { closed: true }
+        },
+      }
+      if (message.testFixture) {
+        languageHost.register(TEST_FIXTURE_LANGUAGE, testLanguageFixture(core))
+      }
+    } catch (error) {
+      if (!fatal(error)) die(`web executor did not boot: ${String((error as Error)?.message ?? error)}`)
+      return
+    }
+    booted = true
+    port.post({ op: 'ready' })
+    for (const queued of waiting.splice(0)) handle(queued)
+  }
 
   return { fatal }
 }

@@ -4384,10 +4384,21 @@ impl PerspectiveInstance {
                 .map(|link| &link.data),
         );
         self.sparql_store.apply_diff(&removals, &additions, own)?;
+        // The durable copy on wasm32 (no-op on native), before any await. A row the
+        // store holds but SQLite did not take fails the write (and is latched for
+        // `web::db::flush`): it would be gone after a restart.
+        let mirrored = super::link_rows::mirror(
+            &self.persisted.load().uuid,
+            &self.sparql_store,
+            &removals,
+            &additions,
+            own,
+        );
         if touches {
             self.clear_shape_cache();
         }
         crate::metrics::record_link_writes(&self.metrics, additions.len(), removals.len());
+        mirrored?;
 
         // EXPERIMENT: removed per-write flush. The fix-branch added a flush
         // call here to reclaim memtable memory, but flushing on EVERY single

@@ -16,6 +16,7 @@ import { Worker } from 'node:worker_threads'
   }
 }
 import { WorkerHost } from './WorkerSocket.ts'
+import { plannedStop } from './stop.ts'
 
 export interface WebExecutorOptions {
   /** The core's boot config: `{}` or `{ languageLanguageOnly }`. */
@@ -26,6 +27,11 @@ export interface WebExecutorOptions {
   glue?: string
   /** Drop the core's console output (its panic message included). */
   quiet?: boolean
+  /**
+   * A directory the core's files (agent file, profiles) are restored from at boot and written
+   * through to (phase A1). Omitted: in memory only.
+   */
+  files?: string
   /** Register the fixture language at boot (tests only; the browser entry never sets it). */
   testFixture?: boolean
 }
@@ -41,14 +47,20 @@ export interface WebExecutor {
   call(name: string, args?: unknown): Promise<unknown>
   /** Panics in the core (worker-death test only). */
   panicForTest(message: string): void
+  /**
+   * Waits for the core's file writes to reach the store, then stops the Worker. Rejects, after
+   * stopping it, when a write failed: that file is lost. A dead Worker has nothing to flush.
+   */
   terminate(): Promise<void>
   worker: Worker
+  /** The Worker's host: the backend a multi-tab leader serves followers from (`multitab.ts`). */
+  host: WorkerHost
 }
 
 /** Starts a Worker, boots the core in it, and resolves once it answers. */
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
   const worker = new Worker(new URL('./node-worker.ts', import.meta.url), {
-    workerData: { glue: options.glue, quiet: options.quiet },
+    workerData: { glue: options.glue, quiet: options.quiet, files: options.files },
   })
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.on('message', (message) => host.receive(message))
@@ -64,13 +76,12 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   }
   return {
     WorkerSocket: host.WorkerSocket,
+    host,
     dead: host.dead,
     call: (name, args) => host.call(name, args),
     panicForTest: (message) => host._post({ op: 'panic-for-test', message }),
-    terminate: async () => {
-      host.shutDown()
-      await worker.terminate()
-    },
+    // A planned stop keeps what was written (stop.ts).
+    terminate: () => plannedStop(host, () => worker.terminate()),
     worker,
   }
 }

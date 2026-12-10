@@ -559,7 +559,7 @@ fn target_to_storage_term(target: &str) -> Term {
 /// `literal:` target is stored as an RDF literal and re-encoded on the way
 /// out, so `literal:string:a b` reads back as `literal:string:a%20b`. For
 /// comparing a written target with one read from the store.
-pub(crate) fn canonical_target(target: &str) -> String {
+pub fn canonical_target(target: &str) -> String {
     storage_term_to_target_string(&target_to_storage_term(target))
 }
 
@@ -2706,6 +2706,63 @@ impl SparqlStore {
         Ok(())
     }
 
+    /// `link` as this store keeps it, found by its reifier (author, source, predicate,
+    /// normalised target, timestamp): the proof [`proof_write`] kept, the signed target bytes
+    /// (`wireTarget`, else the canonical target) and the stored status. `None` when the store
+    /// does not hold it. The web executor's link rows (`perspectives::link_rows`) store this,
+    /// not what a caller handed in.
+    pub fn kept_link(&self, link: &LinkExpression) -> Result<Option<LinkExpression>, Error> {
+        let reifier = make_reifier_iri(link);
+        let values = |predicate: &str| -> Result<Vec<String>, Error> {
+            self.store
+                .quads_for_pattern(
+                    Some(reifier.as_ref().into()),
+                    Some(NamedNodeRef::new_unchecked(predicate)),
+                    None,
+                    Some(GraphNameRef::DefaultGraph),
+                )
+                .map(|q| {
+                    q.map(|quad| match quad.object {
+                        Term::Literal(l) => l.value().to_string(),
+                        other => other.to_string(),
+                    })
+                    .map_err(Error::from)
+                })
+                .collect()
+        };
+        let (Some(key), Some(signature)) = (
+            values(ONT_PROOF_KEY)?.into_iter().next(),
+            values(ONT_PROOF_SIG)?.into_iter().next(),
+        ) else {
+            return Ok(None);
+        };
+        let target = values(ONT_WIRE_TARGET)?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| canonical_target(&link.data.target));
+        let status = values(ONT_STATUS)?
+            .iter()
+            .find_map(|s| status_from_str(s))
+            .or_else(|| link.status.clone());
+        Ok(Some(LinkExpression {
+            author: link.author.clone(),
+            timestamp: link.timestamp.clone(),
+            data: Link {
+                source: link.data.source.clone(),
+                predicate: link.data.predicate.clone(),
+                target,
+            },
+            proof: crate::types::ExpressionProof {
+                key,
+                signature,
+                anchor: values(ONT_PROOF_ANCHOR)?
+                    .iter()
+                    .find_map(|a| a.parse().ok()),
+            },
+            status,
+        }))
+    }
+
     /// Remove all triples for a link from the store.
     pub fn remove_link(&self, link: &LinkExpression) -> Result<(), Error> {
         self.delete_link(link, false).map(|_| ())
@@ -3797,6 +3854,70 @@ impl SparqlStore {
         self.store
             .backup(target)
             .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))
+    }
+
+    /// Replace every link in the store with `links`, except those in the
+    /// store's own metadata vocabulary, which no store keeps. The receipts
+    /// stay, as in [`Self::clear`]. The clear and the rewrite are one
+    /// transaction under the writer lock: a read in one SPARQL query or one
+    /// store call sees the old links or the new ones, never an empty or partly
+    /// written store. A read that makes several store calls, such as the scan
+    /// in `for_each_matched_link`, takes a snapshot per call and can still
+    /// see both sides, as it can with any write. A reload that
+    /// fails (a link without a status) leaves the store as it was. The bulk
+    /// loader of [`Self::import_links_file`] only adds quads, so it cannot
+    /// do this.
+    ///
+    /// `reload` is for import and recovery only. Its one production caller
+    /// is boot rebuilding an empty store from the persisted link list, and
+    /// it keeps nothing of the store it replaces: no earlier admission
+    /// order survives it. Every re-inserted link is judged fresh, exactly
+    /// like a link arriving through `import_perspective` — a rebuilt link
+    /// waits for a store-confirmed head the way an imported one does; it is
+    /// not "the link that was already there" just because it stood in this
+    /// store before. Do not reach for it to reorder or re-admit links in a
+    /// live store.
+    pub fn reload(&self, links: Vec<LinkExpression>) -> Result<(), Error> {
+        self.reload_rows(links.into_iter().map(|link| (link, false)).collect())
+    }
+
+    /// [`Self::reload`] with, per link, whether its write signed it (`own`, as
+    /// [`Self::add_link`] takes it): the web executor's rebuild from its link rows
+    /// (`perspectives::link_rows`), which gives each link back the verdict it was stored with.
+    pub fn reload_rows(&self, links: Vec<(LinkExpression, bool)>) -> Result<(), Error> {
+        {
+            let _writer = self
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            let mut tx = self.store.start_transaction()?;
+            tx.clear_graph(GraphNameRef::DefaultGraph)?;
+            for (link, own) in &links {
+                if refuse_link_metadata(link).is_err() {
+                    log::warn!(
+                        "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
+                        link.data.source,
+                        link.data.predicate.as_deref().unwrap_or(""),
+                        link.data.target
+                    );
+                    continue;
+                }
+                let status = link.status.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "Refusing to reload a link without an explicit local/shared status: {} -[{}]-> {}",
+                        link.data.source,
+                        link.data.predicate.as_deref().unwrap_or(""),
+                        link.data.target
+                    )
+                })?;
+                write_link_quads(&mut tx, link, status, *own)?;
+            }
+            // The commit is durable on its own (RocksDB's WAL natively, memory on
+            // wasm32): the store has no flush to call after it.
+            tx.commit()?;
+            self.note_write(WriteDelta::Other);
+        }
+        Ok(())
     }
 
     /// Load the `links` of a perspective-export file — the shape
@@ -6163,6 +6284,27 @@ mod tests {
             assert_eq!(links[0].data.predicate.as_deref(), Some("ad4m://pred"));
             assert_eq!(links[0].data.target, "ad4m://tgt");
         }
+    }
+
+    /// #2087 merge regression: `reload_rows` must build and run on the current
+    /// (flush-less) store API, natively and persistently, and survive a reopen.
+    #[test]
+    fn test_reload_rows_persists_without_flush() {
+        let signer = TestSigner::generate();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        {
+            let store = SparqlStore::new(Some(path)).unwrap();
+            store
+                .add_link(&make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://x"))
+                .unwrap();
+            let row = make_link(&signer, "ad4m://src", "ad4m://pred", "ad4m://tgt");
+            store.reload_rows(vec![(row, true)]).unwrap();
+        }
+        let store = SparqlStore::new(Some(path)).unwrap();
+        let links = store.get_all_links(&EvalStop::none()).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].data.source, "ad4m://src");
     }
 
     #[test]

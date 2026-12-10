@@ -68,6 +68,94 @@ pub fn boot(config_json: &str, log_level: Option<String>) -> Result<(), JsValue>
     boot::boot(config_json).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Loads the page's file store into the core's files and writes every later file through to
+/// it (phase A1). Call once, before `boot`. `store`: `{ load(): Promise<Array<[string,
+/// Uint8Array]>>, put(path, bytes): Promise<void> }` (`js/file-store.ts`). Resolves to the
+/// number of files loaded; rejects with a string when the store cannot be read or one is
+/// already attached.
+#[wasm_bindgen]
+pub fn restore_files(store: js_sys::Object) -> js_sys::Promise {
+    wasm_bindgen_futures::future_to_promise(async move {
+        rust_executor::rt::fs::restore(store)
+            .await
+            .map(|count| JsValue::from_f64(count as f64))
+            .map_err(|e| JsValue::from_str(&e))
+    })
+}
+
+/// Waits for every file write started so far to reach the store. Rejects with the first failed
+/// write's path and error. Resolves at once without a store.
+#[wasm_bindgen]
+pub fn flush_files() -> js_sys::Promise {
+    wasm_bindgen_futures::future_to_promise(async move {
+        rust_executor::rt::fs::flush()
+            .await
+            .map(|()| JsValue::UNDEFINED)
+            .map_err(|e| JsValue::from_str(&e))
+    })
+}
+
+/// Names the OPFS directory this executor's database lives in (`identity.ts` derives it from
+/// the executor's name, as it derives the Web Lock and the IndexedDB file store). Call before
+/// `open_storage`; without it the directory is `ad4m-executor-db`.
+#[wasm_bindgen]
+pub fn set_database_directory(directory: String) -> Result<(), JsValue> {
+    rust_executor::web::db::set_directory(directory).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Chooses where the database lives (phase A2: OPFS, a snapshot in the file store,
+/// memory, or the backend recorded by an earlier boot; `rust_executor::web::db`) and installs it. Call once, after `restore_files`
+/// (when there is a store) and before `boot`. Resolves to the choice as JSON (see
+/// `storage_status`); never rejects: the last choice is memory. `persist: false` (the page
+/// asked for no storage) chooses memory.
+#[wasm_bindgen]
+pub fn open_storage(persist: bool) -> js_sys::Promise {
+    wasm_bindgen_futures::future_to_promise(async move {
+        rust_executor::web::db::open_storage(persist).await;
+        Ok(JsValue::from_str(&storage_status()))
+    })
+}
+
+/// The database's backend as JSON: `{"backend": "opfs"|"file-store"|"memory",
+/// "persistent": bool, "skipped": [{"backend", "reason"}]}`. `memory` before `open_storage`.
+#[wasm_bindgen]
+pub fn storage_status() -> String {
+    use rust_executor::web::db::{Backend, Opened};
+    let opened = rust_executor::web::db::opened().unwrap_or(Opened {
+        backend: Backend::Memory,
+        skipped: vec![],
+    });
+    serde_json::json!({
+        "backend": opened.backend.name(),
+        "persistent": opened.backend.persistent(),
+        "skipped": opened.skipped.iter()
+            .map(|(b, reason)| serde_json::json!({ "backend": b.name(), "reason": reason }))
+            .collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+/// Writes the database's pending changes where they persist (the file-store snapshot), then
+/// waits for the file store as `flush_files`.
+#[wasm_bindgen]
+pub fn flush_database() -> js_sys::Promise {
+    wasm_bindgen_futures::future_to_promise(async move {
+        rust_executor::web::db::flush()
+            .await
+            .map_err(|e| JsValue::from_str(&e))?;
+        rust_executor::rt::fs::flush()
+            .await
+            .map(|()| JsValue::UNDEFINED)
+            .map_err(|e| JsValue::from_str(&e))
+    })
+}
+
+/// Whether a file store is attached (the core's files outlive the Worker).
+#[wasm_bindgen]
+pub fn files_persistent() -> bool {
+    rust_executor::rt::fs::is_persistent()
+}
+
 /// One RPC connection: what a `WorkerSocket` holds in the Worker.
 #[wasm_bindgen]
 pub struct Connection {
