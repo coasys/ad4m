@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { validateIceServers } from './iceServers';
 import { maskIceServers, probeIceServers, probeIceUrl, urlsOf, probeKind } from './iceProbe';
 
 /**
@@ -224,5 +225,21 @@ describe('ICE error 701', () => {
     expect(cause).toMatch(/UDP/);
     expect(cause).not.toMatch(/refused the allocation/);
     expect(errorCause({ errorCode: 401 })).toMatch(/rejected the credential/);
+  });
+});
+
+describe('validator to probe: scheme case', () => {
+  it.each(['TURN:relay.example:3478', 'Turns:relay.example:5349'])('%s is accepted, probed as TURN with relay policy and the secret caveat', async (url) => {
+    const v = validateIceServers([{ urls: [url], secret: 's' }]);
+    expect(v.error).toBeNull();
+    const server = v.servers![0];
+    expect(probeKind(url)).toBe('turn');
+    const { factory, configs } = fakeFactory((pc) => {
+      pc.onicecandidate?.({ candidate: candidate('relay', '10.0.0.9', 60000) });
+    });
+    const outcome = await probeIceUrl(server, url, 5000, factory);
+    expect(outcome.kind).toBe('turn');
+    expect(configs[0].iceTransportPolicy).toBe('relay');
+    expect(outcome.note).toContain('executor');
   });
 });

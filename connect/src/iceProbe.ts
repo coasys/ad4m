@@ -1,3 +1,4 @@
+import { iceScheme } from "./iceServers";
 /**
  * The "Test TURN/STUN" probe of the Calls tab, and the masking the tab shows
  * the configured ICE servers with.
@@ -74,7 +75,8 @@ export function urlsOf(server: unknown): string[] {
 
 /** `turn:`/`turns:` endpoints are TURN; everything else is probed as STUN. */
 export function probeKind(url: string): "turn" | "stun" {
-    return url.startsWith("turn:") || url.startsWith("turns:") ? "turn" : "stun";
+    const scheme = iceScheme(url);
+    return scheme === "turn" || scheme === "turns" ? "turn" : "stun";
 }
 
 /** The ICE candidate's own address (`candidate:… <ip> <port> typ …`), for the report. */

@@ -2,16 +2,23 @@
 
 const HOST_RE = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._~%-]+)$/;
 
+/** The URL scheme (case-insensitive, RFC 3986) as stun/turn/turns, or null. Host and credentials are untouched. */
+export function iceScheme(u: string): 'stun' | 'turn' | 'turns' | null {
+  const m = /^(stun|turn|turns):/i.exec(u);
+  return m ? (m[1].toLowerCase() as 'stun' | 'turn' | 'turns') : null;
+}
+
 /**
  * RFC 7064/7065 grammar: `stun:|turn:|turns:` host [`:` port 1-65535] and, for turn/turns only,
  * an optional `?transport=udp|tcp`. IPv6 hosts are bracketed.
  */
 export function isValidIceUrl(u: string): boolean {
-  const m = /^(stun|turn|turns):([^?]*)(?:\?(.*))?$/i.exec(u);
+  const scheme = iceScheme(u);
+  if (scheme === null) return false;
+  const m = /^[A-Za-z]+:([^?]*)(?:\?(.*))?$/.exec(u);
   if (!m) return false;
-  const scheme = m[1].toLowerCase();
-  const hostPort = m[2];
-  const query = m[3];
+  const hostPort = m[1];
+  const query = m[2];
   if (query !== undefined) {
     if (scheme === 'stun' || !/^transport=(udp|tcp)$/i.test(query)) return false;
   }
