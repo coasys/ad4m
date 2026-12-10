@@ -26,6 +26,7 @@ pub mod rt;
 pub mod runtime_service;
 pub mod secret;
 pub mod sfu;
+pub mod unyt_join;
 pub mod unyt_service;
 pub mod user_management;
 pub mod utils;
@@ -148,8 +149,11 @@ async fn holochain_signal_receiver() {
                             let payload_json: serde_json::Value =
                                 serde_json::from_str(&payload_str)
                                     .unwrap_or(serde_json::Value::Null);
+                            // The source cell, taken now: the settlement is bound to
+                            // it, whatever cell is routed by the time the task runs.
+                            let source_dna_hash = cell_id.dna_hash().to_string();
                             tokio::spawn(async move {
-                                unyt_service::handle_signal(&payload_json).await;
+                                unyt_service::handle_signal(&source_dna_hash, &payload_json).await;
                             });
                             continue;
                         }
