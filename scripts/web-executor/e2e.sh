@@ -6,9 +6,10 @@
 # What it does first, each step only when its output is missing:
 #   - `build.sh web` (web-executor/pkg/web; needs the wasm-bindgen CLI of Cargo.lock's version);
 #     E2E_REBUILD=1 rebuilds it anyway (after a Rust change);
-#   - playwright-core into $E2E_DEPS (default ~/.cache/ad4m-web-e2e), outside the repo;
+#   - playwright-core and node-turn into $E2E_DEPS (default ~/.cache/ad4m-web-e2e),
+#     outside the repo (node-turn is test 5's local TURN relay);
 #   - web-executor/js: `npm ci` (brotli-wasm, the Worker's brotli fallback);
-#   - link-server: `npm ci && npm run build` (esbuild for the bundles, and test 4's server).
+#   - link-server: `npm ci && npm run build` (esbuild for the bundles, and test 4/5's server).
 # The browser: $CHROMIUM, else playwright's own Chromium (`npx playwright install chromium`
 # in $E2E_DEPS), else `chromium`/`google-chrome` on the PATH.
 #
@@ -30,10 +31,13 @@ if [ "${E2E_REBUILD:-0}" = 1 ] || [ ! -f web-executor/pkg/web/web_executor_bg.wa
     bash scripts/web-executor/build.sh web
 fi
 
+mkdir -p "$DEPS"
+[ -f "$DEPS/package.json" ] || echo '{"private": true}' >"$DEPS/package.json"
 if [ ! -f "$DEPS/node_modules/playwright-core/package.json" ]; then
-    mkdir -p "$DEPS"
-    [ -f "$DEPS/package.json" ] || echo '{"private": true}' >"$DEPS/package.json"
     npm install --prefix "$DEPS" --no-audit --no-fund "playwright-core@$PLAYWRIGHT_VERSION"
+fi
+if [ ! -f "$DEPS/node_modules/node-turn/package.json" ]; then
+    pnpm add --dir "$DEPS" node-turn
 fi
 
 if [ ! -f web-executor/js/node_modules/brotli-wasm/package.json ]; then

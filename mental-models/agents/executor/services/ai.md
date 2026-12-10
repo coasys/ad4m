@@ -20,7 +20,7 @@ The **AI service** (`AIService`) sends LLM, embedding, transcription and speech 
                 local/: install, supervise, register (managed = true)
 ```
 
-1. The operator registers endpoints (`ai.addEndpoint`, `ai.detectEndpoints` for loopback ports, the config file's `ai_endpoints`) and models on them (`ai.discoverModels`, `ai.addModel`, Ollama `ai.pullModel`). Endpoints live in `ai_endpoints`. Models, tasks and defaults live in `models`, `tasks` and `default_models`. `ai.setDefaultModel` picks one model per `ModelType` (`LLM`, `EMBEDDING`, `TRANSCRIPTION`, `SPEECH`).
+1. The operator registers endpoints (`ai.addEndpoint`, `ai.detectEndpoints` for loopback ports — it answers the servers it classified plus what every probe saw per port: `ANSWERED`/`REFUSED`/`BLOCKED`/`SILENT` — the config file's `ai_endpoints`) and models on them (`ai.discoverModels`, `ai.addModel`, Ollama `ai.pullModel`). Endpoints live in `ai_endpoints`. Models, tasks and defaults live in `models`, `tasks` and `default_models`. `ai.setDefaultModel` picks one model per `ModelType` (`LLM`, `EMBEDDING`, `TRANSCRIPTION`, `SPEECH`).
 2. At start, `AIService::load` builds one client per stored model: a `ChatModel` (`providers::chat_client`) per LLM and an `Embedder` per embedding model. A client takes concurrent requests. There is no thread per model. Transcription and speech build a client for each stream or request.
 3. Each call takes a slot of its endpoint's `max_concurrent` (no limit by default). The limit holds for RPC, `/v1` and the harness. A call that is not a chat stream also ends at the endpoint's `request_timeout`, else at the default of its route.
 4. The health loop checks each endpoint every 60 s. A model's status (`READY`, `MISSING`, `ENDPOINT_DOWN`, `UNKNOWN`) comes from the last check of its endpoint. A change sends `ai-endpoint-status` (main agent) and `model-status` (all agents).
@@ -28,7 +28,7 @@ The **AI service** (`AIService`) sends LLM, embedding, transcription and speech 
 
    | Caller | Entry |
    |---|---|
-   | WebSocket RPC | `ai.prompt` (through an AI task), `ai.embed`, `ai.transcriptionOpen` / `ai.transcriptionClose`. Audio goes in through `POST /api/v1/ai/transcription/feed`. Text comes back as `transcription-text`. |
+   | WebSocket RPC | `ai.prompt` (through an AI task), `ai.embed`, `ai.transcriptionOpen` / `ai.transcriptionClose`. Audio goes in through `POST /api/v1/ai/transcription/feed` (on the web executor, the `ai.transcriptionFeed` worker op — same `feed_utterance`). Text comes back as `transcription-text`. |
    | `/v1` aggregator (OpenAI-shaped) | `/models`, `/chat/completions`, `/completions`, `/embeddings`, `/audio/transcriptions`, `/audio/speech`, `/realtime`. A chat for a model on an OpenAI-shaped endpoint goes to that endpoint as the client wrote it (`passthrough.rs`). The executor answers the other chats itself. |
    | the [harness](../../../perspectives/social-dna/interpretation/README.md), the tool-calling loop | `run_with_tools`, for interpretation, agent sessions ([MCP server](../../interfaces/mcp-server.md)) and AI sessions |
    | AI sessions | `ai.sessionCreate`, `ai.sessionSend`, `ai.sessionCancel`, `ai.sessionMessages`. `ai.sessionSend` starts a turn in a detached task and returns at once. The turn writes its answer and each tool call to `ai_messages` and sends `ai-session-changed`. One turn runs per session, at most 8 per caller, for at most 15 minutes. At start, the executor marks each `running` row `interrupted`. |

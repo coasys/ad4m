@@ -72,7 +72,7 @@ The registry of upstream model servers (an endpoint owns URL, key, capabilities,
     takes a slot.
 
   A URL with a user name or password is refused.
-- `detect.rs`: `ai.detectEndpoints`, loopback ports, classified by answer shape. Saves nothing.
+- `detect.rs`: `ai.detectEndpoints`, loopback ports (`127.0.0.1` + `[::1]`; `localhost` + `127.0.0.1` on wasm32, whose CSP probes to the `[::1]` literal are refused), classified by answer shape. Reports what every probe saw (`EndpointScan`: `ANSWERED` / `REFUSED` / `SILENT`, and `BLOCKED` on wasm32 — a `no-cors` fetch that answers opaque is a listening server CORS refuses this site). Saves nothing.
 - `config.rs`: the config file's `ai_endpoints` / `ai_models` / `ai_defaults`, applied
   before the service loads; idempotent by name (a new name takes over the endpoint the
   start-up migration made for the same protocol, URL and key), keys only from env vars.

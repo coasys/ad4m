@@ -7,6 +7,7 @@
 
 import { Worker } from 'node:worker_threads'
 import { WorkerHost } from './WorkerSocket.ts'
+import type { BootProgress } from './protocol.ts'
 import { plannedStop } from './stop.ts'
 
 export interface WebExecutorOptions {
@@ -25,6 +26,8 @@ export interface WebExecutorOptions {
   files?: string
   /** Register the fixture language at boot (tests only; the browser entry never sets it). */
   testFixture?: boolean
+  /** Every boot-progress update the Worker posts (`WorkerHost.progress` keeps the last). */
+  onProgress?: (progress: BootProgress) => void
 }
 
 export interface WebExecutor {
@@ -54,6 +57,7 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
     workerData: { glue: options.glue, quiet: options.quiet, files: options.files },
   })
   const host = new WorkerHost((message) => worker.postMessage(message))
+  host.onProgress = options.onProgress ?? null
   worker.on('message', (message) => host.receive(message))
   worker.on('error', (error) => host.died(`web executor Worker failed: ${error.message}`))
   worker.on('exit', (code) => host.died(`web executor Worker exited with code ${code}`))

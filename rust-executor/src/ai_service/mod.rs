@@ -1,21 +1,33 @@
 pub(crate) use self::error::AIServiceError;
 use crate::types::RequestContext;
 use crate::types::{AITask, AITaskInput, Endpoint, Model, ModelInput, ModelType};
+#[cfg(target_arch = "wasm32")]
+use anyhow::Error as AnyError;
 use anyhow::{anyhow, Context};
+#[cfg(not(target_arch = "wasm32"))]
 use deno_core::error::AnyError;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio::time::sleep;
+
+use crate::rt::time::sleep;
 
 use std::future::Future;
 use std::pin::Pin;
 
 pub mod endpoints;
 mod error;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod harness;
+#[cfg(target_arch = "wasm32")]
+#[path = "../web/stubs/ai_harness.rs"]
 pub mod harness;
 mod llm_ready;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local;
+#[cfg(target_arch = "wasm32")]
+#[path = "../web/stubs/ai_local.rs"]
 pub mod local;
 pub mod providers;
 pub(crate) mod transcription;
@@ -152,7 +164,7 @@ struct TranscriptionSession {
     /// worker holds the endpoint's URL and key as they were.
     model_id: String,
     /// When the stream was last fed, or last answered an utterance.
-    last_activity: Arc<Mutex<tokio::time::Instant>>,
+    last_activity: Arc<Mutex<crate::rt::time::TimerInstant>>,
     /// The utterances fed and not answered yet. A stream waiting for its upstream is not
     /// idle, however long the upstream takes.
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
@@ -163,11 +175,13 @@ struct TranscriptionSession {
     agent_did: Option<String>,
     /// The worker. Dropping the session detaches it. Tests abort it.
     #[cfg(test)]
-    worker: Option<tokio::task::JoinHandle<()>>,
+    worker: Option<crate::rt::JoinHandle<()>>,
 }
 
-/// An utterance the service did not queue. The caller still owns `samples`.
+/// An utterance the service did not queue. The caller still owns `samples` (read by the
+/// realtime `/v1` route's requeue, which is native-only).
 pub(crate) struct RejectedUtterance {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub samples: Vec<f32>,
     pub error: anyhow::Error,
 }
@@ -179,7 +193,7 @@ type TranscriptionStreams = Arc<Mutex<HashMap<String, TranscriptionSession>>>;
 /// idle time starts at its last answer.
 struct InFlight {
     count: Arc<std::sync::atomic::AtomicUsize>,
-    last_activity: Arc<Mutex<tokio::time::Instant>>,
+    last_activity: Arc<Mutex<crate::rt::time::TimerInstant>>,
 }
 
 impl InFlight {
@@ -199,14 +213,19 @@ impl Drop for InFlight {
         // Before the count drops, so the reaper cannot see the stream idle in between. When
         // the reaper holds the lock, it sees the count above zero and keeps the stream.
         if let Ok(mut last_activity) = self.last_activity.try_lock() {
-            *last_activity = tokio::time::Instant::now();
+            *last_activity = crate::rt::time::TimerInstant::now();
         }
         self.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 /// What a feed answers, once its utterance is transcribed.
+#[cfg(not(target_arch = "wasm32"))]
 pub type FeedAnswer = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+/// What a feed answers, once its utterance is transcribed (wasm32: no `Send` — the
+/// upstream call is a JS `fetch`, whose future is not `Send`).
+#[cfg(target_arch = "wasm32")]
+pub type FeedAnswer = Pin<Box<dyn Future<Output = Result<()>>>>;
 
 #[cfg(test)]
 impl TranscriptionSession {
@@ -217,7 +236,7 @@ impl TranscriptionSession {
         let session = TranscriptionSession {
             utterances,
             model_id: "m".into(),
-            last_activity: Arc::new(Mutex::new(tokio::time::Instant::now())),
+            last_activity: Arc::new(Mutex::new(crate::rt::time::TimerInstant::now())),
             in_flight: Default::default(),
             text_broadcast_tx,
             agent_did: owner.map(str::to_string),
@@ -390,13 +409,15 @@ async fn within_endpoint_limits<T>(
         return limited.await;
     }
     let timeout = endpoints::request_timeout(endpoint, CHAT_TIMEOUT);
-    tokio::time::timeout(timeout, limited).await.map_err(|_| {
-        anyhow::Error::from(providers::http::UpstreamUnreachable {
-            url: endpoint.base_url.to_string(),
-            timed_out: true,
-            detail: format!("no answer within {}s", timeout.as_secs()),
-        })
-    })?
+    crate::rt::time::timeout(timeout, limited)
+        .await
+        .map_err(|_| {
+            anyhow::Error::from(providers::http::UpstreamUnreachable {
+                url: endpoint.base_url.to_string(),
+                timed_out: true,
+                detail: format!("no answer within {}s", timeout.as_secs()),
+            })
+        })?
 }
 
 /// How long a remote chat answer of a model worker may take unless its endpoint sets
@@ -427,6 +448,8 @@ fn estimate_turns_tokens(turns: &[ChatTurn]) -> usize {
 
 /// The estimated input tokens of `prompt` sent on `task`: its system prompt and
 /// examples included, counted as [`AIService::prompt_interpretation_pass`] counts them.
+/// Interpretation's budget code is the caller, and that runs native-only.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn estimate_task_prompt_tokens(task: &AITask, prompt: &str) -> usize {
     estimate_turns_tokens(&turns_for_task(task, prompt.to_string()))
 }
@@ -489,6 +512,8 @@ fn context_was_exceeded(error: &anyhow::Error) -> bool {
 /// server refused it as a context overflow. A transport failure is not this.
 /// The whole error chain counts, so a wrapped `AIService::prompt failed`
 /// still matches. A lookalike sentence does not.
+/// Interpretation's retries are the callers, and those run native-only.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prompt_does_not_fit(error: &anyhow::Error) -> bool {
     if is_local_context_budget(error) {
         return true;
@@ -545,7 +570,7 @@ impl AIService {
         service.loaded = Arc::new(tokio::sync::watch::channel(false).0);
 
         let clone = service.clone();
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             if let Err(e) = clone.load().await {
                 error!("AIService error while loading models: {:?}", e);
             }
@@ -582,7 +607,7 @@ impl AIService {
     /// `global_instance()` call) does not end it.
     fn start_stream_reaper(&self) {
         let streams = Arc::downgrade(&self.transcription_streams);
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             loop {
                 sleep(Duration::from_secs(TRANSCRIPTION_CHECK_INTERVAL_SECS)).await;
                 let Some(streams) = streams.upgrade() else {
@@ -1060,7 +1085,7 @@ impl AIService {
             // 600 s — long past the request timeout the call itself runs
             // under. Bound it the same way.
             let timeout = endpoints::request_timeout(&chat.endpoint, CHAT_TIMEOUT);
-            match tokio::time::timeout(
+            match crate::rt::time::timeout(
                 timeout,
                 chat.client.context_window_tokens(&chat.remote_model),
             )
@@ -1089,7 +1114,9 @@ impl AIService {
 
     /// The context window `model_id`'s requests run at, in tokens, when it is
     /// known: the same value [`Self::prompt_interpretation_pass`] checks a
-    /// prompt against. Interpretation sizes its `existing` block from it.
+    /// prompt against. Interpretation sizes its `existing` block from it —
+    /// native-only, so the wasm build never calls this.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn context_window_tokens(&self, model_id: &str) -> Option<usize> {
         self.resolved_context_tokens(model_id).await
     }
@@ -1202,7 +1229,7 @@ impl AIService {
 
         let (token_tx, token_rx) = mpsc::unbounded_channel::<String>();
         let (done_tx, done_rx) = oneshot::channel::<Result<PromptResult>>();
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             // Whether this really streams is the provider's business: one that can pushes
             // text as the model writes it, one that cannot answers in a single chunk.
             let result = chat
@@ -1363,7 +1390,7 @@ impl AIService {
             model_id,
             truncate_for_log(&prompt)
         );
-        let started = std::time::Instant::now();
+        let started = crate::rt::time::Instant::now();
 
         // Symmetry rule (see rust-executor/LOGGING.md): every `start` info
         // line gets exactly one companion — either `done` on success or a
@@ -1588,7 +1615,7 @@ impl AIService {
             texts.len(),
             estimate
         );
-        let started = std::time::Instant::now();
+        let started = crate::rt::time::Instant::now();
         self.load_if_missing(&model_id, &self.embedders).await;
         let embedder = self
             .embedders
@@ -1604,7 +1631,7 @@ impl AIService {
             let _slot = endpoints::request_slot(&embedder.endpoint).await;
             embedder.client.embed(&embedder.remote_model, &texts).await
         };
-        let reply = match tokio::time::timeout(timeout, call).await {
+        let reply = match crate::rt::time::timeout(timeout, call).await {
             Ok(reply) => reply,
             Err(_) => Err(providers::http::UpstreamUnreachable {
                 url: embedder.endpoint.base_url.to_string(),
@@ -1745,7 +1772,7 @@ impl AIService {
             gate: Some(transcription::SpeechGate::new()),
             completions,
         };
-        let task = tokio::spawn(worker.run(queue));
+        let task = crate::rt::spawn(worker.run(queue));
         #[cfg(not(test))]
         drop(task);
 
@@ -1754,7 +1781,7 @@ impl AIService {
             TranscriptionSession {
                 utterances,
                 model_id,
-                last_activity: Arc::new(Mutex::new(tokio::time::Instant::now())),
+                last_activity: Arc::new(Mutex::new(crate::rt::time::TimerInstant::now())),
                 in_flight: Default::default(),
                 text_broadcast_tx,
                 agent_did,
@@ -1835,7 +1862,7 @@ impl AIService {
         let utterance = transcription::Utterance {
             samples: audio_samples,
             done,
-            enqueued_at: tokio::time::Instant::now(),
+            enqueued_at: crate::rt::time::TimerInstant::now(),
         };
         // Refused here, while the map is still locked, and nothing is queued.
         match stream.utterances.try_send(utterance) {
@@ -1853,7 +1880,7 @@ impl AIService {
                 });
             }
         }
-        *stream.last_activity.lock().await = tokio::time::Instant::now();
+        *stream.last_activity.lock().await = crate::rt::time::TimerInstant::now();
         // Counted while the map is still locked, so the reaper never sees the utterance
         // queued and not counted. The answer holds it: answered or dropped, it ends.
         let in_flight = InFlight::count(stream);
@@ -2124,7 +2151,7 @@ mod tests {
         })
         .unwrap();
         let service = AIService::new().unwrap();
-        tokio::time::timeout(Duration::from_secs(10), service.wait_loaded())
+        crate::rt::time::timeout(Duration::from_secs(10), service.wait_loaded())
             .await
             .expect("the load ends");
         assert!(service.llms.lock().await.contains_key(&id));
@@ -2337,7 +2364,7 @@ mod tests {
         // client's own 2,048 `num_ctx` fallback.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let _held = tokio::spawn(async move {
+        let _held = crate::rt::spawn(async move {
             let (_socket, _) = listener.accept().await.unwrap();
             std::future::pending::<()>().await;
         });
@@ -2355,7 +2382,7 @@ mod tests {
             .await
             .unwrap();
 
-        let budget = tokio::time::timeout(
+        let budget = crate::rt::time::timeout(
             Duration::from_secs(10),
             service.context_budget_bytes(&model),
         )
@@ -3281,7 +3308,8 @@ mod tests {
         most: AtomicUsize,
     }
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl RemoteChat for Counting {
         async fn chat(&self, _request: ChatRequest) -> Result<ChatReply> {
             let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
@@ -3493,7 +3521,7 @@ mod tests {
             health: EndpointHealth::default(),
         };
         let answer_after = |secs: u64| async move {
-            tokio::time::sleep(Duration::from_secs(secs)).await;
+            crate::rt::time::sleep(Duration::from_secs(secs)).await;
             anyhow::Ok(())
         };
 
@@ -3615,7 +3643,7 @@ mod stream_ownership_tests {
         );
 
         // The worker answers the user's utterance.
-        let worker = tokio::spawn(async move {
+        let worker = crate::rt::spawn(async move {
             let utterance = queue.recv().await.expect("the user's utterance");
             assert_eq!(utterance.samples, vec![0.5]);
             let _ = utterance.done.send(Ok(()));
@@ -3655,7 +3683,8 @@ mod remote_stream_tests {
         transcription::speech_fixture()[..samples].to_vec()
     }
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl RemoteTranscribe for Upstream {
         async fn transcribe(
             &self,
@@ -3723,8 +3752,8 @@ mod remote_stream_tests {
     /// Moves the last activity of stream `id` back past the reaper's timeout.
     async fn backdate(service: &AIService, id: &str) {
         let streams = service.transcription_streams.lock().await;
-        *streams[id].last_activity.lock().await =
-            tokio::time::Instant::now() - Duration::from_secs(TRANSCRIPTION_TIMEOUT_SECS + 1);
+        *streams[id].last_activity.lock().await = crate::rt::time::TimerInstant::now()
+            - Duration::from_secs(TRANSCRIPTION_TIMEOUT_SECS + 1);
     }
 
     async fn is_open(service: &AIService, id: &str) -> bool {
@@ -3780,7 +3809,7 @@ mod remote_stream_tests {
         let id = open(&service, None).await;
         let operator = RequestContext::operator_for_test();
         // The caller gives up while the utterance is upstream.
-        let gave_up = tokio::time::timeout(
+        let gave_up = crate::rt::time::timeout(
             Duration::from_millis(100),
             service.feed_transcription_stream(&id, utterance(64_000), &operator),
         )
@@ -4264,8 +4293,8 @@ mod stream_reaper_tests {
         drop(service.clone());
 
         let (session, _queue) = TranscriptionSession::for_test(None);
-        *session.last_activity.lock().await =
-            tokio::time::Instant::now() - Duration::from_secs(TRANSCRIPTION_TIMEOUT_SECS + 1);
+        *session.last_activity.lock().await = crate::rt::time::TimerInstant::now()
+            - Duration::from_secs(TRANSCRIPTION_TIMEOUT_SECS + 1);
         service
             .transcription_streams
             .lock()

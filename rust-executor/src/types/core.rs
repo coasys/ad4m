@@ -1167,6 +1167,45 @@ pub struct DetectedEndpoint {
     pub served_models: Vec<String>,
 }
 
+/// What `ai.detectEndpoints` found: the model servers, and what every probe of one
+/// `host:port` saw — so an operator looking at an empty list sees a refused or a
+/// CORS-blocked port instead of nothing.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointScan {
+    /// The model servers that answered, one per port and kind. Nothing is saved.
+    pub endpoints: Vec<DetectedEndpoint>,
+    /// What each probed `host:port` answered at the transport level, in probe order.
+    pub probes: Vec<EndpointProbe>,
+}
+
+/// What one probe of a loopback `host:port` saw.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointProbe {
+    /// The probed base URL (`http://host:port`).
+    pub base_url: Url,
+    pub state: EndpointProbeState,
+}
+
+/// What came back on one probed port.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, TS)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EndpointProbeState {
+    /// An HTTP answer came back. A model server's probe is also in `endpoints`; any
+    /// other service's is not.
+    Answered,
+    /// The connection was refused: nothing listens on the port.
+    Refused,
+    /// Something listens but the caller may not read the answer: the web executor's
+    /// probe that a server CORS-refuses (told from a dead port by a `no-cors` probe's
+    /// opaque answer). A native executor never produces it — outside a browser there
+    /// is no CORS.
+    Blocked,
+    /// The port took the connection but answered nothing inside the probe timeout.
+    Silent,
+}
+
 /// One model an endpoint lists.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
 #[serde(rename_all = "camelCase")]

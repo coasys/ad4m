@@ -22,19 +22,30 @@
 //      (server-link-language) and see each other's links. Chromium has no
 //      `CompressionStream('brotli')`, which the language's commit format needs: the Worker's
 //      Wasm brotli shim (web-executor/js/brotli-shim.ts) provides it.
-//   5. ADAM Connect, "Run ADAM in this browser": a minimal Connect app (connect-page.ts); the
+//   5. a mesh call between two contexts over the same link-server neighbourhood: offers,
+//      answers and ICE trickle over telepresence, `iceTransportPolicy: 'relay'` on both, and
+//      a local node-turn server (an E2E_DEPS dep): the pair is 'connected' only when media
+//      crosses the TURN allocation (`transportOf` answers 'relay'), remote video lands on a
+//      tile each side. E2E_SCREENSHOTS saves both pages.
+//   6. ADAM Connect, "Run ADAM in this browser": a minimal Connect app (connect-page.ts); the
 //      user picks the option, creates the agent, reloads, unlocks: same DID, through the client
 //      Connect hands out. Needs connect/'s deps (`pnpm install` at the root); else SKIP.
 //      E2E_SCREENSHOTS=<dir> saves screenshots of the option, the create and unlock views and
 //      the settings view there.
-//   6. Connect's default source: the executor package tarball (routed in place of the npm
+//   7. Connect's default source: the executor package tarball (routed in place of the npm
 //      registry), digest-checked against the digests baked into this Connect build, the Worker
 //      and its Wasm from blob: URLs: it boots and creates an agent.
-//   7. a cross-origin assetBaseUrl (a second server, CORS): the same, from that origin.
-//   8. a cross-origin worker.js that does not match the baked digest: refused, no Worker.
-//   9. the package source, a reload in between: the cold boot logs download → untar → verify
+//   8. a cross-origin assetBaseUrl (a second server, CORS): the same, from that origin.
+//   9. a cross-origin worker.js that does not match the baked digest: refused, no Worker.
+//  10. the package source, a reload in between: the cold boot logs download → untar → verify
 //      and misses the asset cache; the warm one hits it (no second fetch) — a cold-vs-warm
 //      boot timeline (`[ad4m boot]` lines + `browserprogress` events).
+//  11. the AI surface against a local stub OpenAI-compatible server: `ai.addEndpoint` /
+//      `addModel` / `addTask`, `ai.prompt` over `/v1/chat/completions`, and a transcription
+//      stream fed through the `ai.transcriptionFeed` op answering `transcription-text`.
+//  12. Connect's settings AI section in browser mode: "Scan this device" finds the stub on a
+//      well-known port (`ai.detectEndpoints`), "Use" registers the endpoint and models, and
+//      the defaults land in the dialog. E2E_SCREENSHOTS saves the scan and section shots.
 
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
@@ -42,7 +53,8 @@ import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promis
 import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { createSocket } from 'node:dgram';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -167,6 +179,79 @@ function serve(headers = {}) {
     }
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
+}
+
+// --- stub OpenAI-compatible server ----------------------------------------------------------
+// What the AI case needs: an OpenAI-shaped endpoint the Worker's reqwest (fetch) can reach —
+// `/v1/chat/completions` for `ai.prompt`, `/v1/audio/transcriptions` for the utterance feed,
+// `/v1/models` for the endpoint scan. CORS-open like a local Ollama (OLLAMA_ORIGINS=*).
+// `ports` (default just any free port): tried in order first — `ai.detectEndpoints` only
+// probes the well-known local ports, so the scan case binds one of them — then any.
+function listenOn(server, ports = []) {
+  return new Promise((resolve, reject) => {
+    const candidates = [...ports, 0];
+    const attempt = (i) => {
+      const onError = (err) => (i + 1 < candidates.length ? attempt(i + 1) : reject(err));
+      server.once('error', onError);
+      server.listen(candidates[i], '127.0.0.1', () => {
+        server.removeListener('error', onError);
+        resolve(server);
+      });
+    };
+    attempt(0);
+  });
+}
+
+function serveOpenAiStub(ports = []) {
+  const requests = [];
+  const server = createServer((req, res) => {
+    const cors = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': '*',
+      'access-control-allow-methods': '*',
+    };
+    const url = new URL(req.url, 'http://x');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      if (req.method === 'OPTIONS') { res.writeHead(204, cors).end(); return; }
+      requests.push(`${req.method} ${url.pathname}`);
+      const json = (payload) => res.writeHead(200, { ...cors, 'content-type': 'application/json' }).end(JSON.stringify(payload));
+      if (url.pathname === '/v1/models') {
+        json({ object: 'list', data: [{ id: 'stub-llm', object: 'model' }, { id: 'stub-whisper', object: 'model' }] });
+      } else if (url.pathname === '/v1/chat/completions') {
+        let stream = false;
+        try { stream = JSON.parse(body.toString()).stream === true; } catch { /* not JSON */ }
+        if (stream) {
+          // The interpretation/session paths stream; `ai.prompt` does not, but answer both.
+          res.writeHead(200, { ...cors, 'content-type': 'text/event-stream' }).end(
+            'data: {"choices":[{"delta":{"role":"assistant","content":"stub LLM reply"}}]}\n\n' +
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' +
+            'data: [DONE]\n\n');
+        } else {
+          json({ id: 'chatcmpl-1', object: 'chat.completion', created: 0, model: 'stub-llm',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'stub LLM reply' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
+        }
+      } else if (url.pathname === '/v1/audio/transcriptions') {
+        json({ text: 'stub transcript of the utterance' });
+      } else {
+        res.writeHead(404, cors).end();
+      }
+    });
+  });
+  return listenOn(server, ports).then(() => ({ server, requests }));
+}
+
+// A listening HTTP server that answers no CORS headers, like an Ollama without
+// OLLAMA_ORIGINS: the scan's reads fail, its `no-cors` probe answers opaque — the
+// probe reports BLOCKED ("listening, but this site may not read it"), not refused.
+function serveUncorsed(ports = []) {
+  const server = createServer((req, res) => {
+    res.writeHead(404).end();
+  });
+  return listenOn(server, ports);
 }
 
 // --- browser helpers ----------------------------------------------------------------------
@@ -606,6 +691,121 @@ const cases = [
     }
   }],
 
+  ['call: a mesh session between two contexts, media forced over a TURN relay', async () => {
+    // The Nico↔Josh diagnosis end-to-end: two web executors join one call over
+    // telepresence signalling (the link-server), and `iceTransportPolicy:
+    // 'relay'` on both means the pair connects only through a real TURN
+    // allocation — a local node-turn server, the same role coturn plays in
+    // production. `transportOf` answering 'relay' is the proof the call's
+    // media crossed it; the tiles on both pages prove frames flowed.
+    if (!existsSync(path.join(root, 'link-server/dist/index.js'))) {
+      fail('link-server/dist missing (cd link-server && npm ci && npm run build): the TURN case needs it');
+    }
+    let buildServerLinkBundle, spawnLinkServer, Turn;
+    try {
+      ({ buildServerLinkBundle } = await import('../server-link-bundle.mjs'));
+      ({ spawnLinkServer } = await import('../link-server-spawn.mjs'));
+      Turn = createRequire(path.join(depsDir, 'package.json'))('node-turn');
+    } catch (err) {
+      if (err.code === 'ERR_MODULE_NOT_FOUND' || err.code === 'MODULE_NOT_FOUND' ||
+          /Cannot find package|Cannot find module/.test(err.message)) {
+        fail(`call prerequisites missing (${err.message.split('\n')[0]}): the TURN case needs them`);
+      }
+      throw err;
+    }
+    // A free UDP port on loopback, so parallel CI runs do not collide.
+    const TURN_PORT = await new Promise((resolve, reject) => {
+      const probe = createSocket('udp4');
+      probe.once('error', reject);
+      probe.bind(0, '127.0.0.1', () => { const { port } = probe.address(); probe.close(() => resolve(port)); });
+    });
+    // A per-run credential, never committed: the relay only exists for this test.
+    const TURN_USER = `call-e2e-${randomBytes(4).toString('hex')}`;
+    const TURN_CREDENTIAL = randomBytes(18).toString('base64url');
+    const ROOM = { language: 'ad4m-web-e2e-call-room', roomId: 'e2e-call-room' };
+    const shots = process.env.E2E_SCREENSHOTS;
+    let turn, linkServer, ctxA, ctxB;
+    try {
+      // Loopback only: node-turn otherwise listens (and relays) on every interface.
+      turn = new Turn({
+        authMech: 'long-term',
+        credentials: { [TURN_USER]: TURN_CREDENTIAL },
+        realm: 'call-e2e',
+        listeningIps: ['127.0.0.1'],
+        relayIps: ['127.0.0.1'],
+        listeningPort: TURN_PORT,
+        debugLevel: 'ERROR',
+      });
+      turn.start();
+      linkServer = await spawnLinkServer();
+      ctxA = await browser.newContext();
+      ctxB = await browser.newContext();
+      const built = await buildServerLinkBundle({ serverUrl: linkServer.url, roomId: ROOM.roomId, hostKey: ROOM.language, outDir: out });
+      const bundleUrl = `${origin}/${path.basename(built.path)}`;
+      // What WE's deploy sets from VITE_ICE_SERVERS: TURN first. A fixed
+      // credential here — `secret` minting needs coturn's use-auth-secret,
+      // which node-turn does not implement.
+      const boot = { iceServers: [{ urls: [`turn:127.0.0.1:${TURN_PORT}`], username: TURN_USER, credential: TURN_CREDENTIAL }] };
+      const a = await openPage(ctxA, 'callA');
+      const b = await openPage(ctxB, 'callB');
+      await e(a, (cfg) => globalThis.e2e.single(null, cfg), boot);
+      await e(b, (cfg) => globalThis.e2e.single(null, cfg), boot);
+      const didA = (await rpc(a, 'agent.generate', { passphrase: 'a' })).did;
+      const didB = (await rpc(b, 'agent.generate', { passphrase: 'b' })).did;
+
+      const synced = (page, uuid) => async () =>
+        (await rpc(page, 'perspective.all')).find((p) => p.uuid === uuid && p.state === 'SYNCED');
+      const pa = (await rpc(a, 'perspective.create', { name: 'call-a' })).uuid;
+      await call(a, 'linkLanguage.attach', { perspectiveUuid: pa, languageAddress: ROOM.language, creator: true });
+      await call(a, 'localLanguage.load', { address: ROOM.language, bundleUrl });
+      await waitFor('A synced', synced(a, pa), 30000);
+      const pb = (await rpc(b, 'perspective.create', { name: 'call-b' })).uuid;
+      await call(b, 'linkLanguage.attach', { perspectiveUuid: pb, languageAddress: ROOM.language, creator: false });
+      await call(b, 'localLanguage.load', { address: ROOM.language, bundleUrl });
+      await waitFor('B synced', synced(b, pb), 30000);
+      const nhUrl = (await rpc(a, 'perspective.all')).find((p) => p.uuid === pa)?.sharedUrl;
+      if (!nhUrl) fail('the synced perspective has no sharedUrl');
+
+      // Relay only: no host or srflx pair can connect, so the pair either
+      // reaches 'connected' through the TURN allocation or not at all.
+      await e(a, () => globalThis.e2e.forceIcePolicy('relay'));
+      await e(b, () => globalThis.e2e.forceIcePolicy('relay'));
+      const joinA = await e(a, (o) => globalThis.e2e.callJoin(o), { perspectiveUuid: pa, callId: 'call-e2e', neighbourhoodUrl: nhUrl });
+      const joinB = await e(b, (o) => globalThis.e2e.callJoin(o), { perspectiveUuid: pb, callId: 'call-e2e', neighbourhoodUrl: nhUrl });
+      if (!joinA.sfuIceServers) fail(`A got no ICE servers from sfu.getConfig: ${JSON.stringify(joinA)}`);
+      if (!joinB.sfuIceServers) fail(`B got no ICE servers from sfu.getConfig: ${JSON.stringify(joinB)}`);
+
+      const relayed = (page) => async () => {
+        const s = await e(page, () => globalThis.e2e.callStatus());
+        return s.participants?.length === 1 && Object.values(s.states ?? {}).every((st) => st === 'connected')
+          && s.participants[0].transport === 'relay' && s;
+      };
+      const statusA = await waitFor('A relay-connected', relayed(a), 60000);
+      const statusB = await waitFor('B relay-connected', relayed(b), 60000);
+
+      // Frames must actually flow: the remote tile decodes B's canvas on A and back.
+      const flowing = (page) => async () => {
+        const s = await e(page, () => globalThis.e2e.callStatus());
+        return s.participants?.[0]?.video?.width > 0 && s;
+      };
+      await waitFor('A video flowing', flowing(a), 30000);
+      await waitFor('B video flowing', flowing(b), 30000);
+      if (shots) {
+        await a.screenshot({ path: path.join(shots, 'call-tile-A.png') });
+        await b.screenshot({ path: path.join(shots, 'call-tile-B.png') });
+      }
+      await e(a, () => globalThis.e2e.callLeave());
+      await e(b, () => globalThis.e2e.callLeave());
+      return `relay on both (${statusA.participants[0].id.slice(-12)}), ${joinA.sfuIceServers} ICE servers each, ` +
+        `A: ${statusA.participants[0].agent === didB ? 'B' : '??'} on tile, video flowing, via node-turn :${TURN_PORT}`;
+    } finally {
+      await ctxA?.close().catch(() => {});
+      await ctxB?.close().catch(() => {});
+      await linkServer?.close().catch(() => {});
+      try { turn?.stop(); } catch { /* never started */ }
+    }
+  }],
+
   ['connect: run ADAM in this browser, reload, unlock, same DID', async () => {
     if (!existsSync(path.join(out, 'connect.js'))) {
       throw new Skip("connect/ deps missing (pnpm install at the root): Connect's page was not built");
@@ -779,6 +979,49 @@ const cases = [
       return `1 package fetch; ready at ${readyAt(coldProgress)} ms cold, ${readyAt(warmProgress)} ms warm`;
     } finally {
       await context.close();
+    }
+  }],
+
+  // The AI surface end to end in a real browser: the page registers an OpenAI-compatible
+  // endpoint + models over `ai.add*` RPCs, an `ai.prompt` runs chat/completions, and a
+  // transcription stream's utterance feed (`ai.transcriptionFeed` worker op — the web
+  // executor's half of `POST /api/v1/ai/transcription/feed`) comes back as a pushed
+  // `transcription-text` event. Against the stub server, in the real Worker.
+  ['AI: endpoint registration, ai.prompt, and a fed utterance returns transcription-text', async () => {
+    const stub = await serveOpenAiStub();
+    const context = await diskContext();
+    try {
+      const baseUrl = `http://127.0.0.1:${stub.server.address().port}`;
+      const page = await openPage(context, 'ai');
+      await e(page, () => globalThis.e2e.single());
+      await rpc(page, 'agent.generate', { passphrase: PASS });
+      const endpoint = await rpc(page, 'ai.addEndpoint', {
+        name: 'stub', kind: 'OPEN_AI_COMPATIBLE', baseUrl, apiKey: 'sk-stub',
+        capabilities: ['chat', 'transcription'],
+      });
+      if (!endpoint?.id) fail(`addEndpoint: ${JSON.stringify(endpoint)}`);
+      const llmId = await rpc(page, 'ai.addModel', { model: { name: 'stub llm', modelType: 'LLM', endpointId: endpoint.id, remoteModel: 'stub-llm' } });
+      const whisperId = await rpc(page, 'ai.addModel', { model: { name: 'stub whisper', modelType: 'TRANSCRIPTION', endpointId: endpoint.id, remoteModel: 'stub-whisper' } });
+      const task = await rpc(page, 'ai.addTask', { task: { name: 'stub task', modelId: llmId, systemPrompt: 'You are a stub.', promptExamples: [] } });
+      const answer = await rpc(page, 'ai.prompt', { taskId: task.taskId, prompt: 'say hi' });
+      if (answer !== 'stub LLM reply') fail(`ai.prompt answered ${JSON.stringify(answer)}`);
+      // The pushed event needs an opt-in first (events.watch), like any other event.
+      await rpc(page, 'events.watch', { 'transcription-text': null });
+      const streamId = await rpc(page, 'ai.transcriptionOpen', { modelId: whisperId });
+      await e(page, (id) => globalThis.e2e.feed([id], new Array(16000).fill(0.01)), streamId);
+      const event = await waitFor('a transcription-text event', () =>
+        e(page, () => globalThis.e2e.events().find((ev) => ev.type === 'transcription-text')), 15000);
+      const text = event.text ?? event.data?.text;
+      if (text !== 'stub transcript of the utterance') fail(`transcription-text ${JSON.stringify(event)}`);
+      await rpc(page, 'ai.transcriptionClose', { streamId });
+      const got = stub.requests.join(', ');
+      for (const path of ['/v1/chat/completions', '/v1/audio/transcriptions'])
+        if (!stub.requests.some((r) => r.endsWith(path))) fail(`stub never saw POST ${path} (got ${got})`);
+      return `endpoint ${endpoint.id.slice(0, 8)}…; prompt answered "${answer}"; fed 16000 samples, ` +
+        `transcription-text "${text}" pushed; stub saw ${got}`;
+    } finally {
+      await context.close();
+      stub.server.close();
     }
   }],
 ];

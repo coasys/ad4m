@@ -21,7 +21,6 @@
 //! injecting them into the system prompt.
 
 use anyhow::{anyhow, Result};
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -53,6 +52,16 @@ const FALLBACK_NUM_CTX: u32 = 2_048;
 /// can take minutes.
 const REQUEST_TIMEOUT: Duration = super::http::CHAT_REQUEST_TIMEOUT;
 
+/// The chat client's HTTP client. On native its requests bound at
+/// [`REQUEST_TIMEOUT`]; wasm32's fetch backend has no request timeout, so the
+/// bound is `send_within`'s at the sends.
+fn ollama_http() -> reqwest::Client {
+    let builder = reqwest::Client::builder();
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = builder.timeout(REQUEST_TIMEOUT);
+    builder.build().unwrap_or_default()
+}
+
 pub struct OllamaChat {
     http: reqwest::Client,
     /// Base URL with `/api/chat` appended.
@@ -83,10 +92,7 @@ impl OllamaChat {
         let trimmed = base_url.as_str().trim_end_matches('/');
         let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
         Self {
-            http: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
+            http: ollama_http(),
             endpoint: format!("{root}/api/chat"),
             base: root.to_string(),
             model_ctx_cache: Mutex::new(HashMap::new()),
@@ -195,12 +201,15 @@ impl OllamaChat {
     /// failed (nothing is known); `Some(false)` is an answer.
     async fn query_model_show(&self, model: &str) -> (Option<u32>, Option<bool>) {
         let url = format!("{}/api/show", self.base);
-        let response = match self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({ "model": model }))
-            .send()
-            .await
+        let response = match super::http::send_within(
+            self.http
+                .post(&url)
+                .json(&serde_json::json!({ "model": model })),
+            &url,
+            "",
+            REQUEST_TIMEOUT,
+        )
+        .await
         {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
@@ -293,16 +302,17 @@ pub(super) fn ollama_root(base_url: &Url) -> String {
 /// Which models are pulled — `GET {base}/api/tags` — and what each does, from
 /// `POST /api/show`. No auth: Ollama runs without credentials.
 pub struct OllamaDiscover {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
+    /// The client's bound, kept for `fetch_json`'s send wrap on wasm32.
+    timeout: std::time::Duration,
     root: String,
 }
 
 impl OllamaDiscover {
     pub fn new(base_url: Url, timeout: Duration) -> Self {
         Self {
-            http: super::http::credentialed_http(timeout)
-                .build()
-                .expect("the HTTP client builds"),
+            http: super::http::credentialed_client(timeout),
+            timeout,
             root: ollama_root(&base_url),
         }
     }
@@ -311,11 +321,15 @@ impl OllamaDiscover {
     /// describe gets the guess from its name.
     async fn describe(&self, name: String) -> DiscoveredModel {
         let url = format!("{}/api/show", self.root);
-        let request = self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({ "model": name }));
-        let show = super::http::fetch_json(request, &url, "").await.ok();
+        let show = match super::http::usable(&self.http) {
+            Ok(http) => {
+                let request = http.post(&url).json(&serde_json::json!({ "model": name }));
+                super::http::fetch_json(request, &url, "", self.timeout)
+                    .await
+                    .ok()
+            }
+            Err(_) => None,
+        };
         let mut capabilities: Vec<AiCapability> = show
             .as_ref()
             .and_then(|show| show.get("capabilities")?.as_array().cloned())
@@ -347,11 +361,18 @@ impl OllamaDiscover {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl Discover for OllamaDiscover {
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>> {
         let url = format!("{}/api/tags", self.root);
-        let json = super::http::fetch_json(self.http.get(&url), &url, "").await?;
+        let json = super::http::fetch_json(
+            super::http::usable(&self.http)?.get(&url),
+            &url,
+            "",
+            self.timeout,
+        )
+        .await?;
         // A 200 without the list is no listing: the endpoint would count as reachable.
         if !json.get("models").is_some_and(|models| models.is_array()) {
             return Err(anyhow!("{url} answered without a model list"));
@@ -414,16 +435,19 @@ pub async fn pull_model(
     let url = format!("{}/api/pull", ollama_root(base_url));
     // No overall timeout: a pull runs as long as the download does. A stall is caught
     // before the answer starts and per line after.
-    let http = reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    // wasm32's fetch backend exposes neither redirects nor a connect timeout;
+    // `PULL_IDLE_TIMEOUT` below still bounds the wait for the response headers.
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = builder
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .expect("the HTTP client builds");
+        .connect_timeout(Duration::from_secs(10));
+    let http = builder.build().expect("the HTTP client builds");
     let request = http
         .post(&url)
         .json(&serde_json::json!({ "model": model, "stream": true }))
         .send();
-    let response = tokio::time::timeout(PULL_IDLE_TIMEOUT, request)
+    let response = crate::rt::time::timeout(PULL_IDLE_TIMEOUT, request)
         .await
         .map_err(|_| anyhow!("{url} did not answer the pull of {model} in {PULL_IDLE_TIMEOUT:?}"))?
         .map_err(|e| anyhow!("Could not reach {url}: {e}"))?;
@@ -436,9 +460,9 @@ pub async fn pull_model(
     let mut stream = response.bytes_stream();
     let mut buffer: Vec<u8> = Vec::new();
     // Moved by each progress line only: bytes that never end a line are no progress.
-    let mut deadline = tokio::time::Instant::now() + PULL_IDLE_TIMEOUT;
+    let mut deadline = crate::rt::time::TimerInstant::now() + PULL_IDLE_TIMEOUT;
     loop {
-        let next = tokio::time::timeout_at(deadline, stream.next())
+        let next = crate::rt::time::timeout_at(deadline, stream.next())
             .await
             .map_err(|_| {
                 anyhow!("The pull of {model} stalled: no progress for {PULL_IDLE_TIMEOUT:?}")
@@ -452,7 +476,7 @@ pub async fn pull_model(
         while let Some(newline) = buffer.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buffer.drain(..=newline).collect();
             if let Some(progress) = pull_progress(&String::from_utf8_lossy(&line))? {
-                deadline = tokio::time::Instant::now() + PULL_IDLE_TIMEOUT;
+                deadline = crate::rt::time::TimerInstant::now() + PULL_IDLE_TIMEOUT;
                 let done = progress.status == "success";
                 on_progress(progress);
                 if done {
@@ -471,21 +495,37 @@ pub async fn pull_model(
 
 /// Delete `model` from the Ollama at `base_url` (`DELETE /api/delete`).
 pub async fn delete_model(base_url: &Url, model: &str) -> Result<()> {
+    delete_model_within(base_url, model, Duration::from_secs(30)).await
+}
+
+/// [`delete_model`] with an explicit `deadline`. One deadline covers the send and the
+/// error-body read: on wasm, fetch resolves the send at the headers, so a server that
+/// answers an error status and stalls its body would otherwise hold the read for ever.
+pub async fn delete_model_within(base_url: &Url, model: &str, deadline: Duration) -> Result<()> {
     let url = format!("{}/api/delete", ollama_root(base_url));
-    let response = super::http::credentialed_http(Duration::from_secs(30))
-        .build()
-        .expect("the HTTP client builds")
+    let request = super::http::usable(&super::http::credentialed_client(deadline))?
         .delete(&url)
-        .json(&serde_json::json!({ "model": model }))
-        .send()
-        .await
-        .map_err(|e| anyhow!("Could not reach {url}: {e}"))?;
-    if !response.status().is_success() {
-        return Err(super::http::UpstreamStatus::read(response, &url, "")
+        .json(&serde_json::json!({ "model": model }));
+    let attempt = async {
+        let response = super::http::send_within(request, &url, "", deadline)
             .await
-            .into());
+            .map_err(|e| anyhow!("Could not reach {url}: {e}"))?;
+        if !response.status().is_success() {
+            return Err(super::http::UpstreamStatus::read(response, &url, "")
+                .await
+                .into());
+        }
+        Ok(())
+    };
+    match crate::rt::time::timeout(deadline, attempt).await {
+        Ok(answer) => answer,
+        Err(_) => Err(super::http::UpstreamUnreachable {
+            url: url.clone(),
+            timed_out: true,
+            detail: format!("no complete answer in {deadline:?}"),
+        }
+        .into()),
     }
-    Ok(())
 }
 
 /// Extract model names from Ollama's `/api/tags` response.
@@ -679,7 +719,8 @@ fn extract_tool_calls(wire_calls: &[WireToolCall]) -> Vec<ToolCall> {
 // Trait implementation
 // ---------------------------------------------------------------------------
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl RemoteChat for OllamaChat {
     fn supports_native_tools(&self) -> bool {
         true
@@ -701,13 +742,13 @@ impl RemoteChat for OllamaChat {
         request.refuse_openai_options("Ollama's native API")?;
         let body = self.request_body(&request, false).await;
 
-        let response = self
-            .http
-            .post(&self.endpoint)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| super::http::UpstreamUnreachable::new(&self.endpoint, &e, ""))?;
+        let response = super::http::send_within(
+            self.http.post(&self.endpoint).json(&body),
+            &self.endpoint,
+            "",
+            REQUEST_TIMEOUT,
+        )
+        .await?;
 
         if !response.status().is_success() {
             let error: anyhow::Error =
@@ -755,13 +796,13 @@ impl RemoteChat for OllamaChat {
         request.refuse_openai_options("Ollama's native API")?;
         let body = self.request_body(&request, true).await;
 
-        let response = self
-            .http
-            .post(&self.endpoint)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| super::http::UpstreamUnreachable::new(&self.endpoint, &e, ""))?;
+        let response = super::http::send_within(
+            self.http.post(&self.endpoint).json(&body),
+            &self.endpoint,
+            "",
+            REQUEST_TIMEOUT,
+        )
+        .await?;
 
         if !response.status().is_success() {
             let error: anyhow::Error =
@@ -1912,7 +1953,7 @@ mod wire_tests {
     async fn a_pull_with_no_answer_times_out() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let silent = tokio::spawn(async move {
+        let silent = crate::rt::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             // Hold the connection open, unanswered.
             std::future::pending::<()>().await;

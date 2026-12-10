@@ -1,14 +1,14 @@
 # web/stubs/ — agent guide
 
 The modules the web executor (wasm32) does not run, as hand-written stubs. `lib_wasm.rs`
-declares each by path at the crate root (`crate::languages`, `crate::ai_service`, ...), so
+declares each by path at the crate root (`crate::languages`, `crate::ai_sessions`, ...), so
 ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` and
 `agent_session.rs` the same way, next to S7's native-only gates.
 
 | File | Real (native file by `#[path]`) | Stubbed |
 |---|---|---|
 | `languages/` | `capability`, `error`, `literal`, `byte_array` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; `get_agent_language` answers the seed's `agentLanguage` pin; `expression_create` / `get_expression` answer for `literal`, see the rule exception; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
-| `ai_service.rs` | — | `AIService` (never there), config AI keys as opaque JSON, `CreditGate`, `ProgressEvent`, `Backend`, three pure helpers |
+| `ai_service/` | all of it (the real module compiles: the `ai.*` RPCs, the OpenAI-compatible providers over `fetch`, the utterance feed) — declared in `lib_wasm.rs`, not here | `ai_harness.rs`: the tool-calling loop (`interpretation`/`agent_session` never run, so only the `CreditGate` ring 2 names is here). `ai_local.rs`: `local/` (child processes, model files — a tab runs no model server); every `local::` item the shared files name answers as native does when nothing is installed. Both declared by `#[path]` inside `ai_service/mod.rs` |
 | `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
 | `identity.rs` | `types`, `verdict`; `check_signed*` verify for real (see below) | `service()` always 503, no `did:scid`, no anchor, no key map |
 | `runtime_service.rs` | `notification_access` | `RuntimeService` without a seed |

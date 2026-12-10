@@ -24,16 +24,11 @@ use std::sync::Arc;
 pub const UNSUPPORTED: &[&str] = &[
     // agent.* (key-login signing: no did:scid identity in the tab)
     "agent.signSessionStatement",
-    // ai.* (no model service, endpoints, transcription or agent sessions)
-    "ai.addEndpoint",
-    "ai.addModel",
-    "ai.addTask",
-    "ai.deleteUpstreamModel",
-    "ai.detectEndpoints",
-    "ai.discoverModels",
-    "ai.embed",
-    "ai.endpoints",
-    "ai.getDefaultModel",
+    // ai.*: the service runs — its endpoints are reached by fetch, and the binary
+    // transcription feed the SDK posts to `/ai/transcription/feed` is routed by the
+    // page's fetchImpl to `web::ai::transcription_feed`. What stays unsupported:
+    // `local*` (no child processes) and `session*` (the harness's tool-calling loop
+    // is native-only).
     "ai.localHardware",
     "ai.localInstall",
     "ai.localPlan",
@@ -41,13 +36,6 @@ pub const UNSUPPORTED: &[&str] = &[
     "ai.localStart",
     "ai.localStatus",
     "ai.localStop",
-    "ai.modelStatus",
-    "ai.models",
-    "ai.prompt",
-    "ai.pullModel",
-    "ai.removeEndpoint",
-    "ai.removeModel",
-    "ai.removeTask",
     "ai.sessionCancel",
     "ai.sessionCreate",
     "ai.sessionDelete",
@@ -55,13 +43,6 @@ pub const UNSUPPORTED: &[&str] = &[
     "ai.sessionMessages",
     "ai.sessionSend",
     "ai.sessionUpdate",
-    "ai.setDefaultModel",
-    "ai.tasks",
-    "ai.transcriptionClose",
-    "ai.transcriptionOpen",
-    "ai.updateEndpoint",
-    "ai.updateModel",
-    "ai.updateTask",
     // expression.* interactions (the language host's export table has no
     // interaction dispatch; get/getMany/getRaw/create are real)
     "expression.interact",
@@ -161,7 +142,8 @@ pub const UNSUPPORTED: &[&str] = &[
     "runtime.unytWalletHistory",
     "runtime.updateNotification",
     "runtime.verifySignature",
-    // sfu.* (no SFU client in the tab)
+    // sfu.* (no SFU client in the tab; `sfu.getConfig` is served: mesh mode
+    // and this node's ICE servers)
     "sfu.addIceCandidate",
     "sfu.callAnswerServerOffer",
     "sfu.callJoin",
@@ -171,7 +153,6 @@ pub const UNSUPPORTED: &[&str] = &[
     "sfu.callSetQualityPreference",
     "sfu.cascadeStatus",
     "sfu.ensureMembership",
-    "sfu.getConfig",
     "sfu.listRooms",
     "sfu.qualityPreferences",
     "sfu.sendData",

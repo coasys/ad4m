@@ -47,6 +47,13 @@ pub struct BootConfig {
     /// (`{"storagePath": "<dir>"}` gives a store language its shared dir).
     #[serde(default)]
     pub seed: Option<BootSeed>,
+    /// The ICE servers `sfu.getConfig` hands out for calls — the native
+    /// config's `sfu_ice_servers` over the boot channel instead of a file.
+    /// This node hosts no SFU, but the mesh calls it serves go over the same
+    /// servers; an entry's shared `secret` mints per-member credentials.
+    /// Absent or empty: the SDK falls back to public STUN.
+    #[serde(default)]
+    pub ice_servers: Option<Vec<crate::sfu::IceServerSetting>>,
 }
 
 /// `BootConfig.seed`: a `BootstrapSeed` (runtime_service/mod.rs) with the
@@ -82,22 +89,12 @@ pub struct BootSeed {
     /// them (a JSON object, e.g. `{"storagePath": "<dir>"}`).
     #[serde(default)]
     pub language_settings: std::collections::HashMap<String, serde_json::Value>,
-    /// The seed's `identityStore` (`runtime_service::IdentityStoreSeed` on
-    /// native, the same wire shape): the store URL and keys the agent
-    /// language's `storeUrl`/`storeKeys` settings carry.
+    /// The seed's `identityStore` (`runtime_service::IdentityStoreSeed` —
+    /// the native wire type, shared through the stub's `seed` re-export):
+    /// the store URL and keys the agent language's `storeUrl`/`storeKeys`
+    /// settings carry.
     #[serde(default)]
-    pub identity_store: Option<IdentityStoreSeed>,
-}
-
-/// `IdentityStoreSeed` (runtime_service/mod.rs) for the web executor's own
-/// seed: its module is a stub here, so the wire type lives with the seed
-/// that carries it. Same fields, same names.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IdentityStoreSeed {
-    pub url: String,
-    #[serde(default)]
-    pub keys: Vec<String>,
+    pub identity_store: Option<crate::runtime_service::IdentityStoreSeed>,
 }
 
 thread_local! {
@@ -172,6 +169,7 @@ pub fn boot(config_json: &str) -> Result<(), String> {
     config.connect_holochain = Some(false);
     config.language_language_only = Some(boot_config.language_language_only.unwrap_or(false));
     config.run_dapp_server = Some(false);
+    config.sfu_ice_servers = boot_config.ice_servers;
     crate::config::set_global_config(config);
 
     // On the backend `web::db::open_storage` chose before boot (phase A2); `:memory:` when
@@ -197,6 +195,20 @@ pub fn boot(config_json: &str) -> Result<(), String> {
     // the Oxigraph stores themselves are in memory and are rebuilt from SQLite link rows at boot.
     crate::perspectives::open_at_start();
 
+    // The AI service, in the background — native `run()` awaits it, the page's first `ai.*`
+    // call waits on `global_instance()` instead. The health loop follows it, as native.
+    // `endpoints::config::apply` is not run: `Ad4mConfig::unprepared` names no AI settings
+    // (a seed cannot carry one — `ai_endpoints`' keys come from the environment, which a
+    // Worker has none of). The page registers its endpoints through `ai.addEndpoint`, into
+    // the same `ai_endpoints` table the config would.
+    crate::rt::spawn(async {
+        if let Err(e) = crate::ai_service::AIService::init_global_instance().await {
+            log::warn!("the AI service did not start: {e}");
+            return;
+        }
+        crate::ai_service::endpoints::spawn_health_loop();
+    });
+
     let operator = RequestContext::open("", &None, ListenerReach::Loopback)
         .map_err(|e| format!("operator session: {e}"))?;
     debug_assert!(operator.is_operator());
@@ -219,6 +231,12 @@ pub fn boot(config_json: &str) -> Result<(), String> {
 /// The handler map, once booted: every connection dispatches through it.
 pub(crate) fn handlers() -> Option<Arc<HandlerMap>> {
     CORE.with(|core| core.borrow().as_ref().map(|core| core.handlers.clone()))
+}
+
+/// The boot's operator context: every `ai.*` call the page's own ops make
+/// (`web::ai::transcription_feed`) runs as it, as a WorkerSocket connection does.
+pub(crate) fn operator() -> Option<Arc<RequestContext>> {
+    CORE.with(|core| core.borrow().as_ref().map(|core| core.operator.clone()))
 }
 
 /// One request frame in, its reply frame out, as on the RPC socket (`api/ws_rpc.rs`):
