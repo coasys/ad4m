@@ -25,6 +25,7 @@ path = "src/ad4m_executor.rs"
 default = []
 
 [dependencies]
+sha2 = "0.10.8"
 ad4m-client = { path = "../rust-client", version="0.13.1-staging.28" }
 ad4m-executor = { path = "../rust-executor", version="0.13.1-staging.28" }
 anyhow = "1.0.65"
@@ -41,6 +42,8 @@ unicode-width = "0.1"
 rand = "0.8"
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }
+reqwest = { version = "0.11.20", features = ["json", "native-tls"] }
+tempfile = "3"
 colour = "0.7.0"
 syntect = "5.0"
 serde_cbor = "0.11"
@@ -50,7 +53,7 @@ crossterm = "0.27.0"
 qrcode = { version = "0.14", default-features = false }
 
 [dev-dependencies]
-tempfile = "3"
+mockito = "1"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }

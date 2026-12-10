@@ -243,11 +243,13 @@ rocket = "0.5.0"
 # on 0.7.0 stable).
 # Bumped to HC 0.7.1 so AD4M can share cells with stock 0.7.1 conductors such
 # as the Acorn desktop app (0.7.1 changed the CapGrant shape), then to 0.7.2
-# (memory-leak and warrant fixes): coasys fork branch 0.7.2-space-override-coasys
-# = upstream holochain-0.7.2 + our space-override / network-readiness commits.
-holochain = { version = "0.7.2", default-features = false, features = ["test_utils", "encryption", "schema", "wasmer-sys-cranelift"], git = "https://github.com/coasys/holochain.git", branch = "0.7.2-space-override-coasys" }
-holochain_cli_bundle = { version = "0.7.2", git = "https://github.com/coasys/holochain.git", branch = "0.7.2-space-override-coasys" }
-holochain_types = { version = "0.7.2", git = "https://github.com/coasys/holochain.git", branch = "0.7.2-space-override-coasys" }
+# (memory-leak and warrant fixes) on 0.7.2-space-override-coasys. Per-space
+# relay auth lives on the unmerged descendant feat/relay-auth-per-space.
+# Cargo.lock pins the rev. DNA crates stay on 0.7.2-space-override-coasys:
+# this commit does not change hdk, hdi, or holo_hash.
+holochain = { version = "0.7.2", default-features = false, features = ["test_utils", "encryption", "schema", "wasmer-sys-cranelift"], git = "https://github.com/coasys/holochain.git", branch = "feat/relay-auth-per-space" }
+holochain_cli_bundle = { version = "0.7.2", git = "https://github.com/coasys/holochain.git", branch = "feat/relay-auth-per-space" }
+holochain_types = { version = "0.7.2", git = "https://github.com/coasys/holochain.git", branch = "feat/relay-auth-per-space" }
 # Bumped from 0.6.3 to 0.7.1 to match HC 0.7.0 stable (which pins lair 0.7.1), then to
 # 0.9.0 for HC 0.7.2 (patched to coasys 0.9.0-coasys-rusqlite-0.40 in the root Cargo.toml).
 # Using upstream lair 0.7.1 directly — no fork needed anymore. The old
@@ -320,7 +322,7 @@ rcgen = "0.14"
 # reachable through `holochain::prelude`, needed directly for the canned
 # `AppInfo.installed_at` in the per-language agent key mock-dispatch tests
 # (issue #1099, dispatch/tests.rs).
-holochain_timestamp = { version = "0.7.2", git = "https://github.com/coasys/holochain.git", branch = "0.7.2-space-override-coasys" }
+holochain_timestamp = { version = "0.7.2", git = "https://github.com/coasys/holochain.git", branch = "feat/relay-auth-per-space" }
 maplit = "1.0.2"
 lazy_static = "1.4.0"
 itertools = "0.10.1"
