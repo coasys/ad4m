@@ -651,15 +651,15 @@ export default class Ad4mConnect extends EventTarget {
     if (agent?.booted && this.ad4mClient) {
       try {
         const handles = await this.ad4mClient.perspective.all();
-        perspectives = await Promise.all((handles ?? []).map(async (p: any) => ({
+        perspectives = (handles ?? []).map((p: any) => ({
           uuid: p.uuid,
           name: p.name ?? null,
           state: p.state ?? '',
           sharedUrl: p.neighbourhood ? (p.sharedUrl ?? null) : null,
-          linkCount: await this.ad4mClient!.perspective.snapshotByUUID(p.uuid)
-            .then((snapshot) => snapshot?.links.length ?? null)
-            .catch(() => null),
-        })));
+          // No count here: the only way to get one was a full perspective.snapshot, which
+          // is hundreds of MB for a large neighbourhood and ran on every status refresh.
+          linkCount: null,
+        }));
       } catch {
         perspectives = null;
       }
