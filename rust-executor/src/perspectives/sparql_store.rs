@@ -3902,7 +3902,15 @@ impl SparqlStore {
                     );
                     continue;
                 }
-                write_link_quads(&mut tx, link, explicit_status(link)?, *own)?;
+                let status = link.status.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "Refusing to reload a link without an explicit local/shared status: {} -[{}]-> {}",
+                        link.data.source,
+                        link.data.predicate.as_deref().unwrap_or(""),
+                        link.data.target
+                    )
+                })?;
+                write_link_quads(&mut tx, link, status, *own)?;
             }
             tx.commit()?;
             self.note_write(WriteDelta::Other);
