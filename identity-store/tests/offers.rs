@@ -7,20 +7,13 @@ use std::time::{Duration, Instant};
 
 use ad4m_identity_core::build;
 use ad4m_identity_core::link::{match_code, OfferKind, CONFIRM_GRACE_S};
-use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
+use ad4m_identity_core::{DeviceKey, KeyLife};
 use axum::http::StatusCode;
 use identity_store::Fault;
 use serde_json::{json, Value};
 
 use common::agent::{enc_of, Device, Person};
-use common::{TestStore, T0};
-
-fn bot_scope() -> BotScope {
-    BotScope {
-        can: vec!["read".into(), "write".into()],
-        expires: T0 + 86_400,
-    }
-}
+use common::TestStore;
 
 async fn list(t: &TestStore, person: &Person, wait: Option<u64>) -> common::Reply {
     let path = format!("/v1/offers/{}", person.scid());
@@ -43,7 +36,7 @@ async fn an_offer_is_claimed_listed_and_spent_once_by_its_add() {
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    let (offer, s) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, s) = alice.offer(OfferKind::Device, None, t.now() + 300);
     let id = offer.offer.offer_id.clone();
     let reply = t.open_offer(&offer).await;
     assert_eq!(reply.status, StatusCode::CREATED);
@@ -130,7 +123,7 @@ async fn an_add_without_a_confirmed_claim_is_refused() {
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    let (offer, s) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, s) = alice.offer(OfferKind::Device, None, t.now() + 300);
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
     let claim = phone.claim(&alice.scid(), &offer.offer.offer_id, s, false);
     let view = phone.view(&claim, t.now());
@@ -141,7 +134,7 @@ async fn an_add_without_a_confirmed_claim_is_refused() {
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
     assert_eq!(reply.body["error"], "claim");
     // An add naming no offer of this identity.
-    let (unopened, _) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (unopened, _) = alice.offer(OfferKind::Device, None, t.now() + 300);
     let add = alice.add_claimed(&unopened.offer, &view);
     let reply = t.append(&alice.scid(), &[&add]).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
@@ -157,9 +150,7 @@ async fn rule_a7_fails_on_each_condition_alone() {
 
     // 4: the added key is not the claimed one (another key, same co-signature).
     let phone = Device::new("alice phone");
-    let (offer, view) = t
-        .claimed_offer(&mut alice, &phone, OfferKind::Device, None)
-        .await;
+    let (offer, view) = t.claimed_offer(&mut alice, &phone, OfferKind::Device).await;
     let other = Device::new("swapped");
     let mut swapped = view.clone();
     swapped.device_key = other.sign_key();
@@ -190,7 +181,6 @@ async fn rule_a7_fails_on_each_condition_alone() {
     // 5: a device offer added as a bot key.
     let mut bot_offer = offer.offer.clone();
     bot_offer.kind = OfferKind::Bot;
-    bot_offer.bot = Some(bot_scope());
     let add = alice.add_claimed(&bot_offer, &view);
     assert_eq!(
         t.append(&alice.scid(), &[&add]).await.body["error"],
@@ -211,25 +201,12 @@ async fn rule_a7_fails_on_each_condition_alone() {
     // The add that fits passes.
     assert_eq!(t.append_push(&mut alice, add).await.status, StatusCode::OK);
 
-    // 5: a bot offer added without the bot mark, or with another scope.
+    // 5: a bot offer added without the bot mark.
     let bot = Device::new("alice bot");
-    let (offer, view) = t
-        .claimed_offer(&mut alice, &bot, OfferKind::Bot, Some(bot_scope()))
-        .await;
+    let (offer, view) = t.claimed_offer(&mut alice, &bot, OfferKind::Bot).await;
     let mut device_offer = offer.offer.clone();
     device_offer.kind = OfferKind::Device;
-    device_offer.bot = None;
     let add = alice.add_claimed(&device_offer, &view);
-    assert_eq!(
-        t.append(&alice.scid(), &[&add]).await.body["error"],
-        "claim"
-    );
-    let mut wider = offer.offer.clone();
-    wider.bot = Some(BotScope {
-        can: vec!["read".into(), "write".into(), "join".into()],
-        expires: T0 + 86_400,
-    });
-    let add = alice.add_claimed(&wider, &view);
     assert_eq!(
         t.append(&alice.scid(), &[&add]).await.body["error"],
         "claim"
@@ -239,9 +216,7 @@ async fn rule_a7_fails_on_each_condition_alone() {
 
     // 3: past expires + the confirm grace.
     let late = Device::new("alice late");
-    let (offer, view) = t
-        .claimed_offer(&mut alice, &late, OfferKind::Device, None)
-        .await;
+    let (offer, view) = t.claimed_offer(&mut alice, &late, OfferKind::Device).await;
     t.set_now(offer.offer.expires + CONFIRM_GRACE_S);
     let add = alice.add_claimed(&offer.offer, &view);
     let reply = t.append(&alice.scid(), &[&add]).await;
@@ -253,7 +228,7 @@ async fn rule_a7_fails_on_each_condition_alone() {
     // 2 and 1: a rotate supersedes the claimed offer; its add then names no claimed offer.
     let tablet = Device::new("alice tablet");
     let (offer, view) = t
-        .claimed_offer(&mut alice, &tablet, OfferKind::Device, None)
+        .claimed_offer(&mut alice, &tablet, OfferKind::Device)
         .await;
     let rotate = alice.rotate(&[]);
     assert_eq!(
@@ -277,7 +252,7 @@ async fn offers_by_a_device_key_by_an_old_master_or_at_a_moved_head_are_refused_
     t.publish(&alice).await;
 
     // Signed by a device key.
-    let (mut offer, _) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (mut offer, _) = alice.offer(OfferKind::Device, None, t.now() + 300);
     offer.by.key_id = "d1".into();
     let bytes = ad4m_identity_core::link::offer_signing_bytes(&offer.offer, &offer.by).unwrap();
     offer.sig =
@@ -287,23 +262,19 @@ async fn offers_by_a_device_key_by_an_old_master_or_at_a_moved_head_are_refused_
     assert_eq!(reply.body["error"], "signer");
 
     // More than 300 s ahead: 400.
-    let (offer, _) = alice.offer(OfferKind::Device, None, None, t.now() + 301);
-    assert_eq!(t.open_offer(&offer).await.status, StatusCode::BAD_REQUEST);
-    // A bot offer without its scope: 400.
-    let (mut offer, _) = alice.offer(OfferKind::Bot, None, Some(bot_scope()), t.now() + 300);
-    offer.offer.bot = None;
+    let (offer, _) = alice.offer(OfferKind::Device, None, t.now() + 301);
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::BAD_REQUEST);
 
     // At a moved head: 409 with the head.
-    let (stale, _) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (stale, _) = alice.offer(OfferKind::Device, None, t.now() + 300);
     let phone = Device::new("alice phone");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
     let reply = t.open_offer(&stale).await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
     assert_eq!(reply.body["head"]["seq"], 1);
 
     // By the old master after a rotation.
-    let (old, _) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (old, _) = alice.offer(OfferKind::Device, None, t.now() + 300);
     let rotate = alice.rotate(&[]);
     assert_eq!(
         t.append_push(&mut alice, rotate).await.status,
@@ -315,17 +286,17 @@ async fn offers_by_a_device_key_by_an_old_master_or_at_a_moved_head_are_refused_
 
     // Five open offers pass; the sixth is 429 identity with Retry-After.
     for _ in 0..5 {
-        let (offer, _) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+        let (offer, _) = alice.offer(OfferKind::Device, None, t.now() + 300);
         assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
     }
-    let (offer, _) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, _) = alice.offer(OfferKind::Device, None, t.now() + 300);
     let reply = t.open_offer(&offer).await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(reply.body["scope"], "identity");
     assert!(reply.headers.contains_key("retry-after"));
     // An offer for an identity the store does not hold: 404.
     let bob = Person::new("bob");
-    let (mut offer, _) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (mut offer, _) = alice.offer(OfferKind::Device, None, t.now() + 300);
     offer.offer.scid = bob.scid();
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::NOT_FOUND);
 }
@@ -336,7 +307,7 @@ async fn an_open_offer_expires_and_a_claim_after_expires_is_410() {
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    let (offer, s) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, s) = alice.offer(OfferKind::Device, None, t.now() + 300);
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
     t.set_now(offer.offer.expires);
     let claim = phone.claim(&alice.scid(), &offer.offer.offer_id, s, false);
@@ -361,12 +332,7 @@ async fn claims_with_a_wrong_secret_bound_key_cosig_or_taken_key_are_refused_and
     let scid = alice.scid();
 
     // Bound offer: another key gets 403 bound.
-    let (bound, s) = alice.offer(
-        OfferKind::Device,
-        Some(phone.sign_key()),
-        None,
-        t.now() + 300,
-    );
+    let (bound, s) = alice.offer(OfferKind::Device, Some(phone.sign_key()), t.now() + 300);
     assert_eq!(t.open_offer(&bound).await.status, StatusCode::CREATED);
     let stranger = Device::new("stranger");
     let reply = t
@@ -395,7 +361,7 @@ async fn claims_with_a_wrong_secret_bound_key_cosig_or_taken_key_are_refused_and
     let bob_d1 = Device {
         key: bob.device_key(1),
     };
-    let (offer, s) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, s) = alice.offer(OfferKind::Device, None, t.now() + 300);
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
     let reply = t
         .claim(&scid, &bob_d1.claim(&scid, &offer.offer.offer_id, s, false))
@@ -420,7 +386,7 @@ async fn claims_with_a_wrong_secret_bound_key_cosig_or_taken_key_are_refused_and
 
     // Wrong secrets do not end an offer (the claim route is unauthenticated, so a count of
     // misses would let anyone who knows the offer id end it): after many, the right one passes.
-    let (offer, s) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, s) = alice.offer(OfferKind::Device, None, t.now() + 300);
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
     let tablet = Device::new("tablet");
     for i in 0..10u8 {
@@ -439,12 +405,7 @@ async fn claims_with_a_wrong_secret_bound_key_cosig_or_taken_key_are_refused_and
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     // Nor do claims by the wrong key on a bound offer: the bound key still claims it.
     let watch = Device::new("alice watch");
-    let (bound, s) = alice.offer(
-        OfferKind::Device,
-        Some(watch.sign_key()),
-        None,
-        t.now() + 300,
-    );
+    let (bound, s) = alice.offer(OfferKind::Device, Some(watch.sign_key()), t.now() + 300);
     assert_eq!(t.open_offer(&bound).await.status, StatusCode::CREATED);
     for _ in 0..10 {
         let reply = t
@@ -476,9 +437,7 @@ async fn the_offer_state_answers_only_the_claiming_key_and_cancel_moves_it_to_ca
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    let (offer, _) = t
-        .claimed_offer(&mut alice, &phone, OfferKind::Device, None)
-        .await;
+    let (offer, _) = t.claimed_offer(&mut alice, &phone, OfferKind::Device).await;
     let id = &offer.offer.offer_id;
     let other = Device::new("someone");
     assert_eq!(
@@ -535,7 +494,7 @@ async fn a_listing_with_wait_answers_when_a_claim_arrives() {
     let t = TestStore::new();
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
-    let (offer, s) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, s) = alice.offer(OfferKind::Device, None, t.now() + 300);
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
 
     let path = format!("/v1/offers/{}", alice.scid());
@@ -626,7 +585,7 @@ async fn squatting_state_polls_stop_neither_the_claimants_poll_nor_the_owners_li
     let t = TestStore::new();
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
-    let (offer, s) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, s) = alice.offer(OfferKind::Device, None, t.now() + 300);
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
     let phone = Device::new("alice phone");
     let claim = phone.claim(&alice.scid(), &offer.offer.offer_id, s, false);
@@ -681,7 +640,7 @@ async fn no_row_and_no_response_holds_the_offer_secret() {
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    let (offer, s) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, s) = alice.offer(OfferKind::Device, None, t.now() + 300);
     let secret = bs58::encode(s).into_string();
     let mut bodies = vec![t.open_offer(&offer).await.raw];
     let claim = phone.claim(&alice.scid(), &offer.offer.offer_id, s, true);

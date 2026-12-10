@@ -16,11 +16,48 @@
 //                                    `id` matches its `reply`
 // Worker -> host:
 //   {op: 'ready'}                    the core booted
+//   {op: 'progress', progress}       where boot stands (BootProgress); the core's
+//                                    `boot-progress` RPC event carries the same payload
 //   {op: 'frame', cid, text}         one frame the core sent on `cid` (reply, pong, event)
 //   {op: 'closed', cid, code, reason} the core ended `cid`
 //   {op: 'dead', reason}             the core cannot go on (a panic, a failed boot): every
 //                                    socket is closed, and none opens any more
 //   {op: 'reply', id, ok, result|error} the answer of a `call` op
+
+/**
+ * Where boot stands: `phase` walks wasm -> files -> storage -> boot -> ready, then
+ * `perspective <name>` — one update per stored perspective while its links restore —
+ * then `languages` — one update per language install — until `done`. A neighbourhood's
+ * link language also posts `sync <name>` when the first sync starts and `status`
+ * 'synced' when it lands.
+ *
+ * `index`/`total` carry a step's count ("n of m"): a language's place in the seed's
+ * plan, the perspective's place in the boot's (`status` unset), and, while one
+ * perspective's links restore, the rows written (`status` 'restoring') and the proofs
+ * the rebuild verified (`status` 'verifying'). `pending` lists the addresses still
+ * installing; `error` carries a failed step's reason; `detail` a free-form line the
+ * worker logs (`[ad4m boot] …`) — the split a restore measured. The same payload is the
+ * `boot-progress` RPC event (core's generated `BootProgressEvent`).
+ */
+export interface BootProgress {
+  phase:
+    | 'wasm'
+    | 'files'
+    | 'storage'
+    | 'boot'
+    | 'ready'
+    | 'languages'
+    | 'done'
+    | `perspective ${string}`
+    | `sync ${string}`
+  language?: string
+  status?: 'installing' | 'loaded' | 'failed' | 'restoring' | 'verifying' | 'synced'
+  index?: number
+  total?: number
+  pending?: string[]
+  error?: string
+  detail?: string
+}
 
 export type ToWorker =
   | { op: 'boot'; config: string; logLevel?: string; testFixture?: boolean }
@@ -32,6 +69,7 @@ export type ToWorker =
 
 export type FromWorker =
   | { op: 'ready' }
+  | { op: 'progress'; progress: BootProgress }
   | { op: 'frame'; cid: number; text: string }
   | { op: 'closed'; cid: number; code: number; reason: string }
   | { op: 'dead'; reason: string }

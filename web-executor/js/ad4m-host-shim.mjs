@@ -41,7 +41,7 @@ const notAvailable = (what) => () => {
 // Agent (spec 7.1)
 export const agentDid = () => host().agentDid()
 export const agentSigningKeyId = () => host().agentSigningKeyId()
-export const agentSign = notAvailable('agentSign (raw-payload signing)')
+export const agentSign = (payload) => host().agentSign(payload)
 export const agentSignStringHex = (payload) => host().agentSignStringHex(payload)
 export const agentOpenSealed = (sealed) => host().agentOpenSealed(sealed)
 export const agentCreateSignedExpression = (data) => host().agentCreateSignedExpression(data)
@@ -64,8 +64,10 @@ export const httpFetch = (url, method, headers, body, maxBytes) =>
 // Runtime utilities (spec 7.7)
 export const hash = (data) => host().hash(data)
 
-// Language context (spec 7.3)
-export const languageStorageDirectory = notAvailable('a language storage directory')
+// Language context (spec 7.3): the storage directory is a logical per-language
+// path — the web executor has no per-language filesystem dir, but languages
+// that only touch the value must not fail on it.
+export const languageStorageDirectory = () => `/lang-storage/${host().languageAddress()}`
 export const languageAddress = () => host().languageAddress()
 export const languageSettings = () => host().languageSettings()
 

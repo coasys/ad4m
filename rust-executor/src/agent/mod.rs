@@ -295,6 +295,20 @@ fn write_json_atomically<T: Serialize>(path: &path::Path, value: &T) -> Result<(
     Ok(())
 }
 
+/// The agent profile file's bytes, from the filesystem the build writes it to: `std::fs` on
+/// native, `rt::fs`'s in-memory map on wasm32 (where `write_json_atomically` puts it).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_profile_file(path: &str) -> std::io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
+/// The web executor's [`read_profile_file`]: `rt::fs` keeps whole files in memory, so a read
+/// never sees a write cut short.
+#[cfg(target_arch = "wasm32")]
+fn read_profile_file(path: &str) -> std::io::Result<Vec<u8>> {
+    crate::rt::fs::read_to_string(path).map(String::into_bytes)
+}
+
 pub fn did_document_for_context(context: &AgentContext) -> Result<did_key::Document, AnyError> {
     let key_name = context.wallet_key_name()?;
     wallet_backend()
@@ -1357,7 +1371,8 @@ impl AgentService {
             backend.load(&dump.keystore);
         }
 
-        let profile_file_exists = std::path::Path::new(self.file_profile.as_str()).exists();
+        let profile_file_exists =
+            crate::rt::fs::exists(self.file_profile.as_str()).unwrap_or(false);
         // A profile file that is there but cannot be read (a permission or I/O error) may hold
         // a profile newer than the agent file's: it is left alone, and the agent file's profile
         // serves in memory. Only a file that reads but does not parse is rewritten below.
@@ -1365,7 +1380,7 @@ impl AgentService {
         let file_profile: Option<Agent> = profile_file_exists
             .then(|| {
                 // Bytes, not a string: a write cut inside a multi-byte character is not UTF-8.
-                let bytes = match std::fs::read(self.file_profile.as_str()) {
+                let bytes = match read_profile_file(self.file_profile.as_str()) {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         log::warn!("Could not read the agent profile file: {e}: using the agent file's profile");

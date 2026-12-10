@@ -1,4 +1,4 @@
-import { defaultDeviceId, SfuManager, SfuNeighbourhoodApi } from "./SfuManager"
+import { defaultDeviceId, SfuManager, SfuNeighbourhoodApi, type CallEnded } from "./SfuManager"
 import { agentOfMeshPeer, MeshManager, meshPeerId, type MeshParticipant, type SignallingChannel } from "./MeshManager"
 import type { OnlineAgent } from "../language/Language"
 import type {
@@ -28,17 +28,13 @@ export type SessionEvent =
     | "peer-recovery"
     | "state-changed"
     /**
-     * `(SfuSessionReplaced)` — the call was joined again from this device (another tab), and
-     * that join took it over: this session's call has ended, and it is idle again.
+     * `(CallEnded)` — the call ended without a `leave`, and does not come back by itself. The
+     * session is idle; show the reason and offer to join again. `reason` is `replaced` when
+     * this device joined the call again (another tab) and that join took it over,
+     * `gave-up` when the SFU call could not be rebuilt, and `refused` when the executor said
+     * this session is another agent's.
      */
-    | "replaced"
-    /**
-     * `(SfuCallEnded)` — the SFU call ended on its own: it could not be rebuilt
-     * (`reason: "gave-up"`), or the executor said this session is another
-     * agent's (`reason: "refused"`). The session is idle; show the reason and
-     * offer to join again.
-     */
-    | "call-ended"
+    | "ended"
     | "error"
 
 export type SessionEventCallback = (...args: any[]) => void
@@ -47,7 +43,7 @@ export type SessionEventCallback = (...args: any[]) => void
 export interface Session {
     /**
      * Connect to the room with local media. Resolves when the session becomes active, or
-     * idle if another tab on this device replaced the call while it joined (`replaced`).
+     * idle if another tab on this device replaced the call while it joined (`ended`, reason `replaced`).
      */
     join(localStream: MediaStream): Promise<void>
     /** Disconnect from the room. The session returns to idle and can rejoin. */
@@ -310,6 +306,15 @@ export function createSession(config: SessionImplConfig): Session {
     let repairing: Promise<unknown> | null = null
     /** When the last repair started: a failed one is tried again only after {@link PRESENCE_STALE_MS}. */
     let repairedAt = -Infinity
+    /**
+     * Bumped whenever this session stops owning its presence (leave, replace,
+     * destroy): an announce started under an older epoch never issues its write.
+     */
+    let presenceEpoch = 0
+    /** An announce in flight: a withdraw waits for it, so a write it already issued cannot land after the withdraw. */
+    let announcing: Promise<void> | null = null
+    /** The status write an announce already issued (never the read before it). */
+    let announceWrite: Promise<void> | null = null
 
     /**
      * Whether `peer`, carrying the marker, has not beaten for {@link PRESENCE_STALE_MS}.
@@ -357,18 +362,33 @@ export function createSession(config: SessionImplConfig): Session {
      * Add this call's presence link and marker to the agent's online status.
      * Other agents' roster polls pick it up.
      */
-    async function announceCallPresence(): Promise<void> {
-        if (!setOnlineStatus) return
-        try {
-            statusBeforeCall = await ownLinksWithoutCall().catch((err) => {
-                console.warn("session: reading own status failed:", err)
-                return []
-            })
-            await setOnlineStatus({ links: [...statusBeforeCall, ...callLinks()] })
-            announced = true
-        } catch (err) {
-            console.warn("session: call-presence announcement failed:", err)
-        }
+    async function announceCallPresence(owner: MeshManager): Promise<void> {
+        if (!setOnlineStatus || announcing) return
+        const epoch = presenceEpoch
+        // Still the owner: same epoch (no leave/replace since) and same mesh.
+        const owns = () => epoch === presenceEpoch && meshManager === owner && replacedMesh !== owner
+        const run = (async () => {
+            try {
+                const before = await ownLinksWithoutCall().catch((err) => {
+                    console.warn("session: reading own status failed:", err)
+                    return [] as StatusLink[]
+                })
+                // Left or replaced while reading: never write for a call this session no longer owns.
+                if (!owns()) return
+                statusBeforeCall = before
+                const write = setOnlineStatus({ links: [...before, ...callLinks()] })
+                announceWrite = write.then(() => undefined, () => undefined)
+                await write
+                // A write issued before a leave still landed: mark it so the
+                // withdraw (which awaits this) takes it out. Not after a replace:
+                // the link is the replacement's now.
+                if (replacedMesh !== owner) announced = true
+            } catch (err) {
+                console.warn("session: call-presence announcement failed:", err)
+            }
+        })()
+        announcing = run
+        try { await run } finally { if (announcing === run) announcing = null }
     }
 
     /**
@@ -395,9 +415,24 @@ export function createSession(config: SessionImplConfig): Session {
         repairing = write
     }
 
+    /**
+     * Fence presence at hang-up: bump the epoch so a pending read never writes,
+     * and return the write an announce already issued (if any). Never the read:
+     * a stalled read must not keep media open.
+     */
+    function fencePresence(): Promise<void> | null {
+        presenceEpoch++
+        const issued = announceWrite
+        announceWrite = null
+        announcing = null
+        return issued
+    }
+
     /** Take this call's presence link and marker out of the agent's status again. */
-    async function withdrawCallPresence(): Promise<void> {
-        if (!setOnlineStatus || !announced) return
+    async function withdrawCallPresence(issued: Promise<void> | null = fencePresence()): Promise<void> {
+        if (!setOnlineStatus) return
+        if (issued) await issued
+        if (!announced) return
         announced = false
         if (repairing) await repairing
         try {
@@ -433,6 +468,12 @@ export function createSession(config: SessionImplConfig): Session {
         if (!mesh || !onlineAgents || polling) return
         polling = true
         try {
+            // The announce at join can lose a transient failure (on the web
+            // executor the link language keeps attaching past the SYNCED
+            // state): while it stands unannounced the roster never lists this
+            // device, and `repairOwnStatus` does not run for it. The poll
+            // retries it — one write per interval while it is missing.
+            if (!announced && meshManager === mesh) await announceCallPresence(mesh)
             const agents = await onlineAgents()
             const own = ownOnlineStatus ? await ownOnlineStatus() : null
             // The session left while the poll was in flight.
@@ -531,7 +572,7 @@ export function createSession(config: SessionImplConfig): Session {
      * Listen for this device joining the same mesh call from another tab,
      * and tell any tab already in it. Both tabs are one peer, so only one
      * can hold the call: the earlier lets go, without withdrawing the
-     * presence link the two share, and says `replaced`.
+     * presence link the two share, and says `ended` with reason `replaced`.
      */
     function claimDevice(mesh: MeshManager): void {
         sameDevice = sameDeviceChannel(agentDid, device, roomId)
@@ -545,10 +586,14 @@ export function createSession(config: SessionImplConfig): Session {
             if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
             meshManager = null
             announced = false
+            presenceEpoch++
             void mesh.leave()
             // Idle before listeners hear it: one may join again at once.
             setState("idle")
-            emit("replaced", { targetDid: agentDid, neighbourhoodUrl, roomName: roomId, participantId: selfPeer })
+            emit("ended", {
+                reason: "replaced",
+                session: { targetDid: agentDid, neighbourhoodUrl, roomName: roomId, participantId: selfPeer },
+            } satisfies CallEnded)
         }
         channel.postMessage({ joined: true })
     }
@@ -578,25 +623,17 @@ export function createSession(config: SessionImplConfig): Session {
             if (!current()) return
             emit("stream-removed", stream, track)
         })
-        // The call could not be kept up and ended (the rebuild budget ran out).
-        // The manager has stopped; the session is idle and may join again.
-        sfu.on("call-ended", (event: unknown) => {
+        // The call ended without a leave: it could not be kept up (the rebuild
+        // budget ran out), the executor refused the session, or another tab on
+        // this device took it over. The manager has stopped and will not rejoin;
+        // the session is idle and may join again.
+        sfu.on("ended", (event: CallEnded) => {
             if (sfuManager !== sfu) return
             if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
             sfuManager = null
             // Idle before listeners hear it: one may join again at once.
             setState("idle")
-            emit("call-ended", event)
-        })
-        // Another tab on this device took the call over. The manager has stopped
-        // and will not rejoin; the session is idle and may join again.
-        sfu.on("replaced", (event: unknown) => {
-            if (sfuManager !== sfu) return
-            if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
-            sfuManager = null
-            // Idle before listeners hear it: one may join again at once.
-            setState("idle")
-            emit("replaced", event)
+            emit("ended", event)
         })
     }
 
@@ -619,6 +656,14 @@ export function createSession(config: SessionImplConfig): Session {
                     )
                 }
 
+                // Which ICE list a pair runs on decides whether it can connect
+                // at all — log the source before any RTCPeerConnection exists.
+                console.debug(
+                    `session: mesh join ${roomId};`,
+                    sfuConfig?.iceServers?.length
+                        ? `ICE servers from sfu.getConfig (${sfuConfig.iceServers.length} entr${sfuConfig.iceServers.length === 1 ? "y" : "ies"})`
+                        : "no sfuConfig.iceServers — public STUN fallback",
+                )
                 const mesh = new MeshManager({
                     channel,
                     callId: roomId,
@@ -644,7 +689,7 @@ export function createSession(config: SessionImplConfig): Session {
                 // Announce this agent's presence in the call, then
                 // start polling so the mesh reconciles connections
                 // against whoever else the roster contains.
-                await announceCallPresence()
+                await announceCallPresence(mesh)
                 // Replaced while announcing, destroyed or not: the link stays,
                 // for the tab that took over.
                 if (replacedMesh === mesh) {
@@ -684,10 +729,13 @@ export function createSession(config: SessionImplConfig): Session {
             setState("leaving")
             stopRosterPolling()
             releaseDevice()
-            await withdrawCallPresence()
+            // Hang up first: bump the epoch (fences any pending read) and close
+            // media at once; only then settle the presence write.
+            const fenced = fencePresence()
             if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
             if (meshManager) { await meshManager.leave(); meshManager = null }
             if (sfuManager) { await sfuManager.leave(); sfuManager = null }
+            await withdrawCallPresence(fenced)
             setState("idle")
         },
 

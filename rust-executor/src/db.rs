@@ -252,12 +252,18 @@ pub struct LinkRowKey {
 }
 
 /// A link row (phase A3): the link as the store kept it (its proof, the signed target bytes
-/// and its status), keyed on `target_key`, and whether the write that stored it signed it.
+/// and its status), keyed on `target_key`, whether the write that stored it signed it, and
+/// the verdict the store last kept for it (`<stored>@<verifier version>`, `None` on a row
+/// written before verdicts were persisted — a reload judges those again), and when the store
+/// first received the link's proof (`received_at`, unix ms; `None` on a row written before
+/// rows kept it — a reload restores that as "time unknown", never as the restart's clock).
 #[derive(Clone, Debug)]
 pub struct LinkRow {
     pub link: LinkExpression,
     pub target_key: String,
     pub own: bool,
+    pub verdict: Option<String>,
+    pub received_at: Option<u64>,
 }
 
 impl LinkRow {
@@ -568,13 +574,23 @@ impl Ad4mDb {
 
         // The web executor's link rows (phase A3): Oxigraph is in memory on wasm32, so each
         // link write is also a row here and a booting executor rebuilds the store from them.
-        // The signed anchor and whether the write signed it (`own`) are what the store needs
-        // to give a link back the verdict it had. Native builds never write these.
+        // The signed anchor, whether the write signed it (`own`) and the verdict the store
+        // kept (`verdict`, `<stored>@<verifier version>`) are what the reload needs to give
+        // a link back the verdict it had without judging the proof again. Native builds
+        // never write these.
         alter_add_column("ALTER TABLE link ADD COLUMN anchor INTEGER")?;
         alter_add_column("ALTER TABLE link ADD COLUMN own INTEGER NOT NULL DEFAULT 0")?;
         // The target as Oxigraph normalises it (`literal:` targets re-encoded): the row's key,
         // while `target` keeps the signed bytes. NULL on rows from before, which key on `target`.
         alter_add_column("ALTER TABLE link ADD COLUMN target_key TEXT")?;
+        // The verdict the store kept for the row's proof, versioned with the judge that
+        // wrote it (`identity::verdict::VERIFIER_VERSION`). NULL on rows from before; a
+        // reload re-judges them once and writes the verdict back.
+        alter_add_column("ALTER TABLE link ADD COLUMN verdict TEXT")?;
+        // When the store first received the row's proof (unix ms): a revoke's `since` is
+        // judged against it. NULL on rows from before; a reload restores those as "received,
+        // time unknown" (`sparql_store::RowReceipt::Unknown`).
+        alter_add_column("ALTER TABLE link ADD COLUMN received_at INTEGER")?;
         // The rows' identity as the canonical lookups (`LINK_ROW_OWN_SQL`,
         // `LINK_ROW_DELETE_SQL`) spell it, so a write finds its row by index instead of
         // scanning its source/predicate group (`link_unique_idx` keys the raw target).
@@ -1361,12 +1377,23 @@ impl Ad4mDb {
                 let owners_json: Option<String> = row.get(5)?;
                 let owners = owners_json.and_then(|json| serde_json::from_str(&json).ok());
 
+                let uuid: String = row.get(1)?;
+                let neighbourhood = row
+                    .get::<usize, Option<String>>(2)?
+                    .and_then(|json| match serde_json::from_str(&json) {
+                        Ok(nh) => Some(nh),
+                        Err(e) => {
+                            log::warn!(
+                                "Stored neighbourhood of perspective {uuid} failed to deserialize ({e}); the handle reads it as absent"
+                            );
+                            None
+                        }
+                    });
+
                 Ok(PerspectiveHandle {
                     name: row.get(0)?,
-                    uuid: row.get(1)?,
-                    neighbourhood: row
-                        .get::<usize, Option<String>>(2)?
-                        .and_then(|n| serde_json::from_str(&n).ok()),
+                    uuid,
+                    neighbourhood,
                     shared_url: row.get(3)?,
                     state: serde_json::from_str(row.get::<usize, String>(4)?.as_str())
                         .expect("Could not deserialize perspective state from DB"),
@@ -1389,12 +1416,23 @@ impl Ad4mDb {
             let owners_json: Option<String> = row.get(5)?;
             let owners = owners_json.and_then(|json| serde_json::from_str(&json).ok());
 
+            let uuid: String = row.get(1)?;
+            let neighbourhood = row
+                .get::<usize, Option<String>>(2)?
+                .and_then(|json| match serde_json::from_str(&json) {
+                    Ok(nh) => Some(nh),
+                    Err(e) => {
+                        log::warn!(
+                            "Stored neighbourhood of perspective {uuid} failed to deserialize ({e}); the handle reads it as absent"
+                        );
+                        None
+                    }
+                });
+
             Ok(PerspectiveHandle {
                 name: row.get(0)?,
-                uuid: row.get(1)?,
-                neighbourhood: row
-                    .get::<usize, Option<String>>(2)?
-                    .and_then(|n| serde_json::from_str(&n).ok()),
+                uuid,
+                neighbourhood,
                 shared_url: row.get(3)?,
                 state: serde_json::from_str(row.get::<usize, String>(4)?.as_str())
                     .expect("Could not deserialize perspective state from DB"),
@@ -1904,8 +1942,8 @@ impl Ad4mDb {
         let link = &row.link;
         let status = serde_json::to_string(link.status.as_ref().unwrap_or(&LinkStatus::Shared))?;
         tx.execute(
-            "INSERT OR REPLACE INTO link (perspective, source, predicate, target, author, timestamp, signature, key, status, anchor, own, target_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT OR REPLACE INTO link (perspective, source, predicate, target, author, timestamp, signature, key, status, anchor, own, target_key, verdict, received_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 perspective_uuid,
                 link.data.source,
@@ -1919,19 +1957,19 @@ impl Ad4mDb {
                 link.proof.anchor.map(|a| a as i64),
                 own,
                 row.target_key,
+                row.verdict,
+                row.received_at.map(|t| t as i64),
             ],
         )?;
         Ok(())
     }
 
     /// The link rows of a perspective as [`Self::apply_link_rows`] wrote them: each link with
-    /// its status and anchor, and whether its write signed it.
-    pub fn get_link_rows(
-        &self,
-        perspective_uuid: &str,
-    ) -> Ad4mDbResult<Vec<(LinkExpression, bool)>> {
+    /// its status and anchor, its `target_key`, whether its write signed it, and the verdict
+    /// the store kept for it (`None` on a row from before verdicts were persisted).
+    pub fn get_link_rows(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT source, predicate, target, author, timestamp, signature, key, status, anchor, own FROM link WHERE perspective = ?1 ORDER BY id",
+            "SELECT source, predicate, target, author, timestamp, signature, key, status, anchor, own, COALESCE(target_key, target), verdict, received_at FROM link WHERE perspective = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![perspective_uuid], |row| {
             let status: LinkStatus =
@@ -1942,8 +1980,8 @@ impl Ad4mDb {
                         Box::new(e),
                     )
                 })?;
-            Ok((
-                LinkExpression {
+            Ok(LinkRow {
+                link: LinkExpression {
                     data: Link {
                         source: row.get(0)?,
                         predicate: Self::normalize_predicate(row.get(1)?),
@@ -1958,8 +1996,11 @@ impl Ad4mDb {
                     timestamp: row.get(4)?,
                     status: Some(status),
                 },
-                row.get::<_, bool>(9)?,
-            ))
+                own: row.get(9)?,
+                target_key: row.get(10)?,
+                verdict: row.get(11)?,
+                received_at: row.get::<_, Option<i64>>(12)?.map(|t| t as u64),
+            })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -4762,6 +4803,58 @@ mod tests {
             timestamp: Utc::now().to_rfc3339(),
             status: Some(status),
         }
+    }
+
+    /// A link row keeps the verdict it was written with — `<stored>@<verifier version>` —
+    /// so the web executor's rebuild can tell a verdict this judge wrote from a missing or
+    /// stale one and judge only those again.
+    ///
+    /// Turns red on: `insert_link_row` not writing `verdict` (reads back `None`) or
+    /// `get_link_rows` not selecting it.
+    #[test]
+    fn a_link_row_reads_back_the_verdict_it_was_written_with() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let link = construct_dummy_link_expression(LinkStatus::Shared);
+        let write = |verdict: Option<&str>| LinkRow {
+            link: link.clone(),
+            target_key: link.data.target.clone(),
+            own: true,
+            verdict: verdict.map(str::to_string),
+            received_at: None,
+        };
+        db.apply_link_rows("p1", &[], &[write(Some("valid@1"))])
+            .unwrap();
+        assert_eq!(
+            db.get_link_rows("p1").unwrap()[0].verdict.as_deref(),
+            Some("valid@1")
+        );
+        // A row rewritten without a verdict keeps none (not the stale one).
+        db.apply_link_rows("p1", &[], &[write(None)]).unwrap();
+        assert_eq!(db.get_link_rows("p1").unwrap()[0].verdict, None);
+    }
+
+    /// A link row keeps when the store first received its proof, so the web executor's
+    /// rebuild restores that time instead of the restart's; a row written without one reads
+    /// back `None` (not a stale time).
+    ///
+    /// Turns red on: `insert_link_row` not writing `received_at` or `get_link_rows` not
+    /// selecting it.
+    #[test]
+    fn a_link_row_reads_back_the_receipt_time_it_was_written_with() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let link = construct_dummy_link_expression(LinkStatus::Shared);
+        let write = |received_at: Option<u64>| LinkRow {
+            link: link.clone(),
+            target_key: link.data.target.clone(),
+            own: false,
+            verdict: Some("valid@2".into()),
+            received_at,
+        };
+        db.apply_link_rows("p1", &[], &[write(Some(1_234))])
+            .unwrap();
+        assert_eq!(db.get_link_rows("p1").unwrap()[0].received_at, Some(1_234));
+        db.apply_link_rows("p1", &[], &[write(None)]).unwrap();
+        assert_eq!(db.get_link_rows("p1").unwrap()[0].received_at, None);
     }
 
     #[test]

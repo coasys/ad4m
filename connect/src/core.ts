@@ -2,11 +2,12 @@ import { isEmbedded, setLocal, getLocal, removeLocal, checkConnection, wsUrlToHt
 import { PostMessageWebSocket } from './PostMessageWebSocket';
 import { makePostMessageFetch } from './PostMessageFetch';
 import { Ad4mClient, VerificationRequestResult } from "@coasys/ad4m";
+import { makeBrowserFetch } from "./browserFetch";
 import autoBind from "auto-bind";
 
 import { Ad4mConnectOptions, ConnectionStates, AuthStates, ConfigStates, RemoteHost, UserInfo } from './types';
 import { toUserInfo, requestPayment } from './services/hostIndex';
-import { BROWSER_MODE, clearMode, readBrowserStorage, readMode, writeMode, startBrowserTab, type BrowserStorage, type BrowserTab } from './browserExecutor';
+import { BROWSER_MODE, clearMode, leaderBuildMismatch, peekToStatus, readBrowserStorage, readExecutorStatus, readLogTail, readMode, requestPersistentStorage, writeMode, startBrowserTab, type AgentPeek, type BrowserExecutorStatus, type BrowserPerspectiveStatus, type BrowserProgress, type BrowserStatus, type BrowserStorage, type BrowserTab } from './browserExecutor';
 
 const DEFAULT_PORT = 12000;
 /** What the executor says, in words, when a call needs keys a locked wallet cannot open. */
@@ -100,6 +101,8 @@ export default class Ad4mConnect extends EventTarget {
 
   /** The in-tab executor, once "Run ADAM in this browser" started it. */
   browserTab?: BrowserTab;
+  /** Its latest boot-progress update, for the "Starting ADAM" view and apps that ask. */
+  browserProgress: import('./browserExecutor').BrowserProgress | null = null;
   /** Its agent: `initialized` false means the user must create one first. */
   browserAgent: { initialized: boolean; did?: string } | null = null;
   /** Set when the new in-tab agent could not be written to the browser's storage. */
@@ -467,7 +470,11 @@ export default class Ad4mConnect extends EventTarget {
       this.notifyConnectionChange('connecting');
       let tab: BrowserTab;
       try {
-        tab = await startBrowserTab(this.options.webExecutor || {});
+        tab = await startBrowserTab(this.options.webExecutor || {}, (update) => {
+          // The page's own boot phases (download → verify → worker), before the tab exists.
+          this.browserProgress = update;
+          this.dispatchEvent(new CustomEvent('browserprogress', { detail: update }));
+        });
       } catch (error) {
         this.notifyConnectionChange('error');
         throw error;
@@ -476,16 +483,48 @@ export default class Ad4mConnect extends EventTarget {
       this.browserSaveError = null;
       this.token = '';
       removeLocal('ad4m-token');
-      this.adoptClient(new Ad4mClient(window.location.origin, '', { webSocketImpl: tab.WorkerSocket }));
+      this.adoptClient(new Ad4mClient(window.location.origin, '', {
+        webSocketImpl: tab.WorkerSocket,
+        // The one HTTP call the client makes — the binary transcription feed — routes
+        // to a worker op through `tab.call`; there is no HTTP listener to fetch.
+        fetchImpl: makeBrowserFetch((name, args) => tab.call(name, args)),
+      }));
       this.browserBootFailed = this.watchBrowserBoot(tab);
+      // Boot progress: the Worker's own messages on this tab, or the leader's relayed ones.
+      // A Worker that has not posted yet keeps the page's last phase ('worker').
+      this.browserProgress = tab.progress ?? this.browserProgress ?? null;
+      tab.onProgress = (update) => {
+        if (this.browserTab !== tab) return;
+        this.browserProgress = this.withPassphraseWait(update);
+        this.dispatchEvent(new CustomEvent('browserprogress', { detail: this.browserProgress }));
+      };
       tab.onRoleChange = (role) => {
         if (this.browserTab !== tab) return;
         this.dispatchEvent(new CustomEvent('browserrolechange', { detail: role }));
       };
+      // The leader the follower sees: a new one, its build, or it stopped answering — the
+      // status panel shows it (and the take-over button).
+      tab.onLeaderChange = (leader) => {
+        if (this.browserTab !== tab) return;
+        this.dispatchEvent(new CustomEvent('browserleaderchange', { detail: leader }));
+      };
     }
     writeMode(BROWSER_MODE);
-    // A Worker that fails to boot never answers: fail on its error, not on a status timeout.
-    const status = await Promise.race([this.ad4mClient!.agent.status(), this.browserBootFailed!]);
+    // `agent.peek` reads the stored agent file before the booted core can answer: it replies
+    // while the storage lock and the boot itself still queue every RPC frame, so a locked
+    // agent's prompt shows at once instead of after the wait. The live `agent.status` stays
+    // in the race — `followBrowserStatus` keeps applying it — so an unlocked agent's real
+    // state still lands. A Worker that fails to boot never answers: fail on its error.
+    const peeked = (this.browserTab!.call('agent.peek') as Promise<AgentPeek>).then(
+      peekToStatus,
+      // A failed peek (a leader change, an executor without the op) still settles: it retries
+      // once on the tab as it is now, then waits on `agent.status` (or the boot failure).
+      () => (this.browserTab!.call('agent.peek') as Promise<AgentPeek>).then(
+        peekToStatus,
+        () => this.ad4mClient!.agent.status(),
+      ),
+    );
+    const status = await Promise.race([this.ad4mClient!.agent.status(), peeked, this.browserBootFailed!]);
     this.applyBrowserStatus(status);
     this.followBrowserStatus();
     return this.ad4mClient!;
@@ -565,6 +604,98 @@ export default class Ad4mConnect extends EventTarget {
   }
 
   /**
+   * Ask this browser to keep the origin's data under storage pressure ("Keep this data" in the
+   * dialog's Advanced tab). The browser may refuse; `browserStorage()` then still reports
+   * `persistent: false`.
+   */
+  async persistBrowserStorage(): Promise<boolean> {
+    return requestPersistentStorage();
+  }
+
+  /**
+   * Take the leader lock over and run the executor in this tab ("Run ADAM in this tab"): the
+   * current leader — a frozen or bfcached page answers nothing — is asked to step down and its
+   * lock is stolen; this tab's boot then lands the sockets that waited on it.
+   */
+  takeoverBrowserTab(): void {
+    this.browserTab?.takeover?.();
+  }
+
+  /**
+   * Everything the "ADAM status" panel shows, or `null` when no in-tab executor runs. Every
+   * read is best effort: a part that did not answer — the boot still runs, this tab follows
+   * a leader, the wallet is locked — is a `null` field, not a failed read.
+   */
+  async browserStatus(): Promise<BrowserStatus | null> {
+    const tab = this.browserTab;
+    if (!tab) return null;
+    const executorPromise = readExecutorStatus(tab);
+    // `agent.status` is the live entry: once boot frames flow it answers (locked too), and a
+    // settled entry resolves at once. `agent.peek` reads the stored agent file ahead of the
+    // booted core — while the storage lock still queues every frame it is the only read that
+    // answers; post-boot the settled status wins the race, so `unlocked` is never the peek's
+    // blind `false`.
+    const statusPromise = this.ad4mClient
+      ? Promise.resolve(this.ad4mClient.agent.status())
+          .then((s) => ({ initialized: !!s.isInitialized, unlocked: !!s.isUnlocked, did: s.did ?? null, booted: true }))
+          .catch(() => null)
+      : undefined;
+    const peekPromise = (tab.call('agent.peek') as Promise<AgentPeek>)
+      .then((peek) => ({ initialized: !!peek?.initialized, unlocked: false, did: peek?.did ?? null, booted: false }))
+      .catch(() => null);
+    const agent = await Promise.race([statusPromise ?? Promise.resolve(null), peekPromise]);
+
+    // The perspectives list once the RPC surface answers: before boot ends every frame waits
+    // in the same queue `agent.status` did.
+    let perspectives: BrowserPerspectiveStatus[] | null = null;
+    if (agent?.booted && this.ad4mClient) {
+      try {
+        const handles = await this.ad4mClient.perspective.all();
+        perspectives = (handles ?? []).map((p: any) => ({
+          uuid: p.uuid,
+          name: p.name ?? null,
+          state: p.state ?? '',
+          sharedUrl: p.neighbourhood ? (p.sharedUrl ?? null) : null,
+          // No count here: the only way to get one was a full perspective.snapshot, which
+          // is hundreds of MB for a large neighbourhood and ran on every status refresh.
+          linkCount: null,
+        }));
+      } catch {
+        perspectives = null;
+      }
+    }
+
+    // The browser's own estimate is the cheap "size" — it covers OPFS and IndexedDB together.
+    const storageUsage = await navigator.storage?.estimate?.().then((e) => e.usage ?? null).catch(() => null) ?? null;
+
+    const leaderInfo = tab.role === 'follower' ? (tab.leader ?? null) : null;
+    return {
+      mode: 'browser',
+      leader: tab.role === 'leader',
+      leaderInfo,
+      buildMismatch: leaderBuildMismatch(leaderInfo),
+      phase: this.browserProgress?.phase ?? null,
+      agent: agent
+        ? { initialized: agent.initialized, unlocked: agent.unlocked, did: agent.did }
+        : null,
+      executor: await executorPromise,
+      perspectives,
+      // `storage.status` needs the booted core: before that it would wait out the boot.
+      storage: agent?.booted ? await this.browserStorage().catch(() => null) : null,
+      storageUsage,
+    };
+  }
+
+  /** What "Copy diagnostics" puts on the clipboard: the status as JSON, then the log tail. */
+  async browserDiagnostics(): Promise<string> {
+    const [status, lines] = await Promise.all([
+      this.browserStatus(),
+      this.browserTab ? readLogTail(this.browserTab) : Promise.resolve<string[]>([]),
+    ]);
+    return `${JSON.stringify(status, null, 2)}\n\n${lines.join('\n')}`;
+  }
+
+  /**
    * Forget the "this browser" choice and stop this tab's part of the in-tab executor (a leader
    * flushes and stops its Worker). The agent and its data stay in the browser's storage for a
    * later "Run ADAM in this browser". Called when the user picks another way to connect.
@@ -577,10 +708,12 @@ export default class Ad4mConnect extends EventTarget {
   /** Stop this tab's part of the in-tab executor; the stored choice stays. */
   private leaveBrowserTab(): void {
     this.browserAgent = null;
+    this.browserProgress = null;
     this.releaseBrowserStatus?.();
     this.releaseBrowserStatus = undefined;
     if (!this.browserTab) return;
     this.browserTab.onRoleChange = null;
+    this.browserTab.onProgress = null;
     if (this.ad4mClient) {
       this.ad4mClient.close?.();
       this.ad4mClient = undefined;
@@ -593,10 +726,24 @@ export default class Ad4mConnect extends EventTarget {
     const before = this.browserAgent;
     const auth = status.isUnlocked ? 'authenticated' : 'locked';
     this.browserAgent = { initialized: !!status.isInitialized, did: status.did };
+    // `done` can land before the agent's first status read: the boot view's last step is
+    // then "waiting for the passphrase" once the locked state is in.
+    if (auth === 'locked' && this.browserProgress?.phase === 'done') {
+      this.browserProgress = { ...this.browserProgress, phase: 'passphrase' };
+      this.dispatchEvent(new CustomEvent('browserprogress', { detail: this.browserProgress }));
+    }
     // The live entry repeats a status: dispatch only what changed.
     if (before?.initialized === this.browserAgent.initialized && before?.did === this.browserAgent.did
       && this.authState === auth) return;
     this.notifyAuthChange(auth);
+  }
+
+  /**
+   * `done` with the agent still locked reads "waiting for the passphrase" on the boot
+   * view — `passphrase` is Connect's own phase, past the Worker's last.
+   */
+  private withPassphraseWait(update: BrowserProgress): BrowserProgress {
+    return update.phase === 'done' && this.authState === 'locked' ? { ...update, phase: 'passphrase' } : update;
   }
 
   // Disconnect and clean up

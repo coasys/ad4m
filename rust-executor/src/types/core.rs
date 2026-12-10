@@ -264,11 +264,12 @@ impl LinkExpression {
         crate::identity::check_signed_entered(&link_expr, entered_after_revoke, received_at)
     }
 
-    /// [`LinkExpression::check_entered`] for the bulk import, which fetches no signer log
-    /// ([`crate::identity::check_signed_import`]): an unanchored link from a signer the key
-    /// map does not know is `cantCheck`, not `valid`.
+    /// [`LinkExpression::check_entered`] for the bulk import, judged by what it read about the
+    /// file's `signers` ([`crate::identity::check_signed_import`]): an unanchored link from a
+    /// signer nothing is known about is `cantCheck`, not `valid`.
     pub fn check_imported(
         &self,
+        signers: &crate::identity::resolver::ImportSigners,
         received_at: Option<u64>,
     ) -> crate::identity::resolver::CheckedLink {
         let link_expr = Expression::<Link> {
@@ -277,7 +278,7 @@ impl LinkExpression {
             data: self.data.normalize(),
             proof: self.proof.clone(),
         };
-        crate::identity::check_signed_import(&link_expr, received_at)
+        crate::identity::check_signed_import(&link_expr, signers, received_at)
     }
 
     /// [`LinkExpression::check_entered`] for a link this executor signed during the call that
@@ -343,6 +344,11 @@ pub struct DecoratedLinkExpression {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub person: Option<String>,
+    /// `true` when the signer's key is a bot key of `person`'s log (the bot mark): the link
+    /// counts for the person, and their bot wrote it. Only beside `person`; derived like it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub by_bot: Option<bool>,
 }
 
 impl DecoratedLinkExpression {
@@ -387,7 +393,7 @@ impl DecoratedLinkExpression {
         check(&link_expr)
     }
 
-    /// Sets `proof.valid`, the verdict and the person from [`DecoratedLinkExpression::check`].
+    /// Sets `proof.valid`, the verdict, the person and the bot mark from [`DecoratedLinkExpression::check`].
     pub fn verify_signature(&mut self) {
         let checked = self.check();
         self.set_judgement(checked);
@@ -398,6 +404,7 @@ impl DecoratedLinkExpression {
         self.proof.valid = Some(valid);
         self.proof.invalid = Some(!valid);
         self.verdict = Some(checked.verdict);
+        self.by_bot = checked.by_bot.then_some(true);
         self.person = checked.person;
     }
 }
@@ -414,6 +421,7 @@ impl From<(LinkExpression, LinkStatus)> for DecoratedLinkExpression {
             data: expr.data,
             status: Some(status),
             verdict: Some(checked.verdict),
+            by_bot: checked.by_bot.then_some(true),
             person: checked.person,
         }
     }
@@ -1157,6 +1165,45 @@ pub struct DetectedEndpoint {
     pub base_url: Url,
     pub capabilities: Vec<AiCapability>,
     pub served_models: Vec<String>,
+}
+
+/// What `ai.detectEndpoints` found: the model servers, and what every probe of one
+/// `host:port` saw — so an operator looking at an empty list sees a refused or a
+/// CORS-blocked port instead of nothing.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointScan {
+    /// The model servers that answered, one per port and kind. Nothing is saved.
+    pub endpoints: Vec<DetectedEndpoint>,
+    /// What each probed `host:port` answered at the transport level, in probe order.
+    pub probes: Vec<EndpointProbe>,
+}
+
+/// What one probe of a loopback `host:port` saw.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointProbe {
+    /// The probed base URL (`http://host:port`).
+    pub base_url: Url,
+    pub state: EndpointProbeState,
+}
+
+/// What came back on one probed port.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, TS)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EndpointProbeState {
+    /// An HTTP answer came back. A model server's probe is also in `endpoints`; any
+    /// other service's is not.
+    Answered,
+    /// The connection was refused: nothing listens on the port.
+    Refused,
+    /// Something listens but the caller may not read the answer: the web executor's
+    /// probe that a server CORS-refuses (told from a dead port by a `no-cors` probe's
+    /// opaque answer). A native executor never produces it — outside a browser there
+    /// is no CORS.
+    Blocked,
+    /// The port took the connection but answered nothing inside the probe timeout.
+    Silent,
 }
 
 /// One model an endpoint lists.

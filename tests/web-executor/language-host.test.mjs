@@ -31,8 +31,10 @@ const fakeCore = () => {
     panic_for_test() {},
     register_language_host() {},
     register_language_loader() {},
+    register_boot_progress() {},
     registerLanguage(address, exports) { registered.set(address, exports); },
     isLanguageRegistered(address) { return registered.has(address); },
+    host_agent_sign(payload) { return new Uint8Array([7, 7, 7, payload.length]); },
   };
 };
 
@@ -50,6 +52,10 @@ const cases = [
     const prod = fakeCore();
     const prodPosted = sendTo(prod, { op: 'boot', config: '{}' });
     if (!prodPosted.some((m) => m.op === 'ready')) throw new Error(`no ready: ${JSON.stringify(prodPosted)}`);
+    const phases = prodPosted.filter((m) => m.op === 'progress').map((m) => m.progress?.phase);
+    for (const phase of ['files', 'storage', 'boot', 'ready']) {
+      if (!phases.includes(phase)) throw new Error(`no ${phase} progress in ${JSON.stringify(phases)}`);
+    }
     if (prod.registered.size !== 0) {
       throw new Error(`a plain boot registered ${[...prod.registered.keys()]}`);
     }
@@ -72,21 +78,23 @@ const cases = [
     if (!core.isLanguageRegistered(TEST_FIXTURE_LANGUAGE)) {
       throw new Error('the fixture did not register in the core');
     }
-    // `call` dispatches on the shipped EXPORTS table and JSON round-trip; the
-    // fixture's callback re-enters the real isLanguageRegistered mid-call.
+    // `call` dispatches on the shipped EXPORTS table and answers the `{ok,
+    // undefined}` envelope; the fixture's callback re-enters the real
+    // isLanguageRegistered mid-call.
     const answer = JSON.parse(await languageHost.call(
       TEST_FIXTURE_LANGUAGE, 'expressionGet', JSON.stringify(['fixture://ts-host'])));
-    if (answer.data?.url !== 'fixture://ts-host' || answer.data?.registered !== true) {
+    if (answer.ok?.data?.url !== 'fixture://ts-host' || answer.ok?.data?.registered !== true) {
       throw new Error(`answer: ${JSON.stringify(answer)}`);
     }
-    // The dispatch table refuses a non-served export before any function runs.
+    // The dispatch table refuses a non-served export before any function runs
+    // (the fixture registers `expressionGet` only).
     const noExport = await languageHost.call(TEST_FIXTURE_LANGUAGE, 'identityLog', '[]')
       .then(() => 'answered', (e) => `error: ${e.message}`);
     if (!/has no export/.test(noExport)) throw new Error(noExport);
-    // The core's registerLanguage refuses it too: a capability the web host
-    // cannot dispatch is not registered.
+    // The core's registerLanguage refuses a capability the web host cannot
+    // dispatch at all: `identityHead` is a real export, not in the table.
     const refused = (() => {
-      try { core.registerLanguage('QmTsHostRefused', ['identityLog']); return 'registered'; }
+      try { core.registerLanguage('QmTsHostRefused', ['identityHead']); return 'registered'; }
       catch (e) { return `error: ${e}`; }
     })();
     if (!/does not serve/.test(refused)) throw new Error(refused);
@@ -97,7 +105,21 @@ const cases = [
     const missing = await languageHost.call('QmTsHostMissing', 'expressionGet', '[]')
       .then(() => 'answered', (e) => `error: ${e.message}`);
     if (!/not registered/.test(missing)) throw new Error(missing);
-    return 'expressionGet answered, non-served and unknown refused';
+    // `perspectiveSyncMissing` is served on both sides of the channel: the JS
+    // EXPORTS table dispatches it and the core's registerLanguage accepts it
+    // (the fallback sync asks a link language which links it lacks).
+    languageHost.register('QmTsMissing', {
+      perspectiveSyncMissing: async (links) => links.slice(0, 1),
+    });
+    if (!core.isLanguageRegistered('QmTsMissing')) {
+      throw new Error('perspectiveSyncMissing did not register in the core');
+    }
+    const lacked = JSON.parse(await languageHost.call('QmTsMissing', 'perspectiveSyncMissing',
+      JSON.stringify([[{ data: { target: 'a' } }, { data: { target: 'b' } }]])));
+    if (lacked.ok?.length !== 1 || lacked.ok[0].data?.target !== 'a') {
+      throw new Error(`perspectiveSyncMissing answer: ${JSON.stringify(lacked)}`);
+    }
+    return 'expressionGet answered, non-served and unknown refused, perspectiveSyncMissing served';
   }],
   ['a language that unloaded refuses to load again in the same Worker', async () => {
     const { loadLocalLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
@@ -174,12 +196,93 @@ export async function teardown() {}`, 'null');
       rmSync(escaped, { force: true });
     }
   }],
+  ['a bundle that needs the Node and DOM globals loads', async () => {
+    // Real bundles carry code that touches these at module scope: Svelte icon
+    // components leave SvelteElement undefined when HTMLElement is no function
+    // ("Class extends value undefined"), holochain bundles Buffer.from their
+    // embedded DNA. language-globals.ts installs both before any bundle runs.
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    await loadFetchedLanguage(core, languageHost, 'QmGlobalsProbe',
+      `var SvelteElement;
+if (typeof HTMLElement === "function") {
+  SvelteElement = class extends HTMLElement {
+    constructor() { super(); this.attachShadow(); }
+  };
+}
+var Icon = class extends SvelteElement {};
+var dna = Buffer.from("aGk=", "base64");
+export const name = "globals-probe";
+export async function init() {
+  globalThis.__globalsProbe = {
+    icon: typeof Icon,
+    dna: String.fromCharCode(...dna),
+    isBuffer: Buffer.isBuffer(dna),
+    dom: typeof document.createElement === "function" &&
+      typeof customElements.define === "function" && window === globalThis,
+  };
+}
+export async function teardown() {}`, '{}');
+    const g = globalThis.__globalsProbe;
+    if (g?.icon !== 'function') throw new Error(`Icon did not build: ${JSON.stringify(g)}`);
+    if (g.dna !== 'hi') throw new Error(`Buffer.from base64: ${g.dna}`);
+    if (g.isBuffer !== true) throw new Error('Buffer.isBuffer missing');
+    if (g.dom !== true) throw new Error('the DOM stubs are incomplete');
+    return 'HTMLElement-extending and Buffer-using bundle loaded';
+  }],
+  ['a language gets a logical storage directory, Holochain stays unavailable', async () => {
+    // p-diff-sync's init touches languageStorageDirectory() before any
+    // Holochain call; the notAvailable stub failed every install of it.
+    // The host contract allows a logical per-language path (§7.3).
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    await loadFetchedLanguage(core, languageHost, 'QmStorageDirProbe',
+      `import { languageStorageDirectory, holochainCall } from "ad4m:host";
+export const name = "storage-dir-probe";
+export async function init() {
+  const g = globalThis.__storageDirProbe = {};
+  try { g.dir = languageStorageDirectory(); } catch (e) { g.dir = 'err:' + e.message; }
+  try { holochainCall(); g.holochain = 'answered'; } catch (e) { g.holochain = 'err:' + e.message; }
+}
+export async function teardown() {}`, '{}');
+    const g = globalThis.__storageDirProbe;
+    if (g?.dir !== '/lang-storage/QmStorageDirProbe') {
+      throw new Error(`languageStorageDirectory: ${g?.dir}`);
+    }
+    if (!/^err:.*not available/.test(g.holochain)) {
+      throw new Error(`holochainCall did not refuse: ${g.holochain}`);
+    }
+    return 'the directory is /lang-storage/<address>, Holochain still refuses';
+  }],
+  ['agentSign reaches the core through the shipped host', async () => {
+    // The agent languages sign their expression proofs with agentSign — a
+    // raw-payload signature, `agent_sign` on native. The shim delegates it to
+    // the host, the host to the core's host_agent_sign.
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    await loadFetchedLanguage(core, languageHost, 'QmAgentSignProbe',
+      `import { agentSign } from "ad4m:host";
+export const name = "agent-sign-probe";
+export async function init() {
+  const sig = agentSign(new Uint8Array([1, 2, 3]));
+  globalThis.__agentSignProbe = { isBytes: sig instanceof Uint8Array, bytes: [...sig] };
+}
+export async function teardown() {}`, '{}');
+    const g = globalThis.__agentSignProbe;
+    if (g?.isBytes !== true || g.bytes.join(',') !== '7,7,7,3') {
+      throw new Error(`agentSign answer: ${JSON.stringify(g)}`);
+    }
+    return "a bundle calling agentSign got the core's signature";
+  }],
 ];
 
 let passed = 0;
 for (const [name, run] of cases) {
   try { console.log(`${name}: ${await run()} ok`); passed++; }
-  catch (e) { console.log(`${name}: FAIL ${e.message.split('\n')[0]}`); }
+  catch (e) { console.log(`${name}: FAIL ${String(e?.message ?? e).split('\n')[0]}`); }
 }
 console.log(passed === cases.length ? `${passed} passed` : `${passed} passed, ${cases.length - passed} failed`);
 process.exit(passed === cases.length ? 0 : 1);

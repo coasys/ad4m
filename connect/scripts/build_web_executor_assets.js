@@ -1,6 +1,8 @@
 // The files "Run ADAM in this browser" fetches at runtime, into dist/ad4m-web-executor/:
 //   worker.js, web_executor_bg.wasm, brotli_wasm_bg.wasm, ad4m-host-shim.mjs,
-//   mainnet_seed.json, and digests.json (the sha512 of each)
+//   mainnet_seed.json, hwc-conductor.js, ribosome-worker.js
+//   (the HWC bridge's two lazy entries, dormant without the boot config's
+//   `holochain` object), and digests.json (the sha512 of each)
 // By default Connect resolves them itself from the @coasys/ad4m-executor package of its own
 // commit or version (web-executor/npm's build runs this script); an app that serves a copy of
 // the directory itself points `webExecutor.assetBaseUrl` at it. Needs, from the repo root:
@@ -29,16 +31,33 @@ for (const [file, hint] of [
 }
 
 fs.mkdirSync(out, { recursive: true });
-esbuild
-  .build({
+const common = {
+  bundle: true,
+  format: "esm",
+  platform: "browser",
+  target: "es2022",
+  minify: process.env.NODE_ENV === "production",
+};
+
+Promise.all([
+  esbuild.build({
+    ...common,
     entryPoints: [path.join(root, "web-executor/js/browser-worker.ts")],
-    bundle: true,
-    format: "esm",
-    platform: "browser",
-    target: "es2022",
-    minify: process.env.NODE_ENV === "production",
     outfile: path.join(out, "worker.js"),
-  })
+  }),
+  // The HWC bridge's lazy entries: imported only when a language calls
+  // holochain* under a boot config `holochain` object.
+  esbuild.build({
+    ...common,
+    entryPoints: [path.join(root, "web-executor/js/hwc/conductor.ts")],
+    outfile: path.join(out, "hwc-conductor.js"),
+  }),
+  esbuild.build({
+    ...common,
+    entryPoints: [path.join(root, "web-executor/js/hwc/ribosome-worker.ts")],
+    outfile: path.join(out, "ribosome-worker.js"),
+  }),
+])
   .then(() => {
     // The glue fetches its Wasm at new URL('web_executor_bg.wasm', import.meta.url), brotli-wasm's
     // web glue its own, and local languages import the host shim: all next to worker.js.
@@ -53,7 +72,7 @@ esbuild
     // package or cross-origin file that does not match. An app serving this directory from
     // another origin passes it as `webExecutor.integrity`.
     const digests = {};
-    for (const name of ["worker.js", "web_executor_bg.wasm", "brotli_wasm_bg.wasm", "ad4m-host-shim.mjs", "mainnet_seed.json"]) {
+    for (const name of ["worker.js", "web_executor_bg.wasm", "brotli_wasm_bg.wasm", "ad4m-host-shim.mjs", "mainnet_seed.json", "hwc-conductor.js", "ribosome-worker.js"]) {
       digests[name] = `sha512-${crypto.createHash("sha512").update(fs.readFileSync(path.join(out, name))).digest("base64")}`;
     }
     fs.writeFileSync(path.join(out, "digests.json"), `${JSON.stringify(digests, null, 2)}\n`);

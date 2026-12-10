@@ -15,7 +15,7 @@ const path = require("path");
 
 const BROWSER_ENTRY = path.resolve(__dirname, "../../web-executor/js/browser.ts");
 
-const DIGESTED = ["worker.js", "web_executor_bg.wasm", "brotli_wasm_bg.wasm", "ad4m-host-shim.mjs", "mainnet_seed.json"];
+const DIGESTED = ["worker.js", "web_executor_bg.wasm", "brotli_wasm_bg.wasm", "ad4m-host-shim.mjs", "mainnet_seed.json", "hwc-conductor.js", "ribosome-worker.js"];
 
 /** The define's value: the checked digests JSON, or `undefined` when the env does not set it. */
 function executorDigests() {

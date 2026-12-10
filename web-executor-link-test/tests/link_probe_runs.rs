@@ -18,10 +18,18 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
     let map = build_handler_map();
     let methods: Vec<&str> = map.guards().into_iter().map(|(name, _)| name).collect();
     // agent_ws, perspectives_ws and perspective_instances_ws register ring 2;
-    // languages_ws registers `language.get` and `language.applyTemplate`,
-    // neighbourhoods_ws the `neighbourhood.*` handlers (S13 install-by-address
-    // and join), runtime_ws `runtime.linkLanguageTemplates`; every other
-    // handler module registers nothing on wasm32 (api/mod_wasm.rs).
+    // expressions_ws the native `expression.*` reads and creates; languages_ws
+    // registers `language.get` and `language.applyTemplate`; neighbourhoods_ws
+    // the `neighbourhood.*` handlers (S13 install-by-address and join),
+    // runtime_ws `runtime.linkLanguageTemplates`, sfu_ws `sfu.getConfig` (mesh
+    // calls on the stored ICE servers), ai_ws the `ai.*` handlers of the
+    // configured endpoints (the `ai.local*`/`ai.session*` names stay
+    // stubs). `unsupported_wasm` registers
+    // every other SDK method as a 501 stub — including names inside these
+    // namespaces (`language.publish`, `perspective.runAgent`), which is why
+    // "outside the set" reads by namespace minus the stub table. Anything
+    // else still answers 404 (api/mod_wasm.rs).
+    let unsupported = rust_executor::api::unsupported_wasm::UNSUPPORTED;
     let outside: Vec<&&str> = methods
         .iter()
         .filter(|m| {
@@ -29,22 +37,43 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
                 && !m.starts_with("perspective.")
                 && !m.starts_with("language.")
                 && !m.starts_with("neighbourhood.")
+                && !m.starts_with("expression.")
+                && !m.starts_with("ai.")
                 && **m != "runtime.linkLanguageTemplates"
+                && **m != "sfu.getConfig"
+                && !unsupported.contains(m)
         })
         .collect();
     assert!(
         outside.is_empty(),
-        "methods outside the web set: {outside:?}"
+        "methods outside the web set and the 501 table: {outside:?}"
     );
-    // Only `language.get` and `language.applyTemplate` of `language.*`:
-    // publish, local templates, settings writes and removal have no web path.
-    let languages: Vec<&&str> = methods
+    for method in unsupported {
+        assert!(methods.contains(method), "{method} lost its 501 stub");
+    }
+    // The real `language.*`: the other SDK names of the namespace are 501 stubs.
+    let mut languages: Vec<&str> = methods
         .iter()
-        .filter(|m| m.starts_with("language."))
+        .filter(|m| m.starts_with("language.") && !unsupported.contains(m))
+        .copied()
         .collect();
-    let mut languages: Vec<&str> = languages.into_iter().copied().collect();
     languages.sort();
     assert_eq!(languages, ["language.applyTemplate", "language.get"]);
+    let mut expressions: Vec<&str> = methods
+        .iter()
+        .filter(|m| m.starts_with("expression.") && !unsupported.contains(m))
+        .copied()
+        .collect();
+    expressions.sort();
+    assert_eq!(
+        expressions,
+        [
+            "expression.create",
+            "expression.get",
+            "expression.getMany",
+            "expression.getRaw"
+        ]
+    );
     // The calls the in-memory boot (S9) answers first, and the S13 installs.
     for method in [
         "agent.generate",
@@ -57,6 +86,10 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
         "neighbourhood.publish",
         "neighbourhood.join",
         "runtime.linkLanguageTemplates",
+        "sfu.getConfig",
+        "expression.get",
+        "expression.getMany",
+        "expression.create",
     ] {
         assert!(methods.contains(&method), "{method} is not registered");
     }

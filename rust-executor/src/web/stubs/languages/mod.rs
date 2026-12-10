@@ -8,8 +8,13 @@
 //! capability set: `has()` for what the language advertised, the native absent
 //! answer for the rest). Install-by-address and the system-language load live
 //! in `crate::language_host::install` — `language_by_ref`, `install_language`
-//! and `load_core_system_languages` delegate to it. Still absent: the icon
-//! eval (`get_language_icons` answers `None`s) and the settings writes.
+//! and `load_core_system_languages` delegate to it, and `get_agent_language`
+//! answers the seed's `agentLanguage` pin. `literal` is a URL codec shared with
+//! native: `expression_create` signs and encodes, `get_expression` decodes and
+//! re-verifies the proof, as native does on every read. Still absent: the icon
+//! eval (`get_language_icons` answers `None`s), the settings writes and
+//! expression interactions (`expression_interact*` answer not-available — the
+//! host's export table has no interaction dispatch).
 
 #[path = "../../../languages/byte_array.rs"]
 pub mod byte_array;
@@ -20,6 +25,13 @@ pub mod error;
 pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
+
+/// `crate::languages::language_runtime` on wasm32. No language isolate runs
+/// here: `CallKind` is the scheduling kind of the host channel
+/// (`crate::language_host`), re-exported under the native path.
+pub mod language_runtime {
+    pub(crate) use crate::language_host::CallKind;
+}
 
 /// `crate::languages::language_runtime_handle` on wasm32. No language runs here, so there is
 /// no per-language queue: a host task is spawned on the tab's executor.
@@ -95,12 +107,13 @@ impl LanguageController {
                 None => Ok(()),
             }
         } else {
-            crate::language_host::install::wait_system_languages()
-                .await
-                .map_err(|message| LanguageError::LoadError {
-                    address: "system languages".to_string(),
-                    message,
-                })
+            // Boot already kicked the system load; `generate`/`unlock` (this
+            // call's callers) answer as soon as the agent is ready — a call
+            // that needs one language waits on that language's own record
+            // (`wait_language_ready`), never on the whole load. The load's
+            // per-language failures surface as `boot-progress` events and at
+            // the calls that need the failed language.
+            Ok(())
         }
     }
 
@@ -180,19 +193,57 @@ impl LanguageController {
         }
     }
 
+    /// `system_addresses.agent_language` on native: the seed's agent
+    /// language pin, once its install finishes — `agent.generate`'s publish
+    /// task calls this, so it waits on the agent language's own record, not
+    /// on the rest of the system load. The publish
+    /// (`expression_create` on its address) then goes through the host
+    /// channel, as any registered language's does.
     pub async fn get_agent_language(&self) -> Result<Language, LanguageError> {
-        Err(unavailable("agent language"))
+        let address = crate::web::boot::seed()
+            .and_then(|seed| seed.agent_language)
+            .ok_or_else(|| LanguageError::NotFound {
+                address: "agent_language".to_string(),
+            })?;
+        crate::language_host::install::wait_language_ready(&address)
+            .await
+            .map_err(|message| LanguageError::LoadError {
+                address: address.clone(),
+                message,
+            })?;
+        Ok(Language::new(address))
     }
 
-    /// `expressionGet` on a registered language; `literal:` expressions decode
-    /// in place, as native does. An unregistered language stays unavailable.
+    /// `agent_language_for` on native: the agent language for a call that
+    /// only it may serve (an identity capability). Native's
+    /// `language_for_capability` check is vacuous here — the address is the
+    /// seed's `agentLanguage` pin itself — and `call_export`'s `has` check
+    /// reads what the language actually advertised.
+    pub async fn agent_language_for(
+        &self,
+        _cap: capability::Capability,
+    ) -> Result<Language, LanguageError> {
+        self.get_agent_language().await
+    }
+
+    /// `forget_agent_profile` on native: the agent-language profile cache
+    /// drops `did`'s entry after a write. The web executor keeps no such
+    /// cache: nothing to forget.
+    pub async fn forget_agent_profile(&self, _did: &str) {}
+
+    /// `expressionGet` on a registered language. `literal` decodes its expression part and
+    /// re-verifies the proof, as native `get_expression` does on every read: `proof.valid` /
+    /// `proof.invalid` come from the check, never from what the URL carried. An unregistered
+    /// language stays unavailable.
     pub async fn get_expression(
         &self,
         lang_address: &str,
         expression_address: &str,
     ) -> Result<Option<JsonValue>, LanguageError> {
         if lang_address == "literal" {
-            return literal::literal_decode(expression_address).map(Some);
+            let mut expression = literal::literal_decode(expression_address)?;
+            Self::verify_literal_proof(&mut expression);
+            return Ok(Some(expression));
         }
         if !crate::language_host::is_registered(lang_address) {
             return Err(unavailable(lang_address));
@@ -200,15 +251,73 @@ impl LanguageController {
         crate::language_host::language::expression_get(lang_address, expression_address).await
     }
 
-    /// `expressionCreate` on a registered language; an unregistered language
-    /// stays unavailable. `_agent_context` is the caller's context on native;
-    /// the typed request does not carry it yet in this slice.
+    /// `expression_interactions` on native. The web host's export table has no
+    /// `interactions`/`expressionInteract` dispatch, so a language loaded here
+    /// cannot answer them: an error, not an empty list — an empty list would
+    /// tell a caller the language holds no interaction where native would
+    /// have asked it.
+    pub async fn expression_interactions(
+        &self,
+        url: &str,
+    ) -> Result<Vec<crate::types::InteractionMeta>, LanguageError> {
+        Err(LanguageError::RuntimeError {
+            address: url.to_string(),
+            message: crate::web::stubs::NotAvailable("expression interactions").to_string(),
+        })
+    }
+
+    /// `expression_interact` on native: unsupported for the same reason as
+    /// `expression_interactions`.
+    pub async fn expression_interact(
+        &self,
+        url: &str,
+        _call: &crate::types::InteractionCall,
+        _agent: &AgentContext,
+    ) -> Result<Option<String>, LanguageError> {
+        Err(LanguageError::RuntimeError {
+            address: url.to_string(),
+            message: crate::web::stubs::NotAvailable("expression interactions").to_string(),
+        })
+    }
+
+    /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native
+    /// `verify_expression_proof` does on every read. Whatever the URL carried in those fields is
+    /// overwritten. The check is `identity::check_signed_own`, the stubs' one real-work path:
+    /// a good signature counts for an author that is one of this executor's agents; any other
+    /// signer is `cantCheck` (no key log here), so not valid. A value that is not a signed
+    /// envelope, or a malformed one, reads invalid.
+    fn verify_literal_proof(expression: &mut JsonValue) {
+        let valid =
+            match serde_json::from_value::<crate::types::Expression<JsonValue>>(expression.clone())
+            {
+                Ok(mut expr) => {
+                    // Native signs over alphabetically sorted keys.
+                    expr.data = sort_json_value(&expr.data);
+                    hex::decode(&expr.proof.signature).is_ok()
+                        && crate::identity::check_signed_own(&expr, None, None)
+                            .verdict
+                            .counts()
+                }
+                Err(_) => false,
+            };
+        if let Some(proof) = expression.get_mut("proof").and_then(|p| p.as_object_mut()) {
+            proof.insert("valid".to_string(), JsonValue::Bool(valid));
+            proof.insert("invalid".to_string(), JsonValue::Bool(!valid));
+        }
+    }
+
+    /// `expressionCreate` on a registered language; `literal` signs and encodes without a
+    /// language runtime, the same shared path native takes. An unregistered language stays
+    /// unavailable.
     pub async fn expression_create(
         &self,
         lang_address: &str,
         content: JsonValue,
-        _agent_context: &AgentContext,
+        agent_context: &AgentContext,
     ) -> Result<String, LanguageError> {
+        if lang_address == "literal" {
+            return literal::literal_create_signed_expression(content, agent_context);
+        }
         if !crate::language_host::is_registered(lang_address) {
             return Err(unavailable(lang_address));
         }
@@ -217,12 +326,17 @@ impl LanguageController {
 
     /// `create_neighbourhood_with_context` on native: a signed `Neighbourhood`
     /// expression through the seed's neighbourhood language; its address.
+    /// The language's own record is the wait — a create during boot blocks
+    /// until the neighbourhood language is ready, not until every language is.
     pub async fn create_neighbourhood_with_context(
         neighbourhood: crate::types::Neighbourhood,
         context: &AgentContext,
     ) -> Result<Address, AnyError> {
         let language = crate::language_host::install::neighbourhood_language()
             .ok_or_else(|| anyhow::anyhow!("Neighbourhood language not loaded"))?;
+        crate::language_host::install::wait_language_ready(&language)
+            .await
+            .map_err(|e| anyhow::anyhow!("Neighbourhood language not ready: {e}"))?;
         let content = serde_json::to_value(&neighbourhood)?;
         let result = Self::global_instance()
             .expression_create(&language, content, context)
@@ -238,12 +352,17 @@ impl LanguageController {
     }
 
     /// `get_neighbourhood` on native: the expression the neighbourhood
-    /// language serves under `address`, or `None`.
+    /// language serves under `address`, or `None`. Waits on the
+    /// neighbourhood language's own record — a join during boot blocks on
+    /// it alone.
     pub async fn get_neighbourhood(
         address: Address,
     ) -> Result<Option<crate::types::DecoratedNeighbourhoodExpression>, AnyError> {
         let language = crate::language_host::install::neighbourhood_language()
             .ok_or_else(|| anyhow::anyhow!("Neighbourhood language not loaded"))?;
+        crate::language_host::install::wait_language_ready(&language)
+            .await
+            .map_err(|e| anyhow::anyhow!("Neighbourhood language not ready: {e}"))?;
         match Self::global_instance()
             .get_expression(&language, &address)
             .await
@@ -286,11 +405,20 @@ impl LanguageController {
     }
 
     /// `get_language_expression` on native: the meta the language language
-    /// serves for `address`.
+    /// serves for `address`. Waits on the language language's own record
+    /// while its install is still running.
     pub async fn get_language_expression(
         &self,
         address: &str,
     ) -> Result<Option<JsonValue>, LanguageError> {
+        if let Some(seed) = crate::web::boot::seed() {
+            crate::language_host::install::wait_language_language(&seed)
+                .await
+                .map_err(|message| LanguageError::LoadError {
+                    address: "language_language".to_string(),
+                    message,
+                })?;
+        }
         let language_language =
             crate::language_host::install::language_language().ok_or_else(|| {
                 LanguageError::LoadError {
@@ -299,5 +427,19 @@ impl LanguageController {
                 }
             })?;
         self.get_expression(&language_language, address).await
+    }
+}
+
+/// Keys in alphabetical order, at every depth: the order native signs over (`js_core` is not
+/// built on wasm32, so this is the same few lines).
+fn sort_json_value(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(obj) => JsonValue::Object(serde_json::Map::from_iter(
+            obj.iter()
+                .map(|(k, v)| (k.clone(), sort_json_value(v)))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )),
+        JsonValue::Array(arr) => JsonValue::Array(arr.iter().map(sort_json_value).collect()),
+        _ => value.clone(),
     }
 }

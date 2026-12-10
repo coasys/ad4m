@@ -39,6 +39,21 @@ const isNode = typeof (globalThis as { process?: { versions?: { node?: string } 
 // Nested-worker port (worker_threads on Node, module Worker in the browser)
 // ---------------------------------------------------------------------------
 
+/**
+ * What `configure` takes: the boot config's `holochain` object plus the
+ * ribosome worker's resolved URL the caller hands over.
+ */
+export interface HwcConfigureOptions {
+    /** The h2hc-linker's HTTP API. Absent: the chain stays local-only (no DHT). */
+    linkerUrl?: string
+    /** The linker's signal WebSocket; derived from `linkerUrl` when absent. */
+    linkerWsUrl?: string
+    /** The deployment's k2 bootstrap — informational for the zero-arc client (the linker consumes it). */
+    bootstrapUrl?: string
+    /** The bundled ribosome worker's URL, resolved by the caller's worker-assets. */
+    ribosomeWorkerUrl?: string
+}
+
 interface WorkerPort {
     postMessage(message: unknown): void
     terminate(): void
@@ -50,7 +65,7 @@ interface WorkerPort {
 const nodeImport = (spec: string): Promise<any> =>
     new Function('spec', 'return import(spec)')(spec)
 
-async function spawnRibosomeWorker(): Promise<WorkerPort> {
+async function spawnRibosomeWorker(workerUrl?: string): Promise<WorkerPort> {
     if (isNode) {
         const { Worker } = await nodeImport('node:worker_threads')
         const worker = new Worker(new URL('./ribosome-worker.ts', import.meta.url))
@@ -60,10 +75,12 @@ async function spawnRibosomeWorker(): Promise<WorkerPort> {
             onMessage: (h) => worker.on('message', h),
         }
     }
-    const url = currentWorkerAssets().url(
-        'ribosome-worker.js',
-        () => new URL('./ribosome-worker.js', import.meta.url),
-    )
+    const url = workerUrl
+        ? new URL(workerUrl)
+        : currentWorkerAssets().url(
+              'ribosome-worker.js',
+              () => new URL('./ribosome-worker.js', import.meta.url),
+          )
     const worker = new Worker(url, { type: 'module' })
     return {
         postMessage: (m) => worker.postMessage(m),
@@ -116,6 +133,8 @@ export class HwcConductor {
 
     private ws: WebSocketNetworkService | null = null
     private linkerUrl = ''
+    private bootstrapUrl = ''
+    private ribosomeWorkerUrl: string | undefined
     private sessionToken: string | null = null
 
     private cells = new Map<string, InstalledCell>() // appId `${lang}-${nick}` -> cell
@@ -144,7 +163,7 @@ export class HwcConductor {
     }
 
     private async start(): Promise<void> {
-        const worker = await spawnRibosomeWorker()
+        const worker = await spawnRibosomeWorker(this.ribosomeWorkerUrl)
         this.worker = worker
         worker.onMessage((message) => this.handleWorkerMessage(message))
         await this.request('INIT', {
@@ -155,11 +174,18 @@ export class HwcConductor {
         })
     }
 
-    /** Point the conductor at an h2hc-linker. Call once before registerDNAs. */
-    async configure({ linkerUrl, linkerWsUrl }: { linkerUrl: string; linkerWsUrl?: string }) {
+    /**
+     * Enable the bridge, and point it at an h2hc-linker when `linkerUrl` is
+     * given — without one the chain stays local-only (publishes are dropped).
+     * Idempotent: a later call re-points a live conductor.
+     */
+    async configure(opts: HwcConfigureOptions = {}) {
+        this.ribosomeWorkerUrl = opts.ribosomeWorkerUrl ?? this.ribosomeWorkerUrl
+        this.bootstrapUrl = opts.bootstrapUrl ?? this.bootstrapUrl
         await this.ensureStarted()
-        this.linkerUrl = linkerUrl
-        const wsUrl = linkerWsUrl ?? linkerUrl.replace(/^http/, 'ws') + '/ws'
+        this.linkerUrl = opts.linkerUrl ?? ''
+        if (!this.linkerUrl) return
+        const wsUrl = opts.linkerWsUrl ?? this.linkerUrl.replace(/^http/, 'ws') + '/ws'
         const ws = new WebSocketNetworkService({ linkerWsUrl: wsUrl })
         ws.onSignal((signal) => void this.deliverRemoteSignal(signal))
         ws.onSign(async ({ agent_pubkey, message }) => {
@@ -171,6 +197,7 @@ export class HwcConductor {
             this.sessionToken = token
             void this.request('CONFIGURE_NETWORK', {
                 linkerUrl: this.linkerUrl,
+                bootstrapUrl: this.bootstrapUrl,
                 sessionToken: token,
             })
         })
@@ -180,10 +207,12 @@ export class HwcConductor {
             if (state === 'connected' && !this.sessionToken) {
                 void this.request('CONFIGURE_NETWORK', {
                     linkerUrl: this.linkerUrl,
+                    bootstrapUrl: this.bootstrapUrl,
                     sessionToken: '',
                 })
             }
         })
+        this.ws?.disconnect()
         this.ws = ws
         ws.connect()
     }

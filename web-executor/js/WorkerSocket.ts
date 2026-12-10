@@ -9,7 +9,7 @@
 // (decision 6). As a real socket, it opens on a later task (the client sets its handlers
 // first), and closes on a later task too.
 
-import { CLOSE_DEAD, type FromWorker, type ToWorker } from './protocol.ts'
+import { CLOSE_DEAD, type BootProgress, type FromWorker, type ToWorker } from './protocol.ts'
 
 type Listener = (event: any) => void
 
@@ -41,6 +41,10 @@ export class WorkerHost implements SocketBackend {
   readonly ready: Promise<void>
   /** A WebSocket class whose sockets are connections to this Worker's core. */
   readonly WorkerSocket: new (url: string, protocols?: string | string[]) => WebSocket
+  /** The latest boot-progress update the Worker posted, or null before the first. */
+  progress: BootProgress | null = null
+  /** Runs on every boot-progress update (assign, or pass at start). */
+  onProgress: ((progress: BootProgress) => void) | null = null
 
   #post: (message: ToWorker) => void
   #sockets = new Map<number, SocketEnd>()
@@ -75,6 +79,11 @@ export class WorkerHost implements SocketBackend {
   receive(message: FromWorker): void {
     switch (message.op) {
       case 'ready': this.#readyHooks.resolve(); break
+      case 'progress': {
+        this.progress = message.progress
+        try { this.onProgress?.(message.progress) } catch {}
+        break
+      }
       case 'frame': this.#sockets.get(message.cid)?.deliver(message.text); break
       case 'closed': this.#sockets.get(message.cid)?.ended(message.code, message.reason, true); break
       case 'dead': this.died(message.reason); break
@@ -161,6 +170,17 @@ function callListener(listener: Listener, self: unknown, event: object): void {
 /** The WebSocket class whose sockets are connections of `host`. */
 export function makeWorkerSocket(host: SocketBackend) {
   return class WorkerSocket {
+    /**
+     * A channel this class makes cannot silently drop: frames cross by
+     * postMessage, and every end arrives as a close — the Worker's `dead`
+     * (1011), a leader change (1012), a planned stop (1001). Silence on it
+     * means the other side is busy, never that the channel died, so ApiClient
+     * runs none of the machinery that finds a silently-dead network path on
+     * it: no pings, no silence probe, no redial on a network change
+     * (`_noSilentDrop` in core/src/apiClient.ts).
+     */
+    static readonly noSilentDrop = true
+
     static readonly CONNECTING = 0
     static readonly OPEN = 1
     static readonly CLOSING = 2

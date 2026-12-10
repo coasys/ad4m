@@ -67,6 +67,11 @@ There is no `executor/` package any more: ignore references to it in older docs.
     PR numbers or history. Relative links to code, no line numbers.
   - Use the terms in `mental-models/GLOSSARY.md`; add a term there when a page
     needs a new ADAM term (general technical terms get no entry).
+  - Before you add a sentence to a page, search `mental-models/` for the fact. A
+    fact belongs to the owner page of its concept (`mental-models/README.md`
+    Index): change it there, and on any other page write at most one clause with
+    a link. A fact the PR adds goes on that owner page; the parent's Parts entry
+    may summarise a new component in one line with a link.
   - Before pushing, check that every relative link in the changed pages resolves.
 - **RPC contracts are generated.** Every executor method registers
   `map.method::<Params, Result>(name, handler)` (`.read()`, `.long()`). After
@@ -112,7 +117,10 @@ There is no `executor/` package any more: ignore references to it in older docs.
   holds, in a PR of its own when the split is large.
 - **Commit only the change.** No review-reply notes, scratch files, logs or
   local planning files. Design docs go to `planning/` (rule above).
-- `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24.
+- `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24. On a Node that
+  ships the built-in `localStorage` global (22.14+, on by default in 24), it shadows
+  happy-dom's and every test fails on `localStorage.clear()`:
+  `NODE_OPTIONS=--no-experimental-webstorage`.
 - Run `scripts/fmt.sh` (and push) from the worktree's own top level, and
   `scripts/fmt.sh --check` before a push. Not `cargo fmt --all` alone:
   `rust-executor/src/lib.rs` pulls its crate roots in with `include!`, which

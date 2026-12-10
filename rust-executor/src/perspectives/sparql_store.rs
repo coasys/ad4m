@@ -1,4 +1,5 @@
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
+use crate::identity::resolver::ImportSigners;
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
 use crate::languages::literal::RFC3986_COMPONENT_ENCODE;
 use crate::rt::time::Instant;
@@ -431,6 +432,9 @@ const ONT_LINK_VERDICT: &str = "ad4m://ontology/linkVerdict";
 /// The derived person of a valid link: the `did:scid` its signer's key speaks for. This
 /// executor's index only; the link never carries it.
 const ONT_PERSON: &str = "ad4m://ontology/person";
+/// `"true"` when a valid link's signer is a bot key of [`ONT_PERSON`]'s log (the person is
+/// the bot's owner); absent otherwise. This executor's index only, like the person.
+const ONT_BY_BOT: &str = "ad4m://ontology/byBot";
 /// When this executor first received a signed statement (unix ms), on its receipt node in
 /// [`RECEIPTS_GRAPH`]. Set once, never changed, never removed. The judge reads it against a
 /// revoke's `since`. This executor's index only; the link never carries it.
@@ -439,6 +443,23 @@ const ONT_RECEIVED_AT: &str = "ad4m://ontology/receivedAt";
 /// SPARQL query and every export reads the default graph, so a receipt is never a link or an
 /// annotation, and [`SparqlStore::clear`] (the wipe) leaves this graph alone.
 const RECEIPTS_GRAPH: &str = "ad4m://receipts";
+/// The [`ONT_RECEIVED_AT`] value of a receipt whose time is not known: a link row from before
+/// rows kept the receipt, restored into a fresh store. It holds the receipt's place (set once,
+/// like a time) so no later write stamps the restart's clock on the statement; the judge reads
+/// it as no `received_at` (a revoke's `since` rule does not apply, and a link this store
+/// counted keeps the order Rule 5 gives it).
+const RECEIVED_UNKNOWN: &str = "unknown";
+
+/// What a reload knows of a row's receipt ([`SparqlStore::reload_rows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowReceipt {
+    /// Nothing: a statement with no receipt yet is received now (an import, a recovery).
+    Fresh,
+    /// First received at this unix-ms time (the link row kept it).
+    At(u64),
+    /// Received before, at a time nobody kept (a legacy link row): [`RECEIVED_UNKNOWN`].
+    Unknown,
+}
 const ONT_STATUS: &str = "ad4m://ontology/status";
 /// The target exactly as the link was signed, kept only when it differs from
 /// what [`storage_term_to_target_string`] renders for the stored term. See
@@ -709,8 +730,8 @@ fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
     })
 }
 
-/// A stored link's decorated parts: the proof (with `valid` from the verdict), the verdict and
-/// the person (kept only for a valid link).
+/// A stored link's decorated parts: the proof (with `valid` from the verdict), the verdict, the
+/// person (kept only for a valid link) and the bot mark (kept only with the person).
 fn decode_proof(
     key: String,
     signature: String,
@@ -718,10 +739,17 @@ fn decode_proof(
     verdict: &str,
     proof_valid: &str,
     person: &str,
-) -> (DecoratedExpressionProof, LinkVerdict, Option<String>) {
+    by_bot: &str,
+) -> (
+    DecoratedExpressionProof,
+    LinkVerdict,
+    Option<String>,
+    Option<bool>,
+) {
     let verdict = decode_verdict(verdict, proof_valid);
     let valid = verdict.counts();
     let person = (valid && !person.is_empty()).then(|| person.to_string());
+    let by_bot = (person.is_some() && by_bot == "true").then_some(true);
     let proof = DecoratedExpressionProof {
         key,
         signature,
@@ -729,7 +757,7 @@ fn decode_proof(
         invalid: Some(!valid),
         anchor: anchor.parse().ok(),
     };
-    (proof, verdict, person)
+    (proof, verdict, person, by_bot)
 }
 
 /// Back-compat SPARQL function for legacy notification triggers and SDNA
@@ -959,8 +987,12 @@ fn receipt_iri(proof: &ExpressionProof) -> NamedNode {
     NamedNode::new_unchecked(format!("receipt:{}", &hash[..32]))
 }
 
-/// When `tx` first received the statement `proof` signs (unix ms), if it has a receipt.
-fn receipt_time(tx: &Transaction<'_>, proof: &ExpressionProof) -> Result<Option<u64>, Error> {
+/// The receipt of the statement `proof` signs in `tx`: `None` when it has none, `Some(None)`
+/// when it has one whose time is not known ([`RECEIVED_UNKNOWN`]), else `Some(Some(unix ms))`.
+fn receipt_time(
+    tx: &Transaction<'_>,
+    proof: &ExpressionProof,
+) -> Result<Option<Option<u64>>, Error> {
     let receipt = receipt_iri(proof);
     let graph = NamedNodeRef::new_unchecked(RECEIPTS_GRAPH);
     for quad in tx.quads_for_pattern(
@@ -970,25 +1002,56 @@ fn receipt_time(tx: &Transaction<'_>, proof: &ExpressionProof) -> Result<Option<
         Some(GraphNameRef::NamedNode(graph)),
     ) {
         if let Term::Literal(l) = quad?.object {
-            return Ok(l.value().parse().ok());
+            return Ok(Some(l.value().parse().ok()));
         }
     }
     Ok(None)
+}
+
+/// Puts a link row's receipt back before the row is written ([`SparqlStore::reload_rows`]):
+/// the kept time, or [`RECEIVED_UNKNOWN`] for a row that kept none. A receipt the store
+/// already holds stays (set once).
+fn restore_receipt(
+    tx: &mut Transaction<'_>,
+    proof: &ExpressionProof,
+    receipt: RowReceipt,
+) -> Result<(), Error> {
+    let value = match receipt {
+        RowReceipt::Fresh => return Ok(()),
+        RowReceipt::At(at) => at.to_string(),
+        RowReceipt::Unknown => RECEIVED_UNKNOWN.to_string(),
+    };
+    if receipt_time(tx, proof)?.is_some() {
+        return Ok(());
+    }
+    tx.insert(
+        Quad::new(
+            receipt_iri(proof),
+            NamedNode::new_unchecked(ONT_RECEIVED_AT),
+            literal(&value),
+            GraphName::NamedNode(NamedNode::new_unchecked(RECEIPTS_GRAPH)),
+        )
+        .as_ref(),
+    );
+    Ok(())
 }
 
 /// The receipt time of `link`'s proof in `tx`. A proof whose signature holds and has no
 /// receipt gets one now (`now`, unix ms); it is never rewritten, and nothing removes it, so a
 /// removal and a re-add keep the first time. A proof whose signature does not hold gets none:
 /// the time of a forgery is not the time of the statement.
+/// `holds`: `None` verifies the signature here; `Some` trusts a check the caller already ran
+/// (the link-rows rebuild, which keeps the verdict the row carried instead of verifying).
 fn receive(
     tx: &mut Transaction<'_>,
     link: &LinkExpression,
     now: u64,
+    holds: Option<bool>,
 ) -> Result<Option<u64>, Error> {
     if let Some(held) = receipt_time(tx, &link.proof)? {
-        return Ok(Some(held));
+        return Ok(held);
     }
-    if !link.signature_holds() {
+    if !holds.unwrap_or_else(|| link.signature_holds()) {
         return Ok(None);
     }
     tx.insert(receipt_quad(&link.proof, now).as_ref());
@@ -1215,12 +1278,14 @@ struct LinkWrite {
 /// What the store judged of a link's proof: the verdict from its signature
 /// and the signer's key log, never from the caller. `valid` is what
 /// `proofValid` records, `verdict` the stored verdict, `person` the person
-/// the signer stands for. `keep`: the reifier's stored judgement stays
-/// (a `valid` is not replaced by `cantCheck`), so none is written.
+/// the signer stands for, `by_bot` whether that signer is a bot key of the
+/// person. `keep`: the reifier's stored judgement stays (a `valid` is not
+/// replaced by `cantCheck`), so none is written.
 struct Judgement {
     valid: bool,
     verdict: String,
     person: Option<String>,
+    by_bot: bool,
     keep: bool,
 }
 
@@ -1279,6 +1344,7 @@ fn link_quads(
             (ONT_PROOF_VALID, Some(valid_str.as_str())),
             (ONT_LINK_VERDICT, Some(judgement.verdict.as_str())),
             (ONT_PERSON, judgement.person.as_deref()),
+            (ONT_BY_BOT, judgement.by_bot.then_some("true")),
         ]
     };
     match write {
@@ -1325,6 +1391,24 @@ fn link_quads(
         reifier: reifier_iri,
         quads,
         clears,
+    })
+}
+
+/// The status `link` is stored with. The caller decides it; it is not
+/// defaulted here. A silent `None => Shared` fallback would let any write path
+/// that forgot to set it mislabel a local link as shared — the kind of quiet
+/// conflation that never surfaces in tests. Every production path
+/// (add/update/batch, link-language ingest, migration, boot rebuild) assigns
+/// status at its own boundary; a `None` reaching the store is a bug, and
+/// refusing the insert makes it fail loudly.
+fn explicit_status(link: &LinkExpression) -> Result<&LinkStatus, Error> {
+    link.status.as_ref().ok_or_else(|| {
+        anyhow!(
+            "Refusing to store link without an explicit local/shared status: {} -[{}]-> {}",
+            link.data.source,
+            link.data.predicate.as_deref().unwrap_or(""),
+            link.data.target
+        )
     })
 }
 
@@ -1378,6 +1462,7 @@ fn write_link_quads_proof(
         tx,
         link,
         chrono::Utc::now().timestamp_millis().max(0) as u64,
+        None,
     )?;
     let checked = if own {
         link.check_own_entered(entered, received_at)
@@ -1392,8 +1477,57 @@ fn write_link_quads_proof(
         valid: checked.verdict.counts(),
         verdict: checked.verdict.stored(),
         person: checked.person,
+        by_bot: checked.by_bot,
     };
+    write_link_quads_checked(tx, link, status, repair, reifier_iri, judgement)
+}
 
+/// The write of a link row's link ([`crate::db::LinkRow`], the web executor's rebuild): the
+/// row carries the verdict the store last kept for its proof, signed with the judge's
+/// version ([`crate::identity::verdict::VERIFIER_VERSION`]), so the rebuild writes it back
+/// instead of verifying the proof again. A row that cannot prove one this judge wrote is
+/// rebuilt through [`write_link_quads`], which judges the proof as any write does.
+fn write_link_quads_kept(
+    tx: &mut Transaction<'_>,
+    link: &LinkExpression,
+    status: &LinkStatus,
+    verdict: &LinkVerdict,
+) -> Result<(), Error> {
+    let reifier_iri = make_reifier_iri(link);
+    // A receipt is written for a signature that holds: every verdict but
+    // `invalid:badSignature` is one the judge gave only for a signature that holds.
+    receive(
+        tx,
+        link,
+        chrono::Utc::now().timestamp_millis().max(0) as u64,
+        Some(!matches!(
+            verdict,
+            LinkVerdict::Invalid(InvalidReason::BadSignature)
+        )),
+    )?;
+    // `person` and `by_bot` are `None`/`false`: the link rows are the web executor's, where
+    // no log names a person.
+    let judgement = Judgement {
+        keep: false,
+        valid: verdict.counts(),
+        verdict: verdict.stored(),
+        person: None,
+        by_bot: false,
+    };
+    write_link_quads_checked(tx, link, status, false, reifier_iri, judgement)
+}
+
+/// The quads of `link` written with the `judgement` its caller computed: the shared tail of
+/// [`write_link_quads_proof`] (a fresh check) and [`write_link_quads_kept`] (the verdict a
+/// link row persisted).
+fn write_link_quads_checked(
+    tx: &mut Transaction<'_>,
+    link: &LinkExpression,
+    status: &LinkStatus,
+    repair: bool,
+    reifier_iri: NamedNode,
+    judgement: Judgement,
+) -> Result<(), Error> {
     let wire_target = signed_target_annotation(link, &make_direct_triple(link).2);
     let write = if repair {
         ProofWrite::Whole
@@ -1523,7 +1657,7 @@ fn signed_link_of(
     // A signature verifies against the author's DID whatever key it names,
     // so the key the link was stored with is the one naming the author. The
     // candidate is chosen by its signature alone: the verdict (revocation
-    // order, freshness, expiry) is judged afterwards from the restored proof,
+    // order, freshness) is judged afterwards from the restored proof,
     // and a genuine proof whose verdict does not count is still the one.
     keys.sort_by_key(|key| !key.starts_with(author.as_str()));
     let verified = targets.iter().find_map(|target| {
@@ -1642,7 +1776,7 @@ pub struct SparqlStore {
 pub(crate) fn decorated_links_query(source_constraint: &str, filter: &str) -> String {
     format!(
         r#"PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?status WHERE {{
+SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?byBot ?status WHERE {{
     {source_constraint}
     ?source ?predicate ?target .
     ?reifier rdf:reifies <<( ?source ?predicate ?target )>> .
@@ -1655,6 +1789,7 @@ SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proo
     OPTIONAL {{ ?reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/linkVerdict> ?linkVerdict . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/person> ?person . }}
+    OPTIONAL {{ ?reifier <ad4m://ontology/byBot> ?byBot . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/status> ?status . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
 }}"#
@@ -2139,6 +2274,56 @@ fn segment_elements(
     }
 }
 
+fn open_import_file(path: &std::path::Path) -> Result<std::io::BufReader<std::fs::File>, Error> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow!("Failed to open perspective import file {:?}: {}", path, e))?;
+    Ok(std::io::BufReader::with_capacity(1 << 20, file))
+}
+
+/// The distinct `(did:key, anchor)` pairs of an export file whose signature holds: the signers
+/// whose logs the import reads before it judges the links
+/// ([`crate::identity::resolver::Resolver::read_import_signers`]). Streams the file as the load
+/// does, and checks one signature per pair. An element that does not parse is left to the load,
+/// which refuses the file.
+pub fn import_file_signers(path: &std::path::Path) -> Result<Vec<(String, Option<u64>)>, Error> {
+    /// What names an element's signer, read without building the link.
+    #[derive(serde::Deserialize)]
+    struct Signed {
+        author: String,
+        proof: Anchored,
+    }
+    #[derive(serde::Deserialize)]
+    struct Anchored {
+        anchor: Option<u64>,
+    }
+
+    let file = open_import_file(path)?;
+    let (seg_tx, seg_rx) = std::sync::mpsc::sync_channel::<LinkSegment>(1);
+    std::thread::scope(|scope| {
+        let scanner = scope.spawn(move || segment_elements(file, seg_tx));
+        let mut found = HashSet::new();
+        for segment in seg_rx {
+            for &(start, end) in &segment.elements {
+                let element = &segment.bytes[start as usize..end as usize];
+                let Ok(signed) = serde_json::from_slice::<Signed>(element) else {
+                    continue;
+                };
+                if found.contains(&(signed.author, signed.proof.anchor)) {
+                    continue;
+                }
+                let Ok(link) = serde_json::from_slice::<DecoratedLinkExpression>(element) else {
+                    continue;
+                };
+                found.extend(crate::identity::signers_to_prepare(&[link.into()]));
+            }
+        }
+        scanner
+            .join()
+            .map_err(|_| anyhow!("Perspective import: the file scanner panicked"))??;
+        Ok(found.into_iter().collect())
+    })
+}
+
 /// One worker's share of the load: per element, what the loader thread
 /// does with it ([`ImportElement`]). The loader consumes segments as
 /// they arrive — the import's checks are order-independent.
@@ -2196,6 +2381,7 @@ enum ImportKind {
 fn build_segment_quads(
     store: &SparqlStore,
     ends_keys: &HashSet<u64>,
+    signers: &ImportSigners,
     segment: &LinkSegment,
 ) -> Result<SegmentQuads, Error> {
     let mut out = Vec::with_capacity(segment.elements.len());
@@ -2265,10 +2451,10 @@ fn build_segment_quads(
                 let status = link.status.clone().unwrap();
                 // Judged as `write_link_quads_proof` judges a link that arrives already
                 // signed (never `own`), for a reifier the store does not hold: no stored
-                // `valid` to keep, so no entry order is known. One difference: the import
-                // is offline and prepares no signers, so a signer whose log the key map
-                // does not hold leaves an unanchored link `cantCheck`
-                // ([`LinkExpression::check_imported`]), for the periodic re-check to judge.
+                // `valid` to keep, so no entry order is known. The signers were read before
+                // the load; a signer that reading got no answer for leaves an unanchored
+                // link `cantCheck` ([`LinkExpression::check_imported`]), for the periodic
+                // re-check to judge.
                 // The receipt is the statement's, held or new, and a new one is loaded
                 // with the link.
                 let (received_at, receipt) = match store.received_at(&link)? {
@@ -2279,11 +2465,12 @@ fn build_segment_quads(
                     }
                     None => (None, None),
                 };
-                let checked = link.check_imported(received_at);
+                let checked = link.check_imported(signers, received_at);
                 let judgement = Judgement {
                     valid: checked.verdict.counts(),
                     verdict: checked.verdict.stored(),
                     person: checked.person,
+                    by_bot: checked.by_bot,
                     keep: false,
                 };
                 let mut write = link_quads(&link, reifier, &status, &judgement, ProofWrite::Whole)?;
@@ -2519,21 +2706,7 @@ impl SparqlStore {
         skip_local: bool,
         own: bool,
     ) -> Result<bool, Error> {
-        // Status must be decided by the caller, not defaulted here. A silent
-        // `None => Shared` fallback would let any write path that forgot to
-        // set it mislabel a local link as shared — the kind of quiet
-        // conflation that never surfaces in tests. Every production path
-        // (add/update/batch, link-language ingest, migration, boot rebuild)
-        // assigns status at its own boundary; a `None` reaching this point is
-        // a bug, and refusing the insert makes it fail loudly.
-        let status = link.status.as_ref().ok_or_else(|| {
-            anyhow!(
-                "Refusing to store link without an explicit local/shared status: {} -[{}]-> {}",
-                link.data.source,
-                link.data.predicate.as_deref().unwrap_or(""),
-                link.data.target
-            )
-        })?;
+        let status = explicit_status(link)?;
         refuse_link_metadata(link)?;
         let _writer = self
             .writer
@@ -2708,6 +2881,26 @@ impl SparqlStore {
             },
             status,
         }))
+    }
+
+    /// The verdict this store keeps for `link` (its reifier's `ad4m:linkVerdict`), `None`
+    /// when the store does not hold it or kept none — a link written before verdicts. The
+    /// web executor's link rows (`perspectives::link_rows`) persist it beside the proof so a
+    /// rebuild need not judge it again.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn kept_verdict(&self, link: &LinkExpression) -> Result<Option<LinkVerdict>, Error> {
+        let reifier = make_reifier_iri(link);
+        for quad in self.store.quads_for_pattern(
+            Some(reifier.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(ONT_LINK_VERDICT)),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            if let Term::Literal(l) = quad?.object {
+                return Ok(LinkVerdict::from_stored(l.value()));
+            }
+        }
+        Ok(None)
     }
 
     /// Remove all triples for a link from the store.
@@ -2896,6 +3089,28 @@ impl SparqlStore {
     ) -> Result<Vec<DecoratedLinkExpression>, Error> {
         // `?person` is bound in an OPTIONAL; the FILTER keeps the rows where it matched.
         let query = decorated_links_query("", &after_reifier("BOUND(?person)", after));
+        self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
+    }
+
+    /// The `valid` links stored without a person: a page of at most `limit`, in reifier order,
+    /// after the reifier `after`. After a file-store restart the cached verdict is restored but
+    /// the person is not, and the KEL cache is empty, so these rows are the ones whose signer
+    /// the boot sweep has to discover.
+    pub fn valid_links_without_person(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DecoratedLinkExpression>, Error> {
+        let query = decorated_links_query(
+            "",
+            &after_reifier(
+                &format!(
+                    "?linkVerdict = {} && !BOUND(?person)",
+                    sparql_string(&LinkVerdict::Valid.stored())
+                ),
+                after,
+            ),
+        );
         self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
     }
 
@@ -3248,6 +3463,7 @@ impl SparqlStore {
                 let mut proof_anchor = String::new();
                 let mut verdict_str = String::new();
                 let mut person = String::new();
+                let mut by_bot = String::new();
                 let mut status_val = String::new();
                 let mut wire_target = None;
                 for ann_quad in self.store.quads_for_pattern(
@@ -3271,6 +3487,7 @@ impl SparqlStore {
                         ONT_PROOF_ANCHOR => proof_anchor = value,
                         ONT_LINK_VERDICT => verdict_str = value,
                         ONT_PERSON => person = value,
+                        ONT_BY_BOT => by_bot = value,
                         ONT_STATUS => status_val = value,
                         ONT_WIRE_TARGET => wire_target = Some(value),
                         _ => {}
@@ -3321,13 +3538,14 @@ impl SparqlStore {
                     }
                 }
 
-                let (proof, verdict, person) = decode_proof(
+                let (proof, verdict, person, by_bot) = decode_proof(
                     proof_key,
                     proof_sig,
                     &proof_anchor,
                     &verdict_str,
                     &proof_valid_str,
                     &person,
+                    &by_bot,
                 );
                 let status = status_from_str(&status_val);
 
@@ -3347,6 +3565,7 @@ impl SparqlStore {
                     status,
                     verdict: Some(verdict),
                     person,
+                    by_bot,
                 };
 
                 if let ControlFlow::Break(_) = callback(link) {
@@ -3553,13 +3772,14 @@ impl SparqlStore {
         let timestamp = get_str("timestamp");
         let proof_key = get_str("proofKey");
         let proof_sig = get_str("proofSig");
-        let (proof, verdict, person) = decode_proof(
+        let (proof, verdict, person, by_bot) = decode_proof(
             proof_key,
             proof_sig,
             &get_str("proofAnchor"),
             &get_str("linkVerdict"),
             &get_str("proofValid"),
             &get_str("person"),
+            &get_str("byBot"),
         );
         let status = status_from_str(&get_str("status"));
 
@@ -3575,6 +3795,7 @@ impl SparqlStore {
             status,
             verdict: Some(verdict),
             person,
+            by_bot,
         })
     }
 
@@ -3807,8 +4028,17 @@ impl SparqlStore {
             .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))
     }
 
-    /// Clear the store and bulk-insert all provided links, except those in
-    /// the store's own metadata vocabulary, which no store keeps.
+    /// Replace every link in the store with `links`, except those in the
+    /// store's own metadata vocabulary, which no store keeps. The receipts
+    /// stay, as in [`Self::clear`]. The clear and the rewrite are one
+    /// transaction under the writer lock: a read in one SPARQL query or one
+    /// store call sees the old links or the new ones, never an empty or partly
+    /// written store. A read that makes several store calls, such as the scan
+    /// in `for_each_matched_link`, takes a snapshot per call and can still
+    /// see both sides, as it can with any write. A reload that
+    /// fails (a link without a status) leaves the store as it was. The bulk
+    /// loader of [`Self::import_links_file`] only adds quads, so it cannot
+    /// do this.
     ///
     /// `reload` is for import and recovery only. Its one production caller
     /// is boot rebuilding an empty store from the persisted link list, and
@@ -3820,25 +4050,75 @@ impl SparqlStore {
     /// store before. Do not reach for it to reorder or re-admit links in a
     /// live store.
     pub fn reload(&self, links: Vec<LinkExpression>) -> Result<(), Error> {
-        self.reload_rows(links.into_iter().map(|link| (link, false)).collect())
+        self.reload_rows(
+            links
+                .into_iter()
+                .map(|link| (link, false, None, RowReceipt::Fresh))
+                .collect(),
+        )
     }
 
     /// [`Self::reload`] with, per link, whether its write signed it (`own`, as
-    /// [`Self::add_link`] takes it): the web executor's rebuild from its link rows
-    /// (`perspectives::link_rows`), which gives each link back the verdict it was stored with.
-    pub fn reload_rows(&self, links: Vec<(LinkExpression, bool)>) -> Result<(), Error> {
-        self.clear()?;
-        for (link, own) in &links {
-            if refuse_link_metadata(link).is_err() {
-                log::warn!(
-                    "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
-                    link.data.source,
-                    link.data.predicate.as_deref().unwrap_or(""),
-                    link.data.target
-                );
-                continue;
+    /// [`Self::add_link`] takes it) and the verdict its row kept: the web executor's rebuild
+    /// from its link rows (`perspectives::link_rows`). A verdict the row carried is written
+    /// back without judging the proof again ([`write_link_quads_kept`]); a link without one
+    /// — a row from before verdicts were persisted, or another judge's — is judged fresh as
+    /// [`Self::reload`] judges it. Each row's receipt ([`RowReceipt`]) goes back first, so
+    /// the judge reads a revoke's `since` against the time the statement was first received,
+    /// not the restart's.
+    pub fn reload_rows(
+        &self,
+        links: Vec<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
+    ) -> Result<(), Error> {
+        self.reload_rows_progress(links, None::<fn(usize)>)
+    }
+
+    /// [`Self::reload_rows`] that reports the rows it wrote: `progress` gets
+    /// the count done on the first, every 64th and the last link — the boot
+    /// bar's "restoring <space> — n of m rows" (wasm32 callers pass it).
+    pub fn reload_rows_progress<F>(
+        &self,
+        links: Vec<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
+        progress: Option<F>,
+    ) -> Result<(), Error>
+    where
+        F: Fn(usize),
+    {
+        let total = links.len();
+        {
+            let _writer = self
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            let mut tx = self.store.start_transaction()?;
+            tx.clear_graph(GraphNameRef::DefaultGraph)?;
+            for (done, (link, own, verdict, receipt)) in
+                links.iter().enumerate().map(|(i, l)| (i + 1, l))
+            {
+                if refuse_link_metadata(link).is_err() {
+                    log::warn!(
+                        "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
+                        link.data.source,
+                        link.data.predicate.as_deref().unwrap_or(""),
+                        link.data.target
+                    );
+                    continue;
+                }
+                restore_receipt(&mut tx, &link.proof, *receipt)?;
+                match verdict {
+                    Some(verdict) => {
+                        write_link_quads_kept(&mut tx, link, explicit_status(link)?, verdict)?
+                    }
+                    None => write_link_quads(&mut tx, link, explicit_status(link)?, *own)?,
+                }
+                if let Some(report) = &progress {
+                    if done == 1 || done == total || done % 64 == 0 {
+                        report(done);
+                    }
+                }
             }
-            self.insert_link_triples(link, *own)?;
+            tx.commit()?;
+            self.note_write(WriteDelta::Other);
         }
         // wasm32 stores are in memory: there is no flush and nothing to flush.
         #[cfg(not(target_arch = "wasm32"))]
@@ -3871,15 +4151,14 @@ impl SparqlStore {
     /// not written — as `ended_by_stored` decides; a link without a
     /// status imports as [`LinkStatus::Shared`]; and each link's verdict
     /// is computed from its signature as [`write_link_quads_proof`] does — a
-    /// forged file cannot import a `true` verdict. One difference: the import
-    /// is offline and, unlike a received diff, prepares none of its signers
-    /// (no log fetched, no signer held pending). A link whose signer's key log
-    /// the key map does not hold would be judged `valid` if unanchored (the
-    /// live path fetches the log first, so it never is, unseen); the import
-    /// stores it `cantCheck` ([`LinkExpression::check_imported`]), and the
-    /// periodic re-check ([`PerspectiveInstance::recheck_links`], scope
-    /// `CantCheck`) fetches the log and judges it. A tombstone
-    /// that ends nothing bulk-loads like any link.
+    /// forged file cannot import a `true` verdict. The load itself reads no
+    /// key log: the caller reads the file's signers first
+    /// ([`import_file_signers`]) and hands in the answers as `signers`. A link
+    /// whose signer has no answer there or in the key map is stored `cantCheck`
+    /// if unanchored ([`LinkExpression::check_imported`]), and the periodic
+    /// re-check ([`PerspectiveInstance::recheck_links`], scope `CantCheck`)
+    /// reads the log and judges it. A tombstone that ends nothing bulk-loads
+    /// like any link.
     ///
     /// A refusal of the file's content is an [`ImportRefused`] error (the
     /// RPC answers 400); a failure of the load itself (disk, worker,
@@ -3900,12 +4179,16 @@ impl SparqlStore {
     /// exactly a `{"links":[…]}` document (another top-level member, a
     /// non-object element, a stray comma, an unclosed array, trailing
     /// garbage, a truncated file) fails, and nothing of it is committed.
-    pub fn import_links_file(&self, path: &std::path::Path) -> Result<LinkImportStats, Error> {
+    pub fn import_links_file(
+        &self,
+        path: &std::path::Path,
+        signers: &ImportSigners,
+    ) -> Result<LinkImportStats, Error> {
         let _writer = self
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let stats = self.import_segmented(path)?;
+        let stats = self.import_segmented(path, signers)?;
         if stats.imported > 0 {
             // The load wrote no diff: the generation moves here, under the writer lock, so a
             // reader keyed on it (the auto-processor's transcript rows) reads the new links.
@@ -3919,7 +4202,11 @@ impl SparqlStore {
     /// A segment lost to a dead worker is caught by counting: the scanner
     /// reports how many it sent and this thread counts how many it
     /// consumed.
-    fn import_segmented(&self, path: &std::path::Path) -> Result<LinkImportStats, Error> {
+    fn import_segmented(
+        &self,
+        path: &std::path::Path,
+        signers: &ImportSigners,
+    ) -> Result<LinkImportStats, Error> {
         // The signature check is the load's one CPU-bound step; quad
         // building and element parsing ride along on the same workers.
         let n_workers = std::thread::available_parallelism()
@@ -3934,13 +4221,10 @@ impl SparqlStore {
         // check is a set lookup instead of a `query_links` per link.
         let ends_keys = Arc::new(crate::perspectives::monotonic::stored_tombstone_keys(self)?);
 
-        let file = std::fs::File::open(path)
-            .map_err(|e| anyhow!("Failed to open perspective import file {:?}: {}", path, e))?;
+        let file = open_import_file(path)?;
 
         std::thread::scope(|scope| -> Result<LinkImportStats, Error> {
-            let parser = scope.spawn(move || {
-                segment_elements(std::io::BufReader::with_capacity(1 << 20, file), seg_tx)
-            });
+            let parser = scope.spawn(move || segment_elements(file, seg_tx));
             for _ in 0..n_workers {
                 let seg_rx = Arc::clone(&seg_rx);
                 let quad_tx = quad_tx.clone();
@@ -3953,7 +4237,7 @@ impl SparqlStore {
                     };
                     let Ok(segment) = segment else { return };
                     if quad_tx
-                        .send(build_segment_quads(store, &ends_keys, &segment))
+                        .send(build_segment_quads(store, &ends_keys, signers, &segment))
                         .is_err()
                     {
                         return;
@@ -5166,6 +5450,98 @@ mod tests {
 
         let all = svc.get_all_links(&EvalStop::none()).unwrap();
         assert_eq!(all.len(), 3);
+    }
+
+    /// A reload is one transaction: one that fails part way (here on a link
+    /// without a status, which the store refuses) leaves the store as it was.
+    #[test]
+    fn a_reload_that_fails_leaves_the_old_contents() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let old = make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://t");
+        svc.add_link(&old).unwrap();
+
+        let new = make_link(&signer, "ad4m://new", "ad4m://p", "ad4m://t");
+        let mut no_status = make_link(&signer, "ad4m://bad", "ad4m://p", "ad4m://t");
+        no_status.status = None;
+        assert!(svc.reload(vec![new, no_status]).is_err());
+
+        let sources: Vec<String> = svc
+            .get_all_links(&EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.source)
+            .collect();
+        assert_eq!(sources, vec!["ad4m://old".to_string()]);
+    }
+
+    /// A reader running beside a reload sees the links from before it or the
+    /// links after it, never an empty or partly written store.
+    #[test]
+    fn a_reader_never_sees_a_reload_half_done() {
+        const OLD: usize = 50;
+        const NEW: usize = 1000;
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        for i in 0..OLD {
+            svc.add_link(&make_link(
+                &signer,
+                &format!("ad4m://old/{i}"),
+                "ad4m://p",
+                "ad4m://t",
+            ))
+            .unwrap();
+        }
+        let new: Vec<LinkExpression> = (0..NEW)
+            .map(|i| make_link(&signer, &format!("ad4m://new/{i}"), "ad4m://p", "ad4m://t"))
+            .collect();
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (looked, first_look) = std::sync::mpsc::channel();
+        let reader = {
+            let svc = svc.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    seen.push(svc.get_all_links(&EvalStop::none()).unwrap().len());
+                    // The receiver takes the first one only.
+                    let _ = looked.send(());
+                }
+                seen
+            })
+        };
+        // The reader's first look comes before the reload.
+        first_look.recv().unwrap();
+        svc.reload(new).unwrap();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let seen = reader.join().unwrap();
+
+        assert!(!seen.is_empty());
+        let torn: Vec<usize> = seen
+            .into_iter()
+            .filter(|n| *n != OLD && *n != NEW)
+            .collect();
+        assert!(
+            torn.is_empty(),
+            "a reader saw a reload half done: link counts {torn:?}"
+        );
+        assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), NEW);
+    }
+
+    /// A reload replaces the links, not the receipts: as after `clear`, a
+    /// statement keeps the time it was first received.
+    #[test]
+    fn a_reload_keeps_the_receipts() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let link = make_link(&signer, "ad4m://a", "ad4m://p", "ad4m://t");
+        svc.add_link(&link).unwrap();
+        let first = svc.received_at(&link).unwrap().expect("a receipt");
+
+        svc.reload(vec![]).unwrap();
+
+        assert_eq!(svc.received_at(&link).unwrap(), Some(first));
     }
 
     #[test]
@@ -7158,6 +7534,95 @@ mod tests {
         assert_eq!(from_query[0].proof.valid, Some(false));
     }
 
+    /// A reload writes back the verdict its link row carried instead of judging the proof
+    /// again — the web executor's restart path, where re-judging every row costs a
+    /// signature check per link on every boot. A row with no verdict (one from before
+    /// verdicts were persisted, or another judge's) is judged as a fresh write is.
+    ///
+    /// Turns red on: `reload_rows` routing every row through `insert_link_triples` again —
+    /// the `Valid` verdict a forged signature could never earn reads back
+    /// `invalid:badSignature`.
+    #[test]
+    fn a_reload_writes_the_verdict_its_row_carried() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        // A proof a fresh judgement could only call `invalid:badSignature`.
+        let mut link = make_link(&signer, "ad4m://row", "ad4m://pred", "ad4m://tgt");
+        link.proof.signature = "deadbeef".into();
+        assert!(!link.signature_holds());
+
+        svc.reload_rows(vec![(
+            link.clone(),
+            false,
+            Some(LinkVerdict::Valid),
+            RowReceipt::Fresh,
+        )])
+        .unwrap();
+        assert_eq!(
+            svc.kept_verdict(&link).unwrap(),
+            Some(LinkVerdict::Valid),
+            "the row's verdict must be written back, not judged again"
+        );
+        assert!(
+            svc.received_at(&link).unwrap().is_some(),
+            "a `valid` verdict is one the judge gave only for a signature that held — \
+             the receipt goes back with it"
+        );
+
+        // A row without a verdict is judged fresh: the forged signature is caught.
+        let mut unverdicted = make_link(&signer, "ad4m://row2", "ad4m://pred", "ad4m://tgt");
+        unverdicted.proof.signature = "cafebabe".into();
+        svc.reload_rows(vec![(unverdicted.clone(), false, None, RowReceipt::Fresh)])
+            .unwrap();
+        assert_eq!(
+            svc.kept_verdict(&unverdicted).unwrap(),
+            Some(LinkVerdict::Invalid(InvalidReason::BadSignature)),
+            "a row without a verdict is judged fresh: the forged signature is caught"
+        );
+        assert_eq!(svc.received_at(&unverdicted).unwrap(), None);
+    }
+
+    /// A link row restored into a fresh store (the web executor's restart) gets back the
+    /// receipt it kept, not the restart's clock: the judge compares that time with a revoke's
+    /// `since`. A legacy row that kept none restores as "received, time unknown", and no later
+    /// write (a re-check's rewrite) stamps a time on it.
+    ///
+    /// Turns red on: the rebuild calling `receive` with the restart clock (the kept time reads
+    /// back as now), or a legacy row getting a time on its first rewrite.
+    #[test]
+    fn a_reload_restores_the_receipt_its_row_kept_and_never_invents_one() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let kept = make_link(&signer, "ad4m://kept", "ad4m://pred", "ad4m://tgt");
+        let legacy = make_link(&signer, "ad4m://legacy", "ad4m://pred", "ad4m://tgt");
+        svc.reload_rows(vec![
+            (
+                kept.clone(),
+                false,
+                Some(LinkVerdict::Valid),
+                RowReceipt::At(1_000),
+            ),
+            (
+                legacy.clone(),
+                false,
+                Some(LinkVerdict::Valid),
+                RowReceipt::Unknown,
+            ),
+        ])
+        .unwrap();
+        assert_eq!(svc.received_at(&kept).unwrap(), Some(1_000));
+        assert_eq!(svc.received_at(&legacy).unwrap(), None);
+        // A re-check's rewrite keeps both as they were.
+        svc.rejudge_link(&kept).unwrap();
+        svc.rejudge_link(&legacy).unwrap();
+        assert_eq!(svc.received_at(&kept).unwrap(), Some(1_000));
+        assert_eq!(
+            svc.received_at(&legacy).unwrap(),
+            None,
+            "a rewrite must not stamp the restart's clock on a legacy row"
+        );
+    }
+
     /// Data this store did not write — hand-seeded rows, a foreign dump — can
     /// still arrive with no `proofValid` quad. That decodes fail-closed, the
     /// way every consumer of the field reads an unverified link, and never as
@@ -8589,7 +9054,9 @@ mod tests {
         let file = export_file(svc.get_all_links(&EvalStop::none()).unwrap());
 
         let fresh = new_service();
-        let stats = fresh.import_links_file(file.path()).unwrap();
+        let stats = fresh
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (links.len(), 0));
 
         let mut expected = svc.get_all_links(&EvalStop::none()).unwrap();
@@ -8633,7 +9100,9 @@ mod tests {
         let file = export_file(vec![genuine, forged]);
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (2, 0));
         let mut links = svc.get_all_links(&EvalStop::none()).unwrap();
         links.sort_by_key(|l| l.data.target.clone());
@@ -8665,7 +9134,9 @@ mod tests {
         );
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (1, 2));
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
@@ -8684,7 +9155,8 @@ mod tests {
         let file = export_file(vec![decorated]);
 
         let svc = new_service();
-        svc.import_links_file(file.path()).unwrap();
+        svc.import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         let links = svc.get_all_links(&EvalStop::none()).unwrap();
         assert_eq!(links[0].status, Some(LinkStatus::Shared));
     }
@@ -8712,7 +9184,9 @@ mod tests {
 
             let file = export_file(vec![(link.clone(), LinkStatus::Shared).into()]);
             let bulk_store = new_service();
-            bulk_store.import_links_file(file.path()).unwrap();
+            bulk_store
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap();
 
             // Each store stamps its own receipt time (the moment it first saw the
             // statement), so the receipt is compared by its node, not its time.
@@ -8742,7 +9216,9 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "{\"links\": [not json").unwrap();
         let svc = new_service();
-        assert!(svc.import_links_file(file.path()).is_err());
+        assert!(svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .is_err());
     }
 
     /// A document that is not an export — `links` not an array, an
@@ -8753,7 +9229,10 @@ mod tests {
             let file = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(file.path(), input).unwrap();
             let svc = new_service();
-            let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+            let err = svc
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("is not a perspective export"),
                 "{input}: {err}"
@@ -8784,7 +9263,12 @@ mod tests {
         )
         .unwrap();
         let svc = new_service();
-        assert_eq!(svc.import_links_file(escaped.path()).unwrap().imported, 1);
+        assert_eq!(
+            svc.import_links_file(escaped.path(), &ImportSigners::default())
+                .unwrap()
+                .imported,
+            1
+        );
 
         for spelling in [
             "\"l\\inks\"",
@@ -8795,7 +9279,8 @@ mod tests {
             std::fs::write(bad.path(), json.replacen("\"links\"", spelling, 1)).unwrap();
             let svc = new_service();
             assert!(
-                svc.import_links_file(bad.path()).is_err(),
+                svc.import_links_file(bad.path(), &ImportSigners::default())
+                    .is_err(),
                 "{spelling} was taken for links"
             );
             assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 0);
@@ -8824,7 +9309,12 @@ mod tests {
             LinkStatus::Shared,
         )
             .into()]);
-        assert_eq!(svc.import_links_file(file.path()).unwrap().imported, 1);
+        assert_eq!(
+            svc.import_links_file(file.path(), &ImportSigners::default())
+                .unwrap()
+                .imported,
+            1
+        );
         assert_eq!(svc.write_generation(), before + 1);
         assert!(
             svc.additions_since(before, before + 1).is_none(),
@@ -8833,7 +9323,12 @@ mod tests {
 
         let empty = export_file(vec![]);
         let now = svc.write_generation();
-        assert_eq!(svc.import_links_file(empty.path()).unwrap().imported, 0);
+        assert_eq!(
+            svc.import_links_file(empty.path(), &ImportSigners::default())
+                .unwrap()
+                .imported,
+            0
+        );
         assert_eq!(svc.write_generation(), now);
     }
 
@@ -8860,7 +9355,10 @@ mod tests {
             (other.clone(), LinkStatus::Shared).into(),
             (fact.clone(), LinkStatus::Shared).into(),
         ]);
-        let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+        let err = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("repeats a reifier the file already used"),
             "{err}"
@@ -8918,7 +9416,7 @@ mod tests {
 
             let imported = new_service();
             let err = imported
-                .import_links_file(file.path())
+                .import_links_file(file.path(), &ImportSigners::default())
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -8962,7 +9460,7 @@ mod tests {
         imported.add_link(&stored).unwrap();
         let before = quads_of(&imported);
         let err = imported
-            .import_links_file(file.path())
+            .import_links_file(file.path(), &ImportSigners::default())
             .unwrap_err()
             .to_string();
         assert!(err.contains("repeats a reifier"), "{err}");
@@ -9021,7 +9519,9 @@ mod tests {
                 (fact.clone(), LinkStatus::Shared).into(),
                 (other.clone(), LinkStatus::Shared).into(),
             ]);
-            let stats = svc.import_links_file(file.path()).unwrap();
+            let stats = svc
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap();
             assert_eq!(
                 (stats.imported, stats.covered, stats.skipped),
                 (1, 1, 0),
@@ -9082,7 +9582,10 @@ mod tests {
             );
 
             let svc = new_service();
-            let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+            let err = svc
+                .import_links_file(file.path(), &ImportSigners::default())
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("ends"), "{err}");
             assert!(
                 svc.get_all_links(&EvalStop::none()).unwrap().is_empty(),
@@ -9117,7 +9620,10 @@ mod tests {
         let svc = new_service();
         svc.add_link(&fact).unwrap();
         let before = quads_of(&svc);
-        let err = svc.import_links_file(file.path()).unwrap_err().to_string();
+        let err = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("ends a link the store already holds"), "{err}");
         assert_eq!(quads_of(&svc), before, "a refused file commits nothing");
     }
@@ -9147,7 +9653,9 @@ mod tests {
         );
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.covered, stats.skipped), (2, 0, 0));
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 2);
     }
@@ -9183,7 +9691,8 @@ mod tests {
             std::fs::write(file.path(), &input).unwrap();
             let svc = new_service();
             assert!(
-                svc.import_links_file(file.path()).is_err(),
+                svc.import_links_file(file.path(), &ImportSigners::default())
+                    .is_err(),
                 "{input:?} must refuse"
             );
             assert_eq!(
@@ -9296,7 +9805,9 @@ mod tests {
         std::fs::write(file.path(), serde_json::to_string(&snapshot).unwrap()).unwrap();
 
         let svc = new_service();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         assert_eq!((stats.imported, stats.skipped), (1, 0));
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
@@ -9336,6 +9847,7 @@ mod tests {
                     status: Some(LinkStatus::Shared),
                     verdict: None,
                     person: None,
+                    by_bot: None,
                 }
             })
             .collect();
@@ -9349,7 +9861,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let svc = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
         let t = Instant::now();
-        let stats = svc.import_links_file(file.path()).unwrap();
+        let stats = svc
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
         let elapsed = t.elapsed();
         eprintln!(
             "imported {} (skipped {}, covered {}) in {:?} — {:.0} links/s",

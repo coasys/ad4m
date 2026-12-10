@@ -6,7 +6,6 @@
 //! audio server without a listing ([`listing_or_registered`]).
 
 use anyhow::Result;
-use async_trait::async_trait;
 use std::time::Duration;
 use url::Url;
 
@@ -18,7 +17,8 @@ use crate::types::{AiCapability, DiscoveredModel, EndpointHealth, EndpointKind, 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Lists an endpoint's models. One instance per endpoint; built by [`discover_for`].
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait Discover: Send + Sync {
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>>;
 }

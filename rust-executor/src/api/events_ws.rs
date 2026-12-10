@@ -108,6 +108,36 @@ pub struct ExceptionOccurredEvent {
     pub exception: ExceptionInfo,
 }
 
+/// `boot-progress`, inline: where the web executor's boot stands.
+///
+/// Emitted on the web executor only (native boots synchronously before it
+/// serves): `{ phase }` walks `wasm → files → storage → boot → ready`
+/// (posted from the worker's JS side), then `perspective <name>` — once per
+/// stored perspective, while its links restore — and `languages` — once per
+/// language install, `status` `installing`, `loaded` or `failed`, the
+/// address in `language` — until `done`, when the boot-time load settled.
+/// A language the seed's plan names carries `index`/`total` ("n of m");
+/// `pending` lists the addresses still installing. `detail` is a free-form
+/// line the worker logs as `[ad4m boot] …` — the split a restore measured.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct BootProgressEvent {
+    pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Every event the executor emits, with its payload type, in the order of `Topic::ALL`.
 pub fn event_specs() -> Vec<EventSpec> {
     use crate::perspectives::auto_processor::events::{
@@ -148,6 +178,7 @@ pub fn event_specs() -> Vec<EventSpec> {
         EventSpec::of::<crate::config_rpc::ConfigChanged>(ConfigChanged, false),
         EventSpec::of::<crate::identity::types::LinkTicketEvent>(LinkTicket, false),
         EventSpec::of::<crate::identity::types::InboxMessageEvent>(InboxMessage, false),
+        EventSpec::of::<BootProgressEvent>(BootProgress, false),
     ]
 }
 
@@ -284,7 +315,8 @@ fn payload_key(topic: Topic) -> Option<&'static str> {
         | Topic::IdentityFork
         | Topic::ConfigChanged
         | Topic::LinkTicket
-        | Topic::InboxMessage => None,
+        | Topic::InboxMessage
+        | Topic::BootProgress => None,
     }
 }
 

@@ -29,6 +29,23 @@ pub mod neighbourhoods_ws;
 // with their metas, what a client reads before it shares a space.
 #[path = "runtime_ws_wasm.rs"]
 pub mod runtime_ws;
+// `expression.*` is the native file: every method the SDK calls is the
+// channel-backed `LanguageController`, which the web host serves.
+pub mod expressions_ws;
+// `sfu.*` gets only `sfu.getConfig`: the mesh-mode call config with this
+// node's ICE servers — rooms and call signalling have no web path.
+#[path = "sfu_ws_wasm.rs"]
+pub mod sfu_ws;
+
+/// The methods the SDK may send that the web executor does not serve, each
+/// registered to answer a clear 501 instead of 404.
+#[path = "unsupported_wasm.rs"]
+pub mod unsupported_wasm;
+
+// `ai.*` is the native file: the ai_service's model servers are reachable by fetch.
+// Its `local*` methods are native-only (registered 501 by `unsupported_wasm`), and the
+// binary transcription feed is `web::ai` (there is no axum server here).
+pub mod ai_ws;
 
 /// Handler modules outside ring 2: each registers no method on wasm32.
 macro_rules! no_handlers {
@@ -44,12 +61,9 @@ macro_rules! no_handlers {
 no_handlers!(
     agent_session_ws,
     ai_sessions_ws,
-    ai_ws,
     config_ws,
-    expressions_ws,
     hosting_ws,
     key_login_ws,
-    sfu_ws,
     users_ws,
 );
 

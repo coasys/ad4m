@@ -21,7 +21,7 @@ The **SFU** (selective forwarding unit) is a WebRTC media server inside the exec
 3. A member calls `sfu.callJoin(neighbourhoodUrl, roomName, sdpOffer)`. The handler checks that the caller is a neighbourhood member (`member_did`) and returns an SDP answer. With `acceptRedirect`, the SFU may send the caller to the least-loaded SFU in the cascade.
 4. Cascade SFUs announce their capacity over TCP gossip (`sfu_cascade_listen`, `sfu_cascade_peers`, a static list of peers). They move media over str0m-to-str0m pipe transports. An SFU's identity in the cascade is the config string `sfu_local_did`, read in `run()` ([lib.rs](../../../../rust-executor/src/lib.rs)); it is separate from the executor's agent DID.
 
-`sfu.getConfig` also returns the **ICE servers** callers use, from the executor setting `sfu_ice_servers`. For an entry that holds a TURN relay's shared `secret`, the executor mints the caller their own pair (TURN REST API: username `<expiry>:<DID>`, credential an HMAC-SHA1 of it, valid 24 hours); the relay checks it with the same secret and never asks the executor. The secret stays in the executor, and the SFU's own media path does not use the list.
+`sfu.getConfig` also returns the **ICE servers** callers use, from the executor setting `sfu_ice_servers` (the boot config's `iceServers` in the web executor). For an entry that holds a TURN relay's shared `secret`, the executor mints the caller their own pair (TURN REST API: username `<expiry>:<DID>`, credential the base64 of an HMAC-SHA1 of it, valid 24 hours); the relay checks it with the same secret and never asks the executor. The secret stays in the executor, and the SFU's own media path does not use the list. The web executor hosts no SFU, so its `sfu.getConfig` always answers `mode` "mesh" — the stored policy's `maxMeshParticipants` still applies ([sfu_ws_wasm.rs](../../../../rust-executor/src/api/sfu_ws_wasm.rs)).
 
 Two checks decide who controls calls:
 
@@ -34,7 +34,7 @@ Two checks decide who controls calls:
 
 A simulcast sender sends one video as up to three layers, and the SFU forwards one of them to each receiver, within the receiver's bandwidth estimate (`LayerSelector` in [simulcast.rs](../../../../rust-executor/src/sfu/simulcast.rs)). It steps up one layer at a time:
 
-1. A 2 s hold starts when the estimate is at least 1.25 times the traffic with the cheapest step up.
+1. A 2 s hold starts when the estimate is at least 1.25 times the traffic with the cheapest step up. An estimate that no report has replaced for 10 s needs only that traffic.
 2. A dip does not end the hold. A collapse of the estimate, an estimator that cannot probe, a change of tracks or ceiling, a committed switch, or no step left does.
 3. At its end, only the cheapest step is granted, and only if the latest estimate is at least the traffic with that step. Else nothing is granted.
 4. A further step needs a new hold.

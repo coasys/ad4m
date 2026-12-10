@@ -121,37 +121,43 @@ impl From<serde_json::Error> for WsRpcError {
 
 // ── Handler type ────────────────────────────────────────────────────────────
 
+/// A handler's returned future. On native the handler map is dispatched across threads
+/// (`Send`); the web executor's dispatch runs on the Worker's one thread, and a handler
+/// that awaits a `ChatModel::chat` (a `!Send` `LocalBoxFuture` on wasm32) needs none.
+#[cfg(not(target_arch = "wasm32"))]
+type WsFuture = Pin<Box<dyn Future<Output = Result<Value, WsRpcError>> + Send>>;
+/// The web executor's `WsFuture`: no `Send`, one thread.
+#[cfg(target_arch = "wasm32")]
+type WsFuture = Pin<Box<dyn Future<Output = Result<Value, WsRpcError>>>>;
+
 /// A boxed async handler function.
 ///
 /// Takes `(params: Value, ctx: Arc<RequestContext>)` and returns `Result<Value, WsRpcError>`.
-pub type WsHandler = Box<
-    dyn Fn(
-            Value,
-            Arc<RequestContext>,
-        ) -> Pin<Box<dyn Future<Output = Result<Value, WsRpcError>> + Send>>
-        + Send
-        + Sync,
->;
+pub type WsHandler = Box<dyn Fn(Value, Arc<RequestContext>) -> WsFuture + Send + Sync>;
 
 /// An async handler body: `(params, ctx) -> Result<Value, WsRpcError>`.
 pub trait WsFn: Send + Sync + 'static {
-    fn call(
-        &self,
-        params: Value,
-        ctx: Arc<RequestContext>,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, WsRpcError>> + Send>>;
+    fn call(&self, params: Value, ctx: Arc<RequestContext>) -> WsFuture;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<F, Fut> WsFn for F
 where
     F: Fn(Value, Arc<RequestContext>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Value, WsRpcError>> + Send + 'static,
 {
-    fn call(
-        &self,
-        params: Value,
-        ctx: Arc<RequestContext>,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, WsRpcError>> + Send>> {
+    fn call(&self, params: Value, ctx: Arc<RequestContext>) -> WsFuture {
+        Box::pin(self(params, ctx))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<F, Fut> WsFn for F
+where
+    F: Fn(Value, Arc<RequestContext>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, WsRpcError>> + 'static,
+{
+    fn call(&self, params: Value, ctx: Arc<RequestContext>) -> WsFuture {
         Box::pin(self(params, ctx))
     }
 }
@@ -642,6 +648,10 @@ pub fn build_handler_map() -> HandlerMap {
     super::sfu_ws::register_ws_handlers(&mut map);
     super::identity_ws::register_ws_handlers(&mut map);
     super::key_login_ws::register_ws_handlers(&mut map);
+    // The methods the SDK knows that the web executor does not serve: a clear
+    // 501 instead of 404 (the module exists only in `api/mod_wasm.rs`).
+    #[cfg(target_arch = "wasm32")]
+    super::unsupported_wasm::register_ws_handlers(&mut map);
     // Event type → the perspectives wanted (`null`: all); replaces the socket's interest.
     map.inline::<super::event_interest::WatchParams, bool>(super::event_interest::WATCH);
     map.inline::<NoParams, bool>(super::event_interest::UNWATCH);

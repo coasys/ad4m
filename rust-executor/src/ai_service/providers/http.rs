@@ -32,9 +32,52 @@ pub(crate) const CHAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// The timeout is a parameter rather than something a caller may add, because
 /// reqwest's default is none at all.
 pub(crate) fn credentialed_http(timeout: Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    // wasm32: reqwest's fetch backend exposes no redirect control — a credentialed request
+    // follows the fetch default (a redirect keeps its headers, cross-origin included).
+    // `is_transport_safe` still keeps keys off plain HTTP; the redirect refusal has no
+    // wasm equivalent.
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = builder
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
+        .timeout(timeout);
+    // wasm32: the fetch backend has no request timeout either — a caller that needs the
+    // bound wraps the send in `send_within` (or `fetch_json`, which does).
+    #[cfg(target_arch = "wasm32")]
+    let _ = timeout;
+    builder
+}
+
+/// `request.send()`, giving up after `timeout` where reqwest cannot.
+///
+/// wasm32's fetch backend has no request timeout, so a `credentialed_http` client there
+/// is unbounded; this wraps the send in `crate::rt::time::timeout` and a lapse answers as
+/// an [`UpstreamUnreachable`] with `timed_out`, as reqwest's own timeout is classified.
+/// On native the client's timeout already applies and the send is a bare `.send()` (the
+/// same unreachable mapping).
+pub(crate) async fn send_within(
+    request: reqwest::RequestBuilder,
+    url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Response> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = timeout;
+    #[cfg(not(target_arch = "wasm32"))]
+    return request
+        .send()
+        .await
+        .map_err(|e| UpstreamUnreachable::new(url, &e, api_key).into());
+    #[cfg(target_arch = "wasm32")]
+    match crate::rt::time::timeout(timeout, request.send()).await {
+        Err(_) => Err(UpstreamUnreachable {
+            url: url.to_string(),
+            timed_out: true,
+            detail: format!("no answer in {timeout:?}"),
+        }
+        .into()),
+        Ok(sent) => sent.map_err(|e| UpstreamUnreachable::new(url, &e, api_key).into()),
+    }
 }
 
 /// Resolve a configured base URL to a versioned endpoint, e.g.
@@ -195,12 +238,35 @@ pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Up to `limit` bytes of `response`'s body, and whether there was more. Stops reading at
 /// the limit.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn read_capped(
     mut response: reqwest::Response,
     limit: usize,
 ) -> reqwest::Result<(Vec<u8>, bool)> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
+        let room = limit - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
+}
+
+/// The wasm32 `read_capped`: the fetch backend has no `Response::chunk`, only the
+/// `stream` feature's `bytes_stream`.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn read_capped(
+    response: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<(Vec<u8>, bool)> {
+    use futures::StreamExt;
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
         let room = limit - body.len();
         if chunk.len() > room {
             body.extend_from_slice(&chunk[..room]);
@@ -233,15 +299,36 @@ pub(crate) async fn read_error_text(response: reqwest::Response) -> String {
 
 /// Send `request` to `url` and read the JSON answer. A failure names the URL and carries
 /// the upstream's reason ([`UpstreamStatus`] for an error status), never `api_key`.
+///
+/// `timeout` is what the caller's `credentialed_http` client carries on native; wasm32's
+/// fetch backend has none, so there one deadline covers the send and the body read.
 pub(crate) async fn fetch_json(
     request: reqwest::RequestBuilder,
     url: &str,
     api_key: &str,
+    timeout: Duration,
 ) -> anyhow::Result<serde_json::Value> {
-    let response = request
-        .send()
-        .await
-        .map_err(|e| UpstreamUnreachable::new(url, &e, api_key))?;
+    // One deadline over the send and the body: fetch resolves the send at the headers, so a
+    // server that sends them and stalls would otherwise hold the body read for ever.
+    match crate::rt::time::timeout(timeout, fetch_json_inner(request, url, api_key, timeout)).await
+    {
+        Ok(answer) => answer,
+        Err(_) => Err(UpstreamUnreachable {
+            url: url.to_string(),
+            timed_out: true,
+            detail: format!("no complete answer in {timeout:?}"),
+        }
+        .into()),
+    }
+}
+
+async fn fetch_json_inner(
+    request: reqwest::RequestBuilder,
+    url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> anyhow::Result<serde_json::Value> {
+    let response = send_within(request, url, api_key, timeout).await?;
     if !response.status().is_success() {
         return Err(UpstreamStatus::read(response, url, api_key).await.into());
     }
@@ -299,7 +386,7 @@ mod tests {
             .await
             .expect("binds");
         let address = listener.local_addr().expect("has an address");
-        let _held = tokio::spawn(async move {
+        let _held = crate::rt::spawn(async move {
             let (_socket, _) = listener.accept().await.expect("accepts");
             std::future::pending::<()>().await;
         });
@@ -401,7 +488,7 @@ mod tests {
             .unwrap()
             .get(&url);
 
-        let error = fetch_json(request, &url, "sk-echoed-123")
+        let error = fetch_json(request, &url, "sk-echoed-123", Duration::from_secs(5))
             .await
             .unwrap_err();
 
@@ -434,14 +521,14 @@ mod tests {
 
         let url = format!("{}/big", server.url());
         // `err()`, not `unwrap_err`: a failure must not print 16 MiB.
-        let error = fetch_json(http.get(&url), &url, "")
+        let error = fetch_json(http.get(&url), &url, "", Duration::from_secs(30))
             .await
             .err()
             .expect("refused");
         assert!(error.to_string().contains("longer than"), "{error}");
 
         let url = format!("{}/big-error", server.url());
-        let error = fetch_json(http.get(&url), &url, "")
+        let error = fetch_json(http.get(&url), &url, "", Duration::from_secs(30))
             .await
             .err()
             .expect("refused");

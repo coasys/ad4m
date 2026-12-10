@@ -3,10 +3,11 @@
 // a JSON string. `EXPORTS` is the fixed export table the core may name — an
 // export name is looked up, never evaluated as JavaScript.
 //
-// No async re-entry across languages: a language's calls are served one at a
-// time on its own queue (`web/languages/mod.rs`), so a call that needed
-// another language call — or its own queue — to answer first would deadlock
-// it. The host functions a language calls mid-call are therefore synchronous
+// No async re-entry across languages: a language's ordered calls are served
+// one at a time on its own queue (`web/languages/mod.rs`), and nothing the
+// host runs awaits a language's queue at all — concurrent calls included —
+// so a call that needed another language call to answer first would deadlock.
+// The host functions a language calls mid-call are therefore synchronous
 // (`core.host_agent_*`, `core.host_hash`, `core.isLanguageRegistered`), and
 // the emit callbacks a link language makes (`emitPerspectiveDiff`,
 // `emitSyncStateChange`, `emitTelepresenceSignal`) are fire-and-forget: they
@@ -17,7 +18,11 @@ import type { WebExecutorCore } from './worker.ts'
 
 // The flat exports a language may provide (rust-executor
 // languages/capability.rs `export_name`), minus the agent-language-only
-// identity and token exports.
+// identity writes and the token exports. `identityLog` and
+// `identityKeyOwner` are the reads `IdentityBackend` makes through the
+// channel — the agent language's key-log and key-index answers.
+// `handleHolochainSignal` is the HWC bridge's push channel: the conductor
+// calls it on the language that registered a DNA when a signal arrives.
 export const EXPORTS = [
   'expressionGet',
   'expressionCreate',
@@ -26,6 +31,7 @@ export const EXPORTS = [
   'perspectiveSyncSync',
   'perspectiveSyncRender',
   'perspectiveSyncCurrentRevision',
+  'perspectiveSyncMissing',
   'perspectiveQueryRun',
   'peersSetLocal',
   'peersRemote',
@@ -34,6 +40,8 @@ export const EXPORTS = [
   'telepresenceSendSignal',
   'telepresenceSendBroadcast',
   'handleHolochainSignal',
+  'identityLog',
+  'identityKeyOwner',
 ] as const
 
 type ExportName = (typeof EXPORTS)[number]
@@ -82,7 +90,12 @@ export function createLanguageHost(core: WebExecutorCore): LanguageHost {
         throw new Error(`language ${language} has no export ${exportName}`)
       }
       const args = JSON.parse(argsJson) as unknown[]
-      return JSON.stringify((await fn.apply(hosted, args)) ?? null)
+      const result = await fn.apply(hosted, args)
+      // `undefined` is marked, not collapsed to `null`: for an export whose
+      // contract has no `undefined` answer it is a refusal, which the
+      // identity reads must tell from a `null` result (`identityLog` with no
+      // log answers `null`).
+      return JSON.stringify({ ok: result ?? null, undefined: result === undefined })
     },
   }
 }

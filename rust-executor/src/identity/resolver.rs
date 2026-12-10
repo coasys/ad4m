@@ -16,35 +16,44 @@
 //! only, connecting only to public addresses ([`is_public`]) and following no redirect, unless
 //! `identity.allowPrivateSrc` is set (see `src_fetch.rs` and `AGENTS.md`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use ad4m_identity_core::{
-    did_document, did_of, scid_of, BotScope, Event, ForkEvidence, ImportOutcome, KelChain,
-};
+use crate::rt::time::Instant;
+
+#[cfg(not(target_arch = "wasm32"))]
+use ad4m_identity_core::{did_document, Event, ForkEvidence, ImportOutcome};
+use ad4m_identity_core::{did_of, scid_of, KelChain};
 use serde_json::Value;
 
 use super::backend::{IdentityBackend, IdentityError};
-use super::cache::{
-    fold_log, holding_rival, scid_from, CacheError, Ingested, KelCache, KeyLookup, KeyMap,
-    PendingHold, TrustedLog, MAX_PAGES, MAX_SRC_LOG_BYTES,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use super::cache::{fold_log, holding_rival, Ingested, MAX_PAGES, MAX_SRC_LOG_BYTES};
+use super::cache::{scid_from, CacheError, KelCache, KeyLookup, KeyMap, PendingHold, TrustedLog};
+#[cfg(not(target_arch = "wasm32"))]
 use super::src_fetch::{refuse_private_host, SrcFetch};
+#[cfg(not(target_arch = "wasm32"))]
 use super::types::{
     convert, DidDocumentMetadata, DidResolutionMetadata, DidResolutionResult, ForkRecord,
     SkippedSource,
 };
-use super::verdict::{judge, KeyVerdict, LinkFacts, LinkVerdict, SignerLog};
+#[cfg(not(target_arch = "wasm32"))]
+use super::verdict::KeyVerdict;
+use super::verdict::{judge, LinkFacts, LinkVerdict, SignerLog};
 
 /// The representation the resolver writes.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DID_LD_JSON: &str = "application/did+ld+json";
 /// How long a failed fetch from a foreign host keeps the resolver from asking it again for the
 /// same identity.
+#[cfg(not(target_arch = "wasm32"))]
 pub const MISS_TTL: Duration = Duration::from_secs(300);
 /// The most events a page holds (`identity-store`'s page size).
+#[cfg(not(target_arch = "wasm32"))]
 const PAGE_EVENTS: usize = 256;
 /// How long (seconds) a log refreshed from the configured store may admit a key before the
 /// next admission refreshes it again ([`verify_expression`]).
@@ -60,11 +69,13 @@ pub const BREAKER: Duration = Duration::from_secs(30);
 /// How long a failed admission read of one identity's log backs off before the next
 /// [`Resolver::session_key`] tries the store again: a few seconds, per identity, so an
 /// unreachable store is not paid a read timeout per login attempt.
+#[cfg(not(target_arch = "wasm32"))]
 const SESSION_READ_BACKOFF: Duration = Duration::from_secs(5);
 
 /// The most identities `admission_failed` remembers a failed read for: past it the
 /// oldest goes, as `note_refreshed`'s bound does. Per-identity backoff, never a
 /// global one.
+#[cfg(not(target_arch = "wasm32"))]
 const ADMISSION_FAILED_BOUND: usize = 1024;
 
 // ---------------------------------------------------------------------------------------------
@@ -73,12 +84,12 @@ const ADMISSION_FAILED_BOUND: usize = 1024;
 
 /// Whether the signing multikey `key` speaks for `did` by the cached log alone, read up to its
 /// trusted seq ([`KelCache::trusted`]: the accepted, store-signed head): the log lists it as a
-/// device key (a master signs the log, never for the person), valid at that seq by `now` (unix
-/// seconds) and without the bot mark. A key added past the trusted seq does not count yet, nor
+/// device key (a master signs the log, never for the person), valid at that seq and without the
+/// bot mark. A key added past the trusted seq does not count yet, nor
 /// does a revocation past it. `false` when the cache holds no log of `did`, no store-signed head
 /// of it, or cannot read it: a log only a foreign `src` served shows its keys but proves nothing
 /// about whose they are (spec section 11). `IdentityService::identity_of` reads it.
-pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str, now: u64) -> bool {
+pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str) -> bool {
     let Some((chain, trusted)) = trusted_log(cache, did).await else {
         return false;
     };
@@ -86,7 +97,7 @@ pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str, now: u64) ->
     let Some(id) = device_key_id(state, key) else {
         return false;
     };
-    state.bot_scope_at(&id, trusted).is_none() && state.key_valid_at_time(&id, trusted, now)
+    !state.is_bot(&id) && state.key_valid_at(&id, trusted)
 }
 
 /// The id (`d<n>`) of the device key whose signing multikey is `key`; `None` for a master key
@@ -130,20 +141,20 @@ pub async fn verify_expression<T: serde::Serialize>(
     backend: Option<&dyn IdentityBackend>,
     expr: &crate::types::Expression<T>,
     record: &Value,
-) -> Result<bool, deno_core::error::AnyError> {
-    let now = super::service::now();
+) -> Result<bool, anyhow::Error> {
+    let now = super::now();
     verify_expression_at(cache, backend, expr, record, now).await
 }
 
-/// [`verify_expression`] by the clock `now` (unix seconds): the freshness window and key
-/// expiry are judged at `now`.
+/// [`verify_expression`] by the clock `now` (unix seconds): the freshness window is judged at
+/// `now`.
 pub(crate) async fn verify_expression_at<T: serde::Serialize>(
     cache: &KelCache,
     backend: Option<&dyn IdentityBackend>,
     expr: &crate::types::Expression<T>,
     record: &Value,
     now: u64,
-) -> Result<bool, deno_core::error::AnyError> {
+) -> Result<bool, anyhow::Error> {
     let Some(key) = expr
         .proof
         .key
@@ -159,7 +170,7 @@ pub(crate) async fn verify_expression_at<T: serde::Serialize>(
     if !record_signature_holds(expr, key, &record)? {
         return Ok(false);
     }
-    let admits = || key_valid_at_anchor(cache, &expr.author, key, record.anchor, now);
+    let admits = || key_valid_at_anchor(cache, &expr.author, key, record.anchor);
     let mut admitted = admits().await;
     if let Some(backend) = backend {
         // Admitted or not, a log is read from the store at most once per window: a key that
@@ -206,7 +217,7 @@ fn record_signature_holds<T: serde::Serialize>(
     expr: &crate::types::Expression<T>,
     key: &str,
     record: &RecordProof,
-) -> Result<bool, deno_core::error::AnyError> {
+) -> Result<bool, anyhow::Error> {
     let agent_record = ad4m_ldk::identity::AgentRecord {
         did: expr.author.clone(),
         profile: serde_json::to_value(expr)?,
@@ -229,16 +240,9 @@ fn record_signature_holds<T: serde::Serialize>(
 
 /// Whether the signing multikey `key` spoke for `did` at seq `anchor` of the cached log: the
 /// anchor is at or below the log's trusted seq ([`KelCache::trusted`]: the accepted,
-/// store-signed head), and the log lists `key` as a device key, valid at the anchor by `now` and
-/// without the bot mark there (the rule the store and the agent language apply to an agent
-/// record). A key revoked at seq N signs nothing valid anchored at or after N.
-pub async fn key_valid_at_anchor(
-    cache: &KelCache,
-    did: &str,
-    key: &str,
-    anchor: u64,
-    now: u64,
-) -> bool {
+/// store-signed head), and the log lists `key` as a device key, valid at the anchor and without
+/// the bot mark (the rule the store and the agent language apply to an agent record). A key revoked at seq N signs nothing valid anchored at or after N.
+pub async fn key_valid_at_anchor(cache: &KelCache, did: &str, key: &str, anchor: u64) -> bool {
     let Some((chain, trusted)) = trusted_log(cache, did).await else {
         return false;
     };
@@ -249,7 +253,7 @@ pub async fn key_valid_at_anchor(
     let Some(id) = device_key_id(state, key) else {
         return false;
     };
-    state.bot_scope_at(&id, anchor).is_none() && state.key_valid_at_time(&id, anchor, now)
+    !state.is_bot(&id) && state.key_valid_at(&id, anchor)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -266,12 +270,8 @@ pub enum Author {
         key_id: String,
         revoked: Option<u64>,
     },
-    /// A bot key: it sits in its owner's log with the bot mark (the scope at the trusted seq).
-    Bot {
-        owner: String,
-        key_id: String,
-        scope: BotScope,
-    },
+    /// A bot key: it sits in its owner's log with the bot mark.
+    Bot { owner: String, key_id: String },
     /// No log lists the key (a device-only identity), or the key does not parse.
     NoLog,
     /// The lookup failed. Callers that count or filter treat it as no person.
@@ -295,17 +295,17 @@ fn author_in(scid: &str, log: &TrustedLog, key: &str) -> Author {
         .get(&id)
         .and_then(|r| r.revoked)
         .filter(|r| *r <= log.trusted);
-    match state.bot_scope_at(&id, log.trusted) {
-        Some(scope) => Author::Bot {
+    if state.is_bot(&id) {
+        Author::Bot {
             owner: did_of(scid),
             key_id: id,
-            scope: scope.clone(),
-        },
-        None => Author::Person {
+        }
+    } else {
+        Author::Person {
             did: did_of(scid),
             key_id: id,
             revoked,
-        },
+        }
     }
 }
 
@@ -316,6 +316,9 @@ pub struct CheckedLink {
     /// The `did:scid` of the signer's person (a bot's owner), only for a `Valid` link whose
     /// signer a log lists.
     pub person: Option<String>,
+    /// The signer's key is a bot key of `person`'s log (the bot mark): the link counts for
+    /// the person, authored by their bot. Only with `person`.
+    pub by_bot: bool,
 }
 
 /// Checks `expr` by what `map` holds, with no I/O: the signature (the bytes its proof names),
@@ -342,34 +345,43 @@ pub fn check_signed_with_provenance<T: serde::Serialize>(
     now: u64,
     own: impl Fn(&str) -> bool,
 ) -> CheckedLink {
-    check_signed_inner(
-        expr,
-        map,
-        entered_after_revoke,
-        received_at,
-        now,
-        own,
-        false,
-    )
+    check_signed_inner(expr, map, entered_after_revoke, received_at, now, own, None)
 }
 
-/// [`check_signed_with_provenance`] for the bulk import, which runs offline and never prepares
-/// the file's signers (no log is fetched, no signer held pending). A signer whose log the map
-/// does not hold is not a key no log lists: the live path would have fetched it, so an
-/// unanchored link from it would have waited or been judged by its log. The import cannot tell,
-/// so such a link is `CantCheck` (the periodic re-check fetches the log and judges it). Never
-/// `own`: an import hands in links already signed.
+/// What the bulk import read about its file's signers before it judges their links
+/// ([`Resolver::read_import_signers`]). A load outlasts [`ADMIT_FRESHNESS`], and a large one
+/// the map's "no log" answers, so the answers read for it hold until its last link. The logs
+/// themselves are read from the live key map, which keeps them while this lives: a revocation
+/// that reaches it during the load counts. `default` is nothing read (no identity module).
+#[derive(Debug, Default)]
+pub struct ImportSigners {
+    /// When the reading began (unix seconds).
+    read_since: Option<u64>,
+    /// Multikeys the store said no log lists.
+    no_log: HashSet<String>,
+    /// Every signer of the file, held in the key map ([`KeyMap::hold`]): a file with more
+    /// signers than the map's bound must not drop the logs of its earlier batches.
+    _hold: PendingHold,
+}
+
+/// [`check_signed_with_provenance`] for the bulk import. A listed signer is admitted on a head
+/// confirmed for this import (within [`ADMIT_FRESHNESS`] of the start of `signers`' reading),
+/// and a signer `signers` found no log for is one no log lists. A signer neither `map` nor
+/// `signers` has an answer for was never read: its unanchored link is `CantCheck` (the periodic
+/// re-check reads the log and judges it). Never `own`: an import hands in links already signed.
 pub fn check_signed_import_with<T: serde::Serialize>(
     expr: &crate::types::Expression<T>,
     map: &KeyMap,
+    signers: &ImportSigners,
     received_at: Option<u64>,
     now: u64,
 ) -> CheckedLink {
-    check_signed_inner(expr, map, None, received_at, now, |_| false, true)
+    check_signed_inner(expr, map, None, received_at, now, |_| false, Some(signers))
 }
 
-/// The one judgement behind both. `unknown_waits`: a signer the map has never been asked about
-/// waits (`CantCheck`) for its unanchored link, as a signer held pending does.
+/// The one judgement behind both. `import`: the link is a bulk import's, whose answers about
+/// its signers `import` holds; a signer with no answer waits (`CantCheck`) for its unanchored
+/// link, as a signer held pending does.
 fn check_signed_inner<T: serde::Serialize>(
     expr: &crate::types::Expression<T>,
     map: &KeyMap,
@@ -377,11 +389,17 @@ fn check_signed_inner<T: serde::Serialize>(
     received_at: Option<u64>,
     now: u64,
     own: impl Fn(&str) -> bool,
-    unknown_waits: bool,
+    import: Option<&ImportSigners>,
 ) -> CheckedLink {
     let signature_holds = crate::agent::signatures::signature_holds(expr);
     let signer = multikey_of(&expr.author);
-    let lookup = signer.map_or(KeyLookup::NoLog, |key| map.lookup(key));
+    let mut lookup = signer.map_or(KeyLookup::NoLog, |key| map.lookup(key));
+    if matches!(lookup, KeyLookup::Unknown)
+        && signer.is_some_and(|key| import.is_some_and(|i| i.no_log.contains(key)))
+    {
+        lookup = KeyLookup::NoLog;
+    }
+    let admit_at = import.and_then(|i| i.read_since).unwrap_or(now);
     let log = match &lookup {
         KeyLookup::Listed { log, .. } => SignerLog::Listed {
             state: &log.state,
@@ -397,7 +415,6 @@ fn check_signed_inner<T: serde::Serialize>(
         log,
         entered_after_revoke,
         received_at,
-        now,
     });
     // A link not counted yet is admitted only on a head the store confirmed within
     // `ADMIT_FRESHNESS`, whatever its anchor: an older head may miss a revocation of its key.
@@ -406,7 +423,7 @@ fn check_signed_inner<T: serde::Serialize>(
     let verdict = match (&verdict, &lookup) {
         (LinkVerdict::Valid, KeyLookup::Listed { scid, .. })
             if entered_after_revoke != Some(false)
-                && !map.admits(scid, now, ADMIT_FRESHNESS)
+                && !map.admits(scid, admit_at, ADMIT_FRESHNESS)
                 && !own(&expr.author) =>
         {
             LinkVerdict::CantCheck
@@ -416,23 +433,28 @@ fn check_signed_inner<T: serde::Serialize>(
         // a local identity's log is pinned in the map, so an own key the map does not know has
         // none.
         (LinkVerdict::Valid, KeyLookup::Unknown)
-            if signer.is_some_and(|k| unknown_waits || map.is_pending(k)) && !own(&expr.author) =>
+            if signer.is_some_and(|k| import.is_some() || map.is_pending(k))
+                && !own(&expr.author) =>
         {
             LinkVerdict::CantCheck
         }
         _ => verdict,
     };
-    let person = match (&verdict, &lookup, signer) {
+    let (person, by_bot) = match (&verdict, &lookup, signer) {
         (LinkVerdict::Valid, KeyLookup::Listed { scid, log }, Some(key)) => {
             match author_in(scid, log, key) {
-                Author::Person { did, .. } => Some(did),
-                Author::Bot { owner, .. } => Some(owner),
-                Author::NoLog | Author::Unavailable => None,
+                Author::Person { did, .. } => (Some(did), false),
+                Author::Bot { owner, .. } => (Some(owner), true),
+                Author::NoLog | Author::Unavailable => (None, false),
             }
         }
-        _ => None,
+        _ => (None, false),
     };
-    CheckedLink { verdict, person }
+    CheckedLink {
+        verdict,
+        person,
+        by_bot,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -441,6 +463,7 @@ fn check_signed_inner<T: serde::Serialize>(
 
 /// A DID Core resolution error.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[cfg(not(target_arch = "wasm32"))]
 pub enum ResolveError {
     #[error("invalidDid: {0}")]
     InvalidDid(String),
@@ -456,6 +479,7 @@ pub enum ResolveError {
     Internal(String),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ResolveError {
     /// The DID Core error code.
     pub fn code(&self) -> &'static str {
@@ -483,6 +507,7 @@ impl ResolveError {
 
 /// A parsed `did:scid:coasys:1` DID URL. Parameter values and the fragment are percent-decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
 pub struct ScidUrl {
     /// The DID: the part before `?` and `#`.
     pub did: String,
@@ -495,6 +520,7 @@ pub struct ScidUrl {
 
 /// What a DID URL names.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
 pub enum Target {
     Scid(ScidUrl),
     /// A bare device `did:key`: its signing multikey.
@@ -503,6 +529,7 @@ pub enum Target {
 
 /// Percent-decodes `s`; a `%` not followed by two hex digits, or bytes that are not UTF-8,
 /// make the DID URL invalid.
+#[cfg(not(target_arch = "wasm32"))]
 fn percent_decode(s: &str, what: &str) -> Result<String, ResolveError> {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -528,6 +555,7 @@ fn percent_decode(s: &str, what: &str) -> Result<String, ResolveError> {
 }
 
 /// `did:<method>:<id>` by DID Core's syntax (method: lower-case letters and digits).
+#[cfg(not(target_arch = "wasm32"))]
 fn is_some_did(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("did:") else {
         return false;
@@ -547,6 +575,7 @@ fn is_some_did(s: &str) -> bool {
 /// Parses a DID URL (section 8): `did:scid:coasys:1:<scid>[?<params>][#<keyId>]`, or a bare
 /// `did:key:<Ed25519 multikey>`. Reads `src` and `versionId`; `versionTime` is refused (the log
 /// holds no time); other parameters are ignored. A parameter given twice is refused.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn parse_did_url(input: &str) -> Result<Target, ResolveError> {
     if input.is_empty() {
         return Err(ResolveError::InvalidDid("empty".into()));
@@ -669,6 +698,7 @@ pub fn parse_did_url(input: &str) -> Result<Target, ResolveError> {
 
 /// An HTTPS base a `src` names: `https://<host>[:port][/path]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
 pub struct HttpsBase {
     pub url: url::Url,
     /// `https://<host>[:port][/path]`, without a trailing `/`.
@@ -677,6 +707,7 @@ pub struct HttpsBase {
     pub label: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HttpsBase {
     fn from_url(url: url::Url) -> Result<Self, String> {
         if !url.username().is_empty() || url.password().is_some() {
@@ -706,6 +737,7 @@ impl HttpsBase {
 
 /// What a `src` names (section 8, step 1).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
 pub enum SrcKind {
     Https(HttpsBase),
     /// A scheme this resolver has no adapter for: the source is skipped.
@@ -715,6 +747,7 @@ pub enum SrcKind {
 /// Reads a `src` (already percent-decoded). It has a scheme when it starts with an RFC 3986
 /// scheme and a `:` not followed by a port (digits, then `/` or the end); without one it is an
 /// HTTPS base with `https://` left out.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn parse_src(src: &str) -> Result<SrcKind, String> {
     let scheme_end = src.find(':').filter(|&at| {
         let scheme = &src[..at];
@@ -750,6 +783,7 @@ pub fn parse_src(src: &str) -> Result<SrcKind, String> {
 /// `64:ff9b::/96`, 6to4 `2002::/16`) is judged by that IPv4 address. The local-use NAT64
 /// prefix `64:ff9b:1::/48` is never public (RFC 8215: not globally routable; and for a /48
 /// prefix RFC 6052 does not place the IPv4 address in the last 32 bits).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn is_public(ip: IpAddr) -> bool {
     fn v4_public(ip: std::net::Ipv4Addr) -> bool {
         let o = ip.octets();
@@ -800,6 +834,7 @@ pub fn is_public(ip: IpAddr) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// Where the resolver reads a log from.
+#[cfg(not(target_arch = "wasm32"))]
 enum Source {
     /// A `src` of the DID URL, checked.
     Foreign(HttpsBase),
@@ -812,6 +847,7 @@ enum Source {
 
 /// What [`Resolver::load`] found besides the log.
 #[derive(Default)]
+#[cfg(not(target_arch = "wasm32"))]
 struct Loaded {
     /// The host that answered; `None`: the cache.
     source: Option<String>,
@@ -822,6 +858,7 @@ struct Loaded {
 }
 
 /// Why a foreign `src` gave no log for the answer.
+#[cfg(not(target_arch = "wasm32"))]
 enum ForeignMiss {
     /// Its log and the cache's differ at a seq both hold.
     Conflict(ForkEvidence),
@@ -831,6 +868,7 @@ enum ForeignMiss {
 
 /// What a log says, at its trusted seq, about a device key that asks for a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
 pub struct SessionKey {
     /// The log's SCID (bare).
     pub scid: String,
@@ -846,6 +884,7 @@ pub struct SessionKey {
     pub checked_at: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SessionKey {
     /// Whether the key may open or keep a person's session: valid, and not a bot's.
     pub fn admits(&self) -> bool {
@@ -855,6 +894,7 @@ impl SessionKey {
 
 /// Why no verdict of a session's key could be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
 pub enum SessionKeyError {
     /// The log lists no such device key at its trusted seq — a master key, or a
     /// key added only past it — or the store answers it holds no log of the
@@ -866,14 +906,13 @@ pub enum SessionKeyError {
     StoreUnavailable,
 }
 
-/// [`SessionKey`] of `key` in the log `state` of `scid` at the trusted seq `trusted`, by the
-/// clock `now`. A master key is not a device key and is never listed here.
+/// [`SessionKey`] of `key` in the log `state` of `scid` at the trusted seq `trusted`. A master key is not a device key and is never listed here.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn session_key_in(
     scid: &str,
     state: &ad4m_identity_core::KeyState,
     trusted: u64,
     key: &str,
-    now: u64,
     checked_at: u64,
 ) -> Result<SessionKey, SessionKeyError> {
     let id = device_key_id(state, key).ok_or(SessionKeyError::NotListed)?;
@@ -882,8 +921,8 @@ pub fn session_key_in(
     }
     Ok(SessionKey {
         scid: scid.to_string(),
-        verdict: super::verdict::key_verdict(state, trusted, key, now),
-        bot: state.bot_scope_at(&id, trusted).is_some(),
+        verdict: super::verdict::key_verdict(state, trusted, key),
+        bot: state.is_bot(&id),
         key_id: id,
         head_seq: trusted,
         checked_at,
@@ -899,12 +938,14 @@ pub fn session_key_in(
 /// before it counts and lets it go while the map's mutex is still held, so two
 /// guards dropped at once can never both count their own holds: the second
 /// one's check sees the first one's handle already gone.
+#[cfg(not(target_arch = "wasm32"))]
 struct AdmissionRead<'a> {
     reads: &'a StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     scid: String,
     lock: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for AdmissionRead<'_> {
     fn drop(&mut self) {
         let mut reads = self
@@ -930,13 +971,20 @@ impl Drop for AdmissionRead<'_> {
 pub struct Resolver {
     cache: Arc<KelCache>,
     backend: Arc<dyn IdentityBackend>,
-    /// `identity.storeUrl`, parsed.
+    /// `identity.storeUrl`, parsed. The DID-document `resolve` family reads it —
+    /// the key-map path asks the cache's own store record, so on wasm32 there
+    /// is no use of it.
+    #[allow(dead_code)]
     store: Option<url::Url>,
     /// `identity.allowPrivateSrc`: skip the public-address check (tests, local development).
+    /// On wasm32 it is unused: there is no `src` fetch there.
+    #[allow(dead_code)]
     allow_private_src: bool,
     /// The reader of foreign `src` hosts, under the same `allowPrivateSrc`.
+    #[cfg(not(target_arch = "wasm32"))]
     src_fetch: SrcFetch,
     /// Failed fetches from foreign hosts: `(host label, scid)` → when.
+    #[cfg(not(target_arch = "wasm32"))]
     misses: StdMutex<HashMap<(String, String), Instant>>,
     /// Device keys confirmed in a log: signing multikey → SCID.
     keys: StdMutex<HashMap<String, String>>,
@@ -946,6 +994,7 @@ pub struct Resolver {
     /// ([`SESSION_READ_BACKOFF`]): a failure is remembered briefly and `session_key`
     /// answers `StoreUnavailable` during it without another store call — and never
     /// counts the cached head as a fresh read.
+    #[cfg(not(target_arch = "wasm32"))]
     admission_failed: StdMutex<HashMap<String, Instant>>,
     /// One "stale? → refresh → record the outcome" per identity at a time
     /// ([`Resolver::admission_read`]): the cache's fetch gate shares successful
@@ -954,6 +1003,7 @@ pub struct Resolver {
     /// caller takes the lock through a guard ([`AdmissionRead`]) whose drop removes
     /// the entry once no other caller holds it: the map holds exactly the
     /// identities with a caller in flight, which the login rate limits bound.
+    #[cfg(not(target_arch = "wasm32"))]
     admission_reads: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Signers the key map does not know → the discovery pass that last asked about them
     /// ([`Resolver::discovery_turn`]).
@@ -985,11 +1035,15 @@ impl Resolver {
             backend,
             store,
             allow_private_src,
+            #[cfg(not(target_arch = "wasm32"))]
             src_fetch: SrcFetch::new(allow_private_src),
+            #[cfg(not(target_arch = "wasm32"))]
             misses: StdMutex::new(HashMap::new()),
             keys: StdMutex::new(HashMap::new()),
             index_down_until: StdMutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
             admission_failed: StdMutex::new(HashMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
             admission_reads: StdMutex::new(HashMap::new()),
             discovery_tried: StdMutex::new(HashMap::new()),
             discovery_pass: AtomicU64::new(0),
@@ -1171,7 +1225,7 @@ impl Resolver {
     /// ([`KeyMap::hold`]) until it drops: keep it until the batch's links are judged, so a key
     /// the batch got no answer for is `CantCheck` however long the prepare took.
     pub async fn prepare(&self, signers: &[(String, Option<u64>)]) -> PendingHold {
-        self.prepare_at(signers, super::service::now()).await
+        self.prepare_at(signers, super::now()).await
     }
 
     /// [`Resolver::prepare`] at the unix time `now` (tests move the clock).
@@ -1249,10 +1303,40 @@ impl Resolver {
         hold
     }
 
+    /// Reads the signers of a bulk import's file ([`Resolver::prepare`], in batches of
+    /// [`DISCOVERY_PER_BATCH`], so every one is asked about) and keeps the answers for the
+    /// import to judge by: keep the result until the last link is judged. One key index call
+    /// per signer the key map does not know, plus a log read per listed signer. Until the
+    /// result drops, the key map keeps the log of every listed signer, past its bound for a
+    /// file with more of them.
+    pub async fn read_import_signers(&self, signers: &[(String, Option<u64>)]) -> ImportSigners {
+        let map = self.cache.key_map();
+        let mut read = ImportSigners {
+            read_since: Some(super::now()),
+            no_log: HashSet::new(),
+            _hold: map.hold(
+                signers
+                    .iter()
+                    .filter_map(|(did, _)| multikey_of(did))
+                    .map(str::to_string),
+            ),
+        };
+        for batch in signers.chunks(DISCOVERY_PER_BATCH) {
+            let _hold = self.prepare(batch).await;
+            for key in batch.iter().filter_map(|(did, _)| multikey_of(did)) {
+                if matches!(map.lookup(key), KeyLookup::NoLog) {
+                    read.no_log.insert(key.to_string());
+                }
+            }
+        }
+        read
+    }
+
     /// What the log of `scid` says about the device key `key` (a multikey) that asks for a
     /// session: read from the configured store first when the log's last refresh is older than
     /// `max_age` seconds. A refresh that fails answers [`SessionKeyError::StoreUnavailable`]
     /// (fail closed), except that a store with no log of `scid` answers `NotListed`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn session_key(
         &self,
         scid: &str,
@@ -1265,10 +1349,7 @@ impl Resolver {
         // head into an admissible one. A failed read also backs off per identity for
         // [`SESSION_READ_BACKOFF`] — an unreachable store is not paid a timeout per
         // login attempt — and never notes the cached head as read.
-        if !self
-            .cache
-            .read_ok_within(scid, super::service::now(), max_age)
-        {
+        if !self.cache.read_ok_within(scid, super::now(), max_age) {
             if self.admission_down(scid) {
                 return Err(SessionKeyError::StoreUnavailable);
             }
@@ -1280,6 +1361,7 @@ impl Resolver {
     /// The lock one caller's [`Resolver::admission_read`] runs under: the map's
     /// entry for `scid` or a new one, handed back in a guard whose drop removes it
     /// once no other caller holds the handle.
+    #[cfg(not(target_arch = "wasm32"))]
     fn admission_lock(&self, scid: &str) -> AdmissionRead<'_> {
         let mut reads = self
             .admission_reads
@@ -1298,13 +1380,11 @@ impl Resolver {
     /// waited on a peer's sequence re-checks instead of reading: the peer's
     /// success made its read fresh, the peer's failure started the identity's
     /// backoff and answers it `StoreUnavailable` at once.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn admission_read(&self, scid: &str, max_age: u64) -> Result<(), SessionKeyError> {
         let one_read = self.admission_lock(scid);
         let held = one_read.lock.as_ref().unwrap().lock().await;
-        let outcome = if self
-            .cache
-            .read_ok_within(scid, super::service::now(), max_age)
-        {
+        let outcome = if self.cache.read_ok_within(scid, super::now(), max_age) {
             Ok(())
         } else if self.admission_down(scid) {
             Err(SessionKeyError::StoreUnavailable)
@@ -1338,6 +1418,7 @@ impl Resolver {
     }
 
     /// Whether a failed admission read of `scid`'s log is still within its backoff.
+    #[cfg(not(target_arch = "wasm32"))]
     fn admission_down(&self, scid: &str) -> bool {
         self.admission_failed
             .lock()
@@ -1349,6 +1430,7 @@ impl Resolver {
     /// A failed admission read of `scid` starts its backoff now. Entries older than
     /// [`SESSION_READ_BACKOFF`] — never checked again — go, and past
     /// [`ADMISSION_FAILED_BOUND`] the oldest: the map is bounded by live backoffs.
+    #[cfg(not(target_arch = "wasm32"))]
     fn note_admission_failure(&self, scid: &str) {
         let Ok(mut failed) = self.admission_failed.lock() else {
             return;
@@ -1369,6 +1451,7 @@ impl Resolver {
     /// Test seam: drops every recorded admission-read failure, so the next
     /// `session_key` reads the store again.
     #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn forget_admission_failures(&self) {
         if let Ok(mut failed) = self.admission_failed.lock() {
             failed.clear();
@@ -1379,6 +1462,7 @@ impl Resolver {
     /// that cannot read its log — or that holds no trusted log of the identity at
     /// all — is an outage, not a verdict — [`SessionKeyError::StoreUnavailable`],
     /// never `NotListed`: a caller must not end a grant on a verdict nothing gave.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn cached_session_key(
         &self,
         scid: &str,
@@ -1403,7 +1487,6 @@ impl Resolver {
             chain.state(),
             trusted,
             key,
-            super::service::now(),
             self.cache.read_ok_at(scid).unwrap_or(0),
         )
     }
@@ -1445,6 +1528,12 @@ impl Resolver {
             .is_some_and(|until| Instant::now() < until)
     }
 
+    /// Test seam: the breaker's wait has passed ([`BREAKER`]), as it would after 30 s.
+    #[cfg(test)]
+    pub(crate) fn close_breaker(&self) {
+        *self.index_down_until.lock().unwrap() = None;
+    }
+
     fn index_failed(&self) {
         if let Ok(mut until) = self.index_down_until.lock() {
             *until = Some(Instant::now() + BREAKER);
@@ -1454,6 +1543,7 @@ impl Resolver {
     /// This resolver with `src_fetch` as its reader of foreign hosts (tests: plain HTTP to local
     /// hosts).
     #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn with_src_fetch(mut self, src_fetch: SrcFetch) -> Self {
         self.src_fetch = src_fetch;
         self
@@ -1465,12 +1555,14 @@ impl Resolver {
         if let Ok(mut keys) = self.keys.lock() {
             keys.retain(|_, held| held != scid);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Ok(mut misses) = self.misses.lock() {
             misses.retain(|(_, held), _| held != scid);
         }
     }
 
     /// The configured store as a `src` (`host[:port][/path]`).
+    #[cfg(not(target_arch = "wasm32"))]
     fn store_src(&self) -> Option<String> {
         let url = self.store.as_ref()?;
         let host = url.host_str()?;
@@ -1478,17 +1570,20 @@ impl Resolver {
         Some(format!("{host}{port}{}", url.path().trim_end_matches('/')))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn store_label(&self) -> String {
         self.store_src().unwrap_or_else(|| "store".into())
     }
 
     /// Resolves `did_url` (a `did:scid:coasys:1` DID URL or a bare device `did:key`). The cache
     /// answers unless `fresh`, or it lacks the log or the asked `versionId`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn resolve(&self, did_url: &str, fresh: bool) -> DidResolutionResult {
         self.resolve_as(did_url, fresh, None).await
     }
 
     /// [`Resolver::resolve`] for the representation `accept` (`None`: the default).
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn resolve_as(
         &self,
         did_url: &str,
@@ -1516,6 +1611,7 @@ impl Resolver {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn resolve_scid(&self, url: &ScidUrl, fresh: bool) -> DidResolutionResult {
         let mut meta = DidResolutionMetadata::default();
         match self
@@ -1539,6 +1635,7 @@ impl Resolver {
     /// A device `did:key`: the key index names an identity (a hint), the identity's log must
     /// list the key at or below its trusted seq (the accepted, store-signed head), and the
     /// answer is the person's document at the head, `coasys:keyValid` at the trusted seq.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn resolve_key(&self, key: &str, fresh: bool) -> DidResolutionResult {
         let mut meta = DidResolutionMetadata::default();
         let known = match self.cache.key_map().lookup(key) {
@@ -1644,17 +1741,13 @@ impl Resolver {
             }
             keys.insert(key.to_string(), scid.clone());
         }
-        // A bot key past its scope's `expires` is no longer valid, as `key_speaks_for` reads it.
-        meta.key_valid = Some(chain.state().key_valid_at_time(
-            &key_id,
-            trusted,
-            super::service::now(),
-        ));
+        meta.key_valid = Some(chain.state().key_valid_at(&key_id, trusted));
         meta.key_id = Some(key_id);
         self.answer(&chain, None, None, meta).await
     }
 
     /// The trusted seq of `scid`'s cached log ([`KelCache::trusted`]), `None` without one.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn trusted_seq(&self, scid: &str) -> Option<u64> {
         match self.cache.trusted(scid).await {
             Ok(found) => found.map(|(_, seq)| seq),
@@ -1667,6 +1760,7 @@ impl Resolver {
 
     /// The sources for `src`, in order: the `src`, then the configured store. A `src` that
     /// names the configured store is the configured store.
+    #[cfg(not(target_arch = "wasm32"))]
     fn sources(&self, src: Option<&str>) -> Vec<Source> {
         let mut sources = Vec::new();
         if let Some(src) = src {
@@ -1694,6 +1788,7 @@ impl Resolver {
     /// after it in any case (into the cache, which only extends), so a `src` serving a prefix
     /// cannot hide an event the store holds: the answer is the `src`'s log extended by the
     /// cache's, or, when the two differ at a seq both hold, the cache's with the conflict.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn load(
         &self,
         scid: &str,
@@ -1843,6 +1938,7 @@ impl Resolver {
     /// `import` checks no proof of an event at a held seq. Else why it does not, for
     /// `coasys:skipped`: a host with no key cannot make an answer report a fork, nor make the
     /// executor fold the prefix (an unsigned body is refused by its proof).
+    #[cfg(not(target_arch = "wasm32"))]
     async fn verified_conflict(
         &self,
         scid: &str,
@@ -1879,6 +1975,7 @@ impl Resolver {
     /// cache. The host's head is a hint of how far to page, never trusted. At most `MAX_PAGES`
     /// pages and [`MAX_SRC_LOG_BYTES`] in all. The log, and the events the host served (from
     /// `held`'s head on).
+    #[cfg(not(target_arch = "wasm32"))]
     async fn fetch_foreign(
         &self,
         scid: &str,
@@ -1948,10 +2045,12 @@ impl Resolver {
     /// imports the events with no head: for a store whose head no key of `identity.storeKeys`
     /// signed (the events count, the head does not). A log past `MAX_PAGES` pages is
     /// unavailable, as in [`KelCache::refresh`].
+    #[cfg(not(target_arch = "wasm32"))]
     async fn fetch_store_unsigned(&self, scid: &str) -> Result<(), CacheError> {
         self.fetch_store_unsigned_within(scid, MAX_PAGES).await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn fetch_store_unsigned_within(
         &self,
         scid: &str,
@@ -1992,6 +2091,7 @@ impl Resolver {
         )))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn recent_miss(&self, host: &str, scid: &str) -> bool {
         let Ok(misses) = self.misses.lock() else {
             return false;
@@ -2001,6 +2101,7 @@ impl Resolver {
             .is_some_and(|at| at.elapsed() < MISS_TTL)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn note_miss(&self, host: &str, scid: &str) {
         if let Ok(mut misses) = self.misses.lock() {
             misses.retain(|_, at| at.elapsed() < MISS_TTL);
@@ -2014,6 +2115,7 @@ impl Resolver {
     /// Whether `chain`'s head is the log's trusted head: [`KelCache::trusted`] (the accepted
     /// head, while it verifies under the current `identity.storeKeys` and the cache holds its
     /// event) is at `chain`'s head, with its hash.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn head_trusted(&self, chain: &KelChain) -> bool {
         let head = chain.head();
         if !matches!(self.cache.trusted(chain.id()).await, Ok(Some((_, seq))) if seq == head.seq) {
@@ -2026,6 +2128,7 @@ impl Resolver {
     }
 
     /// The document of `chain` at `version`, or the method `#<fragment>` of it.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn answer(
         &self,
         chain: &KelChain,
@@ -2104,6 +2207,7 @@ impl Resolver {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fork_record(fork: &ForkEvidence) -> ForkRecord {
     ForkRecord {
         seq: fork.seq,
@@ -2113,6 +2217,7 @@ fn fork_record(fork: &ForkEvidence) -> ForkRecord {
 }
 
 /// A result that carries `error` and no document.
+#[cfg(not(target_arch = "wasm32"))]
 fn failure(e: ResolveError, mut meta: DidResolutionMetadata) -> DidResolutionResult {
     meta.error = Some(e.code().into());
     meta.message = Some(e.message().to_string());
@@ -2989,26 +3094,6 @@ pub(crate) mod tests {
         assert!(methods(&result).is_empty());
     }
 
-    /// A bot key past its scope's `expires` resolves to its person with `coasys:keyValid:
-    /// false`, as `key_speaks_for` reads it; one still in its scope is valid.
-    #[tokio::test]
-    async fn an_expired_bot_key_resolves_as_not_valid() {
-        let mut log = TestLog::new(86);
-        let expired = add_bot_until(&mut log, 87, 1_000);
-        let live = add_bot(&mut log, 88);
-        let store = Arc::new(FakeStore::new(log.events.clone()));
-        let (resolver, _) = resolver(in_memory(vec![store.key.multikey()]), store, None);
-        for (bot, id, valid) in [(&expired, "d2", false), (&live, "d3", true)] {
-            let result = resolver
-                .resolve(&format!("did:key:{}", bot.key()), false)
-                .await;
-            let meta = &result.did_resolution_metadata;
-            assert_eq!(meta.error, None, "{result:?}");
-            assert_eq!(meta.key_id.as_deref(), Some(id));
-            assert_eq!(meta.key_valid, Some(valid), "{id}");
-        }
-    }
-
     #[tokio::test]
     async fn an_unknown_device_key_is_not_found() {
         let log = TestLog::new(1);
@@ -3163,26 +3248,17 @@ pub(crate) mod tests {
         assert!(!verifies(&cache, &with_record(&profile, &log.device, 1, 0)).await);
     }
 
-    /// Adds a bot key (`read`, never expiring) to `log` at the next seq; its secret.
-    fn add_bot(log: &mut TestLog, seed: u8) -> ed25519_dalek::SigningKey {
-        add_bot_until(log, seed, 4_000_000_000)
-    }
-
-    /// Adds a bot key (`read`, expiring at `expires`, unix seconds) to `log` at the next seq;
-    /// its secret.
-    fn add_bot_until(log: &mut TestLog, seed: u8, expires: u64) -> ed25519_dalek::SigningKey {
+    /// Adds a bot key to `log` at the next seq; its secret.
+    pub(super) fn add_bot(log: &mut TestLog, seed: u8) -> ed25519_dalek::SigningKey {
         use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
+        use ad4m_identity_core::{DeviceKey, KeyLife};
         let bot = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let chain = log.chain();
         let device = DeviceKey {
             id: chain.state().next_device_id(),
             sign: bot.key(),
             enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires,
-            }),
+            life: KeyLife::Bot,
         };
         let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
         cosign(&mut event, "m0", &log.master).unwrap();
@@ -3191,16 +3267,16 @@ pub(crate) mod tests {
     }
 
     /// At start the re-check reads every log the cache holds ([`KelCache::load_held`]), so a
-    /// bot scope that ended while the executor was down is reported, and the links stored
-    /// `valid` by it are judged again, though no link or lookup asks for its log again.
+    /// key that no longer counts is reported, and the links stored `valid` by it are judged
+    /// again, though no link or lookup asks for its log again.
     #[tokio::test]
-    async fn the_start_load_reports_bot_keys_that_expired_while_down() {
+    async fn the_start_load_reports_keys_that_no_longer_count() {
         use super::super::cache::KeyMap;
         use super::super::verdict::KeyVerdict;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ad4m_db.sqlite");
         let mut log = TestLog::new(86);
-        let bot = add_bot_until(&mut log, 87, super::super::service::now() - 10);
+        log.revoke_d1();
         let keys = vec![store_key().multikey()];
         {
             let cache =
@@ -3211,11 +3287,9 @@ pub(crate) mod tests {
         let cache = KelCache::open_with_map(&path, keys, Arc::new(KeyMap::new())).unwrap();
         let mut changes = cache.subscribe();
         assert_eq!(cache.load_held().await.unwrap(), 1);
-        let change = changes
-            .try_recv()
-            .expect("a change for the expired bot key");
-        assert_eq!(change.key, bot.key());
-        assert_eq!(change.verdict, KeyVerdict::Expired);
+        let change = changes.try_recv().expect("a change for the revoked key");
+        assert_eq!(change.key, log.device.key());
+        assert_eq!(change.verdict, KeyVerdict::Revoked);
         assert!(cache.key_map().log(&log.scid()).is_some());
     }
 
@@ -3320,11 +3394,10 @@ pub(crate) mod tests {
             .ingest(&attacker.scid(), &attacker.events)
             .await
             .unwrap();
-        let now = super::super::service::now();
         assert!(cache.chain(&attacker.scid()).await.unwrap().is_some());
         // The victim's key is d2 at seq 1 of X's log, the attacker's own d1 at seq 0.
-        assert!(!key_valid_at_anchor(&cache, &x, &victim.device.key(), 1, now).await);
-        assert!(!key_valid_at_anchor(&cache, &x, &attacker.device.key(), 0, now).await);
+        assert!(!key_valid_at_anchor(&cache, &x, &victim.device.key(), 1).await);
+        assert!(!key_valid_at_anchor(&cache, &x, &attacker.device.key(), 0).await);
 
         let rewritten = signed_profile(&x, &victim.device);
         assert!(!verifies(&cache, &with_record(&rewritten, &victim.device, 1, 1)).await);
@@ -3342,16 +3415,15 @@ pub(crate) mod tests {
         let second = ed25519_dalek::SigningKey::from_bytes(&[54; 32]);
         add_key(&mut log, &second, 54);
         cache.ingest(&log.scid(), &log.events[1..]).await.unwrap();
-        let now = super::super::service::now();
         // The second key is d2, added at seq 1; the trusted seq is 0.
         let profile = with_record(&signed_profile(&did, &second), &second, 1, 1);
-        assert!(!key_valid_at_anchor(&cache, &did, &second.key(), 1, now).await);
+        assert!(!key_valid_at_anchor(&cache, &did, &second.key(), 1).await);
         assert!(!verifies(&cache, &profile).await);
         // The key listed at the trusted seq still speaks.
-        assert!(key_valid_at_anchor(&cache, &did, &log.device.key(), 0, now).await);
+        assert!(key_valid_at_anchor(&cache, &did, &log.device.key(), 0).await);
 
         accept_signed(&cache, &log.events).await;
-        assert!(key_valid_at_anchor(&cache, &did, &second.key(), 1, now).await);
+        assert!(key_valid_at_anchor(&cache, &did, &second.key(), 1).await);
         assert!(verifies(&cache, &profile).await);
     }
 
@@ -3490,7 +3562,7 @@ pub(crate) mod tests {
             "d1 is revoked at the store's head: {result:?}"
         );
         assert_eq!(trusted_seq(&resolver.cache, &log.scid()).await, Some(1));
-        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 1, 1).await);
+        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 1).await);
     }
 
     /// The trusted seq of the cached log of `scid` ([`KelCache::trusted`]).
@@ -3527,7 +3599,7 @@ pub(crate) mod tests {
             let held = resolver.cache.chain(&log.scid()).await.unwrap();
             assert!(held.is_none(), "the src's prefix is not cached");
             assert!(
-                !key_valid_at_anchor(&resolver.cache, &did, &d1, 0, 1).await,
+                !key_valid_at_anchor(&resolver.cache, &did, &d1, 0).await,
                 "the src's prefix speaks for the person before the store answered"
             );
             release.notify_one();
@@ -3538,7 +3610,7 @@ pub(crate) mod tests {
             "d1 is revoked at the store's head"
         );
         assert_eq!(trusted_seq(&resolver.cache, &log.scid()).await, Some(1));
-        assert!(!key_valid_at_anchor(&resolver.cache, &did, &d1, 1, 1).await);
+        assert!(!key_valid_at_anchor(&resolver.cache, &did, &d1, 1).await);
     }
 
     #[tokio::test]
@@ -3569,7 +3641,7 @@ pub(crate) mod tests {
             .unwrap()
             .is_empty());
         assert!(resolver.cache.accepted_head(&log.scid()).unwrap().is_none());
-        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 0, 1).await);
+        assert!(!key_valid_at_anchor(&resolver.cache, &did, &log.device.key(), 0).await);
     }
 
     /// A foreign log that differs from the cache's at a seq both hold: the answer is the
@@ -3763,8 +3835,7 @@ pub(crate) mod tests {
         let log = TestLog::new(83);
         let did = did_of(&log.scid());
         let cache = cache_holding(&log).await;
-        let now = super::super::service::now();
-        assert!(!key_valid_at_anchor(&cache, &did, &log.master.key(), 0, now).await);
+        assert!(!key_valid_at_anchor(&cache, &did, &log.master.key(), 0).await);
         let by_master = signed_profile(&did, &log.master);
         assert!(!verifies(&cache, &with_record(&by_master, &log.master, 1, 0)).await);
         let by_device = signed_profile(&did, &log.device);
@@ -3787,7 +3858,7 @@ pub(crate) mod tests {
         let record = &anchored["proof"]["record"];
         let backend: &dyn IdentityBackend = &store;
         let verify = |now: u64| verify_expression_at(&cache, Some(backend), &expr, record, now);
-        let now = super::super::service::now();
+        let now = super::super::now();
         assert!(verify(now).await.unwrap(), "read from the store, d1 valid");
 
         log.revoke_d1();
@@ -3841,7 +3912,7 @@ pub(crate) mod tests {
         let record = &anchored["proof"]["record"];
         let backend: &dyn IdentityBackend = &store;
         let verify = |now: u64| verify_expression_at(&cache, Some(backend), &expr, record, now);
-        let now = super::super::service::now();
+        let now = super::super::now();
         assert!(!verify(now).await.unwrap());
         assert_eq!(store.log_calls.load(Ordering::SeqCst), 1);
         assert!(!verify(now + 5).await.unwrap());
@@ -4075,6 +4146,16 @@ mod link_check_tests {
         CheckedLink {
             verdict: LinkVerdict::Valid,
             person: did,
+            by_bot: false,
+        }
+    }
+
+    /// Valid, counted for `did`, authored by one of its bots.
+    fn valid_for_bot(did: String) -> CheckedLink {
+        CheckedLink {
+            verdict: LinkVerdict::Valid,
+            person: Some(did),
+            by_bot: true,
         }
     }
 
@@ -4313,6 +4394,25 @@ mod link_check_tests {
         );
     }
 
+    /// A bot key is a device key with the mark: its agent's links anchor like any device's
+    /// and count for the person, marked `by_bot`.
+    #[tokio::test]
+    async fn a_bot_keys_link_counts_for_its_person_with_the_bot_mark() {
+        let mut log = TestLog::new(67);
+        let bot = super::tests::add_bot(&mut log, 68);
+        let cache = cache_with(&log).await;
+        let agent = format!("did:key:{}", bot.key());
+        let anchor = crate::identity::anchor_in(cache.key_map(), &agent, &log.scid());
+        assert_eq!(anchor, Some(1), "the trusted seq");
+        for anchor in [anchor, None] {
+            assert_eq!(
+                check(&cache, &signed_with(&bot, anchor)),
+                valid_for_bot(did_of(&log.scid())),
+                "anchor {anchor:?}"
+            );
+        }
+    }
+
     /// One batch asks the key index about at most `DISCOVERY_PER_BATCH` signers the key map
     /// does not know; the rest stay unknown (their links `CantCheck`) for the next batch or the
     /// re-check. Signers the map already knows do not count.
@@ -4355,7 +4455,7 @@ mod link_check_tests {
         let mut log = TestLog::new(72);
         let store = Arc::new(FakeStore::new(log.events.clone()));
         let resolver = resolver_on(store.clone());
-        let now = super::super::service::now();
+        let now = super::super::now();
         let signers = |links: &[Expression<Link>]| -> Vec<(String, Option<u64>)> {
             links
                 .iter()
@@ -4427,6 +4527,7 @@ mod link_check_tests {
                 CheckedLink {
                     verdict: LinkVerdict::Flagged,
                     person: None,
+                    by_bot: false,
                 },
                 "signed after the revocation, anchor {anchor:?}"
             );
@@ -4444,7 +4545,7 @@ mod link_check_tests {
         let resolver = resolver_on(store.clone());
         let device = format!("did:key:{}", log.device.key());
         let person = Some(did_of(&log.scid()));
-        let now = crate::identity::service::now();
+        let now = crate::identity::now();
         let judge =
             |expr: &Expression<Link>| check_signed_with(expr, resolver.cache.key_map(), None, NOW);
 
@@ -4474,6 +4575,7 @@ mod link_check_tests {
                 CheckedLink {
                     verdict: LinkVerdict::Flagged,
                     person: None,
+                    by_bot: false,
                 },
                 "stale head, anchor {anchor:?}"
             );
@@ -4611,6 +4713,44 @@ mod link_check_tests {
         );
     }
 
+    /// A file with more signers than the key map's bound: the logs the later batches load must
+    /// not drop those of the earlier ones before the import has judged by them. Once the import
+    /// is done, the bound drops them as any other.
+    #[tokio::test]
+    async fn an_import_keeps_its_signers_logs_past_the_key_map_bound() {
+        use super::super::cache::KEY_MAP_BOUND;
+        let log = TestLog::new(177);
+        let resolver = resolver_on(Arc::new(FakeStore::new(log.events.clone())));
+        let expr = signed_with(&log.device, Some(0));
+        let signers = resolver
+            .read_import_signers(&[(expr.author.clone(), Some(0))])
+            .await;
+        let map = resolver.cache.key_map();
+        // Logs that list no key of this import, a bound's worth and one more.
+        let fill = |name: &str| {
+            let mut state = log.chain().state().clone();
+            state.masters.clear();
+            state.keys.clear();
+            for i in 0..=KEY_MAP_BOUND {
+                let other = TrustedLog {
+                    state: state.clone(),
+                    trusted: 0,
+                };
+                map.publish(&format!("{name}{i}"), other);
+            }
+        };
+        fill("during");
+        let now = super::super::service::now();
+        assert_eq!(
+            check_signed_import_with(&expr, map, &signers, None, now).verdict,
+            LinkVerdict::Valid,
+            "the log and its confirmation are still there"
+        );
+        drop(signers);
+        fill("after");
+        assert!(map.log(&log.scid()).is_none(), "nothing holds the log now");
+    }
+
     /// The bound of the key map's pending marks never drops a mark a batch just made. One
     /// prepare with more unknown signers than the bound, the key index down: every signer is
     /// noted pending, the first one before the set fills. Its unanchored link is `cantCheck`,
@@ -4678,9 +4818,9 @@ mod link_check_tests {
         assert!(!map.is_pending(&key), "the batch is done: its hold went");
     }
 
-    /// The import prepares no signer: an unanchored link from a key the map was never asked
-    /// about is `cantCheck` there, `valid` on the live path (which prepares first); a key
-    /// answered "no log" is `valid` on both, and a bad signature is `invalid` on both.
+    /// An unanchored link from a key nobody asked about is `cantCheck` on import, `valid` on
+    /// the live path (which prepares first); a key answered "no log" is `valid` on both, and a
+    /// bad signature is `invalid` on both.
     #[test]
     fn an_import_waits_on_an_unasked_signer_the_live_path_would_count() {
         let signer = TestSigner::generate();
@@ -4691,20 +4831,31 @@ mod link_check_tests {
             LinkVerdict::Valid,
             "as before"
         );
+        let unread = ImportSigners::default();
         assert_eq!(
-            check_signed_import_with(&expr, &map, None, NOW).verdict,
+            check_signed_import_with(&expr, &map, &unread, None, NOW).verdict,
             LinkVerdict::CantCheck
+        );
+        let read = ImportSigners {
+            read_since: Some(NOW),
+            no_log: HashSet::from([signer.multikey()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_signed_import_with(&expr, &map, &read, None, NOW).verdict,
+            LinkVerdict::Valid,
+            "read for this import, though the map holds no answer any more"
         );
         map.note_no_log(&signer.multikey());
         assert_eq!(
-            check_signed_import_with(&expr, &map, None, NOW).verdict,
+            check_signed_import_with(&expr, &map, &unread, None, NOW).verdict,
             LinkVerdict::Valid,
             "asked, and no log lists it"
         );
         let mut forged = expr.clone();
         forged.data.target = "ad4m://other".into();
         assert_eq!(
-            check_signed_import_with(&forged, &KeyMap::new(), None, NOW).verdict,
+            check_signed_import_with(&forged, &KeyMap::new(), &read, None, NOW).verdict,
             LinkVerdict::Invalid(InvalidReason::BadSignature)
         );
     }

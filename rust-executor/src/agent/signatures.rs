@@ -44,6 +44,13 @@ pub fn verify<T: Serialize>(expr: &Expression<T>) -> Result<bool, AnyError> {
 /// with one. Reads no log. A timestamp that is not a date never holds, anchored or not: date
 /// filters and ordering read it as one.
 pub fn signature_holds<T: Serialize>(expr: &Expression<T>) -> bool {
+    let started = crate::rt::time::Instant::now();
+    let holds = signature_holds_(expr);
+    verify_meter::add(started.elapsed().as_nanos() as u64);
+    holds
+}
+
+fn signature_holds_<T: Serialize>(expr: &Expression<T>) -> bool {
     let Ok(sig_bytes) = hex::decode(&expr.proof.signature) else {
         return false;
     };
@@ -68,6 +75,67 @@ pub fn signature_holds<T: Serialize>(expr: &Expression<T>) -> bool {
                 &sig_bytes,
             )
         }
+    }
+}
+
+/// The signature checks [`signature_holds`] ran, counted for the web executor's boot log:
+/// the link-rows rebuild ([`crate::perspectives::link_rows::restore`]) reads it to say how
+/// many proofs its rebuild verified. Nothing on native reads it — an in-memory store does
+/// not rebuild at boot — and a check is still recorded (the meter costs one `Instant` read).
+pub(crate) mod verify_meter {
+    use std::cell::Cell;
+    #[cfg(target_arch = "wasm32")]
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TOTAL: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        #[cfg(target_arch = "wasm32")]
+        static GOAL: RefCell<(u64, String)> = const { RefCell::new((0, String::new())) };
+    }
+
+    /// The number of checks the current thread's span will run — a restore's
+    /// rows to rejudge — and the boot progress phase it reports under. With a
+    /// goal set, `add` posts "rechecking signatures (n of m)"; a check the
+    /// span did not cause (a concurrent language's meta proof) clamps at it.
+    #[cfg(target_arch = "wasm32")]
+    pub fn goal(count: u64, phase: &str) {
+        GOAL.with(|g| g.replace((count, phase.to_string())));
+    }
+
+    /// Ends the reporting [`goal`] set; the span's own `take` still counts.
+    #[cfg(target_arch = "wasm32")]
+    pub fn clear_goal() {
+        GOAL.with(|g| g.replace((0, String::new())));
+    }
+
+    /// One signature check of `nanos`.
+    pub fn add(nanos: u64) {
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
+        let count = TOTAL.with(|t| {
+            let (count, total) = t.get();
+            let count = count + 1;
+            t.set((count, total.saturating_add(nanos)));
+            count
+        });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let goal = GOAL.with(|g| g.borrow().clone());
+            if goal.0 > 0 && (count % 32 == 0 || count >= goal.0) {
+                crate::language_host::install::emit_step(
+                    &goal.1,
+                    Some("verifying"),
+                    Some(count.min(goal.0) as u32),
+                    Some(goal.0 as u32),
+                    None,
+                );
+            }
+        }
+    }
+
+    /// The checks since the last `take`, `(count, nanos)`, reset to none.
+    #[cfg(target_arch = "wasm32")]
+    pub fn take() -> (u64, u64) {
+        TOTAL.with(|t| t.replace((0, 0)))
     }
 }
 

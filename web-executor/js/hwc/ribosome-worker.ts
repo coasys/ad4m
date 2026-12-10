@@ -55,8 +55,12 @@ let port: Port
 if (typeof (globalThis as { postMessage?: unknown }).postMessage === 'function') {
     port = globalThis as unknown as Port
 } else {
-    // Node worker_threads: parentPort carries the channel.
-    const { parentPort } = await import('node:worker_threads')
+    // Node worker_threads: parentPort carries the channel. The specifier is
+    // hidden from the bundler — `new Function` like in conductor.ts — so the
+    // browser bundle never tries to resolve a Node builtin.
+    const { parentPort } = (await new Function('spec', 'return import(spec)')(
+        'node:worker_threads',
+    )) as { parentPort: { postMessage(m: unknown): void; on(e: string, h: (d: unknown) => void): void } | null }
     if (!parentPort) throw new Error('ribosome-worker started with no message port')
     port = {
         postMessage: (message) => parentPort.postMessage(message),
@@ -79,6 +83,10 @@ let signSignalView: Int32Array | null = null
 let signResultBuffer: SharedArrayBuffer | null = null
 
 let linkerUrl = ''
+// The deployment's k2 bootstrap URL, carried from the boot config: the
+// zero-arc client does not consume it today (the linker does the k2 work)
+// but it is part of the configured deployment addresses.
+let bootstrapUrl = ''
 let sessionToken: string | null = null
 
 // Zome WASM is ~1.3 MB: the parent sends it once per DNA, keyed by the DNA
@@ -738,6 +746,7 @@ port.onmessage = async (event) => {
             }
             case 'CONFIGURE_NETWORK': {
                 linkerUrl = payload.linkerUrl || ''
+                bootstrapUrl = payload.bootstrapUrl || ''
                 sessionToken = payload.sessionToken || null
                 result = { success: true }
                 break

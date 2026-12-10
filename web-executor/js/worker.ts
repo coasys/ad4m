@@ -8,9 +8,9 @@
 // trapped), the Worker posts `dead` with the panic's message, so the host closes every socket
 // with that reason, and it answers any later `connect` the same way.
 
-import { closeReason, CLOSE_DEAD, type FromWorker, type ToWorker } from './protocol.ts'
+import { closeReason, CLOSE_DEAD, type BootProgress, type FromWorker, type ToWorker } from './protocol.ts'
 import { createLanguageHost, testLanguageFixture, TEST_FIXTURE_LANGUAGE } from './language-host.ts'
-import { localLanguageCalls, loadFetchedLanguage } from './local-language.ts'
+import { localLanguageCalls, loadFetchedLanguage, type HolochainOptions } from './local-language.ts'
 import type { FileStore } from './file-store.ts'
 
 /** The wasm-bindgen exports of the `web-executor` crate this file uses. */
@@ -21,6 +21,8 @@ export interface WebExecutorCore {
   files_persistent(): boolean
   open_storage(persist: boolean): Promise<string>
   storage_status(): string
+  agent_peek(): string
+  executor_status(): string
   flush_database(): Promise<void>
   connect(onFrame: (text: string) => void, onClosed: () => void): CoreConnection
   on_panic(callback: (message: string) => void): void
@@ -31,12 +33,14 @@ export interface WebExecutorCore {
   register_language_loader(
     call: (address: string, source: string, settingsJson: string) => Promise<unknown>,
   ): void
+  register_boot_progress(call: (progressJson: string) => void): void
   registerLanguage(address: string, exports: string[], name?: string): void
   isLanguageRegistered(address: string): boolean
   unregisterLanguage(address: string): void
   host_agent_did(): string
   host_agent_signing_key_id(): string
   host_agent_sign_string_hex(payload: string): string
+  host_agent_sign(payload: Uint8Array): Uint8Array
   host_agent_create_signed_expression(dataJson: string): string
   host_agent_open_sealed(sealedJson: string): string
   host_hash(data: string): string
@@ -49,6 +53,7 @@ export interface WebExecutorCore {
   ): void
   attach_link_language(uuid: string, linkLanguage: string, creator: boolean): Promise<void>
   detach_link_language(uuid: string): Promise<void>
+  transcription_feed(streamIdsJson: string, body: Uint8Array): Promise<string>
 }
 
 export interface CoreConnection {
@@ -65,6 +70,42 @@ export interface Port {
 export interface ServedCore {
   /** An uncaught error in the Worker: ends it when the core trapped. Returns whether it did. */
   fatal(error: unknown): boolean
+  /**
+   * The Worker's own stop for a leader takeover (multitab.ts): the page may be frozen and
+   * unable to stop it, so the Worker flushes, ends every connection and says `dead` — the
+   * page ends its sockets whenever it reads it — then `closed` (the entry ends the Worker,
+   * letting go of the storage lock and the OPFS handles so the usurper's Worker can open the
+   * store).
+   */
+  stop(reason: string): Promise<void>
+}
+
+/**
+ * Wrap every `console` level so each line the Worker writes lands in the returned array
+ * (bounded), for `log.tail` — what Connect's "Copy diagnostics" attaches. Install before
+ * anything logs.
+ */
+export function consoleTail(max = 300, maxLine = TAIL_LINE_CHARS): string[] {
+  const lines: string[] = []
+  for (const level of ['debug', 'log', 'info', 'warn', 'error'] as const) {
+    const original = console[level].bind(console)
+    console[level] = (...args: unknown[]) => {
+      lines.push(capLine(`[${level}] ${args.map((arg) => typeof arg === 'string' ? arg : tailArg(arg)).join(' ')}`, maxLine))
+      if (lines.length > max) lines.shift()
+      original(...args)
+    }
+  }
+  return lines
+}
+/** One tail line's cap, so 300 lines stay a bounded reply (300 × 2 KiB at most). */
+export const TAIL_LINE_CHARS = 2048
+/** How long a stop waits for in-flight calls before it fences them and flushes. */
+export const QUIESCE_MS = 5000
+function capLine(line: string, max: number): string {
+  return line.length > max ? `${line.slice(0, max)}… [${line.length - max} more chars]` : line
+}
+function tailArg(arg: unknown): string {
+  try { return JSON.stringify(arg) } catch { return String(arg) }
 }
 
 /**
@@ -72,6 +113,11 @@ export interface ServedCore {
  * A1), before the core boots; `null` (or no `files`) keeps them in memory only. A store that
  * fails to open or load ends the boot: a page that asked for persistence must not run on an
  * empty agent it would then write over its stored one.
+ *
+ * `early` holds worker ops answered at any time, booted or not (`agent.peek`,
+ * `executor.status`, `log.tail` — what Connect's status panel and its unlock prompt ask while
+ * the storage wait still queues every RPC frame). An early op shadows a booted `calls` op of
+ * the same name.
  */
 export function serveCore(
   core: WebExecutorCore,
@@ -79,13 +125,26 @@ export function serveCore(
   files?: () => Promise<FileStore | null>,
   /** Runs after the `worker.close` ack was posted: the browser entry closes its Worker. */
   closed?: () => void,
+  early?: Record<string, (args: never) => unknown>,
 ): ServedCore {
   const connections = new Map<number, CoreConnection>()
+  /** Per connection: resolves when the core ran its `on_closed` (its last reply went out). */
+  const connectionEnded = new Map<number, Promise<void>>()
+  /** Worker ops (non-early `calls`) still running: a quiesce waits them out. */
+  const inFlight = new Set<Promise<unknown>>()
   let calls: Record<string, (args: never) => Promise<unknown>> | null = null
   let booted = false
   let booting = false
   let deadReason: string | null = null
   let closing = false
+  /**
+   * Set when a quiesce timed out: a writer still running may commit after the final flush,
+   * so its result is never reported as a success (its op replies an error, its connection's
+   * frames are dropped and the connection closed).
+   */
+  let fenced = false
+  /** The one stop (quiesce, then the final flush): every stop path awaits this promise. */
+  let shutdown: Promise<void> | null = null
   let panicMessage: string | null = null
   const waiting: ToWorker[] = []
 
@@ -104,6 +163,66 @@ export function serveCore(
     if (!trapped) return false
     die(`web executor panicked: ${panicMessage ?? String((error as Error)?.message ?? error)}`)
     return true
+  }
+
+  /**
+   * Stops every writer before a final flush: no new connection, frame or worker op is taken
+   * (`closing`), every connection is closed, and the core's `on_closed` for each — which runs
+   * once its in-flight calls answered — and every running worker op are waited out. Past
+   * `QUIESCE_MS` the ones still running are fenced: none of them reports success (it may
+   * commit after the snapshot, which would then not hold it), and the flush goes ahead with
+   * what committed. Writers outside any call (a link language's sync) are not tracked: what
+   * they commit after the final flush is lost here and comes back from the network.
+   */
+  const quiesce = async (): Promise<void> => {
+    closing = true
+    const ended = [...connectionEnded.values()]
+    // Each close posts `closed` through the core's onClosed: the page's sockets end and redial.
+    for (const connection of [...connections.values()]) connection.close()
+    const drained = Promise.all([...ended, ...[...inFlight].map((p) => p.catch(() => {}))])
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = await Promise.race([
+      drained.then(() => false),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), QUIESCE_MS) }),
+    ])
+    clearTimeout(timer)
+    if (late) {
+      fenced = true
+      console.warn(`[ad4m] stop: writers still running after ${QUIESCE_MS} ms; they report failure, the flush keeps what committed`)
+      for (const cid of [...connections.keys()]) {
+        connections.delete(cid)
+        port.post({ op: 'closed', cid, code: 1001, reason: 'the web executor is stopping' })
+      }
+    }
+  }
+
+  /**
+   * The shared stop: the Worker's own (`stop`, a takeover's stepdown) and the page's planned
+   * stop (`files.flush`, then `worker.close`) join one quiesce and one final flush, so neither
+   * path ends the Worker while the other still drains or writes.
+   */
+  const shutDown = (): Promise<void> => shutdown ??= (async () => {
+    await quiesce()
+    await core.flush_database()
+  })()
+
+  const stop = async (reason: string): Promise<void> => {
+    if (deadReason !== null) return
+    try { await shutDown() } catch {}
+    die(reason)
+    if (closed) setTimeout(closed, 0)
+  }
+
+  /** `worker.close`: the shared stop, then the ack; the entry's `closed` ends the Worker. */
+  const close = async () => {
+    await shutDown()
+    if (closed) setTimeout(closed, 0)
+    return { closed: true }
+  }
+  /** While stopping, `files.flush` and `worker.close` join the stop instead of failing. */
+  const joinsStop: Record<string, () => Promise<unknown>> = {
+    'files.flush': () => shutDown(),
+    'worker.close': close,
   }
 
   /** Calls into the core; a trap there ends the Worker. */
@@ -129,16 +248,20 @@ export function serveCore(
           port.post({ op: 'closed', cid, code: 1001, reason: 'the web executor is stopping' })
           return
         }
+        let ended!: () => void
+        connectionEnded.set(cid, new Promise<void>((resolve) => { ended = resolve }))
         connections.set(cid, core.connect(
-          (text) => port.post({ op: 'frame', cid, text }),
+          (text) => { if (!fenced) port.post({ op: 'frame', cid, text }) },
           () => {
+            connectionEnded.delete(cid)
+            ended()
             if (connections.delete(cid)) {
               port.post({ op: 'closed', cid, code: 1000, reason: 'the core ended the connection' })
             }
           },
         ))
       }); break
-      case 'send': guarded(() => { connections.get(message.cid)?.send(message.text) }); break
+      case 'send': guarded(() => { if (!closing) connections.get(message.cid)?.send(message.text) }); break
       case 'close': guarded(() => {
         const connection = connections.get(message.cid)
         connections.delete(message.cid)
@@ -148,22 +271,68 @@ export function serveCore(
       case 'call': {
         // A worker op (localLanguage.load, linkLanguage.attach, ...): the reply
         // goes back once it resolves; a missing op or a throw answers the error.
-        const { id, call, args } = message
-        const op = calls?.[call]
-        if (!op) {
-          port.post({ op: 'reply', id, ok: false, error: `unknown call op: ${call}` })
+        const op = early?.[message.call] ?? calls?.[message.call]
+        if (closing && !early?.[message.call] && joinsStop[message.call]) {
+          runCall(message, joinsStop[message.call])
           break
         }
-        void op(args as never).then(
-          (result) => port.post({ op: 'reply', id, ok: true, result }),
-          (error) => {
-            const text = String((error as Error)?.message ?? error)
-            if (!fatal(error)) port.post({ op: 'reply', id, ok: false, error: text })
-          },
-        )
+        if (closing && !early?.[message.call]) {
+          port.post({ op: 'reply', id: message.id, ok: false, error: 'the web executor is stopping' })
+          break
+        }
+        if (!op) {
+          port.post({ op: 'reply', id: message.id, ok: false, error: `unknown call op: ${message.call}` })
+          break
+        }
+        runCall(message, op)
         break
       }
     }
+  }
+
+  /** Runs one `call` op and posts its `reply`; a trap in the core ends the Worker. */
+  const runCall = (message: Extract<ToWorker, { op: 'call' }>, op: (args: never) => unknown) => {
+    const { id, args } = message
+    const running = Promise.resolve().then(() => op(args as never))
+    // The stop's own ops wait on the quiesce: they must not wait on themselves.
+    const writer = !early?.[message.call] && !(message.call in joinsStop) && !closing
+    if (writer) {
+      inFlight.add(running)
+      void running.catch(() => {}).finally(() => inFlight.delete(running))
+    }
+    void running.then(
+      (result) => {
+        if (writer && fenced) {
+          port.post({ op: 'reply', id, ok: false, error: 'the web executor stopped before this op finished; it may not be saved' })
+        } else port.post({ op: 'reply', id, ok: true, result })
+      },
+      (error) => {
+        const text = String((error as Error)?.message ?? error)
+        if (!fatal(error)) port.post({ op: 'reply', id, ok: false, error: text })
+      },
+    )
+  }
+
+  // Declared before port.listen: the browser entry's listen replays the queued
+  // 'boot' message synchronously, so bootWith can run inside the listen call.
+  //
+  // Every phase change also logs how long the phase that just ended took
+  // (`[ad4m boot] phase X took N ms`): the console is the diagnostics the
+  // "ADAM status" panel copies, and a boot that stalls says where it stopped.
+  // The 'wasm' phase's own timing is logged by the entry (it loads the glue).
+  let phaseStartedAt: { phase: string; at: number } | null = null
+  const progress = (update: BootProgress) => {
+    const now = performance.now()
+    if (update.phase !== phaseStartedAt?.phase) {
+      if (phaseStartedAt !== null) {
+        console.log(`[ad4m boot] phase ${phaseStartedAt.phase} took ${Math.round(now - phaseStartedAt.at)} ms`)
+      }
+      phaseStartedAt = { phase: update.phase, at: now }
+    }
+    // A phase's own free-form line (a restore's split: rows, rebuild, the proofs it
+    // verified) — logged as sent, since `phase` repeats across updates.
+    if (update.detail) console.log(`[ad4m boot] ${update.detail}`)
+    port.post({ op: 'progress', progress: update })
   }
 
   port.listen((message) => {
@@ -173,29 +342,47 @@ export function serveCore(
       void bootWith(message)
       return
     }
-    if (!booted) waiting.push(message)
-    else handle(message)
+    if (!booted) {
+      // An early op answers while RPC frames and other calls still wait for the boot.
+      const op = message.op === 'call' ? early?.[message.call] : undefined
+      if (op) runCall(message, op)
+      else waiting.push(message)
+      return
+    }
+    handle(message)
   })
 
   async function bootWith(message: Extract<ToWorker, { op: 'boot' }>) {
+    let store: FileStore | null = null
     try {
-      const store = files ? await files() : null
+      progress({ phase: 'files' })
+      store = files ? await files() : null
       if (store) await core.restore_files(store)
       // Phase A2: where the database lives (OPFS, IndexedDB, a snapshot in the file store,
       // else memory), chosen after the files are back (the snapshot is one) and before boot.
       // No file store means the page asked for memory: the database stays there too (the
       // core's default, so the boot stays synchronous).
-      if (store) await core.open_storage(true)
+      progress({ phase: 'storage' })
     } catch (error) {
       die(`web executor files did not load: ${String((error as Error)?.message ?? error)}`)
       return
     }
     try {
+      // Rejects when the OPFS database stays held by another Worker: the boot ends with that
+      // reason rather than serving an empty in-memory database beside the real one.
+      if (store) await core.open_storage(true)
+    } catch (error) {
+      die(`web executor storage did not open: ${String((error as Error)?.message ?? error)}`)
+      return
+    }
+    try {
+      progress({ phase: 'boot' })
       core.boot(message.config, message.logLevel)
-      // The language host channel: typed language/export/args calls served
-      // one at a time. The fixture language exists only when the boot asks
-      // for it (`testFixture`, the Node entry's test option): a production
-      // boot never registers it.
+      // The language host channel: typed language/export/args calls, ordered
+      // ones served one at a time and concurrent ones beside them. The
+      // fixture language exists only when the boot asks for it
+      // (`testFixture`, the Node entry's test option): a production boot
+      // never registers it.
       const languageHost = createLanguageHost(core)
       core.register_language_host((language, exportName, argsJson) =>
         languageHost.call(language, exportName, argsJson),
@@ -206,10 +393,21 @@ export function serveCore(
       core.register_language_loader((address, source, settingsJson) =>
         loadFetchedLanguage(core, languageHost, address, source, settingsJson),
       )
+      // The install path's progress updates, relayed as {op:'progress'} — the
+      // same payload the `boot-progress` RPC event carries.
+      core.register_boot_progress((progressJson) =>
+        progress(JSON.parse(progressJson) as BootProgress),
+      )
       // The worker ops the page calls (`localLanguage.load`, `linkLanguage.attach`):
       // local-language.ts answers them through the language host and the core.
+      // The boot config's `holochain` object opts the HWC bridge in — absent,
+      // the holochain* host calls keep their not-available answer.
       calls = {
-        ...localLanguageCalls(core, languageHost),
+        ...localLanguageCalls(
+          core,
+          languageHost,
+          (JSON.parse(message.config) as { holochain?: HolochainOptions }).holochain ?? null,
+        ),
         // Phase A1: wait for the file writes to reach the store (before a planned stop), and
         // whether there is one.
         // `files.flush` also writes the database's pending snapshot (phase A2).
@@ -217,18 +415,15 @@ export function serveCore(
         'files.status': async () => ({ persistent: core.files_persistent() }),
         // Phase A2: the database's backend, `{ backend, persistent, skipped }`.
         'storage.status': async () => JSON.parse(core.storage_status()),
+        // The binary transcription feed — on the native executor
+        // `POST /api/v1/ai/transcription/feed`, which a WS frame cannot carry.
+        // The page's `fetchImpl` routes that URL here (`AIClient.feedTranscriptionStream`).
+        'ai.transcriptionFeed': async (args: { streamIds: string[]; audio: Uint8Array }) =>
+          core.transcription_feed(JSON.stringify(args.streamIds), args.audio),
         // A planned stop (stop.ts): flush once more, end every connection, take no new one,
         // and ack; the entry's `closed` then ends the Worker (its OPFS handles with it).
-        'worker.close': async () => {
-          await core.flush_database()
-          closing = true
-          for (const [cid, connection] of [...connections]) {
-            connections.delete(cid)
-            connection.close()
-          }
-          if (closed) setTimeout(closed, 0)
-          return { closed: true }
-        },
+        // Writers stop first (quiesce), then the flush: nothing commits after it.
+        'worker.close': close,
       }
       if (message.testFixture) {
         languageHost.register(TEST_FIXTURE_LANGUAGE, testLanguageFixture(core))
@@ -239,8 +434,9 @@ export function serveCore(
     }
     booted = true
     port.post({ op: 'ready' })
+    progress({ phase: 'ready' })
     for (const queued of waiting.splice(0)) handle(queued)
   }
 
-  return { fatal }
+  return { fatal, stop }
 }

@@ -18,19 +18,25 @@
 //! **Owner record.** The first persistent choice is written to [`OWNER_PATH`] in the file
 //! store, and later boots reopen that backend instead of choosing afresh: a database in the
 //! file store is not hidden once OPFS appears, and one in OPFS is not replaced by an empty
-//! snapshot where OPFS is missing or held (then the choice is `memory`, with the reason).
+//! snapshot or an empty `memory` database where OPFS is missing or held: [`open_storage`]
+//! fails with the reason, and the boot ends.
 //! A snapshot without a record (older builds) counts as `file-store`. No migration yet.
 //!
 //! The installed VFS is SQLite's default, so `Ad4mDb`'s unchanged `Connection::open` and
 //! everything kept in that database (settings, AI endpoints with their API keys,
-//! perspectives' handles, pending diffs, and since A3 their link rows) use it. The KelCache is stubbed on wasm and not in
-//! it. **The whole database is unencrypted at rest**, `ai_endpoints.api_key` included, in
+//! perspectives' handles, pending diffs, and since A3 their link rows) use it. The
+//! KelCache opens its own `SqliteChainStore` on [`DB_FILE`] under OPFS and on
+//! `":memory:"` elsewhere: its log copy is a rebuildable cache, so only the
+//! OPFS database file keeps it across a reload. **The whole database is
+//! unencrypted at rest**, `ai_endpoints.api_key` included, in
 //! OPFS or the file store alike: anyone with the origin's storage reads it. Perspectives'
 //! Oxigraph stores are in memory, rebuilt at boot from the link rows (A3).
 //!
-//! One Worker owns an SAHPool directory: a second tab's install fails on the held handles,
-//! and its choice is `memory`, never a second copy beside the OPFS one. Multi-tab is A4 (a
-//! leader tab runs the Worker).
+//! One Worker owns an SAHPool directory: a second Worker's install fails on the held handles.
+//! It retries for [`OPFS_HELD_WAIT`] — the previous owner's handles go when its Worker ends —
+//! and then [`open_storage`] fails: never a second copy beside the OPFS one, and never a fresh
+//! `memory` database that would serve (and lose) writes while the real one is held. Multi-tab
+//! is A4 (a leader tab runs the Worker).
 
 use std::cell::{Cell, RefCell};
 
@@ -48,6 +54,10 @@ pub const OWNER_PATH: &str = "/ad4m-web/db-backend";
 /// The OPFS directory when the page names none ([`set_directory`]): the executor's own, not
 /// the VFS crate's default, so another SQLite user of the same origin does not share it.
 const DEFAULT_DIRECTORY: &str = "ad4m-executor-db";
+/// How long [`open_storage`] retries an OPFS pool whose handles another Worker holds.
+pub const OPFS_HELD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The pause between those retries.
+const OPFS_HELD_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 /// How long after a change [`Backend::FileStore`] writes its snapshot.
 const SNAPSHOT_DELAY_MS: u64 = 1000;
 
@@ -123,14 +133,16 @@ pub fn opened() -> Option<Opened> {
 
 /// Chooses the database's backend (module docs) and installs its VFS. Once per Worker:
 /// a later call returns the first choice. Call after `rt::fs::restore` (the owner record and
-/// the snapshot are in the store) and before `boot`. Never fails: the last rung is memory.
-/// `persist: false` (a page that asked for no storage) chooses memory at once.
-pub async fn open_storage(persist: bool) -> Opened {
+/// the snapshot are in the store) and before `boot`. Fails only when the OPFS pool stays held
+/// by another Worker for [`OPFS_HELD_WAIT`]: the caller's boot ends with that reason. Otherwise
+/// the last rung is memory. `persist: false` (a page that asked for no storage) chooses memory
+/// at once.
+pub async fn open_storage(persist: bool) -> Result<Opened, String> {
     if let Some(opened) = opened() {
-        return opened;
+        return Ok(opened);
     }
     let mut skipped = Vec::new();
-    let backend = choose(persist, &mut skipped).await;
+    let backend = choose(persist, &mut skipped).await?;
     if backend.persistent() && crate::rt::fs::is_persistent() {
         if let Err(e) = crate::rt::fs::write(OWNER_PATH, backend.name()) {
             log::warn!("database storage: owner record: {e}");
@@ -142,27 +154,23 @@ pub async fn open_storage(persist: bool) -> Opened {
     log::info!("database storage: {}", backend.name());
     let opened = Opened { backend, skipped };
     OPENED.with(|slot| *slot.borrow_mut() = Some(opened.clone()));
-    opened
+    Ok(opened)
 }
 
-async fn choose(persist: bool, skipped: &mut Vec<(Backend, String)>) -> Backend {
+async fn choose(persist: bool, skipped: &mut Vec<(Backend, String)>) -> Result<Backend, String> {
     if !persist {
-        return Backend::Memory;
+        return Ok(Backend::Memory);
     }
     let store = crate::rt::fs::is_persistent();
     match recorded_owner() {
         Some(Backend::Opfs) => {
-            return match install_opfs().await {
-                Ok(()) => Backend::Opfs,
-                Err((reason, _)) => {
-                    skipped.push((Backend::Opfs, reason));
-                    skipped.push((
-                        Backend::FileStore,
-                        "skipped: the database is recorded in opfs; a snapshot would hide it"
-                            .to_string(),
-                    ));
-                    Backend::Memory
-                }
+            return match install_opfs_waiting(OPFS_HELD_WAIT).await {
+                Ok(()) => Ok(Backend::Opfs),
+                Err((reason, true)) => Err(held_error(&reason)),
+                // The owner's database lives in OPFS and this Worker cannot reach OPFS: fail
+                // like the held case. Never an empty memory database served in its place, and
+                // never a file-store snapshot beside it.
+                Err((reason, false)) => Err(unavailable_error(&reason)),
             };
         }
         Some(Backend::FileStore) if store => {
@@ -170,30 +178,53 @@ async fn choose(persist: bool, skipped: &mut Vec<(Backend, String)>) -> Backend 
                 Backend::Opfs,
                 "skipped: the database is recorded in the file store".to_string(),
             ));
-            return Backend::FileStore;
+            return Ok(Backend::FileStore);
         }
         _ => {}
     }
-    match install_opfs().await {
-        Ok(()) => Backend::Opfs,
-        Err((reason, opfs_present)) => {
+    match install_opfs_waiting(OPFS_HELD_WAIT).await {
+        Ok(()) => Ok(Backend::Opfs),
+        // OPFS sync handles exist but the pool did not install: another Worker (tab) holds it.
+        // Never a second copy beside it, and never a fresh memory database in its place.
+        Err((reason, true)) => Err(held_error(&reason)),
+        Err((reason, false)) => {
             skipped.push((Backend::Opfs, reason));
-            if opfs_present {
-                // OPFS sync handles exist but the pool did not install: another Worker (tab)
-                // holds it. Never open a second copy beside it.
-                skipped.push((
-                    Backend::FileStore,
-                    "skipped: the OPFS database exists but is held (another tab?)".to_string(),
-                ));
-                return Backend::Memory;
-            }
             if !store {
                 skipped.push((Backend::FileStore, "no file store attached".to_string()));
-                return Backend::Memory;
+                return Ok(Backend::Memory);
             }
-            Backend::FileStore
+            Ok(Backend::FileStore)
         }
     }
+}
+
+/// [`install_opfs`], retried while the pool is held (`opfs_present`), for at most `wait`: the
+/// previous owner's handles go when its Worker ends. A failure without OPFS answers at once.
+async fn install_opfs_waiting(wait: std::time::Duration) -> Result<(), (String, bool)> {
+    let deadline = crate::rt::time::Instant::now() + wait;
+    loop {
+        match install_opfs().await {
+            Err((_, true)) if crate::rt::time::Instant::now() < deadline => {
+                crate::rt::time::sleep(OPFS_HELD_RETRY).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn held_error(reason: &str) -> String {
+    format!(
+        "the OPFS database is held by another Worker after {} s ({reason}): \
+         not opening a second copy or an empty in-memory one",
+        OPFS_HELD_WAIT.as_secs()
+    )
+}
+
+fn unavailable_error(reason: &str) -> String {
+    format!(
+        "the database is recorded in OPFS, but OPFS is not available here ({reason}): \
+         not opening an empty in-memory one in its place"
+    )
 }
 
 /// The backend recorded in [`OWNER_PATH`]; a snapshot without a record is `file-store`.
