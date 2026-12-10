@@ -30,7 +30,8 @@
 //
 // Channel messages (every tab sees every message; `to` / `from` address them):
 //   follower -> leader: {t:'hello', tab}                     who leads? (sent at start)
-//                       {t:'connect'|'close', tab, cid}      open / end connection `cid`
+//                       {t:'connect', tab, cid, token}       open connection `cid` with its URL token
+//                       {t:'close', tab, cid}               end connection `cid`
 //                       {t:'send', tab, cid, text}           one client frame
 //                       {t:'call', tab, id, call, args}      a worker op (flush, status)
 //                       {t:'gone', tab}                      the follower closes: end its connections
@@ -107,7 +108,7 @@ class RemoteBackend implements SocketBackend {
   #tab: string
   #post: (message: object) => void
   #leader: string | null = null
-  #sockets = new Map<number, { end: SocketEnd; connected: boolean; queue: string[] }>()
+  #sockets = new Map<number, { end: SocketEnd; token: string | null; connected: boolean; queue: string[] }>()
   #calls = new Map<number, { call: string; args: unknown; sent: boolean; resolve: (r: unknown) => void; reject: (e: Error) => void }>()
   #nextCid = 0
   #nextCall = 0
@@ -121,12 +122,20 @@ class RemoteBackend implements SocketBackend {
   get deadReason(): string | null { return this.#endedReason }
   get deadCode(): number { return CLOSE_LEADER_CHANGED }
 
-  _open(end: SocketEnd): number | null {
+  _register(end: SocketEnd): number | null {
     if (this.#endedReason !== null) return null
     const cid = ++this.#nextCid
-    this.#sockets.set(cid, { end, connected: false, queue: [] })
-    if (this.#leader !== null) this.#connect(cid)
+    this.#sockets.set(cid, { end, token: null, connected: false, queue: [] })
     return cid
+  }
+
+  // The token goes on to the leader, which opens its Worker connection with it: a follower's
+  // socket gets the session its URL selects, as a leader's own socket does.
+  _connect(cid: number, token: string): void {
+    const socket = this.#sockets.get(cid)
+    if (!socket || socket.token !== null) return
+    socket.token = token
+    if (this.#leader !== null) this.#connect(cid)
   }
 
   _send(cid: number, text: string): void {
@@ -160,7 +169,7 @@ class RemoteBackend implements SocketBackend {
         if (m.from === this.#leader) return
         if (this.#leader !== null) this.#lost('the leader tab changed')
         this.#leader = m.from
-        for (const cid of this.#sockets.keys()) this.#connect(cid)
+        for (const [cid, socket] of this.#sockets) if (socket.token !== null) this.#connect(cid)
         for (const id of this.#calls.keys()) this.#sendCall(id)
         return
       case 'bye':
@@ -212,7 +221,7 @@ class RemoteBackend implements SocketBackend {
 
   #connect(cid: number): void {
     const socket = this.#sockets.get(cid)!
-    this.#post({ t: 'connect', tab: this.#tab, cid })
+    this.#post({ t: 'connect', tab: this.#tab, cid, token: socket.token })
     socket.connected = true
     for (const text of socket.queue.splice(0)) this.#post({ t: 'send', tab: this.#tab, cid, text })
   }
@@ -249,7 +258,13 @@ class FollowerServer {
         if (this.#conns.has(key)) break
         const to = m.tab
         const cid = m.cid
-        const local = this.#host._open({
+        // A follower's token is honoured as its own socket's would be; a missing or non-string
+        // one is refused (policy violation), never turned into the empty operator token.
+        if (typeof m.token !== 'string') {
+          this.#post({ t: 'closed', from: this.#id, to, cid, code: 1008, reason: 'the connect carried no token' })
+          break
+        }
+        const local = this.#host._register({
           deliver: (text) => this.#post({ t: 'frame', from: this.#id, to, cid, text }),
           ended: (code, reason) => {
             this.#conns.delete(key)
@@ -260,6 +275,7 @@ class FollowerServer {
           this.#post({ t: 'closed', from: this.#id, to, cid, code: this.#host.deadCode, reason: this.#host.deadReason ?? 'the web executor is dead' })
         } else {
           this.#conns.set(key, local)
+          this.#host._connect(local, m.token)
         }
         break
       }
@@ -330,13 +346,17 @@ export function startTab(options: TabOptions): Tab {
   const switching: SocketBackend = {
     get deadReason() { return role === 'closed' ? 'this tab closed its web executor' : backend.deadReason },
     get deadCode() { return role === 'closed' ? CLOSE_GOING_AWAY : backend.deadCode },
-    _open(end) {
+    _register(end) {
       if (role === 'closed') return null
-      const inner = backend._open(end)
+      const inner = backend._register(end)
       if (inner === null) return null
       const cid = ++nextCid
       owned.set(cid, { backend, inner })
       return cid
+    },
+    _connect(cid, token) {
+      const o = owned.get(cid)
+      if (o) o.backend._connect(o.inner, token)
     },
     _send(cid, text) {
       const o = owned.get(cid)

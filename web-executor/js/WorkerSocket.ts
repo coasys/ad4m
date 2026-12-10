@@ -30,8 +30,13 @@ export interface SocketEnd {
 export interface SocketBackend {
   readonly deadReason: string | null
   readonly deadCode: number
-  /** Opens one connection; null when none opens any more. */
-  _open(socket: SocketEnd): number | null
+  /** Registers one socket and gives its connection id; null when none opens any more. */
+  _register(socket: SocketEnd): number | null
+  /**
+   * Opens connection `cid` with the socket URL's token (`tokenOf`: '' is the operator), as the
+   * Worker's `{op:'connect', cid, token}`; the token selects the session wherever it lands.
+   */
+  _connect(cid: number, token: string): void
   _send(cid: number, text: string): void
   _close(cid: number, tellWorker: boolean): void
 }
@@ -143,7 +148,13 @@ export class WorkerHost implements SocketBackend {
     if (tellWorker && this.#deadReason === null) this.#post({ op: 'close', cid })
   }
 
-  /** @internal */ _post(message: ToWorker): void {
+  /** @internal */ _connect(cid: number, token: string): void {
+    if (!this.#sockets.has(cid) || this.#deadReason !== null) return
+    this.#post({ op: 'connect', cid, token })
+  }
+
+  /** @internal A raw message to the Worker (test ops such as `panic-for-test`). */
+  _post(message: ToWorker): void {
     this.#post(message)
   }
 }
@@ -227,7 +238,7 @@ export function makeWorkerSocket(host: SocketBackend) {
           this.#ended(1008, 'the socket URL has a malformed token', true)
           return
         }
-        host._post({ op: 'connect', cid: this.#cid, token })
+        host._connect(this.#cid, token)
         this.readyState = 1
         this.#emit('open', { type: 'open' })
       }, 0)
