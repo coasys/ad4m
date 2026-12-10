@@ -4816,7 +4816,7 @@ mod link_check_tests {
             }
         };
         fill("during");
-        let now = super::super::service::now();
+        let now = super::super::now();
         assert_eq!(
             check_signed_import_with(&expr, map, &signers, None, now).verdict,
             LinkVerdict::Valid,

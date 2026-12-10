@@ -32,11 +32,9 @@ use ad4m_identity_core::link::{self, OfferString};
 
 use super::device::{device_key, enc_key_of, WalletSigner};
 use super::operator::{first_link_check, FirstLink};
-use super::service::{
-    backend_error, cache_error, db, error, first_link_error, now, store_base, Binding,
-    IdentityService,
-};
+use super::service::{first_link_error, store_base, Binding, IdentityService};
 use super::types::{convert, ClaimOfferResult, JoinAccepted, JoinCancelled, JoinStatus};
+use super::{backend_error, cache_error, db, error, now};
 use crate::agent::AgentContext;
 use crate::api::ws_handler::WsRpcError;
 use crate::db::{JoinAccept, JoinAdded, JoinCancel, JoinRow};

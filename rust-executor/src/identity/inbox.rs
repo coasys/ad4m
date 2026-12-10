@@ -62,11 +62,12 @@ use super::cache::CacheError;
 use super::claim::ClaimService;
 use super::device::{device_key, enc_key_of, WalletSigner, REQUEST_TTL_S};
 use super::record::DevicePosition;
-use super::service::{backend_error, db, error, now, IdentityService};
+use super::service::IdentityService;
 use super::types::{
     convert, InboxEntry, InboxMessageEvent, InboxPutParams, InboxStored, LinkTicketEvent,
     PreparedDevice, PreparedEnded, SealedInboxMessage,
 };
+use super::{backend_error, db, error, now};
 use crate::agent::AgentContext;
 use crate::api::ws_handler::WsRpcError;
 use crate::db::JoinCancel;

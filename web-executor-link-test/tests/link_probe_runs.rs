@@ -24,7 +24,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
     // runtime_ws `runtime.linkLanguageTemplates`, sfu_ws `sfu.getConfig` (mesh
     // calls on the stored ICE servers), ai_ws the `ai.*` handlers of the
     // configured endpoints (the `ai.local*`/`ai.session*` names stay
-    // stubs). `unsupported_wasm` registers
+    // stubs), identity_ws `identity.status` alone. `unsupported_wasm` registers
     // every other SDK method as a 501 stub — including names inside these
     // namespaces (`language.publish`, `perspective.runAgent`), which is why
     // "outside the set" reads by namespace minus the stub table. Anything
@@ -41,6 +41,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
                 && !m.starts_with("ai.")
                 && **m != "runtime.linkLanguageTemplates"
                 && **m != "sfu.getConfig"
+                && **m != "identity.status"
                 && !unsupported.contains(m)
         })
         .collect();
@@ -74,6 +75,12 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
             "expression.getRaw"
         ]
     );
+    let identity: Vec<&str> = methods
+        .iter()
+        .filter(|m| m.starts_with("identity.") && !unsupported.contains(m))
+        .copied()
+        .collect();
+    assert_eq!(identity, ["identity.status"]);
     // The calls the in-memory boot (S9) answers first, and the S13 installs.
     for method in [
         "agent.generate",
@@ -90,6 +97,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
         "expression.get",
         "expression.getMany",
         "expression.create",
+        "identity.status",
     ] {
         assert!(methods.contains(&method), "{method} is not registered");
     }

@@ -15,13 +15,13 @@ use super::cache::{CacheError, KelCache};
 use super::device::{device_key, enc_key_of, WalletSigner};
 use super::operator::{main_incept_check, FirstLinkRefusal};
 use super::types::{
-    convert, DeviceView, ForkRecord, IdentityLog, IdentityStatus, KeyOwner, OfferListing,
-    OfferOpened, PublishParams, SignedHead, SignedOffer, SignedRequest, StoreInfo,
+    convert, DeviceView, IdentityLog, IdentityStatus, KeyOwner, OfferListing, OfferOpened,
+    PublishParams, SignedHead, SignedOffer, SignedRequest, StoreInfo,
 };
+use super::{backend_error, bound_identity, cache_error, db, error, first_fork, mirror_head, now};
 use crate::agent::AgentContext;
 use crate::api::ws_handler::WsRpcError;
 use crate::db::{JoinAccept, JoinRow};
-use crate::db_backend::{db_backend, DbBackend};
 
 /// How [`IdentityService::bind_agent_if_listed`] writes the binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,59 +33,6 @@ pub(super) enum Binding<'a> {
     Claim(&'a str),
     /// From an accepted first-run claim on the offer: also records the operator.
     FirstRun(&'a str),
-}
-
-pub(super) fn now() -> u64 {
-    super::now()
-}
-
-pub(super) fn error(code: u16, message: impl Into<String>) -> WsRpcError {
-    WsRpcError {
-        data: None,
-        code,
-        message: message.into(),
-    }
-}
-
-/// The RPC answer for a refusal of the identity interface: the HTTP status the store gave,
-/// and a message that starts with the refusal's name.
-pub fn backend_error(e: IdentityError) -> WsRpcError {
-    match e {
-        IdentityError::Conflict(head) => error(
-            409,
-            format!(
-                "conflict: the store's head is seq {} ({})",
-                head.seq, head.hash
-            ),
-        ),
-        IdentityError::KeyTaken(key) => error(409, format!("key-taken: {key} sits in a log")),
-        IdentityError::Forbidden(reason) => error(
-            403,
-            format!(
-                "forbidden: {}",
-                serde_json::to_string(&reason).unwrap_or_default()
-            ),
-        ),
-        IdentityError::Invalid(reason) => error(400, format!("invalid: {reason}")),
-        IdentityError::RateLimited {
-            scope,
-            retry_after_s,
-        } => error(
-            429,
-            format!("rate-limited: {scope:?}, retry after {retry_after_s} s"),
-        ),
-        IdentityError::Unavailable(why) => error(503, format!("unavailable: {why}")),
-        IdentityError::NotServed(call) => error(
-            503,
-            format!("unavailable: the agent language does not serve {call}"),
-        ),
-        IdentityError::BadHeadSignature => error(
-            502,
-            "bad-head-signature: the store's head is not signed by a key of identity.storeKeys",
-        ),
-        IdentityError::Gone(state) => error(410, format!("gone: the offer is {state}")),
-        IdentityError::NotFound => WsRpcError::not_found("not-found"),
-    }
 }
 
 /// Why a `publish` failed, and whether the store certainly did not take the events.
@@ -114,58 +61,11 @@ impl PublishFailure {
     }
 }
 
-/// The RPC answer for a cache refusal.
-pub fn cache_error(e: CacheError) -> WsRpcError {
-    match e {
-        CacheError::Fork(fork) => error(
-            409,
-            format!(
-                "identity-fork: two logs at seq {} (ours {}, theirs {}); the cache keeps its history",
-                fork.seq, fork.ours, fork.theirs
-            ),
-        ),
-        e @ CacheError::Conflict(_) => error(409, format!("identity-conflict: {e}")),
-        e @ CacheError::Behind { .. } => error(503, format!("unavailable: {e}")),
-        CacheError::Fold(e) => error(
-            400,
-            format!("invalid: {}", ad4m_identity_core::error_code(&e)),
-        ),
-        CacheError::Gap { have, first } => error(
-            400,
-            format!("invalid: the events start at seq {first}, the log ends at {have:?}"),
-        ),
-        CacheError::NotFound => WsRpcError::not_found("not-found: no log of this identity"),
-        CacheError::BadHeadSignature => backend_error(IdentityError::BadHeadSignature),
-        CacheError::Unavailable(why) => error(503, format!("unavailable: {why}")),
-        CacheError::Storage(why) => WsRpcError::internal(format!("the key-log cache: {why}")),
-    }
-}
-
-/// Runs `f` on the executor's database, a database error as a 500.
-pub(super) fn db<T>(
-    f: impl FnOnce(&dyn DbBackend) -> crate::db::Ad4mDbResult<T>,
-) -> Result<T, WsRpcError> {
-    f(db_backend()).map_err(|e| WsRpcError::internal(e.to_string()))
-}
-
 /// The identity a local agent (`did:key`) speaks for, or `None` (also before the database and
 /// the identity module start, as in unit tests that never open them): see
 /// [`IdentityService::identity_of`].
 pub async fn identity_of_agent(agent_did: &str) -> Option<String> {
     super::service().ok()?.identity_of(agent_did).await
-}
-
-/// The SCID `identity_agents` binds `agent_did` to (`None` also without an open database).
-fn bound_identity(agent_did: &str) -> Option<String> {
-    db_backend().agent_identity(agent_did).ok().flatten()
-}
-
-fn first_fork(forks: &[ad4m_identity_core::ForkEvidence]) -> Option<ForkRecord> {
-    forks.first().map(|f| ForkRecord {
-        seq: f.seq,
-        ours: f.ours.clone(),
-        theirs: f.theirs.clone(),
-    })
 }
 
 impl IdentityService {
@@ -182,10 +82,6 @@ impl IdentityService {
             .await
             .then_some(did)
     }
-}
-
-pub(super) fn mirror_head(head: &ad4m_ldk::identity::SignedHead) -> Result<SignedHead, WsRpcError> {
-    convert(head).map_err(|e| WsRpcError::internal(e.to_string()))
 }
 
 /// Normalises a store base URL for comparison.
@@ -245,17 +141,7 @@ impl IdentityService {
         &self,
         scid: &str,
     ) -> Result<Option<ad4m_identity_core::KelChain>, WsRpcError> {
-        match self.cache.refresh(self.backend.as_ref(), scid).await {
-            Ok(chain) => Ok(Some(chain)),
-            Err(e) => {
-                let cached = self.cache.chain(scid).await.map_err(cache_error)?;
-                if cached.is_none() && !matches!(e, CacheError::NotFound) {
-                    return Err(cache_error(e));
-                }
-                log::info!("identity: refresh of {scid} failed ({e}); answering from the cache");
-                Ok(cached)
-            }
-        }
+        super::refreshed_or_cached(&self.cache, self.backend.as_ref(), scid).await
     }
 
     /// Publishes `agent-status-changed` for the main agent (`agent_did`, its `did:key`) with the

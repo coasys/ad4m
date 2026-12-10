@@ -10,7 +10,7 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 | `languages/` | `capability`, `error`, `literal`, `byte_array` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; `get_agent_language` answers the seed's `agentLanguage` pin; `expression_create` / `get_expression` answer for `literal`, see the rule exception; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
 | `ai_service/` | all of it (the real module compiles: the `ai.*` RPCs, the OpenAI-compatible providers over `fetch`, the utterance feed) — declared in `lib_wasm.rs`, not here | `ai_harness.rs`: the tool-calling loop (`interpretation`/`agent_session` never run, so only the `CreditGate` ring 2 names is here). `ai_local.rs`: `local/` (child processes, model files — a tab runs no model server); every `local::` item the shared files name answers as native does when nothing is installed. Both declared by `#[path]` inside `ai_service/mod.rs` |
 | `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
-| `identity.rs` | `types`, `verdict`; `check_signed*` verify for real (see below) | `service()` always 503, no `did:scid`, no anchor, no key map |
+| `identity.rs` (`identity_wasm.rs`) | `types`, `verdict`, `device` (the key derivations compile: `device_key`, `multikey_of`, `enc_key_of`); `check_signed*` verify for real (see below); `status` serves `identity.status` over the link path's `STARTED` | `service()` always 503, no `did:scid` API beyond `status`, no anchor, no key map |
 | `runtime_service.rs` | `notification_access` | `RuntimeService` without a seed |
 | `holochain_service.rs`, `email_service.rs` | — | errors |
 | `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |
@@ -30,6 +30,11 @@ Rules:
   stubbed, so an "absent" answer would invent behaviour native never had:
   - `identity::check_signed*` do real work (they verify the signature) and so
     return verdicts, not an "absent" answer.
+  - `identity.status` answers for real (`identity/mod.rs::status` over the link
+    path's `STARTED`: the device keys from the wallet, the binding from
+    `identity_agents`, the key record, head, forks and store position from the
+    cache), so apps that read it (We's selfAcrossDevices) get the same shape as
+    native, not a refusal.
   - `LanguageController::expression_create` and `get_expression` for the literal
     language: `literal` is a URL codec, not a language runtime, and the signature
     is `crate::agent`'s (ring 2). The signed envelope is the stored value itself —
