@@ -65,6 +65,8 @@ export interface PerspectiveCommitCapability {
 }
 
 export interface PerspectiveSyncCapability {
+    /** Rejects when it cannot reach the shared state: the runtime records the error
+     *  (`perspective.status` `sync.lastError`) and marks the perspective not synced. */
     sync(): Promise<PerspectiveDiff>;
     /** The links the remote holds; null when the language does not know them
      *  (the executor's fallback sync then skips, rather than push what is missing). */
@@ -75,6 +77,11 @@ export interface PerspectiveSyncCapability {
      *  not know what the remote holds. Optional: when present, the executor's
      *  fallback sync asks this in batches instead of calling `render()`. */
     missing?(links: LinkExpression[]): Promise<LinkExpression[] | null>;
+    /** The language's own sync figures for `perspective.status` (`language.report`): flat
+     *  values only, or null for none. It must answer from memory and local storage, without
+     *  the network: the executor waits 1 s for it, and leaves out a report past its caps
+     *  (16 KB of JSON, 64 values, 1,024 bytes per name or text). Optional. */
+    status?(): Promise<Record<string, string | number | boolean> | null> | Record<string, string | number | boolean> | null;
 }
 
 export interface PerspectiveQueryCapability {
@@ -338,6 +345,7 @@ export interface FlatLanguageExports {
     perspectiveSyncRender?(): Promise<Perspective | { links: any[] } | null>;
     perspectiveSyncCurrentRevision?(): Promise<string | null> | string | null;
     perspectiveSyncMissing?(links: LinkExpression[]): Promise<LinkExpression[] | null>;
+    perspectiveSyncStatus?(): Promise<Record<string, string | number | boolean> | null> | Record<string, string | number | boolean> | null;
 
     // Perspective-query
     perspectiveQuerySupportedKinds?(): string[];
@@ -460,6 +468,7 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
         // Only when defined: the executor detects the capability by the
         // export, and a default answering null would fail every fallback pass.
         if (s.missing) out.perspectiveSyncMissing = s.missing.bind(s);
+        if (s.status) out.perspectiveSyncStatus = s.status.bind(s);
     }
 
     // Perspective-query

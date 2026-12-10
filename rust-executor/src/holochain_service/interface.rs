@@ -46,6 +46,7 @@ pub enum HolochainServiceRequest {
         zome_name: String,
         fn_name: String,
         payload: Option<ExternIO>,
+        expected_cell: Option<holochain::prelude::CellId>,
         response: oneshot::Sender<HolochainServiceResponse>,
     },
     RemoveApp(String, oneshot::Sender<HolochainServiceResponse>),
@@ -222,6 +223,23 @@ impl HolochainServiceInterface {
         payload: Option<ExternIO>,
         deadline: Option<Instant>,
     ) -> Result<ZomeCallResponse, AnyError> {
+        self.call_zome_function_bound(
+            app_id, cell_name, zome_name, fn_name, payload, deadline, None,
+        )
+        .await
+    }
+
+    /// Selects and checks the cell under the dispatch lifecycle read lock, before any write.
+    pub async fn call_zome_function_bound(
+        &self,
+        app_id: String,
+        cell_name: String,
+        zome_name: String,
+        fn_name: String,
+        payload: Option<ExternIO>,
+        deadline: Option<Instant>,
+        expected_cell: Option<holochain::prelude::CellId>,
+    ) -> Result<ZomeCallResponse, AnyError> {
         let (response_sender, response_receiver) = oneshot::channel();
         self.send(
             HolochainServiceRequest::CallZomeFunction {
@@ -230,6 +248,7 @@ impl HolochainServiceInterface {
                 zome_name,
                 fn_name,
                 payload,
+                expected_cell,
                 response: response_sender,
             },
             deadline,

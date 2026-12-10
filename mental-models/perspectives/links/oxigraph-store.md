@@ -19,14 +19,15 @@ Each perspective has one **Oxigraph store** (`SparqlStore`): an RDF store on Roc
 <link:HASH> ad4m://ontology/proofValid     "true" .  # "true" only when the verdict is valid
 <link:HASH> ad4m://ontology/linkVerdict    "valid" .
 <link:HASH> ad4m://ontology/person         "did:scid:…" .   # only when the link has a person
+<link:HASH> ad4m://ontology/byBot          "true" .         # only when the link has byBot
 <link:HASH> ad4m://ontology/status         "Shared" .
 <link:HASH> ad4m://ontology/wireTarget     "…" .   # only when the signed target differs from the stored term
 ```
 
-1. `HASH` is SHA-256 over author, source, predicate, normalized target and timestamp (`make_reifier_iri`). The same link written twice lands on the same reifier. The second write replaces the status and other annotations, but writes the proof (key, signature, anchor, `wireTarget`) only when none is stored or when the stored one is not `valid` and the new one is (`proof_write`). The same proof again writes the judgement (`proofValid`, verdict, person), except that `cantCheck` does not replace a stored `valid`. A `valid` proof is never replaced. A `receipt:HASH` node in the graph `ad4m://receipts` holds when the store first received a proof whose signature holds (`ad4m://ontology/receivedAt`). A removal of the link keeps it.
+1. `HASH` is SHA-256 over author, source, predicate, normalized target and timestamp (`make_reifier_iri`). The same link written twice lands on the same reifier. The second write replaces the status and other annotations, but writes the proof (key, signature, anchor, `wireTarget`) only when none is stored or when the stored one is not `valid` and the new one is (`proof_write`). The same proof again writes the judgement (`proofValid`, verdict, person, `byBot`), except that `cantCheck` does not replace a stored `valid`. A `valid` proof is never replaced. A `receipt:HASH` node in the graph `ad4m://receipts` holds when the store first received a proof whose signature holds (`ad4m://ontology/receivedAt`). A removal of the link keeps it.
 2. `literal:string|number|boolean|json:` targets become typed RDF literals (`target_to_storage_term`). `wireTarget` keeps the exact signed string when the stored form differs, so the signature still verifies.
 3. The store refuses a link whose predicate is `rdf:reifies` or starts with `ad4m://ontology/` or `ad4m://system/` (`is_link_metadata`): such a link would add or delete a fact on another link's reifier. Reads skip such triples as metadata.
-4. A writer mutex serializes link transactions across clones of the store; reads use snapshots. `reload` replaces all links in one transaction, so a failed reload keeps the old ones.
+4. A writer mutex serializes link transactions across clones of the store; reads use snapshots.
 5. Startup (`perspectives::initialize_from_db`): open the store, run `migrate_links_from_rusqlite_to_sparql` (moves links held in SQLite rows into the store), remove links in the metadata vocabulary that the store holds (`purge_link_metadata_links`; a perspective whose sweep fails does not open), give a link verdict to links stored without one (`migrate_link_verdicts`), then start the instance.
 6. Hosted executors with `wallet_backend = "shared"` restore `{data}/perspectives/` from a tar.gz snapshot at startup and upload new snapshots periodically (`perspective_snapshot.rs`). Other executors have no automatic backup of their stores; `export_perspective` exports one perspective.
 
@@ -34,7 +35,7 @@ Each perspective has one **Oxigraph store** (`SparqlStore`): an RDF store on Roc
 
 <details><summary>Where in the code</summary>
 
-- [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `SparqlStore::new`, `add_link`, `remove_link`, `add_remote_link`, `remove_remote_link`, `proof_write`, `rejudge_link`, `received_at`, `migrate_link_verdicts`, `is_link_metadata`, `purge_link_metadata_links`, `insert_link_triples`, `query_links`, `query_links_top_n_by_timestamp`, `query_arbitrary`, `validate_readonly_query`, `decorated_links_query`, `backup`, `reload`.
+- [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `SparqlStore::new`, `add_link`, `remove_link`, `add_remote_link`, `remove_remote_link`, `proof_write`, `rejudge_link`, `received_at`, `migrate_link_verdicts`, `is_link_metadata`, `purge_link_metadata_links`, `insert_link_triples`, `query_links`, `query_links_top_n_by_timestamp`, `query_arbitrary`, `validate_readonly_query`, `decorated_links_query`, `backup`.
 - [perspectives/migration.rs](../../../rust-executor/src/perspectives/migration.rs): `migrate_links_from_rusqlite_to_sparql`.
 - [perspectives/mod.rs](../../../rust-executor/src/perspectives/mod.rs): `set_app_data_path`, `initialize_from_db`, `sweep_link_metadata`.
 - [perspective_snapshot.rs](../../../rust-executor/src/perspective_snapshot.rs): `create_snapshot`, `restore_perspectives` (startup), `restore_snapshot`, `backup_perspectives`, `spawn_periodic_backup`.

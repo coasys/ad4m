@@ -24,6 +24,7 @@
 use super::byte_array::ByteArray;
 use super::capability::{get_capabilities, Capability};
 use super::language_runtime::CallKind;
+use super::language_runtime_handle::LanguageRuntimeHandle;
 use super::LanguageController;
 use crate::{
     agent::AgentContext,
@@ -47,6 +48,9 @@ pub struct Language {
     /// Test-only: answers [`Self::missing`] in place of the language runtime.
     #[cfg(test)]
     test_missing: Option<TestMissing>,
+    /// Test-only: answers [`Self::sync`] in place of the language runtime.
+    #[cfg(test)]
+    test_sync: Option<TestSync>,
 }
 
 #[cfg(test)]
@@ -59,6 +63,42 @@ pub(crate) type TestRender = Arc<dyn Fn() -> Result<Option<Perspective>, AnyErro
 #[cfg(test)]
 pub(crate) type TestMissing =
     Arc<dyn Fn(&[LinkExpression]) -> Result<Option<Vec<LinkExpression>>, AnyError> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type TestSync = Arc<dyn Fn() -> Result<(), AnyError> + Send + Sync>;
+
+/// The most bytes a language's report may take as JSON, and the most UTF-16 units of the JSON
+/// text the language side lets cross into the executor. A report is a few named figures, read
+/// on every status poll; anything near this size is not one.
+pub(crate) const MAX_REPORT_BYTES: usize = 16 * 1024;
+/// The most values a report may name: a status shows them all.
+pub(crate) const MAX_REPORT_ENTRIES: usize = 64;
+/// The most bytes of one name or one text value of a report: a figure, not a document.
+pub(crate) const MAX_REPORT_TEXT_BYTES: usize = 1024;
+
+/// Reads the language's report as JSON text, in the language's runtime. A report that is not
+/// JSON, or is longer than [`MAX_REPORT_BYTES`], becomes `null` there and never crosses.
+pub(crate) fn sync_status_script() -> String {
+    format!(
+        r#"((text) => typeof text === "string" && text.length <= {MAX_REPORT_BYTES} ? text : "null")(JSON.stringify((await language.perspectiveSyncStatus()) ?? null))"#
+    )
+}
+
+/// The report in `text`: `None` when it is absent, not a report, or past a cap
+/// ([`MAX_REPORT_BYTES`], [`MAX_REPORT_ENTRIES`], [`MAX_REPORT_TEXT_BYTES`]).
+pub(crate) fn parse_sync_report(text: &str) -> Option<SyncReport> {
+    if text.len() > MAX_REPORT_BYTES {
+        return None;
+    }
+    let report = serde_json::from_str::<Option<SyncReport>>(text).ok()??;
+    let fits = report.len() <= MAX_REPORT_ENTRIES && report.iter().all(|(name, value)| {
+        name.len() <= MAX_REPORT_TEXT_BYTES
+            && !matches!(value, SyncReportValue::Text(text) if text.len() > MAX_REPORT_TEXT_BYTES)
+    });
+    fits.then_some(report)
+}
+
+pub use super::report::{SyncReport, SyncReportValue};
 
 fn parse_revision(js_result: String) -> Result<Option<String>, AnyError> {
     if let Ok(maybe_revision) = serde_json::from_str::<Option<ByteArray>>(&js_result) {
@@ -86,6 +126,8 @@ impl Language {
             test_render: None,
             #[cfg(test)]
             test_missing: None,
+            #[cfg(test)]
+            test_sync: None,
         }
     }
 
@@ -116,6 +158,19 @@ impl Language {
         Self {
             capabilities: Arc::new(capabilities),
             test_missing: Some(missing),
+            ..self
+        }
+    }
+
+    /// Test seam: `sync` answers with `sync`, and the language has
+    /// `Capability::PerspectiveSync`.
+    #[cfg(test)]
+    pub(crate) fn with_test_sync(self, sync: TestSync) -> Self {
+        let mut capabilities = (*self.capabilities).clone();
+        capabilities.insert(Capability::PerspectiveSync);
+        Self {
+            capabilities: Arc::new(capabilities),
+            test_sync: Some(sync),
             ..self
         }
     }
@@ -180,6 +235,10 @@ impl Language {
 // ---------------------------------------------------------------------------
 impl Language {
     pub async fn sync(&mut self) -> Result<(), AnyError> {
+        #[cfg(test)]
+        if let Some(sync) = &self.test_sync {
+            return sync();
+        }
         if !self.has(Capability::PerspectiveSync) {
             return Ok(());
         }
@@ -274,6 +333,31 @@ impl Language {
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         Ok(serde_json::from_str(&result)?)
+    }
+
+    /// The language's own report on its sync (`perspectiveSyncStatus`): named values read
+    /// from its local state. `None` when the language lacks `Capability::PerspectiveStatus`,
+    /// or reports nothing valid within the caps ([`parse_sync_report`]). Asked of `runtime`,
+    /// the language's loaded runtime. The caller bounds the wait: a language busy in a long
+    /// call answers late.
+    pub async fn sync_status(
+        &self,
+        runtime: &LanguageRuntimeHandle,
+    ) -> Result<Option<SyncReport>, AnyError> {
+        if !self.has(Capability::PerspectiveStatus) {
+            return Ok(None);
+        }
+        // Concurrent: it reads local state, and must not wait behind a commit. Uncounted:
+        // the status reports the language's call counters.
+        let result = runtime
+            .call_uncounted(
+                sync_status_script(),
+                AgentContext::main_agent(),
+                CallKind::Concurrent,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(parse_sync_report(&result))
     }
 }
 
@@ -506,6 +590,43 @@ mod tests {
 
         controller.set_runtime_for_test(&address, None).await;
         remove_capabilities(&address);
+    }
+
+    /// A report within the caps is kept; one that is not a report or is past a cap is left
+    /// out.
+    #[test]
+    fn a_report_past_a_cap_or_not_a_report_is_left_out() {
+        let report = parse_sync_report(r#"{"cursor":10,"socketConnected":true,"room":"r"}"#)
+            .expect("a report");
+        assert_eq!(report["cursor"], SyncReportValue::Number(10.0));
+        assert_eq!(report["socketConnected"], SyncReportValue::Bool(true));
+        assert_eq!(report["room"], SyncReportValue::Text("r".into()));
+
+        let entries = |n: usize| {
+            let map: serde_json::Map<_, _> = (0..n)
+                .map(|i| (format!("k{i}"), serde_json::json!(i)))
+                .collect();
+            serde_json::to_string(&map).unwrap()
+        };
+        assert!(parse_sync_report(&entries(MAX_REPORT_ENTRIES)).is_some());
+        let text = |bytes: usize| serde_json::json!({ "t": "x".repeat(bytes) }).to_string();
+        assert!(parse_sync_report(&text(MAX_REPORT_TEXT_BYTES)).is_some());
+        let name = serde_json::json!({ "n".repeat(MAX_REPORT_TEXT_BYTES + 1): 1 }).to_string();
+        for (why, text) in [
+            ("too many entries", entries(MAX_REPORT_ENTRIES + 1)),
+            ("a text too long", text(MAX_REPORT_TEXT_BYTES + 1)),
+            ("a name too long", name),
+            (
+                "too many bytes",
+                format!("{}{}", " ".repeat(MAX_REPORT_BYTES), "{}"),
+            ),
+            ("null", "null".to_string()),
+            ("not JSON", "{".to_string()),
+            ("an array", "[1]".to_string()),
+            ("a nested value", r#"{"a":{"b":1}}"#.to_string()),
+        ] {
+            assert_eq!(parse_sync_report(&text), None, "{why}");
+        }
     }
 
     /// A language without the capability is never asked.

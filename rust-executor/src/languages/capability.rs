@@ -27,6 +27,7 @@ pub enum Capability {
     PerspectiveRender,
     PerspectiveCurrentRevision,
     PerspectiveMissing,
+    PerspectiveStatus,
     PerspectiveQuery,
     PeersLocal,
     PeersRemote,
@@ -67,7 +68,7 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability, in declaration order.
-    pub const ALL: [Capability; 42] = [
+    pub const ALL: [Capability; 43] = [
         Capability::ExpressionCreate,
         Capability::ExpressionGet,
         Capability::MountShapes,
@@ -77,6 +78,7 @@ impl Capability {
         Capability::PerspectiveRender,
         Capability::PerspectiveCurrentRevision,
         Capability::PerspectiveMissing,
+        Capability::PerspectiveStatus,
         Capability::PerspectiveQuery,
         Capability::PeersLocal,
         Capability::PeersRemote,
@@ -124,6 +126,7 @@ impl Capability {
             Capability::PerspectiveRender => "perspective-render",
             Capability::PerspectiveCurrentRevision => "perspective-current-revision",
             Capability::PerspectiveMissing => "perspective-missing",
+            Capability::PerspectiveStatus => "perspective-status",
             Capability::PerspectiveQuery => "perspective-query",
             Capability::PeersLocal => "peers-local",
             Capability::PeersRemote => "peers-remote",
@@ -174,6 +177,7 @@ impl Capability {
             Capability::PerspectiveRender => "perspectiveSyncRender",
             Capability::PerspectiveCurrentRevision => "perspectiveSyncCurrentRevision",
             Capability::PerspectiveMissing => "perspectiveSyncMissing",
+            Capability::PerspectiveStatus => "perspectiveSyncStatus",
             Capability::PerspectiveQuery => "perspectiveQueryRun",
             Capability::PeersLocal => "peersSetLocal",
             Capability::PeersRemote => "peersRemote",
@@ -255,6 +259,7 @@ impl Capability {
             "perspective-render" => Some(Capability::PerspectiveRender),
             "perspective-current-revision" => Some(Capability::PerspectiveCurrentRevision),
             "perspective-missing" => Some(Capability::PerspectiveMissing),
+            "perspective-status" => Some(Capability::PerspectiveStatus),
             "perspective-query" => Some(Capability::PerspectiveQuery),
             "peers-local" => Some(Capability::PeersLocal),
             "peers-remote" => Some(Capability::PeersRemote),
