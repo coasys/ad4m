@@ -35,22 +35,22 @@ async fn scalar_tags(stages: Vec<Value>) {
 }
 
 #[tokio::test]
-async fn m1c_scalar_collection_set_preserves_alias_text() {
+async fn scalar_collection_set_preserves_alias_text() {
     scalar_tags(vec![json!({"set":{"tags":["test://temporary"]}})]).await;
 }
 
 #[tokio::test]
-async fn m1c_scalar_collection_add_preserves_alias_text() {
+async fn scalar_collection_add_preserves_alias_text() {
     scalar_tags(vec![json!({"add":{"tags":["test://temporary"]}})]).await;
 }
 
 #[tokio::test]
-async fn m1c_scalar_collection_remove_preserves_alias_text() {
+async fn scalar_collection_remove_preserves_alias_text() {
     scalar_tags(vec![json!({"remove":{"tags":["test://temporary"]}})]).await;
 }
 
 #[tokio::test]
-async fn m1c_fixed_endpoint_does_not_make_required_membership_fresh() {
+async fn fixed_endpoint_does_not_make_required_membership_fresh() {
     let (lang, p, id) = m1b_collection_fixture(true).await;
     interact(
         &format!("{lang}://project"),
@@ -113,7 +113,7 @@ async fn m1c_fixed_endpoint_does_not_make_required_membership_fresh() {
 }
 
 #[tokio::test]
-async fn m1c_alias_preflight_registers_the_first_hardwired_class() {
+async fn alias_preflight_registers_the_first_hardwired_class() {
     let p = mount_thing_perspective(r#"{
         "target_class":"test://Ordinary",
         "constructor_actions":[{"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Ordinary"}],
@@ -155,7 +155,7 @@ pub(super) fn tool_handler() -> crate::mcp::tools::Ad4mMcpHandler {
 }
 
 #[tokio::test]
-async fn m1c_mcp_required_collection_cannot_lose_its_last_member() {
+async fn mcp_required_collection_cannot_lose_its_last_member() {
     let (lang, p, id) = m1b_collection_fixture(true).await;
     let result = tool_handler().instance_remove_from_collection(rmcp::handler::server::wrapper::Parameters(
         serde_json::from_value(json!({"perspective_id":p.0,"class_name":"MountThing","base_uri":id,"collection":"children","item_uri":"test://sole"})).unwrap()
@@ -166,7 +166,7 @@ async fn m1c_mcp_required_collection_cannot_lose_its_last_member() {
 }
 
 #[tokio::test]
-async fn m1c_harness_required_collection_cannot_lose_its_last_member() {
+async fn harness_required_collection_cannot_lose_its_last_member() {
     let (lang, p, id) = m1b_collection_fixture(true).await;
     let result = tool_handler().call_tool_by_name("instance_remove_from_collection", json!({"perspective_id":p.0,"class_name":"MountThing","base_uri":id,"collection":"children","item_uri":"test://sole"})).await.unwrap();
     let result: Value = serde_json::from_str(&result).unwrap();
@@ -210,11 +210,11 @@ async fn parent_preflight(harness: bool) {
 }
 
 #[tokio::test]
-async fn m1c_mcp_create_preflights_parent() {
+async fn mcp_create_preflights_parent() {
     parent_preflight(false).await;
 }
 #[tokio::test]
-async fn m1c_harness_create_preflights_parent() {
+async fn harness_create_preflights_parent() {
     parent_preflight(true).await;
 }
 
@@ -272,18 +272,18 @@ async fn create_partial_effects(harness: bool, throw_in_constructor: bool) {
 }
 
 #[tokio::test]
-async fn m1c_mcp_create_reports_minted_partial_effects() {
+async fn mcp_create_reports_minted_partial_effects() {
     create_partial_effects(false, false).await;
 }
 #[tokio::test]
-async fn m1c_harness_create_reports_minted_partial_effects() {
+async fn harness_create_reports_minted_partial_effects() {
     create_partial_effects(true, false).await;
 }
 #[tokio::test]
-async fn m1c_mcp_constructor_that_writes_then_throws_reports_partial_effects() {
+async fn mcp_constructor_that_writes_then_throws_reports_partial_effects() {
     create_partial_effects(false, true).await;
 }
 #[tokio::test]
-async fn m1c_harness_constructor_that_writes_then_throws_reports_partial_effects() {
+async fn harness_constructor_that_writes_then_throws_reports_partial_effects() {
     create_partial_effects(true, true).await;
 }

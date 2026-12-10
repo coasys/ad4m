@@ -79,24 +79,24 @@ async fn admission_before_resolution(abstract_update: bool, caller_batch: bool) 
 }
 
 #[tokio::test]
-async fn m1d_create_checks_grant_before_resolving() {
+async fn create_checks_grant_before_resolving() {
     admission_before_resolution(false, false).await;
 }
 #[tokio::test]
-async fn m1d_create_checks_batch_before_resolving() {
+async fn create_checks_batch_before_resolving() {
     admission_before_resolution(false, true).await;
 }
 #[tokio::test]
-async fn m1d_abstract_update_checks_grant_before_resolving() {
+async fn abstract_update_checks_grant_before_resolving() {
     admission_before_resolution(true, false).await;
 }
 #[tokio::test]
-async fn m1d_abstract_update_checks_batch_before_resolving() {
+async fn abstract_update_checks_batch_before_resolving() {
     admission_before_resolution(true, true).await;
 }
 
 #[tokio::test]
-async fn m1d_destructors_keep_distinct_params_and_deduplicate_identical_calls() {
+async fn destructors_keep_distinct_params_and_deduplicate_identical_calls() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     let action = |component: &str| json!({"action":"call","source":"this","predicate":"update","target":json!({"component":component}).to_string()});
@@ -149,7 +149,7 @@ async fn m1d_destructors_keep_distinct_params_and_deduplicate_identical_calls() 
 }
 
 #[tokio::test]
-async fn m1d_empty_constructor_address_is_not_an_instance_id() {
+async fn empty_constructor_address_is_not_an_instance_id() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["constructor_actions"][0]["target"] = json!(r#"{"emptyAddress":true}"#);
@@ -166,7 +166,7 @@ async fn m1d_empty_constructor_address_is_not_an_instance_id() {
 }
 
 #[tokio::test]
-async fn m1d_later_constructor_failure_preserves_the_first_minted_id() {
+async fn later_constructor_failure_preserves_the_first_minted_id() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["target_class"] = json!("test://Failing");
@@ -198,10 +198,10 @@ async fn m1d_later_constructor_failure_preserves_the_first_minted_id() {
 }
 
 #[tokio::test]
-async fn m1d_dynamic_create_uses_minted_id_for_response_and_parent() {
+async fn dynamic_create_uses_minted_id_for_response_and_parent() {
     let lang = load_mount_test_language().await;
     let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
-    let result = super::m1c::tool_handler().handle_dynamic_tool("mountthing_create",
+    let result = super::mutate_guarantees::tool_handler().handle_dynamic_tool("mountthing_create",
         Some(json!({"perspective_id":p.0,"expression_address":"test://proposed","parent":"test://parent","title":"created"}).as_object().unwrap().clone())
     ).await.unwrap();
     let result = serde_json::to_value(result).unwrap();

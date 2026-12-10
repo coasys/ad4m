@@ -695,11 +695,11 @@ async fn m1b_required_collection_allows_call_add_after_link_remove() {
     );
 }
 
-#[path = "call_action_m1c_tests.rs"]
-mod m1c;
+#[path = "call_action_mutate_guarantees_tests.rs"]
+mod mutate_guarantees;
 
-#[path = "call_action_m1d_tests.rs"]
-mod m1d;
+#[path = "call_action_mutate_handler_tests.rs"]
+mod mutate_handler;
 
-#[path = "call_action_m1e_tests.rs"]
-mod m1e;
+#[path = "call_action_ws_dispatch_tests.rs"]
+mod ws_dispatch;
