@@ -499,7 +499,7 @@ pub enum Action {
     SetSingleTarget,
     #[serde(rename = "collectionSetter")]
     CollectionSetter,
-    #[serde(rename = "interact", alias = "call")]
+    #[serde(rename = "interact")]
     Interact,
 }
 
