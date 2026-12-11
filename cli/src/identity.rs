@@ -37,7 +37,9 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 /// (`data_path`, `seed`). With `--reset` the data folder is emptied first
 /// (`reset_data_folder`, which refuses while an executor runs on it, on a
 /// dangerous or non-UTF-8 canonical target, or while it holds no evidence of
-/// being the executor's own):
+/// being the executor's own — and `init --reset` refuses an
+/// `AD4M_HOSTING_SESSION` naming `executor.lock`, which the login cleanup
+/// after the wipe would remove while this reset holds it):
 /// the operator record dies with it, so nothing is checked or refused before
 /// `init`, and the operator is recorded on the fresh database. Everything the
 /// wipe could destroy is validated or read first: the operator must be a
@@ -87,6 +89,19 @@ pub fn init_with_operator(
                     .with_context(|| format!("cannot read the bootstrap seed {path}"))
             })
             .transpose()?;
+        // `on_reset` removes the session file `AD4M_HOSTING_SESSION` names.
+        // Pointed at an `executor.lock` — this folder's, which the wipe keeps
+        // and this reset then holds — that removal would free the folder for
+        // a `run` while it is half-initialized: refuse before wiping.
+        let session_file = crate::unyt::session_path();
+        if crate::unyt::names_executor_lock(&session_file) {
+            bail!(
+                "Refusing to reset {}: AD4M_HOSTING_SESSION names the lock \
+                 file {} — point it at a session file.",
+                dir.display(),
+                session_file.display()
+            );
+        }
         let (guard, canonical) = rust_executor::init::reset_data_folder(&dir)?;
         // Past the wipe the canonical target it ran on is the only spelling
         // used: the original one may now resolve through an entry the wipe
@@ -1288,5 +1303,39 @@ mod tests {
         assert!(err.contains("cleanup blew up"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// `init --reset` refuses an `AD4M_HOSTING_SESSION` naming an
+    /// `executor.lock` before the wipe: the login cleanup removes the session
+    /// file it names, and the wipe keeps and locks this folder's
+    /// `executor.lock` — deleting it would free the folder for a `run` while
+    /// the reset still holds it.
+    #[test]
+    fn init_with_reset_refuses_a_session_named_executor_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("ad4m-cli-reset-lockenv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
+        std::fs::write(dir.join("executor.lock"), "").unwrap();
+        let previous = std::env::var(crate::unyt::SESSION_ENV).ok();
+        std::env::set_var(crate::unyt::SESSION_ENV, dir.join("executor.lock"));
+        let result = init_with_operator(
+            Some(dir.to_str().unwrap().to_string()),
+            None,
+            None,
+            true,
+            |_, _| Ok(()),
+            || Ok(()),
+        );
+        match previous {
+            Some(v) => std::env::set_var(crate::unyt::SESSION_ENV, v),
+            None => std::env::remove_var(crate::unyt::SESSION_ENV),
+        }
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("AD4M_HOSTING_SESSION"), "{err}");
+        assert!(dir.join("ad4m_db.sqlite").exists(), "nothing was wiped");
+        assert!(dir.join("executor.lock").exists(), "the lock is kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

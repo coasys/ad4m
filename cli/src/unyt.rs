@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_INDEX: &str = "https://hosting.ad4m.dev";
 const PASSWORD_ENV: &str = "AD4M_HOSTING_PASSWORD";
-const SESSION_ENV: &str = "AD4M_HOSTING_SESSION";
+pub(crate) const SESSION_ENV: &str = "AD4M_HOSTING_SESSION";
 
 #[derive(Debug, Subcommand)]
 pub enum UnytFunctions {
@@ -196,6 +196,19 @@ fn proof_file_name(name: &str) -> impl Fn(&std::ffi::OsStr) -> bool {
     }
 }
 
+/// Whether `path` names a data folder's `executor.lock` — never a session
+/// file. An `AD4M_HOSTING_SESSION` override that names one (the folder a
+/// `init --reset` just emptied keeps and holds exactly this lock, and any
+/// other data folder's lock has its own live holder) would have the cleanup
+/// unlink the lock its holder relies on, freeing the folder for a second
+/// executor.
+pub(crate) fn names_executor_lock(path: &Path) -> bool {
+    path.file_name()
+        == Some(std::ffi::OsStr::new(
+            rust_executor::exit::DataFolderLock::FILE_NAME,
+        ))
+}
+
 /// Removes the saved session at `session_file` and every provision cache beside
 /// it — never the folder or anything else it holds: `AD4M_HOSTING_SESSION` may
 /// point into a directory of unrelated files, and a `--data-path` may make that
@@ -203,6 +216,13 @@ fn proof_file_name(name: &str) -> impl Fn(&std::ffi::OsStr) -> bool {
 /// executor's agent is deleted: session and provisions name a key that is gone.
 /// Missing files are fine.
 pub fn remove_saved_session(session_file: &Path) -> Result<()> {
+    if names_executor_lock(session_file) {
+        bail!(
+            "refusing to remove the session file {}: it is a data folder's \
+             executor.lock, not a host session",
+            session_file.display()
+        );
+    }
     if session_file.exists() {
         std::fs::remove_file(session_file).with_context(|| {
             format!(
@@ -1431,6 +1451,25 @@ mod tests {
         remove_saved_session(&session).unwrap();
         remove_saved_session(&dir.path().join("absent").join("s.json")).unwrap();
         assert!(dir.path().exists(), "the folder itself is never removed");
+    }
+
+    /// The session file is never named `executor.lock`: an
+    /// `AD4M_HOSTING_SESSION` override that names one — inside the folder a
+    /// `init --reset` just emptied, where it is the lock the reset holds —
+    /// is refused rather than removed, by name and even when it does not
+    /// exist.
+    #[test]
+    fn remove_saved_session_never_removes_an_executor_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("executor.lock");
+        std::fs::write(&lock, "").unwrap();
+        let err = remove_saved_session(&lock).unwrap_err().to_string();
+        assert!(err.contains("executor.lock"), "{err}");
+        assert!(lock.exists(), "the lock is kept");
+        let err = remove_saved_session(&dir.path().join("sub/executor.lock"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("executor.lock"), "{err}");
     }
 
     /// The cache predicate matches the exact name `proof_path` writes —
