@@ -33,7 +33,10 @@ async fn thing_shape(lang: &str) -> String {
 
 /// A private perspective with `shape` registered through `registerShapes`.
 /// The class name is the last segment of the target class IRI, so
-/// `class_name` must be it (`mounttest://MountThing` → `MountThing`).
+/// `class_name` must be it (`mounttest://MountThing` → `MountThing`). The
+/// context returned plays a caller holding `expression:update`, so a write
+/// that runs a language interaction is admitted; a test of the refusal
+/// passes a context made bare (`AgentContext::main_agent()`).
 async fn mounted(class_name: &str, shape: String) -> (PerspectiveInstance, AgentContext) {
     let (mut p, _, ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
@@ -46,7 +49,7 @@ async fn mounted(class_name: &str, shape: String) -> (PerspectiveInstance, Agent
         "{class_name} is not the target class name"
     );
     p.register_shape_json(&shape, &ctx).await.unwrap();
-    (p, ctx)
+    (p, ctx.with_interact_grant(true))
 }
 
 /// Every interaction the language has served, in order: `{address, name, params}`.
@@ -261,7 +264,7 @@ async fn a_managed_users_interactions_run_as_that_user() {
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
     let alice_did = "did:key:z6MkAliceInteractionCommandUser";
-    let alice = AgentContext::managed(alice_did.to_string());
+    let alice = AgentContext::managed(alice_did.to_string()).with_interact_grant(true);
 
     // The constructor, a setter and the destructor each run as Alice (#1775).
     let url = p
@@ -328,33 +331,31 @@ async fn a_request_without_expression_update_may_not_make_an_interaction() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
 
-    let err = with_interact_grant(
-        false,
-        p.create_subject_raw(
+    // A context that carries no grant is refused: a request without
+    // `expression:update`, and executor-internal work alike, holds none.
+    let err = p
+        .create_subject_raw(
             class("MountThing"),
             "ignored".to_string(),
             Some(json!({"title": "a"})),
             None,
-            &ctx,
-        ),
-    )
-    .await
-    .unwrap_err();
+            &AgentContext::main_agent(),
+        )
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("expression:update"), "{err}");
     assert!(interactions(&lang).await.is_empty());
 
-    let url = with_interact_grant(
-        true,
-        p.create_subject_raw(
+    let url = p
+        .create_subject_raw(
             class("MountThing"),
             "ignored".to_string(),
             Some(json!({"title": "a"})),
             None,
             &ctx,
-        ),
-    )
-    .await
-    .unwrap();
+        )
+        .await
+        .unwrap();
     assert_eq!(url, Some(format!("{lang}://t1")));
 }
 
@@ -684,19 +685,17 @@ async fn an_abstract_interaction_adder_never_runs_the_link_resolver() {
     };
     let children = json!({"children": {"action": "adder", "value": [format!("{lang}://k1")]}});
 
-    // Denied: a request without expression:update may not make the interaction.
-    let err = with_interact_grant(
-        false,
-        p.update_subject_raw(
+    // Denied: a caller without expression:update may not make the interaction.
+    let err = p
+        .update_subject_raw(
             class("ad4m://Container"),
             base.clone(),
             children.clone(),
             None,
-            &ctx,
-        ),
-    )
-    .await
-    .unwrap_err();
+            &AgentContext::main_agent(),
+        )
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("expression:update"), "{err}");
     assert_eq!(
         resolved().await,
@@ -765,23 +764,20 @@ async fn a_refused_interaction_adder_on_create_leaves_no_subject() {
     let update = shape["properties"][1]["setter"].clone();
     shape["properties"][4]["adder"] = update;
     let child_name = shape["properties"][4]["name"].as_str().unwrap().to_string();
-    let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
+    let (mut p, _ctx) = mounted("MountThing", shape.to_string()).await;
     let before = link_count(&p).await;
     let before_interactions = interactions(&lang).await.len();
     let mut properties = Map::new();
     properties.insert("title".to_string(), json!("a"));
     properties.insert(child_name, json!([format!("{lang}://k1")]));
-    let err = with_interact_grant(
-        false,
-        crate::perspectives::instances::create(
-            &mut p,
-            &ctx,
-            crate::perspectives::instances::InstanceCreate {
-                class_name: "MountThing".into(),
-                properties: Some(properties),
-                ..Default::default()
-            },
-        ),
+    let err = crate::perspectives::instances::create(
+        &mut p,
+        &AgentContext::main_agent(),
+        crate::perspectives::instances::InstanceCreate {
+            class_name: "MountThing".into(),
+            properties: Some(properties),
+            ..Default::default()
+        },
     )
     .await
     .unwrap_err();

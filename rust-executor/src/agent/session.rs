@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use super::capabilities::{
     anonymous_capabilities, capability_matches, decode_jwt, is_admin_credential_token_on,
     require_capability, require_capability_any_pointer, Capability, ListenerReach, ALL_CAPABILITY,
-    TOKEN_EXPIRY_LEEWAY_SECONDS,
+    EXPRESSION_UPDATE_CAPABILITY, TOKEN_EXPIRY_LEEWAY_SECONDS,
 };
 use super::grants::{Grants, LiveGrant};
 use super::{did_for_context, AgentContext, AgentService};
@@ -402,7 +402,7 @@ impl Session {
     /// A user session's grant: what `user.revokeAllSessions` reads.
     pub fn user_grant(&self) -> Option<&Arc<LiveGrant>> {
         match &self.principal {
-            Principal::Agent(AgentContext::Managed { .. }) => self.grant.as_ref(),
+            Principal::Agent(agent) if agent.managed_did().is_some() => self.grant.as_ref(),
             _ => None,
         }
     }
@@ -417,14 +417,17 @@ impl Session {
     }
 
     /// The agent the session acts as: a grant's agent; the main agent for the operator,
-    /// which owns it, and for everyone else.
+    /// which owns it, and for everyone else. The context carries whether the session holds
+    /// `expression:update` (`AgentContext::may_interact`), which a write that runs a
+    /// language interaction needs.
     pub fn acts_as(&self) -> AgentContext {
-        match &self.principal {
+        let agent = match &self.principal {
             Principal::Agent(agent) => agent.clone(),
             Principal::Operator | Principal::Custody | Principal::Anonymous => {
                 AgentContext::main_agent()
             }
-        }
+        };
+        agent.with_interact_grant(self.may(&EXPRESSION_UPDATE_CAPABILITY))
     }
 
     /// The DID of the agent the session acts as: a managed agent's own DID, the main

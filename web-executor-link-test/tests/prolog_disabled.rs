@@ -19,11 +19,11 @@ async fn prolog_reads_answer_empty_matches_with_prolog_disabled() {
 
     let answers = [
         perspective
-            .prolog_query_with_context(query.clone(), &AgentContext::Main)
+            .prolog_query_with_context(query.clone(), &AgentContext::main_agent())
             .await,
         perspective.prolog_query_sdna(query.clone()).await,
         perspective
-            .prolog_query_sdna_with_context(query, &AgentContext::Main)
+            .prolog_query_sdna_with_context(query, &AgentContext::main_agent())
             .await,
     ];
 

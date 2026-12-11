@@ -28,14 +28,6 @@ use crate::languages::LanguageController;
 use crate::types::InteractionCall;
 
 tokio::task_local! {
-    /// Whether the caller of the request in flight holds `expression:update`.
-    /// Set per RPC call and MCP tool call (`with_interact_grant`). Unset in
-    /// executor code that is not a request (tests, flows): the agent check
-    /// in `run_interaction_commands` still applies there.
-    static CALLER_MAY_INTERACT: bool;
-}
-
-tokio::task_local! {
     // Only the write core's own batch permits language interactions. A
     // caller-owned batch must never make side effects before its commit.
     static OWNED_LANGUAGE_INTERACTION_BATCH: String;
@@ -150,19 +142,15 @@ impl DeferredLanguageInteractions {
     }
 }
 
-/// Runs `request` with `granted` as whether its caller holds
-/// `expression:update`, the capability `expression.interact` needs. An
-/// interaction command runs a language interaction, so it needs the same.
-pub async fn with_interact_grant<F: std::future::Future>(granted: bool, request: F) -> F::Output {
-    CALLER_MAY_INTERACT.scope(granted, request).await
-}
-
 /// `Ok` if a write by `context` may run language interactions. The interaction
 /// runs as the writer: whatever the language signs or writes during it is
 /// the writer's, a managed user's own Holochain cell included. A request
-/// also needs `expression:update`, as `expression.interact` does.
-pub(crate) fn check_interaction_caller(_context: &AgentContext) -> Result<(), AnyError> {
-    if matches!(CALLER_MAY_INTERACT.try_with(|granted| *granted), Ok(false)) {
+/// also needs `expression:update`, as `expression.interact` does. The grant
+/// travels on `context` (`Session::acts_as` stamps it from the session's
+/// capabilities), so a caller without it — and executor-internal code, whose
+/// context carries none — is refused.
+pub(crate) fn check_interaction_caller(context: &AgentContext) -> Result<(), AnyError> {
+    if !context.may_interact() {
         return Err(anyhow!(
             "a write that runs a language interaction needs the expression:update capability"
         ));

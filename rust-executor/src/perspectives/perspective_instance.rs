@@ -78,7 +78,6 @@ mod containment;
 mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
-pub use interaction_commands::with_interact_grant;
 pub(crate) use interaction_commands::{
     complete_started_interaction_commands, defer_interaction_commands,
     language_interaction_attempted, track_language_interaction_effects,
