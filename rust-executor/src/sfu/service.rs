@@ -1264,34 +1264,11 @@ impl SfuService {
         Ok(ended)
     }
 
-    /// Whether the session `participant_id` that `join` made is still in its
-    /// room. A later join from the same device replaced it (its key is
-    /// superseded, or the device has a session in the call):
-    /// [`SfuError::Replaced`]. Anything else ended it (a stop, a leave):
-    /// [`SfuError::Failed`].
-    pub(crate) async fn check_joined(
-        &self,
-        join: &SfuJoin,
-        participant_id: &str,
-    ) -> Result<(), SfuError> {
-        let rooms = self.rooms.read().await;
-        if rooms.has_session(participant_id) {
-            return Ok(());
-        }
-        let call = (
-            join.room.neighbourhood_url.as_str(),
-            join.room.room_name.as_str(),
-        );
-        // The device's later session tells it even when the replaced key has
-        // left the bounded record.
-        if rooms.is_superseded(call, &join.agent_did, &join.device_id, &join.session_key)
-            || rooms.holds_device(call, &join.agent_did, &join.device_id)
-        {
-            return Err(RoomError::Replaced.into());
-        }
-        Err(SfuError::Failed(
-            "The session ended before the join was answered".into(),
-        ))
+    /// Whether a room holds the session `participant_id`. A join whose
+    /// session ended before its reply settled (a stop, a leave, a
+    /// replacement) has none.
+    pub(crate) async fn has_session(&self, participant_id: &str) -> bool {
+        self.rooms.read().await.has_session(participant_id)
     }
 
     /// List all active rooms.
@@ -1558,22 +1535,27 @@ impl SfuService {
                     e
                 )));
             }
+            // Told under the lock that took each session out of its room,
+            // so whoever finds a session gone has had the notice: the sink
+            // takes no lock of the service and does not wait.
+            for (_, old, _, _) in &replaced {
+                (self.events)(SfuEvent::SessionReplaced(super::SfuSessionReplaced {
+                    target_did: agent_did.to_string(),
+                    neighbourhood_url: neighbourhood_url.to_string(),
+                    room_name: room_name.to_string(),
+                    participant_id: old.to_string(),
+                }));
+            }
             let key = rooms.get_room(&room_id).map(|room| room.key.clone());
             (room_id, replaced, key, instance)
         };
 
-        // Tell each replaced session, then settle the room it left.
+        // Settle the room each replaced session left.
         for (left, old, count, left_instance) in &replaced {
             info!(
                 "SFU: {} joined {} again from the same device; replaced {} with {}",
                 agent_did, room_id, old, pid
             );
-            (self.events)(SfuEvent::SessionReplaced(super::SfuSessionReplaced {
-                target_did: agent_did.to_string(),
-                neighbourhood_url: neighbourhood_url.to_string(),
-                room_name: room_name.to_string(),
-                participant_id: old.to_string(),
-            }));
             if *left == room_id {
                 self.forget_quality_preference(&room_id, old).await;
             } else {
@@ -3971,46 +3953,6 @@ mod tests {
             .await;
         assert!(refused.is_err(), "{:?}", refused.map(|r| r.session));
         assert_eq!(svc.rooms.read().await.list_rooms().len(), open);
-    }
-
-    /// A join whose session ended before its reply settled says why: a later
-    /// join from the same device is 409 Replaced, however many came, and a
-    /// leave is a failure.
-    #[tokio::test]
-    async fn a_join_checked_after_its_session_ended_says_why() {
-        let svc = test_service().await;
-        let url = "neighbourhood://check-joined";
-        let first = join_request(url, "did:a", "laptop", "k1");
-        let joined = svc.call_join(first.clone(), held()).await.unwrap();
-        let pid = joined.session.participant_id.clone();
-        assert!(svc.check_joined(&first, &pid).await.is_ok());
-
-        let second = join_request(url, "did:a", "laptop", "k2");
-        let again = svc.call_join(second.clone(), held()).await.unwrap();
-        let replaced = svc.check_joined(&first, &pid).await;
-        assert!(
-            matches!(replaced, Err(SfuError::Replaced(_))),
-            "{replaced:?}"
-        );
-
-        // More later joins than the room keeps replaced keys for.
-        let b0 = join_request(url, "did:b", "phone", "b");
-        let b0_pid = svc.call_join(b0.clone(), held()).await.unwrap();
-        let b0_pid = b0_pid.session.participant_id;
-        for n in 0..=crate::sfu::room::MAX_SUPERSEDED_KEYS {
-            let later = join_request(url, "did:b", "phone", &format!("b{n}"));
-            svc.call_join(later, held()).await.unwrap();
-        }
-        let replaced = svc.check_joined(&b0, &b0_pid).await;
-        assert!(
-            matches!(replaced, Err(SfuError::Replaced(_))),
-            "{replaced:?}"
-        );
-
-        let other = again.session.participant_id.clone();
-        svc.call_leave(url, "r", "did:a", &other).await.unwrap();
-        let left = svc.check_joined(&second, &other).await;
-        assert!(matches!(left, Err(SfuError::Failed(_))), "{left:?}");
     }
 
     /// A join that is refused does not leave its key on a room that was

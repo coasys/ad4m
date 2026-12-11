@@ -57,11 +57,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
+#[cfg(test)]
+use tokio::sync::oneshot;
 
 use super::contract::{
     SfuError, SfuEvent, SfuEventSink, SfuJoinGate, SfuReply, SfuRequest, SfuResult, SfuRoomRef,
     SfuSessionRef,
 };
+use super::room::RoomError;
 use super::service::{SfuService, SfuServiceConfig};
 use super::statement::{now_ms, SfuAction, SfuStatement};
 use super::types::SfuResumeResult;
@@ -155,6 +158,15 @@ impl Drop for UndoMove<'_> {
     }
 }
 
+/// The joins in flight of one room and agent on a connection.
+#[derive(Default)]
+struct Pending {
+    count: usize,
+    /// The sessions of the agent in the room that a later join of the same
+    /// device replaced since the first of these joins began.
+    replaced: HashSet<String>,
+}
+
 /// One connection's routes.
 struct Conn {
     /// Where its events go; `None` while the connection is lost.
@@ -164,7 +176,7 @@ struct Conn {
     /// Participant id → the session.
     sessions: HashMap<String, Owned>,
     /// The joins in flight, by room and agent.
-    pending: HashMap<(SfuRoomRef, String), usize>,
+    pending: HashMap<(SfuRoomRef, String), Pending>,
     /// Counts the losses, so a resume window that a later loss restarted
     /// does not end the connection.
     losses: u64,
@@ -293,6 +305,20 @@ impl Routes {
     fn route(&self, event: SfuEvent) {
         let mut guard = self.lock();
         let state = &mut *guard;
+        if let SfuEvent::SessionReplaced(e) = &event {
+            let claim = (
+                SfuRoomRef {
+                    neighbourhood_url: e.neighbourhood_url.clone(),
+                    room_name: e.room_name.clone(),
+                },
+                e.target_did.clone(),
+            );
+            for conn in state.conns.values_mut() {
+                if let Some(pending) = conn.pending.get_mut(&claim) {
+                    pending.replaced.insert(e.participant_id.clone());
+                }
+            }
+        }
         if let Some(pid) = event_session(&event) {
             if let Some(moving) = state.moving.as_mut().filter(|moving| moving.pid == pid) {
                 moving.events.push((event, false));
@@ -381,6 +407,11 @@ pub struct SfuHub {
     /// has answered it, and by [`SfuHub::expire`] while it takes the route
     /// of a session it ends.
     transitions: tokio::sync::Mutex<()>,
+    /// Taken by the next join: it tells the first sender that its route is
+    /// installed, then waits for the receiver before it asks whether its
+    /// session still exists.
+    #[cfg(test)]
+    before_join_check: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl SfuHub {
@@ -424,6 +455,8 @@ impl SfuHub {
             routes,
             window,
             transitions: Default::default(),
+            #[cfg(test)]
+            before_join_check: StdMutex::new(None),
         }))
     }
 
@@ -602,7 +635,6 @@ impl SfuHub {
                     &join.proof,
                 )?;
                 let claim = (join.room.clone(), join.agent_did.clone());
-                let joining = join.clone();
                 self.pend(conn, &claim, true);
                 let result = self.service.handle(request, authorised).await;
                 if let Ok(SfuReply::Session(joined)) = &result {
@@ -610,14 +642,34 @@ impl SfuHub {
                     if !pid.is_empty() {
                         let instance = joined.session.room_instance.clone();
                         self.own(conn, pid, &claim.0, instance.clone(), &claim.1);
+                        #[cfg(test)]
+                        self.pause_before_join_check().await;
                         // Asked after the route is there: whatever ends the
                         // session later than this takes the route itself.
-                        if let Err(ended) = self.service.check_joined(&joining, pid).await {
-                            if let Some(c) = self.routes.lock().conns.get_mut(&conn) {
+                        if !self.service.has_session(pid).await {
+                            // The service tells a replaced session before it
+                            // lets the rooms go, so a replacement of this
+                            // session is in the record by now.
+                            let replaced = {
+                                let mut state = self.routes.lock();
+                                let Some(c) = state.conns.get_mut(&conn) else {
+                                    return Err(SfuError::Failed(
+                                        "The connection has ended".into(),
+                                    ));
+                                };
                                 c.sessions.remove(pid);
-                            }
+                                c.pending
+                                    .get(&claim)
+                                    .is_some_and(|pending| pending.replaced.contains(pid))
+                            };
                             self.pend(conn, &claim, false);
-                            return Err(ended);
+                            return Err(if replaced {
+                                RoomError::Replaced.into()
+                            } else {
+                                SfuError::Failed(
+                                    "The session ended before the join was answered".into(),
+                                )
+                            });
                         }
                     }
                 }
@@ -699,6 +751,17 @@ impl SfuHub {
         }
     }
 
+    /// Tell the test that the join's route is installed, and wait for it to
+    /// go on.
+    #[cfg(test)]
+    async fn pause_before_join_check(&self) {
+        let hook = self.before_join_check.lock().expect("hook poisoned").take();
+        if let Some((installed, go)) = hook {
+            installed.send(()).ok();
+            go.await.ok();
+        }
+    }
+
     /// Add (`add`) or remove one join in flight of `claim` on `conn`.
     fn pend(&self, conn: ConnId, claim: &(SfuRoomRef, String), add: bool) {
         let mut state = self.routes.lock();
@@ -706,10 +769,10 @@ impl SfuHub {
             return;
         };
         if add {
-            *c.pending.entry(claim.clone()).or_default() += 1;
-        } else if let Some(count) = c.pending.get_mut(claim) {
-            *count -= 1;
-            if *count == 0 {
+            c.pending.entry(claim.clone()).or_default().count += 1;
+        } else if let Some(pending) = c.pending.get_mut(claim) {
+            pending.count -= 1;
+            if pending.count == 0 {
                 c.pending.remove(claim);
             }
         }
