@@ -78,6 +78,8 @@ async-trait = "0.1"
 schemars = "1.0"
 clap = { version = "4.0.8", features = ["derive"] }
 fs_extra = "1.3.0"
+# File identity for the data-folder lock (dev+ino on unix, volume+index on Windows).
+same-file = "1"
 os_info = "3.7.0"
 semver = "1.0.17"
 did-key = "0.2.1"

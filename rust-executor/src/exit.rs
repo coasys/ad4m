@@ -14,7 +14,6 @@
 //! whose cleanup a second signal or the 4 s deadline cuts short ends with 1: the stop was asked
 //! for, but nothing was cleaned up.
 
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -139,7 +138,7 @@ pub fn stop_when_closed(
 /// The exclusive lock on a data folder: one executor per folder. Held until the process
 /// ends; the operating system frees it then, also after a crash.
 pub struct DataFolderLock {
-    _file: File,
+    file: same_file::Handle,
 }
 
 impl DataFolderLock {
@@ -158,7 +157,9 @@ impl DataFolderLock {
             .write(true)
             .open(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(DataFolderLock { _file: file }),
+            Ok(()) => Ok(DataFolderLock {
+                file: same_file::Handle::from_file(file)?,
+            }),
             Err(std::fs::TryLockError::WouldBlock) => Err(StartRefused::new(
                 ExitReason::DataFolderBusy,
                 format!(
@@ -174,41 +175,17 @@ impl DataFolderLock {
     }
 
     /// Whether `path` names the file this guard holds — whatever its spelling.
-    /// Compared by file identity (device and inode; volume and file index on
-    /// Windows), so another hard link to the lock, a symlink standing at
-    /// `path`, or a spelling a case-insensitive volume folds onto the lock's
-    /// real name all match. A path that cannot be examined does not match.
+    /// Compared by file identity (`same_file::Handle`: device and inode on
+    /// unix, volume serial number and file index on Windows), so another hard
+    /// link to the lock, a symlink standing at `path`, or a spelling a
+    /// case-insensitive volume folds onto the lock's real name all match.
+    /// A path that cannot be examined does not match.
     pub fn holds_file(&self, path: &Path) -> bool {
-        let Ok(held) = self._file.metadata() else {
+        let Ok(candidate) = same_file::Handle::from_path(path) else {
             return false;
         };
-        let Ok(candidate) = path.metadata() else {
-            return false;
-        };
-        same_file(&held, &candidate)
+        candidate == self.file
     }
-}
-
-/// Whether two metadata values describe one file: the same inode on the same
-/// device (volume and file index on Windows). Other platforms expose no file
-/// identity, so they answer false.
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
-    };
-    #[cfg(windows)]
-    let same = {
-        use std::os::windows::fs::MetadataExt;
-        a.volume_serial_number() == b.volume_serial_number() && a.file_index() == b.file_index()
-    };
-    #[cfg(not(any(unix, windows)))]
-    let same = {
-        let _ = (a, b);
-        false
-    };
-    same
 }
 
 /// The lock `run` took, kept for the life of the process.
