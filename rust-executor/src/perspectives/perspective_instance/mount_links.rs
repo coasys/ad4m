@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
 
 use super::PerspectiveInstance;
 use crate::perspectives::sparql_store::SparqlStore;

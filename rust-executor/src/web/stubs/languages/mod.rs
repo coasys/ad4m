@@ -1,6 +1,6 @@
 //! `crate::languages` on wasm32: no language runtime (Deno) in the web executor.
 //!
-//! Real: `capability`, `error`, `literal`, `report` (pure Rust, the native files by path).
+//! Real: `capability`, `error`, `literal`, `mount_types`, `report` (pure Rust, the native files by path).
 //! Stubbed: `LanguageController` (every call is a [`LanguageError`] naming the web
 //! executor — except `literal`, a URL codec the stub shares with native:
 //! `expression_create` signs and encodes, `get_expression` decodes and re-verifies
@@ -15,6 +15,8 @@ pub mod error;
 pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
+#[path = "../../../languages/mount_types.rs"]
+pub mod mount_types;
 #[path = "../../../languages/report.rs"]
 pub mod report;
 
@@ -30,6 +32,7 @@ pub mod language_runtime_handle {
 }
 
 use crate::agent::AgentContext;
+use crate::types::InteractionCall;
 use anyhow::Error as AnyError;
 use error::LanguageError;
 use language::Language;
@@ -147,6 +150,17 @@ impl LanguageController {
             proof.insert("valid".to_string(), JsonValue::Bool(valid));
             proof.insert("invalid".to_string(), JsonValue::Bool(!valid));
         }
+    }
+
+    /// A language interaction (an `interact` command's call): no language runtime
+    /// runs here.
+    pub async fn expression_interact(
+        &self,
+        url: &str,
+        _call: &InteractionCall,
+        _agent: &AgentContext,
+    ) -> Result<Option<String>, LanguageError> {
+        Err(unavailable(url))
     }
 
     /// `literal` signs and encodes without a language runtime — the same shared

@@ -25,32 +25,55 @@
 //! anyone else's link there, and a peer cannot write into the mirror
 //! (remote diffs never touch `Local` links).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
 use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::mount_classes::parse_mount_shapes;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
+
 use super::mount_entry::{
-    languages_in_force, mounts_in_force, EntryLink, PurposeInForce, SharedMount,
-    MOUNT_ENTRY_PREDICATE, MOUNT_ENTRY_SOURCE,
+    languages_in_force, mounts_in_force, EntryLink, PurposeInForce, MOUNT_ENTRY_PREDICATE,
+    MOUNT_ENTRY_SOURCE,
 };
 use super::mount_gates::{pause, MountPoint};
-use super::mount_lifecycle::{next_mount_seq, MountPhase, MountSlot};
+use super::mount_lifecycle::{MountPhase, MountSlot};
 use super::mount_links::MountWritten;
 use super::PerspectiveInstance;
 use crate::agent::AgentContext;
 use crate::languages::mount_types::{
-    MountDelta, MountEntry, MountInfo, MountShapes, MountState, MountSyncReport, SkippedRecord,
+    MountDelta, MountEntry, MountInfo, MountState, MountSyncReport, SkippedRecord,
 };
-use crate::languages::LanguageController;
 use crate::perspectives::model_query::utils::literal_target;
-use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use crate::perspectives::sparql_store::SparqlStore;
+use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkQuery};
+
+// The mount engine's drive side — language reads, mirror activation, the
+// resync loop — is native-only (the web executor has no language runtime).
+// The pure read and apply machinery above stays compiled for wasm32: the
+// mount RPC methods answer for real there.
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeSet;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::mount_classes::parse_mount_shapes;
+#[cfg(not(target_arch = "wasm32"))]
+use super::mount_entry::SharedMount;
+#[cfg(not(target_arch = "wasm32"))]
+use super::mount_lifecycle::next_mount_seq;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::languages::mount_types::MountShapes;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::languages::LanguageController;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::perspectives::sparql_store::EvalStop;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::perspectives::{register_mount, unregister_mount};
-use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkMutations, LinkQuery};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::types::LinkMutations;
 
 #[cfg(test)]
 #[path = "mount_batch_tests.rs"]
@@ -59,9 +82,11 @@ mod batch_tests;
 /// The interval between resync passes over a perspective's mounts
 /// (design §1.5: 15 s), in milliseconds. An `AtomicU64` so a test can
 /// shorten it through `set_mount_resync_interval_for_test`.
+#[cfg(not(target_arch = "wasm32"))]
 static MOUNT_RESYNC_INTERVAL_MS: AtomicU64 = AtomicU64::new(15_000);
 
 /// How long `mount_resync_loop` sleeps between passes.
+#[cfg(not(target_arch = "wasm32"))]
 fn mount_resync_interval() -> Duration {
     Duration::from_millis(MOUNT_RESYNC_INTERVAL_MS.load(Ordering::Relaxed))
 }
@@ -132,12 +157,14 @@ impl StagedRecord {
 /// Moves a mount left `Mounting` back to `Inactive`, and removes what it
 /// wrote, when the `mount` future is dropped before it finishes (a caller
 /// gave up on it). `mount` disarms it once `mount_as` returns.
+#[cfg(not(target_arch = "wasm32"))]
 struct AbandonedMount {
     perspective: Option<PerspectiveInstance>,
     lang_address: String,
     generation: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for AbandonedMount {
     fn drop(&mut self) {
         let Some(mut perspective) = self.perspective.take() else {
@@ -156,6 +183,7 @@ impl Drop for AbandonedMount {
 impl PerspectiveInstance {
     /// `perspective.mount` for `caller`: refused unless `caller` is the perspective's single
     /// owner (`mount_owner`), the agent the mount reads its language as.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn mount_by(
         &mut self,
         lang_address: &str,
@@ -168,6 +196,7 @@ impl PerspectiveInstance {
     /// Hook H1 (`authorise_mount_change`) decides whether `caller` may
     /// write the entry; the caller must
     /// also be the perspective's single owner (`mount_owner`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn mount_purpose_by(
         &mut self,
         lang_address: &str,
@@ -192,6 +221,7 @@ impl PerspectiveInstance {
 
     /// Mount a language as this perspective's single owner, in the purpose that
     /// already holds it or else its default purpose ([`Self::mount_purpose`]).
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn mount(&mut self, lang_address: &str) -> Result<(), AnyError> {
         let purpose = match self.purpose_of(lang_address).await? {
             Some(purpose) => purpose,
@@ -207,6 +237,7 @@ impl PerspectiveInstance {
     /// runs the mount is `Mounting`: no sync or delta applies, and an
     /// `unmount` meanwhile wins. A dropped `mount` future is cleaned up like
     /// a failed mount (`AbandonedMount`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn mount_purpose(
         &mut self,
         lang_address: &str,
@@ -265,6 +296,7 @@ impl PerspectiveInstance {
     /// A `mount` at `generation` was dropped before it finished: if it is
     /// still `Mounting`, make it `Inactive` and remove what it wrote under
     /// `<lang>://`, as a failed mount does.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn abandon_mount(&mut self, lang_address: &str, generation: u64) {
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
         if slot.generation != generation || slot.phase != MountPhase::Mounting {
@@ -284,6 +316,7 @@ impl PerspectiveInstance {
     /// version than the entry in force, write its shapes and a new entry in
     /// the same purpose (one diff). This is how a member adopts a new
     /// version; a sync never writes shapes.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn adopt_shapes(&mut self, lang_address: &str, purpose: &str) -> Result<(), AnyError> {
         let owner = self.mount_owner().await?;
         let shapes = {
@@ -313,6 +346,7 @@ impl PerspectiveInstance {
     }
 
     /// `mount`'s work for the mount `generation` names (design §2.5).
+    #[cfg(not(target_arch = "wasm32"))]
     async fn mount_as(
         &mut self,
         lang_address: &str,
@@ -374,6 +408,7 @@ impl PerspectiveInstance {
     /// finding 5), and make it `Active`. On failure what it wrote is removed
     /// again. Returns whether a sync should follow (the delta queue
     /// overflowed).
+    #[cfg(not(target_arch = "wasm32"))]
     async fn write_first_snapshot(
         &mut self,
         lang_address: &str,
@@ -420,6 +455,7 @@ impl PerspectiveInstance {
 
     /// Remove every link the mount wrote under `<lang>://`, read through the
     /// ledger mark.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn remove_written_under(&mut self, lang_address: &str) -> Result<(), AnyError> {
         let doomed: Vec<LinkExpression> = self
             .owned_links(lang_address)
@@ -440,12 +476,14 @@ impl PerspectiveInstance {
     /// Unmount `lang` as this perspective's owner: see
     /// [`Self::unmount_purpose_by`]. With no entry in force, retries local
     /// mirror cleanup under the same owner check.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn unmount(&mut self, lang_address: &str) -> Result<(), AnyError> {
         let owner = self.mount_owner().await?;
         self.unmount_by(lang_address, &owner).await
     }
 
     /// `perspective.unmount` of a language for `caller`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn unmount_by(
         &mut self,
         lang_address: &str,
@@ -468,6 +506,7 @@ impl PerspectiveInstance {
     /// reconcile reads the entry. The cleanup is retried each tick until no
     /// mirror link of the language is left, and the language is never
     /// activated again while no entry names it (finding 3).
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn unmount_purpose_by(
         &mut self,
         purpose: &str,
@@ -533,6 +572,7 @@ impl PerspectiveInstance {
     /// here: only the member who mounts writes shapes, so a language that
     /// now reports another shapes version than the entry in force is logged
     /// and keeps the neighbourhood's shapes.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn sync_mount(&mut self, lang_address: &str) -> Result<MountSyncReport, AnyError> {
         let Some(generation) = self.active_mount_generation(lang_address).await else {
             return Err(anyhow!(
@@ -567,6 +607,7 @@ impl PerspectiveInstance {
     /// Log once per sync when `lang`'s language reports a shapes version
     /// the entry in force does not name (design §2.4: `shapesBehind`; a
     /// member adopts the new version with a new entry).
+    #[cfg(not(target_arch = "wasm32"))]
     async fn note_shapes_behind(&self, lang_address: &str, version: &str) {
         self.mount_lifecycles
             .lock(lang_address)
@@ -655,6 +696,7 @@ impl PerspectiveInstance {
     /// (review finding 1). A snapshot older than the last one applied writes
     /// nothing, and a record a delta newer than this snapshot wrote keeps the
     /// delta's state: the snapshot may have been read before the change.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn write_snapshot(
         &mut self,
         lang_address: &str,
@@ -942,6 +984,7 @@ impl PerspectiveInstance {
     /// purpose in force names, is deactivated and its mirror removed. Never
     /// fails; what does not work is logged, noted on the slot and retried on
     /// the next run.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn reconcile_mounts(&mut self) {
         let in_force = match self.purposes_in_force().await {
             Ok(in_force) => in_force,
@@ -993,6 +1036,7 @@ impl PerspectiveInstance {
 
     /// Activate `lang` for `entry` if its slot is inactive and no note holds
     /// it back. A failure moves the slot back to inactive with a note.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn activate(&mut self, lang_address: &str, entry: &EntryLink) {
         let generation = {
             let _membership = self.mount_membership_lock().await;
@@ -1037,6 +1081,7 @@ impl PerspectiveInstance {
     /// user's answer to the install prompt, `PendingApproval`), read it as
     /// this perspective's owner, check that the shapes the entry lists have
     /// arrived, and mirror the snapshot.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn activate_as(
         &mut self,
         lang_address: &str,
@@ -1138,6 +1183,7 @@ impl PerspectiveInstance {
     /// Deactivate `lang` here: a new generation (whatever is in flight
     /// writes nothing), no more pushed deltas, and every mirror link it wrote
     /// removed. An unmount wins over a mount in progress.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn deactivate(&mut self, lang_address: &str) -> Result<(), AnyError> {
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
         self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
@@ -1147,6 +1193,7 @@ impl PerspectiveInstance {
 
     /// Re-check intent under the apply lock before cleanup. Only unpublished local
     /// preparation has no entry revision and is left for its own lifecycle to finish.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn deactivate_if_obsolete(&mut self, lang_address: &str) -> Result<(), AnyError> {
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
         if (slot.phase == MountPhase::Mounting && slot.entry_revision.is_none())
@@ -1160,6 +1207,7 @@ impl PerspectiveInstance {
     }
 
     /// Revision check against the single decision point, never a second log rule.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn mount_entry_is_current(&self, entry: &EntryLink) -> Result<bool, AnyError> {
         Ok(self
             .purposes_in_force()
@@ -1185,9 +1233,15 @@ impl PerspectiveInstance {
     /// Startup: make this node follow the entries in force
     /// (`reconcile_mounts`). A language that is still loading is retried on
     /// the next tick. Never fails.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn restore_mounts(&mut self) {
         self.reconcile_mounts().await;
     }
+
+    /// The web executor's `restore_mounts`: no mount engine runs there, so
+    /// there is nothing to restore.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn restore_mounts(&mut self) {}
 
     /// Every `mount_resync_interval()` (design §1.5: pushed deltas are best
     /// effort, the timer catches what a signal missed), or sooner when a
@@ -1196,6 +1250,7 @@ impl PerspectiveInstance {
     /// Joined into `start_background_tasks`; exits on `is_teardown` like the
     /// other perspective loops. A failed sync logs one warning and the loop
     /// continues.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn mount_resync_loop(&self) {
         let uuid = self.uuid.clone();
         log::debug!("Starting mount resync loop for perspective {}", uuid);
@@ -1248,6 +1303,12 @@ impl PerspectiveInstance {
         log::debug!("Mount resync loop ended for perspective {}", uuid);
     }
 
+    /// The web executor's `mount_resync_loop`: no language runtime runs
+    /// there, so there is nothing to reconcile or resync. Returns at once;
+    /// `start_background_tasks` joins it.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) async fn mount_resync_loop(&self) {}
+
     /// Write `shapes` and the entry that mounts `lang_address` in `purpose`
     /// in one diff (design §2.4, #1981): each class is named after the last
     /// segment of its target class, the links are Shared and signed by
@@ -1257,6 +1318,7 @@ impl PerspectiveInstance {
     /// held by `purpose`. The check and the write hold the perspective's
     /// install lock and its `sdna_change_mutex`, so no other mount or
     /// `register_shapes` lands in between.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn install_mount_shapes(
         &mut self,
         lang_address: &str,
@@ -1307,6 +1369,7 @@ impl PerspectiveInstance {
 
     /// Every record link the mount wrote under `<lang>://`, read through the
     /// ledger mark (review finding 1: no scan of the perspective's links).
+    #[cfg(not(target_arch = "wasm32"))]
     async fn owned_links(
         &self,
         lang_address: &str,
@@ -1630,6 +1693,7 @@ impl PerspectiveInstance {
 
 /// Read `mountShapes()` and `mountSnapshot()` of `lang` as `owner`, bounded
 /// and single-flight per language (`mount_init::read_mount`).
+#[cfg(not(target_arch = "wasm32"))]
 async fn read_language(
     lang_address: &str,
     owner: &AgentContext,
@@ -1650,6 +1714,7 @@ async fn read_language(
 /// The purpose a mount takes when the caller names none: the language's
 /// name, or its address when it has no readable name. The name is read
 /// from the language language, so the read is bounded (2 s).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn default_purpose(lang_address: &str) -> String {
     let addresses = [lang_address.to_string()];
     let metas = tokio::time::timeout(
@@ -1675,6 +1740,7 @@ pub(crate) fn owner_context_of(owner: Option<String>) -> AgentContext {
 }
 
 /// Whether `author` may install a language here with no prompt.
+#[cfg(not(target_arch = "wasm32"))]
 fn author_is_trusted(author: &str) -> bool {
     if crate::agent::did() == author {
         return true;
@@ -1695,6 +1761,7 @@ fn author_is_trusted(author: &str) -> bool {
 
 /// The author named by `language_by_ref`'s refusal of an untrusted,
 /// untemplated language, if `message` is that refusal.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn untrusted_author(message: &str) -> Option<String> {
     let rest = message.split("not created by trusted agent: ").nth(1)?;
     let author = rest.split(" and is not templated").next()?.trim();

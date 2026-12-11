@@ -16,8 +16,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use serde_json::{Map, Value};
 
 use super::{Action, Command, PerspectiveInstance};
