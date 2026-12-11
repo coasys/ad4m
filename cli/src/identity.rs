@@ -41,8 +41,10 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 /// `init`, and the operator is recorded on the fresh database. Everything the
 /// wipe could destroy is validated or read first: the operator must be a
 /// recordable identity and the seed must read — both fail with the old state
-/// untouched — and a seed inside the data folder is put back after the wipe for
-/// `init` to pick up. Once the wipe completes, `on_reset` runs (the `ad4m` CLI's
+/// untouched — and a supplied seed is staged at the wiped folder's
+/// `mainnet_seed.seed`, so `init` consumes the captured bytes even when the
+/// seed's own path did not survive (an in-folder alias to a file outside).
+/// Once the wipe completes, `on_reset` runs (the `ad4m` CLI's
 /// login state is dropped) whether or not the `init` after it succeeds. The
 /// folder's lock stays held through all of it — `reset_data_folder`'s guard —
 /// so no `run` can come up on a half-initialized folder.
@@ -62,6 +64,7 @@ pub fn init_with_operator(
 ) -> Result<()> {
     let db = database_path(data_path.as_deref());
     let dir = db.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let mut seed = seed;
     // Held from the wipe through `init` and the operator record.
     let _guard: Option<rust_executor::exit::DataFolderLock> = if reset {
         // A `--operator` that is no identity or a seed that cannot be read fails
@@ -78,33 +81,25 @@ pub fn init_with_operator(
                     .with_context(|| format!("cannot read the bootstrap seed {path}"))
             })
             .transpose()?;
-        // A seed inside the data folder dies with the wipe: it is put back so
-        // `init` still reads it from its original path.
-        let seed_inside = seed.as_deref().is_some_and(|path| {
-            match (dir.canonicalize(), Path::new(path).canonicalize()) {
-                (Ok(dir), Ok(path)) => path.starts_with(dir),
-                _ => false,
-            }
-        });
         let guard = rust_executor::init::reset_data_folder(&dir)?;
-        if seed_inside {
-            let path = Path::new(seed.as_deref().unwrap());
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, seed_data.unwrap())?;
-        }
         // The agent is deleted: the CLI's cached token and saved Unyt session go
         // too — whether or not the `init` after this succeeds.
         on_reset()?;
+        if let Some(seed_data) = seed_data {
+            // `init` consumes the captured bytes, staged at its own target: a
+            // seed given inside the wiped folder — a symlink to a file outside
+            // included — has no surviving path for `init` to re-read.
+            let staged = dir.join("mainnet_seed.seed");
+            std::fs::write(&staged, seed_data)?;
+            seed = Some(staged.to_string_lossy().into_owned());
+        }
         Some(guard)
     } else {
         None
     };
-    // Initialized: `init` wrote the seed.
-    let existing = db
-        .parent()
-        .is_some_and(|dir| dir.join("mainnet_seed.seed").exists());
+    // Initialized: `init` wrote the seed. Under `--reset` the folder is fresh —
+    // a `mainnet_seed.seed` there is the init input staged above.
+    let existing = _guard.is_none() && dir.join("mainnet_seed.seed").exists();
     // A database without the seed may hold an operator record already: check it before `init`
     // writes the seed, so a refused operator changes nothing there either.
     let check_first = existing || db.exists();
@@ -997,9 +992,10 @@ mod tests {
     }
 
     /// A `--network-bootstrap-seed` inside the data folder is read before the
-    /// wipe and written back after it, so `init` still finds it at its path.
+    /// wipe and staged at `mainnet_seed.seed` after it, so `init` consumes the
+    /// captured bytes: the wiped-away path is not re-read.
     #[test]
-    fn init_with_reset_restores_a_seed_inside_the_folder() {
+    fn init_with_reset_consumes_a_seed_inside_the_folder() {
         let dir = std::env::temp_dir().join(format!("ad4m-cli-reset-seed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1007,10 +1003,8 @@ mod tests {
         std::fs::write(dir.join("my-seed.json"), "{the seed}").unwrap();
         let seed_path = dir.join("my-seed.json").to_str().unwrap().to_string();
         let path = Some(dir.to_str().unwrap().to_string());
-        let expect_seed = seed_path.clone();
         let holder = dir.clone();
         let init = move |_: Option<String>, seed: Option<String>| {
-            assert_eq!(seed.as_deref(), Some(expect_seed.as_str()));
             assert_eq!(
                 std::fs::read_to_string(seed.unwrap()).unwrap(),
                 "{the seed}"
@@ -1020,10 +1014,68 @@ mod tests {
         };
         init_with_operator(path, Some(seed_path), None, true, init, || Ok(())).unwrap();
         assert_eq!(
-            std::fs::read_to_string(dir.join("my-seed.json")).unwrap(),
+            std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
             "{the seed}"
         );
+        assert!(
+            !dir.join("my-seed.json").exists(),
+            "the wiped seed file is not put back"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `--network-bootstrap-seed` inside the data folder that is a symlink to
+    /// a file outside it: the bytes are captured before the wipe removes the
+    /// alias, so `init` still gets them — and the outside target survives.
+    #[cfg(unix)]
+    #[test]
+    fn init_with_reset_consumes_a_seed_aliased_to_a_file_outside() {
+        let dir = std::env::temp_dir().join(format!("ad4m-cli-reset-alias-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("ad4m-cli-reset-alias-out-{}", std::process::id()));
+        for d in [&dir, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
+        std::fs::write(outside.join("seed.json"), "{outside seed}").unwrap();
+        std::os::unix::fs::symlink(outside.join("seed.json"), dir.join("alias.seed")).unwrap();
+        let alias = dir.join("alias.seed").to_str().unwrap().to_string();
+        let holder = dir.clone();
+        let init = move |_: Option<String>, seed: Option<String>| {
+            // `init` is fed the captured bytes, staged at its target: the alias
+            // path did not survive the wipe.
+            assert_eq!(
+                std::fs::read_to_string(seed.unwrap()).unwrap(),
+                "{outside seed}"
+            );
+            std::fs::write(holder.join("mainnet_seed.seed"), "{outside seed}")?;
+            Ok(())
+        };
+        init_with_operator(
+            Some(dir.to_str().unwrap().to_string()),
+            Some(alias),
+            None,
+            true,
+            init,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
+            "{outside seed}"
+        );
+        assert!(
+            !dir.join("alias.seed").exists(),
+            "the alias died with the wipe"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("seed.json")).unwrap(),
+            "{outside seed}",
+            "the outside target survives"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     /// Inputs the wipe would destroy or that cannot be used are refused before
@@ -1120,6 +1172,31 @@ mod tests {
         assert_eq!(cleaned.get(), 1);
         assert!(err.contains("init blew up"), "{err}");
 
+        // With a seed: the wipe completed, the bytes were staged, `init` failed
+        // — the cleanup has still run.
+        let dir2 =
+            std::env::temp_dir().join(format!("ad4m-cli-reset-clean2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join("ad4m_db.sqlite"), "db").unwrap();
+        std::fs::write(dir2.join("seed.json"), "{a seed}").unwrap();
+        let cleaned = std::cell::Cell::new(0);
+        let err = init_with_operator(
+            Some(dir2.to_str().unwrap().to_string()),
+            Some(dir2.join("seed.json").to_str().unwrap().to_string()),
+            None,
+            true,
+            |_, _| Err(anyhow!("init blew up")),
+            || {
+                cleaned.set(cleaned.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(cleaned.get(), 1);
+        assert!(err.contains("init blew up"), "{err}");
+
         // A failing cleanup stops init — the folder is already wiped.
         let ran = std::cell::Cell::new(0);
         std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
@@ -1139,5 +1216,6 @@ mod tests {
         assert_eq!(ran.get(), 0);
         assert!(err.contains("cleanup blew up"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }
