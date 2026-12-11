@@ -18,7 +18,7 @@ async fn blank_create_ids_do_not_replace_relation_clears() {
     let p = mount_thing_perspective(&graph_shape().to_string()).await;
     for blank in ["", "   "] {
         let parent = format!("test://parent{}", blank.len());
-        call(
+        rpc(
             "perspective.mutate",
             json!({"uuid":p.0,"ops":[
                 {"op":"create","class":"Card","id":parent,"values":{"featured":"test://old"}}
@@ -26,7 +26,7 @@ async fn blank_create_ids_do_not_replace_relation_clears() {
         )
         .await
         .unwrap();
-        let result = call(
+        let result = rpc(
             "perspective.mutate",
             json!({"uuid":p.0,"ops":[
                 {"op":"create","class":"Card","id":blank},
@@ -52,7 +52,7 @@ async fn blank_create_ids_do_not_replace_relation_clears() {
 #[tokio::test]
 async fn parented_create_resolves_class_casing() {
     let p = mount_thing_perspective(&graph_shape().to_string()).await;
-    let result = call("perspective.mutate", json!({"uuid":p.0,"ops":[
+    let result = rpc("perspective.mutate", json!({"uuid":p.0,"ops":[
         {"op":"create","class":"card","id":"test://child","parent":{"id":"test://parent","predicate":"test://child"}}
     ]})).await.unwrap();
     assert_eq!(result["ids"], json!(["test://child"]));
@@ -70,7 +70,7 @@ async fn parented_create_resolves_class_casing() {
 }
 
 #[tokio::test]
-async fn required_collection_accepts_call_set_with_link_remove() {
+async fn required_collection_accepts_interaction_set_with_link_remove() {
     let (lang, p, id) = m1b_collection_fixture(true).await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["properties"][4]["min_count"] = json!(1);
@@ -83,8 +83,8 @@ async fn required_collection_accepts_call_set_with_link_remove() {
         )
         .await
         .unwrap();
-    // Without a replacement, removing the last member still fails before any call.
-    let refused = call(
+    // Without a replacement, removing the last member still fails before any interaction.
+    let refused = rpc(
         "perspective.mutate",
         json!({"uuid":p.0,"ops":[
             {"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]}}
@@ -93,8 +93,8 @@ async fn required_collection_accepts_call_set_with_link_remove() {
     .await
     .unwrap_err();
     assert!(refused.1.contains("missingRequired"), "{refused:?}");
-    assert_eq!(call_count(&lang).await, 1);
-    call("perspective.mutate", json!({"uuid":p.0,"ops":[
+    assert_eq!(interaction_count(&lang).await, 1);
+    rpc("perspective.mutate", json!({"uuid":p.0,"ops":[
         {"op":"update","class":"MountThing","id":id,"set":{"children":["test://replacement"]},"remove":{"children":["test://sole"]}}
     ]})).await.unwrap();
     let snapshot = crate::languages::LanguageController::global_instance()
@@ -105,7 +105,7 @@ async fn required_collection_accepts_call_set_with_link_remove() {
         snapshot.entries[0].data["children"],
         json!(["test://replacement"])
     );
-    assert_eq!(call_count(&lang).await, 2);
+    assert_eq!(interaction_count(&lang).await, 2);
 }
 
 #[tokio::test]
@@ -122,7 +122,7 @@ async fn changed_collection_action_cannot_silently_drop_members() {
                 .unwrap();
         })
     }));
-    let result = call(
+    let result = rpc(
         "perspective.mutate",
         json!({"uuid":p.0,"ops":[
             {"op":"update","class":"MountThing","id":id,"add":{"children":["test://new"]}}
@@ -133,7 +133,7 @@ async fn changed_collection_action_cannot_silently_drop_members() {
         result.is_err(),
         "changed interaction command silently succeeded: {result:?}"
     );
-    assert_eq!(call_count(&lang).await, 1);
+    assert_eq!(interaction_count(&lang).await, 1);
     let snapshot = crate::languages::LanguageController::global_instance()
         .mount_snapshot(&lang)
         .await
@@ -142,7 +142,7 @@ async fn changed_collection_action_cannot_silently_drop_members() {
 }
 
 #[tokio::test]
-async fn multiple_constructor_calls_are_refused_before_minting() {
+async fn multiple_constructor_interactions_are_refused_before_minting() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     let second = shape["constructor_actions"][0].clone();
@@ -151,12 +151,12 @@ async fn multiple_constructor_calls_are_refused_before_minting() {
         .unwrap()
         .push(second);
     let p = mount_thing_perspective(&shape.to_string()).await;
-    let result = call("perspective.mutate", create_params(&p.0)).await;
+    let result = rpc("perspective.mutate", create_params(&p.0)).await;
     assert!(
         result.is_err(),
         "two constructors returned success: {result:?}"
     );
-    assert_eq!(call_count(&lang).await, 0);
+    assert_eq!(interaction_count(&lang).await, 0);
     assert!(crate::languages::LanguageController::global_instance()
         .mount_snapshot(&lang)
         .await
@@ -221,7 +221,7 @@ async fn cancel_during_constructor_keeps_the_minted_result() {
         json!([format!("{lang}://t1")]),
         "{reply}"
     );
-    assert_eq!(call_count(&lang).await, 1);
+    assert_eq!(interaction_count(&lang).await, 1);
 }
 
 #[tokio::test]
@@ -248,5 +248,5 @@ async fn cancel_before_dispatch_does_not_mint() {
         }
     }
     assert_eq!(reply["error"]["code"], 499, "{reply}");
-    assert_eq!(call_count(&lang).await, 0);
+    assert_eq!(interaction_count(&lang).await, 0);
 }

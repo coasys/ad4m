@@ -36,7 +36,7 @@ async fn admission_before_resolution(abstract_update: bool, caller_batch: bool) 
             )
             .await
             .unwrap();
-        call("perspective.addLink", json!({"uuid":p.0,"link":{"source":id,"predicate":"rdf://type","target":"test://Other"}})).await.unwrap();
+        rpc("perspective.addLink", json!({"uuid":p.0,"link":{"source":id,"predicate":"rdf://type","target":"test://Other"}})).await.unwrap();
     }
     let op = if abstract_update {
         json!({"op":"update","class":"ad4m://TextContent","id":id,"set":{"text":"new"}})
@@ -56,10 +56,8 @@ async fn admission_before_resolution(abstract_update: bool, caller_batch: bool) 
             perspective_update_capability(vec!["*".into()]),
         ]))
     };
-    let before = call_count(&lang).await;
-    let err = call_as(ctx, "perspective.mutate", params)
-        .await
-        .unwrap_err();
+    let before = interaction_count(&lang).await;
+    let err = rpc_as(ctx, "perspective.mutate", params).await.unwrap_err();
     assert!(
         err.1.contains(if caller_batch {
             "cannot run inside a batch"
@@ -75,7 +73,7 @@ async fn admission_before_resolution(abstract_update: bool, caller_batch: bool) 
         json!(0),
         "refused write created an expression"
     );
-    assert_eq!(call_count(&lang).await, before);
+    assert_eq!(interaction_count(&lang).await, before);
 }
 
 #[tokio::test]
@@ -96,13 +94,13 @@ async fn abstract_update_checks_batch_before_resolving() {
 }
 
 #[tokio::test]
-async fn destructors_keep_distinct_params_and_deduplicate_identical_calls() {
+async fn destructors_keep_distinct_params_and_deduplicate_identical_interactions() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     let action = |component: &str| json!({"action": "interact","source":"this","predicate":"update","target":json!({"component":component}).to_string()});
     shape["destructor_actions"] = json!([action("a")]);
     let p = mount_thing_perspective(&shape.to_string()).await;
-    let id = call("perspective.mutate", create_params(&p.0))
+    let id = rpc("perspective.mutate", create_params(&p.0))
         .await
         .unwrap()["ids"][0]
         .as_str()
@@ -120,22 +118,22 @@ async fn destructors_keep_distinct_params_and_deduplicate_identical_calls() {
         )
         .await
         .unwrap();
-    call(
+    rpc(
         "perspective.addLink",
         json!({"uuid":p.0,"link":{"source":id,"predicate":"rdf://type","target":"test://Other"}}),
     )
     .await
     .unwrap();
-    call(
+    rpc(
         "perspective.mutate",
         json!({"uuid":p.0,"ops":[{"op":"delete","class":"ad4m://TextContent","id":id}]}),
     )
     .await
     .unwrap();
-    let calls = interact(&format!("{lang}://project"), "calls", json!({}))
+    let served = interact(&format!("{lang}://project"), "calls", json!({}))
         .await
         .unwrap();
-    let params: Vec<_> = calls
+    let params: Vec<_> = served
         .as_array()
         .unwrap()
         .iter()
@@ -162,7 +160,7 @@ async fn empty_constructor_address_is_not_an_instance_id() {
     let data = err.data.unwrap();
     assert_eq!(data["kind"], "partialEffects");
     assert_eq!(data["mintedIds"], json!([]));
-    assert_eq!(call_count(&lang).await, 1);
+    assert_eq!(interaction_count(&lang).await, 1);
 }
 
 #[tokio::test]
@@ -194,7 +192,7 @@ async fn later_constructor_failure_preserves_the_first_minted_id() {
     let data = err.data.unwrap();
     assert_eq!(data["kind"], "partialEffects");
     assert_eq!(data["mintedIds"], json!([format!("{lang}://t1")]));
-    assert_eq!(call_count(&lang).await, 2);
+    assert_eq!(interaction_count(&lang).await, 2);
 }
 
 #[tokio::test]
