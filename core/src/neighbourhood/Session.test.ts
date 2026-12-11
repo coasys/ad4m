@@ -296,6 +296,8 @@ describe("mesh path", () => {
             callId: "my-room",
             // A mesh peer is the agent on this device.
             selfId: "did:me#this-device",
+            // The executor's list (empty here): MeshManager falls back to public STUN.
+            iceServers: [],
             onNetworkChange: expect.any(Function),
         })
     })
@@ -310,6 +312,19 @@ describe("mesh path", () => {
         }))
         await session.join(fakeMediaStream())
 
+        expect(MeshManager).toHaveBeenCalledWith(expect.objectContaining({ iceServers }))
+    })
+
+    // A mesh that fell back from a config read (no `sfuConfig` option) still gets the TURN relay.
+    it("reads the executor's ICE servers for a mesh call when no config is given", async () => {
+        const iceServers = [{ urls: ["turn:relay.example.com:3478"], username: "user", credential: "pass" }]
+        const api = fakeApi()
+        api.sfuGetConfig.mockResolvedValue({ mode: "designated", fallback: "mesh", maxMeshParticipants: 6, serviceUnavailable: true })
+        api.sfuGetIceServers.mockResolvedValue(iceServers)
+        const session = createSession(baseConfig({ api, topology: "auto", channel: fakeChannel() }))
+        await session.join(fakeMediaStream())
+
+        expect(api.sfuGetIceServers).toHaveBeenCalledWith("neighbourhood://test")
         expect(MeshManager).toHaveBeenCalledWith(expect.objectContaining({ iceServers }))
     })
 
@@ -707,7 +722,7 @@ describe("mesh path", () => {
 
             const joining = session.join(fakeMediaStream())
             const outcome = joining.then(() => null, (err: Error) => err)
-            await Promise.resolve()
+            while (mockMeshManagerInstance.join.mock.calls.length === 0) await Promise.resolve()
             await session.destroy()
             listened()
 

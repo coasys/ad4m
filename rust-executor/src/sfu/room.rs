@@ -355,14 +355,7 @@ pub struct RoomManager {
     /// sequence, so a revision never looks older than one a client applied.
     /// A map keyed by room id grew without bound as names came and went.
     roster_revision: u64,
-    /// The instances [`Self::stop`] ended, oldest first: the last
-    /// [`STOPPED_KEPT`].
-    stopped: VecDeque<String>,
 }
-
-/// How many stopped instances [`RoomManager::was_stopped`] remembers: a join
-/// asks about its own right after the service answered it.
-const STOPPED_KEPT: usize = 1024;
 
 /// A room that [`RoomManager::stop`] ended.
 pub struct StoppedRoom {
@@ -378,7 +371,6 @@ impl RoomManager {
         Self {
             rooms: HashMap::new(),
             roster_revision: 0,
-            stopped: VecDeque::new(),
         }
     }
 
@@ -414,17 +406,12 @@ impl RoomManager {
         }
     }
 
-    /// Destroy a room whose sessions did not leave it themselves, and
-    /// remember that this instance was stopped.
+    /// Destroy a room whose sessions did not leave it themselves.
     pub fn stop(&mut self, id: &RoomId) -> Result<StoppedRoom, RoomError> {
         let room = self.rooms.get(id).ok_or(RoomError::NotFound)?;
         let instance = room.public_instance.clone();
         let agents = room.sessions().into_iter().map(|s| s.agent_did).collect();
         let sessions = self.destroy_room(id)?;
-        if self.stopped.len() >= STOPPED_KEPT {
-            self.stopped.pop_front();
-        }
-        self.stopped.push_back(instance.clone());
         Ok(StoppedRoom {
             instance,
             sessions,
@@ -432,10 +419,15 @@ impl RoomManager {
         })
     }
 
-    /// Whether [`Self::stop`] ended the room `instance`. A join that a stop
-    /// overtook has no session.
-    pub fn was_stopped(&self, instance: &str) -> bool {
-        self.stopped.iter().any(|stopped| stopped == instance)
+    /// Whether a room holds the session `participant_id`. A join whose
+    /// session ended before its reply settled (a stop, a leave, a
+    /// replacement) has none.
+    pub fn has_session(&self, participant_id: &str) -> bool {
+        ParticipantId::parse(participant_id).is_some_and(|pid| {
+            self.rooms
+                .values()
+                .any(|room| room.participants.contains_key(&pid))
+        })
     }
 
     /// Get a room by ID.
@@ -642,6 +634,28 @@ mod tests {
         let pid = ParticipantId::next();
         let replaced = rooms.add_session(id, pid.clone(), did, device, key)?;
         Ok((pid, replaced.into_iter().next().map(|(_, old)| old)))
+    }
+
+    /// A session ended by its room's stop has no room, however many other
+    /// rooms stop after it: the answer comes from the rooms themselves, not
+    /// from a record of stops.
+    #[test]
+    fn a_stopped_session_has_no_room_after_any_number_of_other_stops() {
+        let (mut rooms, id) = one_room(None);
+        let (pid, _) = join(&mut rooms, &id, "did:a", "phone").unwrap();
+        assert!(rooms.has_session(&pid.to_string()));
+
+        rooms.stop(&id).unwrap();
+        for n in 0..2000 {
+            let churn = RoomId::new("n", format!("churn-{n}"));
+            rooms.create_room(churn.clone(), None).unwrap();
+            rooms.stop(&churn).unwrap();
+        }
+        assert!(!rooms.has_session(&pid.to_string()));
+
+        rooms.create_room(id.clone(), None).unwrap();
+        let (live, _) = join(&mut rooms, &id, "did:a", "phone").unwrap();
+        assert!(rooms.has_session(&live.to_string()));
     }
 
     /// Tab A (K1) is replaced by tab B (K2) and missed the notice: its

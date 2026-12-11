@@ -626,11 +626,18 @@ export function createSession(config: SessionImplConfig): Session {
                     )
                 }
 
+                // The executor's ICE servers, so a mesh call has its TURN
+                // relay too; public STUN when the read fails.
+                const iceServers = sfuConfig?.iceServers?.length
+                    ? sfuConfig.iceServers
+                    : await api.sfuGetIceServers(neighbourhoodUrl).catch(() => undefined)
+                if (destroyed()) throw new Error("Session destroyed")
+
                 const mesh = new MeshManager({
                     channel,
                     callId: roomId,
                     selfId: selfPeer,
-                    iceServers: sfuConfig?.iceServers,
+                    iceServers,
                     onNetworkChange: (cb: () => void) => api.onNetworkChange(cb),
                 })
                 meshManager = mesh

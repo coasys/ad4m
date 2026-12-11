@@ -594,15 +594,15 @@ impl SfuHub {
                     if !pid.is_empty() {
                         let instance = joined.session.room_instance.clone();
                         self.own(conn, pid, &claim.0, instance.clone(), &claim.1);
-                        // Asked after the route is there: a stop recorded
-                        // later than this takes the route itself.
-                        if self.service.was_stopped(&instance).await {
+                        // Asked after the route is there: whatever ends the
+                        // session later than this takes the route itself.
+                        if !self.service.has_session(pid).await {
                             if let Some(c) = self.routes.lock().conns.get_mut(&conn) {
                                 c.sessions.remove(pid);
                             }
                             self.pend(conn, &claim, false);
                             return Err(SfuError::Failed(
-                                "The room was stopped before the join was answered".into(),
+                                "The session ended before the join was answered".into(),
                             ));
                         }
                     }

@@ -1289,9 +1289,9 @@ impl SfuService {
         Ok(ended)
     }
 
-    /// [`RoomManager::was_stopped`].
-    pub(crate) async fn was_stopped(&self, instance: &str) -> bool {
-        self.rooms.read().await.was_stopped(instance)
+    /// [`RoomManager::has_session`].
+    pub(crate) async fn has_session(&self, participant_id: &str) -> bool {
+        self.rooms.read().await.has_session(participant_id)
     }
 
     /// List all active rooms.
