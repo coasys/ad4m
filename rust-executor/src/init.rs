@@ -232,10 +232,13 @@ fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), A
 /// The folder itself stays (it may be a mount point, and `init` repopulates it) and so
 /// does the lock file.
 ///
-/// The returned guard is the folder's [`DataFolderLock`], taken before the wipe's
-/// enumeration. The caller keeps it through the `init` and the operator record
-/// after it — including on an empty or missing folder — so a `run` can never
-/// start on a half-initialized one.
+/// Answers the folder's [`DataFolderLock`], taken before the wipe's
+/// enumeration, and the canonical target the checks and the wipe ran on. The
+/// caller keeps the guard through the `init` and the operator record after it —
+/// including on an empty or missing folder — so a `run` can never start on a
+/// half-initialized one, and uses the canonical target for everything past the
+/// wipe: the spelling it gave may now resolve through an entry the wipe removed
+/// (a `..` through a child inside the folder).
 ///
 /// Refusals run before anything is written, so a refused folder keeps no
 /// `executor.lock` either:
@@ -250,7 +253,7 @@ fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), A
 ///   unrelated folder.
 ///
 /// A missing or empty folder is not an error — there is nothing to reset.
-pub fn reset_data_folder(app_data_path: &Path) -> Result<DataFolderLock, AnyError> {
+pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBuf), AnyError> {
     // The canonical target first: every check and the wipe itself run on it, so
     // a `..` or symlink in the spelling cannot make the locked folder differ
     // from the checked one.
@@ -301,7 +304,7 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<DataFolderLock, AnyErro
             fs::remove_file(&path)?;
         }
     }
-    Ok(lock)
+    Ok((lock, canonical))
 }
 
 fn write_seed_config(
@@ -428,7 +431,7 @@ mod tests {
     fn reset_empties_a_used_data_folder_and_init_repopulates_it() {
         let dir = tempfile::tempdir().unwrap();
         used_data_folder(dir.path());
-        let _guard = reset_data_folder(dir.path()).unwrap();
+        let (_guard, _target) = reset_data_folder(dir.path()).unwrap();
         let rest: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -560,7 +563,7 @@ mod tests {
     fn reset_holds_the_lock_for_the_caller() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("ad4m_db.sqlite"), "db").unwrap();
-        let guard = reset_data_folder(dir.path()).unwrap();
+        let (guard, _target) = reset_data_folder(dir.path()).unwrap();
         let err = DataFolderLock::take(dir.path())
             .err()
             .expect("a competing take must be refused while the guard is held");
@@ -599,7 +602,7 @@ mod tests {
         // comes back, so `init` runs under it.
         let wiped = tempfile::tempdir().unwrap();
         fs::write(wiped.path().join(DataFolderLock::FILE_NAME), "").unwrap();
-        let guard = reset_data_folder(wiped.path()).unwrap();
+        let (guard, _target) = reset_data_folder(wiped.path()).unwrap();
         let err = DataFolderLock::take(wiped.path())
             .err()
             .expect("a competing take must be refused while the guard is held");
@@ -636,12 +639,15 @@ mod tests {
         assert!(dir.path().join("keep.txt").exists());
 
         // An existing folder named through `..` resolves now: allowed, and the
-        // wipe runs on the canonical target.
+        // wipe runs on the canonical target, which is also handed back — the
+        // `used/../used` spelling names a `..` the wipe has since removed.
         let used = dir.path().join("used");
         fs::create_dir(&used).unwrap();
         fs::write(used.join("ad4m_db.sqlite"), "db").unwrap();
         fs::write(used.join("extra.txt"), "x").unwrap();
-        reset_data_folder(&dir.path().join("used").join("..").join("used")).unwrap();
+        let (_guard, target) =
+            reset_data_folder(&dir.path().join("used").join("..").join("used")).unwrap();
+        assert_eq!(target, used.canonicalize().unwrap());
         assert!(!used.join("ad4m_db.sqlite").exists());
         assert!(!used.join("extra.txt").exists());
         assert!(used.join(DataFolderLock::FILE_NAME).exists());

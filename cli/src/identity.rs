@@ -44,6 +44,10 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 /// untouched — and a supplied seed is staged at the wiped folder's
 /// `mainnet_seed.seed`, so `init` consumes the captured bytes even when the
 /// seed's own path did not survive (an in-folder alias to a file outside).
+/// Everything past the wipe — the staged seed, `init`, the operator's
+/// database — names the folder by the canonical target `reset_data_folder`
+/// returns: the `--data-path` spelling may resolve through an entry the wipe
+/// removed (a `..` through a child inside it).
 /// Once the wipe completes, `on_reset` runs (the `ad4m` CLI's
 /// login state is dropped) whether or not the `init` after it succeeds. The
 /// folder's lock stays held through all of it — `reset_data_folder`'s guard —
@@ -62,8 +66,9 @@ pub fn init_with_operator(
     init: impl FnOnce(Option<String>, Option<String>) -> Result<()>,
     on_reset: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let db = database_path(data_path.as_deref());
-    let dir = db.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let mut db = database_path(data_path.as_deref());
+    let mut dir = db.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let mut data_path = data_path;
     let mut seed = seed;
     // Held from the wipe through `init` and the operator record.
     let _guard: Option<rust_executor::exit::DataFolderLock> = if reset {
@@ -81,7 +86,13 @@ pub fn init_with_operator(
                     .with_context(|| format!("cannot read the bootstrap seed {path}"))
             })
             .transpose()?;
-        let guard = rust_executor::init::reset_data_folder(&dir)?;
+        let (guard, canonical) = rust_executor::init::reset_data_folder(&dir)?;
+        // Past the wipe the canonical target it ran on is the only spelling
+        // used: the original one may now resolve through an entry the wipe
+        // removed (a `..` through a child inside the folder).
+        dir = canonical;
+        data_path = Some(dir.to_string_lossy().into_owned());
+        db = database_path(data_path.as_deref());
         // The agent is deleted: the CLI's cached token and saved Unyt session go
         // too — whether or not the `init` after this succeeds.
         on_reset()?;
@@ -1076,6 +1087,55 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// A `--data-path` spelled through a child of the target (`<dir>/child/..`)
+    /// is canonical for the wipe — after it, `child` is gone and the spelling
+    /// no longer resolves. The staged seed, `init` and the operator record run
+    /// on the canonical target the reset returned, never the original spelling.
+    #[test]
+    fn init_with_reset_uses_the_canonical_target_past_the_wipe() {
+        let dir =
+            std::env::temp_dir().join(format!("ad4m-cli-reset-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("child")).unwrap();
+        std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
+        std::fs::write(dir.join("seed.json"), "{the seed}").unwrap();
+        let spelling = dir.join("child").join("..").to_str().unwrap().to_string();
+        let canonical = dir.canonicalize().unwrap();
+        let seed_path = dir.join("seed.json").to_str().unwrap().to_string();
+        let holder = canonical.clone();
+        let init = move |data_path: Option<String>, seed: Option<String>| {
+            // `init` is pointed at the canonical target: resolving the
+            // `child/..` spelling now would recreate what the wipe removed.
+            assert_eq!(data_path.as_deref(), holder.to_str());
+            assert_eq!(
+                std::fs::read_to_string(seed.unwrap()).unwrap(),
+                "{the seed}"
+            );
+            std::fs::write(holder.join("mainnet_seed.seed"), "{the seed}")?;
+            Ok(())
+        };
+        init_with_operator(Some(spelling), Some(seed_path), Some(A), true, init, || {
+            assert!(!dir.join("child").exists(), "the wipe completed");
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(!dir.join("child").exists(), "the wiped child stays gone");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
+            "{the seed}"
+        );
+        // The operator was recorded on the canonical database.
+        let refused = record_operator(&database_path(canonical.to_str()), B)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(&format!("This executor's operator is {A}")),
+            "{refused}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Inputs the wipe would destroy or that cannot be used are refused before
