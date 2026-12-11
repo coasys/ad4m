@@ -204,7 +204,12 @@ async fn a_network_connection_cannot_act_on_a_session_nobody_owns() {
     let (alice, bob) = (agent(), agent());
     // Alice's session is in the service and in no route, as in that gap.
     let join_alice = signed_join(&alice, &room("ownerless"), "a-1", AUDIENCE);
-    let a = session_of(hub.service().handle(join_alice, Arc::new(|_| true)).await.unwrap());
+    let a = session_of(
+        hub.service()
+            .handle(join_alice, Arc::new(|_| true))
+            .await
+            .unwrap(),
+    );
     let b = join(&hub, LOCAL_CONN, &bob, "ownerless", "b-1").await;
     drain(&mut local);
     let of_alice = || session(&alice, "ownerless", &a);
@@ -1009,7 +1014,10 @@ fn named(hub: &SfuHub, conn: u64, agent: &Arc<TestSigner>, room_name: &str) -> S
     let state = hub.routes.lock();
     let joins = &state.conns[&conn].pending[&(room(room_name), agent.did.clone())];
     assert_eq!(joins.len(), 1);
-    joins[0].session.clone().expect("the join's session is named")
+    joins[0]
+        .session
+        .clone()
+        .expect("the join's session is named")
 }
 
 /// A join whose session a later join of the same device replaced before the
@@ -1153,7 +1161,9 @@ async fn a_join_waiting_for_the_service_is_marked_by_no_other_replacement() {
     {
         let state = hub.routes.lock();
         let joins = &state.conns[&LOCAL_CONN].pending[&claim];
-        assert!(joins.iter().all(|join| join.session.is_none() && !join.replaced));
+        assert!(joins
+            .iter()
+            .all(|join| join.session.is_none() && !join.replaced));
     }
     hub.settle(LOCAL_CONN, &claim, start);
     assert!(hub.routes.lock().conns[&LOCAL_CONN].pending.is_empty());
@@ -1174,7 +1184,10 @@ async fn a_join_whose_session_another_connection_resumed_and_a_join_replaced_say
     let pid = named(&hub, one, &alice, "moved");
     let resume = signed_resume(&alice, &room("moved"), &pid, AUDIENCE);
     let reply = hub.handle(two, resume, open()).await.unwrap();
-    assert!(matches!(&reply, SfuReply::Resume(r) if r.listed), "{reply:?}");
+    assert!(
+        matches!(&reply, SfuReply::Resume(r) if r.listed),
+        "{reply:?}"
+    );
     assert!(hub.routes.lock().conns[&two].sessions.contains_key(&pid));
     join(&hub, two, &alice, "moved", "k2").await;
     go.send(()).unwrap();

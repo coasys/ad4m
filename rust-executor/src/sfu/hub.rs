@@ -62,8 +62,7 @@ use tokio::sync::oneshot;
 
 use super::contract::{
     SfuError, SfuEvent, SfuEventSink, SfuJoinGate, SfuReply, SfuRequest, SfuResult, SfuRoomRef,
-    SfuSessionGate,
-    SfuSessionRef,
+    SfuSessionGate, SfuSessionRef,
 };
 use super::room::RoomError;
 use super::service::{SfuService, SfuServiceConfig};
@@ -312,7 +311,10 @@ impl Routes {
     /// can replace the session.
     fn name(&self, conn: ConnId, claim: &(SfuRoomRef, String), start: u64, pid: &str) {
         let mut state = self.lock();
-        let joins = state.conns.get_mut(&conn).and_then(|c| c.pending.get_mut(claim));
+        let joins = state
+            .conns
+            .get_mut(&conn)
+            .and_then(|c| c.pending.get_mut(claim));
         if let Some(join) = joins.into_iter().flatten().find(|join| join.start == start) {
             join.session = Some(pid.to_string());
         }
@@ -690,9 +692,11 @@ impl SfuHub {
                                     ));
                                 };
                                 c.sessions.remove(pid);
-                                c.pending.get(&claim).into_iter().flatten().any(|join| {
-                                    join.start == start && join.replaced
-                                })
+                                c.pending
+                                    .get(&claim)
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|join| join.start == start && join.replaced)
                             };
                             self.settle(conn, &claim, start);
                             return Err(if replaced {
@@ -806,11 +810,14 @@ impl SfuHub {
         state.last_join += 1;
         let start = state.last_join;
         if let Some(c) = state.conns.get_mut(&conn) {
-            c.pending.entry(claim.clone()).or_default().push(PendingJoin {
-                start,
-                session: None,
-                replaced: false,
-            });
+            c.pending
+                .entry(claim.clone())
+                .or_default()
+                .push(PendingJoin {
+                    start,
+                    session: None,
+                    replaced: false,
+                });
         }
         start
     }
