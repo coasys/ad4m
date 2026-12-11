@@ -6,7 +6,9 @@
 //!   its [`SfuResult`] comes back as a [`FromService::Reply`] with the same
 //!   id. The executor waits [`REQUEST_TIMEOUT`] for a reply;
 //! - each [`SfuEvent`] of the service comes back as a [`FromService::Event`],
-//!   in order with the replies, and goes to the executor's event sink.
+//!   in order with the replies, and goes to the executor's event sink for the
+//!   agents that the executor admitted on this service
+//!   ([`super::client::SfuSessions::admitted`]).
 //!
 //! [`SfuLink`] is the executor's end. It opens its stream through an
 //! [`Opener`]: the child process spawns a child and frames lines on its
@@ -34,7 +36,7 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use log::{info, warn};
+use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -431,6 +433,13 @@ impl SfuLink {
                 }
             }
             FromService::Event { event } => {
+                let Some(event) = self.sessions.admitted(&self.service, &event) else {
+                    debug!(
+                        "SFU: dropped an event of the SFU service {}: it names no agent admitted there",
+                        self.service
+                    );
+                    return;
+                };
                 if let SfuEvent::Roster { roster, .. } = &event {
                     self.rosters.lock().expect("rosters poisoned").note(roster);
                 }

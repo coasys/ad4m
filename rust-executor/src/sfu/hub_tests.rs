@@ -319,6 +319,34 @@ async fn a_lost_connection_ends_its_sessions_when_the_window_ends() {
     );
 }
 
+/// A network connection may not open a room ahead of a join: it is refused,
+/// gets no room data, and the service holds no room afterwards.
+#[tokio::test]
+async fn a_network_connection_cannot_start_a_room() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let refused = hub
+        .handle(
+            one,
+            SfuRequest::StartRoom(crate::sfu::contract::SfuStartRoom {
+                room: room("remote-start"),
+                capacity: 8,
+            }),
+            open(),
+        )
+        .await
+        .expect_err("a refusal, with no room data");
+    assert!(matches!(refused, SfuError::Forbidden(_)), "{refused:?}");
+    let rooms = hub
+        .handle(LOCAL_CONN, SfuRequest::ListRooms, open())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&rooms, SfuReply::Rooms(rooms) if rooms.is_empty()),
+        "{rooms:?}"
+    );
+}
+
 /// A network connection may not stop rooms or read the diagnostics, and
 /// may send only so many joins at once; the local connection may.
 #[tokio::test]

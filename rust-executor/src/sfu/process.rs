@@ -514,11 +514,14 @@ mod tests {
         let (events, mut seen) = event_channel();
         let process = start(
             spawner_of(vec![serving_child()]),
-            events,
+            events.clone(),
             SfuSessions::new(),
         )
         .await
         .unwrap();
+        // Joins and leaves go through the client, which admits the agent for
+        // the service's events.
+        let client = crate::sfu::client::SfuClient::for_link_tests(process.clone(), events);
 
         let SfuReply::Status(status) = process.request(SfuRequest::Status).await.unwrap() else {
             panic!("status is answered with a status");
@@ -526,7 +529,7 @@ mod tests {
         assert!(status.bind_address.starts_with("127.0.0.1:"), "{status:?}");
 
         let a = Arc::new(TestSigner::generate());
-        let SfuReply::Session(joined) = process.request(join(&a, "k1")).await.unwrap() else {
+        let SfuReply::Session(joined) = client.send(join(&a, "k1")).await.unwrap() else {
             panic!("a join is answered with a session");
         };
         let session = joined.session;
@@ -557,8 +560,8 @@ mod tests {
         assert!(matches!(refused, SfuError::Failed(_)), "{refused:?}");
 
         // A leave is answered, and its roster comes first.
-        let left = process
-            .request(SfuRequest::Leave(SfuSessionRef {
+        let left = client
+            .send(SfuRequest::Leave(SfuSessionRef {
                 room: room(),
                 agent_did: a.did.clone(),
                 participant_id: session.participant_id.clone(),

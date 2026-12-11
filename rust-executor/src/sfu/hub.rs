@@ -15,9 +15,10 @@
 //!   from another connection, with a statement of the session's agent,
 //!   moves the session to that connection.
 //!
-//! A network connection may also not stop rooms or read the service's
-//! diagnostics (`stopRoom`, `listRooms`, `cascadeStatus`,
-//! `qualityPreferences`), and has a rate limit on joins.
+//! A network connection may also not start or stop rooms or read the
+//! service's diagnostics (`startRoom`, `stopRoom`, `listRooms`,
+//! `cascadeStatus`, `qualityPreferences`): its signed joins open their rooms.
+//! It has a rate limit on joins.
 //!
 //! **Routing.** A connection claims an agent in a room while it owns a
 //! session of that agent there, or sends a join for it. Each event goes to
@@ -155,7 +156,7 @@ impl Conn {
 }
 
 /// The room an event is about.
-fn event_room(event: &SfuEvent) -> SfuRoomRef {
+pub(super) fn event_room(event: &SfuEvent) -> SfuRoomRef {
     let (neighbourhood_url, room_name) = match event {
         SfuEvent::Renegotiation(e) => (&e.neighbourhood_url, &e.room_name),
         SfuEvent::Data { message, .. } => (&message.neighbourhood_url, &message.room_name),
@@ -170,7 +171,7 @@ fn event_room(event: &SfuEvent) -> SfuRoomRef {
 }
 
 /// The session an event is about, when it is about one.
-fn event_session(event: &SfuEvent) -> Option<&str> {
+pub(super) fn event_session(event: &SfuEvent) -> Option<&str> {
     match event {
         SfuEvent::Renegotiation(e) => Some(&e.participant_id),
         SfuEvent::SessionReplaced(e) => Some(&e.participant_id),
@@ -179,7 +180,7 @@ fn event_session(event: &SfuEvent) -> Option<&str> {
 }
 
 /// `event` for `recipients` only.
-fn narrowed(event: &SfuEvent, recipients: Vec<String>) -> SfuEvent {
+pub(super) fn narrowed(event: &SfuEvent, recipients: Vec<String>) -> SfuEvent {
     match event {
         SfuEvent::Data { message, .. } => SfuEvent::Data {
             message: message.clone(),
@@ -434,7 +435,8 @@ impl SfuHub {
             }
         }
         match &request {
-            SfuRequest::StopRoom(_)
+            SfuRequest::StartRoom(_)
+            | SfuRequest::StopRoom(_)
             | SfuRequest::ListRooms
             | SfuRequest::CascadeStatus
             | SfuRequest::QualityPreferences
