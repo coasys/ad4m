@@ -116,6 +116,9 @@ enum Domain {
         #[command(subcommand)]
         command: DevFunctions,
     },
+    /// Prepare the data directory `run` starts from (seed, version marker). On an
+    /// existing folder this keeps its state; `--reset` empties it first for a fresh
+    /// agent (a new DID on the next `agent generate`).
     Init {
         #[arg(short, long, action)]
         data_path: Option<String>,
@@ -128,6 +131,13 @@ enum Domain {
         /// recorded in this data folder: give `init` the same --data-path that `run` uses.
         #[arg(long)]
         operator: Option<String>,
+        /// Empty the data folder first: agent file and keystore, database, perspectives,
+        /// conductor data — everything `run` wrote (refused while an executor runs on
+        /// it). The `ad4m` CLI's login state goes with it: the cached capability token
+        /// and the saved Unyt host session and provisions. The next `run` starts from
+        /// nothing, so `agent generate` makes a new DID.
+        #[arg(long, action)]
+        reset: bool,
     },
     /// Join an identity: claim an offer link (or offer string) its app opened, show the match
     /// code, and wait until the app confirms. Needs the operator's admin credential
@@ -263,6 +273,7 @@ async fn main() -> Result<()> {
         data_path,
         network_bootstrap_seed,
         operator,
+        reset,
     } = args.domain
     {
         let with_operator = operator.is_some();
@@ -270,6 +281,7 @@ async fn main() -> Result<()> {
             data_path,
             network_bootstrap_seed,
             operator.as_deref(),
+            reset,
             |data_path, seed| {
                 rust_executor::init::init(data_path, seed)
                     .map_err(|e| anyhow::anyhow!("Failed to initialize AD4M executor: {e}"))?;
@@ -279,7 +291,15 @@ async fn main() -> Result<()> {
         );
         if let Err(e) = done {
             eprintln!("{e}");
-            std::process::exit(1);
+            std::process::exit(rust_executor::exit::exit_code_of(&e));
+        }
+        if reset {
+            // The `ad4m` side of the wipe: the cached capability token and the saved
+            // Unyt host session name the agent that was just deleted.
+            if let Err(e) = startup::clear_login_state() {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
         }
         if with_operator {
             // The device key comes with the agent (`agent.generate`, after `run`), and only a

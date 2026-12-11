@@ -33,8 +33,13 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
     Ok(())
 }
 
-/// `ad4m-executor init [--operator <did>]`: `init` runs the executor's init (`data_path`,
-/// `seed`). On a data folder `init` made before (it holds the seed), `--operator` records (or refuses) the operator
+/// `ad4m-executor init [--operator <did>] [--reset]`: `init` runs the executor's init
+/// (`data_path`, `seed`). With `--reset` the data folder is emptied first
+/// (`reset_data_folder`, which refuses while an executor runs on it or while it holds
+/// no executor state at all): the operator record dies with it, so nothing is checked
+/// or refused before `init`, and the operator is recorded on the fresh database.
+/// Without `--reset`, on a data folder `init` made before (it holds the seed),
+/// `--operator` records (or refuses) the operator
 /// first, and without `--network-bootstrap-seed` it stops there: the folder keeps its seed
 /// and everything else, and a refused operator changes nothing. A folder with the database but
 /// no seed has the operator checked (or recorded) before `init` writes the seed. On a new folder
@@ -43,9 +48,15 @@ pub fn init_with_operator(
     data_path: Option<String>,
     seed: Option<String>,
     operator: Option<&str>,
+    reset: bool,
     init: impl FnOnce(Option<String>, Option<String>) -> Result<()>,
 ) -> Result<()> {
     let db = database_path(data_path.as_deref());
+    if reset {
+        // The record a refused --operator would consult dies with the wipe: there is
+        // nothing to check before `init`.
+        rust_executor::init::reset_data_folder(db.parent().unwrap_or_else(|| Path::new("")))?;
+    }
     // Initialized: `init` wrote the seed.
     let existing = db
         .parent()
@@ -769,22 +780,22 @@ mod tests {
             Ok(())
         };
 
-        init_with_operator(path.clone(), None, Some(A), init).unwrap();
+        init_with_operator(path.clone(), None, Some(A), false, init).unwrap();
         assert_eq!(ran.get(), 0, "an existing folder keeps its seed");
-        let refused = init_with_operator(path.clone(), None, Some(B), init);
+        let refused = init_with_operator(path.clone(), None, Some(B), false, init);
         assert!(refused.is_err());
-        let refused = init_with_operator(path.clone(), Some("seed".into()), Some(B), init);
+        let refused = init_with_operator(path.clone(), Some("seed".into()), Some(B), false, init);
         assert!(refused.is_err());
         assert_eq!(ran.get(), 0, "a refused operator runs no init");
-        init_with_operator(path.clone(), Some("seed".into()), Some(A), init).unwrap();
+        init_with_operator(path.clone(), Some("seed".into()), Some(A), false, init).unwrap();
         assert_eq!(ran.get(), 1, "a new seed is written");
-        init_with_operator(path, None, None, init).unwrap();
+        init_with_operator(path, None, None, false, init).unwrap();
         assert_eq!(ran.get(), 2, "init without --operator runs as before");
 
         // A new folder: init makes it, then the operator is recorded.
         let fresh = dir.join("new");
         let fresh_path = Some(fresh.to_str().unwrap().to_string());
-        init_with_operator(fresh_path.clone(), None, Some(A), |_, _| {
+        init_with_operator(fresh_path.clone(), None, Some(A), false, |_, _| {
             std::fs::create_dir_all(&fresh)?;
             std::fs::write(fresh.join("mainnet_seed.seed"), "{}")?;
             Ok(())
@@ -809,11 +820,85 @@ mod tests {
             Ok(())
         };
 
-        let refused = init_with_operator(path.clone(), Some("seed".into()), Some(B), init);
+        let refused = init_with_operator(path.clone(), Some("seed".into()), Some(B), false, init);
         assert!(refused.is_err());
         assert!(!seed.exists(), "a refused operator writes no seed");
-        init_with_operator(path, Some("seed".into()), Some(A), init).unwrap();
+        init_with_operator(path, Some("seed".into()), Some(A), false, init).unwrap();
         assert!(seed.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `init --reset` empties the data folder — agent file, database, perspectives,
+    /// conductor data — before `init` repopulates it, so `run` starts with no agent.
+    /// The recorded operator dies with the database: another `--operator` is recorded
+    /// on the fresh database, not refused.
+    #[test]
+    fn init_with_reset_wipes_the_folder_and_the_operator_record() {
+        let dir = std::env::temp_dir().join(format!("ad4m-cli-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ad4m_dir = dir.join("ad4m");
+        std::fs::create_dir_all(ad4m_dir.join("h").join("c")).unwrap();
+        std::fs::create_dir_all(dir.join("perspectives").join("a-uuid")).unwrap();
+        std::fs::write(ad4m_dir.join("agent.json"), "{}").unwrap();
+        std::fs::write(dir.join("mainnet_seed.seed"), "{}").unwrap();
+        let path = Some(dir.to_str().unwrap().to_string());
+        record_operator(&database_path(path.as_deref()), A).unwrap();
+        let ran = std::cell::Cell::new(0);
+        let seed = dir.join("mainnet_seed.seed");
+        let init = |_: Option<String>, _: Option<String>| {
+            ran.set(ran.get() + 1);
+            std::fs::write(&seed, "{}")?;
+            Ok(())
+        };
+
+        init_with_operator(path.clone(), None, Some(B), true, init).unwrap();
+
+        assert_eq!(ran.get(), 1, "init runs on the wiped folder");
+        assert!(
+            !ad4m_dir.exists(),
+            "the agent file and conductor data are gone"
+        );
+        assert!(
+            !dir.join("perspectives").exists(),
+            "the perspectives are gone"
+        );
+        assert!(seed.exists(), "init rewrote the seed");
+        // B is the operator now; the old record for A is gone.
+        record_operator(&database_path(path.as_deref()), B).unwrap();
+        let refused = record_operator(&database_path(path.as_deref()), A)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(&format!("This executor's operator is {B}")),
+            "{refused}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--reset` on a folder without any executor state is refused before `init` runs:
+    /// a mistyped `--data-path` must not empty an unrelated folder.
+    #[test]
+    fn init_with_reset_on_an_unrelated_folder_runs_no_init() {
+        let dir = std::env::temp_dir().join(format!("ad4m-cli-reset-stray-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "not executor state").unwrap();
+        let ran = std::cell::Cell::new(0);
+        let init = |_: Option<String>, _: Option<String>| {
+            ran.set(ran.get() + 1);
+            Ok(())
+        };
+
+        let refused = init_with_operator(
+            Some(dir.to_str().unwrap().to_string()),
+            None,
+            None,
+            true,
+            init,
+        );
+        assert!(refused.is_err());
+        assert_eq!(ran.get(), 0, "no init runs past a refused reset");
+        assert!(dir.join("notes.txt").exists(), "the folder was not emptied");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

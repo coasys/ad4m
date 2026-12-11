@@ -4,7 +4,7 @@ use ad4m_client::{
 };
 use anyhow::{Context, Result};
 use rustyline::Editor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn data_path() -> Result<PathBuf> {
     let home_dir = dirs::home_dir().expect("Could not get home directory");
@@ -20,6 +20,30 @@ pub fn executor_data_path() -> PathBuf {
     let home_dir = dirs::home_dir().expect("Could not get home directory");
 
     home_dir.join(".ad4m")
+}
+
+/// The `ad4m` side of `ad4m-executor init --reset`: `cli_dir` (`~/.ad4m-cli`, the
+/// cached capability token) and `unyt_dir` (`<config dir>/ad4m`, the saved host
+/// session with its provisions). Both name the agent the reset deleted: kept, the
+/// next call presents a dead token and `unyt join` reuses a provision bound to a key
+/// that is gone.
+fn clear_login_state_under(cli_dir: &Path, unyt_dir: &Path) -> Result<()> {
+    for dir in [cli_dir, unyt_dir] {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir)
+                .with_context(|| format!("Could not remove `{}`", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the `ad4m` CLI's login state: `~/.ad4m-cli` and `<config dir>/ad4m`.
+/// `ad4m-executor init --reset` calls it after the data folder is wiped.
+pub fn clear_login_state() -> Result<()> {
+    let unyt_dir = dirs::config_dir()
+        .map(|dir| dir.join("ad4m"))
+        .unwrap_or_default();
+    clear_login_state_under(&data_path()?, &unyt_dir)
 }
 
 pub fn get_executor_port() -> Result<u16> {
@@ -98,4 +122,36 @@ pub async fn get_cap_token(executor_url: String) -> Result<String> {
     println!("Wrote cap token to file.");
 
     Ok(cap_token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `init --reset` removes the CLI's login state wholesale — the capability token
+    /// and the Unyt host session with every saved provision — and is fine with any of
+    /// it missing.
+    #[test]
+    fn a_reset_removes_the_cli_login_state() {
+        let root = std::env::temp_dir().join(format!("ad4m-cli-loginstate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cli_dir = root.join("ad4m-cli");
+        let unyt_dir = root.join("ad4m");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        std::fs::create_dir_all(&unyt_dir).unwrap();
+        std::fs::write(cli_dir.join("cap_token"), "jwt").unwrap();
+        std::fs::write(unyt_dir.join("hosting-session.json"), "{}").unwrap();
+        std::fs::write(
+            unyt_dir.join("hosting-session.json.proof-deadbeef.json"),
+            "{}",
+        )
+        .unwrap();
+
+        clear_login_state_under(&cli_dir, &unyt_dir).unwrap();
+        assert!(!cli_dir.exists());
+        assert!(!unyt_dir.exists());
+        // Missing dirs are fine.
+        clear_login_state_under(&cli_dir, &unyt_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
