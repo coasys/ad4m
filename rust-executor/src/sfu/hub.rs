@@ -34,7 +34,9 @@
 //! in the order the service makes the events, before the reply of the
 //! request that made them, so a roster comes before the join's reply on
 //! every transport. A roster also tells which sessions are still in the
-//! room: the hub drops the sessions it leaves out.
+//! room: the hub drops the sessions it leaves out, and that first roster
+//! also names their agents ([`super::room::RoomManager::note_departed`]).
+//! This alone ends the route of a session whose room stopped.
 //!
 //! **A session survives its connection.** When a network connection ends,
 //! the hub holds the events for its sessions (at most [`HELD_EVENTS_MAX`])
@@ -360,6 +362,15 @@ impl Routes {
     }
 }
 
+/// What the end of a lost connection's window did with its sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Expired {
+    /// Left.
+    ended: usize,
+    /// Their leave was still running at [`LEAVE_DEADLINE`].
+    slow: usize,
+}
+
 /// The service with its executor connections.
 pub struct SfuHub {
     service: Arc<SfuService>,
@@ -463,8 +474,8 @@ impl SfuHub {
     /// resume can still take each one that is not ending yet, and no resume
     /// waits for a leave. A leave that takes longer than [`LEAVE_DEADLINE`]
     /// goes on alone, and the next session ends.
-    async fn expire(self: &Arc<Self>, conn: ConnId, losses: u64) {
-        let mut ended = 0;
+    async fn expire(self: &Arc<Self>, conn: ConnId, losses: u64) -> Expired {
+        let mut expired = Expired::default();
         loop {
             let (participant_id, owned) = {
                 // Not in the middle of a resume, which may move the session.
@@ -485,7 +496,6 @@ impl SfuHub {
                 state.ending.insert(pid.clone());
                 (pid, owned)
             };
-            ended += 1;
             let leave = SfuRequest::Leave(SfuSessionRef {
                 room: owned.room,
                 agent_did: owned.agent_did,
@@ -500,13 +510,18 @@ impl SfuHub {
                 }
                 hub.routes.lock().ending.remove(&participant_id);
             });
-            if tokio::time::timeout(LEAVE_DEADLINE, leaving).await.is_err() {
+            if tokio::time::timeout(LEAVE_DEADLINE, leaving).await.is_ok() {
+                expired.ended += 1;
+            } else {
+                expired.slow += 1;
                 warn!("SFU: a session of a lost connection is slow to end");
             }
         }
-        if ended > 0 {
-            info!("SFU: connection {conn} did not come back: ended its {ended} sessions");
+        let Expired { ended, slow } = expired;
+        if ended + slow > 0 {
+            info!("SFU: connection {conn} did not come back: ended {ended} of its sessions, still ending {slow}");
         }
+        expired
     }
 
     /// The connection that owns session `pid`, with the session.
@@ -662,17 +677,6 @@ impl SfuHub {
                             return Ok(SfuReply::Resume(SfuResumeResult::unlisted()));
                         }
                         self.own(conn, &s.participant_id, &s.room, instance, &s.agent_did);
-                    }
-                }
-                result
-            }
-            SfuRequest::StopRoom(_) => {
-                let result = self.service.handle(request, authorised).await;
-                // By id: a session that joined the name's next room, while the
-                // service answered, keeps its route.
-                if let Ok(SfuReply::Stopped(ended)) = &result {
-                    for c in self.routes.lock().conns.values_mut() {
-                        c.sessions.retain(|pid, _| !ended.contains(pid));
                     }
                 }
                 result

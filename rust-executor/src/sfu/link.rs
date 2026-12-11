@@ -30,13 +30,16 @@
 //! is lost: when the last roster the link published for its room instance
 //! lists it, the link sends its agent that roster without it. The SDK
 //! sees that its session is not listed, asks `sfu.callResume`, gets
-//! `listed: false`, and rebuilds or ends the call. A stream whose resume
-//! pass fails is retired: it is closed, and no event of it is published
-//! after that.
+//! `listed: false`, and rebuilds or ends the call.
+//!
+//! The link takes requests again only when the service has the executor's
+//! state: a leave that no stream carried is made there, and a join that has
+//! its reply is placed and then resumed. A stream whose resume pass fails is
+//! retired: it is closed, and no event of it is published after that.
 //!
 //! The service side of the same messages is [`serve_message`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
@@ -54,7 +57,7 @@ use super::contract::{
 };
 use super::hub::{ConnId, SfuHub};
 use super::service::SfuServiceConfig;
-use super::statement::{now_ms, SfuAction, SfuStatement};
+use super::statement::{now_ms, SfuAction, SfuSigner, SfuStatement};
 use super::types::{SfuRoomRoster, SfuRosterParticipant};
 
 /// How long the executor waits for the reply to one request.
@@ -281,6 +284,12 @@ impl EventOrigin {
     /// Publish `event` of `service` to those that `sessions` admits, unless
     /// the stream is retired.
     pub(crate) fn publish(&self, sessions: &SfuSessions, service: &str, event: SfuEvent) {
+        let _order = sessions.publishing();
+        self.publish_in_order(sessions, service, event);
+    }
+
+    /// [`Self::publish`] for a caller that holds [`SfuSessions::publishing`].
+    pub(crate) fn publish_in_order(&self, sessions: &SfuSessions, service: &str, event: SfuEvent) {
         let retired = self.retired.lock().expect("retired poisoned");
         if *retired {
             return;
@@ -309,11 +318,20 @@ impl Open {
     }
 
     async fn request(&self, id: u64, request: SfuRequest, service: &str) -> SfuResult {
+        self.answer(id, request, service)
+            .await
+            .unwrap_or_else(|| Err(ended(service)))
+    }
+
+    /// What the service answered to `request`, a timeout included. `None`
+    /// when the stream ended before the request was sent or answered.
+    async fn answer(&self, id: u64, request: SfuRequest, service: &str) -> Option<SfuResult> {
         let (tx, rx) = oneshot::channel();
-        match self.waiting.lock().expect("waiting poisoned").as_mut() {
-            Some(waiting) => waiting.insert(id, tx),
-            None => return Err(ended(service)),
-        };
+        self.waiting
+            .lock()
+            .expect("waiting poisoned")
+            .as_mut()?
+            .insert(id, tx);
         let sent = self
             .to_service
             .lock()
@@ -322,16 +340,15 @@ impl Open {
             .is_some_and(|out| out.send(ToService::Request { id, request }).is_ok());
         if !sent {
             self.take_waiter(id);
-            return Err(ended(service));
+            return None;
         }
         match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ended(service)),
+            Ok(reply) => reply.ok(),
             Err(_) => {
                 self.take_waiter(id);
-                Err(SfuError::Timeout(format!(
+                Some(Err(SfuError::Timeout(format!(
                     "The SFU service {service} did not answer in time"
-                )))
+                ))))
             }
         }
     }
@@ -492,6 +509,25 @@ impl SfuLink {
         self.opened.load(Ordering::SeqCst)
     }
 
+    /// Leave `session` on the service. A leave that no stream carries is
+    /// kept ([`SfuSessions::depart`]), and the link makes it before it takes
+    /// requests again. `signer` resumes a session that is not placed.
+    pub(crate) async fn leave(
+        self: &Arc<Self>,
+        session: SfuSessionRef,
+        signer: Option<SfuSigner>,
+    ) -> SfuResult {
+        self.sessions.depart(&self.service, &session, signer);
+        let leave = SfuRequest::Leave(session.clone());
+        let open = self.connect().await?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let Some(result) = open.answer(id, leave, &self.service).await else {
+            return Err(ended(&self.service));
+        };
+        self.sessions.departed(&self.service, &session);
+        result
+    }
+
     /// Send `request` and wait for its reply, opening the link first when
     /// it is not open.
     pub async fn request(self: &Arc<Self>, request: SfuRequest) -> SfuResult {
@@ -539,7 +575,7 @@ impl SfuLink {
         Ok(open)
     }
 
-    fn is_reopening(&self) -> bool {
+    pub(crate) fn is_reopening(&self) -> bool {
         *self.reopening.lock().expect("reopening poisoned")
     }
 
@@ -675,9 +711,12 @@ impl SfuLink {
             if this.closed.load(Ordering::SeqCst) {
                 return;
             }
-            if !this.always_open && this.sessions.on(&this.service).is_empty() {
-                *this.reopening.lock().expect("reopening poisoned") = false;
-                return;
+            if !this.always_open {
+                let mut reopening = this.reopening.lock().expect("reopening poisoned");
+                if this.sessions.is_idle(&this.service) {
+                    *reopening = false;
+                    return;
+                }
             }
             let opened = {
                 let mut current = this.current.lock().await;
@@ -696,88 +735,127 @@ impl SfuLink {
                 }
                 Ok(open) => {
                     if this.resume_all(&open).await {
-                        let mut reopening = this.reopening.lock().expect("reopening poisoned");
-                        // A stream that ends after this is lost to a
-                        // new task. One that ended after its last reply
-                        // is this task's to replace.
-                        if open.is_open() {
-                            *reopening = false;
-                            return;
-                        }
-                    } else {
-                        open.retire();
+                        return;
                     }
+                    open.retire();
                 }
                 Err(e) => warn!("SFU: {e}; trying again in {pause:?} or more"),
             }
         }
     }
 
-    /// Resume every session the executor holds on this service over
-    /// `open`. A session whose resume the service refuses is lost
-    /// ([`Self::lose`]), and one that was left meanwhile is left again.
-    /// False when the link failed on the way, so the caller tries again.
+    /// Bring the service behind `open` to the executor's state, then take
+    /// requests again: resume every session the executor holds on this
+    /// service, and make every leave that no stream carried. A session whose
+    /// resume the service refuses is lost ([`Self::lose`]). A join or resume
+    /// that has its reply and is not placed yet is waited for. False when the
+    /// link failed on the way, so the caller tries again.
     async fn resume_all(&self, open: &Open) -> bool {
-        let mut taken_over = Vec::new();
-        for (session, signer) in self.sessions.on(&self.service) {
-            let proof = signer
-                .ok_or_else(|| "no signer".to_string())
-                .and_then(|signer| {
-                    SfuStatement::new(
-                        SfuAction::Resume,
-                        &session.room,
-                        &session.agent_did,
-                        &session.participant_id,
-                        &self.service,
-                    )
-                    .sign(&signer, now_ms())
-                    .map_err(|e| e.to_string())
-                });
-            let resumed = match proof {
-                Ok(proof) => {
-                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                    let resume = SfuRequest::Resume(SfuResume {
-                        session: session.clone(),
-                        proof,
-                    });
-                    match open.request(id, resume, &self.service).await {
-                        Ok(SfuReply::Resume(reply)) => reply.listed,
-                        Ok(_) | Err(SfuError::Forbidden(_)) | Err(SfuError::Unauthorized(_)) => {
-                            false
-                        }
-                        Err(e) => {
-                            warn!(
-                                "SFU: resuming session {} failed: {e}",
-                                session.participant_id
-                            );
-                            return false;
-                        }
+        // The placed sessions that the service listed on this stream.
+        let mut resumed = HashSet::new();
+        loop {
+            let settled = self.sessions.settled();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            for (session, signer, leaving) in self.sessions.to_reconcile(&self.service) {
+                if !leaving && resumed.contains(&session) {
+                    continue;
+                }
+                let listed = if resumed.contains(&session) {
+                    Ok(true)
+                } else {
+                    self.resume_one(open, &session, signer).await
+                };
+                let listed = match listed {
+                    Ok(listed) => listed,
+                    Err(e) => {
+                        warn!(
+                            "SFU: resuming session {} failed: {e}",
+                            session.participant_id
+                        );
+                        return false;
                     }
+                };
+                if !listed {
+                    if leaving {
+                        self.sessions.departed(&self.service, &session);
+                    } else {
+                        self.lose(&session);
+                    }
+                    continue;
                 }
-                Err(e) => {
-                    warn!("SFU: cannot resume session {}: {e}", session.participant_id);
-                    false
+                resumed.insert(session.clone());
+                // The agent may have left it while the service answered.
+                if !self.sessions.is_departing(&self.service, &session) {
+                    continue;
                 }
-            };
-            if resumed {
-                taken_over.push(session);
-            } else {
-                self.lose(&session);
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let leave = SfuRequest::Leave(session.clone());
+                match open.answer(id, leave, &self.service).await {
+                    None | Some(Err(SfuError::Timeout(_))) => return false,
+                    Some(Err(e)) => warn!("SFU: leaving a resumed session failed: {e}"),
+                    Some(Ok(_)) => {}
+                }
+                self.sessions.departed(&self.service, &session);
+            }
+            {
+                // Under the lock of `reopening`, so that a leave either is
+                // seen here or finds the link ready.
+                let mut reopening = self.reopening.lock().expect("reopening poisoned");
+                // A stream that ends after this is lost to a new task. One
+                // that ended after its last reply is the caller's to replace.
+                if !open.is_open() {
+                    return false;
+                }
+                if self.sessions.is_reconciled(&self.service, &resumed) {
+                    *reopening = false;
+                    return true;
+                }
+            }
+            if self.sessions.is_pending(&self.service) {
+                settled.await;
             }
         }
-        // A session that lost its place meanwhile (its agent left it, and
-        // the link refused the leave) is on the service again: leave it.
-        for session in taken_over {
-            if self.sessions.service_of(&session).as_deref() == Some(self.service.as_str()) {
-                continue;
+    }
+
+    /// Resume `session` over `open`: whether the service lists it. A session
+    /// that cannot be resumed, or that the service refuses, is not listed.
+    async fn resume_one(
+        &self,
+        open: &Open,
+        session: &SfuSessionRef,
+        signer: Option<SfuSigner>,
+    ) -> Result<bool, SfuError> {
+        let proof = signer
+            .ok_or_else(|| "no signer".to_string())
+            .and_then(|signer| {
+                SfuStatement::new(
+                    SfuAction::Resume,
+                    &session.room,
+                    &session.agent_did,
+                    &session.participant_id,
+                    &self.service,
+                )
+                .sign(&signer, now_ms())
+                .map_err(|e| e.to_string())
+            });
+        let proof = match proof {
+            Ok(proof) => proof,
+            Err(e) => {
+                warn!("SFU: cannot resume session {}: {e}", session.participant_id);
+                return Ok(false);
             }
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let leave = SfuRequest::Leave(session);
-            if let Err(e) = open.request(id, leave, &self.service).await {
-                warn!("SFU: leaving a resumed session failed: {e}");
-            }
+        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let resume = SfuRequest::Resume(SfuResume {
+            session: session.clone(),
+            proof,
+        });
+        match open.request(id, resume, &self.service).await {
+            Ok(SfuReply::Resume(reply)) => Ok(reply.listed),
+            Ok(_) | Err(SfuError::Forbidden(_)) | Err(SfuError::Unauthorized(_)) => Ok(false),
+            Err(e) => Err(e),
         }
-        true
     }
 
     /// `session` is gone from the service: forget it, and send its agent the

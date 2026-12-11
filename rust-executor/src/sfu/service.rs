@@ -7,7 +7,7 @@
 //! reads no executor state: the executor checks membership, reads the call
 //! policy and sends the room capacity with the request.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -124,13 +124,16 @@ async fn loop_reply<T>(rx: tokio::sync::oneshot::Receiver<T>) -> Result<T, SfuEr
     .await
 }
 
-/// One roster publish's local sessions, the full list (local plus
-/// announced remote sessions, sorted) and the instance of the room, `None`
-/// when it is not open. Recipients are the local DIDs only.
+/// What one roster publish says, read at once: the instance of the room it
+/// is of, its local sessions, the full list (local plus announced remote
+/// sessions, sorted), the agents that left the instance since its last
+/// roster ([`RoomManager::note_departed`]) and its revision.
 struct RosterSnapshot {
-    instance: Option<String>,
+    instance: String,
     local: Vec<super::SfuRosterParticipant>,
     participants: Vec<super::SfuRosterParticipant>,
+    departed: BTreeSet<String>,
+    revision: u64,
 }
 
 /// How `agent_did` stands toward the named session, without holding the
@@ -213,26 +216,28 @@ fn note_roster(changed: &mut Vec<(String, &'static str)>, room_id: String, reaso
     changed.push((room_id, reason));
 }
 
+/// Send the roster of `snapshot` to `recipients` and to the agents that left
+/// its instance.
 fn emit_roster(
     events: &SfuEventSink,
     room_id: &RoomId,
-    room_instance: String,
-    revision: u64,
-    participants: Vec<super::SfuRosterParticipant>,
+    snapshot: RosterSnapshot,
     mut recipients: Vec<String>,
     reason: &'static str,
 ) {
     let roster = super::SfuRoomRoster {
         neighbourhood_url: room_id.neighbourhood_url.clone(),
         room_name: room_id.room_name.clone(),
-        room_instance,
-        revision,
-        participants,
+        room_instance: snapshot.instance,
+        revision: snapshot.revision,
+        participants: snapshot.participants,
     };
     debug!(
-        "SFU roster: {reason} room {room_id} revision {revision} sessions {}",
+        "SFU roster: {reason} room {room_id} revision {} sessions {}",
+        roster.revision,
         roster.participants.len()
     );
+    recipients.extend(snapshot.departed);
     recipients.sort();
     recipients.dedup();
     events(SfuEvent::Roster { roster, recipients });
@@ -991,80 +996,24 @@ impl SfuService {
     /// and, in a cascade, the sessions other nodes announced for the room
     /// (ids qualified by node, `P3@did:key:...`). Called after every join
     /// and every departure, and when a cascade node's sessions change, so
-    /// clients follow membership without inferring it from media. A
-    /// departure (`departed`: the removed DIDs and the instance of the room
-    /// they were in) also reaches those DIDs, including when that room
-    /// closed; the payload lists only the current participants of that room.
-    /// One roster names every departed DID: the hub ends the routes of an
-    /// instance with its first empty roster.
-    async fn publish_roster(
-        &self,
-        room_id: &RoomId,
-        departed: Option<(&[String], &str)>,
-        reason: &'static str,
-    ) {
-        self.publish_roster_to(room_id, departed, None, reason)
-            .await
-    }
-
-    /// [`Self::publish_roster`], to `only` when it is set: a client that
-    /// asked for the roster again gets it without everyone else.
+    /// clients follow membership without inferring it from media.
+    ///
+    /// The roster of a departure is of the instance that was left (`left`),
+    /// also when that room closed and another one has its name now; it lists
+    /// only the current sessions of that instance. Every roster also reaches
+    /// the agents that left its instance since the last one, so the roster
+    /// that first leaves a session out always names its agent.
+    ///
     /// `reason` is the one word on the roster log line (`join`, `leave`,
     /// `drop`, `timeout`, `announce`, `resume`, `stop`).
-    async fn publish_roster_to(
-        &self,
-        room_id: &RoomId,
-        departed: Option<(&[String], &str)>,
-        only: Option<&str>,
-        reason: &'static str,
-    ) {
+    async fn publish_roster(&self, room_id: &RoomId, left: Option<&str>, reason: &'static str) {
         let _order = self.roster_order.lock().await;
-        // One snapshot: cascade then rooms, the same order as a join. The
-        // two reads used to be separate, so a session could join between
-        // them and the published list matched neither moment.
-        let mut snapshot = self.roster_snapshot(room_id).await;
-        // The roster of a departure is of the room that was left, also when
-        // it closed and another one has its name now.
-        let instance = departed
-            .map(|(_, left)| left.to_string())
-            .or_else(|| snapshot.instance.clone());
         // No room: nobody is in it to tell.
-        let Some(instance) = instance else {
+        let Some(snapshot) = self.roster_snapshot(room_id, left).await else {
             return;
         };
-        if snapshot.instance.as_ref() != Some(&instance) {
-            snapshot.local.clear();
-            snapshot.participants.clear();
-        }
-        let recipients: Vec<String> = match only {
-            Some(did) => vec![did.to_string()],
-            None => snapshot
-                .local
-                .iter()
-                .map(|p| p.agent_did.clone())
-                .chain(
-                    departed
-                        .into_iter()
-                        .flat_map(|(dids, _)| dids.iter().cloned()),
-                )
-                .collect(),
-        };
-        let revision = self.bump_roster_revision(room_id).await;
-        emit_roster(
-            &self.events,
-            room_id,
-            instance,
-            revision,
-            snapshot.participants,
-            recipients,
-            reason,
-        );
-    }
-
-    /// The next revision for `room_id`. Caller holds `roster_order`, so this
-    /// number and the snapshot published with it are one publish.
-    async fn bump_roster_revision(&self, room_id: &RoomId) -> u64 {
-        self.rooms.write().await.next_roster_revision(room_id)
+        let recipients = snapshot.local.iter().map(|p| p.agent_did.clone()).collect();
+        emit_roster(&self.events, room_id, snapshot, recipients, reason);
     }
 
     /// Hold every roster publication back until the guard is dropped.
@@ -1096,54 +1045,67 @@ impl SfuService {
             .store(timeout.as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// This node's sessions and the sessions other nodes announced, read
-    /// together. Cascade is taken first, then rooms: a join takes them in
-    /// that order too.
-    async fn roster_snapshot(&self, room_id: &RoomId) -> RosterSnapshot {
+    /// The roster of the instance `left`, or of the open room `room_id`;
+    /// `None` when neither names one. Caller holds `roster_order`, so the
+    /// revision and what is published with it are one publish. Cascade is
+    /// taken first, then rooms: a join takes them in that order too.
+    async fn roster_snapshot(
+        &self,
+        room_id: &RoomId,
+        left: Option<&str>,
+    ) -> Option<RosterSnapshot> {
         let cascade = self.cascade_manager.read().await;
-        let rooms = self.rooms.read().await;
-        let room = rooms.get_room(room_id);
-        let instance = room.map(|room| room.public_instance.clone());
+        let mut rooms = self.rooms.write().await;
+        let open = rooms.get_room(room_id).map(|room| &room.public_instance);
+        let instance = left.map(str::to_string).or_else(|| open.cloned())?;
+        Some(Self::snapshot_of(&mut rooms, &cascade, room_id, instance))
+    }
+
+    /// One snapshot of `instance`: the two reads used to be separate, so a
+    /// session could join between them and the published list matched
+    /// neither moment.
+    fn snapshot_of(
+        rooms: &mut RoomManager,
+        cascade: &CascadeManager,
+        room_id: &RoomId,
+        instance: String,
+    ) -> RosterSnapshot {
+        let room = rooms
+            .get_room(room_id)
+            .filter(|room| room.public_instance == instance);
         let local = room.map(SfuRoom::sessions).unwrap_or_default();
         let mut participants = local.clone();
-        if let Some(key) = room_id.cascade_key() {
+        if let Some(key) = room.and(room_id.cascade_key()) {
             participants.extend(cascade.remote_sessions(&key));
         }
-        drop(rooms);
-        drop(cascade);
         participants.sort();
         RosterSnapshot {
+            departed: rooms.take_departed(room_id, &instance),
+            revision: rooms.next_roster_revision(room_id),
             instance,
             local,
             participants,
         }
     }
 
-    /// The room's instance and sessions when `pid` is still `agent_did`'s,
-    /// from the same snapshot as [`Self::roster_snapshot`]. `None` when the session is
+    /// The snapshot of the room's instance when `pid` is still `agent_did`'s,
+    /// as [`Self::roster_snapshot`] takes it. `None` when the session is
     /// gone, so a resume does not publish a roster for it.
     async fn roster_if_own(
         &self,
         room_id: &RoomId,
         pid: &ParticipantId,
         agent_did: &str,
-    ) -> Option<(String, Vec<super::SfuRosterParticipant>)> {
+    ) -> Option<RosterSnapshot> {
         let cascade = self.cascade_manager.read().await;
-        let rooms = self.rooms.read().await;
+        let mut rooms = self.rooms.write().await;
         let room = rooms.get_room(room_id)?;
         match room.session_access(&pid.to_string(), agent_did) {
             SessionAccess::Own(_) => {}
             SessionAccess::Absent | SessionAccess::OtherAgent => return None,
         }
         let instance = room.public_instance.clone();
-        let mut participants = room.sessions();
-        if let Some(key) = room_id.cascade_key() {
-            participants.extend(cascade.remote_sessions(&key));
-        }
-        drop(rooms);
-        drop(cascade);
-        participants.sort();
-        Some((instance, participants))
+        Some(Self::snapshot_of(&mut rooms, &cascade, room_id, instance))
     }
 
     /// This node's addresses, reachability, media loop counters and cascade
@@ -1248,7 +1210,22 @@ impl SfuService {
     /// Stop every room of a name, disconnecting all participants. Each agent
     /// of an ended session gets the roster of its room without it. Returns the
     /// participant ids of the sessions this ended.
+    ///
+    /// Cancel safe like [`Self::call_join`]: once the rooms have let the
+    /// sessions go, their peers are removed and their departures published.
     pub async fn stop_room(
+        self: &Arc<Self>,
+        neighbourhood_url: &str,
+        room_name: &str,
+    ) -> Result<Vec<String>, String> {
+        let this = self.clone();
+        let (url, room) = (neighbourhood_url.to_string(), room_name.to_string());
+        tokio::spawn(async move { this.stop_rooms(&url, &room).await })
+            .await
+            .map_err(|e| format!("SFU stop failed: {}", e))?
+    }
+
+    async fn stop_rooms(
         &self,
         neighbourhood_url: &str,
         room_name: &str,
@@ -1275,15 +1252,13 @@ impl SfuService {
                     .send(SfuCommand::RemovePeer(pid))
                     .await;
             }
-            departures.push((id, stopped.instance, stopped.agents));
+            departures.push((id, stopped.instance));
         }
-        // A publish reads the rooms.
+        // A publish takes the rooms.
         drop(rooms);
 
-        for (id, instance, agents) in departures {
-            let agents: Vec<String> = agents.into_iter().collect();
-            self.publish_roster(&id, Some((&agents, &instance)), "stop")
-                .await;
+        for (id, instance) in departures {
+            self.publish_roster(&id, Some(&instance), "stop").await;
         }
 
         Ok(ended)
@@ -1577,7 +1552,7 @@ impl SfuService {
             if *left == room_id {
                 self.forget_quality_preference(&room_id, old).await;
             } else {
-                self.after_participant_left(left, left_instance, old, agent_did, *count, "leave")
+                self.after_participant_left(left, left_instance, old, *count, "leave")
                     .await;
             }
         }
@@ -1673,7 +1648,7 @@ impl SfuService {
             .send(SfuCommand::RemovePeer(pid.clone()))
             .await;
 
-        self.after_participant_left(&room_id, &instance, &pid, agent_did, local_count, "leave")
+        self.after_participant_left(&room_id, &instance, &pid, local_count, "leave")
             .await;
         Ok(true)
     }
@@ -1700,7 +1675,6 @@ impl SfuService {
             &dead.room_id,
             &instance,
             &dead.participant_id,
-            &dead.agent_did,
             local_count,
             dead.reason,
         )
@@ -1718,24 +1692,27 @@ impl SfuService {
             return (0, String::new());
         };
         let instance = room.public_instance.clone();
-        if room.remove_participant(pid) {
-            rooms.destroy_room(room_id).ok();
-            (0, instance)
-        } else {
-            (room.participant_count() as u32, instance)
+        let agent_did = room.participants.get(pid).map(|p| p.agent_did.clone());
+        let (empty, count) = (
+            room.remove_participant(pid),
+            room.participant_count() as u32,
+        );
+        if let Some(agent_did) = agent_did {
+            rooms.note_departed(room_id, &instance, &agent_did);
         }
+        if empty {
+            rooms.destroy_room(room_id).ok();
+        }
+        (count, instance)
     }
 
-    /// Gossip, roster and preference bookkeeping after the session `pid` of
-    /// `agent_did` left, by leaving or by dying. The roster also goes to
-    /// `agent_did`, so the departed session sees that it is no longer listed
-    /// even when no other session of that agent remains.
+    /// Gossip, roster and preference bookkeeping after the session `pid` left
+    /// the instance `instance`, by leaving or by dying.
     async fn after_participant_left(
         &self,
         room_id: &RoomId,
         instance: &str,
         pid: &ParticipantId,
-        agent_did: &str,
         local_count: u32,
         reason: &'static str,
     ) {
@@ -1747,8 +1724,7 @@ impl SfuService {
         // by the next non-zero Announce from us, which for a vacated
         // room will never come.
         self.announce_room(room_id).await;
-        self.publish_roster(room_id, Some((&[agent_did.to_string()], instance)), reason)
-            .await;
+        self.publish_roster(room_id, Some(instance), reason).await;
         if let Some(key) = room_id.cascade_key().filter(|_| local_count == 0) {
             let signal = CascadeSignal::Leave {
                 did: self.gossip.local_did().to_string(),
@@ -1924,29 +1900,22 @@ impl SfuService {
             let Some(room_id) = room_id else {
                 return SfuResumeResult::unlisted();
             };
-            let Some((instance, participants)) =
-                self.roster_if_own(&room_id, &pid, agent_did).await
-            else {
+            let Some(snapshot) = self.roster_if_own(&room_id, &pid, agent_did).await else {
                 return SfuResumeResult::unlisted();
             };
-            let revision = self.bump_roster_revision(&room_id).await;
+            let instance = snapshot.instance.clone();
+            let roster = super::SfuResumeRoster {
+                revision: snapshot.revision,
+                participants: snapshot.participants.clone(),
+            };
             emit_roster(
                 &self.events,
                 &room_id,
-                instance.clone(),
-                revision,
-                participants.clone(),
+                snapshot,
                 vec![agent_did.to_string()],
                 "resume",
             );
-            SfuResumeResult::listed(
-                report.offer,
-                super::SfuResumeRoster {
-                    revision,
-                    participants,
-                },
-                instance,
-            )
+            SfuResumeResult::listed(report.offer, roster, instance)
         };
         match tokio::time::timeout_at(deadline, published).await {
             Ok(result) => Ok(result),
@@ -2637,9 +2606,11 @@ mod tests {
             serde_json::json!([{ "agentDid": "did:a", "participantId": local }])
         );
 
-        let snapshot = tokio::time::timeout(Duration::from_secs(3), svc.roster_snapshot(&room_id))
-            .await
-            .expect("timeout: a roster read after the pipe death did not return");
+        let snapshot =
+            tokio::time::timeout(Duration::from_secs(3), svc.roster_snapshot(&room_id, None))
+                .await
+                .expect("timeout: a roster read after the pipe death did not return")
+                .expect("the room is open");
         assert_eq!(snapshot.local.len(), 1);
     }
 

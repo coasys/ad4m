@@ -355,6 +355,9 @@ pub struct RoomManager {
     /// sequence, so a revision never looks older than one a client applied.
     /// A map keyed by room id grew without bound as names came and went.
     roster_revision: u64,
+    /// The agents of the sessions that left a room instance since its last
+    /// roster ([`Self::note_departed`]).
+    departed: HashMap<(RoomId, String), BTreeSet<String>>,
 }
 
 /// A room that [`RoomManager::stop`] ended.
@@ -362,8 +365,6 @@ pub struct StoppedRoom {
     /// [`SfuRoom::public_instance`].
     pub instance: String,
     pub sessions: Vec<ParticipantId>,
-    /// The agents of the sessions, each once.
-    pub agents: BTreeSet<String>,
 }
 
 impl RoomManager {
@@ -371,6 +372,7 @@ impl RoomManager {
         Self {
             rooms: HashMap::new(),
             roster_revision: 0,
+            departed: HashMap::new(),
         }
     }
 
@@ -381,6 +383,24 @@ impl RoomManager {
     pub fn next_roster_revision(&mut self, _id: &RoomId) -> u64 {
         self.roster_revision = self.roster_revision.saturating_add(1);
         self.roster_revision
+    }
+
+    /// A session of `agent_did` left the instance `instance` of `id`: the
+    /// next roster of that instance also goes to this agent. The hub ends a
+    /// session's route with the first roster that leaves it out, so that
+    /// roster is the agent's one notice, whichever departure published it.
+    pub fn note_departed(&mut self, id: &RoomId, instance: &str, agent_did: &str) {
+        self.departed
+            .entry((id.clone(), instance.to_string()))
+            .or_default()
+            .insert(agent_did.to_string());
+    }
+
+    /// The agents [`Self::note_departed`] named for this instance, each once.
+    pub fn take_departed(&mut self, id: &RoomId, instance: &str) -> BTreeSet<String> {
+        self.departed
+            .remove(&(id.clone(), instance.to_string()))
+            .unwrap_or_default()
     }
 
     /// Create a new room. Returns error if room already exists.
@@ -410,13 +430,12 @@ impl RoomManager {
     pub fn stop(&mut self, id: &RoomId) -> Result<StoppedRoom, RoomError> {
         let room = self.rooms.get(id).ok_or(RoomError::NotFound)?;
         let instance = room.public_instance.clone();
-        let agents = room.sessions().into_iter().map(|s| s.agent_did).collect();
+        let agents: Vec<String> = room.sessions().into_iter().map(|s| s.agent_did).collect();
         let sessions = self.destroy_room(id)?;
-        Ok(StoppedRoom {
-            instance,
-            sessions,
-            agents,
-        })
+        for agent_did in &agents {
+            self.note_departed(id, &instance, agent_did);
+        }
+        Ok(StoppedRoom { instance, sessions })
     }
 
     /// Whether a room holds the session `participant_id`. A join whose
@@ -550,6 +569,7 @@ impl RoomManager {
                 continue;
             };
             let mut keys = room.superseded.remove(&device).unwrap_or_default();
+            let left = room.public_instance.clone();
             if let Some(gone) = room.participants.remove(&old) {
                 if gone.session_key != session_key {
                     keys.push_back(gone.session_key);
@@ -558,6 +578,7 @@ impl RoomManager {
             if room.is_empty() {
                 self.rooms.remove(&other);
             }
+            self.note_departed(&other, &left, agent_did);
             if let Some(room) = self.rooms.get_mut(id) {
                 for key in keys {
                     room.supersede(device.clone(), key);

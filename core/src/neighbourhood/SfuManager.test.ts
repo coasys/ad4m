@@ -1860,6 +1860,48 @@ test("rosters and data of another room of the same name are not this call's", as
     expect(received).toEqual(["this room"])
 })
 
+// An in-process service can send data to a session before the join's reply
+// names it. It waits for the reply, which says whether it is this call's.
+test("data that arrives before the join reply is delivered once the join settles", async () => {
+    const api = fakeApi()
+    let deliver!: (message: SfuDataMessage) => void
+    api.subscribeSfuDataChannel.mockImplementation(((handler: (message: SfuDataMessage) => void) => {
+        deliver = handler
+        return () => {}
+    }) as any)
+    const message = (senderParticipantId: string, roomInstance: string, data: string): SfuDataMessage => ({
+        senderDid: ALICE, senderParticipantId, neighbourhoodUrl: URL, roomName: ROOM, roomInstance, channelLabel: "chat", binary: false, data,
+    })
+
+    for (const [outcome, expected] of [["joins", ["early", "late"]], ["fails", []]] as const) {
+        const join = deferred<CallSessionInfo>()
+        api.sfuCallJoin.mockImplementationOnce(() => join.promise)
+        const manager = new SfuManager(api, ROOM, ME, URL)
+        const received: string[] = []
+        manager.subscribeDataChannel((m) => received.push(m.data))
+        const calls = api.sfuCallJoin.mock.calls.length
+        const joining = manager.join(fakeStream())
+        while (api.sfuCallJoin.mock.calls.length === calls) await flush()
+
+        deliver(message("P8", INSTANCE, "early"))
+        deliver(message("P8", "other", "the other room"))
+        deliver(message(MINE, INSTANCE, "echo"))
+        await flush()
+        expect(received).toEqual([])
+
+        if (outcome === "joins") {
+            join.resolve(session())
+            await joining
+            deliver(message("P8", INSTANCE, "late"))
+        } else {
+            join.reject(new Error("refused"))
+            await expect(joining).rejects.toThrow("refused")
+        }
+        await flush()
+        expect(received).toEqual(expected)
+    }
+})
+
 // ── Device id ─────────────────────────────────────────────────────
 
 describe("the default device id", () => {

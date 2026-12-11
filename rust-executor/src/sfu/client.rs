@@ -47,6 +47,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use lru::LruCache;
 use once_cell::sync::OnceCell;
+use tokio::sync::Notify;
 
 use super::config_store;
 use super::contract::{
@@ -94,6 +95,23 @@ impl SfuTransport {
             SfuTransport::Link(link) => link.request(request).await,
         }
     }
+
+    /// Leave `session`. A link keeps a leave that it cannot carry now
+    /// ([`SfuLink::leave`], which says what `signer` is for).
+    async fn leave(
+        &self,
+        session: SfuSessionRef,
+        signer: Option<SfuSigner>,
+        gate: SfuJoinGate,
+    ) -> SfuResult {
+        match self {
+            SfuTransport::InProcess(hub) => {
+                hub.handle(LOCAL_CONN, SfuRequest::Leave(session), gate)
+                    .await
+            }
+            SfuTransport::Link(link) => link.leave(session, signer).await,
+        }
+    }
 }
 
 /// A session that a join or resume of this executor made.
@@ -112,18 +130,34 @@ struct Placed {
 }
 
 /// The sessions of this executor's agents on every service, with the
-/// signer that resumes each, and the joins and resumes in flight. The least
+/// signer that resumes each, the joins and resumes in flight, and the leaves
+/// that no stream has carried. The least
 /// recently used session goes first. A link publishes an event of its
 /// service only to the agents that this map admits on that service
 /// ([`SfuSessions::admitted`]).
 pub(crate) struct SfuSessions {
     state: StdMutex<Placements>,
+    /// Held while an event of a link is published, and by [`Self::place`]
+    /// until the events it held are out: no event passes them. Taken before
+    /// `state`.
+    publishing: StdMutex<()>,
+    /// Notified when a join or resume in flight ends ([`Self::settled`]).
+    settled: Notify,
+    /// Run once, after the next placement and before its held events go out.
+    #[cfg(test)]
+    after_placement: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Placements {
     sessions: LruCache<SfuSessionRef, Placed>,
     /// The joins and resumes that wait for their reply, by agent and room.
     pending: HashMap<Claim, Attempts>,
+    /// The leaves that no stream has carried yet, by service and session,
+    /// with the signer that resumes the session on a new stream, which a
+    /// leave needs. A link makes them when it opens again. Only a session that was placed
+    /// or just joined gets one, and no join starts while a link is down, so
+    /// an outage does not grow this.
+    departing: HashMap<(String, SfuSessionRef), Option<SfuSigner>>,
 }
 
 impl Placements {
@@ -254,8 +288,8 @@ pub(crate) enum Ending {
 
 /// What [`SfuSessions::place`] did.
 pub(crate) enum Placing {
-    /// Placed. The events held for it, to publish again from their stream.
-    Placed(Vec<Held>),
+    /// Placed, and the events held for it are published.
+    Placed,
     /// Not placed: the session lives on another service. A service cannot
     /// take a session over by naming it.
     Taken,
@@ -357,6 +391,8 @@ impl Drop for Pending {
         if attempts.joins == 0 && attempts.resumes.is_empty() {
             state.pending.remove(&self.claim);
         }
+        drop(state);
+        self.sessions.settled.notify_waiters();
     }
 }
 
@@ -366,7 +402,12 @@ impl SfuSessions {
             state: StdMutex::new(Placements {
                 sessions: LruCache::new(KEPT),
                 pending: HashMap::new(),
+                departing: HashMap::new(),
             }),
+            publishing: StdMutex::new(()),
+            settled: Notify::new(),
+            #[cfg(test)]
+            after_placement: StdMutex::new(None),
         })
     }
 
@@ -384,7 +425,8 @@ impl SfuSessions {
 
     /// Record that `session` lives on `service` in the room `instance`,
     /// resumed with `signer`, unless it lives on another service or ended while
-    /// the reply that named it was on the way.
+    /// the reply that named it was on the way. The events held for it are
+    /// published from their streams before this returns.
     pub(crate) fn place(
         &self,
         session: SfuSessionRef,
@@ -392,6 +434,7 @@ impl SfuSessions {
         instance: &str,
         signer: Option<SfuSigner>,
     ) -> Placing {
+        let _order = self.publishing();
         let mut state = self.lock();
         if state
             .sessions
@@ -423,7 +466,7 @@ impl SfuSessions {
             held = ready;
         }
         state.sessions.put(
-            session,
+            session.clone(),
             Placed {
                 service: service.to_string(),
                 instance: instance.to_string(),
@@ -431,7 +474,111 @@ impl SfuSessions {
                 listed_at,
             },
         );
-        Placing::Placed(held)
+        drop(state);
+        #[cfg(test)]
+        {
+            let hook = self.after_placement.lock().expect("hook poisoned").take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        for Held { event, origin } in held {
+            origin.publish_in_order(self, service, event);
+        }
+        Placing::Placed
+    }
+
+    /// The turn to publish an event of a link. Events go out one at a time.
+    pub(crate) fn publishing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publishing.lock().expect("publishing poisoned")
+    }
+
+    /// A leave of `session` is on its way to `service`. It is kept until a
+    /// stream carried it ([`Self::departed`]), with the signer of the
+    /// session's place, or else `signer`. A session that is not placed and
+    /// has no signer cannot be resumed to be left: nothing is kept.
+    pub(crate) fn depart(&self, service: &str, session: &SfuSessionRef, signer: Option<SfuSigner>) {
+        let mut state = self.lock();
+        let placed = state
+            .sessions
+            .peek(session)
+            .filter(|placed| placed.service == service);
+        if placed.is_none() && signer.is_none() {
+            return;
+        }
+        let signer = placed.and_then(|placed| placed.signer.clone()).or(signer);
+        state
+            .departing
+            .insert((service.to_string(), session.clone()), signer);
+    }
+
+    /// The leave of `session` reached `service`, or there is nothing left
+    /// for it to do.
+    pub(crate) fn departed(&self, service: &str, session: &SfuSessionRef) {
+        let key = (service.to_string(), session.clone());
+        self.lock().departing.remove(&key);
+    }
+
+    pub(crate) fn is_departing(&self, service: &str, session: &SfuSessionRef) -> bool {
+        let key = (service.to_string(), session.clone());
+        self.lock().departing.contains_key(&key)
+    }
+
+    /// The sessions that a new stream to `service` has to resume, with their
+    /// signers, and whether the agent is leaving.
+    pub(crate) fn to_reconcile(
+        &self,
+        service: &str,
+    ) -> Vec<(SfuSessionRef, Option<SfuSigner>, bool)> {
+        let state = self.lock();
+        let placed = state
+            .sessions
+            .iter()
+            .filter(|(session, placed)| {
+                placed.service == service
+                    && !state
+                        .departing
+                        .contains_key(&(service.to_string(), (*session).clone()))
+            })
+            .map(|(session, placed)| (session.clone(), placed.signer.clone(), false));
+        let departing = state
+            .departing
+            .iter()
+            .filter(|((of, _), _)| of == service)
+            .map(|((_, session), signer)| (session.clone(), signer.clone(), true));
+        placed.chain(departing).collect()
+    }
+
+    /// Whether a join or resume of `service` is in flight.
+    pub(crate) fn is_pending(&self, service: &str) -> bool {
+        self.lock()
+            .pending
+            .keys()
+            .any(|claim| claim.service == service)
+    }
+
+    /// Resolves when a join or resume in flight ends after this was enabled.
+    pub(crate) fn settled(&self) -> tokio::sync::futures::Notified<'_> {
+        self.settled.notified()
+    }
+
+    /// Whether the executor has nothing to do on `service`: no session there,
+    /// no join or resume in flight, no leave to make.
+    pub(crate) fn is_idle(&self, service: &str) -> bool {
+        self.is_reconciled(service, &HashSet::new())
+    }
+
+    /// Whether a stream that resumed `resumed` has the executor's state: no
+    /// join or resume in flight, no leave to make, and no other session.
+    pub(crate) fn is_reconciled(&self, service: &str, resumed: &HashSet<SfuSessionRef>) -> bool {
+        let state = self.lock();
+        !state.pending.keys().any(|claim| claim.service == service)
+            && !state.departing.keys().any(|(of, _)| of == service)
+            && state
+                .sessions
+                .iter()
+                .filter(|(_, placed)| placed.service == service)
+                .all(|(session, _)| resumed.contains(session))
     }
 
     /// `session` of `service` ended.
@@ -469,16 +616,6 @@ impl SfuSessions {
                 }
             }
         }
-    }
-
-    /// The sessions on `service`, with their signers.
-    pub(crate) fn on(&self, service: &str) -> Vec<(SfuSessionRef, Option<SfuSigner>)> {
-        self.lock()
-            .sessions
-            .iter()
-            .filter(|(_, placed)| placed.service == service)
-            .map(|(session, placed)| (session.clone(), placed.signer.clone()))
-            .collect()
     }
 
     /// Record a join of `agent_did` in `room` that goes to `service`, until
@@ -550,7 +687,9 @@ impl SfuSessions {
         let instance = event_instance(event);
         let about = event_session(event);
         let mut state = self.lock();
-        let Placements { sessions, pending } = &mut *state;
+        let Placements {
+            sessions, pending, ..
+        } = &mut *state;
         // The agents that an event about a room reaches.
         let members: HashSet<&str> = match about {
             Some(_) => HashSet::new(),
@@ -671,14 +810,6 @@ fn no_room_key() -> SfuError {
 
 fn another_services_session() -> SfuError {
     SfuError::Failed("The SFU service named a session of another service".into())
-}
-
-/// Publish the events that waited for a placement, each as its stream
-/// publishes: to those admitted now, unless the stream is retired.
-fn publish_held(sessions: &SfuSessions, service: &str, held: Vec<Held>) {
-    for Held { event, origin } in held {
-        origin.publish(sessions, service, event);
-    }
 }
 
 /// Publish one service event on the executor pubsub, to the agents it names.
@@ -1020,14 +1151,14 @@ impl SfuClient {
                         agent_did,
                         participant_id: joined.session.participant_id.clone(),
                     };
-                    let held = if !gate() {
+                    let placed = if !gate() {
                         Err(SfuError::caller_revoked())
                     } else if joined.room_key.is_none() {
                         Err(no_room_key())
                     } else {
                         let instance = &joined.session.room_instance;
-                        match sessions.place(session.clone(), &service, instance, signer) {
-                            Placing::Placed(held) => Ok(held),
+                        match sessions.place(session.clone(), &service, instance, signer.clone()) {
+                            Placing::Placed => Ok(()),
                             Placing::Taken => Err(another_services_session()),
                             Placing::Ended(Ending::Replaced) => Err(SfuError::Replaced(
                                 "A newer join of this device replaced the session".into(),
@@ -1037,20 +1168,14 @@ impl SfuClient {
                             )),
                         }
                     };
-                    let held = match held {
-                        Ok(held) => held,
-                        Err(refused) => {
-                            let left = transport
-                                .raw(SfuRequest::Leave(session), Arc::new(|| true))
-                                .await;
-                            if let Err(e) = left {
-                                log::warn!("SFU: could not leave a session that was refused: {e}");
-                            }
-                            return Err(refused);
+                    if let Err(refused) = placed {
+                        let left = transport.leave(session, signer, Arc::new(|| true)).await;
+                        if let Err(e) = left {
+                            log::warn!("SFU: could not leave a session that was refused: {e}");
                         }
-                    };
+                        return Err(refused);
+                    }
                     drop(pending);
-                    publish_held(&sessions, &service, held);
                     Ok(reply)
                 })
                 .await
@@ -1070,9 +1195,8 @@ impl SfuClient {
                         };
                         let signer = caller.map(|caller| caller.signer.clone());
                         match self.sessions.place(session, service, instance, signer) {
-                            Placing::Placed(held) => {
+                            Placing::Placed => {
                                 drop(pending);
-                                publish_held(&self.sessions, service, held);
                                 Ok(SfuReply::Resume(reply))
                             }
                             Placing::Taken => Err(another_services_session()),
@@ -1091,9 +1215,8 @@ impl SfuClient {
             }
             SfuRequest::Leave(session) => {
                 let left = session.clone();
-                let result = transport.raw(SfuRequest::Leave(session), gate).await;
-                // The agent left, whatever the service answers: a link that
-                // opens again must not resume the session.
+                let result = transport.leave(session, None, gate).await;
+                // The agent left, whatever the service answers.
                 self.sessions.unplace(service, &left);
                 result
             }
@@ -2734,6 +2857,62 @@ pub(crate) mod tests {
         (client, service, sessions, events)
     }
 
+    /// An event that comes while a placement publishes what it held goes
+    /// out after those.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_later_event_does_not_overtake_the_held_ones() {
+        let (events_out, mut events) = mpsc::unbounded_channel();
+        let (later_out, later_published) = std::sync::mpsc::channel();
+        let sink: SfuEventSink = Arc::new(move |event| {
+            if matches!(&event, SfuEvent::Data { message, .. } if message.data == "later") {
+                later_out.send(()).ok();
+            }
+            events_out.send(event).ok();
+        });
+        let sessions = SfuSessions::new();
+        let (link, mut a) = played_link(A, sink.clone(), sessions.clone());
+        let client = SfuClient::for_link_tests(link, sink);
+        let alice = Arc::new(TestSigner::generate());
+        let one = room("one");
+        let held = events_naming(&one, "PA", &alice).remove(1);
+        let mut later = held.clone();
+        if let SfuEvent::Data { message, .. } = &mut later {
+            message.data = "later".into();
+        }
+        let caller = caller_of(&alice);
+
+        let (resumed, ()) = tokio::join!(
+            client.request_to(A, signed_resume(&alice, &one, "PA", A), Some(&caller)),
+            async {
+                let (id, _) = a.next().await;
+                a.event(held.clone());
+                let (placed, next) = (sessions.clone(), later.clone());
+                let out = a.out.clone();
+                let next = FromService::Event { event: next };
+                *placed.after_placement.lock().unwrap() = Some(Box::new(move || {
+                    // Sent off the runtime: the reader must not wait for
+                    // this thread to be scheduled.
+                    std::thread::spawn(move || out.send(next).unwrap())
+                        .join()
+                        .unwrap();
+                    // It does not come while the held event is not out.
+                    let _ = later_published.recv_timeout(std::time::Duration::from_millis(500));
+                }));
+                a.reply(id, listed_reply(Some("i1")));
+            }
+        );
+        resumed.unwrap();
+        let both = async {
+            let first = events.recv().await.expect("the sink is open");
+            let second = events.recv().await.expect("the sink is open");
+            [first, second]
+        };
+        let published = tokio::time::timeout(std::time::Duration::from_secs(10), both)
+            .await
+            .expect("both events are published");
+        assert_eq!(as_json(&published), as_published(A, &[held, later]));
+    }
+
     /// A resume of a session that this executor has not placed knows its room
     /// instance from its reply only: what names an instance waits for it, and
     /// reaches the agent only from the instance that the reply names.
@@ -3072,6 +3251,203 @@ pub(crate) mod tests {
         let (id, request) = tokio::time::timeout(wait, service.next())
             .await
             .expect("the link leaves the session that was left");
+        assert_eq!(request, SfuRequest::Leave(session));
+        service.reply(id, Ok(SfuReply::Done(true)));
+    }
+
+    /// A leave made after the pass resumed its session, while the pass waits
+    /// for the reply to another session's leave, reaches the service too.
+    #[tokio::test]
+    async fn a_session_left_after_its_resume_while_another_leave_waits_does_not_stay() {
+        let (sink, _events) = channel_sink();
+        let sessions = SfuSessions::new();
+        let (alice, bob) = (
+            Arc::new(TestSigner::generate()),
+            Arc::new(TestSigner::generate()),
+        );
+        for (agent, name, pid) in [(&alice, "one", "PA"), (&bob, "two", "PB")] {
+            let session = session_in(&room(name), agent, pid);
+            sessions.place(session, A, "i1", Some(signer_of(agent)));
+        }
+        let (first, first_service) = played_stream();
+        let (second, mut service) = played_stream();
+        let pause = std::time::Duration::from_millis(5);
+        let link = link_over(
+            A,
+            sink.clone(),
+            sessions.clone(),
+            vec![first, second],
+            pause,
+        );
+        let client = SfuClient::for_link_tests(link.clone(), sink);
+        link.open_now().await.unwrap();
+        drop(first_service);
+
+        let resumed = |request| match request {
+            SfuRequest::Resume(resume) => resume.session,
+            other => panic!("a resume, not {other:?}"),
+        };
+        let (id, request) = service.next().await;
+        let early = resumed(request);
+        service.reply(id, listed_reply(Some("i1")));
+        let (id, request) = service.next().await;
+        let late = resumed(request);
+        let leave = |session: &SfuSessionRef| SfuRequest::Leave(session.clone());
+        client.request_to(A, leave(&late), None).await.unwrap_err();
+        service.reply(id, listed_reply(Some("i1")));
+        let (id, request) = service.next().await;
+        assert_eq!(request, leave(&late));
+
+        // The other session was resumed already, and the pass still waits.
+        client.request_to(A, leave(&early), None).await.unwrap_err();
+        service.reply(id, Ok(SfuReply::Done(true)));
+        let wait = std::time::Duration::from_secs(10);
+        let (id, request) = tokio::time::timeout(wait, service.next())
+            .await
+            .expect("the link leaves the session that was left last");
+        assert_eq!(request, leave(&early));
+        service.reply(id, Ok(SfuReply::Done(true)));
+    }
+
+    /// A join answered on a stream that is lost before the session is placed
+    /// is owned by the next stream: the link resumes it there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_placed_after_its_stream_was_lost_is_resumed() {
+        let (sink, _events) = channel_sink();
+        let sessions = SfuSessions::new();
+        let (first, mut first_service) = played_stream();
+        let (second, mut service) = played_stream();
+        let pause = std::time::Duration::from_millis(5);
+        let link = link_over(
+            A,
+            sink.clone(),
+            sessions.clone(),
+            vec![first, second],
+            pause,
+        );
+        let client = SfuClient::for_link_tests(link.clone(), sink);
+        let alice = Arc::new(TestSigner::generate());
+        let one = room("one");
+
+        // The gate is asked again between the join's reply and its placement.
+        // There the stream goes, and the link decides what to do about it.
+        let (hand_over, handed) = std::sync::mpsc::channel::<PlayedService>();
+        let handed = std::sync::Mutex::new(handed);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let watched = link.clone();
+        let caller = SfuCaller {
+            authorised: Arc::new(move || {
+                if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    let first = handed.lock().unwrap().recv().unwrap();
+                    // Dropped off the runtime: a task that this worker woke
+                    // would wait behind the gate for this worker.
+                    std::thread::spawn(move || drop(first)).join().unwrap();
+                    let mut lost = false;
+                    for _ in 0..2000 {
+                        let reopening = watched.is_reopening();
+                        lost |= reopening;
+                        if watched.opened() == 2 || (lost && !reopening) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    assert!(lost || watched.opened() == 2, "the link lost no stream");
+                }
+                true
+            }),
+            signer: signer_of(&alice),
+        };
+
+        let (joined, ()) = tokio::join!(
+            client.request_to(A, signed_join(&alice, &one, "key", A), Some(&caller)),
+            async {
+                let (id, _) = first_service.next().await;
+                first_service.reply(id, joined_reply(&one, "PA", "i1"));
+                hand_over.send(first_service).unwrap();
+            }
+        );
+        joined.unwrap();
+
+        let wait = std::time::Duration::from_secs(10);
+        let (id, request) = tokio::time::timeout(wait, service.next())
+            .await
+            .expect("the next stream resumes the joined session");
+        assert!(
+            matches!(&request, SfuRequest::Resume(r) if r.session == session_in(&one, &alice, "PA")),
+            "{request:?}"
+        );
+        service.reply(id, listed_reply(Some("i1")));
+    }
+
+    /// A join refused after its reply, when the stream is lost already: the
+    /// next stream takes the session over and leaves it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_refused_after_its_stream_was_lost_is_left() {
+        let (sink, _events) = channel_sink();
+        let sessions = SfuSessions::new();
+        let (first, mut first_service) = played_stream();
+        let (second, mut service) = played_stream();
+        let pause = std::time::Duration::from_millis(5);
+        let link = link_over(
+            A,
+            sink.clone(),
+            sessions.clone(),
+            vec![first, second],
+            pause,
+        );
+        let client = SfuClient::for_link_tests(link.clone(), sink);
+        let alice = Arc::new(TestSigner::generate());
+        let one = room("one");
+
+        let (hand_over, handed) = std::sync::mpsc::channel::<PlayedService>();
+        let handed = std::sync::Mutex::new(handed);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let watched = link.clone();
+        let caller = SfuCaller {
+            authorised: Arc::new(move || {
+                if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return true;
+                }
+                let first = handed.lock().unwrap().recv().unwrap();
+                // Dropped off the runtime, as above.
+                std::thread::spawn(move || drop(first)).join().unwrap();
+                let mut lost = false;
+                for _ in 0..2000 {
+                    lost = watched.is_reopening();
+                    if lost {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(lost, "the link lost no stream");
+                false
+            }),
+            signer: signer_of(&alice),
+        };
+
+        let (joined, ()) = tokio::join!(
+            client.request_to(A, signed_join(&alice, &one, "key", A), Some(&caller)),
+            async {
+                let (id, _) = first_service.next().await;
+                first_service.reply(id, joined_reply(&one, "PA", "i1"));
+                hand_over.send(first_service).unwrap();
+            }
+        );
+        joined.unwrap_err();
+
+        let session = session_in(&one, &alice, "PA");
+        let wait = std::time::Duration::from_secs(10);
+        let (id, request) = tokio::time::timeout(wait, service.next())
+            .await
+            .expect("the next stream takes the refused session over");
+        assert!(
+            matches!(&request, SfuRequest::Resume(r) if r.session == session),
+            "{request:?}"
+        );
+        service.reply(id, listed_reply(Some("i1")));
+        let (id, request) = tokio::time::timeout(wait, service.next())
+            .await
+            .expect("and leaves it");
         assert_eq!(request, SfuRequest::Leave(session));
         service.reply(id, Ok(SfuReply::Done(true)));
     }

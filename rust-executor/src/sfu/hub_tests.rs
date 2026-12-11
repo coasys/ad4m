@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use super::{SfuHub, LOCAL_CONN, RESUME_WINDOW};
+use super::{Expired, SfuHub, LOCAL_CONN, RESUME_WINDOW};
 use crate::agent::signatures::TestSigner;
 use crate::sfu::client::tests::{
     channel_sink, keyed, next_roster, room, session_of, signed_join, signed_resume,
@@ -806,6 +806,88 @@ async fn a_stop_sends_each_agent_its_departure_roster() {
     );
 }
 
+/// A stop that overtakes a leave, before the leave's roster is out, still
+/// reaches every agent it ended: the first roster that leaves a session out
+/// names its agent.
+#[tokio::test]
+async fn a_stop_that_overtakes_a_leave_reaches_every_departed_agent() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, mut on_one) = connect(&hub);
+    let (two, mut on_two) = connect(&hub);
+    let (three, mut on_three) = connect(&hub);
+    let alice = agent();
+    let bob = agent();
+    let carol = agent();
+    let a = join(&hub, one, &alice, "overlap", "a-1").await;
+    join(&hub, two, &bob, "overlap", "b-1").await;
+    join(&hub, three, &carol, "overlap", "c-1").await;
+    drain(&mut on_one);
+    drain(&mut on_two);
+    drain(&mut on_three);
+
+    let held = hub.service().hold_rosters().await;
+    let leaving = {
+        let hub = hub.clone();
+        let leave = SfuRequest::Leave(session(&alice, "overlap", &a));
+        tokio::spawn(async move { hub.handle(one, leave, open()).await })
+    };
+    participants_become(&hub, 2).await;
+    let stopping = {
+        let hub = hub.clone();
+        let stop = SfuRequest::StopRoom(room("overlap"));
+        tokio::spawn(async move { hub.handle(LOCAL_CONN, stop, open()).await })
+    };
+    participants_become(&hub, 0).await;
+    drop(held);
+    leaving.await.unwrap().unwrap();
+    stopping.await.unwrap().unwrap();
+
+    for (who, events) in [
+        (&alice, &mut on_one),
+        (&bob, &mut on_two),
+        (&carol, &mut on_three),
+    ] {
+        let told = roster_recipients(&drain(events))
+            .iter()
+            .any(|recipients| recipients.contains(&who.did));
+        assert!(told, "an agent got no roster of its departure");
+    }
+    for conn in [one, two, three] {
+        assert!(hub.owned_by(conn).is_empty(), "{:?}", hub.owned_by(conn));
+    }
+}
+
+/// A stop whose caller goes away still ends what it stopped: the departure
+/// roster goes out and the routes end.
+#[tokio::test]
+async fn a_cancelled_stop_still_tells_its_agents() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, mut on_one) = connect(&hub);
+    let alice = agent();
+    join(&hub, one, &alice, "cancelled", "a-1").await;
+    drain(&mut on_one);
+
+    let held = hub.service().hold_rosters().await;
+    let stopping = {
+        let hub = hub.clone();
+        let stop = SfuRequest::StopRoom(room("cancelled"));
+        tokio::spawn(async move { hub.handle(LOCAL_CONN, stop, open()).await })
+    };
+    participants_become(&hub, 0).await;
+    stopping.abort();
+    assert!(stopping.await.unwrap_err().is_cancelled());
+    drop(held);
+
+    let left = tokio::time::timeout(
+        Duration::from_secs(10),
+        next_roster(&mut on_one, &alice.did),
+    )
+    .await
+    .expect("the stopped session gets its departure roster");
+    assert!(left.is_empty(), "{left:?}");
+    assert!(hub.owned_by(one).is_empty(), "{:?}", hub.owned_by(one));
+}
+
 /// A join that a stop overtook fails, and leaves the connection with no
 /// session of the stopped room.
 #[tokio::test]
@@ -855,9 +937,11 @@ async fn a_leave_that_does_not_finish_does_not_hold_the_expiry() {
 
     // A leave ends after its roster is published.
     let held = hub.service().hold_rosters().await;
-    tokio::time::timeout(Duration::from_secs(30), hub.expire(one, 1))
+    let expired = tokio::time::timeout(Duration::from_secs(30), hub.expire(one, 1))
         .await
         .expect("the expiry ends while its leaves do not");
+    // Neither session is reported as ended while its leave runs.
+    assert_eq!(expired, Expired { ended: 0, slow: 2 });
     participants_become(&hub, 0).await;
     let resume = signed_resume(&alice, &room("stuck-a"), &a, AUDIENCE);
     let reply = hub.handle(two, resume, open()).await.unwrap();

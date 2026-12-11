@@ -454,6 +454,8 @@ export class SfuManager {
     private heldIds: Set<string> = new Set()
     /** Settles when the latest join has its participant id, or failed. */
     private joinSettled: Promise<void> = Promise.resolve()
+    /** {@link joinSettled} while that join is still out; `null` once it settled. */
+    private joining: Promise<void> | null = null
     private dataChannelUnsubscribe: (() => void) | null = null
     /** The ICE restart in flight, until ICE says how it went: `connected`
      *  ends it, `failed` rebuilds the call. ICE going disconnected again joins it, a network
@@ -856,6 +858,11 @@ export class SfuManager {
         let markJoined!: () => void
         const joined = new Promise<void>((resolve) => { markJoined = resolve })
         this.joinSettled = joined
+        this.joining = joined
+        const settle = () => {
+            if (this.joining === joined) this.joining = null
+            markJoined()
+        }
         this.subscribeServerEvents(pc, joined)
         let session: CallSessionInfo
         try {
@@ -864,13 +871,13 @@ export class SfuManager {
             // Settled either way: offers queued behind this join reach
             // `applyServerOffer`, which drops them for the abandoned connection.
             // The executor holds no session for it, so there is nothing to leave.
-            markJoined()
+            settle()
             this.abandon(pc)
             throw err
         }
         if (generation !== this.generation) {
             // Left or replaced while the join was out: the session it got is no one's.
-            markJoined()
+            settle()
             this.abandon(pc)
             await this.neighbourhood
                 .sfuCallLeave(this.neighbourhoodUrl, this.roomId, session.participantId)
@@ -888,7 +895,7 @@ export class SfuManager {
             const answer = JSON.parse(session.sdpAnswer)
             await pc.setRemoteDescription(new RTCSessionDescription(answer))
         } catch (err) {
-            markJoined()
+            settle()
             // Replaced or left while the answer applied: that already closed the
             // connection and settled the session, so the join just ends.
             if (generation !== this.generation) return
@@ -897,7 +904,7 @@ export class SfuManager {
             await this.leaveSession()
             throw err
         }
-        markJoined()
+        settle()
         this.watchReceiving(pc)
         if (!this.reconnecting || moved) this.emit("topology-changed", "sfu", room)
 
@@ -1816,6 +1823,8 @@ export class SfuManager {
     /**
      * Subscribe to data channel messages from other participants — this
      * agent's other devices included, this session's own messages not.
+     * A message that arrives while a join is out waits for it: the reply
+     * says which room instance and session are this call's.
      * Returns an unsubscribe function.  Only one subscription per
      * manager instance — a second call replaces the first.
      */
@@ -1830,11 +1839,23 @@ export class SfuManager {
                 /* swallow */
             }
         }
-        this.dataChannelUnsubscribe = this.neighbourhood.subscribeSfuDataChannel((message) => {
-            if (message.senderParticipantId && message.senderParticipantId === this.state.participantId) return
-            if (message.roomInstance !== this.roomInstance) return
-            callback(message)
+        let subscribed = true
+        const unsubscribe = this.neighbourhood.subscribeSfuDataChannel((message) => {
+            const pc = this.state.peerConnection
+            const deliver = () => {
+                // An abandoned join's connection is gone by now.
+                if (!subscribed || this.state.peerConnection !== pc) return
+                if (message.senderParticipantId && message.senderParticipantId === this.state.participantId) return
+                if (message.roomInstance !== this.roomInstance) return
+                callback(message)
+            }
+            if (this.joining) void this.joining.then(deliver)
+            else deliver()
         })
+        this.dataChannelUnsubscribe = () => {
+            subscribed = false
+            unsubscribe()
+        }
         return () => {
             if (this.dataChannelUnsubscribe) {
                 try {
